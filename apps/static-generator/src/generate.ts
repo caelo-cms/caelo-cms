@@ -121,6 +121,7 @@ import {
   writeRenderDeps,
 } from "./list-data.js";
 import { BuildListOverlays, type OverlayBatchPage } from "./list-overlay-batches.js";
+import { buildLlmsTxt, LLMS_TXT_CONTENT_TYPE, LLMS_TXT_FILE } from "./llms-txt.js";
 import {
   type MediaDelivery,
   MediaPass,
@@ -1260,6 +1261,7 @@ async function buildSite(
             ? outputPathOf(page)
             : pageOutputPath(pagedPath(page.current_path, n), target.pageUrlStyle),
         breadcrumbTrail: lists.breadcrumbTrail(),
+        listedPages: lists.listedPages(),
         ...(n > 1 && pagination
           ? { followUp: { page: n, indexable: pagination.followUps === "index" } }
           : {}),
@@ -1369,7 +1371,8 @@ async function buildSite(
     // P8 — SEO: per-page <head> meta + canonical + JSON-LD (env-independent
     // so promote can ship a staging build verbatim; staging's noindex lives
     // in robots.txt + the X-Robots-Tag header — see seo-pass.ts).
-    await timer.measure(parts, "seo", () => seo.apply(pages));
+    // #1753 — what the batch's structured data could not carry as given.
+    renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
     // P13 — plugin render pass: each active Tier-1 plugin's `staticRender`
     // spliced in at its placeholder; cache hits via static_bakes skip it.
     await timer.measure(parts, "plugin-render", () =>
@@ -1564,6 +1567,9 @@ async function buildSite(
 
   const sitemapEmitted = await seo.writeSitemap(writeBuildFile);
   if (sitemapEmitted) fileCount += 1;
+  // #1761 — the news and video sitemaps, listed in robots.txt below.
+  const extraSitemaps = await seo.writeExtraSitemaps(writeBuildFile);
+  fileCount += extraSitemaps.length;
   // docs/dev/search-engine-feed.md — what this build changes live, the feed
   // of the latest changes, and the IndexNow key file. The run that ships the
   // build to production records the changes and announces them.
@@ -1571,8 +1577,14 @@ async function buildSite(
   /** A search file the build writes at the root; refused when a page already ships there. */
   const writeSearchFile = async (relPath: string, body: string, contentType: string) => {
     if (servedPaths.has(relPath)) {
+      const [file, off] =
+        relPath === FEED_FILE
+          ? ["feed", "the feed off under Settings → SEO"]
+          : relPath === LLMS_TXT_FILE
+            ? ["llms.txt", "llms.txt off in the seo plugin's settings (update_plugin_config)"]
+            : ["IndexNow key file", "the IndexNow submissions off under Settings → SEO"];
       throw new BuildRefusal(
-        `static-generator: a page is published at /${relPath}, where the site's ${relPath === FEED_FILE ? "feed" : "IndexNow key file"} belongs. Give the page another URL, or turn the ${relPath === FEED_FILE ? "feed" : "IndexNow submissions"} off under Settings → SEO, then Stage again.`,
+        `static-generator: a page is published at /${relPath}, where the site's ${file} belongs. Give the page another URL, or turn ${off}, then Stage again.`,
       );
     }
     contentTypeOverrides[relPath] = contentType;
@@ -1598,6 +1610,17 @@ async function buildSite(
   if (indexNowKey !== null) {
     await writeSearchFile(indexNowKeyFile(indexNowKey), indexNowKey, "text/plain; charset=utf-8");
   }
+  // #1763 — /llms.txt, when a plugin switches it on (off by default).
+  if ((await args.plugins.resolveAgentFiles()).llmsTxt) {
+    await writeSearchFile(
+      LLMS_TXT_FILE,
+      await buildLlmsTxt(tx, seo, {
+        siteBaseUrl: seoSettings.siteBaseUrl,
+        sitemap: sitemapEmitted,
+      }),
+      LLMS_TXT_CONTENT_TYPE,
+    );
+  }
   // cdn_manifest.json is always written.
   await media.finish(writeBuildFile);
   fileCount += 1;
@@ -1608,7 +1631,7 @@ async function buildSite(
     buildRobotsTxtWithSitemap(
       target.robotsDefault,
       seoSettings.siteBaseUrl,
-      { sitemap: sitemapEmitted, feed: feed !== null },
+      { sitemap: sitemapEmitted, feed: feed !== null, extraSitemaps },
       robotsRules,
     ),
   );
@@ -1912,6 +1935,8 @@ interface BuiltPage {
   bodyDigest: string | null;
   /** #1142 — the trail the page's breadcrumbs showed, for the BreadcrumbList JSON-LD. */
   breadcrumbTrail: readonly string[] | null;
+  /** #1759 — the pages its page queries showed, for an overview's ItemList. */
+  listedPages: readonly string[];
   /** #1257 — page `n` ≥ 2 of a paginated overview, and whether it may be indexed. */
   followUp?: { page: number; indexable: boolean };
   /** #1647 — the modules the composition placed, with their zone (page 1 only). */
