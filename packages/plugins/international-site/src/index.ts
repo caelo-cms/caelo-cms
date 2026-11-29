@@ -3162,6 +3162,8 @@ export default definePlugin<PluginContextTier1>({
         "4. The result stays a DRAFT. Summarise what was translated and let the operator review before publishing.",
         "5. When intl_status shows stale variants (source pages changed after translation), prefer ONE translate_all_stale call over repeated translate_variant calls.",
         "",
+        "A language page's content and page properties are its own fields. To give it its OWN version on purpose (an SVG with other text or another graphic, a wording of its own), read the field (the page reads return it whole, markup included) and write the new value with update_pages_many (properties) or set_page_module_content_many (module content). The translation then keeps it; intl_status({ pageId }) shows it as own, with sourceChanged once the source changes. To translate it automatically again: translate_variant({ variantPageId, resumeAutomatic: [the field's ref from intl_status] }). A list entry's text (menus, shared lists) has no own markup per language: another graphic there goes into a media library image, or onto the page.",
+        "",
         "When the operator corrects a translated word ('we say Kasse, not Checkout') persist it with set_glossary_term so every future translation uses it. A brand or technical term that stays as it is goes on set_neutral_terms. Tone preferences ('use informal du') go to set_style_guide. Apply the correction to already-translated pages by re-running translate_variant afterwards.",
       ].join("\n"),
       autoEngagementHints: {

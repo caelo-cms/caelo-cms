@@ -698,3 +698,86 @@ describe("#1819 — the stored page property translations move into the pages on
     );
   }, 120_000);
 });
+
+describe("#1819 — a variant translated before properties joined the page's fingerprint", () => {
+  /** The stored fingerprint and status of the English variant of `pageId`. */
+  const variantRow = async (pageId: string) =>
+    (
+      await sqlPlugin(
+        (tx) =>
+          tx`SELECT id::text AS id, source_hash, translation_status
+             FROM plugin_international_site.page_variants
+             WHERE page_id = ${pageId}::uuid AND caelo_deleted_at IS NULL` as Promise<
+            { id: string; source_hash: string; translation_status: string }[]
+          >,
+      )
+    )[0];
+
+  it("stays up to date when its property is translated, and is flagged when it is still the source's copy", async () => {
+    // A page type without properties: the translation's fingerprint has none.
+    const tpl = await sqlSystem(
+      async (tx) =>
+        (await tx`SELECT template_id::text AS id FROM pages WHERE id = ${ids.deHub}::uuid`) as {
+          id: string;
+        }[],
+    );
+    const templateId = tpl[0]?.id as string;
+    const faqType = (properties: unknown[]) => ({
+      slug: `${PFX}-faq`,
+      name: "FAQ",
+      purpose: "Questions and answers.",
+      collection: true,
+      templates: [templateId],
+      defaultTemplate: templateId,
+      properties,
+      vocabularies: [],
+    });
+    await sysOp("page_types.upsert_many", { pageTypes: [faqType([])] });
+    const deFaq = (
+      await sysOp<{ pageId: string }>("pages.build_page", {
+        page: { slug: "faq", title: "FAQ", templateId, status: "draft", pageType: `${PFX}-faq` },
+        modules: [
+          {
+            blockName: "content",
+            displayName: `${PFX} FAQ`,
+            description: "The FAQ's intro.",
+            kind: "content",
+            html: "<p>{{intro}}</p>",
+            fields: [{ name: "intro", kind: "text", label: "Intro" }],
+            content: { source: "inline", values: { intro: "Fragen" } },
+          },
+        ],
+      })
+    ).pageId;
+    const enFaq = (
+      await intl<{ pageId: string }>("create_variant", {
+        sourcePageId: deFaq,
+        localeCode: "en",
+        slug: "faq",
+      })
+    ).pageId;
+    await intl("translate_variant", { variantPageId: enFaq });
+    const before = await variantRow(enFaq);
+    expect(before?.translation_status).toBe("up_to_date");
+    // The release adds the property: the source's fingerprint now has it.
+    await sysOp("page_types.upsert_many", {
+      pageTypes: [faqType([{ name: "note", label: "Note", type: "text" }])],
+    });
+    await sysOp("pages.update", { pageId: deFaq, properties: { note: "Hinweis" } });
+    await sysOp("pages.update", { pageId: enFaq, properties: { note: "Note" } });
+    await intl("rebuild_translation_staleness");
+    const adopted = await variantRow(enFaq);
+    expect(adopted?.translation_status).toBe("up_to_date");
+    expect(adopted?.source_hash).not.toBe(before?.source_hash);
+
+    // The same, with the English property still the German copy.
+    await sysOp("pages.update", { pageId: enFaq, properties: { note: "Hinweis" } });
+    await sqlPlugin(
+      (tx) =>
+        tx`UPDATE plugin_international_site.page_variants SET source_hash = ${before?.source_hash ?? ""}
+           WHERE id = ${adopted?.id ?? ""}::uuid`,
+    );
+    await intl("rebuild_translation_staleness");
+    expect((await variantRow(enFaq))?.translation_status).toBe("needs_update");
+  }, 120_000);
+});

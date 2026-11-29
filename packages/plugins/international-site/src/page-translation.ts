@@ -515,8 +515,9 @@ export async function loadPageTypes(
 
 /**
  * #1819 — whether a variant translated before page properties joined the
- * page translation still shows a source property unchanged: a property
- * that equals the source's and has no translation stored the old way
+ * page translation still shows a source property untranslated: one it
+ * lacks, or one that equals the source's, with no translation stored the
+ * old way
  * (which ./page-prop-move.ts moves into the page). Such a variant is out
  * of date, not up to date with a fingerprint that only lacked its
  * properties.
@@ -539,9 +540,16 @@ export async function propertiesStillCopies(
   const translatedOldWay = new Set(
     stored.filter((r) => r.value !== null && r.status !== "orphaned").map((r) => r.field),
   );
-  return names.some(
-    (n) => !translatedOldWay.has(n) && valueDigest(own[n]) === valueDigest(source.properties?.[n]),
-  );
+  // A property the version lacks is as untranslated as a copy of the source's.
+  return names.some((n) => {
+    if (translatedOldWay.has(n)) return false;
+    const value = own[n];
+    return (
+      typeof value !== "string" ||
+      value.trim() === "" ||
+      valueDigest(value) === valueDigest(source.properties?.[n])
+    );
+  });
 }
 
 /**
