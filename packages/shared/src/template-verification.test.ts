@@ -19,7 +19,11 @@ import { fixtureData, PAGE } from "./lists/list-fixtures.test.js";
 import { pluginValue } from "./lists/plugin-values.js";
 import { createListRenderContext } from "./lists/resolve.js";
 import { renderPlacedModule } from "./nested-module-render.js";
-import { renderTemplate, type TemplateField } from "./template-engine.js";
+import {
+  renderTemplate,
+  type TemplateField,
+  undeclaredSectionsInMarkup,
+} from "./template-engine.js";
 import {
   RENDERED_UNREADABLE_RULE,
   type RenderedMarks,
@@ -369,5 +373,36 @@ describe("#1822 the verification refuses what it cannot vouch for", () => {
     );
     expect(r.refused.get(0)).toBe("context-rendered-missing");
     expect(r.refused.get(1)).toBe("context-rendered-duplicated");
+  });
+});
+
+describe("#1822 (C) undeclaredSectionsInMarkup", () => {
+  const fields = [
+    { name: "label", kind: "text" },
+    { name: "items", kind: "list" },
+  ];
+  const sources = new Set(["language_links"]);
+  const names = (html: string) =>
+    undeclaredSectionsInMarkup(html, fields, sources).map((u) => u.name);
+
+  it("lists a section over no field whose tags stand inside a tag", () => {
+    expect(names('<noscript{{#cls}} class="x"{{/cls}}><a>{{label}}</a></noscript>')).toEqual([
+      "cls",
+    ]);
+    expect(names('<a {{^ext}}rel="x"{{/ext}}>{{label}}</a>')).toEqual(["ext"]);
+    expect(names('<a title="{{#t}}x{{/t}}">{{label}}</a>')).toEqual(["t"]);
+  });
+
+  it("leaves a declared field, a plugin source, a list entry's keys and text alone", () => {
+    expect(names('<li{{#label}} class="on"{{/label}}>x</li>')).toEqual([]);
+    expect(
+      names(
+        '{{#language_links}}<a href="{{href}}"{{#is_current}} aria-current="page"{{/is_current}}>x</a>{{/language_links}}',
+      ),
+    ).toEqual([]);
+    expect(
+      names('{{#items}}<li{{#is_current}} class="on"{{/is_current}}>x</li>{{/items}}'),
+    ).toEqual([]);
+    expect(names("<pre><code>{{#demo}}&lt;li&gt;{{/demo}}</code></pre>")).toEqual([]);
   });
 });
