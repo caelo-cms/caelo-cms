@@ -193,6 +193,35 @@ describe("#1823 review 2: a <noscript>'s content is markup with JavaScript off",
     ]);
   });
 
+  it("refuses an empty value there that joins the template's text into a host", () => {
+    // `/{{a}}/x` with an empty `a` is `//x`: with JavaScript off a base,
+    // a refresh, a frame, a stylesheet or a form pointing at another host.
+    // Outside a `<noscript>` the same placeholder is refused when read.
+    const cases: [string, string][] = [
+      ['<noscript><base href="/{{a}}/x"></noscript>', "context-rendered-base"],
+      [
+        '<noscript><meta http-equiv="refresh" content="0;url=/{{a}}/x"></noscript>',
+        "context-rendered-meta",
+      ],
+      ['<noscript><iframe src="/{{a}}/x"></iframe></noscript>', "context-rendered-code-url"],
+      ['<noscript><link rel="stylesheet" href="/{{a}}/x"></noscript>', "context-rendered-code-url"],
+      [
+        '<noscript><form action="/{{a}}/x"><input name="q"></form></noscript>',
+        "context-rendered-form-target",
+      ],
+    ];
+    for (const [html, rule] of cases) {
+      const r = render(html, { a: "" });
+      expect(r.missingSlots).toEqual([refused("a", rule)]);
+      expect(r.html).not.toContain('"//x"');
+    }
+    // An empty value that is a form's whole target, or stands in text, changes nothing.
+    expect(
+      render('<noscript><form action="{{a}}"></form></noscript>', { a: "" }).missingSlots,
+    ).toEqual([]);
+    expect(render("<noscript><p>{{a}}</p></noscript>", { a: "" }).missingSlots).toEqual([]);
+  });
+
   it("keeps a value as text there, as a noscript message is written", () => {
     const r = render('<noscript>{{v}}</noscript><noscript><p class="note">{{v}}</p></noscript>', {
       v: "Bitte JavaScript <aktivieren>",

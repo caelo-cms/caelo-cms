@@ -358,11 +358,17 @@ function valueRule(
   }
   const found = locate(read, check);
   if (check.end === check.start) {
-    // An empty value adds nothing to the page: only the URL it stands in,
-    // as a whole, can say otherwise (`/{{lang}}/kontakt/`, wholeUrlRule).
-    const place = found.at === "place" ? found.place : undefined;
-    return place?.at === "attr-value" &&
-      attributeClass(place.element, attributeName(place.attribute)).kind === "url"
+    // An empty value adds no characters, but in an attribute it still joins
+    // the template's text around it into the value: `/{{a}}/x` with an
+    // empty `a` is `//x`. So the attribute's own rule holds it, as it holds
+    // any value there: a code URL, `<base>`, `<meta>` or `on*` refuses it, a
+    // form's target takes it only as the whole value, and a URL is held as a
+    // whole (wholeUrlRule). Outside an attribute it changes nothing.
+    if (found.at !== "place" || found.place.at !== "attr-value") return { rule: null };
+    const place = found.place;
+    const actual = actualContext(read, place, check, found.quoted);
+    if (actual.kind === "refused") return { rule: renderedRule(actual) };
+    return actual.kind === "url"
       ? { rule: null, url: { element: place.element, attribute: place.attribute } }
       : { rule: null };
   }
