@@ -601,7 +601,7 @@ describe("a plugin's value where the browser puts it (#1732 review)", () => {
     );
   });
 
-  it("4: a URL a page loads as code or sends a form to never takes a plugin's value", () => {
+  it("4: a URL a page loads as code never takes a plugin's value, and a form only one of this site", () => {
     for (const [html, r] of [
       [`<script src="{{x}}"></script>`, "context-code-url"],
       [`<link rel="stylesheet" href="{{x}}">`, "context-code-url"],
@@ -609,8 +609,10 @@ describe("a plugin's value where the browser puts it (#1732 review)", () => {
       [`<embed src="{{x}}">`, "context-code-url"],
       [`<object data="{{x}}"></object>`, "context-code-url"],
       [`<svg><script href="{{x}}"></script></svg>`, "context-code-url"],
-      [`<form action="{{x}}"><input name=p></form>`, "context-form-target"],
-      [`<button formaction="{{x}}">x</button>`, "context-form-target"],
+      // #1817 — a form's target takes a path of this site only (plugin-value-form-target.test.ts).
+      [`<form action="{{x}}"><input name=p></form>`, "url-not-same-origin"],
+      [`<button formaction="{{x}}">x</button>`, "url-not-same-origin"],
+      [`<form action="/x{{x}}"><input name=p></form>`, "context-form-target"],
     ] as const) {
       expect(at(html, { x: x("https://evil.example/x.js") }).missingSlots).toEqual([rule(r)]);
     }

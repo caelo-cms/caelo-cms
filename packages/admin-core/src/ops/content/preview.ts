@@ -78,6 +78,8 @@ import {
   isValueBreaksMarkupMarker,
   linkMarkersOf,
   listThemeCssVarNames,
+  MARKUP_LEFT_OPEN_LISTED,
+  type MarkupLeftOpen,
   type NestedModuleResource,
   type NestedRenderResolver,
   ok,
@@ -90,7 +92,9 @@ import {
   paginationMarkers,
   parseNestedModuleWithheldMarker,
   parsePagedPath,
+  partsLeftOpen,
   pluginValueRefusedMarker,
+  type RenderedPart,
   type Result,
   renderModuleWithContent,
   renderSeoHead,
@@ -192,6 +196,22 @@ const outputSchema = z.object({
    * in missingSlots). The preview routes show them in the banner.
    */
   pluginFailures: z.array(z.object({ slug: z.string(), reason: z.string() })),
+  /**
+   * #1818 — the parts of the page that do not end in plain HTML content,
+   * which make it leave every plugin value raw (`context-open-markup`):
+   * the module (a nested one too, with the module it is nested in), the
+   * template or a placeholder, and the markup to rewrite. Empty when none.
+   */
+  markupLeftOpen: z.array(
+    z.object({
+      part: z.enum(["module", "template", "placeholder"]),
+      moduleId: z.string().nullable(),
+      moduleSlug: z.string().nullable(),
+      nestedIn: z.string().nullable(),
+      // Null for a placeholder: its markup carries the plugin's values.
+      markup: z.string().nullable(),
+    }),
+  ),
   pageId: z.string(),
   pageSlug: z.string(),
   /** The page's public path in the caller's view (what `path` looks up). */
@@ -543,6 +563,7 @@ async function renderPreview(
     pageListMarkers: string[];
     fieldPathMarkers: string[];
     withheldNestedMarkers: string[];
+    markupLeftOpen: MarkupLeftOpen[];
   }> => {
     const lists = listContext.forPage(pageId, {
       linkResolver,
@@ -572,6 +593,8 @@ async function renderPreview(
     });
     const open = refuseAll || frame.open;
     const pageTemplates: string[] = [];
+    // #1818 — the same templates as parts, to name the one that ends outside content.
+    const pageParts: RenderedPart[] = [];
     const known = withheldNested;
     const withheld = known ? (id: string) => known[id] : undefined;
     // Modules this render showed nested in a page module's field.
@@ -596,7 +619,16 @@ async function renderPreview(
       );
       for (const id of result.touchedModuleIds) {
         const used = resolver.getModule(id);
-        if (used) pageTemplates.push(used.html);
+        if (used) {
+          pageTemplates.push(used.html);
+          pageParts.push({
+            part: "module",
+            html: used.html,
+            moduleId: id,
+            moduleSlug: used.slug,
+            nestedIn: id === m.module_id ? null : m.slug,
+          });
+        }
         if (id !== m.module_id) nestedShown.add(id);
       }
       const html = markers
@@ -755,6 +787,13 @@ async function renderPreview(
     // A layout module, or a page module, ends outside content: render the
     // page modules again, refusing their plugin values too.
     if (!open && composed.openMarkup) return renderBody(pagination, true);
+    // The page modules first (the composer never reads those it got rendered), then its own.
+    const pageOpen = anyEndsOutsideContent(pageTemplates) ? partsLeftOpen(pageParts) : [];
+    const markupLeftOpen = [...pageOpen, ...composed.markupLeftOpen]
+      .filter(
+        (p, k, all) => all.findIndex((q) => q.part === p.part && q.moduleId === p.moduleId) === k,
+      )
+      .slice(0, MARKUP_LEFT_OPEN_LISTED);
     return {
       lists,
       composed,
@@ -762,6 +801,7 @@ async function renderPreview(
       pageListMarkers,
       fieldPathMarkers,
       withheldNestedMarkers,
+      markupLeftOpen,
     };
   };
   let body = await renderBody();
@@ -782,6 +822,7 @@ async function renderPreview(
     pageListMarkers,
     fieldPathMarkers,
     withheldNestedMarkers,
+    markupLeftOpen,
   } = body;
   const pagination = lists.pagination();
   // Epic #1107 — overlay entries this render refused are the plugin's
@@ -1046,6 +1087,7 @@ async function renderPreview(
       ]),
     ],
     pluginFailures: pluginFailureSink.failures().map((f) => ({ slug: f.slug, reason: f.reason })),
+    markupLeftOpen,
     pageId,
     pageSlug: pageRow.slug,
     pagePath:

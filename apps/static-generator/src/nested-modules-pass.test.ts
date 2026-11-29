@@ -196,3 +196,35 @@ describe("stagedRenderFailures (#1604)", () => {
     expect(reported.total).toBe(REPORTED_RENDER_FAILURES + 7);
   });
 });
+
+describe("renderFailuresOf — the parts that make a page refuse its plugin values (#1818)", () => {
+  const open = "plugin-value-refused:international-site.list-resolve.href:context-open-markup";
+  const part = {
+    part: "module" as const,
+    moduleId: "041427a9-0000-4000-8000-000000000001",
+    moduleSlug: "tool-eingabefeld",
+    nestedIn: "seo-check",
+    markup: '{{#r}} on{{/r}}{{#p}}click="{{v}}"{{/p}}>x</button>',
+  };
+
+  it("names them on each value refused for them, and nowhere else", () => {
+    const failures = renderFailuresOf({
+      pageId: "p",
+      pageTitle: "SEO-Check",
+      pagePath: "/de/seo-check",
+      pageSlug: "seo-check",
+      html: "<p>x</p>",
+      moduleFailures: [
+        { ...failure(open, ""), blockName: "footer", moduleSlug: "footer" },
+        failure("field-path-unknown:cta.label"),
+      ],
+      markupLeftOpen: [part],
+    });
+    expect(failures[0]?.markupLeftOpen).toEqual([part]);
+    expect(failures[0]?.line).toBe(
+      `page "seo-check" module "footer" (block footer): ${open} (module "tool-eingabefeld" (nested in "seo-check") does not end in plain HTML content)`,
+    );
+    expect(failures[1]?.markupLeftOpen).toBeUndefined();
+    expect(failures[1]?.line).not.toContain("tool-eingabefeld");
+  });
+});

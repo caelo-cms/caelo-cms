@@ -21,10 +21,13 @@ import {
   collectNestedRefs,
   isCaeloFaultMarker,
   isLinkFailureMarker,
+  type MarkupLeftOpen,
   type NestedContentInstanceResource,
   type NestedModuleResource,
   type NestedRefValue,
   type NestedRenderResolver,
+  OPEN_MARKUP_RULE,
+  PLUGIN_VALUE_REFUSED,
   type TemplateField,
   templateFieldsFromJson,
 } from "@caelo-cms/shared";
@@ -197,6 +200,22 @@ const LOUD_RAW_MARKERS = [
  */
 const MARKER_COMMENT_RE = /<!--\s*caelo:(?:missing|module|module-list)\b[^>]*-->/g;
 
+/** #1818 — whether a failure marker is a plugin value refused because part of the page ends outside content. */
+function refusedForOpenMarkup(reason: string): boolean {
+  return reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`) && reason.endsWith(`:${OPEN_MARKUP_RULE}`);
+}
+
+/** #1818 — the open parts in a failure's line: `module "x" (nested in "y")`, `the template`. */
+function openPartsText(parts: readonly MarkupLeftOpen[]): string {
+  return parts
+    .map((p) =>
+      p.part === "template"
+        ? "the page's template"
+        : `${p.part === "placeholder" ? "the placeholder of module" : "module"} "${p.moduleSlug}"${p.nestedIn !== null ? ` (nested in "${p.nestedIn}")` : ""}`,
+    )
+    .join(", ");
+}
+
 /** How many failures the error lists before summarising the rest. */
 const MAX_LISTED = 25;
 
@@ -213,6 +232,12 @@ export interface RenderedPageForGate {
    * module) — a reference there that could not resolve (#724).
    */
   readonly layoutLinkMarkers?: readonly string[];
+  /**
+   * #1818 — the parts of the page that do not end in plain content
+   * (`ComposeOutput.markupLeftOpen`): each plugin value the page refused
+   * for them names them.
+   */
+  readonly markupLeftOpen?: readonly MarkupLeftOpen[];
 }
 
 /**
@@ -235,6 +260,12 @@ export interface RenderFailure {
     readonly title: string;
     readonly path: string;
   } | null;
+  /**
+   * #1818 — for a plugin value refused because part of the page ends
+   * outside plain content (`context-open-markup`): those parts, so the
+   * repair names the module to rewrite. Absent for every other failure.
+   */
+  readonly markupLeftOpen?: readonly MarkupLeftOpen[];
   readonly line: string;
 }
 
@@ -284,21 +315,23 @@ export function renderFailuresOf(
       line,
     };
   };
+  const leftOpen = page.markupLeftOpen ?? [];
   for (const f of page.moduleFailures) {
     if (LOUD_RAW_MARKERS.some((p) => f.reason.startsWith(p))) continue;
     structured += 1;
     const field = f.field.length > 0 ? ` field "${f.field}"` : "";
-    lines.push(
-      failure(
-        {
-          blockName: f.blockName,
-          moduleSlug: f.moduleSlug,
-          field: f.field.length > 0 ? f.field : null,
-        },
-        f.reason,
-        `page "${page.pageSlug}" module "${f.moduleSlug}" (block ${f.blockName})${field}: ${f.reason}`,
-      ),
+    const line = `page "${page.pageSlug}" module "${f.moduleSlug}" (block ${f.blockName})${field}: ${f.reason}`;
+    const open = leftOpen.length > 0 && refusedForOpenMarkup(f.reason);
+    const base = failure(
+      {
+        blockName: f.blockName,
+        moduleSlug: f.moduleSlug,
+        field: f.field.length > 0 ? f.field : null,
+      },
+      f.reason,
+      open ? `${line} (${openPartsText(leftOpen)} does not end in plain HTML content)` : line,
     );
+    lines.push(open ? { ...base, markupLeftOpen: leftOpen } : base);
   }
   for (const marker of page.layoutLinkMarkers ?? []) {
     structured += 1;
