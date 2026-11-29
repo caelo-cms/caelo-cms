@@ -434,7 +434,7 @@ async function listTranslationFindings(
  * moved into their pages (one draft change, ./page-prop-move.ts).
  */
 async function unmovedPropertyTranslationsFinding(deps: ChromeDeps): Promise<PluginAuditFinding[]> {
-  const pending = await pendingPropertyMoves(deps.q);
+  const pending = await pendingPropertyMoves(deps);
   if (pending === 0) return [];
   return [
     {

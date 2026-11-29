@@ -44,7 +44,8 @@ A stored translation reaches a page only as the old overlay showed it: a
 text property escaped, a rich text property as prose or on its source's
 markup; any other row is left out and its page marked out of date, a
 translation of an older source keeps the page out of date, and rows of a
-page the call cannot see (in the trash) are kept.
+page in the trash are kept (counting toward no notice), and rows of a
+page deleted for good are dropped.
 
 Each table holds one row per language and address (or entry, or page
 property). Every write goes through `ctx.adminQuery.upsert`, so two chats
@@ -230,7 +231,13 @@ plugin records per field what it last wrote (`translated_fields`: the
 source's digest and the written value's; create_variant records the
 copy). The row is written before the page and settled after, naming the
 page's previous value meanwhile, so a page write that fails leaves no
-false own version. A field whose value differs from that is an own version: never
+false own version. Before it writes, the translation reads the page
+again: a field someone set while the model ran is kept as own
+(`changedMeanwhile`), and the rest is merged over the page as it is then.
+A rich text with markup that runs or styles anything (`<script>`,
+`<style>`, `on*`) is never offered; the language page keeps its own
+value of it. A translated title is plain text: an answer with markup in
+the title or short title is refused. A field whose value differs from that is an own version: never
 offered to the translator, never overwritten, shown as `own` in
 `intl_status({ pageId })`, with `sourceChanged` once the source changed
 since. `translate_variant({ variantPageId, resumeAutomatic: [ref] })`

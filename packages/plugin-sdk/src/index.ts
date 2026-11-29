@@ -146,6 +146,7 @@ export type {
   SegmentedPart,
 } from "@caelo-cms/shared/markup-segments";
 export {
+  carriesActiveMarkup,
   onSourceMarkup,
   rebuildMarkup,
   segmentAnswerProblem,

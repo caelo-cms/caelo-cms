@@ -39,17 +39,14 @@
  * an older source stays stale (`sourceChanged`), and its page out of date.
  *
  * Each page is moved on its own: a failure is reported with the page and
- * leaves its rows for the next call. Rows of a page the caller cannot see
- * (in the trash, not yet staged elsewhere) are kept, never deleted. A
- * handled row is deleted (a tombstone on the branch: an undo of the chat
- * brings it back), so a second call finds nothing.
+ * leaves its rows for the next call. Rows of a page in the trash are kept
+ * (an undo brings the page back) but count toward no notice; rows of a
+ * page deleted for good are dropped. A handled row is deleted (a tombstone
+ * on the branch: an undo of the chat brings it back), so a second call
+ * finds nothing.
  */
 
-import {
-  type PluginAdminQuery,
-  translationMarkupProblem,
-  translationOnSource,
-} from "@caelo-cms/plugin-sdk";
+import { translationMarkupProblem, translationOnSource } from "@caelo-cms/plugin-sdk";
 import type { ChromeDeps } from "./chrome-ops.js";
 import {
   type FieldWrite,
@@ -68,16 +65,30 @@ import { onePerPageProp } from "./translation-rows.js";
 /** The retired table. */
 const LEGACY_TABLE = "page_prop_translations";
 
-/** How many stored translations still wait for the move (rows with a value, not orphaned). */
-export async function pendingPropertyMoves(q: PluginAdminQuery): Promise<number> {
-  let n = 0;
+/**
+ * How many stored translations still wait for the move: rows with a value,
+ * not orphaned, of a page the caller can see. A page in the trash keeps its
+ * rows (an undo brings it back) but they wait for nothing a translation
+ * could do, so they do not count (#1821 review).
+ */
+export async function pendingPropertyMoves(deps: Pick<ChromeDeps, "q" | "cms">): Promise<number> {
+  const rows: PagePropTranslationRow[] = [];
   for (const status of ["translated", "needs_update"] as const) {
-    const rows = (await listAll(q, LEGACY_TABLE, {
-      status,
-    })) as unknown as PagePropTranslationRow[];
-    n += rows.filter((r) => r.value !== null).length;
+    rows.push(
+      ...((await listAll(deps.q, LEGACY_TABLE, { status })) as unknown as PagePropTranslationRow[]),
+    );
   }
-  return n;
+  const withValue = rows.filter((r) => r.value !== null);
+  if (withValue.length === 0) return 0;
+  const live = new Set<string>();
+  for (const part of chunked([...new Set(withValue.map((r) => r.page_id))])) {
+    for (const p of (
+      await deps.cms.call<{ pages: { id: string }[] }>("pages.list", { pageIds: part })
+    ).pages) {
+      live.add(p.id);
+    }
+  }
+  return withValue.filter((r) => live.has(r.page_id)).length;
 }
 
 /** A stored translation the move kept out of its page. */
@@ -103,7 +114,7 @@ export interface PropertyMoveOutcome {
   readonly refused: readonly { pageId: string; property: string; rule: string }[];
   /** Pages whose move failed: their rows stay for the next call. */
   readonly failed: readonly { pageId: string; error: string }[];
-  /** Rows kept for pages this call cannot see (in the trash, or not on its branch). */
+  /** Rows kept for pages in the trash (an undo brings them back). */
   readonly waiting: number;
 }
 
@@ -179,9 +190,16 @@ export async function movePagePropertyTranslations(
   for (const pageId of pageIds) {
     const pageRows = all.filter((r) => r.page_id === pageId);
     const page = pageById.get(pageId);
-    // In the trash, or not on this branch: its translations wait for it.
     if (!page) {
-      waiting += pageRows.length;
+      // In the trash (its variant row stays until it is deleted for good):
+      // its translations wait for it. Deleted for good (the variant row went
+      // with it): nothing is left to move them to.
+      if (variantByPage.has(pageId)) {
+        waiting += pageRows.length;
+      } else {
+        for (const r of pageRows) await q.delete(LEGACY_TABLE, r.id);
+        dropped += pageRows.length;
+      }
       continue;
     }
     const kept = rows.filter((r) => r.page_id === pageId);

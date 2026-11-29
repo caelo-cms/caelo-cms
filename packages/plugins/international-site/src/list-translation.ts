@@ -66,6 +66,7 @@
  */
 
 import {
+  carriesActiveMarkup,
   type FieldDef,
   type ListItem,
   type ListResolveSource,
@@ -282,8 +283,16 @@ function walkTree(
       }
       if (!isTranslatableField(f) || typeof v !== "string" || v.trim() === "") continue;
       // #1819 — a rich text without one readable text (a purely graphic
-      // SVG) is the same in every language: the stored value renders.
-      if (f.type === "richtext" && segmentMarkup(v).segments.length === 0) continue;
+      // SVG) is the same in every language: the stored value renders. So is
+      // one with markup that runs or styles anything (#1821 review): no
+      // translation of it could reach a page (the host frames no plugin
+      // text with it).
+      if (
+        f.type === "richtext" &&
+        (carriesActiveMarkup(v) || segmentMarkup(v).segments.length === 0)
+      ) {
+        continue;
+      }
       const part = ctx.vocabularyListId !== null && (f.name === "name" || f.name === "slug");
       out.units.push({
         address,

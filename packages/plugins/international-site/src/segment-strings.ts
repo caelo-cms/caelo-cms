@@ -34,6 +34,7 @@
  */
 
 import {
+  carriesActiveMarkup,
   type MarkupSegment,
   rebuildMarkup,
   type SegmentedMarkup,
@@ -89,6 +90,8 @@ function isOneText(seg: SegmentedMarkup): boolean {
  * Offer `strings` to the translator (see the file header). A rich or core
  * text without a single readable text is not offered at all: its
  * language version is the source's ({@link SegmentedStrings.passthrough}).
+ * One with markup that runs or styles anything is neither offered nor
+ * written: the language page keeps its own value of it.
  */
 export function segmentStrings(strings: readonly StringToTranslate[]): SegmentedStrings {
   const offered: OfferedString[] = [];
@@ -100,6 +103,10 @@ export function segmentStrings(strings: readonly StringToTranslate[]): Segmented
       offered.push({ path: s.path, text: s.text });
       continue;
     }
+    // #1821 review — markup that runs or styles anything (a <script>, a
+    // <style>, an on* handler) is never segmented: browsers and the
+    // segment reading may disagree inside it. The value is left as it is.
+    if (carriesActiveMarkup(s.text)) continue;
     const seg = segmentMarkup(s.text);
     if (seg.segments.length === 0) {
       passthrough.set(s.path, s.text);

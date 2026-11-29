@@ -102,6 +102,8 @@ type Schema = {
 
 /** Every prompt the translator got (system + user). */
 const prompts: string[] = [];
+/** #1821 review — runs once while the model "thinks" (a write meanwhile). */
+let duringCall: (() => Promise<void>) | null = null;
 
 const scriptedProvider = {
   resolve: async () => ({ provider: "anthropic", model: "scripted-model" }),
@@ -115,6 +117,11 @@ const scriptedProvider = {
   }) => {
     const user = opts.messages[0]?.content ?? "";
     prompts.push(`${opts.system}\n${user}`);
+    if (duringCall) {
+      const run = duringCall;
+      duringCall = null;
+      await run();
+    }
     const schema = opts.jsonSchema as Schema;
     if (schema.properties.targets) {
       const sections = sectionsOf(user, "### Target ");
@@ -617,6 +624,32 @@ describe("#1819 — an own version on a language page is never overwritten", () 
   }, 120_000);
 });
 
+describe("#1821 review — a value set on the page while the translator runs", () => {
+  it("is kept as the page's own, and nothing else on the page reverts", async () => {
+    await sysOp("pages.update", {
+      pageId: ids.deArticle,
+      properties: { grafik_svg: svg("Grafik Domain-Portfolio drei") },
+    });
+    const OWN = svg("Own while translating", OWN_SHAPE);
+    duringCall = async () => {
+      await sysOp("pages.update", { pageId: ids.enArticle, properties: { grafik_svg: OWN } });
+    };
+    const out = await intl<{ changedMeanwhile?: string[] }>("translate_variant", {
+      variantPageId: ids.enArticle,
+      mode: "update",
+    });
+    expect(out.changedMeanwhile).toEqual(["props.grafik_svg"]);
+    expect((await properties(ids.enArticle)).grafik_svg).toBe(OWN);
+    expect((await fieldStates(ids.enArticle)).get("props.grafik_svg")?.state).toBe("own");
+    // Back to automatic for the tests after this one.
+    await intl("translate_variant", {
+      variantPageId: ids.enArticle,
+      mode: "update",
+      resumeAutomatic: ["props.grafik_svg"],
+    });
+  }, 180_000);
+});
+
 describe("#1819 — list overlays keep the core source's markup", () => {
   const address = () => `list/${ids.icons}/item/${ICON_ITEM}/svg`;
 
@@ -779,21 +812,38 @@ describe("#1819 — the stored page property translations move into the pages on
     expect((await properties(ids.enSecond)).grafik_svg).toBe(svg("Chart DNS"));
   }, 180_000);
 
-  it("#1821 review — rows of a page the call cannot see are kept, never deleted", async () => {
-    const unseen = crypto.randomUUID();
-    await legacy(unseen, svg("Chart"), textHash(DNS_SOURCE));
-    const out = await intl<{ propertyMoves: Moves }>("translate_all_stale");
-    expect(out.propertyMoves.waiting).toBe(1);
-    const left = await sqlPlugin(
-      (tx) =>
-        tx`SELECT id FROM plugin_international_site.page_prop_translations
-           WHERE page_id = ${unseen}::uuid AND caelo_deleted_at IS NULL` as Promise<unknown[]>,
+  it("#1821 review — a page in the trash keeps its rows; a page deleted for good drops them; neither counts", async () => {
+    const rowsOf = (pageId: string) =>
+      sqlPlugin(
+        (tx) =>
+          tx`SELECT id FROM plugin_international_site.page_prop_translations
+             WHERE page_id = ${pageId}::uuid AND caelo_deleted_at IS NULL` as Promise<unknown[]>,
+      );
+    // Deleted for good: no page, no variant row (it went with the page).
+    const gone = crypto.randomUUID();
+    await legacy(gone, svg("Chart"), textHash(DNS_SOURCE));
+    // In the trash: the page and its variant row are still there.
+    await legacy(ids.enSecond, svg("Chart DNS (trash)"), textHash(DNS_SOURCE));
+    await sqlSystem(
+      (tx) => tx`UPDATE pages SET deleted_at = now() WHERE id = ${ids.enSecond}::uuid`,
     );
-    expect(left).toHaveLength(1);
-    await sqlPlugin(
-      (tx) =>
-        tx`DELETE FROM plugin_international_site.page_prop_translations WHERE page_id = ${unseen}::uuid`,
-    );
+    try {
+      const status = await intl<{ pagePropertyMoves?: unknown }>("intl_status");
+      expect(status.pagePropertyMoves).toBeUndefined();
+      const out = await intl<{ propertyMoves: Moves & { dropped: number } }>("translate_all_stale");
+      expect(out.propertyMoves.waiting).toBe(1);
+      expect(out.propertyMoves.dropped).toBe(1);
+      expect(await rowsOf(gone)).toHaveLength(0);
+      expect(await rowsOf(ids.enSecond)).toHaveLength(1);
+    } finally {
+      await sqlSystem(
+        (tx) => tx`UPDATE pages SET deleted_at = NULL WHERE id = ${ids.enSecond}::uuid`,
+      );
+      await sqlPlugin(
+        (tx) =>
+          tx`DELETE FROM plugin_international_site.page_prop_translations WHERE page_id = ${ids.enSecond}::uuid`,
+      );
+    }
   }, 180_000);
 });
 

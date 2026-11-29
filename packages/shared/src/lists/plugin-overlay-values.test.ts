@@ -312,7 +312,7 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
     const sneaky = EN.replace("<title>Revenue", "<title>Rev &lt;img src=x onerror=alert(1)&gt;");
     const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", sneaky);
     expect(r.missingSlots).toEqual([]);
-    expect(r.html).toContain("<title>Rev &lt;img src=x onerror=alert(1)&gt;</title>");
+    expect(r.html).toContain("<title>Rev &lt;img src=x onerror=alert(1)></title>");
     expect(r.html).not.toContain("<img");
   });
 

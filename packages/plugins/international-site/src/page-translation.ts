@@ -19,7 +19,13 @@
  * contract the install's own model is held to.
  */
 
-import type { ListTypeDef, PageTypeDef, PluginAdminQuery, PluginAi } from "@caelo-cms/plugin-sdk";
+import {
+  type ListTypeDef,
+  type PageTypeDef,
+  type PluginAdminQuery,
+  type PluginAi,
+  segmentMarkup,
+} from "@caelo-cms/plugin-sdk";
 import { applyStrings, type ChromeField, translatableStrings } from "./chrome.js";
 import {
   contentRef,
@@ -166,6 +172,8 @@ export interface PageTranslationOutcome {
   propertiesApplied: number;
   /** #1819 — fields kept as the page's own versions (not translated). */
   ownVersionsKept: number;
+  /** #1821 review — fields set on the page while the translation ran: kept as its own. */
+  changedMeanwhile?: string[];
   seo: TranslatedSeoOutcome;
 }
 
@@ -1023,6 +1031,12 @@ export function parsePageTranslationAnswer(
   }
 }
 
+/** Whether `text` holds markup (a tag, a comment), as a browser reads it. */
+function holdsMarkup(text: string): boolean {
+  const seg = segmentMarkup(text);
+  return seg.parts.some((p) => p.kind === "raw" && p.source.trim() !== "");
+}
+
 /**
  * #1819 — hold an answer to exactly what was offered and decode it: a
  * slot's fields and the properties must be offered paths (an own version
@@ -1034,6 +1048,16 @@ function decodePageAnswer(
   p: PreparedPageTranslation,
   payload: TranslationResultPayload,
 ): TranslationResultPayload {
+  // #1821 review — a title is plain text, used outside HTML too (a <title>,
+  // a menu, a feed): markup in it is refused, never escaped into entities.
+  for (const key of ["title", "shortTitle"] as const) {
+    const text = payload[key];
+    if (text !== undefined && holdsMarkup(text)) {
+      throw new Error(
+        `${key} "${text}" holds markup; a title is plain text — answer it without tags`,
+      );
+    }
+  }
   const slotIndex = buildSlotIndex(p.sourceSlots);
   const slots = payload.slots.map((entry) => {
     const target = slotIndex.get(entry.slot);
@@ -1223,10 +1247,23 @@ async function sharingOf(
  */
 export async function writePageTranslation(
   deps: TranslationDeps,
-  p: PreparedPageTranslation,
-  payload: TranslationResultPayload,
+  prepared: PreparedPageTranslation,
+  answered: TranslationResultPayload,
 ): Promise<PageTranslationOutcome> {
   const { q, cms } = deps;
+  // #1821 review — compare-and-set: the model call takes time, and the
+  // language page may be written meanwhile (an own value set by an editor
+  // or the AI). It is read again now: a field that no longer holds what the
+  // prepare step read is someone's own and is not written, and every other
+  // field is merged over the page as it is now, so nothing written
+  // meanwhile reverts.
+  const fresh = await variantNow(deps, prepared);
+  const { payload, changedMeanwhile } = withoutChangedMeanwhile(prepared, answered, fresh);
+  const p: PreparedPageTranslation = {
+    ...prepared,
+    variantBases: fresh.bases,
+    variantProperties: fresh.properties,
+  };
   const slotIndex = buildSlotIndex(p.sourceSlots);
   const variantOf = variantSlotsBySource(p.alignment);
   const changes = payload.slots.flatMap((entry): SlotChange[] => {
@@ -1368,8 +1405,90 @@ export async function writePageTranslation(
     slotsApplied,
     titleApplied,
     propertiesApplied,
-    ownVersionsKept: p.ownFields.size,
+    ownVersionsKept: p.ownFields.size + changedMeanwhile.length,
+    ...(changedMeanwhile.length > 0 ? { changedMeanwhile } : {}),
     seo,
+  };
+}
+
+/** The language page as it is now: its content by slot key, and its properties. */
+async function variantNow(
+  deps: TranslationDeps,
+  p: PreparedPageTranslation,
+): Promise<{
+  readonly values: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+  readonly bases: Map<string, SlotBase>;
+  readonly properties: Readonly<Record<string, unknown>>;
+  readonly title: string;
+  readonly shortTitle: string;
+}> {
+  const slots = await loadPageSlots(deps, p.variantPageId, await loadListTypes(deps));
+  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", {
+    pageIds: [p.variantPageId],
+  });
+  const page = listed.pages.find((x) => x.id === p.variantPageId);
+  return {
+    values: new Map(slots.slots.map((s) => [slotKeyOf(s), s.values])),
+    bases: slots.bases,
+    properties: { ...(page?.properties ?? {}) },
+    title: page?.title ?? p.variantTitle,
+    shortTitle: page?.shortTitle ?? p.variantShortTitle,
+  };
+}
+
+/**
+ * #1821 review — `payload` without the fields the language page changed
+ * since the prepare step read it (compared by digest), and their ledger
+ * refs: those are own versions now.
+ */
+function withoutChangedMeanwhile(
+  p: PreparedPageTranslation,
+  payload: TranslationResultPayload,
+  fresh: Awaited<ReturnType<typeof variantNow>>,
+): { payload: TranslationResultPayload; changedMeanwhile: string[] } {
+  const changed: string[] = [];
+  const slotIndex = buildSlotIndex(p.sourceSlots);
+  const variantOf = variantSlotsBySource(p.alignment);
+  const slots = payload.slots.map((entry) => {
+    const target = slotIndex.get(entry.slot);
+    const variant = target ? variantOf.get(slotKeyOf(target)) : undefined;
+    if (!variant) return entry;
+    const now = fresh.values.get(slotKeyOf(variant)) ?? {};
+    const values: Record<string, string> = {};
+    for (const [path, value] of Object.entries(entry.values)) {
+      if (valueDigest(now[path]) !== valueDigest(variant.values[path])) {
+        changed.push(contentRef(slotKeyOf(variant), path));
+        continue;
+      }
+      values[path] = value;
+    }
+    return { slot: entry.slot, values };
+  });
+  const properties: Record<string, string> = {};
+  for (const [name, value] of Object.entries(payload.properties ?? {})) {
+    if (valueDigest(fresh.properties[name]) !== valueDigest(p.variantProperties[name])) {
+      changed.push(propRef(name));
+      continue;
+    }
+    properties[name] = value;
+  }
+  // A title set meanwhile stands too.
+  const { title, shortTitle, ...rest } = payload;
+  if (title !== undefined && fresh.title !== p.variantTitle) changed.push("title");
+  if (shortTitle !== undefined && fresh.shortTitle !== p.variantShortTitle) {
+    changed.push("shortTitle");
+  }
+  return {
+    payload: {
+      ...rest,
+      ...(title !== undefined && fresh.title === p.variantTitle ? { title } : {}),
+      ...(shortTitle !== undefined && fresh.shortTitle === p.variantShortTitle
+        ? { shortTitle }
+        : {}),
+      slots,
+      ...(payload.properties !== undefined ? { properties } : {}),
+    },
+    changedMeanwhile: changed,
   };
 }
 

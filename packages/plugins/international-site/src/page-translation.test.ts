@@ -243,6 +243,8 @@ describe("writePageTranslation", () => {
    */
   function deps(
     opts: {
+      /** #1821 review — what the write's re-read finds (the prepared variant by default). */
+      current?: ReturnType<typeof placements>;
       relisted?: ReturnType<typeof placements>;
       renderedOn?: Record<string, string[]>;
       languages?: Record<string, string>;
@@ -252,6 +254,7 @@ describe("writePageTranslation", () => {
     const calls: [string, unknown][] = [];
     const statuses: unknown[] = [];
     const ledger: { key: unknown; values: unknown }[] = [];
+    let listed = 0;
     return {
       calls,
       statuses,
@@ -274,7 +277,19 @@ describe("writePageTranslation", () => {
         }) as unknown as PluginAdminQuery,
         cms: {
           call: async <O>(op: string, input: unknown): Promise<O> => {
-            calls.push([op, input]);
+            // #1821 review — the compare-and-set re-read before the write is
+            // not recorded: the tests below count what the write does.
+            const reRead =
+              listed === 0 &&
+              (op === "page_module_content.list_for_page" || op === "list_types.list");
+            if (!reRead && op !== "pages.list") calls.push([op, input]);
+            if (reRead && op === "page_module_content.list_for_page") {
+              listed += 1;
+              return {
+                placements: opts.current ?? placements({ nestedTitle: "Karte" }),
+              } as O;
+            }
+            if (op === "pages.list") return { pages: [] } as O;
             if (op === "content_instances.rendered_on_many") {
               return {
                 instances: (input as { ids: string[] }).ids.map((id) => ({
@@ -488,7 +503,7 @@ describe("writePageTranslation", () => {
       variantBases: slots.bases,
       alignment: alignSlots(slots.slots, slots.slots),
     };
-    const d = deps();
+    const d = deps({ current: big });
     await writePageTranslation(d.deps, p, {
       slots: ids(p)
         .slice(3)
@@ -496,6 +511,42 @@ describe("writePageTranslation", () => {
     });
     const reads = d.calls.filter(([op]) => op === "content_instances.rendered_on_many");
     expect(reads.map(([, input]) => (input as { ids: string[] }).ids.length)).toEqual([1000, 2]);
+  });
+
+  it("#1821 review — a field set on the page while the model ran is kept, and nothing written meanwhile reverts", async () => {
+    const p = prepared();
+    const [form] = ids(p);
+    // The language page as the write finds it: an editor set the heading
+    // (an own version) after the prepare step read it.
+    const current = placements({ nestedTitle: "Karte" }).map((pl) =>
+      pl.position === 0 ? { ...pl, values: { heading: "Eigene Überschrift" } } : pl,
+    );
+    const d = deps({ current });
+    const out = await writePageTranslation(d.deps, p, {
+      slots: [
+        {
+          slot: form as string,
+          values: { heading: "Try it now", submit_label: "Request a demo" },
+        },
+      ],
+    });
+    expect(out.changedMeanwhile).toEqual(["content:main|0:heading"]);
+    expect(writes(d)).toEqual([
+      [
+        "page_module_content.set",
+        {
+          pageId: "page-en",
+          blockName: "main",
+          position: 0,
+          contentValues: { heading: "Eigene Überschrift", submit_label: "Request a demo" },
+          alsoChangesPages: [],
+        },
+      ],
+    ]);
+    // The ledger records only what was written: the heading reads as own.
+    expect(d.ledger.map((l) => (l.key as { field: string }).field)).not.toContain(
+      "content:main|0:heading",
+    );
   });
 
   it("#1453 — an answer that repeats the current text writes and asks nothing", async () => {
@@ -534,7 +585,7 @@ describe("writePageTranslation", () => {
     };
     expect(p.alignment.every((a) => a.kind === "aligned")).toBe(true);
     const [formSlot, , , card] = ids(p);
-    const d = deps();
+    const d = deps({ current: variantPlacements });
     await writePageTranslation(d.deps, p, {
       slots: [
         { slot: formSlot as string, values: { submit_label: "Request a demo" } },

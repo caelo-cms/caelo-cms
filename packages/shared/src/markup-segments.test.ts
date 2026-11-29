@@ -112,7 +112,7 @@ describe("segmentMarkup", () => {
       t2: "a < b <script>alert(1)</script> & 'c'",
     });
     expect(out).toBe(
-      '<p title="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">a &lt; b &lt;script&gt;alert(1)&lt;/script&gt; &amp; &#39;c&#39;</p>',
+      "<p title=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\">a &lt; b &lt;script>alert(1)&lt;/script> &amp; 'c'</p>",
     );
     expect(segmentMarkup(out).segments.map((x) => x.text)).toEqual([
       '"><script>alert(1)</script>',
@@ -205,6 +205,23 @@ describe("#1821 review — text is what the browser's tree holds as text", () =>
     const out = rebuildMarkup(seg, Object.fromEntries(seg.segments.map((x) => [x.id, "QQMARKQQ"])));
     expect(markerInCode(out)).toBe(false);
     expect(seg.segments.map((x) => x.text).join(" ")).not.toMatch(/y = 2|var x/);
+  });
+
+  it.each([
+    ["a style in a select", "<select><style>body{background:red}</style></select>"],
+    ["an SVG style in a select", "<select><svg><style>body{background:red}</style></svg></select>"],
+    [
+      "raw-text elements in a select",
+      "<select><noscript>ns</noscript><xmp>x</xmp><iframe>i</iframe><plaintext>p</select>",
+    ],
+    [
+      "a button's style in a select",
+      "<select><option>o1</option><button>b<style>x{}</style></button></select>",
+    ],
+  ])("%s: text Chromium may read as CSS is no segment (#1821 review, round 2)", (_what, html) => {
+    const texts = segmentMarkup(html).segments.map((x) => x.text);
+    expect(texts.join(" ")).not.toMatch(/background|x\{\}|ns|^x$/);
+    expect(texts.filter((t) => t !== "o1")).toEqual([]);
   });
 
   it("a CDATA section inside SVG text is copied, never a segment", () => {

@@ -119,21 +119,22 @@ describe("#1821 review — a core field's plain text can never become markup", (
     ]);
   });
 
-  it("an answer with markup is written as text", () => {
+  it("an answer with markup is written as text, quotes left as they are", () => {
     const out = decodeAnswers(
       segmented,
       {
         note: "Note <img src=x onerror=alert(1)>",
         "teaser#t1": "Click",
         "teaser#t2": "<script>here</script>",
-        fine: "Terms & privacy",
+        fine: 'Terms & "privacy" it\'s',
       },
       "slot s0",
     );
     expect(out).toEqual({
-      note: "Note &lt;img src=x onerror=alert(1)&gt;",
-      teaser: "Click <b>&lt;script&gt;here&lt;/script&gt;</b>",
-      fine: "Terms &amp; privacy",
+      // Only `<` and `&` start markup in text: the rest stays as written.
+      note: "Note &lt;img src=x onerror=alert(1)>",
+      teaser: "Click <b>&lt;script>here&lt;/script></b>",
+      fine: 'Terms &amp; "privacy" it\'s',
     });
   });
 
@@ -169,6 +170,60 @@ const de = {
   is_default: true,
 } as unknown as LocaleRow;
 const en = { ...de, id: "l-en", code: "en", display_name: "English", is_default: false };
+
+/** A prepared page translation over `page`'s slots (no properties, nothing own). */
+function pagePrepared(page: ReturnType<typeof pageSlotsOf>): PreparedPageTranslation {
+  const slotSegments = new Map(
+    page.slots.map((slot) => [
+      slotKeyOf(slot),
+      segmentStrings(
+        Object.entries(slot.values).map(([path, text]) => ({
+          path,
+          text: text as string,
+          kind:
+            page.rich.get(slotKeyOf(slot))?.has(path) === true
+              ? ("rich" as const)
+              : ("core-text" as const),
+        })),
+      ),
+    ]),
+  );
+  return {
+    variantPageId: "page-en",
+    variantRowId: "v-en",
+    sourceLocale: de,
+    targetLocale: en,
+    mode: "full",
+    prompt: { system: "", user: "" },
+    sourceTitle: "Start",
+    variantTitle: "Start",
+    sourceShortTitle: "Start",
+    variantShortTitle: "Start",
+    sourceMetaDescription: "",
+    variantMetaDescription: "",
+    sourceHeadTexts: NO_HEAD_TEXTS,
+    variantHeadTexts: NO_HEAD_TEXTS,
+    sourceSlots: page.slots,
+    variantSlots: page.slots,
+    sourceBases: page.bases,
+    variantBases: page.bases,
+    alignment: alignSlots(page.slots, page.slots),
+    glossary: [],
+    styleGuide: null,
+    offeredSlots: page.slots.map((slot) => ({
+      ...slot,
+      values: Object.fromEntries(
+        (slotSegments.get(slotKeyOf(slot))?.offered ?? []).map((o) => [o.path, o.text]),
+      ),
+    })),
+    slotSegments,
+    sourceProperties: {},
+    variantProperties: {},
+    propertySegments: segmentStrings([]),
+    ownFields: new Set(),
+    resumedFields: new Set(),
+  };
+}
 
 describe("a page translation answer is held to its segments", () => {
   const listTypes = new Map<string, ListTypeDef>();
@@ -263,6 +318,39 @@ describe("a page translation answer is held to its segments", () => {
     ).toThrow(/graphic#t3/);
     expect(() => parsePageTranslationAnswer(answer({ graphic: ICON }), prepared, "retry")).toThrow(
       /"graphic", which was not offered/,
+    );
+  });
+});
+
+describe("#1821 review — a translated title is plain text", () => {
+  it("refuses markup in the title or short title, never escapes it into entities", () => {
+    const placement = {
+      blockName: "main",
+      position: 0,
+      moduleSlug: "hero",
+      contentInstanceId: "ci-hero",
+      values: { title: "Willkommen" },
+      fields: [{ name: "title", kind: "text" }],
+      nested: [],
+    };
+    const page = pageSlotsOf([placement], new Map());
+    const prepared = {
+      ...pagePrepared(page),
+    };
+    const id = [...buildSlotIndex(prepared.sourceSlots).keys()][0] as string;
+    const answer = (title: string, shortTitle = "Home") => ({
+      title,
+      shortTitle,
+      slots: [{ slot: id, values: [{ field: "title", value: "Welcome" }] }],
+    });
+    expect(() =>
+      parsePageTranslationAnswer(answer("Home <img src=x onerror=alert(1)>"), prepared, "r"),
+    ).toThrow(/title .* holds markup/);
+    expect(() => parsePageTranslationAnswer(answer("Home", "<b>Start</b>"), prepared, "r")).toThrow(
+      /shortTitle .* holds markup/,
+    );
+    expect(parsePageTranslationAnswer(answer("Tom & Jerry < 3"), prepared, "r").title).toBe(
+      "Tom & Jerry < 3",
     );
   });
 });

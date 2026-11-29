@@ -24,9 +24,12 @@
  * tree builder ignores or a CDATA section can never make script source
  * look like text (#1821 review). A Text node is a segment only when its
  * source bytes read back as exactly its text (a node the tree builder
- * merged across markup, or one with dropped characters, is none), and an
+ * merged across markup, or one with dropped characters, is none), an
  * attribute only when the element is in the tree and its written value
- * reads back as its value.
+ * reads back as its value, and either only where the token reading agrees
+ * it is no raw text: parse5 drops a `<style>` inside a `<select>` and keeps
+ * its CSS as text, Chromium's customizable select keeps the element (round
+ * 2 of the #1821 review), so text right in a `<select>` is none either.
  *
  * Everything that is not a segment is copied byte for byte: tags, the
  * other attributes, SVG geometry, comments, character references outside
@@ -257,6 +260,9 @@ function findSegments(html: string): Found[] {
         continue;
       }
       if (parent.namespaceURI === H.NS.HTML) {
+        // Text right in a <select> is what a tree builder leaves of
+        // elements it dropped there (#1821 review); an option's is text.
+        if (parent.tagName === "select") continue;
         textOf(node as DefaultTreeAdapterTypes.TextNode, path);
       } else if (
         parent.namespaceURI === H.NS.SVG &&
@@ -280,15 +286,46 @@ function findSegments(html: string): Found[] {
       stack.push({ node: child, path: childPath, inMath: math });
     }
   }
-  // Source order; a place that would overlap an earlier one is dropped.
+  // Source order; a place that would overlap an earlier one is dropped,
+  // and so is one the token reading puts in raw text (#1821 review: parse5
+  // drops a `<style>` inside a `<select>` and keeps its CSS as text, while
+  // Chromium's customizable select keeps the style element) — a text is a
+  // text only where both readings agree.
+  const raw = rawTextRanges(html);
   found.sort((a, b) => a.start - b.start);
   const out: Found[] = [];
   for (const f of found) {
     const last = out[out.length - 1];
     if (last && f.start < last.end) continue;
+    if (raw.some(([from, to]) => f.start < to && from < f.end)) continue;
     out.push(f);
   }
   return out;
+}
+
+/** Elements whose content the tokenizer reads as raw text (never markup, never a reader's text). */
+const RAW_TEXT_ELEMENTS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+  "plaintext",
+]);
+
+/** The source ranges `[from, to)` the token reading holds as raw-text element content. */
+function rawTextRanges(html: string): [number, number][] {
+  const tokens = htmlTokens(html, { textElements: true });
+  const ranges: [number, number][] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t?.kind !== "start" || !RAW_TEXT_ELEMENTS.has(t.name) || t.selfClosing) continue;
+    const next = tokens.slice(i + 1).find((x) => x.kind !== "text");
+    ranges.push([t.end, next && "start" in next ? next.start : html.length]);
+  }
+  return ranges;
 }
 
 /**
@@ -356,7 +393,10 @@ function escapedFor(part: Extract<SegmentedPart, { kind: "segment" }>, text: str
   if (text === part.text) return part.source;
   const t = text.trim();
   if (t === part.text.trim()) return part.source;
-  if (part.place === "text" || part.place.quote !== "") return escapePluginText(t);
+  // In element content only `&` and `<` start markup: the stored value
+  // stays as written otherwise (#1821 review: no `&#39;` in a page's text).
+  if (part.place === "text") return t.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+  if (part.place.quote !== "") return escapePluginText(t);
   return escapeUnquotedPluginText(t);
 }
 
@@ -392,9 +432,10 @@ function placesOf(seg: SegmentedMarkup): string {
  * Whether `html` holds markup that runs or styles anything: a `<script>`
  * or `<style>` (any namespace), or an `on*` attribute — read by its
  * tokens, so a tag a tree builder would drop counts too. A core value with
- * such markup is never a frame for a plugin's text ({@link onSourceMarkup}).
+ * such markup is never a frame for a plugin's text ({@link onSourceMarkup}),
+ * and a translation leaves it untouched (the plugin offers none of it).
  */
-function carriesActiveMarkup(html: string): boolean {
+export function carriesActiveMarkup(html: string): boolean {
   for (const t of htmlTokens(html, { textElements: true })) {
     if (t.kind !== "start") continue;
     if (t.name === "script" || t.name === "style") return true;

@@ -1887,7 +1887,7 @@ export default definePlugin<PluginContextTier1>({
         // #1819 — page property translations from before they became the
         // pages' own fields: shown nowhere until moved.
         ...(await (async () => {
-          const pending = await pendingPropertyMoves(q);
+          const pending = await pendingPropertyMoves({ q, cms });
           return pending === 0
             ? {}
             : {
@@ -2842,7 +2842,7 @@ export default definePlugin<PluginContextTier1>({
     {
       name: "translate_all_stale",
       description:
-        "Re-translate EVERY variant marked needs_update (source pages changed after translation) in one call. Prefer this over repeated translate_variant calls when intl_status shows stale counts > 1. " +
+        "Re-translate EVERY variant marked needs_update (source pages changed after translation) in one call, after moving page property translations still stored from an earlier release into their pages. Prefer this over repeated translate_variant calls when intl_status shows stale counts > 1. " +
         "If the plugin's 24h AI budget runs out mid-pass, the result carries paused=true + remaining — tell the operator instead of retrying; if they want the cap raised, propose_set_plugin_ai_cost_cap with the amount they name." +
         MCP_TRANSLATE_ALL,
       operationName: "translate_all_stale",
