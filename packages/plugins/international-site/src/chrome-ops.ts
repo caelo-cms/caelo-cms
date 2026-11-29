@@ -39,6 +39,7 @@ import {
   writeListTranslations,
 } from "./list-translation-ops.js";
 import { translationGlossary } from "./neutral-terms.js";
+import { decodeAnswers, type SegmentedStrings, segmentStrings } from "./segment-strings.js";
 import { basisOf } from "./stable-json.js";
 import { listAll } from "./store-reads.js";
 import {
@@ -554,6 +555,11 @@ export interface PreparedChromeTranslation {
   readonly offeredLists: readonly (ChromeTranslationTarget & { units: readonly SourceUnit[] })[];
   /** The list state the list targets were picked from (null when none were asked for). */
   readonly listState: ListTranslationState | null;
+  /**
+   * #1819 — per offered target id, its strings as segmented for the
+   * translator: an answer's segments become the rich texts again here.
+   */
+  readonly segments: ReadonlyMap<string, SegmentedStrings>;
   readonly variants: readonly ChromeVariantRow[];
   readonly glossary: readonly GlossaryEntry[];
   readonly styleGuide: string | null;
@@ -593,9 +599,18 @@ export async function prepareChromeTranslation(
 
   const counts = { upToDate: 0, skippedIndependent: 0, nothingToTranslate: 0 };
   const offered: (ChromeTranslationTarget & { target: ChromeTarget })[] = [];
+  const segments = new Map<string, SegmentedStrings>();
   for (const t of targets) {
     if (args.targetKeys && !args.targetKeys.includes(t.key)) continue;
-    const strings = translatableStrings(t.fields, t.values, chromeListContext(deps, t.kind));
+    // #1819 — rich texts go to the translator as their texts only.
+    const segmented = segmentStrings(
+      translatableStrings(t.fields, t.values, chromeListContext(deps, t.kind)).map((s) => ({
+        path: s.path,
+        text: s.text,
+        richtext: s.richtext === true,
+      })),
+    );
+    const strings = segmented.offered;
     if (strings.length === 0) {
       counts.nothingToTranslate += 1;
       continue;
@@ -609,17 +624,30 @@ export async function prepareChromeTranslation(
       counts.upToDate += 1;
       continue;
     }
-    offered.push({ id: `c${offered.length}`, label: t.label, strings, target: t });
+    const id = `c${offered.length}`;
+    segments.set(id, segmented);
+    offered.push({ id, label: t.label, strings, target: t });
   }
   const listState = args.targetKeys ? null : await loadListTranslationState(deps);
-  const offeredLists = (listState ? listWorkTargets(listState, locale.code) : []).map((t, i) => ({
-    id: `c${offered.length + i}`,
-    label: t.label,
-    strings: t.units.map((u) => ({ path: u.address, text: u.text })),
-    units: t.units,
-    faithful: t.units.some((u) => u.faithful),
-    links: t.units.some((u) => u.link !== undefined),
-  }));
+  const offeredLists = (listState ? listWorkTargets(listState, locale.code) : []).map((t, i) => {
+    const id = `c${offered.length + i}`;
+    const segmented = segmentStrings(
+      t.units.map((u) => ({
+        path: u.address,
+        text: u.text,
+        richtext: u.field.type === "richtext" && u.link === undefined && u.term === undefined,
+      })),
+    );
+    segments.set(id, segmented);
+    return {
+      id,
+      label: t.label,
+      strings: segmented.offered,
+      units: t.units,
+      faithful: t.units.some((u) => u.faithful),
+      links: t.units.some((u) => u.link !== undefined),
+    };
+  });
   const base = {
     locale,
     sourceLocale: source,
@@ -627,6 +655,7 @@ export async function prepareChromeTranslation(
     offered,
     offeredLists,
     listState,
+    segments,
     variants,
   };
   if (offered.length === 0 && offeredLists.length === 0) {
@@ -716,11 +745,31 @@ export function parseChromeTranslationAnswer(
     );
   }
   validateChromeTranslation(payload, [...p.offered, ...p.offeredLists]);
-  const listAnswers = chromeListAnswers(p, payload);
+  // #1819 — the answered segments become the rich texts again, on the
+  // source's markup; a segment missing, unknown or empty refuses the answer.
+  let decoded: ChromeTranslationPayload;
+  try {
+    decoded = {
+      targets: payload.targets.map((t) => {
+        const segmented = p.segments.get(t.target);
+        return {
+          target: t.target,
+          strings: segmented
+            ? decodeAnswers(segmented, t.strings, `target ${t.target}`)
+            : { ...t.strings },
+        };
+      }),
+    };
+  } catch (e) {
+    throw new Error(
+      `chrome translation response did not match the contract: ${(e as Error).message}. ${retryHint}`,
+    );
+  }
+  const listAnswers = chromeListAnswers(p, decoded);
   if (listAnswers.size > 0 && p.listState) {
     checkListTranslations(p.listState, p.locale, listAnswers);
   }
-  return payload;
+  return decoded;
 }
 
 /**

@@ -29,6 +29,13 @@
       "import": "./dist/lists/model.js",
       "default": "./dist/lists/model.js"
     },
+    "./markup-segments": {
+      "types": "./dist/markup-segments.d.ts",
+      "bun": "./src/markup-segments.ts",
+      "development": "./src/markup-segments.ts",
+      "import": "./dist/markup-segments.js",
+      "default": "./dist/markup-segments.js"
+    },
     "./embedding-models": {
       "types": "./dist/embedding-models.d.ts",
       "bun": "./src/embedding-models.ts",

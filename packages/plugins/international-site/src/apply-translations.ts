@@ -73,6 +73,7 @@ const pageItem = z
     kind: z.literal("page"),
     variantPageId: z.string().uuid(),
     mode: z.enum(["full", "update"]),
+    resumeAutomatic: z.array(z.string().min(1).max(500)).max(200).optional(),
     basis,
     result: answer,
   })
@@ -88,8 +89,8 @@ const chromeItem = z
 
 /**
  * Epic #1107 — translations of list texts given directly by value
- * address (`list/<listId>/item/<itemId>/<field>`, `instance/…`,
- * `page/<pageId>/props/<field>`): the operator dictates a wording
+ * address (`list/<listId>/item/<itemId>/<field>`, `instance/…`): the
+ * operator dictates a wording
  * ("the German menu says 'Preise'"), or an agent answers by address
  * without a work item. Each address must be a current list text of that
  * language (intl_status.lists / translate_chrome name them).
@@ -141,6 +142,11 @@ export const applyTranslationsInputJsonSchema = {
               kind: { type: "string", const: "page" },
               variantPageId: { type: "string", format: "uuid" },
               mode: { type: "string", enum: ["full", "update"] },
+              resumeAutomatic: {
+                type: "array",
+                items: { type: "string" },
+                description: "Copied from the work item when it has it.",
+              },
               basis: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
               result: {
                 anyOf: [{ type: "string", minLength: 1 }, { type: "object" }],
@@ -170,7 +176,7 @@ export const applyTranslationsInputJsonSchema = {
                     address: {
                       type: "string",
                       description:
-                        "Value address, e.g. list/<listId>/item/<itemId>/label or page/<pageId>/props/<field>.",
+                        "Value address, e.g. list/<listId>/item/<itemId>/label or instance/<ciId>/<field>/item/<itemId>/<itemField>.",
                     },
                     value: { type: "string", maxLength: 20000 },
                   },
@@ -210,7 +216,17 @@ export function pageWorkItem(p: PreparedPageTranslation, itemBasis: string): AiW
     apply: {
       tool: APPLY_TRANSLATIONS_TOOL,
       args: {
-        items: [{ kind: "page", variantPageId: p.variantPageId, mode: p.mode, basis: itemBasis }],
+        items: [
+          {
+            kind: "page",
+            variantPageId: p.variantPageId,
+            mode: p.mode,
+            // #1819 — the fields handed back to the translator, so the
+            // answer is checked against the same offer.
+            ...(p.resumedFields.size > 0 ? { resumeAutomatic: [...p.resumedFields].sort() } : {}),
+            basis: itemBasis,
+          },
+        ],
       },
       resultArg: RESULT_ARG,
     },
@@ -303,6 +319,7 @@ async function readyItem(deps: ChromeDeps, item: ApplyItem): Promise<ReadyItem> 
     const prepared = await preparePageTranslation(deps, {
       variantPageId: item.variantPageId,
       mode: item.mode,
+      ...(item.resumeAutomatic ? { resumeAutomatic: item.resumeAutomatic } : {}),
     });
     if ((await pageTranslationBasis(prepared)) !== item.basis) {
       throw new Error(`the page changed since the work item was issued — ${freshItemStep(item)}`);

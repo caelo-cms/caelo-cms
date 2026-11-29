@@ -167,6 +167,21 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
     "page_prop_translations",
     { locale_code: "de", page_id: U, field: "title" },
   ],
+  // #1819 — the one-time move and the checks that name it.
+  ["international-site", "adminSchema", "page_prop_translations", { page_id: U }],
+  [
+    "international-site",
+    "adminSchema",
+    "page_prop_translations",
+    { status: "translated", orderBy: "id", orderDir: "asc" },
+  ],
+  // #1819 — the ledger of what the translation wrote into a language page.
+  [
+    "international-site",
+    "adminSchema",
+    "translated_fields",
+    { page_id: U, orderBy: "id", orderDir: "asc" },
+  ],
   [
     "international-site",
     "adminSchema",

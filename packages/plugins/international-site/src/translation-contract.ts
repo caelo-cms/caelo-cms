@@ -30,6 +30,7 @@
  */
 
 import { z } from "@caelo-cms/plugin-sdk";
+import { SEGMENTS_RULE } from "./segment-strings.js";
 import type { ContentSlot, SlotAlignment, TranslationResultPayload } from "./translation.js";
 
 /**
@@ -118,6 +119,11 @@ export interface TranslationContract {
   readonly metaDescription: "absent" | "required" | "nullable";
   /** #1752 — the same rule for each of the page's own head texts. */
   readonly headTexts: Readonly<Record<HeadTextKey, TextRule>>;
+  /**
+   * #1819 — the page property paths offered (a rich text's as its
+   * segments, `<name>#t1`); none = the key does not exist.
+   */
+  readonly propertyPaths: readonly string[];
 }
 
 /** Derive the contract from what the source and the variant have. */
@@ -130,6 +136,8 @@ export function translationContractOf(input: {
   /** #1752 — the source's and the variant's own head texts (none when omitted). */
   sourceHeadTexts?: HeadTexts;
   variantHeadTexts?: HeadTexts;
+  /** #1819 — the offered page property paths (none when omitted). */
+  propertyPaths?: readonly string[];
 }): TranslationContract {
   const alignedKeys = new Set(input.alignment.filter((a) => a.kind === "aligned").map(slotKeyOf));
   const slotIds = input.sourceSlots.flatMap((s, i) =>
@@ -156,7 +164,31 @@ export function translationContractOf(input: {
     ogTitle: textRule(input.mode, source.ogTitle, variant.ogTitle),
     ogDescription: textRule(input.mode, source.ogDescription, variant.ogDescription),
   };
-  return { mode: input.mode, slotIds, fieldNames, metaDescription, headTexts };
+  return {
+    mode: input.mode,
+    slotIds,
+    fieldNames,
+    metaDescription,
+    headTexts,
+    propertyPaths: input.propertyPaths ?? [],
+  };
+}
+
+/** #1819 — the field/value pair list a properties answer uses (like a slot's values). */
+function pairsSchema(names: readonly string[], description: string): Record<string, unknown> {
+  return {
+    type: "array",
+    description,
+    items: {
+      type: "object",
+      additionalProperties: false,
+      required: ["field", "value"],
+      properties: {
+        field: stringEnum(names),
+        value: { type: "string", description: "The translated text (plain text)." },
+      },
+    },
+  };
 }
 
 /** A string schema restricted to `values` (unrestricted when there are none). */
@@ -225,6 +257,15 @@ export function translationJsonSchema(c: TranslationContract): Record<string, un
     },
   };
   const required = ["title", "shortTitle", "slots"];
+  if (c.propertyPaths.length > 0) {
+    properties.properties = pairsSchema(
+      c.propertyPaths,
+      c.mode === "full"
+        ? "Every page property path listed under Page properties, each once."
+        : "Only the page property paths you re-translated (a rich text's segments all together).",
+    );
+    required.push("properties");
+  }
   if (c.metaDescription === "required") {
     properties.metaDescription = meta;
     required.push("metaDescription");
@@ -283,6 +324,11 @@ export function translationAnswerSchema(c: TranslationContract) {
   return z
     .object({
       ...base,
+      ...(c.propertyPaths.length > 0
+        ? {
+            properties: z.array(z.object({ field: z.string().min(1), value: z.string() }).strict()),
+          }
+        : {}),
       ...(c.metaDescription === "absent"
         ? {}
         : { metaDescription: c.metaDescription === "required" ? meta : meta.nullable() }),
@@ -317,6 +363,17 @@ export function toTranslationPayload(answer: TranslationAnswer): TranslationResu
     return typeof v === "string" ? v : null;
   };
   const metaDescription = text("metaDescription");
+  const pairs = (answer as { properties?: { field: string; value: string }[] }).properties;
+  let properties: Record<string, string> | undefined;
+  if (pairs !== undefined) {
+    properties = {};
+    for (const { field, value } of pairs) {
+      if (Object.hasOwn(properties, field)) {
+        throw new Error(`properties name "${field}" twice — refusing to guess`);
+      }
+      properties[field] = value;
+    }
+  }
   const head: Partial<Record<HeadTextKey, string>> = {};
   for (const key of HEAD_TEXT_KEYS) {
     const v = text(key);
@@ -328,6 +385,7 @@ export function toTranslationPayload(answer: TranslationAnswer): TranslationResu
     ...(metaDescription !== null ? { metaDescription } : {}),
     ...head,
     slots,
+    ...(properties !== undefined ? { properties } : {}),
   };
 }
 
@@ -350,9 +408,13 @@ export function translationContractText(c: TranslationContract): string {
       ? `, "${key}": "<translated ${HEAD_TEXT_LABEL[key]}, at most ${HEAD_TEXT_MAX[key]} characters>"`
       : `, "${key}": "<re-translated ${HEAD_TEXT_LABEL[key]}>" or null when the existing one still fits`;
   }).join("");
+  const props =
+    c.propertyPaths.length > 0
+      ? `, "properties": [{"field": "<a path from Page properties>", "value": "<translated text>"}, ...]`
+      : "";
   return (
-    `Respond with ONE JSON object: {${title}${meta}${head}, "slots": [{"slot": "<the slot id from the heading, copied EXACTLY — e.g. s0>", "values": [{"field": "<field name from the slot>", "value": "<translated string>"}, ...]}, ...]}. ` +
+    `Respond with ONE JSON object: {${title}${meta}${head}, "slots": [{"slot": "<the slot id from the heading, copied EXACTLY — e.g. s0>", "values": [{"field": "<field name from the slot>", "value": "<translated string>"}, ...]}, ...]${props}}. ` +
     'Never invent a slot id and never substitute the module slug or block name for it — copy the "### Slot <id>" token verbatim. ' +
-    "Include ONLY string fields you translated, each once; preserve every HTML tag, attribute, class, id, href, and inline style inside field values verbatim — only human-readable text is translated. Numbers, code samples, and untranslatable proper nouns stay as-is."
+    `Include ONLY string fields you translated, each once; the segments of one rich text (<field>#t1, <field>#t2, …) are answered all together. ${SEGMENTS_RULE} Numbers, code samples, and untranslatable proper nouns stay as-is.`
   );
 }

@@ -119,6 +119,20 @@ function world() {
     compareAndSwap: async () => {
       throw new Error("not used");
     },
+    // #1819 — the ledger of what a translation wrote (one row per key).
+    upsert: async (
+      table: string,
+      key: Record<string, unknown>,
+      values: Record<string, unknown>,
+    ) => {
+      const rows = tables[table] ?? [];
+      tables[table] = rows;
+      const row = rows.find((r) => Object.entries(key).every(([k, v]) => r[k] === v));
+      if (row) Object.assign(row, values);
+      else rows.push({ ...key, ...values, id: `row-${nextId++}` });
+      writes.push(["upsert", table, key, values]);
+      return { created: row === undefined };
+    },
   });
 
   const cms = {
@@ -360,7 +374,14 @@ describe("delegated translate_variant", () => {
       { variantPageId: DE },
     );
     expect(install.aiCalls()).toBe(1);
-    expect(direct).toEqual({ mode: "full", slotsApplied: 1, titleApplied: true, seo: "filled" });
+    expect(direct).toEqual({
+      mode: "full",
+      slotsApplied: 1,
+      titleApplied: true,
+      propertiesApplied: 0,
+      ownVersionsKept: 0,
+      seo: "filled",
+    });
     expect(delegated.writes).toEqual(install.writes);
     expect(delegated.tables.page_variants?.find((v) => v.id === "v-de")?.translation_status).toBe(
       "up_to_date",

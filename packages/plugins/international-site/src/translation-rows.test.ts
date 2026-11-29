@@ -12,7 +12,6 @@ import { describe, expect, it } from "bun:test";
 import { indexCheckedQuery } from "@caelo-cms/plugin-sdk";
 import { type ChromeDeps, loadChromeVariants, refreshChromeStaleness } from "./chrome-ops.js";
 import plugin from "./index.js";
-import { translationIndexOf } from "./list-translation-ops.js";
 import {
   onePerChromeTarget,
   onePerHiddenEntry,
@@ -52,11 +51,7 @@ describe("#1659 — one stored translation per key", () => {
       [translated, placeholder],
       [placeholder, translated],
     ]) {
-      const { index } = translationIndexOf({ values: [], terms: [], props: rows, visibility: [] });
-      expect(index.get(`en|page/${PAGE}/props/grafik_svg`)).toEqual({
-        value: "Three more domains",
-        hash: "h1",
-      });
+      // #1819 — read only by the one-time move into the pages now.
       const one = onePerPageProp(rows);
       expect(one.rows).toEqual([translated]);
       expect(one.folded).toEqual([placeholder]);

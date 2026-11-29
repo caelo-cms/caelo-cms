@@ -851,9 +851,9 @@ describe("international-site lists — tools", () => {
     expect(bad).toContain("default language");
   });
 
-  it("offers a German version's page properties for translation", async () => {
-    // page_types.list returns each definition's fields on the row itself;
-    // reading `.definition` found no property and offered nothing.
+  it("#1819 — leaves a German version's page properties to the page's own translation", async () => {
+    // A language version's properties are its own fields: translate_variant
+    // writes them into the page (list-resolve-page-props.integration.test.ts).
     const tpl = (await sqlSystem(
       (tx) => tx`SELECT template_id::text AS id FROM pages WHERE id = ${ids.en}::uuid`,
     )) as unknown as { id: string }[];
@@ -880,10 +880,9 @@ describe("international-site lists — tools", () => {
     await sysOp("pages.update", { pageId: ids.de, pageType: `${PFX}-article` });
     await tick();
     await op("translate_chrome", { localeCode: "de" });
-    const props = (await rows("page_prop_translations")).filter(
-      (r) => r.locale_code === "de" && r.page_id === ids.de,
-    );
-    expect(props.map((r) => r.field)).toEqual(["author"]);
+    expect(await rows("page_prop_translations")).toEqual([]);
+    const status = await op<{ lists: { target: string }[] }>("list_translation_status");
+    expect(status.lists.map((l) => l.target)).not.toContain(`page:${ids.de}`);
   });
 
   it("with the plugin not running there are no variants: the stored values render", async () => {

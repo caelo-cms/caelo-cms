@@ -42,6 +42,7 @@ import {
   type HeadEntry,
   isAiDelegated,
   type ListTypeDef,
+  type PageTypeDef,
   type PageUrlStyle,
   type PluginAdminQuery,
   type PluginAi,
@@ -86,15 +87,20 @@ import {
   setListItemVisibility,
 } from "./list-translation-ops.js";
 import { EVERY_LANGUAGE, setNeutralTerms } from "./neutral-terms.js";
+import { movePagePropertyTranslations, pendingPropertyMoves } from "./page-prop-move.js";
 import {
   adoptedAfterSourceMetaFill,
   currentSourceFingerprint,
   loadPageSource,
+  loadPageTypes,
   outcomeNextStep,
   type PageSource,
+  pageFieldStates,
   pageSourceFingerprint,
   pageTranslationBasis,
   preparePageTranslation,
+  propertiesStillCopies,
+  recordCopiedFields,
   SEO_STALE_NEXT_STEP,
   translateVariantPage,
 } from "./page-translation.js";
@@ -286,6 +292,8 @@ function sourceHashesOf(
   deps: Pick<ChromeDeps, "q" | "cms" | "listTypes">,
 ): (groupId: string) => Promise<SourceNow | null> {
   const known = new Map<string, SourceNow | null>();
+  // #1819 — the page types decide which properties are translated: read once per pass.
+  let pageTypes: Promise<Map<string, PageTypeDef>> | undefined;
   return async (groupId) => {
     const hit = known.get(groupId);
     if (hit !== undefined) return hit;
@@ -296,7 +304,10 @@ function sourceHashesOf(
         limit: 1,
       })) as unknown as PageVariantRow[]
     )[0];
-    const content = source ? await loadPageSource(deps, source.page_id, deps.listTypes) : null;
+    pageTypes ??= loadPageTypes(deps);
+    const content = source
+      ? await loadPageSource(deps, source.page_id, deps.listTypes, await pageTypes)
+      : null;
     const now = content ? { hash: await pageSourceFingerprint(content), content } : null;
     known.set(groupId, now);
     return now;
@@ -319,16 +330,26 @@ async function staysUpToDate(
   deps: Pick<ChromeDeps, "q" | "cms">,
   sib: PageVariantRow,
   now: SourceNow,
-  matches: (stored: string | null) => boolean,
+  matches: (stored: string | null, hash: string) => boolean,
 ): Promise<boolean> {
-  if (matches(sib.source_hash)) return true;
+  if (matches(sib.source_hash, now.hash)) return true;
   const adopted = await adoptedAfterSourceMetaFill(deps, {
     storedHash: sib.source_hash,
     source: now.content,
     variantPageId: sib.page_id,
   });
-  if (adopted === null) return false;
-  await deps.q.update("page_variants", sib.id, { source_hash: adopted });
+  if (adopted !== null) {
+    await deps.q.update("page_variants", sib.id, { source_hash: adopted });
+    return true;
+  }
+  // #1819 — page properties joined the page's fingerprint. A variant
+  // translated before carries a fingerprint without them; it stays up to
+  // date unless a property still shows the source's copy.
+  if (Object.keys(now.content.properties ?? {}).length === 0) return false;
+  const withoutProperties = await pageSourceFingerprint({ ...now.content, properties: {} });
+  if (!matches(sib.source_hash, withoutProperties)) return false;
+  if (await propertiesStillCopies(deps, sib.page_id, now.content)) return false;
+  await deps.q.update("page_variants", sib.id, { source_hash: now.hash });
   return true;
 }
 
@@ -461,6 +482,7 @@ async function markSiblingsStale(
 ): Promise<number> {
   const { q } = deps;
   let marked = 0;
+  let pageTypes: Map<string, PageTypeDef> | undefined;
   for (const pageId of sourcePageIds) {
     const rows = (await q.list("page_variants", {
       page_id: pageId,
@@ -477,13 +499,14 @@ async function markSiblingsStale(
     if (siblings.length === 0) continue;
     // A deleted source (a soft delete keeps the linkage) is no basis: its
     // variants stay as they are, and the rest of the batch goes on.
-    const content = await loadPageSource(deps, pageId, deps.listTypes);
+    pageTypes ??= await loadPageTypes(deps);
+    const content = await loadPageSource(deps, pageId, deps.listTypes, pageTypes);
     if (!content) continue;
     const now = { hash: await pageSourceFingerprint(content), content };
     for (const sib of siblings) {
       // A backfilled hash (BACKFILLED_HASH) is no basis for a delivered
       // change: the change may predate the backfill's read.
-      if (await staysUpToDate(deps, sib, now, (stored) => stored === now.hash)) continue;
+      if (await staysUpToDate(deps, sib, now, (stored, hash) => stored === hash)) continue;
       await q.update("page_variants", sib.id, { translation_status: "needs_update" });
       marked += 1;
     }
@@ -1234,6 +1257,8 @@ const translateVariantArgs = z
   .object({
     variantPageId: z.string().min(1),
     mode: z.enum(["auto", "full", "update"]).optional(),
+    // #1819 — own versions handed back to the translator (intl_status refs).
+    resumeAutomatic: z.array(z.string().min(1).max(500)).max(200).optional(),
   })
   .strict();
 
@@ -1308,6 +1333,7 @@ export default definePlugin<PluginContextTier1>({
     "list_item_visibility",
     "term_translations",
     "page_prop_translations",
+    "translated_fields",
   ],
   adminSchema: {
     locales: {
@@ -1407,7 +1433,20 @@ export default definePlugin<PluginContextTier1>({
       orphaned_at: "timestamp_nullable",
       created_at: "timestamp",
     },
-    // Page properties of a language version (source: the group's source page).
+    // #1819 — what the plugin last wrote into a language page's own fields
+    // (module content, page properties): an own version is a value that
+    // differs from it, and is never overwritten (./field-writes.ts).
+    translated_fields: {
+      page_id: "uuid",
+      field: "text",
+      source_hash: "text",
+      written_hash: "text",
+      written_by: "enum:copy,translation,move",
+      created_at: "timestamp",
+    },
+    // Page properties of a language version, as stored before #1819 (they
+    // are the page's own fields since): read only by the one-time move
+    // into the pages (./page-prop-move.ts) and the checks that name it.
     page_prop_translations: {
       locale_code: "string",
       page_id: "uuid",
@@ -1442,6 +1481,7 @@ export default definePlugin<PluginContextTier1>({
       list_item_visibility: [["locale_code", "address"]],
       term_translations: [["locale_code", "list_id", "item_id"], ["list_id"], ["status"]],
       page_prop_translations: [["locale_code", "page_id", "field"], ["page_id"], ["status"]],
+      translated_fields: [["page_id", "field"]],
     },
   },
   requestedCapabilities: [
@@ -1755,7 +1795,11 @@ export default definePlugin<PluginContextTier1>({
      * translation-state matrix in ONE call, so "is this page
      * translated?" never round-trips to the operator.
      */
-    intl_status: async (ctx) => {
+    intl_status: async (ctx, args) => {
+      const { pageId: fieldsOf } = z
+        .object({ pageId: z.string().uuid().optional() })
+        .strict()
+        .parse(args ?? {});
       const q = adminQueryOf(ctx);
       const cms = cmsOf(ctx);
       const reg = await refreshLocaleCache(q, ctx);
@@ -1834,8 +1878,47 @@ export default definePlugin<PluginContextTier1>({
           const state = await loadListTranslationState(deps);
           return { lists: listStatus(deps, state), listFindings: listFindings(deps, state) };
         })()),
+        // #1819 — page property translations from before they became the
+        // pages' own fields: shown nowhere until moved.
+        ...(await (async () => {
+          const pending = await pendingPropertyMoves(q);
+          return pending === 0
+            ? {}
+            : {
+                pagePropertyMoves: {
+                  pending,
+                  nextStep:
+                    "move_page_property_translations writes them into their language pages as one draft change (a value set there on purpose is kept); then Stage.",
+                },
+              };
+        })()),
+        // #1819 — per field of the page's language versions: automatic or own.
+        ...(fieldsOf === undefined
+          ? {}
+          : await (async () => {
+              const deps = await chromeDepsOf(ctx);
+              const own = variants.find((v) => v.page_id === fieldsOf);
+              const pageIds =
+                own?.translation_status === "source"
+                  ? variants
+                      .filter(
+                        (v) => v.group_id === own.group_id && v.translation_status !== "source",
+                      )
+                      .map((v) => v.page_id)
+                  : [fieldsOf];
+              const pageFields = [];
+              for (const id of pageIds) {
+                const states = await pageFieldStates(deps, id);
+                if (states) pageFields.push(states);
+              }
+              return { pageFields };
+            })()),
       };
     },
+
+    /** #1819 — the one-time move of stored page property translations into their pages. */
+    move_page_property_translations: async (ctx) =>
+      movePagePropertyTranslations(await chromeDepsOf(ctx)),
 
     /**
      * The `languages` editor toolbar item: the shown page's language and
@@ -2030,6 +2113,10 @@ export default definePlugin<PluginContextTier1>({
         });
         linked = { ...linked, path: path.path };
       }
+      // #1819 — the copy is what the plugin wrote: a value someone sets on
+      // the draft before it is translated reads as an own version, and the
+      // translation keeps it.
+      await recordCopiedFields({ q: adminQueryOf(ctx), cms }, duplicated.pageId);
       // #1447 / #1517 — a rule on the new page's URL keeps answering on the
       // live site until Publish live first ships the page and takes the URL
       // over; the variant is a draft, so name the rule instead.
@@ -2514,7 +2601,7 @@ export default definePlugin<PluginContextTier1>({
         const current = await sourceHashOf(row.group_id);
         // No source to compare with (none, or deleted): left as it is.
         if (current === null) continue;
-        const same = (stored: string | null) => storedFingerprint(stored) === current.hash;
+        const same = (stored: string | null, hash: string) => storedFingerprint(stored) === hash;
         if (await staysUpToDate(deps, row, current, same)) continue;
         stale.push(row.id);
       }
@@ -2583,9 +2670,24 @@ export default definePlugin<PluginContextTier1>({
       name: "intl_status",
       description:
         "Fetch the FULL translation state in one call: registered locales (code, strategy, default flag), every variant group (which pages are language-counterparts of each other, with per-variant translation status and current path), pages not yet in any group (they belong to the default locale and have no translations), per-locale stale counts, the shared chrome, and the lists (`lists`: per list and language translated / needs_update / missing counts; `listFindings`: texts missing and entries hidden because their link has no version in a language, each with its next step). The site home carries `isSiteHome: true` (its create_variant takes no slug). " +
+        "With `pageId` (a language version, or a source page for all its versions) it adds `pageFields`: per module content field and page property of the language page, `automatic` (the translation's), `own` (a value set on purpose there — kept, never overwritten) or `untranslated`, `sourceChanged` when its source text changed since, and `ref` (what translate_variant's resumeAutomatic takes). The values themselves come from the page reads, markup included. " +
         "Call this FIRST for any i18n question ('is X translated?', 'what is missing in German?') — never ask the operator. " +
         "NOT for changing anything: use create_variant / link_page_variants / set_locales to act.",
       operationName: "intl_status",
+      inputJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: { pageId: { type: "string", format: "uuid" } },
+      },
+    },
+    {
+      name: "move_page_property_translations",
+      description:
+        "Move the page property translations this plugin kept from before page properties became each language page's own fields into their language pages — ONE draft change; Stage it afterwards. A value a language page already holds on purpose is kept (listed in keptOwn). " +
+        "Use when intl_status shows pagePropertyMoves or the Stage audit names page-property-translations-not-moved; once is enough (a second call finds nothing).",
+      operationName: "move_page_property_translations",
+      // Content write on the chat's branch.
+      requiredPermission: "content.write",
       inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
@@ -2701,6 +2803,7 @@ export default definePlugin<PluginContextTier1>({
       description:
         "Translate ONE variant page from its group's source language — the whole page in a single context-aware pass (module layout locked; glossary + style guide applied; existing human-polished translations preserved where the source did not change). " +
         "Use after create_variant (the draft still carries the source language) and for any variant intl_status marks needs_update. The result stays a DRAFT — review, then publish. " +
+        "It covers the page's content, title, SEO texts and page properties. Rich text (an inline SVG too) keeps its markup: only its readable texts are translated. A field the language page holds its own version of (set on purpose with update_pages_many / set_page_module_content_many) is never overwritten; resumeAutomatic hands such fields back (refs from intl_status({ pageId }).pageFields). " +
         'The meta description is translated in the same pass: a draft or a variant without one gets it filled; a LIVE variant that already has one keeps it (SEO fill-once) and comes back seo: "marked_stale" with a nextStep — then re-optimize with bulk_optimize_seo only if the operator wants it. ' +
         "NOT for many pages at once — prefer translate_all_stale. NOT for the group's source page itself." +
         MCP_TRANSLATE_PAGE,
@@ -2720,6 +2823,12 @@ export default definePlugin<PluginContextTier1>({
             description:
               "auto (default) picks full for untranslated clones, update to refresh an existing translation after source edits.",
           },
+          resumeAutomatic: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Own versions to translate automatically again (intl_status pageFields refs, e.g. props.grafik_svg).",
+          },
         },
       },
     },
@@ -2738,8 +2847,8 @@ export default definePlugin<PluginContextTier1>({
     {
       name: "translate_chrome",
       description:
-        "Translate the site's shared CHROME and LISTS into one language — navigation menus, header, footer, content shared across pages, every list (menus, footer links, categories, tags, local lists in shared content) and the page properties of that language's pages — in ONE context-aware pass, so every page in that language shows its own menus and labels. " +
-        "List texts are offered by value address (list/<listId>/item/<itemId>/<field>, instance/…, page/<pageId>/props/<field>) and stored by it; only texts that are missing or whose source changed are offered. Until a list entry's required text is translated, that entry is HIDDEN on the language's pages (never shown in the source language). " +
+        "Translate the site's shared CHROME and LISTS into one language — navigation menus, header, footer, content shared across pages and every list (menus, footer links, categories, tags, local lists in shared content) — in ONE context-aware pass, so every page in that language shows its own menus and labels. Page properties are translated with their page (translate_variant). " +
+        "List texts are offered by value address (list/<listId>/item/<itemId>/<field>, instance/…) and stored by it; only texts that are missing or whose source changed are offered, a rich text as its readable texts (its markup stays the source's). Until a list entry's required text is translated, that entry is HIDDEN on the language's pages (never shown in the source language). " +
         "Use when a language is added, when intl_status lists chrome entries as 'missing'/'translated/needs_update' or lists with missing/needs_update counts, or when the preview flags 'there is no <language> version of …'. Links inside menus need no work: they point at each page's same-language version automatically (an entry whose link has no version in the language is hidden and listed in intl_status.listFindings). " +
         'Chrome a language runs independently (its own items) is never overwritten. translate_all_stale already includes this for every language — prefer it when pages are stale too. For one wording the operator dictates, use apply_translations with kind "addresses" instead.' +
         MCP_TRANSLATE_CHROME,
@@ -2811,7 +2920,7 @@ export default definePlugin<PluginContextTier1>({
       name: APPLY_TRANSLATIONS_TOOL,
       description:
         "Write translations back. (1) The answers to work items that translate_variant, translate_all_stale and translate_chrome return over the Power-MCP when the install's AI is not available to you: each items[] entry is a work item's apply.args.items[0] copied unchanged (kind, variantPageId + mode or localeCode, basis) plus `result`: your answer to that item's instructions — the JSON object they ask for (or its text). " +
-        "(2) List texts by ADDRESS, no work item needed: { kind: \"addresses\", localeCode, translations: [{ address, value }] } — use it when the operator dictates a wording ('in German the menu says Preise') or to fix one translated list text; addresses come from intl_status.lists / list_translation_status / translate_chrome (list/<listId>/item/<itemId>/<field>, instance/<ciId>/<field>/item/<itemId>/<itemField>, page/<pageId>/props/<field>). A category/tag slug must be unique per list and language. " +
+        "(2) List texts by ADDRESS, no work item needed: { kind: \"addresses\", localeCode, translations: [{ address, value }] } — use it when the operator dictates a wording ('in German the menu says Preise') or to fix one translated list text; addresses come from intl_status.lists / list_translation_status / translate_chrome (list/<listId>/item/<itemId>/<field>, instance/<ciId>/<field>/item/<itemId>/<itemField>). A rich text keeps the source's markup with other words; markup of its own per language is refused (use a media library image, or keep the value on the page). A category/tag slug must be unique per list and language. " +
         "Send every answer you have in ONE call (up to 100 items). All items are checked first — JSON contract, structural lock, and that the page/chrome did not change since the work item was issued (basis); if any item fails, NOTHING is written and the error lists every failing item with what to do (fix the answer, or fetch a fresh work item). " +
         'Applied pages stay DRAFTS; a result with seo "marked_stale" carries a nextStep. ' +
         "NOT for translating yourself without a work item — call translate_variant / translate_chrome first; the basis must come from them.",

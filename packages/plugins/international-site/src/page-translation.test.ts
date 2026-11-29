@@ -19,6 +19,7 @@ import {
   translatedValues,
   writePageTranslation,
 } from "./page-translation.js";
+import { segmentStrings } from "./segment-strings.js";
 import { alignSlots, buildSlotIndex } from "./translation.js";
 import { NO_HEAD_TEXTS } from "./translation-contract.js";
 
@@ -224,6 +225,13 @@ describe("writePageTranslation", () => {
       alignment: alignSlots(source.slots, variant.slots),
       glossary: [],
       styleGuide: null,
+      offeredSlots: source.slots,
+      slotSegments: new Map(),
+      sourceProperties: {},
+      variantProperties: {},
+      propertySegments: segmentStrings([]),
+      ownFields: new Set(),
+      resumedFields: new Set(),
     };
   }
 
@@ -243,9 +251,11 @@ describe("writePageTranslation", () => {
   ) {
     const calls: [string, unknown][] = [];
     const statuses: unknown[] = [];
+    const ledger: { key: unknown; values: unknown }[] = [];
     return {
       calls,
       statuses,
+      ledger,
       deps: {
         q: indexCheckedQuery(plugin, "adminSchema", {
           list: async (_t: string, filter: { anyOf: { page_id: string[] } }) =>
@@ -255,6 +265,11 @@ describe("writePageTranslation", () => {
             }),
           update: async (_t: string, _id: string, data: unknown) => {
             statuses.push(data);
+          },
+          // #1819 — the ledger of what the translation wrote.
+          upsert: async (_t: string, key: unknown, values: unknown) => {
+            ledger.push({ key, values });
+            return { created: true };
           },
         }) as unknown as PluginAdminQuery,
         cms: {
@@ -308,8 +323,15 @@ describe("writePageTranslation", () => {
       mode: "full",
       slotsApplied: 2,
       titleApplied: false,
+      propertiesApplied: 0,
+      ownVersionsKept: 0,
       seo: "untranslated",
     });
+    // #1819 — what was written is recorded per field of the language page.
+    expect(d.ledger.map((l) => (l.key as { field: string }).field)).toEqual([
+      "content:main|0:submit_label",
+      "content:main|2|cards[0]:card_title",
+    ]);
     expect(d.calls).toEqual([
       ["content_instances.rendered_on_many", { ids: ["ci-form", "ci-cards", "ci-card-1"] }],
       [
@@ -453,6 +475,7 @@ describe("writePageTranslation", () => {
     const p: PreparedPageTranslation = {
       ...prepared(),
       sourceSlots: slots.slots,
+      offeredSlots: slots.slots,
       variantSlots: slots.slots,
       sourceBases: slots.bases,
       variantBases: slots.bases,

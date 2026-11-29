@@ -14,8 +14,9 @@
  * the chat's Stage):
  *   list_value_translations  (locale_code, address, value, source_hash, status, orphaned_at)
  *   term_translations        (locale_code, list_id, item_id, name, slug, source_hash, status, orphaned_at)
- *   page_prop_translations   (locale_code, page_id, field, value, source_hash, status, orphaned_at)
  *   list_item_visibility     (locale_code, address, hidden)
+ * (`page_prop_translations` held page property translations until #1819;
+ * its rows are moved into the pages by ./page-prop-move.ts.)
  * One row per key in each (#1659): every write goes through
  * `ctx.adminQuery.upsert`, never a `list` then an `insert`, and rows that
  * came to share a key before read as one (translation-rows.ts).
@@ -25,7 +26,7 @@ import {
   type ListItem,
   type ListResolveSource,
   type ListTypeDef,
-  type PageTypeDef,
+  translationMarkupProblem,
   validateFieldValue,
   z,
 } from "@caelo-cms/plugin-sdk";
@@ -41,7 +42,6 @@ import {
   type ListTranslationFinding,
   PLUGIN_SLUG,
   type SourceInstance,
-  type SourcePageProps,
   type SourceUnit,
   type StoredTranslation,
   statusSummary,
@@ -50,12 +50,7 @@ import {
   unitStatus,
 } from "./list-translation.js";
 import { chunked, listAll } from "./store-reads.js";
-import {
-  onePerHiddenEntry,
-  onePerPageProp,
-  onePerTerm,
-  onePerValueAddress,
-} from "./translation-rows.js";
+import { onePerHiddenEntry, onePerTerm, onePerValueAddress } from "./translation-rows.js";
 
 /** A stored list value translation. */
 export interface ValueTranslationRow {
@@ -81,7 +76,10 @@ export interface TermTranslationRow {
   orphaned_at: string | null;
 }
 
-/** A stored page property translation. */
+/**
+ * A page property translation stored before #1819 (`page_prop_translations`):
+ * read only by the one-time move into the pages (./page-prop-move.ts).
+ */
 export interface PagePropTranslationRow {
   id: string;
   locale_code: string;
@@ -117,7 +115,6 @@ export interface ListTranslationState {
   readonly hiddenByOperator: ReadonlyMap<string, ReadonlySet<string>>;
   readonly values: readonly ValueTranslationRow[];
   readonly terms: readonly TermTranslationRow[];
-  readonly props: readonly PagePropTranslationRow[];
   readonly visibility: readonly VisibilityRow[];
   /** Whether `href` (as read) resolves to a page that has a version in `locale`. */
   readonly linkHasVersion: (href: string, locale: string) => boolean;
@@ -254,46 +251,13 @@ export function localListSources(input: {
 }
 
 /**
- * Page properties of language versions: for every non-source variant in
- * a non-default language whose page type declares properties, the source
- * page's values are the text.
- */
-export function pagePropSources(input: {
-  readonly variants: Iterable<PageVariantRow>;
-  /** Group id → its source page. */
-  readonly sourceByGroup: ReadonlyMap<string, string>;
-  readonly pageById: ReadonlyMap<string, PageInfo>;
-  readonly pageTypes: readonly PageTypeDef[];
-  readonly nonDefault: readonly string[];
-}): SourcePageProps[] {
-  const typeBySlug = new Map(input.pageTypes.map((t) => [t.slug, t]));
-  const pageProps: SourcePageProps[] = [];
-  for (const v of input.variants) {
-    if (v.translation_status === "source" || !input.nonDefault.includes(v.locale_code)) continue;
-    const page = input.pageById.get(v.page_id);
-    const source = input.pageById.get(input.sourceByGroup.get(v.group_id) ?? "");
-    const pageType = page ? typeBySlug.get(page.pageType) : undefined;
-    if (!page || !source || !pageType || pageType.properties.length === 0) continue;
-    pageProps.push({
-      pageId: page.id,
-      label: `"${page.title}" (${page.currentPath})`,
-      locale: v.locale_code,
-      properties: pageType.properties,
-      source: source.properties,
-    });
-  }
-  return pageProps;
-}
-
-/**
  * The stored translations of `rows` as a lookup by language and address
- * (terms answer for their name and slug, page properties by their
- * address), and the entries hidden per language.
+ * (terms answer for their name and slug), and the entries hidden per
+ * language.
  */
 export function translationIndexOf(rows: {
   readonly values: readonly ValueTranslationRow[];
   readonly terms: readonly TermTranslationRow[];
-  readonly props: readonly PagePropTranslationRow[];
   readonly visibility: readonly VisibilityRow[];
 }): { index: TranslationIndex; hiddenByOperator: Map<string, Set<string>> } {
   const index = new Map<string, StoredTranslation>();
@@ -305,12 +269,6 @@ export function translationIndexOf(rows: {
     const base = `list/${r.list_id}/item/${r.item_id}`;
     index.set(indexKey(r.locale_code, `${base}/name`), { value: r.name, hash: r.source_hash });
     index.set(indexKey(r.locale_code, `${base}/slug`), { value: r.slug, hash: r.source_hash });
-  }
-  for (const r of onePerPageProp(rows.props).rows) {
-    index.set(indexKey(r.locale_code, `page/${r.page_id}/props/${r.field}`), {
-      value: r.value,
-      hash: r.source_hash,
-    });
   }
   const hiddenByOperator = new Map<string, Set<string>>();
   for (const r of onePerHiddenEntry(rows.visibility).rows) {
@@ -392,7 +350,7 @@ export async function loadListTranslationState(
   const def = [...deps.locales.values()].find((l) => l.is_default) ?? null;
   const nonDefault = [...deps.locales.values()].filter((l) => !l.is_default).map((l) => l.code);
 
-  const [types, lists, modules, listInstances, pages, pageTypes, allVariants] = await Promise.all([
+  const [types, lists, modules, listInstances, pages, allVariants] = await Promise.all([
     cms.call<{ listTypes: { slug: string; definition: ListTypeDef }[] }>("list_types.list", {}),
     cms.call<{
       lists: { id: string; slug: string; name: string; type: string; items?: ListItem[] }[];
@@ -406,8 +364,6 @@ export async function loadListTranslationState(
         )
         .then((r) => r.listInstances),
     cms.call<{ pages: PageInfo[] }>("pages.list", {}),
-    // page_types.list returns each definition's fields on the row itself.
-    cms.call<{ pageTypes: PageTypeDef[] }>("page_types.list", {}),
     known.variants ?? readAll<PageVariantRow>(deps, "page_variants"),
   ]);
   const instances = await loadLocalListInstances(cms, modules.modules);
@@ -416,7 +372,6 @@ export async function loadListTranslationState(
   const variantByPage = new Map(variants.map((v) => [v.page_id, v]));
   const localeOfPage = (pageId: string): string | null =>
     variantByPage.get(pageId)?.locale_code ?? def?.code ?? null;
-  const pageById = new Map(pages.pages.map((p) => [p.id, p]));
   const pageIdByPath = new Map(pages.pages.map((p) => [normalisePath(p.currentPath), p.id]));
 
   const defaultCode = def?.code ?? null;
@@ -429,34 +384,21 @@ export async function loadListTranslationState(
     nonDefault,
   });
 
-  // Page properties of language versions: the source page's value is the text.
-  const pageProps = pagePropSources({
-    variants,
-    sourceByGroup: new Map(
-      variants.filter((v) => v.translation_status === "source").map((v) => [v.group_id, v.page_id]),
-    ),
-    pageById,
-    pageTypes: pageTypes.pageTypes,
-    nonDefault,
-  });
-
   const snapshot = collectSources({
     listTypes,
     lists: lists.lists
       .filter((l) => listTypes.has(l.type))
       .map((l) => ({ id: l.id, slug: l.slug, name: l.name, type: l.type, items: l.items ?? [] })),
     instances: sourceInstances,
-    pageProps,
     pluginSources: await loadPluginSources(cms, pages.pages[0]?.id),
   });
 
-  const [values, terms, props, visibility] = await Promise.all([
+  const [values, terms, visibility] = await Promise.all([
     readAll<ValueTranslationRow>(deps, "list_value_translations"),
     readAll<TermTranslationRow>(deps, "term_translations"),
-    readAll<PagePropTranslationRow>(deps, "page_prop_translations"),
     readAll<VisibilityRow>(deps, "list_item_visibility"),
   ]);
-  const { index, hiddenByOperator } = translationIndexOf({ values, terms, props, visibility });
+  const { index, hiddenByOperator } = translationIndexOf({ values, terms, visibility });
 
   const linkHasVersion = linkVersionCheck({
     pageIdByPath,
@@ -465,7 +407,7 @@ export async function loadListTranslationState(
     defaultCode,
   });
 
-  return { snapshot, index, hiddenByOperator, values, terms, props, visibility, linkHasVersion };
+  return { snapshot, index, hiddenByOperator, values, terms, visibility, linkHasVersion };
 }
 
 const EMPTY = new Set<string>();
@@ -529,7 +471,9 @@ export function checkListTranslations(
       problems.push(
         state.snapshot.internalLinks.has(address)
           ? `${address}: this link points at a page of this site and follows the page language by itself; create_variant gives its page a ${locale.code} version, nothing is set here`
-          : `${address}: not a translatable list value of ${locale.code} (call translate_chrome or intl_status for the current addresses)`,
+          : /^page\/[^/]+\/props\//.test(address)
+            ? `${address}: a page property is the language page's own field — translate_variant translates it with the page; update_pages_many gives the page a wording or markup of its own`
+            : `${address}: not a translatable list value of ${locale.code} (call translate_chrome or intl_status for the current addresses)`,
       );
       continue;
     }
@@ -551,6 +495,17 @@ export function checkListTranslations(
     if (bad.length > 0) {
       problems.push(bad.map((b) => `${b.path}: ${b.message}`).join("; "));
       continue;
+    }
+    // #1819 — the page would refuse it (the host's rule for a translated
+    // rich text): say so now, with the ways that work.
+    if (unit.field.type === "richtext") {
+      const markup = translationMarkupProblem(unit.text, value);
+      if (markup !== null) {
+        problems.push(
+          `${address}: the value has markup its source does not have (${markup}). A list text's translation keeps the source's markup and changes only its words: translate_chrome does that, or send the source's markup with other words. For another graphic per language use an image from the media library (a media field), or keep the value on the page (a page property or module field, which each language page holds itself)`,
+        );
+        continue;
+      }
     }
     if (unit.term) {
       const k = `${unit.term.listId}/${unit.term.itemId}`;
@@ -619,13 +574,6 @@ export async function writeListTranslations(
           status: "translated",
           orphaned_at: null,
         },
-      );
-      written += 1;
-    } else if (unit.store === "pageProp" && unit.pageProp) {
-      await deps.q.upsert(
-        "page_prop_translations",
-        { locale_code: locale.code, page_id: unit.pageProp.pageId, field: unit.pageProp.field },
-        { value, source_hash: unit.hash, status: "translated", orphaned_at: null },
       );
       written += 1;
     }

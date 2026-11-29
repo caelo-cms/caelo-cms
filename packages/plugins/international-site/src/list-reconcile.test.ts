@@ -61,12 +61,16 @@ describe("#1269 — reconcileScopeOf", () => {
     expect(r).toEqual({ whole: "a removed page variant no longer names its page" });
   });
 
-  it("a variant written names its page", async () => {
+  it("a variant written names its page's placements, never its properties (#1819)", async () => {
     const v = { id: V1, page_id: P1, group_id: V1, locale_code: "de" } as PageVariantRow;
     const r = await reconcileScopeOf(depsWith([v]), [
       change({ kind: "own", table: "page_variants", rowId: V1, op: "insert" }),
     ]);
-    expect("scope" in r && r.scope !== "all" && [...r.scope.pages]).toEqual([P1]);
+    // A language version's properties are its own fields: no list target.
+    expect("scope" in r && r.scope !== "all" && Object.keys(r.scope).sort()).toEqual([
+      "instances",
+      "lists",
+    ]);
   });
 
   it("the site's languages changing takes the whole reconcile", async () => {

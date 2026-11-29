@@ -4,8 +4,8 @@
  * Issue #1659 — international-site keeps one stored translation per key,
  * end to end against a real Postgres and the real plugin host:
  *
- *   - a chat translates a language version's page property before the
- *     change consumer has given the key its `missing` placeholder; the
+ *   - a chat translates a list text before the change consumer has given
+ *     the key its `missing` placeholder; the
  *     placeholder the consumer then writes on the main line sits beside the
  *     chat's unstaged row, the chat reads the translation, its next write
  *     of the key goes through (it used to refuse: "holds two rows … a write
@@ -15,6 +15,9 @@
  *     reads it as translated (it read as missing and rendered the source
  *     text), also through the change consumer's reconcile, and the refused
  *     write goes through and folds the rows.
+ *
+ * (#1819: page properties are the language pages' own fields now, so
+ * the list's texts carry the case: the same keyed rows, the same reads.)
  *
  * Integration tier against a throwaway Postgres (never the dev DB).
  */
@@ -55,7 +58,9 @@ let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 let restoreBase: (() => Promise<void>) | null = null;
 let restoreLang: (() => Promise<void>) | null = null;
-const ids = { en: "", de: "", template: "" };
+const ids = { en: "", de: "", template: "", list: "" };
+const ITEM = "00000000-0000-4000-9000-000000001659";
+const FACTS = `${PFX}-facts`;
 
 /** No AI call happens here: translations come by address. */
 const noProvider = {
@@ -103,6 +108,14 @@ async function cleanup(): Promise<void> {
     );
     await tx.unsafe(`DELETE FROM pages WHERE slug LIKE '${PFX}-%'`);
     await tx.unsafe(`DELETE FROM page_types WHERE slug LIKE '${PFX}-%'`);
+    await tx.unsafe(
+      `DELETE FROM list_snapshots WHERE list_id IN (SELECT id FROM lists WHERE slug LIKE '${PFX}-%')`,
+    );
+    await tx.unsafe(`DELETE FROM lists WHERE slug LIKE '${PFX}-%'`);
+    await tx.unsafe(
+      `DELETE FROM list_type_snapshots WHERE list_type_id IN (SELECT id FROM list_types WHERE slug LIKE '${PFX}-%')`,
+    );
+    await tx.unsafe(`DELETE FROM list_types WHERE slug LIKE '${PFX}-%'`);
     await tx.unsafe(
       `DELETE FROM template_blocks WHERE template_id IN (SELECT id FROM templates WHERE slug LIKE '${PFX}-%')`,
     );
@@ -157,7 +170,7 @@ async function draftChat(name: string): Promise<{ id: string; invocation: Plugin
   };
 }
 
-const propAddress = (field: string) => `page/${ids.de}/props/${field}`;
+const propAddress = (field: string) => `list/${ids.list}/item/${ITEM}/${field}`;
 
 function translate(field: string, value: string) {
   return {
@@ -178,26 +191,33 @@ interface PropRow {
   branch: string | null;
 }
 
-/** The live German rows of one property of the German version, as stored. */
+/** The live German rows of one text of the list entry, as stored. */
 async function propRows(field: string): Promise<PropRow[]> {
   return sqlAsPlugin(
     (tx) =>
       tx`
         SELECT id::text AS id, value, status, caelo_chat_branch_id::text AS branch
-        FROM plugin_international_site.page_prop_translations
-        WHERE locale_code = 'de' AND page_id = ${ids.de}::uuid AND field = ${field}
+        FROM plugin_international_site.list_value_translations
+        WHERE locale_code = 'de' AND address = ${propAddress(field)}
           AND caelo_deleted_at IS NULL
         ORDER BY id
       ` as Promise<PropRow[]>,
   );
 }
 
-/** The German version's property counts, as `invocation` sees them. */
+/** Set the list entry's texts on the main line. */
+async function setTexts(values: Record<string, string>): Promise<void> {
+  await sysOp("lists.patch_items_many", {
+    lists: [{ slug: FACTS, patches: [{ op: "update", itemId: ITEM, values }] }],
+  });
+}
+
+/** The list's German counts, as `invocation` sees them. */
 async function propStatus(invocation: PluginInvocation) {
   const r = await op<{
     lists: { target: string; locales: Record<string, Record<string, number>> }[];
   }>(invocation, "list_translation_status");
-  return r.lists.find((t) => t.target === `page:${ids.de}`)?.locales.de;
+  return r.lists.find((t) => t.target === `list:${ids.list}`)?.locales.de;
 }
 
 async function stage(chatId: string): Promise<void> {
@@ -244,29 +264,39 @@ beforeAll(async () => {
     ids.en = p[0]?.id ?? "";
   });
   await sysOp("pages.refresh_current_path", { pageId: ids.en });
-  await sysOp("page_types.upsert_many", {
-    pageTypes: [
+  await sysOp("list_types.upsert_many", {
+    listTypes: [
       {
-        slug: `${PFX}-guide`,
-        name: "Guide",
-        purpose: "Test guides with a teaser and a reading time",
-        collection: true,
-        templates: [ids.template],
-        defaultTemplate: ids.template,
-        properties: [
-          { name: "teaser", label: "Teaser", type: "text" },
-          { name: "reading", label: "Reading time", type: "text" },
-          { name: "level", label: "Level", type: "text" },
-        ],
-        vocabularies: [],
+        slug: FACTS,
+        name: "Facts",
+        purpose: "Test facts with a teaser and a reading time",
+        role: "content",
+        root: { allow: ["fact"] },
+        nodes: {
+          fact: {
+            label: "Fact",
+            fields: [
+              { name: "teaser", label: "Teaser", type: "text" },
+              { name: "reading", label: "Reading time", type: "text" },
+              { name: "level", label: "Level", type: "text" },
+            ],
+          },
+        },
       },
     ],
   });
-  await sysOp("pages.update", {
-    pageId: ids.en,
-    pageType: `${PFX}-guide`,
-    properties: { teaser: "Three more domains" },
+  const lists = await sysOp<{ lists: { id: string }[] }>("lists.upsert_many", {
+    lists: [
+      {
+        slug: FACTS,
+        name: "Facts",
+        purpose: "Test facts",
+        type: FACTS,
+        items: [{ id: ITEM, node: "fact", values: { teaser: "Three more domains" } }],
+      },
+    ],
   });
+  ids.list = lists.lists[0]?.id ?? "";
   const de = await op<{ pageId: string }>(MAIN, "create_variant", {
     sourcePageId: ids.en,
     localeCode: "de",
@@ -274,7 +304,6 @@ beforeAll(async () => {
   });
   ids.de = de.pageId;
   await sysOp("pages.set_status", { pageId: ids.de, status: "published" });
-  await sysOp("pages.update", { pageId: ids.de, pageType: `${PFX}-guide` });
   await tick();
 });
 
@@ -287,11 +316,8 @@ afterAll(async () => {
 
 describe("international-site — one stored translation per key (#1659)", () => {
   it("a chat's translation and the change consumer's placeholder leave one row at the Stage", async () => {
-    // A property the source gains on the main line; the consumer has not run yet.
-    await sysOp("pages.update", {
-      pageId: ids.en,
-      properties: { teaser: "Three more domains", reading: "5 min" },
-    });
+    // A text the source gains on the main line; the consumer has not run yet.
+    await setTexts({ teaser: "Three more domains", reading: "5 min" });
     expect(await propRows("reading")).toEqual([]);
 
     const chat = await draftChat("prop");
@@ -321,10 +347,7 @@ describe("international-site — one stored translation per key (#1659)", () => 
   });
 
   it("the chat's next write of such a key goes through and its Stage leaves one row", async () => {
-    await sysOp("pages.update", {
-      pageId: ids.en,
-      properties: { teaser: "Three more domains", reading: "5 min", level: "Beginner" },
-    });
+    await setTexts({ teaser: "Three more domains", reading: "5 min", level: "Beginner" });
     const chat = await draftChat("prop-again");
     await op(chat.invocation, "apply_translations", translate("level", "Einsteiger"));
     await tick();
@@ -350,9 +373,10 @@ describe("international-site — one stored translation per key (#1659)", () => 
     const placeholderId = "ffffffff-ffff-4fff-8fff-fffffffff659";
     await sqlAsPlugin(
       (tx) => tx`
-        INSERT INTO plugin_international_site.page_prop_translations
-          (id, locale_code, page_id, field, value, source_hash, status, orphaned_at)
-        VALUES (${placeholderId}::uuid, 'de', ${ids.de}::uuid, 'reading', NULL, NULL, 'missing', NULL)
+        INSERT INTO plugin_international_site.list_value_translations
+          (id, locale_code, address, target, value, source_hash, status, orphaned_at)
+        VALUES (${placeholderId}::uuid, 'de', ${propAddress("reading")}, ${`list:${ids.list}`},
+                NULL, NULL, 'missing', NULL)
       `,
     );
     expect(await propRows("reading")).toHaveLength(2);
