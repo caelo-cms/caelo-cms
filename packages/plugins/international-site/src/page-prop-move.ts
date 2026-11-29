@@ -6,43 +6,62 @@
  *
  * Until #1819 this plugin kept a language version's property
  * translations in its own table (`page_prop_translations`) and laid them
- * over the page at render time (the `list-resolve` overlay). Since then a
- * language version's properties are its own core fields
- * (./field-writes.ts): nothing renders those rows any more. This op writes
- * each stored translation into its page — one draft change on the
- * caller's chat branch, through `pages.update` (snapshotted, audited, live
- * only with a Stage and Publish live) — and records it in the ledger.
+ * over the page at render time (the `list-resolve` overlay, a plugin
+ * value the host checked). Since then a language version's properties are
+ * its own core fields (./field-writes.ts): nothing renders those rows any
+ * more. The move writes each stored translation into its page through
+ * `pages.update`, on the caller's chat branch (snapshotted per page,
+ * audited, live only with a Stage and Publish live), and records it in
+ * the ledger.
  *
- * Why an op, not the change consumer or the plugin's upgrade: those run
- * as the system on the main line with no chat, and a plugin never writes
- * core pages live (CLAUDE.md §2). A chat's call puts the move in the draft
- * the operator Stages; the Stage audit and intl_status name it until it
- * ran.
+ * Where it runs: `translate_all_stale` (every page) and `translate_variant`
+ * (its page) move first, then translate — no tool of its own (the tool
+ * rulebook), and the Stage audit and intl_status name translate_all_stale
+ * while rows wait. Not the change consumer or the plugin's upgrade: those
+ * run as the system on the main line with no chat, and a plugin never
+ * writes core pages live (CLAUDE.md §2).
  *
- * Per stored translation (the page's own value always wins):
- *   - the plugin's ledger has a translation of the field → it was
- *     translated since: the stored row is obsolete and goes;
- *   - the page holds exactly the translation → recorded, nothing written;
+ * A stored translation was a plugin value, so a core field gets only what
+ * the old overlay let through (#1821 review): a text property its escaped
+ * text (what visitors saw), a rich text property only a value that is
+ * prose or keeps its source's markup — rebuilt on the source's markup
+ * (`translationOnSource`). Any other row is left out, reported, and its
+ * page marked out of date so the next translation does it.
+ *
+ * Per row (the page's own value always wins):
+ *   - a translation recorded in the ledger since → the row is obsolete;
+ *   - the page holds exactly the value to write → recorded, not written;
  *   - the page holds the source's copy (create_variant's) or nothing →
- *     the translation is written into the page;
- *   - the page holds anything else → someone set it on purpose: it is
- *     kept, recorded as an own version (intl_status shows it), and the
- *     result lists it as a conflict.
- * Every handled row is deleted (a tombstone on the branch: an undo of the
- * chat brings it back), so a second call finds nothing: idempotent.
+ *     written;
+ *   - the page holds anything else → someone set it on purpose: kept,
+ *     recorded as an own version (intl_status shows it), listed in keptOwn.
+ * The ledger carries the row's OWN source digest: a translation made from
+ * an older source stays stale (`sourceChanged`), and its page out of date.
+ *
+ * Each page is moved on its own: a failure is reported with the page and
+ * leaves its rows for the next call. Rows of a page the caller cannot see
+ * (in the trash, not yet staged elsewhere) are kept, never deleted. A
+ * handled row is deleted (a tombstone on the branch: an undo of the chat
+ * brings it back), so a second call finds nothing.
  */
 
-import type { PluginAdminQuery } from "@caelo-cms/plugin-sdk";
+import {
+  type PluginAdminQuery,
+  translationMarkupProblem,
+  translationOnSource,
+} from "@caelo-cms/plugin-sdk";
 import type { ChromeDeps } from "./chrome-ops.js";
 import {
   type FieldWrite,
   loadFieldWrites,
   propRef,
   recordFieldWrites,
+  settleFieldWrites,
   valueDigest,
 } from "./field-writes.js";
 import type { PageVariantRow } from "./index.js";
 import type { PageInfo, PagePropTranslationRow } from "./list-translation-ops.js";
+import { loadPageTypes } from "./page-translation.js";
 import { chunked, listAll, listWhereAnyOf } from "./store-reads.js";
 import { onePerPageProp } from "./translation-rows.js";
 
@@ -80,19 +99,51 @@ export interface PropertyMoveOutcome {
   readonly dropped: number;
   /** The page's own value won (see the file header). */
   readonly keptOwn: readonly KeptOwnValue[];
-  readonly nextStep: string;
+  /** Rows whose markup a page may not take: left to the next translation of their page. */
+  readonly refused: readonly { pageId: string; property: string; rule: string }[];
+  /** Pages whose move failed: their rows stay for the next call. */
+  readonly failed: readonly { pageId: string; error: string }[];
+  /** Rows kept for pages this call cannot see (in the trash, or not on its branch). */
+  readonly waiting: number;
 }
 
-/** Move every stored page property translation into its page (see the file header). */
-export async function movePagePropertyTranslations(deps: ChromeDeps): Promise<PropertyMoveOutcome> {
+/** No stored translation left: the outcome of a move with nothing to do. */
+export const NOTHING_MOVED: PropertyMoveOutcome = Object.freeze({
+  moved: 0,
+  alreadyInPage: 0,
+  dropped: 0,
+  keptOwn: [],
+  refused: [],
+  failed: [],
+  waiting: 0,
+});
+
+/** As the old overlay showed a text property: a plugin text value, HTML-escaped where it stood. */
+function asShownText(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Move the stored page property translations into their pages (see the
+ * file header); `pageIds` limits it to those language pages.
+ */
+export async function movePagePropertyTranslations(
+  deps: ChromeDeps,
+  opts: { readonly pageIds?: readonly string[] } = {},
+): Promise<PropertyMoveOutcome> {
   const { q, cms } = deps;
-  const rows = onePerPageProp(
-    (await listAll(q, LEGACY_TABLE)) as unknown as PagePropTranslationRow[],
-  );
-  // Rows that lost a #1659 key clash are deleted with the rest.
-  const all = (await listAll(q, LEGACY_TABLE)) as unknown as PagePropTranslationRow[];
-  const keptIds = new Set(rows.rows.map((r) => r.id));
-  const pageIds = [...new Set(rows.rows.map((r) => r.page_id))];
+  const all = (opts.pageIds
+    ? await listWhereAnyOf(q, LEGACY_TABLE, "page_id", [...opts.pageIds])
+    : await listAll(q, LEGACY_TABLE)) as unknown as PagePropTranslationRow[];
+  if (all.length === 0) return NOTHING_MOVED;
+  // Rows that lost a #1659 key clash go with the rest of their page.
+  const rows = onePerPageProp(all).rows;
+  const pageIds = [...new Set(all.map((r) => r.page_id))];
   const variants = (await listWhereAnyOf(
     q,
     "page_variants",
@@ -100,94 +151,146 @@ export async function movePagePropertyTranslations(deps: ChromeDeps): Promise<Pr
     pageIds,
   )) as unknown as PageVariantRow[];
   const variantByPage = new Map(variants.map((v) => [v.page_id, v]));
-  const groups = [...new Set(variants.map((v) => v.group_id))];
   const sourceByGroup = new Map(
-    ((await listWhereAnyOf(q, "page_variants", "group_id", groups)) as unknown as PageVariantRow[])
+    (
+      (await listWhereAnyOf(q, "page_variants", "group_id", [
+        ...new Set(variants.map((v) => v.group_id)),
+      ])) as unknown as PageVariantRow[]
+    )
       .filter((v) => v.translation_status === "source")
       .map((v) => [v.group_id, v.page_id]),
   );
   const pageById = new Map<string, PageInfo>();
-  const wanted = [...new Set([...pageIds, ...sourceByGroup.values()])];
-  for (const part of chunked(wanted)) {
+  for (const part of chunked([...new Set([...pageIds, ...sourceByGroup.values()])])) {
     for (const p of (await cms.call<{ pages: PageInfo[] }>("pages.list", { pageIds: part }))
       .pages) {
       pageById.set(p.id, p);
     }
   }
+  const pageTypes = await loadPageTypes(deps);
 
   let moved = 0;
   let alreadyInPage = 0;
   let dropped = 0;
+  let waiting = 0;
   const keptOwn: KeptOwnValue[] = [];
-  const byPage = new Map<string, PagePropTranslationRow[]>();
-  for (const r of rows.rows) byPage.set(r.page_id, [...(byPage.get(r.page_id) ?? []), r]);
-  for (const [pageId, pageRows] of byPage) {
+  const refused: { pageId: string; property: string; rule: string }[] = [];
+  const failed: { pageId: string; error: string }[] = [];
+  for (const pageId of pageIds) {
+    const pageRows = all.filter((r) => r.page_id === pageId);
     const page = pageById.get(pageId);
-    const variant = variantByPage.get(pageId);
-    const source = variant ? pageById.get(sourceByGroup.get(variant.group_id) ?? "") : undefined;
-    const ledger = await loadFieldWrites(q, pageId);
-    const write: Record<string, string> = {};
-    const records: FieldWrite[] = [];
-    for (const r of pageRows) {
-      const usable =
-        page !== undefined &&
-        variant !== undefined &&
-        variant.translation_status !== "source" &&
-        variant.locale_code === r.locale_code &&
-        r.value !== null &&
-        r.status !== "orphaned" &&
-        // A copy is not a translation: only a later translation (or move)
-        // supersedes the stored one.
-        (ledger.get(propRef(r.field))?.written_by ?? "copy") === "copy";
-      if (!usable || r.value === null) {
-        dropped += 1;
-        continue;
-      }
-      const current = page.properties[r.field];
-      const sourceValue = source?.properties[r.field];
-      const entry = { field: propRef(r.field), source: sourceValue, by: "move" as const };
-      if (valueDigest(current) === valueDigest(r.value)) {
-        records.push({ ...entry, written: r.value });
-        alreadyInPage += 1;
-      } else if (
-        current === undefined ||
-        current === null ||
-        current === "" ||
-        valueDigest(current) === valueDigest(sourceValue)
-      ) {
-        write[r.field] = r.value;
-        records.push({ ...entry, written: r.value });
-        moved += 1;
-      } else {
-        // The page's own value wins; the ledger names the stored
-        // translation as what the plugin "wrote", so the page reads as an
-        // own version from now on.
-        records.push({ ...entry, written: r.value });
-        keptOwn.push({
-          pageId,
-          title: page.title,
-          property: r.field,
-          storedTranslation: r.value,
-        });
-      }
+    // In the trash, or not on this branch: its translations wait for it.
+    if (!page) {
+      waiting += pageRows.length;
+      continue;
     }
-    if (Object.keys(write).length > 0) {
-      await cms.call("pages.update", { pageId, properties: write });
+    const kept = rows.filter((r) => r.page_id === pageId);
+    const counts = { moved: 0, alreadyInPage: 0, dropped: pageRows.length - kept.length };
+    const pageKept: KeptOwnValue[] = [];
+    const pageRefused: { pageId: string; property: string; rule: string }[] = [];
+    try {
+      const variant = variantByPage.get(pageId);
+      const source = variant ? pageById.get(sourceByGroup.get(variant.group_id) ?? "") : undefined;
+      const defs = pageTypes.get(page.pageType)?.properties ?? [];
+      const ledger = await loadFieldWrites(q, pageId);
+      const write: Record<string, string> = {};
+      const records: FieldWrite[] = [];
+      let stale = false;
+      for (const r of kept) {
+        const def = defs.find((d) => d.name === r.field);
+        const usable =
+          variant !== undefined &&
+          variant.translation_status !== "source" &&
+          variant.locale_code === r.locale_code &&
+          r.status !== "orphaned" &&
+          // A copy is no translation: only a later translation (or move)
+          // supersedes the stored one.
+          (ledger.get(propRef(r.field))?.written_by ?? "copy") === "copy";
+        if (!usable || r.value === null || def === undefined) {
+          counts.dropped += 1;
+          continue;
+        }
+        const sourceValue = source?.properties[r.field];
+        const sourceText = typeof sourceValue === "string" ? sourceValue : "";
+        const value =
+          def.type === "richtext" ? translationOnSource(sourceText, r.value) : asShownText(r.value);
+        if (value === null) {
+          pageRefused.push({
+            pageId,
+            property: r.field,
+            rule: translationMarkupProblem(sourceText, r.value) ?? "markup",
+          });
+          stale = true;
+          continue;
+        }
+        if (r.source_hash !== valueDigest(sourceValue)) stale = true;
+        const current = page.properties[r.field];
+        const entry = {
+          field: propRef(r.field),
+          source: sourceValue,
+          sourceHash: r.source_hash,
+          written: value,
+          by: "move" as const,
+          prior: current,
+        };
+        if (valueDigest(current) === valueDigest(value)) {
+          records.push(entry);
+          counts.alreadyInPage += 1;
+        } else if (
+          current === undefined ||
+          current === null ||
+          current === "" ||
+          valueDigest(current) === valueDigest(sourceValue)
+        ) {
+          write[r.field] = value;
+          records.push(entry);
+          counts.moved += 1;
+        } else {
+          // The page's own value wins; the ledger names the stored
+          // translation as what the plugin "wrote", so the page reads as an
+          // own version from now on.
+          records.push({ ...entry, prior: value });
+          pageKept.push({
+            pageId,
+            title: page.title,
+            property: r.field,
+            storedTranslation: r.value,
+          });
+        }
+      }
+      await recordFieldWrites(q, pageId, records);
+      if (Object.keys(write).length > 0) {
+        await cms.call("pages.update", { pageId, properties: write });
+      }
+      await settleFieldWrites(q, pageId, records);
+      // Out of date: a stored translation of an older source, or one the
+      // page could not take — the next translation of the page does them.
+      if (stale && variant && variant.translation_status === "up_to_date") {
+        await q.update("page_variants", variant.id, { translation_status: "needs_update" });
+      }
+      for (const r of pageRows) await q.delete(LEGACY_TABLE, r.id);
+      moved += counts.moved;
+      alreadyInPage += counts.alreadyInPage;
+      dropped += counts.dropped;
+      keptOwn.push(...pageKept);
+      refused.push(...pageRefused);
+    } catch (e) {
+      failed.push({ pageId, error: e instanceof Error ? e.message : String(e) });
     }
-    await recordFieldWrites(q, pageId, records);
   }
-  for (const r of all) {
-    await q.delete(LEGACY_TABLE, r.id);
-    if (!keptIds.has(r.id)) dropped += 1;
-  }
-  return {
-    moved,
-    alreadyInPage,
-    dropped,
-    keptOwn,
-    nextStep:
-      moved > 0 || keptOwn.length > 0
-        ? `The moved translations are a draft change: Stage to see them.${keptOwn.length > 0 ? ' keptOwn lists language pages whose own value was kept: they show as own versions in intl_status({ pageId }); to take the stored translation instead, write it with update_pages_many, or hand the field back to the translator with translate_variant({ variantPageId, resumeAutomatic: ["props.<name>"] }).' : ""}`
-        : "Nothing was left to move.",
-  };
+  return { moved, alreadyInPage, dropped, keptOwn, refused, failed, waiting };
+}
+
+/** Whether a move did anything worth a line in a tool result. */
+export function movedAnything(o: PropertyMoveOutcome): boolean {
+  return (
+    o.moved +
+      o.alreadyInPage +
+      o.dropped +
+      o.keptOwn.length +
+      o.refused.length +
+      o.failed.length +
+      o.waiting >
+    0
+  );
 }

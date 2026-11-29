@@ -146,12 +146,12 @@ export type {
   SegmentedPart,
 } from "@caelo-cms/shared/markup-segments";
 export {
-  markupSkeleton,
   onSourceMarkup,
   rebuildMarkup,
   segmentAnswerProblem,
   segmentMarkup,
   translationMarkupProblem,
+  translationOnSource,
 } from "@caelo-cms/shared/markup-segments";
 export * from "./admin-panels.js";
 export * from "./client-assets.js";

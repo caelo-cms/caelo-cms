@@ -14,26 +14,39 @@
  * text ({@link rebuildMarkup}). Inside SVG only what a reader meets is
  * text: the content of `<title>`, `<desc>`, `<text>`, `<tspan>`,
  * `<textPath>` and `aria-label`; MathML is notation, only its
- * `aria-label` is a segment. The content of raw-text elements (`<script>`,
- * `<style>`, `<noscript>`, …) never is.
+ * `aria-label` is a segment. Nothing inside `<script>`, `<style>`,
+ * `<noscript>`, a `<template>` or another raw-text element ever is.
+ *
+ * Read from the TREE a browser builds (parse5 `parseFragment` as a
+ * `<body>`'s content, scripting on, with source locations), not from the
+ * tokens: what counts as text is what the tree holds as a Text node, so
+ * an SVG left open before a `<script>`, a breakout tag, an end tag the
+ * tree builder ignores or a CDATA section can never make script source
+ * look like text (#1821 review). A Text node is a segment only when its
+ * source bytes read back as exactly its text (a node the tree builder
+ * merged across markup, or one with dropped characters, is none), and an
+ * attribute only when the element is in the tree and its written value
+ * reads back as its value.
  *
  * Everything that is not a segment is copied byte for byte: tags, the
  * other attributes, SVG geometry, comments, character references outside
- * the segments, and the whitespace around a segment. That remainder is the
- * value's SKELETON ({@link markupSkeleton}). Two values with the same
- * skeleton differ only in their text, which is what a translation is; the
- * list resolver uses that to let a translated overlay keep the markup of
- * the core value at its address ({@link onSourceMarkup}).
- *
- * Read like {@link htmlTokens} with `textElements`: parse5's tokenizer,
- * switched into raw text / RCDATA after the elements a browser's tree
- * builder switches it for, foreign content tracked with its HTML
- * integration points and breakout tags — so what this calls text is what
- * a browser reads as text. The translated text is never parsed: it is
- * escaped for its place, so a `<` in an answer stays a `<` on the page.
+ * the segments, and the whitespace around a segment. A translated text is
+ * never parsed: it is escaped for its place, so a `<` in an answer stays a
+ * `<` on the page. {@link onSourceMarkup} lets a plugin's translated value
+ * keep the markup of the core value at its address: only the core value's
+ * bytes reach the page, with the plugin's texts escaped in its segments.
  */
 
-import { type Token, Tokenizer, TokenizerMode } from "parse5";
+import {
+  type DefaultTreeAdapterTypes,
+  defaultTreeAdapter,
+  html as H,
+  parseFragment,
+  type Token,
+  Tokenizer,
+  TokenizerMode,
+} from "parse5";
+import { htmlTokens } from "./html-tokens.js";
 import {
   escapePluginText,
   escapeUnquotedPluginText,
@@ -88,107 +101,18 @@ const SVG_TEXT_ELEMENTS: ReadonlySet<string> = new Set([
   "textpath",
 ]);
 
-/** HTML elements without content: never on the element stack. */
-const VOID_ELEMENTS: ReadonlySet<string> = new Set([
-  "area",
-  "base",
-  "br",
-  "col",
-  "embed",
-  "hr",
-  "img",
-  "input",
-  "keygen",
-  "link",
-  "meta",
-  "param",
-  "source",
-  "track",
-  "wbr",
+/** Elements whose content a reader never reads as text (raw text, inert or code). */
+const NO_TEXT_ANCESTORS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+  "plaintext",
+  "template",
 ]);
-
-type TokenizerState = (typeof TokenizerMode)[keyof typeof TokenizerMode];
-
-/** How a tree builder switches the tokenizer after an HTML start tag (as `html-tokens.ts`). */
-const TEXT_STATES: Readonly<Record<string, TokenizerState>> = {
-  title: TokenizerMode.RCDATA,
-  textarea: TokenizerMode.RCDATA,
-  style: TokenizerMode.RAWTEXT,
-  xmp: TokenizerMode.RAWTEXT,
-  iframe: TokenizerMode.RAWTEXT,
-  noembed: TokenizerMode.RAWTEXT,
-  noframes: TokenizerMode.RAWTEXT,
-  // Scripting on, as in a browser.
-  noscript: TokenizerMode.RAWTEXT,
-  script: TokenizerMode.SCRIPT_DATA,
-  plaintext: TokenizerMode.PLAINTEXT,
-};
-
-/** SVG and MathML elements whose content is HTML again (the HTML standard's integration points). */
-const INTEGRATION_POINTS: ReadonlySet<string> = new Set([
-  "foreignobject",
-  "desc",
-  "title",
-  "mi",
-  "mo",
-  "mn",
-  "ms",
-  "mtext",
-  "annotation-xml",
-]);
-
-/** HTML start tags that end SVG and MathML content around them. */
-const FOREIGN_BREAKOUT: ReadonlySet<string> = new Set([
-  "b",
-  "big",
-  "blockquote",
-  "body",
-  "br",
-  "center",
-  "code",
-  "dd",
-  "div",
-  "dl",
-  "dt",
-  "em",
-  "embed",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "head",
-  "hr",
-  "i",
-  "img",
-  "li",
-  "listing",
-  "menu",
-  "meta",
-  "nobr",
-  "ol",
-  "p",
-  "pre",
-  "ruby",
-  "s",
-  "small",
-  "span",
-  "strong",
-  "strike",
-  "sub",
-  "sup",
-  "table",
-  "tt",
-  "u",
-  "ul",
-  "var",
-]);
-
-function breaksOutOfForeign(t: Token.TagToken): boolean {
-  if (FOREIGN_BREAKOUT.has(t.tagName)) return true;
-  return t.tagName === "font" && t.attrs.some((a) => ["color", "face", "size"].includes(a.name));
-}
 
 /** HTML whitespace, as the standard defines it (a segment's surroundings). */
 const LEADING_SPACE = /^[\t\n\f\r ]*/;
@@ -231,77 +155,66 @@ function decodedText(raw: string): string {
   return out;
 }
 
-/** The segments of `html`, in source order. */
+type Node = DefaultTreeAdapterTypes.Node;
+type Element = DefaultTreeAdapterTypes.Element;
+
+/** `html` as a `<body>`'s content, read the way a browser with scripting on reads it. */
+function parseBody(html: string): DefaultTreeAdapterTypes.DocumentFragment {
+  const body = defaultTreeAdapter.createElement("body", H.NS.HTML, []);
+  return parseFragment(body, html, { scriptingEnabled: true, sourceCodeLocationInfo: true });
+}
+
+/** The value of the attribute written as `written` (`name="…"`), as a browser reads it; null when unreadable. */
+function writtenAttributeValue(name: string, written: string): string | null {
+  const el = parseBody(`<b ${written}>`).childNodes[0];
+  if (!el || !("attrs" in el)) return null;
+  const attrs = el.attrs.filter((a) => a.name === name);
+  return attrs.length === 1 ? (attrs[0] as { value: string }).value : null;
+}
+
+/** The segments of `html`, in source order (see the file header). */
 function findSegments(html: string): Found[] {
   const found: Found[] = [];
-  // The SVG / MathML elements open around the current token, and which of
-  // them are HTML integration points.
-  const foreign: { readonly name: string; readonly html: boolean }[] = [];
-  const inHtml = () =>
-    foreign.length === 0 || (foreign[foreign.length - 1] as { html: boolean }).html;
-  const inMath = () => foreign.some((f) => f.name === "math");
-  // Open elements, for the translator's context only.
-  const open: string[] = [];
-  // A raw-text element whose content is being read (never a segment).
-  let rawText: string | null = null;
-  // The text run being read: [start, end) of its source.
-  let runStart = -1;
-  let runEnd = -1;
+  const isElement = (n: Node): n is Element => "tagName" in n;
 
-  const where = () => open.slice(-3).join(" > ");
-
-  /** Whether element content read now is text a reader reads. */
-  const textIsSegment = (): boolean => {
-    if (rawText !== null) return false;
-    if (inMath()) return false;
-    const top = foreign[foreign.length - 1];
-    if (top === undefined) return true;
-    // Inside SVG: its text elements, and an integration point's HTML
-    // (`<title>`, `<desc>`, a `<foreignObject>`'s content).
-    return top.html || SVG_TEXT_ELEMENTS.has(top.name);
-  };
-
-  const flushRun = () => {
-    if (runStart < 0) return;
-    const start = runStart;
-    const end = runEnd;
-    runStart = -1;
-    runEnd = -1;
-    if (!textIsSegment()) return;
-    const raw = html.slice(start, end);
+  const textOf = (node: DefaultTreeAdapterTypes.TextNode, path: readonly string[]) => {
+    const loc = node.sourceCodeLocation;
+    if (!loc) return;
+    const raw = html.slice(loc.startOffset, loc.endOffset);
+    // The tree builder joins text across markup it moves (a table's
+    // foster parenting) and drops some characters: only a node whose
+    // bytes are exactly its text is a place a translation may fill.
+    if (decodedText(raw) !== node.value) return;
     const lead = (LEADING_SPACE.exec(raw)?.[0] ?? "").length;
     if (lead === raw.length) return;
     const trail = (TRAILING_SPACE.exec(raw)?.[0] ?? "").length;
-    const coreStart = start + lead;
-    const coreEnd = end - trail;
-    const text = decodedText(html.slice(coreStart, coreEnd));
+    const start = loc.startOffset + lead;
+    const end = loc.endOffset - trail;
+    const text = decodedText(html.slice(start, end));
     if (text.trim().length === 0) return;
     found.push({
-      start: coreStart,
-      end: coreEnd,
+      start,
+      end,
       place: "text",
       text,
-      context: open.length > 0 ? `text in ${where()}` : "text",
+      context: path.length > 0 ? `text in ${path.slice(-3).join(" > ")}` : "text",
     });
   };
 
-  const chars = (t: Token.CharacterToken) => {
-    const loc = t.location;
-    if (!loc) return;
-    if (runStart < 0) runStart = loc.startOffset;
-    runEnd = loc.endOffset;
-  };
-
-  /** The attribute segments of a start tag, read as an HTML or a foreign element. */
-  const attributes = (t: Token.TagToken, foreignElement: boolean) => {
-    for (const a of t.attrs) {
-      const isText = foreignElement
-        ? a.name === "aria-label"
-        : TEXT_ATTRIBUTES.has(a.name) && !inMath();
+  const attributesOf = (el: Element) => {
+    const foreign = el.namespaceURI !== H.NS.HTML;
+    const locs = el.sourceCodeLocation?.attrs;
+    if (!locs) return;
+    for (const a of el.attrs) {
+      const isText = foreign ? a.name === "aria-label" : TEXT_ATTRIBUTES.has(a.name);
       if (!isText || a.value.trim().length === 0) continue;
-      const at = t.location?.attrs?.[a.name];
+      const at = locs[a.name];
       if (!at) continue;
       const written = html.slice(at.startOffset, at.endOffset);
+      // A repeated attribute: the tree keeps the first, the location may
+      // name another; only a written value that reads back as the
+      // element's is a place a translation may fill.
+      if (writtenAttributeValue(a.name, written) !== a.value) continue;
       // `name`, optional whitespace, `=`, optional whitespace, then the value.
       const eq = /^[\t\n\f\r ]*=[\t\n\f\r ]*/.exec(written.slice(a.name.length));
       if (!eq) continue;
@@ -311,8 +224,8 @@ function findSegments(html: string): Found[] {
       const quote: '"' | "'" | "" = q === '"' || q === "'" ? q : "";
       if (quote !== "") {
         valueStart += 1;
-        // An unterminated quote has no closing character to leave out.
         if (valueEnd > valueStart && html[valueEnd - 1] === quote) valueEnd -= 1;
+        else continue;
       }
       // The whitespace around the text stays in the skeleton, as for element content.
       const raw = html.slice(valueStart, valueEnd);
@@ -324,58 +237,58 @@ function findSegments(html: string): Found[] {
         end: valueEnd - trail,
         place: { quote },
         text: a.value.trim(),
-        context: `${a.name} of ${t.tagName}`,
+        context: `${a.name} of ${el.tagName.toLowerCase()}`,
       });
     }
   };
 
-  const tokenizer = new Tokenizer(
-    { sourceCodeLocationInfo: true },
-    {
-      onStartTag(t) {
-        flushRun();
-        if (!inHtml() && breaksOutOfForeign(t)) {
-          while (foreign.length > 0 && !inHtml()) foreign.pop();
-        }
-        const foreignElement = !inHtml() || t.tagName === "svg" || t.tagName === "math";
-        attributes(t, foreignElement);
-        if (inHtml()) {
-          const textState = TEXT_STATES[t.tagName];
-          if (textState !== undefined) {
-            tokenizer.state = textState;
-            if (textState !== TokenizerMode.RCDATA) rawText = t.tagName;
-          } else if ((t.tagName === "svg" || t.tagName === "math") && !t.selfClosing) {
-            foreign.push({ name: t.tagName, html: false });
-          }
-        } else if (!t.selfClosing) {
-          foreign.push({ name: t.tagName, html: INTEGRATION_POINTS.has(t.tagName) });
-        }
-        const isVoid = !foreignElement && VOID_ELEMENTS.has(t.tagName);
-        if (!isVoid && !(foreignElement && t.selfClosing)) open.push(t.tagName);
-      },
-      onEndTag(t) {
-        flushRun();
-        if (rawText === t.tagName) rawText = null;
-        if (foreign[foreign.length - 1]?.name === t.tagName) foreign.pop();
-        const at = open.lastIndexOf(t.tagName);
-        if (at !== -1) open.length = at;
-      },
-      onComment() {
-        flushRun();
-      },
-      onDoctype() {
-        flushRun();
-      },
-      onCharacter: chars,
-      onNullCharacter: chars,
-      onWhitespaceCharacter: chars,
-      onEof() {
-        flushRun();
-      },
-    },
-  );
-  tokenizer.write(html, true);
-  return found.sort((a, b) => a.start - b.start);
+  // Depth-first without recursion: deep markup cannot run out of stack.
+  const stack: { node: Node; path: readonly string[]; inMath: boolean }[] = [];
+  const frag = parseBody(html);
+  for (let i = frag.childNodes.length - 1; i >= 0; i -= 1) {
+    stack.push({ node: frag.childNodes[i] as Node, path: [], inMath: false });
+  }
+  for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
+    const { node, path, inMath } = next;
+    if (node.nodeName === "#text") {
+      const parent = node.parentNode;
+      if (!parent || !isElement(parent)) {
+        textOf(node as DefaultTreeAdapterTypes.TextNode, path);
+        continue;
+      }
+      if (parent.namespaceURI === H.NS.HTML) {
+        textOf(node as DefaultTreeAdapterTypes.TextNode, path);
+      } else if (
+        parent.namespaceURI === H.NS.SVG &&
+        SVG_TEXT_ELEMENTS.has(parent.tagName.toLowerCase())
+      ) {
+        textOf(node as DefaultTreeAdapterTypes.TextNode, path);
+      }
+      continue;
+    }
+    if (!isElement(node)) continue;
+    const name = node.tagName.toLowerCase();
+    // No text and no attribute below these is read as text by a reader.
+    if (NO_TEXT_ANCESTORS.has(name)) continue;
+    const math = inMath || node.namespaceURI === H.NS.MATHML;
+    attributesOf(node);
+    const childPath = [...path, name];
+    for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+      const child = node.childNodes[i] as Node;
+      // MathML is notation: its own text is no segment (HTML inside it is).
+      if (math && child.nodeName === "#text" && node.namespaceURI === H.NS.MATHML) continue;
+      stack.push({ node: child, path: childPath, inMath: math });
+    }
+  }
+  // Source order; a place that would overlap an earlier one is dropped.
+  found.sort((a, b) => a.start - b.start);
+  const out: Found[] = [];
+  for (const f of found) {
+    const last = out[out.length - 1];
+    if (last && f.start < last.end) continue;
+    out.push(f);
+  }
+  return out;
 }
 
 /**
@@ -466,32 +379,45 @@ export function rebuildMarkup(
     .join("");
 }
 
-/** The skeleton of a segmented value as one comparable string. */
-function skeletonOf(seg: SegmentedMarkup): string {
+/** The places of a segmented value: count, order, text or attribute, the quote. */
+function placesOf(seg: SegmentedMarkup): string {
   return JSON.stringify(
-    seg.parts.map((p) =>
-      p.kind === "raw" ? p.source : p.place === "text" ? { s: "text" } : { s: p.place.quote },
+    seg.parts.flatMap((p) =>
+      p.kind === "raw" ? [] : [p.place === "text" ? "text" : `attr${p.place.quote}`],
     ),
   );
 }
 
 /**
- * Everything of `html` but its segment texts, as one string: two values
- * with equal skeletons differ only in text a reader reads.
+ * Whether `html` holds markup that runs or styles anything: a `<script>`
+ * or `<style>` (any namespace), or an `on*` attribute — read by its
+ * tokens, so a tag a tree builder would drop counts too. A core value with
+ * such markup is never a frame for a plugin's text ({@link onSourceMarkup}).
  */
-export function markupSkeleton(html: string): string {
-  return skeletonOf(segmentMarkup(html));
+function carriesActiveMarkup(html: string): boolean {
+  for (const t of htmlTokens(html, { textElements: true })) {
+    if (t.kind !== "start") continue;
+    if (t.name === "script" || t.name === "style") return true;
+    if (t.attrs.some((a) => a.name.toLowerCase().startsWith("on"))) return true;
+  }
+  return false;
 }
 
 /**
- * `value`'s segment texts on `source`'s markup, each escaped for its
- * place by this function (never `value`'s own bytes), or null when the two
- * skeletons differ in any byte, segment count, place or quote.
+ * `value`'s segment texts on `source`'s markup, each escaped for its place
+ * by this function (never `value`'s own bytes), or null when they do not
+ * fit: another number of segments, another order of text and attribute
+ * places, another quote — or a source with markup that runs anything
+ * (`<script>`, `<style>`, `on*`). Only the source's bytes reach the page,
+ * so a source whose markup changed since the translation (an SVG path, a
+ * class) still frames the translated texts, in the source's new markup;
+ * the translation is stale and redone by its plugin, never refused for it.
  */
 export function onSourceMarkup(source: string, value: string): string | null {
+  if (carriesActiveMarkup(source)) return null;
   const s = segmentMarkup(source);
   const v = segmentMarkup(value);
-  if (skeletonOf(s) !== skeletonOf(v)) return null;
+  if (s.segments.length === 0 || placesOf(s) !== placesOf(v)) return null;
   const texts: Record<string, string> = {};
   v.segments.forEach((seg, i) => {
     texts[(s.segments[i] as MarkupSegment).id] = seg.text;
@@ -502,10 +428,20 @@ export function onSourceMarkup(source: string, value: string): string | null {
 }
 
 /**
+ * The value to keep as a translation of `source`: `value` itself when it
+ * is prose (the richtext rule every plugin value meets), else `value`'s
+ * texts on `source`'s markup ({@link onSourceMarkup}), or null when it is
+ * neither — then its markup is its own.
+ */
+export function translationOnSource(source: string, value: string): string | null {
+  if (richtextProblem(value) === null) return value;
+  return onSourceMarkup(source, value);
+}
+
+/**
  * Why `value` may not stand as a translation of `source`, or null when it
- * may: it is prose (the richtext rule every plugin value meets), or it
- * keeps `source`'s markup and changes only text. Otherwise the prose
- * rule's name (`element-svg`, `attribute-onload`, …).
+ * may ({@link translationOnSource}): the prose rule's name otherwise
+ * (`element-svg`, `attribute-onload`, …).
  */
 export function translationMarkupProblem(source: string, value: string): string | null {
   const problem = richtextProblem(value);

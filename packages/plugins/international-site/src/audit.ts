@@ -442,8 +442,8 @@ async function unmovedPropertyTranslationsFinding(deps: ChromeDeps): Promise<Plu
       severity: "warning",
       message: `${pending} page property translation${pending === 1 ? " is" : "s are"} still kept by the language plugin from before page properties became each language page's own fields, so the language pages show their own stored values instead.`,
       fix: {
-        tool: "move_page_property_translations",
-        hint: "Call move_page_property_translations once: it writes them into their language pages as one draft change (a value someone set on a language page on purpose is kept), then Stage.",
+        tool: "translate_all_stale",
+        hint: "translate_all_stale writes them into their language pages first (one change per page; a value someone set on a language page on purpose is kept), then translates what is out of date. Then Stage.",
       },
     },
   ];

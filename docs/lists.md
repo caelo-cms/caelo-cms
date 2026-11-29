@@ -853,18 +853,23 @@ provides five neutral hooks:
    **Overlay values are plugin values** (#1729): each is held to its
    field's rule (`pluginOverlayValue`, `shared/src/lists/resolve.ts`;
    [`dev/external-plugin-brokers.md`](./dev/external-plugin-brokers.md)
-   §4.5). A rich text overlay that breaks the prose rule passes only with
-   exactly the markup of the core value stored at its address (#1819):
-   the host rebuilds it on that markup with the overlay's texts, escaped
-   (`onSourceMarkup`, `shared/src/markup-segments.ts`), so a translation
-   that changes only words reaches the page while any other markup is
-   refused as before. Core's segment helper (`segmentMarkup` /
-   `rebuildMarkup`, re-exported by the plugin SDK) is what lets a
-   translator change only the words: it splits markup into its readable
-   texts — text runs; `alt`, `title`, `aria-label`, `aria-description`,
-   `placeholder`; in SVG the `<title>`, `<desc>`, `<text>` / `<tspan>`
-   content and `aria-label` — each with a stable id and the element or
-   attribute it sits in, and copies everything else byte for byte.
+   §4.5). A rich text overlay that breaks the prose rule passes when its
+   texts fit the places of the core value stored at its address — the
+   same number of texts and attributes, in order (#1819, #1821 review):
+   the host rebuilds the core value's markup with the overlay's texts,
+   escaped (`onSourceMarkup`, `shared/src/markup-segments.ts`), so only
+   core's bytes reach the page and the value meets core's structure check
+   (#1748) like the core value; a core value with `<script>`, `<style>` or
+   `on*` frames no plugin text, and anything else is refused as before.
+   Core's segment helper (`segmentMarkup` / `rebuildMarkup`, re-exported
+   by the plugin SDK) is what lets a translator change only the words: it
+   reads the tree a browser builds and splits markup into its readable
+   texts — Text nodes outside script, style, raw-text and template
+   content; `alt`, `title`, `aria-label`, `aria-description`,
+   `placeholder` on real elements; in SVG the `<title>`, `<desc>`,
+   `<text>` / `<tspan>` content and `aria-label` — each with a stable id
+   and the element or attribute it sits in, and copies everything else
+   byte for byte.
    international-site sends no `page/<id>/props/…` overlay since #1819: a
    language version's properties are that page's own fields, which it
    translates with the page (`translate_variant`); the point still takes

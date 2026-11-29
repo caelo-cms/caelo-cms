@@ -38,8 +38,13 @@ A language version's **page properties** are no list text (#1819): they
 are the page's own core fields, translated with the page
 (`translate_variant`, below). Until #1819 they were stored in
 `page_prop_translations` and laid over the page; that table is read only
-by the one-time move into the pages (`move_page_property_translations`,
-`src/page-prop-move.ts`).
+by the one-time move into the pages (`src/page-prop-move.ts`), which
+`translate_all_stale` and `translate_variant` run before they translate.
+A stored translation reaches a page only as the old overlay showed it: a
+text property escaped, a rich text property as prose or on its source's
+markup; any other row is left out and its page marked out of date, a
+translation of an older source keeps the page out of date, and rows of a
+page the call cannot see (in the trash) are kept.
 
 Each table holds one row per language and address (or entry, or page
 property). Every write goes through `ctx.adminQuery.upsert`, so two chats
@@ -67,11 +72,15 @@ translator gets only its readable texts (core's segment helper,
 `src/segment-strings.ts`) and the translation is rebuilt on the source's
 markup. A rich text without a readable text (a graphic only) is no unit:
 the stored value renders in every language. The host lets a translated
-list text through only with exactly its core source's markup; one with
-other markup is refused when written (`apply_translations`) and when it
-renders. Another graphic per language belongs in an image from the media
-library or in a field the language page holds itself (a page property or
-module field).
+list text through when its texts fit the places of its core source's
+(the same number of texts and attributes, in order): it rebuilds it on
+the source's markup, so only the source's bytes reach the page — after a
+source markup edit too, until the translation is redone. One that does
+not fit is refused when written (`apply_translations`) and when it
+renders, and a source with `<script>`, `<style>` or `on*` frames no
+plugin text at all. Another graphic per language belongs in an image
+from the media library or in a field the language page holds itself (a
+page property or module field).
 
 A layout placement's local list lives in the module's field defaults,
 which have no address; its entries are translated with the placement's
@@ -156,7 +165,7 @@ may decide on such a text, so the rules are stricter than a menu label's:
   chrome; with `pageId`, `pageFields`: per field of the language page
   `automatic`, `own` or `untranslated`, and `sourceChanged` (#1819).
   `pagePropertyMoves` counts the page property translations still
-  waiting for `move_page_property_translations`.
+  waiting for the move (`translate_all_stale` does it).
 - `audit_findings` (core's `auditFindingsOperation`) contributes the
   checks below to the Stage audit, including the list warnings
   `plugin.international-site/list-translation-missing`,
@@ -208,14 +217,20 @@ Every rich text goes to the translator as its readable texts only, each
 with the element or attribute it sits in (`body#t1`, …), and comes back
 rebuilt on the source's markup: an SVG's paths, classes and links never
 reach the model, and an answer that misses a segment or names one that
-was not offered is refused before anything is written.
+was not offered is refused before anything is written. A plain text
+field is read the same way, since core substitutes it raw: its answer is
+written as text (a `<` stays `&lt;`), so a model's answer can never become
+markup on the page. An update lists the existing translation under the
+source's ids, one numbering.
 
 **Own versions** (`src/field-writes.ts`). An editor or the AI may give a
 language version its own value on purpose — an SVG with other text or
 another graphic (`update_pages_many`, `set_page_module_content_many`). The
 plugin records per field what it last wrote (`translated_fields`: the
 source's digest and the written value's; create_variant records the
-copy). A field whose value differs from that is an own version: never
+copy). The row is written before the page and settled after, naming the
+page's previous value meanwhile, so a page write that fails leaves no
+false own version. A field whose value differs from that is an own version: never
 offered to the translator, never overwritten, shown as `own` in
 `intl_status({ pageId })`, with `sourceChanged` once the source changed
 since. `translate_variant({ variantPageId, resumeAutomatic: [ref] })`

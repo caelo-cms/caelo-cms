@@ -27,6 +27,7 @@ import {
   type ListResolveSource,
   type ListTypeDef,
   translationMarkupProblem,
+  translationOnSource,
   validateFieldValue,
   z,
 } from "@caelo-cms/plugin-sdk";
@@ -564,12 +565,17 @@ export async function writeListTranslations(
       }
       written += 1;
     } else if (unit.store === "value") {
+      // #1821 review — a rich text is kept as it renders: prose as it is,
+      // other markup rebuilt on the source's (checkListTranslations refused
+      // any that is neither).
+      const stored =
+        unit.field.type === "richtext" ? (translationOnSource(unit.text, value) ?? value) : value;
       await deps.q.upsert(
         "list_value_translations",
         { locale_code: locale.code, address },
         {
           target: targetOfAddress(address),
-          value,
+          value: stored,
           source_hash: unit.hash,
           status: "translated",
           orphaned_at: null,

@@ -327,10 +327,17 @@ describe("writePageTranslation", () => {
       ownVersionsKept: 0,
       seo: "untranslated",
     });
-    // #1819 — what was written is recorded per field of the language page.
-    expect(d.ledger.map((l) => (l.key as { field: string }).field)).toEqual([
-      "content:main|0:submit_label",
-      "content:main|2|cards[0]:card_title",
+    // #1819 — what was written is recorded per field of the language page:
+    // before the page is written (naming the value it held), and settled
+    // after (#1821 review: a failed write leaves no false own version).
+    const fields = ["content:main|0:submit_label", "content:main|2|cards[0]:card_title"];
+    expect(d.ledger.map((l) => (l.key as { field: string }).field)).toEqual([...fields, ...fields]);
+    expect(
+      d.ledger.slice(0, 2).every((l) => (l.values as { prior_hash: unknown }).prior_hash !== null),
+    ).toBe(true);
+    expect(d.ledger.slice(2).map((l) => l.values)).toEqual([
+      { prior_hash: null },
+      { prior_hash: null },
     ]);
     expect(d.calls).toEqual([
       ["content_instances.rendered_on_many", { ids: ["ci-form", "ci-cards", "ci-card-1"] }],

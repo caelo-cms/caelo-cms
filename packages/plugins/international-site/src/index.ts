@@ -87,7 +87,11 @@ import {
   setListItemVisibility,
 } from "./list-translation-ops.js";
 import { EVERY_LANGUAGE, setNeutralTerms } from "./neutral-terms.js";
-import { movePagePropertyTranslations, pendingPropertyMoves } from "./page-prop-move.js";
+import {
+  movedAnything,
+  movePagePropertyTranslations,
+  pendingPropertyMoves,
+} from "./page-prop-move.js";
 import {
   adoptedAfterSourceMetaFill,
   currentSourceFingerprint,
@@ -1442,6 +1446,8 @@ export default definePlugin<PluginContextTier1>({
       source_hash: "text",
       written_hash: "text",
       written_by: "enum:copy,translation,move",
+      // #1821 review — the page's value before a write under way.
+      prior_hash: "text",
       created_at: "timestamp",
     },
     // Page properties of a language version, as stored before #1819 (they
@@ -1888,7 +1894,7 @@ export default definePlugin<PluginContextTier1>({
                 pagePropertyMoves: {
                   pending,
                   nextStep:
-                    "move_page_property_translations writes them into their language pages as one draft change (a value set there on purpose is kept); then Stage.",
+                    "translate_all_stale writes them into their language pages first (a value set there on purpose is kept), then translates what is out of date; then Stage.",
                 },
               };
         })()),
@@ -1915,10 +1921,6 @@ export default definePlugin<PluginContextTier1>({
             })()),
       };
     },
-
-    /** #1819 — the one-time move of stored page property translations into their pages. */
-    move_page_property_translations: async (ctx) =>
-      movePagePropertyTranslations(await chromeDepsOf(ctx)),
 
     /**
      * The `languages` editor toolbar item: the shown page's language and
@@ -2262,9 +2264,16 @@ export default definePlugin<PluginContextTier1>({
         };
       }
       const ai = aiOf(ctx);
-      const result = await translateVariantPage(await chromeDepsOf(ctx), ai, parsed);
+      const deps = await chromeDepsOf(ctx);
+      // #1819 — the page's stored property translations go into it first.
+      const moves = await movePagePropertyTranslations(deps, { pageIds: [parsed.variantPageId] });
+      const result = await translateVariantPage(deps, ai, parsed);
       const nextStep = outcomeNextStep(result);
-      return nextStep ? { ...result, nextStep } : result;
+      return {
+        ...result,
+        ...(movedAnything(moves) ? { propertyMoves: moves } : {}),
+        ...(nextStep ? { nextStep } : {}),
+      };
     },
 
     /**
@@ -2275,11 +2284,18 @@ export default definePlugin<PluginContextTier1>({
      */
     translate_all_stale: async (ctx) => {
       const q = adminQueryOf(ctx);
+      // #1819 — page property translations stored before they became the
+      // pages' own fields go into their pages first (no AI): a page they
+      // leave out of date is then among the stale ones.
+      const moves = await movePagePropertyTranslations(await chromeDepsOf(ctx));
+      const withMoves = <T extends object>(r: T): T =>
+        movedAnything(moves) ? { ...r, propertyMoves: moves } : r;
       const stale = (await q.list("page_variants", {
         translation_status: "needs_update",
         limit: 500,
       })) as unknown as PageVariantRow[];
-      if (isAiDelegated(ctx)) return allStaleWorkItems(await chromeDepsOf(ctx), stale);
+      if (isAiDelegated(ctx))
+        return withMoves(await allStaleWorkItems(await chromeDepsOf(ctx), stale));
       const deps = await chromeDepsOf(ctx);
       const translated: string[] = [];
       const seoStale: string[] = [];
@@ -2321,7 +2337,7 @@ export default definePlugin<PluginContextTier1>({
           }
         }
       }
-      return {
+      return withMoves({
         translated: translated.length,
         failed,
         chromeTranslated,
@@ -2338,7 +2354,7 @@ export default definePlugin<PluginContextTier1>({
           : seoStale.length > 0
             ? { nextStep: SEO_STALE_NEXT_STEP }
             : {}),
-      };
+      });
     },
 
     /**
@@ -2680,16 +2696,7 @@ export default definePlugin<PluginContextTier1>({
         properties: { pageId: { type: "string", format: "uuid" } },
       },
     },
-    {
-      name: "move_page_property_translations",
-      description:
-        "Move the page property translations this plugin kept from before page properties became each language page's own fields into their language pages — ONE draft change; Stage it afterwards. A value a language page already holds on purpose is kept (listed in keptOwn). " +
-        "Use when intl_status shows pagePropertyMoves or the Stage audit names page-property-translations-not-moved; once is enough (a second call finds nothing).",
-      operationName: "move_page_property_translations",
-      // Content write on the chat's branch.
-      requiredPermission: "content.write",
-      inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
-    },
+
     {
       name: "create_variant",
       description:

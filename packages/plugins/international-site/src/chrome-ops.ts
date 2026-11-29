@@ -604,10 +604,11 @@ export async function prepareChromeTranslation(
     if (args.targetKeys && !args.targetKeys.includes(t.key)) continue;
     // #1819 — rich texts go to the translator as their texts only.
     const segmented = segmentStrings(
+      // A chrome variant is a plugin value the host checks where it renders.
       translatableStrings(t.fields, t.values, chromeListContext(deps, t.kind)).map((s) => ({
         path: s.path,
         text: s.text,
-        richtext: s.richtext === true,
+        kind: s.richtext === true ? ("rich" as const) : ("verbatim" as const),
       })),
     );
     const strings = segmented.offered;
@@ -632,10 +633,14 @@ export async function prepareChromeTranslation(
   const offeredLists = (listState ? listWorkTargets(listState, locale.code) : []).map((t, i) => {
     const id = `c${offered.length + i}`;
     const segmented = segmentStrings(
+      // A list text is an overlay value the host checks where it renders.
       t.units.map((u) => ({
         path: u.address,
         text: u.text,
-        richtext: u.field.type === "richtext" && u.link === undefined && u.term === undefined,
+        kind:
+          u.field.type === "richtext" && u.link === undefined && u.term === undefined
+            ? ("rich" as const)
+            : ("verbatim" as const),
       })),
     );
     segments.set(id, segmented);

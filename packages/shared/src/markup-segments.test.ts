@@ -2,20 +2,39 @@
 
 /**
  * #1819 — a translation sees only a value's text and rebuilds the value
- * on its own markup: segments, the byte-exact skeleton, the answer checks,
- * escaping (a translated `<` stays text) and the skeleton comparison the
- * list resolver holds a plugin's overlay to.
+ * on its own markup: segments read from the tree a browser builds, the
+ * byte-exact rest, the answer checks, escaping (a translated `<` stays
+ * text) and the rule the list resolver holds a plugin's overlay to.
  */
 
 import { describe, expect, it } from "bun:test";
+import { type DefaultTreeAdapterTypes, defaultTreeAdapter, html as H, parseFragment } from "parse5";
 import {
-  markupSkeleton,
   onSourceMarkup,
   rebuildMarkup,
   segmentAnswerProblem,
   segmentMarkup,
   translationMarkupProblem,
 } from "./markup-segments.js";
+
+/** Whether a browser's tree holds `QQMARKQQ` inside a script or style element. */
+function markerInCode(html: string): boolean {
+  const body = defaultTreeAdapter.createElement("body", H.NS.HTML, []);
+  const stack: DefaultTreeAdapterTypes.Node[] = [
+    parseFragment(body, html, { scriptingEnabled: true }),
+  ];
+  for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+    if ("tagName" in n && (n.tagName === "script" || n.tagName === "style")) {
+      if (
+        JSON.stringify(n.childNodes.map((c) => ("value" in c ? c.value : ""))).includes("QQMARKQQ")
+      ) {
+        return true;
+      }
+    }
+    if ("childNodes" in n) stack.push(...n.childNodes);
+  }
+  return false;
+}
 
 /** Every segment's text, by id. */
 const textsOf = (html: string) =>
@@ -53,7 +72,7 @@ describe("segmentMarkup", () => {
         '<path d="M12 2a10 10 0 1 0 0 20"/><circle cx="12" cy="12" r="4"></circle>' +
         '<text x="2" y="20">EN Wert <tspan font-weight="bold">EN hoch</tspan></text></svg>',
     );
-    expect(markupSkeleton(en)).toBe(markupSkeleton(ICON));
+    expect(segmentMarkup(en).segments.length).toBe(segmentMarkup(ICON).segments.length);
   });
 
   it("nested inline markup: one segment per run of text, the tags in the skeleton", () => {
@@ -95,7 +114,10 @@ describe("segmentMarkup", () => {
     expect(out).toBe(
       '<p title="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">a &lt; b &lt;script&gt;alert(1)&lt;/script&gt; &amp; &#39;c&#39;</p>',
     );
-    expect(markupSkeleton(out)).toBe(markupSkeleton(html));
+    expect(segmentMarkup(out).segments.map((x) => x.text)).toEqual([
+      '"><script>alert(1)</script>',
+      "a < b <script>alert(1)</script> & 'c'",
+    ]);
   });
 
   it("an unquoted attribute value: escaped so it stays one value", () => {
@@ -154,6 +176,67 @@ describe("segmentMarkup", () => {
   });
 });
 
+describe("#1821 review — text is what the browser's tree holds as text", () => {
+  it.each([
+    [
+      "an SVG left open before a script",
+      "<svg><text>Label</svg><script>var x = 1; /* <b> */ y = 2;</script>",
+    ],
+    [
+      "a </p> breakout inside SVG text",
+      "<svg><text>A</p><script>/*<b>*/ go();</script></text></svg>",
+    ],
+    [
+      "an ignored </foreignObject> over an open div",
+      "<svg><foreignObject><div></foreignObject><script>/*<b>*/ go();</script></div></svg>",
+    ],
+    [
+      "an ignored </title> over an open p",
+      "<svg><title><p></title><script>/*<b>*/ go();</script></svg>",
+    ],
+    [
+      "MathML annotation-xml",
+      "<math><annotation-xml><script>/*<p>*/ go();</script></annotation-xml></math>",
+    ],
+  ])("%s: no segment lands in a script", (_what, html) => {
+    // Every segment answered with a marker: a browser's tree must never
+    // hold the marker in a <script> (or <style>).
+    const seg = segmentMarkup(html);
+    const out = rebuildMarkup(seg, Object.fromEntries(seg.segments.map((x) => [x.id, "QQMARKQQ"])));
+    expect(markerInCode(out)).toBe(false);
+    expect(seg.segments.map((x) => x.text).join(" ")).not.toMatch(/y = 2|var x/);
+  });
+
+  it("a CDATA section inside SVG text is copied, never a segment", () => {
+    const html = "<svg><text><![CDATA[a>b]]></text></svg><p>after</p>";
+    expect(segmentMarkup(html).segments.map((x) => x.text)).toEqual(["after"]);
+  });
+
+  it("text a table's foster parenting joins across markup is no segment", () => {
+    const html = "<table>a<tr><td>Zelle</td></tr>b</table>";
+    const texts = segmentMarkup(html).segments.map((x) => x.text);
+    expect(texts).toContain("Zelle");
+    expect(texts.some((t) => t.includes("<"))).toBe(false);
+    expect(rebuildMarkup(segmentMarkup(html), textsOf(html))).toBe(html);
+  });
+
+  it("a repeated attribute is no place for a translation unless its written value is the element's", () => {
+    const seg = segmentMarkup('<img alt="a" alt="b" src="x.png">');
+    expect(seg.segments.map((x) => x.text)).not.toContain("b");
+  });
+
+  it("text inside a template is inert and no segment", () => {
+    expect(
+      segmentMarkup("<template><p>Vorlage</p></template><p>Text</p>").segments.map((x) => x.text),
+    ).toEqual(["Text"]);
+  });
+
+  it("CRLF line ends round-trip byte for byte", () => {
+    const html = '<p title="a\r\nb">x\r\ny</p>';
+    expect(rebuildMarkup(segmentMarkup(html), textsOf(html))).toBe(html);
+  });
+});
+
 describe("segmentAnswerProblem / rebuildMarkup refuse an answer that is not one", () => {
   const seg = segmentMarkup("<p>Eins <b>zwei</b> drei</p>");
 
@@ -187,7 +270,7 @@ describe("onSourceMarkup / translationMarkupProblem — the markup is the source
     const noscript = "<noscript>x</noscript><p>Text</p>";
     expect(
       onSourceMarkup(noscript, "<noscript><img src=x onerror=alert(1)></noscript><p>Text</p>"),
-    ).toBeNull();
+    ).toBe(noscript);
   });
 
   it.each([
@@ -195,15 +278,35 @@ describe("onSourceMarkup / translationMarkupProblem — the markup is the source
     ["a changed path", ICON.replace("M12 2a10", "M0 0a10")],
     ["an added handler", ICON.replace('role="img"', 'role="img" onload="alert(1)"')],
     ["an added script", ICON.replace("<title>", "<script>alert(1)</script><title>")],
+    ["other whitespace", ICON.replace("<title>Domain", "<title> Domain")],
+  ])(
+    "%s: only the source's bytes come back, with the value's texts (#1821 review)",
+    (_what, value) => {
+      expect(onSourceMarkup(ICON, value)).toBe(ICON);
+      expect(translationMarkupProblem(ICON, value)).toBeNull();
+    },
+  );
+
+  it.each([
     [
       "a changed quote",
       ICON.replace('aria-label="Grafik Domain-Portfolio"', "aria-label='Grafik Domain-Portfolio'"),
     ],
     ["a dropped text", ICON.replace("Ein Kreis", "")],
-    ["other whitespace", ICON.replace("<title>Domain", "<title> Domain")],
-  ])("%s is not the source's markup", (_what, value) => {
+    ["an added text", ICON.replace("</svg>", "<text>Mehr</text></svg>")],
+  ])("%s does not fit the source's places", (_what, value) => {
     expect(onSourceMarkup(ICON, value)).toBeNull();
     expect(translationMarkupProblem(ICON, value)).toBe("element-svg");
+  });
+
+  it("a source that runs anything is never a frame for a plugin's text", () => {
+    for (const source of [
+      "<p>Hallo</p><script>go()</script>",
+      "<style>p{}</style><p>Hallo</p>",
+      '<p onclick="go()">Hallo</p>',
+    ]) {
+      expect(onSourceMarkup(source, source.replace("Hallo", "Hello"))).toBeNull();
+    }
   });
 
   it("prose passes as it always did, whatever the source", () => {

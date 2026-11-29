@@ -17,7 +17,12 @@ import {
   pageSlotsOf,
   parsePageTranslationAnswer,
 } from "./page-translation.js";
-import { decodeAnswers, offeredStringLines, segmentStrings } from "./segment-strings.js";
+import {
+  decodeAnswers,
+  existingTranslation,
+  offeredStringLines,
+  segmentStrings,
+} from "./segment-strings.js";
 import { alignSlots, buildSlotIndex, slotKeyOf } from "./translation.js";
 import { NO_HEAD_TEXTS } from "./translation-contract.js";
 
@@ -27,10 +32,10 @@ const PROSE = "<p>Hallo <strong>Welt</strong></p>";
 
 describe("segmentStrings / decodeAnswers", () => {
   const segmented = segmentStrings([
-    { path: "heading", text: "Jetzt testen", richtext: false },
-    { path: "icon", text: ICON, richtext: true },
-    { path: "body", text: PROSE, richtext: true },
-    { path: "graphic", text: '<svg><path d="M0 0h1"/></svg>', richtext: true },
+    { path: "heading", text: "Jetzt testen", kind: "verbatim" },
+    { path: "icon", text: ICON, kind: "rich" },
+    { path: "body", text: PROSE, kind: "rich" },
+    { path: "graphic", text: '<svg><path d="M0 0h1"/></svg>', kind: "rich" },
   ]);
 
   it("offers plain texts whole and rich texts as their readable texts, with where each sits", () => {
@@ -86,7 +91,7 @@ describe("segmentStrings / decodeAnswers", () => {
 
   it("refuses a rich text answered as a whole, and missing, unknown or empty segments", () => {
     expect(() => decodeAnswers(segmented, { icon: ICON }, "slot s0")).toThrow(
-      'slot s0: "icon" is rich text',
+      'slot s0: "icon" holds markup',
     );
     expect(() => decodeAnswers(segmented, { "icon#t1": "Fast" }, "slot s0")).toThrow(/t2/);
     expect(() =>
@@ -95,6 +100,63 @@ describe("segmentStrings / decodeAnswers", () => {
     expect(() =>
       decodeAnswers(segmented, { "icon#t1": "Fast", "icon#t2": "  " }, "slot s0"),
     ).toThrow(/t2/);
+  });
+});
+
+describe("#1821 review — a core field's plain text can never become markup", () => {
+  const segmented = segmentStrings([
+    { path: "note", text: "Hinweis", kind: "core-text" },
+    { path: "teaser", text: "Klick <b>hier</b>", kind: "core-text" },
+    { path: "fine", text: "AGB &amp; Datenschutz", kind: "core-text" },
+  ]);
+
+  it("one text is offered whole under its own path; one with markup by its texts", () => {
+    expect(segmented.offered.map((o) => [o.path, o.text])).toEqual([
+      ["note", "Hinweis"],
+      ["teaser#t1", "Klick"],
+      ["teaser#t2", "hier"],
+      ["fine", "AGB & Datenschutz"],
+    ]);
+  });
+
+  it("an answer with markup is written as text", () => {
+    const out = decodeAnswers(
+      segmented,
+      {
+        note: "Note <img src=x onerror=alert(1)>",
+        "teaser#t1": "Click",
+        "teaser#t2": "<script>here</script>",
+        fine: "Terms & privacy",
+      },
+      "slot s0",
+    );
+    expect(out).toEqual({
+      note: "Note &lt;img src=x onerror=alert(1)&gt;",
+      teaser: "Click <b>&lt;script&gt;here&lt;/script&gt;</b>",
+      fine: "Terms &amp; privacy",
+    });
+  });
+
+  it("verbatim strings stay as they are (the host checks them where they render)", () => {
+    const v = segmentStrings([{ path: "label", text: "A & B", kind: "verbatim" }]);
+    expect(decodeAnswers(v, { label: "C <b>& D" }, "target c0")).toEqual({ label: "C <b>& D" });
+  });
+});
+
+describe("#1821 review — an update lists the existing translation under the source's ids", () => {
+  const source = segmentStrings([{ path: "icon", text: ICON, kind: "rich" }]);
+
+  it("per source id when the translation has the source's texts", () => {
+    const en = ICON.replaceAll("Schnell", "Fast");
+    expect(existingTranslation(source, { icon: en })).toEqual([
+      { path: "icon#t1", text: "Fast", context: "aria-label of svg" },
+      { path: "icon#t2", text: "Fast", context: "text in svg > title" },
+    ]);
+  });
+
+  it("left out when it has other texts (it is translated anew)", () => {
+    const other = '<svg role="img" aria-label="Fast"><path d="M0 0"/></svg>';
+    expect(existingTranslation(source, { icon: other })).toEqual([]);
   });
 });
 
@@ -129,7 +191,10 @@ describe("a page translation answer is held to its segments", () => {
     Object.entries(slot.values).map(([path, text]) => ({
       path,
       text: text as string,
-      richtext: source.rich.get(slotKeyOf(slot))?.has(path) === true,
+      kind:
+        source.rich.get(slotKeyOf(slot))?.has(path) === true
+          ? ("rich" as const)
+          : ("core-text" as const),
     })),
   );
   const prepared: PreparedPageTranslation = {
@@ -203,7 +268,7 @@ describe("a page translation answer is held to its segments", () => {
 });
 
 describe("a chrome / list translation answer is held to its segments", () => {
-  const segmented = segmentStrings([{ path: "list/l1/item/i1/svg", text: ICON, richtext: true }]);
+  const segmented = segmentStrings([{ path: "list/l1/item/i1/svg", text: ICON, kind: "rich" }]);
   const prepared = {
     locale: en,
     sourceLocale: de,

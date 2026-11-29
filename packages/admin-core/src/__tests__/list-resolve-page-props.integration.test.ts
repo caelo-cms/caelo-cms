@@ -628,19 +628,37 @@ describe("#1819 — list overlays keep the core source's markup", () => {
     );
   }, 60_000);
 
-  it("a translation with other markup is refused when written, and refused when a plugin's row carries it", async () => {
-    const refused = await intlError("apply_translations", {
-      items: [
-        {
-          kind: "addresses",
-          localeCode: "en",
-          translations: [{ address: address(), value: svg("Fast", OWN_SHAPE) }],
+  it("other markup never reaches the page: kept to the source's when it fits, refused when it does not", async () => {
+    const write = (value: string) =>
+      runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "international-site",
+        operationName: "apply_translations",
+        args: {
+          items: [
+            { kind: "addresses", localeCode: "en", translations: [{ address: address(), value }] },
+          ],
         },
-      ],
-    });
-    expect(refused).toContain("markup its source does not have");
-    expect(refused).toContain("media library");
-    // The plugin's own row, as a hostile or broken plugin could leave it.
+      });
+    // Another number of texts: no place for them in the source's markup.
+    const refused = await write(
+      svg("Fast", '<text>more</text><circle cx="5" cy="5" r="4"></circle>'),
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.ok ? "" : refused.error.message).toContain("markup its source does not have");
+    expect(refused.ok ? "" : refused.error.message).toContain("media library");
+    // Other markup with the source's texts: stored as it renders, on the source's markup.
+    expect((await write(svg("Fast", OWN_SHAPE))).ok).toBe(true);
+    const stored = await sqlPlugin(
+      (tx) =>
+        tx`SELECT value FROM plugin_international_site.list_value_translations
+           WHERE address = ${address()} AND locale_code = 'en' AND caelo_deleted_at IS NULL` as Promise<
+          { value: string }[]
+        >,
+    );
+    expect(stored.map((r) => r.value)).toEqual([svg("Fast")]);
+    // The plugin's own row, as a hostile or broken plugin could leave it:
+    // only the source's bytes reach the page.
     const sneaked = svg("Fast", '<circle cx="5" cy="5" r="4" onclick="alert(1)"></circle>');
     await sqlPlugin(
       (tx) =>
@@ -648,55 +666,135 @@ describe("#1819 — list overlays keep the core source's markup", () => {
            WHERE address = ${address()} AND locale_code = 'en'`,
     );
     const hub = await shown(ids.enHub);
-    expect(hub.missing).toContain(
+    expect(hub.missing).toEqual([]);
+    expect(hub.html).not.toContain("onclick");
+    expect(hub.html).toContain(svg("Fast"));
+    // A row that does not fit the source's texts is refused at render.
+    const extra = svg("Fast", '<text>more</text><circle cx="5" cy="5" r="4"></circle>');
+    await sqlPlugin(
+      (tx) =>
+        tx`UPDATE plugin_international_site.list_value_translations SET value = ${extra}
+           WHERE address = ${address()} AND locale_code = 'en'`,
+    );
+    expect((await shown(ids.enHub)).missing).toContain(
       `plugin-value-refused:international-site.list-resolve.${address()}:element-svg`,
     );
-    expect(hub.html).not.toContain("onclick");
-    await intl("translate_chrome", { localeCode: "en" });
+    // Back to the translation translate_chrome wrote (its source is unchanged,
+    // so it would not offer the entry again).
+    await sqlPlugin(
+      (tx) =>
+        tx`UPDATE plugin_international_site.list_value_translations SET value = ${svg("Chart schnell")}
+           WHERE address = ${address()} AND locale_code = 'en'`,
+    );
+    expect((await shown(ids.enHub)).missing).toEqual([]);
   }, 120_000);
 });
 
 describe("#1819 — the stored page property translations move into the pages once", () => {
-  it("moves a translation over the source's copy, keeps a page's own value, and finds nothing the second time", async () => {
-    // As the previous release left it: the second article's English
-    // property still the German copy with its translation in the plugin's
-    // row; the first article's English property set by hand.
-    await sysOp("pages.update", {
-      pageId: ids.enSecond,
-      properties: { grafik_svg: svg("Grafik DNS") },
+  /** The plugin's change detector of a source text (list-translation.ts `textHash`). */
+  const textHash = (text: string) => {
+    let h = 5381;
+    for (let i = 0; i < text.length; i += 1) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+    return `djb2:${(h >>> 0).toString(16)}:${text.length}`;
+  };
+  type Moves = {
+    moved: number;
+    keptOwn: { pageId: string }[];
+    refused: { pageId: string; property: string }[];
+    waiting: number;
+  };
+  /** As the previous release left a page: its copy of the source, its translation in a row. */
+  const legacy = async (pageId: string, value: string, sourceHash: string) => {
+    await sqlPlugin(async (tx) => {
+      await tx`DELETE FROM plugin_international_site.translated_fields
+               WHERE field = 'props.grafik_svg' AND page_id = ${pageId}::uuid`;
+      await tx`INSERT INTO plugin_international_site.page_prop_translations
+                 (locale_code, page_id, field, value, source_hash, status)
+               VALUES ('en', ${pageId}::uuid, 'grafik_svg', ${value}, ${sourceHash}, 'translated')`;
     });
+  };
+  const DNS_SOURCE = svg("Grafik DNS");
+
+  it("moves a translation over the source's copy, keeps a page's own value, and finds nothing the second time", async () => {
+    await sysOp("pages.update", { pageId: ids.enSecond, properties: { grafik_svg: DNS_SOURCE } });
     await sysOp("pages.update", {
       pageId: ids.enArticle,
       properties: { grafik_svg: svg("Own chart", OWN_SHAPE) },
     });
-    await sqlPlugin(async (tx) => {
-      await tx`DELETE FROM plugin_international_site.translated_fields
-               WHERE field = 'props.grafik_svg'
-                 AND page_id IN (${ids.enSecond}::uuid, ${ids.enArticle}::uuid)`;
-      await tx`INSERT INTO plugin_international_site.page_prop_translations
-                 (locale_code, page_id, field, value, source_hash, status)
-               VALUES ('en', ${ids.enSecond}::uuid, 'grafik_svg', ${svg("Chart DNS (stored)")}, 'h', 'translated'),
-                      ('en', ${ids.enArticle}::uuid, 'grafik_svg', ${svg("Chart old (stored)")}, 'h', 'translated')`;
-    });
+    await legacy(ids.enSecond, svg("Chart DNS (stored)"), textHash(DNS_SOURCE));
+    await legacy(
+      ids.enArticle,
+      svg("Chart old (stored)"),
+      textHash(svg("Grafik Domain-Portfolio neu")),
+    );
     const status = await intl<{ pagePropertyMoves?: { pending: number } }>("intl_status");
     expect(status.pagePropertyMoves?.pending).toBe(2);
-    const first = await intl<{ moved: number; keptOwn: { pageId: string }[] }>(
-      "move_page_property_translations",
-    );
-    expect(first.moved).toBe(1);
-    expect(first.keptOwn.map((k) => k.pageId)).toEqual([ids.enArticle]);
+    const first = await intl<{ propertyMoves: Moves }>("translate_all_stale");
+    expect(first.propertyMoves.moved).toBe(1);
+    expect(first.propertyMoves.keptOwn.map((k) => k.pageId)).toEqual([ids.enArticle]);
     expect((await properties(ids.enSecond)).grafik_svg).toBe(svg("Chart DNS (stored)"));
     expect((await properties(ids.enArticle)).grafik_svg).toBe(svg("Own chart", OWN_SHAPE));
     expect((await fieldStates(ids.enSecond)).get("props.grafik_svg")?.state).toBe("automatic");
     expect((await fieldStates(ids.enArticle)).get("props.grafik_svg")?.state).toBe("own");
-    const second = await intl<{ moved: number; keptOwn: unknown[]; nextStep: string }>(
-      "move_page_property_translations",
-    );
-    expect(second).toMatchObject({ moved: 0, keptOwn: [], nextStep: "Nothing was left to move." });
+    const second = await intl<{ propertyMoves?: Moves }>("translate_all_stale");
+    expect(second.propertyMoves).toBeUndefined();
     expect((await intl<{ pagePropertyMoves?: unknown }>("intl_status")).pagePropertyMoves).toBe(
       undefined,
     );
-  }, 120_000);
+  }, 180_000);
+
+  it("#1821 review — a stored translation with markup of its own reaches the page only on the source's markup", async () => {
+    await sysOp("pages.update", { pageId: ids.enSecond, properties: { grafik_svg: DNS_SOURCE } });
+    const handler = svg("Chart DNS").replace('role="img"', 'role="img" onload="window.__pwned=1"');
+    await legacy(ids.enSecond, handler, textHash(DNS_SOURCE));
+    const moved = await intl<{ propertyMoves: Moves }>("translate_all_stale");
+    expect(moved.propertyMoves.moved).toBe(1);
+    expect((await properties(ids.enSecond)).grafik_svg).toBe(svg("Chart DNS"));
+    const hub = await shown(ids.enHub);
+    expect(hub.missing).toEqual([]);
+    expect(hub.html).not.toContain("onload");
+  }, 180_000);
+
+  it("#1821 review — one that does not fit is left out and its page translated again", async () => {
+    await sysOp("pages.update", { pageId: ids.enSecond, properties: { grafik_svg: DNS_SOURCE } });
+    await legacy(
+      ids.enSecond,
+      svg("Chart DNS", '<text>more</text><circle cx="5" cy="5" r="4"></circle>'),
+      textHash(DNS_SOURCE),
+    );
+    const out = await intl<{ propertyMoves: Moves; translated: number }>("translate_all_stale");
+    expect(out.propertyMoves.refused).toMatchObject([
+      { pageId: ids.enSecond, property: "grafik_svg" },
+    ]);
+    // The page was marked out of date and translated in the same call.
+    expect((await properties(ids.enSecond)).grafik_svg).toBe(svg("Chart DNS"));
+  }, 180_000);
+
+  it("#1821 review — a translation of an older source stays stale: the page is translated again", async () => {
+    await sysOp("pages.update", { pageId: ids.enSecond, properties: { grafik_svg: DNS_SOURCE } });
+    await legacy(ids.enSecond, svg("Chart DNS OLD"), textHash(svg("Grafik DNS alt")));
+    const out = await intl<{ propertyMoves: Moves }>("translate_all_stale");
+    expect(out.propertyMoves.moved).toBe(1);
+    // Not taken as current: the page was out of date and is translated anew.
+    expect((await properties(ids.enSecond)).grafik_svg).toBe(svg("Chart DNS"));
+  }, 180_000);
+
+  it("#1821 review — rows of a page the call cannot see are kept, never deleted", async () => {
+    const unseen = crypto.randomUUID();
+    await legacy(unseen, svg("Chart"), textHash(DNS_SOURCE));
+    const out = await intl<{ propertyMoves: Moves }>("translate_all_stale");
+    expect(out.propertyMoves.waiting).toBe(1);
+    const left = await sqlPlugin(
+      (tx) =>
+        tx`SELECT id FROM plugin_international_site.page_prop_translations
+           WHERE page_id = ${unseen}::uuid AND caelo_deleted_at IS NULL` as Promise<unknown[]>,
+    );
+    expect(left).toHaveLength(1);
+    await sqlPlugin(
+      (tx) =>
+        tx`DELETE FROM plugin_international_site.page_prop_translations WHERE page_id = ${unseen}::uuid`,
+    );
+  }, 180_000);
 });
 
 describe("#1819 — a variant translated before properties joined the page's fingerprint", () => {

@@ -29,6 +29,7 @@ import {
   loadFieldWrites,
   propRef,
   recordFieldWrites,
+  settleFieldWrites,
   sourceChangedSince,
   valueDigest,
 } from "./field-writes.js";
@@ -37,6 +38,7 @@ import { isTranslatableField } from "./list-translation.js";
 import { translationGlossary } from "./neutral-terms.js";
 import {
   decodeAnswers,
+  existingTranslation,
   type OfferedString,
   type SegmentedStrings,
   segmentStrings,
@@ -536,9 +538,16 @@ export async function propertiesStillCopies(
   const stored = (await deps.q.list("page_prop_translations", {
     page_id: variantPageId,
     limit: 1000,
-  })) as unknown as { field: string; value: string | null; status: string }[];
+  })) as unknown as { field: string; value: string | null; source_hash: string | null }[];
+  // #1821 review — only a translation of the CURRENT source text counts:
+  // one made from an older source (needs_update, or a hash that no longer
+  // matches) leaves the variant out of date.
   const translatedOldWay = new Set(
-    stored.filter((r) => r.value !== null && r.status !== "orphaned").map((r) => r.field),
+    stored
+      .filter(
+        (r) => r.value !== null && r.source_hash === valueDigest(source.properties?.[r.field]),
+      )
+      .map((r) => r.field),
   );
   // A property the version lacks is as untranslated as a copy of the source's.
   return names.some((n) => {
@@ -708,7 +717,6 @@ export async function preparePageTranslation(
     sourceSlots,
     alignment,
     sourceRich: source.rich,
-    variantRich: variant.rich,
     sourceProps,
     variantProperties,
     ledger: await loadFieldWrites(q, args.variantPageId),
@@ -750,9 +758,12 @@ export async function preparePageTranslation(
   }
 
   const segmentContext =
-    (segs: ReadonlyMap<string, SegmentedStrings>) =>
+    (offered: ReadonlyMap<string, readonly OfferedString[]>) =>
     (slot: ContentSlot, path: string): string | undefined =>
-      segs.get(slotKeyOf(slot))?.offered.find((o) => o.path === path)?.context;
+      offered.get(slotKeyOf(slot))?.find((o) => o.path === path)?.context;
+  const sourceOffered = new Map(
+    [...fields.slotSegments].map(([key, seg]) => [key, seg.offered] as const),
+  );
   const prompt =
     mode === "full"
       ? buildFullTranslationPrompt({
@@ -765,7 +776,7 @@ export async function preparePageTranslation(
           sourceHeadTexts,
           sourceSlots: fields.offeredSlots,
           sourceProperties: fields.propertySegments.offered,
-          contextOf: segmentContext(fields.slotSegments),
+          contextOf: segmentContext(sourceOffered),
           glossary,
           styleGuide,
         })
@@ -778,7 +789,7 @@ export async function preparePageTranslation(
           sourceMetaDescription,
           sourceSlots: fields.offeredSlots,
           sourceProperties: fields.propertySegments.offered,
-          contextOf: segmentContext(fields.slotSegments),
+          contextOf: segmentContext(sourceOffered),
           variantTitle,
           variantShortTitle,
           variantMetaDescription,
@@ -786,7 +797,7 @@ export async function preparePageTranslation(
           variantHeadTexts,
           variantSlots: fields.offeredVariantSlots,
           variantProperties: fields.variantPropertyStrings,
-          variantContextOf: segmentContext(fields.variantSegments),
+          variantContextOf: segmentContext(fields.variantOffered),
           alignment,
           glossary,
           styleGuide,
@@ -829,7 +840,8 @@ interface OfferedFields {
   readonly offeredSlots: ContentSlot[];
   readonly slotSegments: Map<string, SegmentedStrings>;
   readonly offeredVariantSlots: ContentSlot[];
-  readonly variantSegments: Map<string, SegmentedStrings>;
+  /** Per variant slot key: the strings its existing translation is listed by. */
+  readonly variantOffered: Map<string, readonly OfferedString[]>;
   readonly propertySegments: SegmentedStrings;
   readonly variantPropertyStrings: readonly OfferedString[];
   readonly own: Set<string>;
@@ -847,7 +859,6 @@ function offerFields(input: {
   readonly sourceSlots: readonly ContentSlot[];
   readonly alignment: readonly SlotAlignment[];
   readonly sourceRich: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly variantRich: ReadonlyMap<string, ReadonlySet<string>>;
   readonly sourceProps: {
     readonly texts: Readonly<Record<string, string>>;
     readonly rich: ReadonlySet<string>;
@@ -889,51 +900,48 @@ function offerFields(input: {
       Object.entries(s.values).flatMap(([path, text]) =>
         typeof text !== "string" || (v !== undefined && own.has(contentRef(slotKeyOf(v), path)))
           ? []
-          : [{ path, text, richtext: rich?.has(path) === true }],
+          : [{ path, text, kind: kindOf(rich?.has(path) === true) }],
       ),
     );
     slotSegments.set(slotKeyOf(s), segmented);
     return { ...s, values: Object.fromEntries(segmented.offered.map((o) => [o.path, o.text])) };
   });
-  const variantSegments = new Map<string, SegmentedStrings>();
+  // #1821 review — the existing translation is listed under the SOURCE's
+  // paths and ids (one numbering), each text where the source's sits.
+  const variantOffered = new Map<string, readonly OfferedString[]>();
   const offeredVariantSlots = input.alignment.flatMap((a) => {
-    if (a.kind === "added") return [];
-    const s = a.variant;
-    const rich = input.variantRich.get(slotKeyOf(s));
-    const segmented = segmentStrings(
-      Object.entries(s.values).flatMap(([path, text]) =>
-        typeof text !== "string" || own.has(contentRef(slotKeyOf(s), path))
-          ? []
-          : [{ path, text, richtext: rich?.has(path) === true }],
-      ),
-    );
-    variantSegments.set(slotKeyOf(s), segmented);
-    return [{ ...s, values: Object.fromEntries(segmented.offered.map((o) => [o.path, o.text])) }];
+    if (a.kind !== "aligned") return [];
+    const segmented = slotSegments.get(slotKeyOf(a.source));
+    const listed = segmented ? existingTranslation(segmented, a.variant.values) : [];
+    variantOffered.set(slotKeyOf(a.variant), listed);
+    return [{ ...a.variant, values: Object.fromEntries(listed.map((o) => [o.path, o.text])) }];
   });
   const propertySegments = segmentStrings(
     Object.entries(input.sourceProps.texts).flatMap(([name, text]) =>
       own.has(propRef(name))
         ? []
-        : [{ path: name, text, richtext: input.sourceProps.rich.has(name) }],
+        : [{ path: name, text, kind: kindOf(input.sourceProps.rich.has(name)) }],
     ),
   );
-  const variantPropertyStrings = segmentStrings(
-    Object.keys(input.sourceProps.texts).flatMap((name) => {
-      const text = input.variantProperties[name];
-      return own.has(propRef(name)) || typeof text !== "string" || text.trim() === ""
-        ? []
-        : [{ path: name, text, richtext: input.sourceProps.rich.has(name) }];
-    }),
-  ).offered;
+  const variantPropertyStrings = existingTranslation(propertySegments, input.variantProperties);
   return {
     offeredSlots,
     slotSegments,
     offeredVariantSlots,
-    variantSegments,
+    variantOffered,
     propertySegments,
     variantPropertyStrings,
     own,
   };
+}
+
+/**
+ * A page translation writes into core fields, which core substitutes raw:
+ * a plain text is read as markup too, so a translated answer can never
+ * become markup there (#1821 review, ./segment-strings.ts).
+ */
+function kindOf(rich: boolean): "rich" | "core-text" {
+  return rich ? "rich" : "core-text";
 }
 
 /**
@@ -1236,6 +1244,10 @@ export async function writePageTranslation(
     return [{ source, variant, variantKey, strings: entry.values }];
   });
 
+  // #1819 / #1821 review — the ledger first, naming the value each field
+  // holds now: a write that fails below leaves no false own version.
+  const ledgerWrites = fieldWritesOf(p, payload);
+  await recordFieldWrites(q, p.variantPageId, ledgerWrites);
   const { copied, otherPages } = await sharingOf(deps, p, changes);
   const forks = new Map<string, { root: boolean; nestedPaths: Set<string>; slot: ContentSlot }>();
   for (const c of changes) {
@@ -1320,7 +1332,7 @@ export async function writePageTranslation(
     });
     titleApplied = title !== undefined || shortTitle !== undefined;
   }
-  await recordFieldWrites(q, p.variantPageId, fieldWritesOf(p, payload));
+  await settleFieldWrites(q, p.variantPageId, ledgerWrites);
   let seo: TranslatedSeoOutcome = "untranslated";
   // #1752 — every own SEO text the answer carries, in one call: core
   // decides fill-once per text (pages_seo.apply_translation).
@@ -1385,7 +1397,13 @@ function fieldWritesOf(
     for (const [path, written] of Object.entries(entry.values)) {
       const ref = contentRef(slotKeyOf(variant), path);
       if (p.ownFields.has(ref)) continue;
-      out.push({ field: ref, source: source.values[path], written, by: "translation" });
+      out.push({
+        field: ref,
+        source: source.values[path],
+        written,
+        by: "translation",
+        prior: variant.values[path],
+      });
     }
   }
   for (const [name, written] of Object.entries(payload.properties ?? {})) {
@@ -1395,6 +1413,7 @@ function fieldWritesOf(
       source: p.sourceProperties[name],
       written,
       by: "translation",
+      prior: p.variantProperties[name],
     });
   }
   return out;
@@ -1458,6 +1477,7 @@ export async function recordCopiedFields(
         source: value,
         written: value,
         by: "copy",
+        prior: value,
       });
     }
   }
@@ -1466,7 +1486,7 @@ export async function recordCopiedFields(
   const types = await loadPageTypes(deps);
   const props = translatableProperties(types.get(page?.pageType ?? ""), page?.properties);
   for (const [name, value] of Object.entries(props.texts)) {
-    writes.push({ field: propRef(name), source: value, written: value, by: "copy" });
+    writes.push({ field: propRef(name), source: value, written: value, by: "copy", prior: value });
   }
   await recordFieldWrites(deps.q, pageId, writes);
 }

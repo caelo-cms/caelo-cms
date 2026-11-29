@@ -19,7 +19,18 @@
  * exactly once, nothing unknown, nothing empty. A text answer is never
  * parsed as markup: the rebuild escapes it.
  *
- * Plain text fields go through unchanged under their own path.
+ * Three kinds of string (#1821 review):
+ *   - `rich`: by its segments, as above;
+ *   - `core-text`: a plain text the translation writes into a core field
+ *     (module content, a page property), which core substitutes raw. It is
+ *     read as markup too, so an answer can never put markup there: a value
+ *     that is one text is offered whole under its own path and its answer
+ *     escaped on the way back; one that holds markup is offered by its
+ *     segments like a rich text;
+ *   - `verbatim`: a value the host checks itself where it renders (a list
+ *     text's overlay, a chrome variant: plugin values, escaped by their
+ *     placeholder), or one with its own rule (an external link address, a
+ *     term's slug): offered and answered as it is.
  */
 
 import {
@@ -33,12 +44,14 @@ import {
 /** Between a rich text's path and a segment id in an offered path (`body#t2`). */
 export const SEGMENT_SEPARATOR = "#";
 
+/** How a string goes to the translator and comes back (see the file header). */
+export type StringKind = "rich" | "core-text" | "verbatim";
+
 /** One string a translation call covers, before segmenting. */
 export interface StringToTranslate {
   readonly path: string;
   readonly text: string;
-  /** A rich text: offered by its segments, rebuilt on its markup. */
-  readonly richtext: boolean;
+  readonly kind: StringKind;
 }
 
 /** One string as the translator sees it. */
@@ -52,40 +65,53 @@ export interface OfferedString {
 /** The offered strings of one group (a slot, a target) and how its answers become values. */
 export interface SegmentedStrings {
   readonly offered: readonly OfferedString[];
-  /** The rich texts by path, segmented (read-only; the decoder uses them). */
+  /** Values offered by their segments (`<path>#t1`, …), by path. */
   readonly rich: ReadonlyMap<string, SegmentedMarkup>;
+  /** Core texts offered whole under their own path, by path: one segment, escaped back. */
+  readonly whole: ReadonlyMap<string, SegmentedMarkup>;
   /**
-   * Rich texts without a readable text (a purely graphic SVG): never
-   * offered; their language version is the source's markup, so every
-   * decoded answer carries them as they are.
+   * Values without a readable text (a purely graphic SVG): never offered;
+   * their language version is the source's markup, so every decoded
+   * answer carries them as they are.
    */
   readonly passthrough: ReadonlyMap<string, string>;
 }
 
+/** Whether `seg` is one text and nothing else (whitespace around it aside). */
+function isOneText(seg: SegmentedMarkup): boolean {
+  return (
+    seg.segments.length === 1 &&
+    seg.parts.every((p) => p.kind === "segment" || p.source.trim() === "")
+  );
+}
+
 /**
- * Offer `strings` to the translator: plain texts as they are, rich texts
- * by their segments. A rich text without a single human-readable text (a
- * purely graphic SVG) is not offered at all: its language version is the
- * source's markup ({@link SegmentedStrings.passthrough}).
+ * Offer `strings` to the translator (see the file header). A rich or core
+ * text without a single readable text is not offered at all: its
+ * language version is the source's ({@link SegmentedStrings.passthrough}).
  */
 export function segmentStrings(strings: readonly StringToTranslate[]): SegmentedStrings {
   const offered: OfferedString[] = [];
   const rich = new Map<string, SegmentedMarkup>();
+  const whole = new Map<string, SegmentedMarkup>();
   const passthrough = new Map<string, string>();
   for (const s of strings) {
-    if (!s.richtext) {
+    if (s.kind === "verbatim") {
       offered.push({ path: s.path, text: s.text });
       continue;
     }
     const seg = segmentMarkup(s.text);
     if (seg.segments.length === 0) {
       passthrough.set(s.path, s.text);
-      continue;
+    } else if (s.kind === "core-text" && isOneText(seg)) {
+      whole.set(s.path, seg);
+      offered.push({ path: s.path, text: (seg.segments[0] as MarkupSegment).text });
+    } else {
+      rich.set(s.path, seg);
+      for (const g of seg.segments) offered.push(offeredSegment(s.path, g));
     }
-    rich.set(s.path, seg);
-    for (const g of seg.segments) offered.push(offeredSegment(s.path, g));
   }
-  return { offered, rich, passthrough };
+  return { offered, rich, whole, passthrough };
 }
 
 function offeredSegment(path: string, g: MarkupSegment): OfferedString {
@@ -94,8 +120,9 @@ function offeredSegment(path: string, g: MarkupSegment): OfferedString {
 
 /**
  * The translator's answers (by offered path) as values by the original
- * path: plain texts unchanged, each answered rich text rebuilt on its
- * source's markup, and every text-free rich text as the source has it.
+ * path: verbatim texts unchanged, a whole core text escaped on its own
+ * bytes, each answered rich text rebuilt on its source's markup, and every
+ * text-free value as the source has it.
  *
  * @param label names the call in an error (`slot s2`, `target c0`).
  * @throws when a rich text is answered as a whole instead of by its
@@ -120,8 +147,15 @@ export function decodeAnswers(
     }
     if (segmented.rich.has(path) || segmented.passthrough.has(path)) {
       throw new Error(
-        `${label}: "${path}" is rich text; it is answered by its segments (${path}${SEGMENT_SEPARATOR}t1, …) as plain text, never as markup`,
+        `${label}: "${path}" holds markup; it is answered by its texts (${path}${SEGMENT_SEPARATOR}t1, …) as plain text, never as markup`,
       );
+    }
+    const one = segmented.whole.get(path);
+    if (one) {
+      const problem = segmentAnswerProblem(one, { t1: text });
+      if (problem !== null) throw new Error(`${label}: ${path}: ${problem}`);
+      out[path] = rebuildMarkup(one, { t1: text });
+      continue;
     }
     out[path] = text;
   }
@@ -132,6 +166,47 @@ export function decodeAnswers(
     out[base] = rebuildMarkup(seg, texts);
   }
   for (const [path, text] of segmented.passthrough) out[path] = text;
+  return out;
+}
+
+/**
+ * #1821 review — the current translation of each offered string, under
+ * the SOURCE's offered path, for an update prompt: one numbering for the
+ * translator, the source's. A rich text's existing translation is listed
+ * only when it has as many texts as the source; otherwise it is left out
+ * and translated anew.
+ *
+ * @param current the language page's current value of each original path.
+ */
+export function existingTranslation(
+  segmented: SegmentedStrings,
+  current: Readonly<Record<string, unknown>>,
+): OfferedString[] {
+  const out: OfferedString[] = [];
+  for (const o of segmented.offered) {
+    const at = o.path.lastIndexOf(SEGMENT_SEPARATOR);
+    const base = at === -1 ? o.path : o.path.slice(0, at);
+    const seg = segmented.rich.get(base);
+    if (seg && at !== -1) {
+      const value = current[base];
+      if (typeof value !== "string") continue;
+      const own = segmentMarkup(value);
+      if (own.segments.length !== seg.segments.length) continue;
+      const i = seg.segments.findIndex((g) => g.id === o.path.slice(at + 1));
+      const text = own.segments[i]?.text;
+      if (text !== undefined) out.push({ ...o, text });
+      continue;
+    }
+    const value = current[o.path];
+    if (typeof value !== "string") continue;
+    if (segmented.whole.has(o.path)) {
+      const own = segmentMarkup(value);
+      const text = isOneText(own) ? own.segments[0]?.text : undefined;
+      if (text !== undefined) out.push({ path: o.path, text });
+      continue;
+    }
+    out.push({ path: o.path, text: value });
+  }
   return out;
 }
 

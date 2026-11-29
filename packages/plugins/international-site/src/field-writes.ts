@@ -55,6 +55,13 @@ export interface FieldWriteRow {
   /** Digest of the value written. */
   readonly written_hash: string;
   readonly written_by: FieldWriteKind;
+  /**
+   * #1821 review — while a write is under way, the digest of the value the
+   * page held before it. The ledger is recorded before the page is written
+   * and settled after: a page write that failed in between leaves the old
+   * value, which this names, so it never reads as an own version.
+   */
+  readonly prior_hash: string | null;
 }
 
 /** What a field of a language page holds. */
@@ -84,14 +91,19 @@ export function valueDigest(value: unknown): string {
  * source's current value.
  */
 export function fieldStateOf(
-  row: Pick<FieldWriteRow, "written_hash" | "written_by"> | undefined,
+  row: Pick<FieldWriteRow, "written_hash" | "written_by" | "prior_hash"> | undefined,
   current: unknown,
   source: unknown,
 ): FieldState {
-  if (row === undefined) {
-    return valueDigest(current) === valueDigest(source) ? "untranslated" : "automatic";
+  const untranslated = valueDigest(current) === valueDigest(source);
+  if (row === undefined) return untranslated ? "untranslated" : "automatic";
+  if (valueDigest(current) !== row.written_hash) {
+    // A write that did not land: the page still holds what it held before.
+    if (row.prior_hash != null && valueDigest(current) === row.prior_hash) {
+      return untranslated ? "untranslated" : "automatic";
+    }
+    return "own";
   }
-  if (valueDigest(current) !== row.written_hash) return "own";
   return row.written_by === "copy" ? "untranslated" : "automatic";
 }
 
@@ -117,26 +129,56 @@ export async function loadFieldWrites(
 /** One write to record. */
 export interface FieldWrite {
   readonly field: string;
+  /** The source text the write was made from (its digest is recorded). */
   readonly source: unknown;
+  /**
+   * #1821 review — the source digest to record instead, when the write
+   * carries an older translation (a stored row's own `source_hash`): a
+   * stale translation stays stale.
+   */
+  readonly sourceHash?: string | null;
   readonly written: unknown;
   readonly by: FieldWriteKind;
+  /** The value the page holds before the write. */
+  readonly prior: unknown;
 }
 
-/** Record what the plugin wrote into `pageId`'s fields (one row per field). */
+/**
+ * Record what the plugin is about to write into `pageId`'s fields (one
+ * row per field), BEFORE it writes the page: the row names both the new
+ * value and the one the page holds now, so a failed page write leaves no
+ * false own version ({@link FieldWriteRow.prior_hash}). Call
+ * {@link settleFieldWrites} once the page is written.
+ */
 export async function recordFieldWrites(
   q: PluginAdminQuery,
   pageId: string,
   writes: readonly FieldWrite[],
 ): Promise<void> {
   for (const w of writes) {
+    const prior = valueDigest(w.prior);
+    const written = valueDigest(w.written);
     await q.upsert(
       FIELD_WRITES_TABLE,
       { page_id: pageId, field: w.field },
       {
-        source_hash: valueDigest(w.source),
-        written_hash: valueDigest(w.written),
+        source_hash: w.sourceHash !== undefined ? w.sourceHash : valueDigest(w.source),
+        written_hash: written,
         written_by: w.by,
+        prior_hash: prior === written ? null : prior,
       },
     );
+  }
+}
+
+/** The page holds the written values now: drop the prior digests {@link recordFieldWrites} kept. */
+export async function settleFieldWrites(
+  q: PluginAdminQuery,
+  pageId: string,
+  writes: readonly FieldWrite[],
+): Promise<void> {
+  for (const w of writes) {
+    if (valueDigest(w.prior) === valueDigest(w.written)) continue;
+    await q.upsert(FIELD_WRITES_TABLE, { page_id: pageId, field: w.field }, { prior_hash: null });
   }
 }
