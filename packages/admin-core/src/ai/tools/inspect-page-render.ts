@@ -39,6 +39,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import {
+  type MarkupLeftOpen,
   markupLeavingContent,
   parseNestedModuleWithheldMarker,
   VALUE_BREAKS_MARKUP,
@@ -138,6 +139,7 @@ export const inspectPageRenderTool: ToolDefinitionWithHandler<InspectPageRenderI
       replacedSlots: string[];
       missingSlots: string[];
       pluginFailures: { slug: string; reason: string }[];
+      markupLeftOpen: MarkupLeftOpen[];
     };
 
     // 2. Per-layer view: page → template → layout, plus modules. We
@@ -355,10 +357,16 @@ export const inspectPageRenderTool: ToolDefinitionWithHandler<InspectPageRenderI
         cssBytes: m.css.length,
         ...endsOutsideContent(m.html),
       })),
+      // #1818 — what makes the page leave every plugin value raw, nested modules included.
+      ...markupLeftOpenSummary(rendered.markupLeftOpen),
       slots: {
         replaced: rendered.replacedSlots,
         missing: rendered.missingSlots,
-        ...siteSettingNextSteps(rendered.missingSlots, rendered.pluginFailures),
+        ...siteSettingNextSteps(
+          rendered.missingSlots,
+          rendered.pluginFailures,
+          rendered.markupLeftOpen,
+        ),
       },
       hint:
         "SUMMARY only. For the visual impression call `screenshot_page`. For full bodies call inspect_page_render " +
@@ -377,6 +385,34 @@ export const inspectPageRenderTool: ToolDefinitionWithHandler<InspectPageRenderI
 function endsOutsideContent(html: string): { endsOutsideContent?: string } {
   const markup = markupLeavingContent(html);
   return markup === null ? {} : { endsOutsideContent: markup };
+}
+
+/**
+ * #1818 — `{ markupLeftOpen }`: the parts of the page (a module, a module
+ * nested in another one's field, the template) that do not end in plain
+ * content, with the markup to rewrite; `{}` when none does. The per-module
+ * `endsOutsideContent` covers only the modules placed on the page.
+ */
+function markupLeftOpenSummary(parts: readonly MarkupLeftOpen[]): {
+  markupLeftOpen?: {
+    part: MarkupLeftOpen["part"];
+    moduleId: string | null;
+    slug: string | null;
+    nestedIn?: string;
+    endsOutsideContent?: string;
+  }[];
+} {
+  if (parts.length === 0) return {};
+  return {
+    markupLeftOpen: parts.map((p) => ({
+      part: p.part,
+      moduleId: p.moduleId,
+      slug: p.moduleSlug,
+      ...(p.nestedIn !== null ? { nestedIn: p.nestedIn } : {}),
+      // A placeholder's markup carries the plugin's values: left out.
+      ...(p.markup !== null ? { endsOutsideContent: p.markup } : {}),
+    })),
+  };
 }
 
 /**
@@ -488,10 +524,13 @@ function pageMarkerNextStep(marker: string): string | undefined {
  * value, a head or sitemap entry, a default share image. Same text as the
  * Stage's report.
  */
-function pluginValueRefusedNextStep(marker: string): string | undefined {
+function pluginValueRefusedNextStep(
+  marker: string,
+  leftOpen: readonly MarkupLeftOpen[],
+): string | undefined {
   const prefix = "plugin-value-refused:";
   if (!marker.startsWith(prefix)) return undefined;
-  return `${pluginValueRefusedHint(marker.slice(prefix.length))} Publishing is blocked until it is fixed.`;
+  return `${pluginValueRefusedHint(marker.slice(prefix.length), undefined, leftOpen)} Publishing is blocked until it is fixed.`;
 }
 
 /**
@@ -522,6 +561,7 @@ function withheldNestedNextStep(marker: string): string | undefined {
 function siteSettingNextSteps(
   missing: readonly string[],
   pluginFailures: ReadonlyArray<{ slug: string; reason: string }> = [],
+  leftOpen: readonly MarkupLeftOpen[] = [],
 ): { nextSteps?: Record<string, string> } {
   const steps = Object.fromEntries(
     missing.flatMap((m) => {
@@ -531,7 +571,7 @@ function siteSettingNextSteps(
         missingVariantLinkNextStep(m) ??
         pluginNotRunningNextStep(m) ??
         pluginRenderFailedNextStep(m, pluginFailures) ??
-        pluginValueRefusedNextStep(m) ??
+        pluginValueRefusedNextStep(m, leftOpen) ??
         valueBreaksMarkupNextStep(m) ??
         pageMarkerNextStep(m) ??
         withheldNestedNextStep(m);

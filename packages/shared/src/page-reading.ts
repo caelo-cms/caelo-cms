@@ -177,6 +177,67 @@ export function markupLeavingContent(html: string): string | null {
 }
 
 /**
+ * #1818 — a part of a page whose markup does not end in plain HTML content,
+ * which makes the page refuse every plugin value on it
+ * ({@link OPEN_MARKUP_RULE}). Named so the AI repairs that part instead of
+ * looking for it: on searchVIU it was a nested form-field module, and the
+ * preview named no module at all.
+ */
+export interface MarkupLeftOpen {
+  /** A module's template, the page's template in its layout, or a plugin's placeholder for a withheld module. */
+  readonly part: "module" | "template" | "placeholder";
+  /** The module (for `module`, and the withheld module for `placeholder`); null for the template. */
+  readonly moduleId: string | null;
+  readonly moduleSlug: string | null;
+  /** For a module rendered inside another one's field: the slug of the module placed on the page. */
+  readonly nestedIn: string | null;
+  /**
+   * The markup to rewrite ({@link markupLeavingContent}); null for a
+   * placeholder, whose markup carries the plugin's values: those reach the
+   * AI only marked as the plugin's data, so they are left out here.
+   */
+  readonly markup: string | null;
+}
+
+/** How many open parts a page names: one is the usual case, a few say enough. */
+export const MARKUP_LEFT_OPEN_LISTED = 3;
+
+/** One part of a page's render, as {@link partsLeftOpen} reads it. */
+export interface RenderedPart {
+  readonly part: MarkupLeftOpen["part"];
+  readonly html: string;
+  readonly moduleId: string | null;
+  readonly moduleSlug: string | null;
+  readonly nestedIn: string | null;
+}
+
+/**
+ * #1818 — the parts of a page's render that do not end in plain content,
+ * each once (a module placed or nested twice is one part), at most
+ * {@link MARKUP_LEFT_OPEN_LISTED}.
+ */
+export function partsLeftOpen(parts: Iterable<RenderedPart>): MarkupLeftOpen[] {
+  const out: MarkupLeftOpen[] = [];
+  const seen = new Set<string>();
+  for (const p of parts) {
+    if (out.length >= MARKUP_LEFT_OPEN_LISTED) break;
+    const id = `${p.part}:${p.moduleId ?? ""}:${p.moduleId === null ? p.html : ""}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const markup = markupLeavingContent(p.html);
+    if (markup === null) continue;
+    out.push({
+      part: p.part,
+      moduleId: p.moduleId,
+      moduleSlug: p.moduleSlug,
+      nestedIn: p.nestedIn,
+      markup: p.part === "placeholder" ? null : markup,
+    });
+  }
+  return out;
+}
+
+/**
  * Whether one of the templates a page's render used ends outside plain
  * content. The caller passes what the renderer itself rendered: each
  * placed module's template and the template of every module the render

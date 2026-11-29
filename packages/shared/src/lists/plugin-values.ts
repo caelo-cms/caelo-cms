@@ -506,6 +506,8 @@ export function pluginValueOf(
  *   URL's scheme; `path`: the template's text before it already did;
  *   `composed`: the scheme would be made of the placeholder and other
  *   parts, which no single value can be held to;
+ * - `form-target`: the whole value of a form's target (`<form action>`,
+ *   `formaction`), where only a path of this site may stand (#1817);
  * - `refused`: an event handler, a `style` attribute, `srcdoc`, a
  *   `<script>` or `<style>` body, a tag's name or an attribute's name:
  *   places where any value is code or markup.
@@ -521,7 +523,29 @@ export type PlaceholderContext =
       /** The template's text right before the value ends in `/`: a value starting with `/` or `\` would make `//host`. */
       readonly afterSlash: boolean;
     }
+  | { readonly kind: "form-target"; readonly quoted: boolean }
   | { readonly kind: "refused"; readonly rule: string };
+
+/**
+ * #1817 — the rule a value breaks as a form's target, or null when it is a
+ * path of this site. A form sends what the visitor typed, so the value may
+ * not choose another host: stricter than the link rule, which admits any
+ * https address. As written and as the browser decodes it in the attribute
+ * (`/&#47;evil` is `//evil` to it), it starts with exactly one `/`, not
+ * `//` or `/\` (both name a host), so no scheme can start it either; it
+ * holds no whitespace (Unicode's too), no control character and no
+ * backslash anywhere ({@link urlProblem} refuses those, and the
+ * characters that end an attribute).
+ */
+export function formTargetProblem(value: string): string | null {
+  const link = urlProblem(value);
+  if (link !== null) return link;
+  const decoded = value.includes("&") ? asAttributeValue(value) : value;
+  for (const v of [value, decoded]) {
+    if (!/^\/(?![/\\])/.test(v) || /\s/.test(v)) return "url-not-same-origin";
+  }
+  return null;
+}
 
 /**
  * The characters a URL a plugin fills part of may not hold, as written or
@@ -547,6 +571,7 @@ function urlCharactersProblem(url: string): string | null {
  *   it is escaped like every other value, so `-->` closes nothing;
  * - attribute: escaped (richtext too: an attribute holds no markup),
  *   unquoted with {@link escapeUnquotedPluginText};
+ * - form target: held to {@link formTargetProblem}, a path of this site;
  * - URL: held to the link rule when it decides the URL, to the URL
  *   characters when the template's text before it did; never composed.
  *   Its `&` is written `&amp;`, so the value can start no character
@@ -581,6 +606,12 @@ export function contextualPluginValue(
         ok: true,
         html: context.quoted ? escapePluginText(value) : escapeUnquotedPluginText(value),
       };
+    case "form-target": {
+      const problem = formTargetProblem(value);
+      if (problem !== null) return { ok: false, rule: problem };
+      // Its `&` is written `&amp;`: the browser reads the path as checked.
+      return { ok: true, html: value.replaceAll("&", "&amp;") };
+    }
     case "url": {
       if (context.position === "composed") return { ok: false, rule: "url-composed" };
       if (context.afterSlash && /^[/\\]/.test(value)) {

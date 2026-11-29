@@ -42,7 +42,14 @@ import {
   type NestedRenderResolver,
   renderPlacedModule,
 } from "./nested-module-render.js";
-import { anyEndsOutsideContent, type PageFrame, pageFrame } from "./page-reading.js";
+import {
+  anyEndsOutsideContent,
+  type MarkupLeftOpen,
+  type PageFrame,
+  pageFrame,
+  partsLeftOpen,
+  type RenderedPart,
+} from "./page-reading.js";
 import {
   applySlotReplacements,
   extractInnerOfTopLevelContentSlot,
@@ -262,6 +269,14 @@ export interface ComposeOutput {
   readonly missingSlots: readonly string[];
   /** Per-module failure markers, in render order. */
   readonly moduleFailures: readonly ComposeModuleFailure[];
+  /**
+   * #1818 — the parts of the page that do not end in plain content, which
+   * make it refuse every plugin value on it (`context-open-markup`): the
+   * module (nested ones too), the template or a placeholder, and the markup
+   * to rewrite. Empty when none does. A part its caller rendered itself
+   * (`ComposeModule.rendered`) is the caller's to name.
+   */
+  readonly markupLeftOpen: readonly MarkupLeftOpen[];
 }
 
 const HEAD_CLOSE_RE = /<\/head\s*>/i;
@@ -436,6 +451,7 @@ function composePagePreviewOnce(
       replacedSlots: replaced.replacedSlots,
       missingSlots: replaced.missingSlots,
       moduleFailures,
+      markupLeftOpen: used.anyEndsOutsideContent() ? used.leftOpen() : [],
     },
     open: open || used.anyEndsOutsideContent(),
   };
@@ -582,29 +598,56 @@ function renderModuleFields(
  * (`nestedModuleIds`, resolved through the same resolver).
  */
 class RenderedTemplates {
-  private readonly templates: string[] = [];
+  private readonly parts: RenderedPart[] = [];
   constructor(private readonly resolver: NestedRenderResolver | undefined) {}
 
   add(m: ComposeModule, rendered: RenderedModuleFields): void {
-    if (m.rendered !== true) this.templates.push(m.html);
+    if (m.rendered !== true) {
+      this.parts.push({
+        part: "module",
+        html: m.html,
+        moduleId: m.moduleId,
+        moduleSlug: m.slug,
+        nestedIn: null,
+      });
+    }
     for (const id of rendered.nestedModuleIds) {
       const nested = this.resolver?.getModule(id);
-      if (nested) this.templates.push(nested.html);
+      if (!nested) continue;
+      this.parts.push({
+        part: "module",
+        html: nested.html,
+        moduleId: id,
+        moduleSlug: nested.slug,
+        nestedIn: id === m.moduleId ? null : m.slug,
+      });
     }
   }
 
   /**
    * Markup the composer puts on the page as it is: a withheld module's
    * placeholder (the site module the plugin names, rendered by the plugin
-   * host, or the plugin's own) and an editor notice. The same for every
-   * page that shows it, so reading it costs one analysis per placeholder.
+   * host, or the plugin's own) and an editor notice, for module `m`. The
+   * same for every page that shows it, so reading it costs one analysis
+   * per placeholder.
    */
-  addInserted(html: string): void {
-    this.templates.push(html);
+  addInserted(html: string, m: ComposeModule): void {
+    this.parts.push({
+      part: "placeholder",
+      html,
+      moduleId: m.moduleId,
+      moduleSlug: m.slug,
+      nestedIn: null,
+    });
   }
 
   anyEndsOutsideContent(): boolean {
-    return anyEndsOutsideContent(this.templates);
+    return anyEndsOutsideContent(this.parts.map((p) => p.html));
+  }
+
+  /** #1818 — the parts that do not end in content, as the AI repairs them; `first` go before them. */
+  leftOpen(first: readonly RenderedPart[] = []): MarkupLeftOpen[] {
+    return partsLeftOpen([...first, ...this.parts]);
   }
 }
 
@@ -919,12 +962,12 @@ function composePageWithLayoutOnce(
     if (deferral.omit) {
       if (deferral.editorNotice) {
         deferredCss.add(deferral.editorNotice.css);
-        used.addInserted(deferral.editorNotice.html);
+        used.addInserted(deferral.editorNotice.html, m);
       }
       return omittedModuleNotice(m, deferral);
     }
     deferredCss.add(deferral.placeholderCss);
-    used.addInserted(deferral.placeholderHtml);
+    used.addInserted(deferral.placeholderHtml, m);
     const gatedNested = [...gatedNestedIds].map((id) => {
       const nested = input.nestedModules?.getModule(id);
       // renderModuleFields resolved every id it reports through this
@@ -1062,5 +1105,24 @@ function composePageWithLayoutOnce(
     moduleFailures,
     contentHtml: innerBody,
     openMarkup: open || used.anyEndsOutsideContent(),
+    // Read only when a part is open: most pages have none, and each part
+    // costs a lookup. The template ends outside content in the layout
+    // when `frame.open`.
+    markupLeftOpen:
+      frame.open || used.anyEndsOutsideContent()
+        ? used.leftOpen(
+            frame.open
+              ? [
+                  {
+                    part: "template",
+                    html: input.templateHtml,
+                    moduleId: null,
+                    moduleSlug: null,
+                    nestedIn: null,
+                  },
+                ]
+              : [],
+          )
+        : [],
   };
 }

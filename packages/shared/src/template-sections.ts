@@ -37,6 +37,7 @@ import {
   plainValue,
 } from "./lists/resolve-values.js";
 import type { ScopeEntry, ScopeValue } from "./lists/scope.js";
+import { pairSections } from "./section-pairs.js";
 import { placeholderContextAt } from "./template-contexts.js";
 
 /** A field as the section pass needs it (subset of `TemplateField`). */
@@ -130,23 +131,23 @@ function tokenize(html: string): Token[] {
 /**
  * Pair every section open with its close: one stack per name, so a name
  * nests inside itself and an unclosed open simply stays unpaired (the
- * later Mustache pass reports it, as before).
+ * later Mustache pass reports it, as before). The pairing is
+ * `section-pairs.ts`'s, which the reading of a plugin's values uses too
+ * (#1818 review): both must pair a template the same way.
  */
 function matchSections(tokens: readonly Token[]): Map<number, number> {
-  const pairs = new Map<number, number>();
-  const stacks = new Map<string, number[]>();
-  tokens.forEach((t, i) => {
-    if (!SECTION_NAME_RE.test(t.name)) return;
-    if (t.sigil === "#" || t.sigil === "^") {
-      const s = stacks.get(t.name) ?? [];
-      s.push(i);
-      stacks.set(t.name, s);
-    } else if (t.sigil === "/") {
-      const open = stacks.get(t.name)?.pop();
-      if (open !== undefined) pairs.set(open, i);
-    }
-  });
-  return pairs;
+  return pairSections(
+    tokens.map((t) => ({
+      role: !SECTION_NAME_RE.test(t.name)
+        ? "other"
+        : t.sigil === "#" || t.sigil === "^"
+          ? "open"
+          : t.sigil === "/"
+            ? "close"
+            : "other",
+      name: t.name,
+    })),
+  ).pairs;
 }
 
 /** One list entry being rendered, with the block its section iterates. */
