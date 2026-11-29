@@ -296,8 +296,11 @@ class SectionRenderer {
       this.coreValue(start, value, field ?? origin.address);
     }
     // Empty, it adds nothing to the page; only in a URL does its place
-    // count, where the template's text around it makes the URL (#1822).
-    if (result.html.length === 0 && context.kind !== "url") return "";
+    // count, where the template's text around it makes the URL (#1822): an
+    // attribute the reading calls a URL, or the text of a `<noscript>` (or
+    // another text-only place), which is markup with scripting off.
+    const urlLike = context.kind === "url" || (context.kind === "text" && !context.markup);
+    if (result.html.length === 0 && !urlLike) return "";
     const key = this.env.mkSentinel(result.html);
     this.env.placed?.({
       key,

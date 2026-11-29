@@ -147,6 +147,52 @@ describe("#1823 review 2: a <noscript>'s content is markup with JavaScript off",
     }
   });
 
+  it("keeps a lazy image's noscript copy: there the value is a URL held to the link rule", () => {
+    const r = render(
+      '<img class="lazy" data-src="{{src}}" alt="{{alt}}"><noscript><img src="{{src}}" alt="{{alt}}"></noscript>',
+      { src: "https://cdn.example/a.jpg", alt: "Ein Bild" },
+    );
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).toContain('<noscript><img src="https://cdn.example/a.jpg" alt="Ein Bild">');
+    const form = render('<noscript><form action="{{v}}"><input name="q"></form></noscript>', {
+      v: "/de/suche/",
+    });
+    expect(form.missingSlots).toEqual([]);
+  });
+
+  it("holds a URL there to the link rule and the whole URL", () => {
+    const cases: [string, string, string][] = [
+      [
+        '<noscript><a href="{{v}}">x</a></noscript>',
+        "javascript:alert(1)",
+        "context-rendered-url-scheme",
+      ],
+      [
+        '<noscript><a href="{{v}}">x</a></noscript>',
+        "//evil.example/",
+        "context-rendered-url-protocol-relative",
+      ],
+      [
+        '<noscript><img src="{{v}}" alt=""></noscript>',
+        "a b.png",
+        "context-rendered-url-characters",
+      ],
+    ];
+    for (const [html, value, rule] of cases) {
+      expect(render(html, { v: value }).missingSlots).toEqual([refused("v", rule)]);
+    }
+    // Fuzz-found: an empty value escaped as the noscript's text, with
+    // scripting off part of a URL `///host`.
+    const empty = render('<noscript><a href="/{{a}}/{{b}}">x</a></noscript>', {
+      a: "",
+      b: "/evil.example",
+    });
+    expect(empty.missingSlots).toEqual([
+      refused("a", "context-rendered-url-protocol-relative"),
+      refused("b", "context-rendered-url-protocol-relative"),
+    ]);
+  });
+
   it("keeps a value as text there, as a noscript message is written", () => {
     const r = render('<noscript>{{v}}</noscript><noscript><p class="note">{{v}}</p></noscript>', {
       v: "Bitte JavaScript <aktivieren>",

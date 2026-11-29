@@ -507,6 +507,33 @@ describe("renderRepairOf — a plugin value the host refused (#1729)", () => {
     });
     expect(empty.hint).toContain("Quote the attribute");
     expect(empty.hint.length).toBeLessThan(500);
+    // #1823 review 2 — each URL rule names what it broke and the next step.
+    const hint = (rule: string) =>
+      renderRepairOf({
+        reason: `plugin-value-refused:international-site.content-variants.lang:${rule}`,
+        moduleSlug: "contact-link",
+      });
+    const host = hint("context-rendered-url-protocol-relative");
+    expect(host.tool).toBe("update_modules_many");
+    expect(host.hint).toContain("a link to another host");
+    expect(host.hint).toContain(
+      "Give the field a non-empty default, or move the placeholder out of the path's start",
+    );
+    const scheme = hint("context-rendered-url-scheme");
+    expect(scheme.hint).toContain("starts with a scheme no link may have");
+    expect(scheme.hint).toContain(
+      "A valid value is a path of this site (/de/kontakt/) or an https:",
+    );
+    const chars = hint("context-rendered-url-characters");
+    expect(chars.tool).toBe("get_plugin");
+    expect(chars.hint).toContain("every space written as %20");
+    const url = hint("context-rendered-url");
+    expect(url.hint).toContain("never held to the link rule");
+    expect(url.hint).toContain('href="{{…}}"');
+    for (const r of [host, scheme, chars, url]) {
+      expect(r.hint).not.toContain("a repeated block that leaves an element open");
+      expect(r.hint.length).toBeLessThan(500);
+    }
     const handler = renderRepairOf({
       reason: "plugin-value-refused:consent-manager.consent_categories.label:context-event-handler",
       moduleSlug: "cookie-banner",

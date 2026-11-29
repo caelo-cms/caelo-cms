@@ -40,9 +40,9 @@
  *   plugin values, start in plain HTML content.
  *
  * A browser with JavaScript off reads a `<noscript>`'s content as markup, so
- * a render holding one is read a second time with scripting off, where an
- * escaped value may stand in any text or quoted plain attribute but nowhere
- * else. Characters parse5 and browsers read differently (inside a
+ * a render holding one is read a second time with scripting off, where each
+ * value the reading saw as that text is judged where it lands by the rules
+ * a value there is held to anyway (`scriptingOffRule`). Characters parse5 and browsers read differently (inside a
  * `<select>`) vouch for nothing after them.
  *
  * A value that lands anywhere else is refused as
@@ -57,6 +57,7 @@
 
 import type { DefaultTreeAdapterTypes } from "parse5";
 import {
+  formTargetProblem,
   isLinkScheme,
   type PlaceholderContext,
   type PluginValueOrigin,
@@ -356,6 +357,15 @@ function valueRule(
     };
   }
   const found = locate(read, check);
+  if (check.end === check.start) {
+    // An empty value adds nothing to the page: only the URL it stands in,
+    // as a whole, can say otherwise (`/{{lang}}/kontakt/`, wholeUrlRule).
+    const place = found.at === "place" ? found.place : undefined;
+    return place?.at === "attr-value" &&
+      attributeClass(place.element, attributeName(place.attribute)).kind === "url"
+      ? { rule: null, url: { element: place.element, attribute: place.attribute } }
+      : { rule: null };
+  }
   if (found.at === "missing") return { rule: `${RENDERED_RULE_PREFIX}missing` };
   if (found.at === "tag") return { rule: `${RENDERED_RULE_PREFIX}tag` };
   if (found.at === "repeated") {
@@ -374,17 +384,65 @@ function valueRule(
     // MathML element (`width=""/>`), so markup after it reads otherwise.
     return { rule: `${RENDERED_RULE_PREFIX}unquoted-empty`, ...(url ? { url } : {}) };
   }
+  if (!scripting) {
+    // Scripting off: a `<noscript>`'s content is markup to the visitor, a
+    // place the reading (scripting on) never saw. The value is judged where
+    // it lands, by the rules a value there is held to anyway.
+    return { rule: scriptingOffRule(read, check, actual, found.place), ...(url ? { url } : {}) };
+  }
   const where = valuePlaceOf(found.place, read.text);
-  const holds = scripting
-    ? contextHolds(check.context, actual) &&
-      where !== null &&
-      check.expected !== undefined &&
-      samePlace(check.expected, found.quoted === false ? unquoted(where) : where)
-    : // Scripting off: a `<noscript>`'s content is markup to the visitor,
-      // a place the reading (scripting on) never saw; an escaped value is
-      // safe in any text or quoted plain attribute there, nowhere else.
-      escapingHolds(check.context, actual);
+  const holds =
+    contextHolds(check.context, actual) &&
+    where !== null &&
+    check.expected !== undefined &&
+    samePlace(check.expected, found.quoted === false ? unquoted(where) : where);
   return { rule: holds ? null : renderedRule(actual), ...(url ? { url } : {}) };
+}
+
+/**
+ * The rule a value breaks where the scripting-off reading puts it, or null.
+ * A value the reading placed outside a `<noscript>` stands where it stood
+ * (its context must hold). One the reading saw as the `<noscript>`'s text
+ * was escaped as text, and may stand wherever escaped text is safe: in any
+ * text, in a plain attribute (its bytes lie inside the value, so it ended
+ * nothing), in a URL attribute when the URL characters hold (the whole URL's
+ * scheme and host are held by {@link wholeUrlRule}), and as a form's whole
+ * target when it is a path of this site. Code URLs, `on*`, `style`,
+ * `srcdoc`, `<meta>`, `<base>` stay refused, as anywhere.
+ */
+function scriptingOffRule(
+  read: RenderedReading,
+  check: ValueCheck,
+  actual: ActualContext,
+  place: Place,
+): string | null {
+  if (actual.kind === "refused") return renderedRule(actual);
+  if (check.context.kind !== "text") {
+    return contextHolds(check.context, actual) ? null : renderedRule(actual);
+  }
+  switch (actual.kind) {
+    case "text":
+    case "attribute":
+      return null;
+    case "url":
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this refuses.
+      return /[\u0000- \u007f"'<>`\\]/.test(attributeValueText(read, check, place))
+        ? `${RENDERED_RULE_PREFIX}url-characters`
+        : null;
+    case "form-target":
+      return formTargetProblem(attributeValueText(read, check, place)) === null
+        ? null
+        : `${RENDERED_RULE_PREFIX}form-target`;
+  }
+}
+
+/** A value's bytes inside an attribute value, decoded as the attribute decodes them. */
+function attributeValueText(read: RenderedReading, check: ValueCheck, place: Place): string {
+  if (place.at !== "attr-value") return "";
+  const loc = attributeLocation(place.element, place.attribute);
+  const span = loc ? attributeValueSpan(read.text, loc.startOffset, loc.endOffset) : null;
+  const quote = span?.quoted ? (read.text[span.valueStart - 1] ?? '"') : "";
+  return decodedAttribute(read.text.slice(check.start, check.end), quote);
 }
 
 /** `place` read as unquoted (an empty unquoted value is written `""`). */
@@ -476,19 +534,6 @@ function contextHolds(assumed: PlaceholderContext, actual: ActualContext): boole
   if (assumed.kind !== actual.kind) return false;
   if (actual.kind === "text") return assumed.kind === "text" && assumed.markup === actual.markup;
   return "quoted" in assumed && assumed.quoted === actual.quoted;
-}
-
-/**
- * Whether escaping for `assumed` is safe at `actual` where the reading
- * never looked (a `<noscript>`'s content, scripting off): text escaped for
- * any text place is safe in any text and in a quoted plain attribute value.
- */
-function escapingHolds(assumed: PlaceholderContext, actual: ActualContext): boolean {
-  if (actual.kind === "refused") return false;
-  if (assumed.kind === "text") {
-    return actual.kind === "text" || (actual.kind === "attribute" && actual.quoted);
-  }
-  return contextHolds(assumed, actual);
 }
 
 /** Whether two places are the same, field by field. */

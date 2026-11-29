@@ -401,6 +401,33 @@ export function placementRefusalRepair(
       hint: `${mod} writes the attribute ${name} twice in one tag (twice in its markup, or inside a section that repeats it), and a browser keeps only the first, so ${value} in the second is dropped and Caelo leaves it raw. Write ${name} once per tag (update_modules_many): put what repeats inside its value (${name}="{{#items}}{{label}} {{/items}}") or the section around the whole element.`,
     };
   }
+  // #1823 review — a URL: the rule it broke and what a valid value is.
+  const validUrl =
+    "A valid value is a path of this site (/de/kontakt/) or an https:, http:, mailto: or tel: address";
+  if (rule === `${RENDERED_RULE_PREFIX}url-protocol-relative`) {
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} puts ${value} in a URL right after a / of its markup, and with the value empty (or starting with /) the URL starts with //, a link to another host (/{{lang}}/kontakt/ with an empty lang is //kontakt/), so Caelo leaves it raw. Give the field a non-empty default, or move the placeholder out of the path's start (update_modules_many).`,
+    };
+  }
+  if (rule === `${RENDERED_RULE_PREFIX}url-scheme`) {
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} renders a URL holding ${value} that starts with a scheme no link may have (javascript:, data:), so Caelo leaves it raw. ${validUrl}; if the scheme is the plugin's, it is the plugin's data (get_plugin), and if it is the markup's text before the placeholder, rewrite that (update_modules_many).`,
+    };
+  }
+  if (rule === `${RENDERED_RULE_PREFIX}url-characters`) {
+    return {
+      tool: "get_plugin",
+      hint: `${mod} renders ${value} inside a <noscript> URL, where a visitor without JavaScript follows it, and it holds a space, a quote or a control character no URL may hold, so Caelo leaves it raw. ${validUrl}, with every space written as %20: that is the plugin's data (get_plugin).`,
+    };
+  }
+  if (rule === `${RENDERED_RULE_PREFIX}url`) {
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} renders ${value} inside a URL attribute (href, src, …) where Caelo reads the markup as text or another attribute, so the value was never held to the link rule and Caelo leaves it raw. Write the placeholder as the attribute's value with no section or {{! }} tag inside that tag (href="{{…}}", update_modules_many). ${validUrl}.`,
+    };
+  }
   if (rule === `${RENDERED_RULE_PREFIX}unquoted-empty`) {
     return {
       tool: "update_modules_many",
