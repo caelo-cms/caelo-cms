@@ -1282,6 +1282,8 @@ async function buildSite(
             moduleFailures: composed.moduleFailures,
             // #724 — a reference in the layout's own HTML that did not resolve.
             layoutLinkMarkers: linkMarkersOf(composed.missingSlots),
+            // #1818 — what made the page refuse its plugin values, if anything.
+            markupLeftOpen: composed.markupLeftOpen,
           },
           (pageId) => {
             const path = linkIndex.pathOf(pageId);

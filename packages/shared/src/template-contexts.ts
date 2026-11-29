@@ -52,6 +52,12 @@
  *     of a `<font>` or an `<annotation-xml>`, nor in the latter's
  *     `encoding`: those decide whether what follows is SVG, MathML or HTML.
  *
+ *   Tags written right next to each other (`{{/r}}{{#p}}`) stand at one
+ *   place: they are read as one run, at the boundary of the run. Where
+ *   such a run stands between a tag's attributes, a section's neighbour is
+ *   another section, so every join a render can make in that attribute
+ *   list is checked instead (`template-attribute-joins.ts`, #1818).
+ *
  *   A section anywhere else, a `{{! comment }}` where a section could not
  *   stand, a nested module's partial outside HTML element content, a
  *   delimiter change, and a value tag that is all an unquoted attribute
@@ -68,6 +74,19 @@
 import { type DefaultTreeAdapterTypes, defaultTreeAdapter, html as H, parseFragment } from "parse5";
 import { htmlTokens } from "./html-tokens.js";
 import { isLinkScheme, type PlaceholderContext } from "./lists/plugin-values.js";
+import {
+  attributeJoinsHold,
+  END_ATTRIBUTE_NAME,
+  END_FRESH,
+  END_TAG_NAME,
+  END_UNKNOWN,
+  type JoinTag,
+  START_BARE_NAME,
+  START_EQUALS,
+  START_FRESH,
+  START_NAME,
+  START_UNKNOWN,
+} from "./template-attribute-joins.js";
 
 type Element = DefaultTreeAdapterTypes.Element;
 type Node = DefaultTreeAdapterTypes.Node;
@@ -1305,6 +1324,15 @@ function attributeContext(
   if (ns === H.NS.SVG && SVG_ANIMATION.has(el) && SVG_ANIMATION_ATTRIBUTES.has(n)) {
     return refusal("context-svg-animation");
   }
+  // #1817 — a form sends what the visitor typed: a plugin's value may name
+  // its target only as the whole attribute, held to the same-origin path
+  // rule (`formTargetProblem`). Text around it or a section in the value
+  // could make it a host or a scheme, which no check of the value can see.
+  if (n === "formaction" || (el === "form" && n === "action")) {
+    return tag.start === value.start && tag.end === value.end
+      ? { kind: "form-target", quoted }
+      : refusal("context-form-target");
+  }
   const target = loadsOrSends(ns, el, n);
   if (target) return refusal(target);
   if (!URL_ATTRIBUTES.has(n)) return { kind: "attribute", quoted };
@@ -1314,12 +1342,12 @@ function attributeContext(
 }
 
 /**
- * The rule for a URL attribute whose target the page runs as code or
- * hands a form to, or null: a plugin's value never becomes code, and a
- * link rule that admits any https address would load a script from it.
+ * The rule for a URL attribute whose target the page runs as code, or
+ * null: a plugin's value never becomes code, and a link rule that admits
+ * any https address would load a script from it. (A form's target is
+ * {@link attributeContext}'s: a same-origin path may stand there.)
  */
 function loadsOrSends(ns: string, el: string, n: string): string | null {
-  if (n === "formaction" || (el === "form" && n === "action")) return "context-form-target";
   if (ns === H.NS.SVG)
     return el === "script" && (n === "href" || n === "xlink:href") ? "context-code-url" : null;
   if (ns !== H.NS.HTML) return null;
@@ -1358,19 +1386,22 @@ function sectionsUnsafeFrom(
     return { from: Number.POSITIVE_INFINITY, outside: [], endHolds: true };
   }
 
-  // First reading: which boundary markers end a name (`<li{{#a}}`, the
-  // valueless `disabled{{/a}}`, an unquoted `x=1{{/a}}`).
+  // #1818 — tags written right next to each other (`{{/r}}{{#p}}`) stand at
+  // one place: their markers read as one token, so each run of them is
+  // read as a unit, and its tags share the run's boundary.
+  const runs = boundaryRuns(tags);
+  // First reading: which runs end a name (`<li{{#a}}`, the valueless
+  // `disabled{{/a}}`, an unquoted `x=1{{/a}}`), by their first tag.
   const first = markedTemplate(html, tags, markers, new Set());
   const firstPlaces = placesOf(parseBody(first.text), markers);
   const glued = new Set<number>();
   const tagNameEnd = new Set<number>();
-  for (const [i, tag] of tags.entries()) {
-    if (!boundary(tag.kind)) continue;
-    const p = firstPlaces.get(i);
-    const place = p?.length === 1 ? p[0] : undefined;
-    const ends = place ? endsName(place, markers.mark(i)) : false;
-    if (ends) glued.add(i);
-    if (ends && place?.at === "tag-name") tagNameEnd.add(i);
+  for (const run of new Set(runs)) {
+    if (run === undefined) continue;
+    const place = runPlace(firstPlaces, run);
+    const ends = place ? endsName(place, runMark(run, markers)) : false;
+    if (ends) glued.add(run.first);
+    if (ends && place?.at === "tag-name") tagNameEnd.add(run.first);
   }
   // Second reading: a marker that ended a tag name stands apart, so the
   // element is the one a render has (`<script{{#a}} x{{/a}}>` is a script
@@ -1389,11 +1420,19 @@ function sectionsUnsafeFrom(
     return n;
   };
   const cdata = html.includes("<![CDATA[");
+  const keys = new Map<Run, Boundary | null>();
   const key = (i: number): Boundary | null => {
-    const found = places.get(i);
-    if (found?.length !== 1) return null;
-    const place = found[0] as Place;
-    const at = second.at[i] as number;
+    const run = runs[i];
+    if (run === undefined) return null;
+    if (!keys.has(run)) keys.set(run, runKey(run));
+    return keys.get(run) ?? null;
+  };
+  // The boundary a run stands at, read at its first tag.
+  const runKey = (run: Run): Boundary | null => {
+    const place = runPlace(places, run);
+    if (place === undefined) return null;
+    const at = second.at[run.first] as number;
+    const mark = runMark(run, markers);
     switch (place.at) {
       case "text": {
         const parent = place.parent;
@@ -1426,7 +1465,7 @@ function sectionsUnsafeFrom(
         // It starts a name (after whitespace or a closing quote), or ends
         // one that has no value (`disabled{{/a}}`).
         const starts = loc?.startOffset === at;
-        if (!starts && !glued.has(i)) return null;
+        if (!starts && !glued.has(run.first)) return null;
         const valueless =
           loc !== undefined &&
           attributeValueSpan(second.text, loc.startOffset, loc.endOffset) === null;
@@ -1434,12 +1473,21 @@ function sectionsUnsafeFrom(
         // the whole name, with an `=` after it, it would hand the browser an
         // `=` where no name stands: `{{/a}}="{{v}}"` without the block reads
         // the value's words as attributes (`="x onfocus=…`).
-        if (starts && !valueless && attributeName(place.attribute) === markers.mark(i)) return null;
+        if (starts && !valueless && attributeName(place.attribute) === mark) return null;
+        const bare = starts && valueless && place.element.namespaceURI === H.NS.HTML;
         return {
           key: `tag:${id(place.element)}`,
-          glued: glued.has(i),
+          glued: glued.has(run.first),
           // `{{#a}}checked …`: the name it starts has no `=`, on an HTML element.
-          bare: starts && valueless && place.element.namespaceURI === H.NS.HTML,
+          bare,
+          joins: {
+            ends: !glued.has(run.first)
+              ? END_FRESH
+              : tagNameEnd.has(run.first)
+                ? END_TAG_NAME
+                : END_ATTRIBUTE_NAME,
+            starts: startOfTextAfter(html, tags, run, bare),
+          },
         };
       }
       default:
@@ -1454,7 +1502,21 @@ function sectionsUnsafeFrom(
   const nestedAt = (tag: MustacheSpan, k: Boundary | null) => {
     if (k?.key !== "text:html:-") outside.push(tagName(html, tag));
   };
-  const open: { readonly tag: MustacheSpan; readonly key: Boundary | null }[] = [];
+  // #1818 — the start tags where tags touch between the attributes: there
+  // a section's neighbour is another section, so the joins of every render
+  // are worked out for the whole attribute list (template-attribute-joins.ts)
+  // instead of one section's two sides.
+  const touching = new Set<string>();
+  for (const run of new Set(runs)) {
+    if (run === undefined || run.first === run.last) continue;
+    const k = key(run.first);
+    if (k?.key.startsWith("tag:")) touching.add(k.key);
+  }
+  const keeps = (o: Boundary | null, c: Boundary | null, from: MustacheSpan, to: MustacheSpan) =>
+    o !== null && touching.has(o.key) ? c?.key === o.key : sectionKeeps(html, o, c, from, to);
+  const partner = new Map<number, number>();
+  const open: { readonly i: number; readonly tag: MustacheSpan; readonly key: Boundary | null }[] =
+    [];
   for (const [i, tag] of tags.entries()) {
     switch (tag.kind) {
       case "value":
@@ -1462,13 +1524,15 @@ function sectionsUnsafeFrom(
       case "open": {
         const k = key(i);
         nestedAt(tag, k);
-        open.push({ tag, key: k });
+        open.push({ i, tag, key: k });
         break;
       }
       case "close": {
         const o = open.pop();
         if (o === undefined) return { from: 0, outside, endHolds: false };
-        if (!sectionKeeps(html, o.key, key(i), o.tag, tag)) {
+        partner.set(o.i, i);
+        partner.set(i, o.i);
+        if (!keeps(o.key, key(i), o.tag, tag)) {
           from = Math.min(from, o.tag.start);
           endHolds = false;
         }
@@ -1477,7 +1541,7 @@ function sectionsUnsafeFrom(
       case "comment": {
         // A comment is a section with no block.
         const k = key(i);
-        if (!sectionKeeps(html, k, k, tag, tag)) from = Math.min(from, tag.start);
+        if (!keeps(k, k, tag, tag)) from = Math.min(from, tag.start);
         break;
       }
       case "partial": {
@@ -1500,7 +1564,128 @@ function sectionsUnsafeFrom(
     from = Math.min(from, o.tag.start);
     endHolds = false;
   }
+  const members = new Map<string, number[]>();
+  for (const i of tags.keys()) {
+    const k = key(i)?.key;
+    if (k === undefined || !touching.has(k)) continue;
+    const list = members.get(k);
+    if (list) list.push(i);
+    else members.set(k, [i]);
+  }
+  for (const group of members.values()) {
+    if (!attributeJoinsHold(joinTags(html, tags, group, runs, partner, key))) {
+      from = Math.min(from, (tags[group[0] as number] as MustacheSpan).start);
+      endHolds = false;
+    }
+  }
   return { from, outside, endHolds };
+}
+
+/** A run of `{{…}}` tags written right next to each other, none of them a value tag: `[first, last]`. */
+interface Run {
+  readonly first: number;
+  readonly last: number;
+}
+
+/**
+ * #1818 — each boundary tag's run (the same object for every tag of one
+ * run); undefined for a value tag. A value tag ends a run: its marker is a
+ * value's place, which the values reading checks.
+ */
+function boundaryRuns(tags: readonly MustacheSpan[]): (Run | undefined)[] {
+  const out: (Run | undefined)[] = new Array(tags.length).fill(undefined);
+  for (let i = 0; i < tags.length; ) {
+    if ((tags[i] as MustacheSpan).kind === "value") {
+      i += 1;
+      continue;
+    }
+    let last = i;
+    while (
+      last + 1 < tags.length &&
+      (tags[last + 1] as MustacheSpan).kind !== "value" &&
+      (tags[last + 1] as MustacheSpan).start === (tags[last] as MustacheSpan).end
+    ) {
+      last += 1;
+    }
+    const run: Run = { first: i, last };
+    for (let k = i; k <= last; k += 1) out[k] = run;
+    i = last + 1;
+  }
+  return out;
+}
+
+/** The markers of a run's tags, as they stand in a reading: one token. */
+function runMark(run: Run, markers: MarkerSet): string {
+  let mark = "";
+  for (let k = run.first; k <= run.last; k += 1) mark += markers.mark(k);
+  return mark;
+}
+
+/** Where a run's markers stand: one place for all of them, or undefined when the reading split or lost them. */
+function runPlace(places: ReadonlyMap<number, Place[]>, run: Run): Place | undefined {
+  const found = places.get(run.first);
+  if (found?.length !== 1) return undefined;
+  const place = found[0] as Place;
+  for (let k = run.first + 1; k <= run.last; k += 1) {
+    const other = places.get(k);
+    if (other?.length !== 1 || other[0] !== place) return undefined;
+  }
+  return place;
+}
+
+/**
+ * #1818 — what the template text right after a run between a start tag's
+ * attributes starts with (`template-attribute-joins.ts`). `bare`: the run
+ * starts the name of an attribute without a value on an HTML element, so
+ * name characters after it start such a name.
+ */
+function startOfTextAfter(
+  html: string,
+  tags: readonly MustacheSpan[],
+  run: Run,
+  bare: boolean,
+): number {
+  const at = (tags[run.last] as MustacheSpan).end;
+  if (tags[run.last + 1]?.start === at) return START_UNKNOWN;
+  let k = at;
+  while (k < html.length && /[\t\n\f\r ]/.test(html[k] as string)) k += 1;
+  if (html[k] === "=") return START_EQUALS;
+  if (at >= html.length || ENDS_NAME.test(html[at] as string)) return START_FRESH;
+  return bare ? START_BARE_NAME : START_NAME;
+}
+
+/**
+ * The tags of one start tag's attribute list (`members`, in order) as
+ * {@link attributeJoinsHold} reads them: each run's first tag carries what
+ * the text before the run ends with, its last what the text after starts
+ * with; a value tag right before a run makes its end unknown.
+ */
+function joinTags(
+  html: string,
+  tags: readonly MustacheSpan[],
+  members: readonly number[],
+  runs: readonly (Run | undefined)[],
+  partner: ReadonlyMap<number, number>,
+  key: (i: number) => Boundary | null,
+): JoinTag[] {
+  const index = new Map(members.map((i, k) => [i, k]));
+  return members.map((i) => {
+    const tag = tags[i] as MustacheSpan;
+    const run = runs[i] as Run;
+    const joins = key(i)?.joins;
+    const other = partner.get(i);
+    const open = tag.kind === "open" ? tag : other !== undefined ? tags[other] : undefined;
+    const valueBefore = tags[run.first - 1]?.end === (tags[run.first] as MustacheSpan).start;
+    return {
+      kind:
+        tag.kind === "open" || tag.kind === "close" || tag.kind === "comment" ? tag.kind : "other",
+      inverted: open !== undefined && isInverted(html, open),
+      partner: other !== undefined ? (index.get(other) ?? -1) : -1,
+      endsBefore:
+        i !== run.first ? null : joins === undefined || valueBefore ? END_UNKNOWN : joins.ends,
+      startsAfter: i !== run.last ? null : (joins?.starts ?? START_UNKNOWN),
+    };
+  });
 }
 
 /**
@@ -1537,6 +1722,12 @@ interface Boundary {
   readonly key: string;
   readonly glued: boolean;
   readonly bare: boolean;
+  /**
+   * #1818 — between a start tag's attributes: what the text right before
+   * the tag's run ends with (`END_*`) and what the text right after it
+   * starts with (`START_*`, template-attribute-joins.ts).
+   */
+  readonly joins?: { readonly ends: number; readonly starts: number };
 }
 
 /**

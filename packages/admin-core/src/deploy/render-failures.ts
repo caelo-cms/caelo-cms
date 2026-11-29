@@ -29,6 +29,8 @@
 import {
   isCaeloFaultMarker,
   isLinkFailureMarker,
+  MARKUP_LEFT_OPEN_LISTED,
+  type MarkupLeftOpen,
   type MediaFailure,
   type MediaReferenceFailure,
   mediaUrlForRef,
@@ -64,6 +66,17 @@ import {
 import { z } from "zod";
 import { languageName } from "../links/link-notice.js";
 
+/** #1818 — a part of a page that does not end in plain content (shared `MarkupLeftOpen`). */
+const markupLeftOpenSchema = z
+  .object({
+    part: z.enum(["module", "template", "placeholder"]),
+    moduleId: z.string().nullable(),
+    moduleSlug: z.string().nullable(),
+    nestedIn: z.string().nullable(),
+    markup: z.string(),
+  })
+  .strict();
+
 /** One render failure (the generator's `RenderFailure`). */
 export const renderFailureSchema = z
   .object({
@@ -81,6 +94,15 @@ export const renderFailureSchema = z
       .object({ pageId: z.string(), title: z.string(), path: z.string() })
       .strict()
       .nullable(),
+    /**
+     * #1818 — for a plugin value refused because part of the page ends
+     * outside plain content: those parts, so the repair names the module.
+     */
+    markupLeftOpen: z
+      .array(markupLeftOpenSchema)
+      .max(MARKUP_LEFT_OPEN_LISTED)
+      .readonly()
+      .optional(),
     /** The failure in one line, with technical names: for the AI and the log. */
     line: z.string(),
   })
@@ -313,16 +335,59 @@ export function pageMarkerHint(marker: string, mod: string): string | undefined 
 const PLACEMENT_RULE_PREFIX = "context-";
 
 /**
+ * #1818 — how the AI repairs the parts of a page that do not end in plain
+ * content, which make the page leave every plugin value on it raw: the
+ * part, where it is, and the markup to rewrite in it.
+ */
+function openMarkupRepair(
+  value: string,
+  mod: string,
+  parts: readonly MarkupLeftOpen[],
+): RenderRepair {
+  const [first] = parts;
+  const others = parts.length > 1 ? `; ${parts.length - 1} more part(s) the same way` : "";
+  // The part and the markup first: a finding's hint is cut at 500 characters.
+  const effect = `so every plugin value on this page stays raw (${value} in ${mod} too${others})`;
+  if (first === undefined || first.part === "template") {
+    return {
+      tool: "propose_update_template",
+      hint: `The page's template does not end in plain HTML content inside its layout, ${effect}. It leaves open: ${first?.markup ?? "(see inspect_page_render)"}. Close it in the template (propose_update_template).`,
+    };
+  }
+  const name = `"${first.moduleSlug}" (${first.moduleId})`;
+  if (first.part === "placeholder") {
+    return {
+      tool: "list_plugins",
+      hint: `The placeholder shown for withheld module ${name} does not end in plain HTML content, ${effect}. It leaves open: ${first.markup}. That markup is the plugin's: tell the operator (list_plugins names the plugin that withholds it).`,
+    };
+  }
+  const where = first.nestedIn !== null ? ` (nested in "${first.nestedIn}")` : "";
+  return {
+    tool: "update_modules_many",
+    hint: `Module ${name}${where} does not end in plain HTML content, ${effect}. Rewrite its markup from: ${first.markup} with update_modules_many: close what it leaves open, or let each section wrap whole elements or attributes, after whitespace or a quote.`,
+  };
+}
+
+/**
  * #1787 — how the AI repairs a plugin's value refused for where the page
  * puts it (`context-*`): the module's markup, the page's other modules, or
  * the layout's slot, never the plugin's data; null for any other rule.
  *
  * @param mod the place in the AI's terms (`module "cookie-banner"`).
+ * @param leftOpen #1818 — for `context-open-markup`, the parts of the page
+ *   that do not end in content, when the render named them.
  */
-export function placementRefusalRepair(body: string, mod: string): RenderRepair | null {
+export function placementRefusalRepair(
+  body: string,
+  mod: string,
+  leftOpen: readonly MarkupLeftOpen[] = [],
+): RenderRepair | null {
   const { plugin, field, rule } = parsePluginValueRefused(body);
   if (!rule.startsWith(PLACEMENT_RULE_PREFIX)) return null;
   const value = `the plugin "${plugin}"'s ${field} value`;
+  if (rule === OPEN_MARKUP_RULE && leftOpen.length > 0) {
+    return openMarkupRepair(value, mod, leftOpen);
+  }
   switch (rule) {
     case "context-conditional-markup":
       return {
@@ -339,6 +404,12 @@ export function placementRefusalRepair(body: string, mod: string): RenderRepair 
         tool: "move_module",
         hint: `${mod} stands in a slot of the layout or template that a browser does not read as plain HTML content (inside <noscript>, <svg>, a <select> or a comment), so Caelo leaves its plugin values raw. Place the module in a block in plain content (move_module), or move that <caelo-slot> there (propose_update_layout, propose_update_template).`,
       };
+    case "context-form-target":
+      // #1817 — a same-origin path may stand there, as the whole target.
+      return {
+        tool: "update_modules_many",
+        hint: `${mod} puts ${value} into a form's target beside other text or in a section, so Caelo leaves it raw. A plugin's value may only be the whole target, a path of this site: write action="{{…}}" alone (update_modules_many), e.g. a per-language site text holding /de/suche/.`,
+      };
     case NESTED_PLACEMENT_RULE:
       return {
         tool: "update_modules_many",
@@ -347,7 +418,7 @@ export function placementRefusalRepair(body: string, mod: string): RenderRepair 
     default:
       return {
         tool: "update_modules_many",
-        hint: `${mod} puts ${value} where a plugin's value may never go (${rule}): an event handler, style, srcdoc, a script or style body, a tag or attribute name, <meta>, <base>, an SVG animation, a URL loaded as code or a form target, or after a scheme like javascript:. Caelo leaves it raw. Move the placeholder into text or a quoted attribute (title, href) with update_modules_many.`,
+        hint: `${mod} puts ${value} where a plugin's value may never go (${rule}): an event handler, style, srcdoc, a script or style body, a tag or attribute name, <meta>, <base>, an SVG animation, a URL loaded as code, or after a scheme like javascript:. Caelo leaves it raw. Move the placeholder into text or a quoted attribute (title, href) with update_modules_many.`,
       };
   }
 }
@@ -382,9 +453,15 @@ export function nestedModuleWithheldHint(
  * module puts it ({@link placementRefusalRepair}).
  *
  * @param mod the place in the AI's terms, for a refusal by placement.
+ * @param leftOpen #1818 — the parts of the page that do not end in content,
+ *   for a refusal by `context-open-markup`.
  */
-export function pluginValueRefusedHint(body: string, mod = "a module on this page"): string {
-  const placement = placementRefusalRepair(body, mod);
+export function pluginValueRefusedHint(
+  body: string,
+  mod = "a module on this page",
+  leftOpen: readonly MarkupLeftOpen[] = [],
+): string {
+  const placement = placementRefusalRepair(body, mod, leftOpen);
   if (placement !== null) return placement.hint;
   const { plugin, source, field, rule } = parsePluginValueRefused(body);
   // #1729 (§6.2) — the head and sitemap vocabulary, and share images.
@@ -456,11 +533,12 @@ export function pluginValueRefusedHint(body: string, mod = "a module on this pag
     source === "content-variants" && /^(element|attribute)-/.test(rule)
       ? "A translation keeps the stored markup: rewrite the stored richtext as prose and translate it again, or fix the plugin's row. Tell the operator."
       : "It is the plugin's data, not the module's: fix the row it comes from, or submit a corrected plugin version (submit_plugin). Tell the operator.";
-  return (
-    `The plugin "${plugin}" handed the page ${where} that Caelo refuses (${rule}): ` +
-    "richtext may hold only prose (p, a, strong, em, lists, h2-h6, blockquote, code, br, span; no on* or style), links only https, http, mailto, tel or a page, media only library images. " +
-    fix
-  );
+  // #1817 — a form's target: only a path of this site, whatever the field's type.
+  const allowed =
+    rule === "url-not-same-origin"
+      ? "a form's target may only be a path of this site (/de/suche/), never another address. "
+      : "richtext may hold only prose (p, a, strong, em, lists, h2-h6, blockquote, code, br, span; no on* or style), links only https, http, mailto, tel or a page, media only library images. ";
+  return `The plugin "${plugin}" handed the page ${where} that Caelo refuses (${rule}): ${allowed}${fix}`;
 }
 
 /** The fix for a part a plugin derives from the site's data: the shipped seo plugin reads the page, any other is its author's to fix. */
@@ -499,7 +577,9 @@ function pageValueAnswers(path: string, type: string): string {
  * template-engine.ts names them); a kind without its own entry gets the
  * content repair, which shows the stored value first.
  */
-export function renderRepairOf(f: Pick<RenderFailure, "reason" | "moduleSlug">): RenderRepair {
+export function renderRepairOf(
+  f: Pick<RenderFailure, "reason" | "moduleSlug" | "markupLeftOpen">,
+): RenderRepair {
   const marker = renderFailureMarker(f.reason);
   const kind = renderFailureKind(f.reason);
   const path = marker.slice(kind.length + 1);
@@ -569,7 +649,7 @@ export function renderRepairOf(f: Pick<RenderFailure, "reason" | "moduleSlug">):
     case PAGE_PATH_UNKNOWN:
       return { tool: "update_modules_many", hint: pageMarkerHint(marker, mod) as string };
     case PLUGIN_VALUE_REFUSED: {
-      const placement = placementRefusalRepair(path, mod);
+      const placement = placementRefusalRepair(path, mod, f.markupLeftOpen);
       if (placement) return placement;
       const { source, rule } = parsePluginValueRefused(path);
       // #1761 — the one refusal the site's own settings repair, not the plugin.

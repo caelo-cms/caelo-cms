@@ -192,3 +192,35 @@ describe("renderFindings — a plugin's structured data and sitemap entries (#17
     for (const x of f) expect(findingSchema.safeParse(x).success).toBe(true);
   });
 });
+
+describe("renderFindings — a page whose plugin values a nested module refused (#1818)", () => {
+  it("names the module to rewrite in the finding's fix", () => {
+    const reason = "plugin-value-refused:international-site.list-resolve.href:context-open-markup";
+    const f = renderFindings(
+      [
+        failure({
+          blockName: "footer",
+          moduleSlug: "footer",
+          reason,
+          markupLeftOpen: [
+            {
+              part: "module",
+              moduleId: "041427a9-0000-4000-8000-000000000001",
+              moduleSlug: "tool-eingabefeld",
+              nestedIn: "seo-check",
+              markup: '{{#r}} on{{/r}}{{#p}}click="{{v}}"{{/p}}>',
+            },
+          ],
+          line: `page "home" module "footer" (block footer): ${reason}`,
+        }),
+      ],
+      1,
+      new Set([HOME]),
+    );
+    expect(f[0]?.fix?.tool).toBe("update_modules_many");
+    expect(f[0]?.fix?.hint).toStartWith(
+      'Module "tool-eingabefeld" (041427a9-0000-4000-8000-000000000001) (nested in "seo-check")',
+    );
+    for (const x of f) expect(findingSchema.safeParse(x).success).toBe(true);
+  });
+});

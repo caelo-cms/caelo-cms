@@ -625,3 +625,96 @@ describe("a withheld module nested inside another module (#1708)", () => {
     expect(describeRenderFailures([nested]).caeloFault).toBeNull();
   });
 });
+
+describe("renderRepairOf — the module that makes the page refuse its plugin values (#1818)", () => {
+  const reason = "plugin-value-refused:international-site.list-resolve.href:context-open-markup";
+  const field = {
+    part: "module" as const,
+    moduleId: "041427a9-0000-4000-8000-000000000001",
+    moduleSlug: "tool-eingabefeld",
+    nestedIn: "seo-check",
+    markup: '{{#r}} on{{/r}}{{#p}}click="{{v}}"{{/p}}>x</button>',
+  };
+
+  it("names the nested module, where it sits and the markup to rewrite, within the finding's cut", () => {
+    const r = renderRepairOf({ reason, moduleSlug: "footer", markupLeftOpen: [field] });
+    expect(r.tool).toBe("update_modules_many");
+    expect(r.hint).toContain(
+      'Module "tool-eingabefeld" (041427a9-0000-4000-8000-000000000001) (nested in "seo-check") does not end in plain HTML content',
+    );
+    expect(r.hint).toContain(`Rewrite its markup from: ${field.markup}`);
+    expect(r.hint).toContain(
+      'the plugin "international-site"\'s href value in module "footer" too',
+    );
+    expect(r.hint.length).toBeLessThan(500);
+  });
+
+  it("names the template, a placeholder, and counts the other parts", () => {
+    const template = renderRepairOf({
+      reason,
+      moduleSlug: "footer",
+      markupLeftOpen: [
+        { part: "template", moduleId: null, moduleSlug: null, nestedIn: null, markup: "<svg>…" },
+        field,
+      ],
+    });
+    expect(template.tool).toBe("propose_update_template");
+    expect(template.hint).toContain("The page's template does not end in plain HTML content");
+    expect(template.hint).toContain("; 1 more part(s) the same way)");
+    const placeholder = renderRepairOf({
+      reason,
+      moduleSlug: "footer",
+      markupLeftOpen: [{ ...field, part: "placeholder", nestedIn: null }],
+    });
+    expect(placeholder.tool).toBe("list_plugins");
+    expect(placeholder.hint).toContain(
+      'The placeholder shown for withheld module "tool-eingabefeld"',
+    );
+  });
+
+  it("keeps the general hint for a report recorded before the parts were named", () => {
+    const r = renderRepairOf({ reason, moduleSlug: "footer" });
+    expect(r.tool).toBe("inspect_page_render");
+    expect(r.hint).toContain("endsOutsideContent");
+  });
+
+  it("puts the module in the Stage's text for the AI", () => {
+    const report = stagedRenderReport(
+      [
+        failure({
+          reason,
+          moduleSlug: "footer",
+          blockName: "footer",
+          markupLeftOpen: [field],
+          line: `page "seo-check" module "footer" (block footer): ${reason} (module "tool-eingabefeld" (nested in "seo-check") does not end in plain HTML content)`,
+        }),
+      ],
+      1,
+    );
+    expect(report?.aiText).toContain('module "tool-eingabefeld" (nested in "seo-check")');
+    expect(report?.aiText).toContain("Rewrite its markup from:");
+    // The operator reads places, not module names (CLAUDE.md §1A).
+    expect(report?.operatorText).not.toContain("tool-eingabefeld");
+  });
+});
+
+describe("renderRepairOf — a form's target (#1817)", () => {
+  it("tells the AI to make the plugin's value the whole target, a path of this site", () => {
+    const r = renderRepairOf({
+      reason:
+        "plugin-value-refused:international-site.list-resolve.list/x/item/y/text:context-form-target",
+      moduleSlug: "header",
+    });
+    expect(r.tool).toBe("update_modules_many");
+    expect(r.hint).toContain('action="{{…}}"');
+    expect(r.hint).toContain("/de/suche/");
+    const value = renderRepairOf({
+      reason:
+        "plugin-value-refused:international-site.list-resolve.list/x/item/y/text:url-not-same-origin",
+      moduleSlug: "header",
+    });
+    expect(value.tool).toBe("get_plugin");
+    expect(value.hint).toContain("a form's target may only be a path of this site");
+    for (const h of [r.hint, value.hint]) expect(h.length).toBeLessThan(500);
+  });
+});
