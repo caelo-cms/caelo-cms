@@ -56,7 +56,14 @@
  *   place: they are read as one run, at the boundary of the run. Where
  *   such a run stands between a tag's attributes, a section's neighbour is
  *   another section, so every join a render can make in that attribute
- *   list is checked instead (`template-attribute-joins.ts`, #1818).
+ *   list is checked instead (`template-attribute-joins.ts`, #1818). So it
+ *   is on an SVG or MathML element, where a `/` before the tag's `>`
+ *   closes the element (#1818 review).
+ *
+ *   Sections pair by name, as the engine pairs them (`section-pairs.ts`);
+ *   where that stops nesting, nothing after the crossing is trusted. A
+ *   refusal inside a section that may repeat reaches back to its open tag:
+ *   the next round renders its block after the markup that failed.
  *
  *   A section anywhere else, a `{{! comment }}` where a section could not
  *   stand, a nested module's partial outside HTML element content, a
@@ -74,16 +81,19 @@
 import { type DefaultTreeAdapterTypes, defaultTreeAdapter, html as H, parseFragment } from "parse5";
 import { htmlTokens } from "./html-tokens.js";
 import { isLinkScheme, type PlaceholderContext } from "./lists/plugin-values.js";
+import { pairSections } from "./section-pairs.js";
 import {
-  attributeJoinsHold,
   END_ATTRIBUTE_NAME,
   END_FRESH,
+  END_SLASH,
   END_TAG_NAME,
   END_UNKNOWN,
+  failingJoins,
   type JoinTag,
   START_BARE_NAME,
   START_EQUALS,
   START_FRESH,
+  START_GREATER_THAN,
   START_NAME,
   START_UNKNOWN,
 } from "./template-attribute-joins.js";
@@ -354,7 +364,14 @@ function computeContexts(html: string): PlaceholderContexts {
 
   const values = readValues(html, tags, markers);
   const sections = sectionsUnsafeFrom(html, tags, markers);
-  const unsafeFrom = Math.min(values.unsafeFrom, sections.from);
+  // #1818 review — a section that may repeat renders its block again after
+  // markup that changed how what follows reads: the values its block holds
+  // before that markup then stand after it too. A value's own local failure
+  // (its tag's end holds) changes nothing after its tag.
+  const unsafeFrom = Math.min(
+    values.endHolds ? values.unsafeFrom : repeatedFrom(values.unsafeFrom, sections.repeating),
+    repeatedFrom(sections.from, sections.repeating),
+  );
   const nestedOutsideContent = new Set(sections.outside);
   for (const [i, tag] of tags.entries()) {
     if ((tag.kind === "partial" || tag.kind === "open") && tag.start > unsafeFrom) {
@@ -401,7 +418,7 @@ function computeContexts(html: string): PlaceholderContexts {
   const endsInContent = values.endsInContent && values.endHolds && sections.endHolds;
   const changesFrom = Math.min(
     values.endHolds ? Number.POSITIVE_INFINITY : values.unsafeFrom,
-    sections.endHolds ? Number.POSITIVE_INFINITY : sections.from,
+    sections.endHolds ? Number.POSITIVE_INFINITY : sections.shownFrom,
   );
   return {
     byStart,
@@ -622,8 +639,13 @@ function attributeValueSpan(
   /** For a quoted value: whether its closing quote is there (`valueEnd` is then its offset). */
   readonly closed: boolean;
 } | null {
-  const eq = text.indexOf("=", start);
-  if (eq === -1 || eq >= end) return null;
+  // The `=` the tokenizer reads after the name, which may itself start with
+  // one (`<input ="x={{v}}>`: the name is `="x`, its value unquoted; #1818
+  // review). The first character always belongs to the name.
+  let eq = start + 1;
+  while (eq < end && !/[\t\n\f\r />=]/.test(text[eq] as string)) eq += 1;
+  while (eq < end && /[\t\n\f\r ]/.test(text[eq] as string)) eq += 1;
+  if (eq >= end || text[eq] !== "=") return null;
   let v = eq + 1;
   while (v < end && /[\t\n\f\r ]/.test(text[v] as string)) v += 1;
   const q = text[v];
@@ -1380,10 +1402,20 @@ function sectionsUnsafeFrom(
    * `{{! }}` renders nothing, so it changes no render's end.
    */
   readonly endHolds: boolean;
+  /** #1818 review — the sections that may render their block more than once: `[open start, close end)`. */
+  readonly repeating: readonly Span[];
+  /** Where the markup to show the AI starts: at or before `from` (a failing join's first section). */
+  readonly shownFrom: number;
 } {
   const boundary = (k: TagKind) => k !== "value";
   if (!tags.some((t) => boundary(t.kind))) {
-    return { from: Number.POSITIVE_INFINITY, outside: [], endHolds: true };
+    return {
+      from: Number.POSITIVE_INFINITY,
+      shownFrom: Number.POSITIVE_INFINITY,
+      outside: [],
+      endHolds: true,
+      repeating: [],
+    };
   }
 
   // #1818 — tags written right next to each other (`{{/r}}{{#p}}`) stand at
@@ -1473,20 +1505,26 @@ function sectionsUnsafeFrom(
         // the whole name, with an `=` after it, it would hand the browser an
         // `=` where no name stands: `{{/a}}="{{v}}"` without the block reads
         // the value's words as attributes (`="x onfocus=…`).
-        if (starts && !valueless && attributeName(place.attribute) === mark) return null;
+        // Where the joins are worked out, the `=` after it is one of them
+        // (`START_EQUALS`), refused from where it stands.
+        const equalsName = starts && !valueless && attributeName(place.attribute) === mark;
         const bare = starts && valueless && place.element.namespaceURI === H.NS.HTML;
         return {
           key: `tag:${id(place.element)}`,
+          ...(equalsName ? { equalsName } : {}),
           glued: glued.has(run.first),
           // `{{#a}}checked …`: the name it starts has no `=`, on an HTML element.
           bare,
           joins: {
-            ends: !glued.has(run.first)
-              ? END_FRESH
-              : tagNameEnd.has(run.first)
+            ends: glued.has(run.first)
+              ? tagNameEnd.has(run.first)
                 ? END_TAG_NAME
-                : END_ATTRIBUTE_NAME,
+                : END_ATTRIBUTE_NAME
+              : html[(tags[run.first] as MustacheSpan).start - 1] === "/"
+                ? END_SLASH
+                : END_FRESH,
             starts: startOfTextAfter(html, tags, run, bare),
+            foreign: place.element.namespaceURI !== H.NS.HTML,
           },
         };
       }
@@ -1496,6 +1534,8 @@ function sectionsUnsafeFrom(
   };
 
   let from = Number.POSITIVE_INFINITY;
+  // Where the markup the AI is shown starts: `from`, or before it for a join.
+  let shownFrom = Number.POSITIVE_INFINITY;
   let endHolds = true;
   // Where a nested module renders: a partial's place, a section's (a module list).
   const outside: string[] = [];
@@ -1506,17 +1546,36 @@ function sectionsUnsafeFrom(
   // a section's neighbour is another section, so the joins of every render
   // are worked out for the whole attribute list (template-attribute-joins.ts)
   // instead of one section's two sides.
-  const touching = new Set<string>();
+  const joined = new Set<string>();
   for (const run of new Set(runs)) {
-    if (run === undefined || run.first === run.last) continue;
+    if (run === undefined) continue;
     const k = key(run.first);
-    if (k?.key.startsWith("tag:")) touching.add(k.key);
+    // In SVG and MathML a `/` before the tag's `>` closes the element, so
+    // every section there is held to the joins too (#1818 review).
+    if (k?.joins !== undefined && (run.first !== run.last || k.joins.foreign)) joined.add(k.key);
   }
   const keeps = (o: Boundary | null, c: Boundary | null, from: MustacheSpan, to: MustacheSpan) =>
-    o !== null && touching.has(o.key) ? c?.key === o.key : sectionKeeps(html, o, c, from, to);
+    o !== null && joined.has(o.key)
+      ? c?.key === o.key
+      : o?.equalsName !== true && c?.equalsName !== true && sectionKeeps(html, o, c, from, to);
+  // #1818 review — the engine's pairing (`section-pairs.ts`), by name. Where
+  // it stops nesting, no reading matches the render: refuse from the
+  // outermost crossed section on.
+  const { pairs, crossedAt } = pairSections(
+    tags.map((t) => ({
+      role: t.kind === "open" || t.kind === "close" ? t.kind : "other",
+      name: tagName(html, t),
+    })),
+  );
+  if (crossedAt !== null && crossedAt.open !== null) {
+    from = Math.min(from, (tags[crossedAt.open] as MustacheSpan).start);
+    endHolds = false;
+  }
   const partner = new Map<number, number>();
-  const open: { readonly i: number; readonly tag: MustacheSpan; readonly key: Boundary | null }[] =
-    [];
+  for (const [o, c] of pairs) {
+    partner.set(o, c);
+    partner.set(c, o);
+  }
   for (const [i, tag] of tags.entries()) {
     switch (tag.kind) {
       case "value":
@@ -1524,16 +1583,22 @@ function sectionsUnsafeFrom(
       case "open": {
         const k = key(i);
         nestedAt(tag, k);
-        open.push({ i, tag, key: k });
+        if (!partner.has(i)) {
+          // Never closed.
+          from = Math.min(from, tag.start);
+          endHolds = false;
+        }
         break;
       }
       case "close": {
-        const o = open.pop();
-        if (o === undefined) return { from: 0, outside, endHolds: false };
-        partner.set(o.i, i);
-        partner.set(i, o.i);
-        if (!keeps(o.key, key(i), o.tag, tag)) {
-          from = Math.min(from, o.tag.start);
+        const o = partner.get(i);
+        // No section of its name is open: the engine renders it raw, and Mustache fails.
+        if (o === undefined) {
+          return { from: 0, shownFrom: 0, outside, endHolds: false, repeating: [] };
+        }
+        const opening = tags[o] as MustacheSpan;
+        if (!keeps(key(o), key(i), opening, tag)) {
+          from = Math.min(from, opening.start);
           endHolds = false;
         }
         break;
@@ -1560,25 +1625,58 @@ function sectionsUnsafeFrom(
         break;
     }
   }
-  for (const o of open) {
-    from = Math.min(from, o.tag.start);
-    endHolds = false;
-  }
   const members = new Map<string, number[]>();
   for (const i of tags.keys()) {
     const k = key(i)?.key;
-    if (k === undefined || !touching.has(k)) continue;
+    if (k === undefined || !joined.has(k)) continue;
     const list = members.get(k);
     if (list) list.push(i);
     else members.set(k, [i]);
   }
   for (const group of members.values()) {
-    if (!attributeJoinsHold(joinTags(html, tags, group, runs, partner, key))) {
-      from = Math.min(from, (tags[group[0] as number] as MustacheSpan).start);
+    const foreign = key(group[0] as number)?.joins?.foreign ?? true;
+    const failing = failingJoins(joinTags(html, tags, group, runs, partner, key), { foreign });
+    // A join changes the reading from where the text after it starts: the
+    // values before keep theirs (a section that repeats renders some again
+    // after it, `repeatedFrom`). The AI is shown the join from the first
+    // section whose tag stands at it.
+    for (const { index: k, from: at } of failing) {
+      const run = runs[group[k] as number] as Run;
+      from = Math.min(from, at);
+      for (let t = run.first; t <= run.last; t += 1) {
+        const other = partner.get(t);
+        const at = (tags[t] as MustacheSpan).kind === "close" && other !== undefined ? other : t;
+        shownFrom = Math.min(shownFrom, (tags[at] as MustacheSpan).start);
+      }
       endHolds = false;
     }
   }
-  return { from, outside, endHolds };
+  const repeating: Span[] = [];
+  for (const [o, c] of pairs) {
+    const opening = tags[o] as MustacheSpan;
+    if (!isInverted(html, opening)) {
+      repeating.push({ start: opening.start, end: (tags[c] as MustacheSpan).end });
+    }
+  }
+  return { from, shownFrom: Math.min(from, shownFrom), outside, endHolds, repeating };
+}
+
+/** A `[start, end)` range of the template. */
+interface Span {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * #1818 review — where plugin values stop being trusted when the reading
+ * stops holding at `from`: from there, or from the open tag of the
+ * outermost section around it that may repeat, whose next round renders
+ * its block (the values before `from` included) after the markup at `from`.
+ */
+function repeatedFrom(from: number, repeating: readonly Span[]): number {
+  let at = from;
+  for (const r of repeating) if (r.start < from && from < r.end) at = Math.min(at, r.start);
+  return at;
 }
 
 /** A run of `{{…}}` tags written right next to each other, none of them a value tag: `[first, last]`. */
@@ -1649,7 +1747,17 @@ function startOfTextAfter(
   if (tags[run.last + 1]?.start === at) return START_UNKNOWN;
   let k = at;
   while (k < html.length && /[\t\n\f\r ]/.test(html[k] as string)) k += 1;
-  if (html[k] === "=") return START_EQUALS;
+  if (html[k] === "=") {
+    // `=>` gives no value: it is a name `=` of its own, or the empty value
+    // of the name before it, so it is held like a name starting there, or
+    // like whitespace when whitespace comes first.
+    let after = k + 1;
+    while (after < html.length && /[\t\n\f\r ]/.test(html[after] as string)) after += 1;
+    if (html[after] !== ">") return START_EQUALS;
+    return k > at ? START_FRESH : START_NAME;
+  }
+  // The tag's end: after a `/`, in SVG or MathML, it closes the element.
+  if (html[at] === ">") return START_GREATER_THAN;
   if (at >= html.length || ENDS_NAME.test(html[at] as string)) return START_FRESH;
   return bare ? START_BARE_NAME : START_NAME;
 }
@@ -1684,6 +1792,8 @@ function joinTags(
       endsBefore:
         i !== run.first ? null : joins === undefined || valueBefore ? END_UNKNOWN : joins.ends,
       startsAfter: i !== run.last ? null : (joins?.starts ?? START_UNKNOWN),
+      start: tag.start,
+      end: tag.end,
     };
   });
 }
@@ -1723,11 +1833,22 @@ interface Boundary {
   readonly glued: boolean;
   readonly bare: boolean;
   /**
+   * The tag is the whole name of an attribute with a value
+   * (`{{/a}}="{{v}}"`): without the block the browser gets an `=` where no
+   * name stands. Never kept by one section's look at its sides.
+   */
+  readonly equalsName?: true;
+  /**
    * #1818 — between a start tag's attributes: what the text right before
    * the tag's run ends with (`END_*`) and what the text right after it
    * starts with (`START_*`, template-attribute-joins.ts).
    */
-  readonly joins?: { readonly ends: number; readonly starts: number };
+  readonly joins?: {
+    readonly ends: number;
+    readonly starts: number;
+    /** The tag is an SVG or MathML element's, where a `/` before its `>` closes it. */
+    readonly foreign: boolean;
+  };
 }
 
 /**

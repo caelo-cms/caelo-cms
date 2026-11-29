@@ -191,8 +191,12 @@ export interface MarkupLeftOpen {
   readonly moduleSlug: string | null;
   /** For a module rendered inside another one's field: the slug of the module placed on the page. */
   readonly nestedIn: string | null;
-  /** The markup to rewrite ({@link markupLeavingContent}). */
-  readonly markup: string;
+  /**
+   * The markup to rewrite ({@link markupLeavingContent}); null for a
+   * placeholder, whose markup carries the plugin's values: those reach the
+   * AI only marked as the plugin's data, so they are left out here.
+   */
+  readonly markup: string | null;
 }
 
 /** How many open parts a page names: one is the usual case, a few say enough. */
@@ -227,7 +231,7 @@ export function partsLeftOpen(parts: Iterable<RenderedPart>): MarkupLeftOpen[] {
       moduleId: p.moduleId,
       moduleSlug: p.moduleSlug,
       nestedIn: p.nestedIn,
-      markup,
+      markup: p.part === "placeholder" ? null : markup,
     });
   }
   return out;

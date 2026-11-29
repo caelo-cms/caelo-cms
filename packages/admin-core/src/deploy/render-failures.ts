@@ -73,7 +73,8 @@ const markupLeftOpenSchema = z
     moduleId: z.string().nullable(),
     moduleSlug: z.string().nullable(),
     nestedIn: z.string().nullable(),
-    markup: z.string(),
+    // Null for a placeholder: its markup carries the plugin's values.
+    markup: z.string().nullable(),
   })
   .strict();
 
@@ -359,7 +360,7 @@ function openMarkupRepair(
   if (first.part === "placeholder") {
     return {
       tool: "list_plugins",
-      hint: `The placeholder shown for withheld module ${name} does not end in plain HTML content, from ${first.markup}. That markup is the plugin's: tell the operator (list_plugins names the plugin that withholds it). ${effect}`,
+      hint: `The placeholder shown for withheld module ${name} does not end in plain HTML content. That markup is the plugin's: tell the operator (list_plugins names the plugin that withholds it). ${effect}`,
     };
   }
   const where = first.nestedIn !== null ? ` (nested in "${first.nestedIn}")` : "";

@@ -399,7 +399,7 @@ function markupLeftOpenSummary(parts: readonly MarkupLeftOpen[]): {
     moduleId: string | null;
     slug: string | null;
     nestedIn?: string;
-    endsOutsideContent: string;
+    endsOutsideContent?: string;
   }[];
 } {
   if (parts.length === 0) return {};
@@ -409,7 +409,8 @@ function markupLeftOpenSummary(parts: readonly MarkupLeftOpen[]): {
       moduleId: p.moduleId,
       slug: p.moduleSlug,
       ...(p.nestedIn !== null ? { nestedIn: p.nestedIn } : {}),
-      endsOutsideContent: p.markup,
+      // A placeholder's markup carries the plugin's values: left out.
+      ...(p.markup !== null ? { endsOutsideContent: p.markup } : {}),
     })),
   };
 }

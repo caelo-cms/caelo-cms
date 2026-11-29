@@ -664,12 +664,14 @@ describe("renderRepairOf — the module that makes the page refuse its plugin va
     const placeholder = renderRepairOf({
       reason,
       moduleSlug: "footer",
-      markupLeftOpen: [{ ...field, part: "placeholder", nestedIn: null }],
+      markupLeftOpen: [{ ...field, part: "placeholder", nestedIn: null, markup: null }],
     });
     expect(placeholder.tool).toBe("list_plugins");
     expect(placeholder.hint).toContain(
       'The placeholder shown for withheld module "tool-eingabefeld"',
     );
+    // Its markup carries the plugin's values: none of it reaches the hint.
+    expect(placeholder.hint).not.toContain("{{");
   });
 
   it("keeps the general hint for a report recorded before the parts were named", () => {

@@ -208,7 +208,8 @@ const outputSchema = z.object({
       moduleId: z.string().nullable(),
       moduleSlug: z.string().nullable(),
       nestedIn: z.string().nullable(),
-      markup: z.string(),
+      // Null for a placeholder: its markup carries the plugin's values.
+      markup: z.string().nullable(),
     }),
   ),
   pageId: z.string(),
