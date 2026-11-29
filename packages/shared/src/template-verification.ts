@@ -109,16 +109,19 @@ export interface RenderedMarks {
 }
 
 /**
- * Marks for one render: `q`, fourteen random letters, the check's number and
- * `z`. Lowercase letters and digits only, so they read alike in text, an
- * attribute value (quoted or not), a comment and a name (which parse5
- * lowercases), and none of their characters ends or starts anything. The
- * letters are drawn per render, so no value or template can hold a mark.
+ * Marks for one render: `q`, 96 random bits written as letters `a`–`p` (one
+ * per four bits), the check's number and `z`. Lowercase letters and digits
+ * only, so they read alike in text, an attribute value (quoted or not), a
+ * comment and a name (which parse5 lowercases), and none of their
+ * characters ends or starts anything. The bits are drawn per render, so no
+ * value or template can hold a mark.
  */
 export function renderedMarks(): RenderedMarks {
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(14));
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(12));
   let prefix = "q";
-  for (const b of bytes) prefix += String.fromCharCode(97 + (b % 26));
+  for (const b of bytes) {
+    prefix += String.fromCharCode(97 + (b >> 4), 97 + (b & 15));
+  }
   const re = new RegExp(`${prefix}(\\d+)z`, "g");
   return {
     mark: (i) => `${prefix}${i}z`,
