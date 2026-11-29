@@ -129,11 +129,7 @@ import {
   renderSections,
   type SectionPartialResolver,
 } from "./template-sections.js";
-import {
-  type RenderedCheck,
-  renderedMarks,
-  verifyRenderedPlaces,
-} from "./template-verification.js";
+import { type PlacedPartial, verifyPlacedValues } from "./template-verification.js";
 
 export {
   describeFieldPathProblems,
@@ -692,7 +688,11 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
     missing,
     renderOutside: (p) => {
       const nested = resolve(p.key, p.ref, "rendered-outside");
-      return typeof nested === "string" ? nested : nested?.html;
+      if (nested !== undefined) return typeof nested === "string" ? nested : nested.html;
+      // A renderer that cannot render it again leaves no partial at all:
+      // the module with values nothing vouches for never ships.
+      missing.push(`${NESTED_RENDERER_UNAVAILABLE}:${p.key}`);
+      return caeloMissingComment(`${NESTED_RENDERER_UNAVAILABLE} ${p.key}`);
     },
   });
   if (verified.changed) final = restore();
@@ -709,92 +709,6 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
     pluginValues: verified.pluginValues,
     ...(verified.endsInContent !== undefined ? { endsInContent: verified.endsInContent } : {}),
   };
-}
-
-/** #1822 — a nested module carrying plugin values that a render placed in content. */
-interface PlacedPartial {
-  /** The sentinel its HTML stands behind in the rendered text. */
-  readonly sentinel: string;
-  readonly key: string;
-  readonly ref?: { readonly moduleId: string; readonly contentInstanceId: string };
-}
-
-/**
- * #1822 — verify where the plugin values and the nested modules carrying
- * them landed (`template-verification.ts`), refusing the ones that landed
- * elsewhere: a value's sentinel then restores to its tag's source and its
- * refusal is recorded; a nested module renders again with every plugin
- * value in it refused. Repeats on what is left until nothing more is
- * refused, each round refusing at least one, so it ends.
- */
-function verifyPlacedValues(env: {
-  readonly sourceHtml: string;
-  readonly values: readonly PlacedPluginValue[];
-  readonly partials: readonly PlacedPartial[];
-  readonly sentinels: Map<string, string>;
-  readonly restore: (over?: ReadonlyMap<string, string>) => string;
-  readonly missing: string[];
-  readonly renderOutside: (p: PlacedPartial) => string | undefined;
-}): {
-  readonly changed: boolean;
-  readonly pluginValues: boolean;
-  readonly endsInContent?: boolean;
-} {
-  let values = env.values;
-  let partials = env.partials;
-  if (values.length === 0 && partials.length === 0) return { changed: false, pluginValues: false };
-  const expected = placeholderContexts(env.sourceHtml).expected;
-  const marks = renderedMarks();
-  let changed = false;
-  for (;;) {
-    const over = new Map<string, string>();
-    const checks: RenderedCheck[] = [];
-    for (const v of values) {
-      over.set(v.key, marks.mark(checks.length));
-      checks.push({ kind: "value", context: v.context, expected: expected.get(v.start) });
-    }
-    for (const p of partials) {
-      over.set(p.sentinel, `${marks.mark(checks.length)}${env.sentinels.get(p.sentinel) ?? ""}`);
-      checks.push({ kind: "partial" });
-    }
-    const result = verifyRenderedPlaces(env.restore(over), checks, marks);
-    if (result.refused.size === 0 && result.outside.size === 0) {
-      return {
-        changed,
-        pluginValues: values.length > 0 || partials.length > 0,
-        endsInContent: result.endsInContent,
-      };
-    }
-    changed = true;
-    const keptValues: PlacedPluginValue[] = [];
-    for (const [i, v] of values.entries()) {
-      const rule = result.refused.get(i);
-      if (rule === undefined) {
-        keptValues.push(v);
-        continue;
-      }
-      const { plugin, point, address } = v.origin;
-      env.missing.push(pluginValueRefusedMarker(plugin, point, address, rule));
-      env.sentinels.set(v.key, v.source);
-    }
-    const keptPartials: PlacedPartial[] = [];
-    for (const [k, p] of partials.entries()) {
-      if (!result.outside.has(values.length + k)) {
-        keptPartials.push(p);
-        continue;
-      }
-      const html = env.renderOutside(p);
-      // A renderer that cannot render it again leaves no partial at all:
-      // the module with values it no longer vouches for never ships.
-      env.sentinels.set(
-        p.sentinel,
-        html ?? caeloMissingComment(`${NESTED_RENDERER_UNAVAILABLE} ${p.key}`),
-      );
-      if (html === undefined) env.missing.push(`${NESTED_RENDERER_UNAVAILABLE}:${p.key}`);
-    }
-    values = keptValues;
-    partials = keptPartials;
-  }
 }
 
 /**

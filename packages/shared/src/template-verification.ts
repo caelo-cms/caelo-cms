@@ -58,7 +58,11 @@
  */
 
 import { defaultTreeAdapter, html as H, parseFragment } from "parse5";
-import { isLinkScheme, type PlaceholderContext } from "./lists/plugin-values.js";
+import {
+  isLinkScheme,
+  type PlaceholderContext,
+  pluginValueRefusedMarker,
+} from "./lists/plugin-values.js";
 import {
   attributeClass,
   attributeLocation,
@@ -67,12 +71,14 @@ import {
   isPlainContent,
   type Place,
   parseBody,
+  placeholderContexts,
   placesOf,
   selectDivergence,
   textContext,
   type ValuePlace,
   valuePlaceOf,
 } from "./template-contexts.js";
+import type { PlacedPluginValue } from "./template-sections.js";
 
 /** The prefix of every rule the verification refuses a value with: a `context-*` rule, about the module's markup. */
 export const RENDERED_RULE_PREFIX = "context-rendered-";
@@ -383,6 +389,89 @@ function renderedRule(actual: PlaceholderContext): string {
     return `${RENDERED_RULE_PREFIX}${rule}`;
   }
   return `${RENDERED_RULE_PREFIX}${actual.kind}`;
+}
+
+/** A nested module carrying plugin values that a render placed in content. */
+export interface PlacedPartial {
+  /** The sentinel its HTML stands behind in the rendered text. */
+  readonly sentinel: string;
+  readonly key: string;
+  readonly ref?: { readonly moduleId: string; readonly contentInstanceId: string };
+}
+
+/**
+ * The engine's side of the check (`template-engine.ts`, step 5b): verify
+ * where the plugin values and the nested modules carrying them landed,
+ * refusing the ones that landed elsewhere. A value's sentinel then restores
+ * to its tag's source and its refusal is recorded; a nested module renders
+ * again with every plugin value in it refused (`renderOutside`). Repeats on
+ * what is left until nothing more is refused, each round refusing at least
+ * one, so it ends.
+ *
+ * @param env.sentinels the render's sentinels (updated in place); `restore`
+ *   replaces them in the rendered text, with `over` taking precedence.
+ */
+export function verifyPlacedValues(env: {
+  readonly sourceHtml: string;
+  readonly values: readonly PlacedPluginValue[];
+  readonly partials: readonly PlacedPartial[];
+  readonly sentinels: Map<string, string>;
+  readonly restore: (over?: ReadonlyMap<string, string>) => string;
+  readonly missing: string[];
+  readonly renderOutside: (p: PlacedPartial) => string;
+}): {
+  readonly changed: boolean;
+  readonly pluginValues: boolean;
+  readonly endsInContent?: boolean;
+} {
+  let values = env.values;
+  let partials = env.partials;
+  if (values.length === 0 && partials.length === 0) return { changed: false, pluginValues: false };
+  const expected = placeholderContexts(env.sourceHtml).expected;
+  const marks = renderedMarks();
+  let changed = false;
+  for (;;) {
+    const over = new Map<string, string>();
+    const checks: RenderedCheck[] = [];
+    for (const v of values) {
+      over.set(v.key, marks.mark(checks.length));
+      checks.push({ kind: "value", context: v.context, expected: expected.get(v.start) });
+    }
+    for (const p of partials) {
+      over.set(p.sentinel, `${marks.mark(checks.length)}${env.sentinels.get(p.sentinel) ?? ""}`);
+      checks.push({ kind: "partial" });
+    }
+    const result = verifyRenderedPlaces(env.restore(over), checks, marks);
+    if (result.refused.size === 0 && result.outside.size === 0) {
+      return {
+        changed,
+        pluginValues: values.length > 0 || partials.length > 0,
+        endsInContent: result.endsInContent,
+      };
+    }
+    changed = true;
+    const keptValues: PlacedPluginValue[] = [];
+    for (const [i, v] of values.entries()) {
+      const rule = result.refused.get(i);
+      if (rule === undefined) {
+        keptValues.push(v);
+        continue;
+      }
+      const { plugin, point, address } = v.origin;
+      env.missing.push(pluginValueRefusedMarker(plugin, point, address, rule));
+      env.sentinels.set(v.key, v.source);
+    }
+    const keptPartials: PlacedPartial[] = [];
+    for (const [k, p] of partials.entries()) {
+      if (!result.outside.has(values.length + k)) {
+        keptPartials.push(p);
+        continue;
+      }
+      env.sentinels.set(p.sentinel, env.renderOutside(p));
+    }
+    values = keptValues;
+    partials = keptPartials;
+  }
 }
 
 /** How many rendered parts' ends {@link renderedEndsInContent} keeps: the chrome every page repeats. */
