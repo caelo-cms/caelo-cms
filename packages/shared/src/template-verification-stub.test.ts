@@ -7,10 +7,11 @@
  * escapes each plugin value as text, and the verification, which reads the
  * rendered page, refuses the ones that landed in an event handler, a URL or
  * a script. Its own file: `mock.module` replaces the reading for every
- * module of this test run (`bun test --isolate` gives each file its own).
+ * module of the process, so it is put back after this file's tests, also
+ * for a run without `--isolate`.
  */
 
-import { describe, expect, it, mock } from "bun:test";
+import { afterAll, describe, expect, it, mock } from "bun:test";
 import type { PlaceholderContext } from "./lists/plugin-values.js";
 import * as reading from "./template-contexts.js";
 
@@ -36,6 +37,13 @@ mock.module("./template-contexts.js", () => ({
   placeholderContextAt: (html: string, offset: number) =>
     wrongReading(html).byStart.get(offset) ?? { kind: "refused", rule: "context-markup" },
 }));
+
+// `mock.module` holds for the whole process: a run without `--isolate`
+// would hand the wrong reading to every file after this one. Put the real
+// reading back when this file is done.
+afterAll(() => {
+  mock.module("./template-contexts.js", () => realReading);
+});
 
 const { renderTemplate } = await import("./template-engine.js");
 const { pluginValue } = await import("./lists/plugin-values.js");
@@ -63,7 +71,8 @@ describe("#1822 a wrong static reading is caught by the verification", () => {
       ['<b onclick="{{v}}">x</b>', "alert(1)", "context-rendered-event-handler"],
       ['<a href="{{v}}">x</a>', "javascript:alert(1)", "context-rendered-url"],
       ["<script>{{v}}</script>", "alert(1)", "context-rendered-script"],
-      ["<b title={{v}}>x</b>", "x onmouseover=alert(1)", "context-rendered-attribute"],
+      // Escaped as text, its spaces leave the unquoted value: the bytes stand in names.
+      ["<b title={{v}}>x</b>", "x onmouseover=alert(1)", "context-rendered-tag"],
     ];
     for (const [html, value, rule] of cases) {
       const r = render(html, value);

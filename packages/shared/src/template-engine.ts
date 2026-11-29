@@ -124,12 +124,13 @@ import type { ListHolder, ListPageContext } from "./lists/resolve.js";
 import { parseLinkFieldValue } from "./lists/resolve-values.js";
 import { stripCdataGuards } from "./strip-cdata.js";
 import { placeholderContexts } from "./template-contexts.js";
+import { renderSections, type SectionPartialResolver } from "./template-sections.js";
 import {
+  type PlacedPartial,
   type PlacedPluginValue,
-  renderSections,
-  type SectionPartialResolver,
-} from "./template-sections.js";
-import { type PlacedPartial, verifyPlacedValues } from "./template-verification.js";
+  type TrackedRestore,
+  verifyPlacedValues,
+} from "./template-verification.js";
 
 export {
   describeFieldPathProblems,
@@ -139,7 +140,11 @@ export {
   type UndeclaredSection,
   undeclaredSectionsInMarkup,
 } from "./template-sections.js";
-export { RENDERED_NESTED_RULE, RENDERED_RULE_PREFIX } from "./template-verification.js";
+export {
+  RENDERED_NESTED_RULE,
+  RENDERED_REPEATED_RULE_PREFIX,
+  RENDERED_RULE_PREFIX,
+} from "./template-verification.js";
 
 // Override Mustache's default HTML escape — module HTML substitutes
 // raw. The engine module is the only workspace importer of mustache,
@@ -667,24 +672,42 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   //    the text it inserts, so restored content cannot be mistaken for a
   //    sentinel (and a list of N items costs one scan, not N).
   const sentinelRe = new RegExp(`${sentinelPrefix}\\d+__`, "g");
-  const restore = (over?: ReadonlyMap<string, string>): string =>
+  const restore = (): string =>
     sentinels.size === 0
       ? rendered
-      : rendered.replace(sentinelRe, (key) => over?.get(key) ?? sentinels.get(key) ?? key);
+      : rendered.replace(sentinelRe, (key) => sentinels.get(key) ?? key);
+  // The same restore, saying where it pasted the text of `keys` (#1822).
+  const restoreTracked = (keys: ReadonlySet<string>): TrackedRestore => {
+    let html = "";
+    let at = 0;
+    const ranges = new Map<string, [number, number][]>();
+    for (const m of rendered.matchAll(sentinelRe)) {
+      html += rendered.slice(at, m.index);
+      const text = sentinels.get(m[0]) ?? m[0];
+      if (keys.has(m[0])) {
+        const list = ranges.get(m[0]) ?? [];
+        list.push([html.length, html.length + text.length]);
+        ranges.set(m[0], list);
+      }
+      html += text;
+      at = m.index + m[0].length;
+    }
+    return { html: html + rendered.slice(at), ranges };
+  };
   let final = restore();
 
   // 5b. #1822 — check every plugin value where it landed (see
-  //     template-verification.ts): the same restore with a mark for each
-  //     value, parsed as a browser parses it. A value that landed anywhere
-  //     but where its escaping assumed is refused like any other: its tag
-  //     stays raw. A refusal changes the page around it, so the check runs
-  //     again on what is left until nothing more is refused.
+  //     template-verification.ts): the rendered HTML is parsed as a browser
+  //     parses it, and each value's bytes must stand where its escaping
+  //     assumed. A value that landed anywhere else is refused like any
+  //     other: its tag stays raw. A refusal changes the page around it, so
+  //     the check runs again on what is left until nothing more is refused.
   const verified = verifyPlacedValues({
     sourceHtml,
     values: placedValues,
     partials: placedPartials,
     sentinels,
-    restore,
+    restore: restoreTracked,
     missing,
     renderOutside: (p) => {
       const nested = resolve(p.key, p.ref, "rendered-outside");

@@ -14,21 +14,21 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { html as H } from "parse5";
 import { coreValueProblemAt } from "./core-value-structure.js";
 import { fixtureData, PAGE } from "./lists/list-fixtures.test.js";
 import { pluginValue } from "./lists/plugin-values.js";
 import { createListRenderContext } from "./lists/resolve.js";
 import { renderPlacedModule } from "./nested-module-render.js";
 import {
+  describeUndeclaredSections,
   renderTemplate,
   type TemplateField,
   undeclaredSectionsInMarkup,
 } from "./template-engine.js";
 import {
   RENDERED_UNREADABLE_RULE,
-  type RenderedMarks,
   renderedEndsInContent,
-  renderedMarks,
   verifyRenderedPlaces,
 } from "./template-verification.js";
 import { liveUses } from "./template-verification-oracle.test.js";
@@ -165,7 +165,7 @@ describe("#1822 fuzz-derived: one template per class the engine fuzz found on ma
       html: '<a href="{{! {{^s}} }}/{{! {{/s}} }}{{v}}">x</a>',
       sections: { s: 1 },
       value: "javascript:alert(1)//qqv",
-      rule: "context-rendered-url",
+      rule: "context-rendered-url-scheme",
     },
     {
       name: "protocol-relative URL (a comment splits `href`)",
@@ -193,7 +193,7 @@ describe("#1822 fuzz-derived: one template per class the engine fuzz found on ma
       html: '<div><a href="{{! {{#u1}} }}<svg><foreignObject>{{{/u1}}}{{v0}}">x</a><button o<svg><foreignObject a /{{c0}}>nclick="{{v}}">b</button></div>',
       sections: { c0: "!" },
       value: "x onmouseover=alert(1) qqv=1",
-      rule: "context-rendered-duplicated",
+      rule: "context-rendered-tag",
     },
     {
       name: "form target (an undeclared section in a `<textarea>` tag)",
@@ -333,46 +333,64 @@ describe("#1822 the render's end, and nested modules", () => {
 });
 
 describe("#1822 the verification refuses what it cannot vouch for", () => {
+  // Element content: a text value is escaped there, its context still content.
   const content = { kind: "text", markup: true } as const;
   const expected = { at: "text", kind: "content" } as const;
+  /** A value check of the bytes of `needle` in `html`. */
+  const at = (html: string, needle: string, extra: object = {}) => {
+    const start = html.indexOf(needle);
+    return {
+      kind: "value" as const,
+      start,
+      end: start + needle.length,
+      context: content,
+      expected,
+      markup: false,
+      emptyUnquoted: false,
+      ...extra,
+    };
+  };
 
   it("refuses every value when the check itself fails, never accepts", () => {
-    const broken: RenderedMarks = {
-      mark: (i) => `qbroken${i}z`,
-      find: () => {
-        throw new Error("unreadable");
-      },
-    };
-    const r = verifyRenderedPlaces(
-      "<p>qbroken0z</p>",
-      [{ kind: "value", context: content, expected }, { kind: "partial" }],
-      broken,
-    );
+    const html = "<p>abc</p>";
+    const broken = { ...at(html, "abc"), context: null as never };
+    const r = verifyRenderedPlaces(html, [broken, { kind: "partial", start: 0, end: 3 }]);
     expect([...r.refused]).toEqual([[0, RENDERED_UNREADABLE_RULE]]);
     expect([...r.outside]).toEqual([1]);
     expect(r.endsInContent).toBe(false);
   });
 
-  it("refuses a value after markup parse5 and browsers read differently (a `<select>`)", () => {
-    const marks = renderedMarks();
-    const r = verifyRenderedPlaces(
-      `<select><b>x</b></select><p>${marks.mark(0)}</p>`,
-      [{ kind: "value", context: content, expected }],
-      marks,
-    );
-    expect(r.refused.get(0)).toBe("context-rendered-select");
+  it("accepts a value whose bytes stand in the text the reading expected", () => {
+    const html = "<p>a &lt;b&gt; c</p>";
+    expect([...verifyRenderedPlaces(html, [at(html, "a &lt;b&gt; c")]).refused]).toEqual([]);
   });
 
-  it("refuses a value it finds nowhere, or in two places", () => {
-    const marks = renderedMarks();
-    const value = { kind: "value", context: content, expected } as const;
-    const r = verifyRenderedPlaces(
-      `<p>${marks.mark(1)}</p><p>${marks.mark(1)}</p>`,
-      [value, value],
-      marks,
+  it("refuses a value after markup parse5 and browsers read differently (a `<select>`)", () => {
+    const html = "<select><b>x</b></select><p>abc</p>";
+    expect(verifyRenderedPlaces(html, [at(html, "abc")]).refused.get(0)).toBe(
+      "context-rendered-select",
     );
-    expect(r.refused.get(0)).toBe("context-rendered-missing");
-    expect(r.refused.get(1)).toBe("context-rendered-duplicated");
+  });
+
+  it("refuses a value the browser drops, and names an attribute that repeats", () => {
+    const dropped = '<td title="abc">x</td>';
+    expect(verifyRenderedPlaces(dropped, [at(dropped, "abc")]).refused.get(0)).toBe(
+      "context-rendered-missing",
+    );
+    const repeated = '<b title="x" title="abc">y</b>';
+    const quoted = {
+      at: "attribute",
+      namespace: H.NS.HTML,
+      element: "b",
+      attribute: "title",
+      quoted: true,
+    };
+    const attr = { kind: "attribute", quoted: true } as const;
+    expect(
+      verifyRenderedPlaces(repeated, [
+        at(repeated, "abc", { context: attr, expected: quoted }),
+      ]).refused.get(0),
+    ).toBe("context-rendered-repeated-title");
   });
 });
 
@@ -391,6 +409,15 @@ describe("#1822 (C) undeclaredSectionsInMarkup", () => {
     ]);
     expect(names('<a {{^ext}}rel="x"{{/ext}}>{{label}}</a>')).toEqual(["ext"]);
     expect(names('<a title="{{#t}}x{{/t}}">{{label}}</a>')).toEqual(["t"]);
+  });
+
+  it("says where its tags stand, so the refusal names what they would do", () => {
+    const value = undeclaredSectionsInMarkup('<a title="{{#t}}x{{/t}}">y</a>', fields, sources);
+    expect(value.map((u) => u.where)).toEqual(["value"]);
+    expect(describeUndeclaredSections(value)).toContain("into the attribute's value as text");
+    const tag = undeclaredSectionsInMarkup('<a {{#t}}rel="x"{{/t}}>y</a>', fields, sources);
+    expect(tag.map((u) => u.where)).toEqual(["tag"]);
+    expect(describeUndeclaredSections(tag)).toContain("Declare a field `t`");
   });
 
   it("leaves a declared field, a plugin source, a list entry's keys and text alone", () => {

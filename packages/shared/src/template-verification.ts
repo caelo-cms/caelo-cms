@@ -12,73 +12,77 @@
  * would be escaped for one context and land in another: a section tag inside
  * a `{{! comment }}` or a `{{{triple}}}`, a repeated block that leaves an
  * element open, an undeclared section rendered raw inside a tag, an empty
- * core value before a foreign element's `/>` (#1822 A–D). This check closes
- * that class without naming its spellings.
+ * core value before a foreign element's `/>`, an empty value written `""`
+ * where the template's text right after it starts a new attribute (#1822).
+ * This check closes that class without naming its spellings.
  *
- * The engine renders each module once, and puts every plugin value into it
- * as a sentinel the final pass replaces (`template-engine.ts`). That pass
- * runs twice: once with the escaped values (the page's HTML) and once with a
- * mark in place of each value, a word of lowercase letters and digits that
- * no context reads specially (`renderedMarks`). Everything else is the same
- * text, so the second output is built exactly like the first. It is parsed
- * here as a `<body>`'s content by parse5, an implementation of the HTML
- * standard's tokenizer and tree construction (foreign content, the
- * scripting flag on), and each mark must be found exactly once, in the place
- * the reading gave its value:
+ * **The page's own bytes are read.** The engine knows where in its rendered
+ * HTML each accepted plugin value stands (the sentinel it pasted it behind,
+ * {@link verifyPlacedValues}); that HTML is parsed once as a browser parses
+ * it (`rendered-reading.ts`: parse5, a `<body>`'s content, source locations,
+ * every character token's text node), and each value's byte range must lie
+ * wholly inside the place its escaping assumed:
  *
- * - the same {@link ValuePlace}: the same kind of text (element content, the
- *   text of a `<textarea>` or `<title>`, SVG, MathML, a `<select>`), a
- *   comment, or the value of the same attribute of the same element,
- *   quoted the same way;
- * - the same context there, worked out from the rendered HTML with the
- *   reading's own rules (`textContext`, `attributeClass`): a URL's position
- *   from the rendered value before and after the mark, at most as loose as
- *   the one the value was checked for (`whole` holds the scheme to the link
- *   rule, `path` only the characters), and a form's target only as the
- *   whole value.
+ * - the same {@link ValuePlace} the reading gave it: the same kind of text
+ *   (element content, a `<textarea>` or `<title>`, SVG, MathML, a
+ *   `<select>`) or a comment, or the value of the same attribute of the same
+ *   element in the same namespace, quoted the same way;
+ * - the same context there, worked out with the reading's own rules
+ *   (`textContext`, `attributeClass`), and a form's target only as the
+ *   whole attribute value;
+ * - in a URL attribute, the whole rendered value: no script scheme, and no
+ *   `//host` that the template's own text, with the values left out, does
+ *   not already have (`/{{lang}}/kontakt/` with an empty `lang`);
+ * - an empty value written `""` in an unquoted attribute only before
+ *   whitespace or the tag's `>`: anywhere else the next character starts an
+ *   attribute or, in SVG and MathML, closes the element;
+ * - a `richtext` value standing as markup, and a nested module carrying
+ *   plugin values, start in plain HTML content.
  *
- * A mark found nowhere, twice, after markup that parse5 and browsers read
- * differently (inside a `<select>`), or anywhere else refuses that value
- * with `context-rendered-<where it landed>`. A nested module whose partial
- * the reading placed in plain content gets a mark in front of its HTML, which
- * must land in plain content too; otherwise its plugin values are refused
- * (`context-rendered-nested`). The check never changes how a value is
- * escaped, only whether it renders, and a check that fails to run refuses
- * every value it was asked about (`context-rendered-unreadable`): never an
- * accepted value it could not verify (CLAUDE.md §2).
+ * A browser with JavaScript off reads a `<noscript>`'s content as markup, so
+ * a render holding one is read a second time with scripting off, where an
+ * escaped value may stand in any text or quoted plain attribute but nowhere
+ * else. Characters parse5 and browsers read differently (inside a
+ * `<select>`) vouch for nothing after them.
  *
- * The rendered mark stands for the value, not for its text. A `richtext`
- * value in element content is markup in the page and a word here; the prose
- * rules it passed (`richtextProblem`) leave the tokenizer in element
- * content and open no raw text, SVG, MathML or `<select>`, so the marks after
- * it land where its markup leaves them. A value that renders empty gets no
- * mark: it adds nothing to the page, and both outputs then have nothing
- * there. Internal links (`caelo:page/<id>`) are resolved in the page's HTML
- * only: a reference and the URL it resolves to are both plain URL text.
+ * A value that lands anywhere else is refused as
+ * `context-rendered-<where it landed>`; a nested module that does renders
+ * again refusing every plugin value in it (`context-rendered-nested`). The
+ * check never changes how a value is escaped, only whether it renders, and
+ * a check that fails to run refuses every value it was asked about
+ * (`context-rendered-unreadable`), never accepts one (CLAUDE.md §2).
+ * Internal links (`caelo:page/<id>`) resolve after the check: a reference
+ * and the page or media URL it resolves to are both plain URL text.
  */
 
-import { defaultTreeAdapter, html as H, parseFragment } from "parse5";
+import type { DefaultTreeAdapterTypes } from "parse5";
 import {
   isLinkScheme,
   type PlaceholderContext,
+  type PluginValueOrigin,
   pluginValueRefusedMarker,
 } from "./lists/plugin-values.js";
+import {
+  type NodeContext,
+  type RenderedReading,
+  readRendered,
+  scanAttributes,
+} from "./rendered-reading.js";
 import {
   attributeClass,
   attributeLocation,
   attributeName,
   attributeValueSpan,
-  isPlainContent,
   type Place,
-  parseBody,
   placeholderContexts,
-  placesOf,
-  selectDivergence,
   textContext,
+  textPlaceKind,
   type ValuePlace,
   valuePlaceOf,
 } from "./template-contexts.js";
-import type { PlacedPluginValue } from "./template-sections.js";
+
+type Element = DefaultTreeAdapterTypes.Element;
+type Attribute = Element["attrs"][number];
 
 /** The prefix of every rule the verification refuses a value with: a `context-*` rule, about the module's markup. */
 export const RENDERED_RULE_PREFIX = "context-rendered-";
@@ -89,46 +93,27 @@ export const RENDERED_NESTED_RULE = `${RENDERED_RULE_PREFIX}nested`;
 /** The verification could not run: every value it was asked about is refused with this. */
 export const RENDERED_UNREADABLE_RULE = `${RENDERED_RULE_PREFIX}unreadable`;
 
-/** What one mark of the verification text stands for. */
+/** The prefix of the rule of a value in a repeated attribute (`…-repeated-<name>`), which the browser drops. */
+export const RENDERED_REPEATED_RULE_PREFIX = `${RENDERED_RULE_PREFIX}repeated-`;
+
+/** What one range of the rendered HTML holds. */
 export type RenderedCheck =
   | {
       readonly kind: "value";
+      /** The value's bytes in the rendered HTML: `[start, end)`, empty for an empty value. */
+      readonly start: number;
+      readonly end: number;
       /** The context the value was escaped for (the reading's). */
       readonly context: PlaceholderContext;
       /** Where the reading put its tag; undefined when it put it in no single place. */
       readonly expected: ValuePlace | undefined;
+      /** A `richtext` value that stands as markup (element content): it must start in plain content. */
+      readonly markup: boolean;
+      /** An empty value of an unquoted attribute, written `""`. */
+      readonly emptyUnquoted: boolean;
     }
-  /** The start of a nested module's HTML, placed where the reading saw plain content. */
-  | { readonly kind: "partial" };
-
-/** The marks of one render: `mark(i)` stands for check `i`. */
-export interface RenderedMarks {
-  mark(i: number): string;
-  /** The check numbers of the marks in `text`, in order. */
-  find(text: string): number[];
-}
-
-/**
- * Marks for one render: `q`, 96 random bits written as letters `a`–`p` (one
- * per four bits), the check's number and `z`. Lowercase letters and digits
- * only, so they read alike in text, an attribute value (quoted or not), a
- * comment and a name (which parse5 lowercases), and none of their
- * characters ends or starts anything. The bits are drawn per render, so no
- * value or template can hold a mark.
- */
-export function renderedMarks(): RenderedMarks {
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  let prefix = "q";
-  for (const b of bytes) {
-    prefix += String.fromCharCode(97 + (b >> 4), 97 + (b & 15));
-  }
-  const re = new RegExp(`${prefix}(\\d+)z`, "g");
-  return {
-    mark: (i) => `${prefix}${i}z`,
-    find: (text) =>
-      text.includes(prefix) ? [...text.matchAll(re)].map((m) => Number(m[1] as string)) : [],
-  };
-}
+  /** A nested module's HTML, placed where the reading saw plain content. */
+  | { readonly kind: "partial"; readonly start: number; readonly end: number };
 
 /** What the verification found. */
 export interface RenderedVerification {
@@ -136,23 +121,30 @@ export interface RenderedVerification {
   readonly refused: ReadonlyMap<number, string>;
   /** The partial checks (by number) whose nested module does not land in plain content. */
   readonly outside: ReadonlySet<number>;
-  /** The rendered HTML ends in plain HTML content (see `isPlainContent`). */
+  /** The rendered HTML ends in plain HTML content (scripting on and, with a `<noscript>`, off). */
   readonly endsInContent: boolean;
 }
 
 /**
- * Check where each mark of `text` (the render with a mark for every value
- * and in front of every nested module of `checks`) lands. Never throws: a
- * verification that cannot run refuses every value and places every nested
- * module outside content.
+ * Check where each range of `html` (a module's rendered HTML) listed in
+ * `checks` landed. Never throws: a verification that cannot run refuses
+ * every value and places every nested module outside content.
  */
 export function verifyRenderedPlaces(
-  text: string,
+  html: string,
   checks: readonly RenderedCheck[],
-  marks: RenderedMarks,
 ): RenderedVerification {
   try {
-    return verify(text, checks, marks);
+    const on = verifyIn(html, checks, true);
+    if (!/<noscript/i.test(html)) return on;
+    const off = verifyIn(html, checks, false);
+    const refused = new Map(on.refused);
+    for (const [i, rule] of off.refused) if (!refused.has(i)) refused.set(i, rule);
+    return {
+      refused,
+      outside: new Set([...on.outside, ...off.outside]),
+      endsInContent: on.endsInContent && off.endsInContent,
+    };
   } catch {
     const refused = new Map<number, string>();
     const outside = new Set<number>();
@@ -164,100 +156,156 @@ export function verifyRenderedPlaces(
   }
 }
 
-function verify(
+/** A mark of letters `html` does not hold: what follows the module, to read where it ends. */
+function endMark(html: string): string {
+  for (let n = 0; ; n += 1) {
+    const mark = `qzxend${n.toString(36)}zq`;
+    if (!html.includes(mark)) return mark;
+  }
+}
+
+/** The verification with scripting on (the reading's) or off (`<noscript>` content as markup). */
+function verifyIn(
   html: string,
   checks: readonly RenderedCheck[],
-  marks: RenderedMarks,
+  scripting: boolean,
 ): RenderedVerification {
-  const end = checks.length;
-  const text = `${html}${marks.mark(end)}`;
-  const root = parseBody(text);
-  const places = placesOf(root, marks);
-  // parse5 drops markup inside a `<select>` that browsers keep: from there
-  // on its tree is not the browser's, so no mark after it is verified.
-  const divergence = selectDivergence(root, text);
+  const text = `${html}${endMark(html)}`;
+  const read = readRendered(text, scripting);
   const refused = new Map<number, string>();
   const outside = new Set<number>();
+  // URL attributes holding plugin values, for the whole value's check.
+  const urls = new Map<Attribute, { readonly element: Element; readonly checks: number[] }>();
   for (const [i, check] of checks.entries()) {
-    const found = places.get(i) ?? [];
-    const rule =
-      found.length === 0
-        ? `${RENDERED_RULE_PREFIX}missing`
-        : found.length > 1 && !reopened(found)
-          ? `${RENDERED_RULE_PREFIX}duplicated`
-          : text.indexOf(marks.mark(i)) >= divergence
-            ? `${RENDERED_RULE_PREFIX}select`
-            : check.kind === "partial"
-              ? isPlainContent(found)
-                ? null
-                : RENDERED_NESTED_RULE
-              : valueRule(found[0] as Place, check, text, marks, i);
-    if (rule === null) continue;
-    if (check.kind === "partial") outside.add(i);
-    else refused.set(i, rule);
+    if (check.start >= read.selectFrom) {
+      if (check.kind === "partial") outside.add(i);
+      else refused.set(i, `${RENDERED_RULE_PREFIX}select`);
+      continue;
+    }
+    if (check.kind === "partial") {
+      if (check.end > check.start && !startsInContent(read, check.start)) outside.add(i);
+      continue;
+    }
+    const found = valueRule(read, check, scripting);
+    if (found.rule !== null) refused.set(i, found.rule);
+    if (found.url) {
+      const group = urls.get(found.url.attribute) ?? { element: found.url.element, checks: [] };
+      group.checks.push(i);
+      urls.set(found.url.attribute, group);
+    }
   }
-  const endsInContent = isPlainContent(places.get(end)) && html.length < divergence;
+  for (const [attribute, group] of urls) {
+    const rule = wholeUrlRule(
+      read,
+      group.element,
+      attribute,
+      group.checks.map((i) => checks[i] as RenderedCheck),
+    );
+    if (rule === null) continue;
+    for (const i of group.checks) if (!refused.has(i)) refused.set(i, rule);
+  }
+  const end = read.textAt(html.length, text.length);
+  const endCtx = end === null ? undefined : read.contextOf(end);
+  const endsInContent = endCtx !== undefined && isPlain(endCtx) && html.length < read.selectFrom;
   return { refused, outside, endsInContent };
 }
 
-/**
- * Whether the places of one mark are copies of one start tag's attribute:
- * a formatting element the tree builder reopens (`<b title=…>` closed by an
- * outer `</div>`, then text) gets that tag's attributes again, and a
- * browser does the same. Any other second place means the render put the
- * value in two places, which no reading of one place covers.
- */
-function reopened(found: readonly Place[]): boolean {
-  const first = found[0];
-  if (first?.at !== "attr-value") return false;
-  const at = first.element.sourceCodeLocation?.startTag?.startOffset;
-  return (
-    at !== undefined &&
-    found.every(
-      (p) =>
-        p.at === "attr-value" &&
-        p.element.sourceCodeLocation?.startTag?.startOffset === at &&
-        attributeName(p.attribute) === attributeName(first.attribute),
-    )
-  );
+/** Whether `ctx` is plain HTML element content: no SVG, MathML or `<select>` around, no raw text. */
+function isPlain(ctx: NodeContext): boolean {
+  return textPlaceKind({ at: "text", ...ctx, chain: null }) === "content";
 }
 
-/** The rule value check `i` at `place` is refused with, or null where it may render. */
-function valueRule(
-  place: Place,
-  check: Extract<RenderedCheck, { readonly kind: "value" }>,
-  text: string,
-  marks: RenderedMarks,
-  i: number,
-): string | null {
-  const actual = renderedContext(place, text, marks, i);
-  const where = valuePlaceOf(place, text);
-  if (
-    contextHolds(check.context, actual) &&
-    where !== null &&
-    check.expected !== undefined &&
-    samePlace(check.expected, where)
-  ) {
-    return null;
+/** Whether what starts at `at` (an element, a comment or text) stands in plain HTML content. */
+function startsInContent(read: RenderedReading, at: number): boolean {
+  if (read.insideTag(at)) return false;
+  const node = read.startTagStartingAt(at) ?? read.commentStartingAt(at) ?? read.textAt(at, at + 1);
+  const ctx = node === null ? undefined : read.contextOf(node);
+  return ctx !== undefined && isPlain(ctx);
+}
+
+/** The context of a value at a place of the rendered HTML, by the reading's own rules. */
+type ActualContext =
+  | { readonly kind: "text"; readonly markup: boolean }
+  | { readonly kind: "attribute" | "url" | "form-target"; readonly quoted: boolean }
+  | { readonly kind: "refused"; readonly rule: string };
+
+/** A value check's place in a reading, or why it has none. */
+type Located =
+  | { readonly at: "place"; readonly place: Place; readonly quoted?: boolean }
+  | { readonly at: "repeated"; readonly name: string }
+  | { readonly at: "tag" }
+  | { readonly at: "missing" };
+
+type ValueCheck = Extract<RenderedCheck, { readonly kind: "value" }>;
+
+/** Where the bytes `[start, end)` of a value stand in `read`. */
+function locate(read: RenderedReading, check: ValueCheck): Located {
+  const { start, end } = check;
+  // A zero-length range is read as the character it stands before.
+  const until = end === start ? start + 1 : end;
+  const element = read.startTagAt(start, until);
+  if (element !== undefined) {
+    for (const attribute of element.attrs) {
+      const loc = attributeLocation(element, attribute);
+      const span = loc ? attributeValueSpan(read.text, loc.startOffset, loc.endOffset) : null;
+      if (!span) continue;
+      if (start >= span.valueStart && end <= span.valueEnd) {
+        return { at: "place", place: { at: "attr-value", element, attribute } };
+      }
+      // An empty unquoted value is written `""`: those two quotes are the
+      // value, so it is that attribute's, unquoted as the template has it.
+      if (
+        check.emptyUnquoted &&
+        span.quoted &&
+        span.valueStart === start + 1 &&
+        span.valueEnd === start + 1 &&
+        end === start + 2
+      ) {
+        return { at: "place", place: { at: "attr-value", element, attribute }, quoted: false };
+      }
+    }
+    // Inside the tag but in no attribute's value: a name, or a repeated
+    // attribute, which the tree drops (it keeps the first of a name).
+    const loc = element.sourceCodeLocation?.startTag;
+    if (loc) {
+      const scanned = scanAttributes(read.text.slice(loc.startOffset, loc.endOffset));
+      const at = scanned.findIndex(
+        (a) => start - loc.startOffset >= a.valueStart && end - loc.startOffset <= a.valueEnd,
+      );
+      const name = scanned[at]?.name;
+      if (name !== undefined && scanned.slice(0, at).some((a) => a.name === name)) {
+        return { at: "repeated", name };
+      }
+    }
+    return { at: "tag" };
   }
-  return renderedRule(actual);
+  const comment = read.commentAt(start, until);
+  if (comment !== undefined) {
+    return comment.node === null
+      ? { at: "place", place: { at: "doctype" } }
+      : { at: "place", place: { at: "comment", node: comment.node } };
+  }
+  if (end > start) {
+    const node = read.textAt(start, end);
+    const ctx = node === null ? undefined : read.contextOf(node);
+    if (ctx !== undefined) return { at: "place", place: { at: "text", ...ctx, chain: null } };
+  }
+  return { at: "missing" };
 }
 
-/**
- * The context a value at `place` of the rendered HTML has, by the reading's
- * own rules; a URL's position is read from the rendered value around mark
- * `i`, where the template's sections have already rendered.
- */
-function renderedContext(
+/** The context a value at `place` of the rendered HTML has, by the reading's own rules. */
+function actualContext(
+  read: RenderedReading,
   place: Place,
-  text: string,
-  marks: RenderedMarks,
-  i: number,
-): PlaceholderContext {
-  const refused = (rule: string): PlaceholderContext => ({ kind: "refused", rule });
+  check: ValueCheck,
+  quoted?: boolean,
+): ActualContext {
+  const refused = (rule: string): ActualContext => ({ kind: "refused", rule });
   switch (place.at) {
-    case "text":
-      return textContext(place);
+    case "text": {
+      const c = textContext(place);
+      return c.kind === "text" ? c : refused(c.kind === "refused" ? c.rule : "context-markup");
+    }
     case "comment":
       return { kind: "text", markup: false };
     case "doctype":
@@ -267,102 +315,180 @@ function renderedContext(
       return refused("context-tag");
     case "attr-value": {
       const name = attributeName(place.attribute);
-      if (marks.find(place.element.tagName).length > 0 || marks.find(name).length > 0) {
-        return refused("context-tag");
-      }
       const loc = attributeLocation(place.element, place.attribute);
-      const span = loc ? attributeValueSpan(text, loc.startOffset, loc.endOffset) : null;
+      const span = loc ? attributeValueSpan(read.text, loc.startOffset, loc.endOffset) : null;
       if (!span) return refused("context-markup");
+      const q = quoted ?? span.quoted;
       const cls = attributeClass(place.element, name);
-      const value = place.attribute.value;
       switch (cls.kind) {
         case "refused":
           return refused(cls.rule);
         case "attribute":
-          return { kind: "attribute", quoted: span.quoted };
-        case "form-target":
-          return value === marks.mark(i)
-            ? { kind: "form-target", quoted: span.quoted }
-            : refused("context-form-target");
+          return { kind: "attribute", quoted: q };
         case "url":
-          return renderedUrl(value, name, span.quoted, marks, i);
+          return { kind: "url", quoted: q };
+        case "form-target":
+          // Only as the whole value: text around it could make it a host.
+          return check.start === span.valueStart && check.end === span.valueEnd
+            ? { kind: "form-target", quoted: q }
+            : refused("context-form-target");
       }
     }
   }
 }
 
 /**
- * Where mark `i` stands in the rendered (decoded) value of URL attribute
- * `n`, by the rules `urlPosition` (`template-contexts.ts`) applies to the
- * template: `path` when the text before it ends the scheme part with a link
- * scheme, `whole` when nothing but whitespace precedes it and no `:` follows
- * before the scheme part ends, `composed` when another plugin value or text
- * before it takes part in the scheme.
+ * The rule one value check breaks where it stands in `read`, or null; and
+ * its URL attribute, when it stands in one, for {@link wholeUrlRule}.
  */
-function renderedUrl(
-  value: string,
-  n: string,
-  quoted: boolean,
-  marks: RenderedMarks,
-  i: number,
-): PlaceholderContext {
-  const mark = marks.mark(i);
-  const srcset = n === "srcset" || n === "imagesrcset";
-  const at = value.indexOf(mark);
-  let prefix = value.slice(0, at);
-  if (srcset) prefix = prefix.slice(prefix.lastIndexOf(",") + 1);
-  const composed: PlaceholderContext = {
-    kind: "url",
-    quoted,
-    position: "composed",
-    afterSlash: false,
-  };
-  const end = prefix.search(/[:/?#]/);
-  const head = end === -1 ? prefix : prefix.slice(0, end);
-  if (marks.find(head).length > 0) return composed;
-  if (end !== -1) {
-    const afterSlash = /[/\\]$/.test(prefix);
-    if (prefix[end] !== ":") return { kind: "url", quoted, position: "path", afterSlash };
-    const scheme = head
-      .replace(/[\t\n\r]/g, "")
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: the URL parser strips them.
-      .replace(/^[\u0000- ]+/, "");
-    return isLinkScheme(scheme)
-      ? { kind: "url", quoted, position: "path", afterSlash }
-      : { kind: "refused", rule: "context-url-scheme" };
+function valueRule(
+  read: RenderedReading,
+  check: ValueCheck,
+  scripting: boolean,
+): {
+  readonly rule: string | null;
+  readonly url?: { readonly element: Element; readonly attribute: Attribute };
+} {
+  if (check.markup) {
+    // A richtext standing as markup: its own elements start it.
+    return {
+      rule: startsInContent(read, check.start) ? null : `${RENDERED_RULE_PREFIX}markup`,
+    };
   }
-  if (prefix.trim() !== "") return composed;
-  const after = value.slice(at + mark.length);
-  const stop = after.search(srcset ? /[/?#,\s]/ : /[/?#]/);
-  const tail = stop === -1 ? after : after.slice(0, stop);
-  if (tail.includes(":") || marks.find(tail).length > 0) return composed;
-  return { kind: "url", quoted, position: "whole", afterSlash: false };
+  const found = locate(read, check);
+  if (found.at === "missing") return { rule: `${RENDERED_RULE_PREFIX}missing` };
+  if (found.at === "tag") return { rule: `${RENDERED_RULE_PREFIX}tag` };
+  if (found.at === "repeated") {
+    return {
+      rule: `${RENDERED_REPEATED_RULE_PREFIX}${found.name.replace(/[^a-z0-9-]/g, "-").slice(0, 40)}`,
+    };
+  }
+  const actual = actualContext(read, found.place, check, found.quoted);
+  const url =
+    found.place.at === "attr-value" && actual.kind === "url"
+      ? { element: found.place.element, attribute: found.place.attribute }
+      : undefined;
+  if (check.emptyUnquoted && !/^[\t\n\f\r >]/.test(read.text.slice(check.end, check.end + 1))) {
+    // `""` before anything but whitespace or `>`: the next character starts
+    // an attribute (`class=""onclick=…`) or, with `/>`, closes an SVG or
+    // MathML element (`width=""/>`), so markup after it reads otherwise.
+    return { rule: `${RENDERED_RULE_PREFIX}unquoted-empty`, ...(url ? { url } : {}) };
+  }
+  const where = valuePlaceOf(found.place, read.text);
+  const holds = scripting
+    ? contextHolds(check.context, actual) &&
+      where !== null &&
+      check.expected !== undefined &&
+      samePlace(check.expected, found.quoted === false ? unquoted(where) : where)
+    : // Scripting off: a `<noscript>`'s content is markup to the visitor,
+      // a place the reading (scripting on) never saw; an escaped value is
+      // safe in any text or quoted plain attribute there, nowhere else.
+      escapingHolds(check.context, actual);
+  return { rule: holds ? null : renderedRule(actual), ...(url ? { url } : {}) };
+}
+
+/** `place` read as unquoted (an empty unquoted value is written `""`). */
+function unquoted(place: ValuePlace): ValuePlace {
+  return place.at === "attribute" ? { ...place, quoted: false } : place;
 }
 
 /**
- * Whether a value escaped for `assumed` is safe at `actual`: the same
- * context, except that a URL's position may be stricter than it needs to be
- * (`whole` holds the scheme to the link rule; `afterSlash` refuses a leading
- * `/`). The reading works a URL's position out for every render a section
- * allows, so the one render here may be looser than that.
+ * The rule the whole rendered value of URL attribute `attribute` breaks
+ * with the plugin values `checks` in it, or null. The value is held where
+ * it ends up: template text and a value may form what neither holds, a
+ * script scheme or a `//host` (`/{{lang}}/kontakt/` with an empty `lang` is
+ * `//kontakt/`). A `//host` the template's own text has, with each value
+ * left out, is the template's.
  */
-function contextHolds(assumed: PlaceholderContext, actual: PlaceholderContext): boolean {
+function wholeUrlRule(
+  read: RenderedReading,
+  element: Element,
+  attribute: Attribute,
+  checks: readonly RenderedCheck[],
+): string | null {
+  const name = attributeName(attribute);
+  const srcset = name === "srcset" || name === "imagesrcset";
+  const urlsOf = (value: string) => (srcset ? srcsetUrls(value) : [value]);
+  const problems = urlsOf(attribute.value).map(urlStartProblem);
+  if (problems.includes("scheme")) return `${RENDERED_RULE_PREFIX}url-scheme`;
+  if (!problems.includes("host")) return null;
+  // The template's own value: each plugin value left out (a path character).
+  const loc = attributeLocation(element, attribute);
+  const span = loc ? attributeValueSpan(read.text, loc.startOffset, loc.endOffset) : null;
+  if (!loc || !span) return `${RENDERED_RULE_PREFIX}url-protocol-relative`;
+  let source = read.text.slice(span.valueStart, span.valueEnd);
+  const ranges = checks
+    .map((c) => [c.start - span.valueStart, c.end - span.valueStart] as const)
+    .sort((a, b) => b[0] - a[0]);
+  for (const [s, e] of ranges) source = `${source.slice(0, Math.max(0, s))}x${source.slice(e)}`;
+  const quote = span.quoted ? (read.text[span.valueStart - 1] ?? '"') : "";
+  const own = urlsOf(decodedAttribute(source, quote)).map(urlStartProblem);
+  return own.includes("host") ? null : `${RENDERED_RULE_PREFIX}url-protocol-relative`;
+}
+
+/**
+ * What the start of URL `url` (decoded, as an attribute holds it) makes of
+ * it, as a URL parser reads it (leading controls and spaces stripped, tabs
+ * and newlines removed): a scheme that is no link scheme, a host (`//`, `\\`
+ * in any mix), or nothing to say.
+ */
+function urlStartProblem(url: string): "scheme" | "host" | null {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the URL parser strips them.
+  const v = url.replace(/^[\u0000- ]+/, "").replace(/[\t\n\r]/g, "");
+  if (/^[/\\]{2}/.test(v)) return "host";
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(v)?.[1];
+  return scheme !== undefined && !isLinkScheme(scheme) ? "scheme" : null;
+}
+
+/** The candidate URLs of a `srcset` value, as the image candidate parser splits it. */
+function srcsetUrls(value: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < value.length) {
+    while (i < value.length && /[\t\n\f\r ,]/.test(value[i] as string)) i += 1;
+    if (i >= value.length) break;
+    let j = i;
+    while (j < value.length && !/[\t\n\f\r ]/.test(value[j] as string)) j += 1;
+    const url = value.slice(i, j);
+    if (url.endsWith(",")) {
+      out.push(url.replace(/,+$/, ""));
+      i = j;
+      continue;
+    }
+    out.push(url);
+    // Its descriptors, up to the next comma.
+    const comma = value.indexOf(",", j);
+    i = comma === -1 ? value.length : comma + 1;
+  }
+  return out;
+}
+
+/** An attribute value's source, decoded as a browser decodes it there. */
+function decodedAttribute(source: string, quote: string): string {
+  const read = readRendered(`<a href=${quote}${source}${quote}>`, true);
+  const a = read.root.childNodes[0];
+  return a && "attrs" in a ? (a.attrs.find((x) => x.name === "href")?.value ?? source) : source;
+}
+
+/** Whether a value escaped for `assumed` was escaped for `actual`: the same kind, quoted alike. */
+function contextHolds(assumed: PlaceholderContext, actual: ActualContext): boolean {
   if (actual.kind === "refused" || assumed.kind === "refused") return false;
   if (assumed.kind !== actual.kind) return false;
-  switch (actual.kind) {
-    case "text":
-      return assumed.kind === "text" && assumed.markup === actual.markup;
-    case "attribute":
-    case "form-target":
-      return "quoted" in assumed && assumed.quoted === actual.quoted;
-    case "url": {
-      if (assumed.kind !== "url" || assumed.quoted !== actual.quoted) return false;
-      if (actual.position === "composed" || assumed.position === "composed") return false;
-      if (actual.position === "whole") return assumed.position === "whole";
-      // `path` here: a scheme the link rule held, or only the characters.
-      return !actual.afterSlash || (assumed.position === "path" && assumed.afterSlash);
-    }
+  if (actual.kind === "text") return assumed.kind === "text" && assumed.markup === actual.markup;
+  return "quoted" in assumed && assumed.quoted === actual.quoted;
+}
+
+/**
+ * Whether escaping for `assumed` is safe at `actual` where the reading
+ * never looked (a `<noscript>`'s content, scripting off): text escaped for
+ * any text place is safe in any text and in a quoted plain attribute value.
+ */
+function escapingHolds(assumed: PlaceholderContext, actual: ActualContext): boolean {
+  if (actual.kind === "refused") return false;
+  if (assumed.kind === "text") {
+    return actual.kind === "text" || (actual.kind === "attribute" && actual.quoted);
   }
+  return contextHolds(assumed, actual);
 }
 
 /** Whether two places are the same, field by field. */
@@ -384,7 +510,7 @@ function samePlace(a: ValuePlace, b: ValuePlace): boolean {
 }
 
 /** The rule a value landing at `actual` is refused with: where it landed, `context-rendered-*`. */
-function renderedRule(actual: PlaceholderContext): string {
+function renderedRule(actual: ActualContext): string {
   if (actual.kind === "refused") {
     const rule = actual.rule.startsWith("context-")
       ? actual.rule.slice("context-".length)
@@ -392,6 +518,24 @@ function renderedRule(actual: PlaceholderContext): string {
     return `${RENDERED_RULE_PREFIX}${rule}`;
   }
   return `${RENDERED_RULE_PREFIX}${actual.kind}`;
+}
+
+// ─── The engine's side ─────────────────────────────────────────────────
+
+/**
+ * A plugin's value the section pass placed (`template-sections.ts`): the
+ * sentinel `key` it returned for it, the offset of its tag, the context it
+ * was escaped for, the tag's source (what a refusal keeps), whether it
+ * stands as markup and whether it is an empty unquoted value (`""`).
+ */
+export interface PlacedPluginValue {
+  readonly key: string;
+  readonly start: number;
+  readonly context: PlaceholderContext;
+  readonly origin: PluginValueOrigin;
+  readonly source: string;
+  readonly markup: boolean;
+  readonly emptyUnquoted: boolean;
 }
 
 /** A nested module carrying plugin values that a render placed in content. */
@@ -402,24 +546,31 @@ export interface PlacedPartial {
   readonly ref?: { readonly moduleId: string; readonly contentInstanceId: string };
 }
 
+/** A render's HTML with where each listed sentinel's text stands in it ({@link verifyPlacedValues}). */
+export interface TrackedRestore {
+  readonly html: string;
+  /** Per sentinel, the `[start, end)` of each place its text was pasted. */
+  readonly ranges: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+}
+
 /**
  * The engine's side of the check (`template-engine.ts`, step 5b): verify
- * where the plugin values and the nested modules carrying them landed,
- * refusing the ones that landed elsewhere. A value's sentinel then restores
- * to its tag's source and its refusal is recorded; a nested module renders
- * again with every plugin value in it refused (`renderOutside`). Repeats on
- * what is left until nothing more is refused, each round refusing at least
- * one, so it ends.
+ * where the plugin values and the nested modules carrying them landed in the
+ * rendered HTML, refusing the ones that landed elsewhere. A value's
+ * sentinel then restores to its tag's source and its refusal is recorded; a
+ * nested module renders again with every plugin value in it refused
+ * (`renderOutside`). Repeats on what is left until nothing more is refused,
+ * each round refusing at least one, so it ends.
  *
  * @param env.sentinels the render's sentinels (updated in place); `restore`
- *   replaces them in the rendered text, with `over` taking precedence.
+ *   pastes them into the rendered text and says where it put `keys`.
  */
 export function verifyPlacedValues(env: {
   readonly sourceHtml: string;
   readonly values: readonly PlacedPluginValue[];
   readonly partials: readonly PlacedPartial[];
   readonly sentinels: Map<string, string>;
-  readonly restore: (over?: ReadonlyMap<string, string>) => string;
+  readonly restore: (keys: ReadonlySet<string>) => TrackedRestore;
   readonly missing: string[];
   readonly renderOutside: (p: PlacedPartial) => string;
 }): {
@@ -431,21 +582,52 @@ export function verifyPlacedValues(env: {
   let partials = env.partials;
   if (values.length === 0 && partials.length === 0) return { changed: false, pluginValues: false };
   const expected = placeholderContexts(env.sourceHtml).expected;
-  const marks = renderedMarks();
   let changed = false;
   for (;;) {
-    const over = new Map<string, string>();
+    const restored = env.restore(
+      new Set([...values.map((v) => v.key), ...partials.map((p) => p.sentinel)]),
+    );
+    // One check per place a sentinel's text stands; none for a value the
+    // render dropped (Mustache rendered nothing around it), which then
+    // stands nowhere and is refused.
     const checks: RenderedCheck[] = [];
-    for (const v of values) {
-      over.set(v.key, marks.mark(checks.length));
-      checks.push({ kind: "value", context: v.context, expected: expected.get(v.start) });
+    const owner: ({ readonly value: number } | { readonly partial: number })[] = [];
+    const nowhere = new Set<number>();
+    for (const [i, v] of values.entries()) {
+      const ranges = restored.ranges.get(v.key) ?? [];
+      if (ranges.length === 0) nowhere.add(i);
+      for (const [start, end] of ranges) {
+        checks.push({
+          kind: "value",
+          start,
+          end,
+          context: v.context,
+          expected: expected.get(v.start),
+          markup: v.markup,
+          emptyUnquoted: v.emptyUnquoted,
+        });
+        owner.push({ value: i });
+      }
     }
-    for (const p of partials) {
-      over.set(p.sentinel, `${marks.mark(checks.length)}${env.sentinels.get(p.sentinel) ?? ""}`);
-      checks.push({ kind: "partial" });
+    for (const [k, p] of partials.entries()) {
+      for (const [start, end] of restored.ranges.get(p.sentinel) ?? []) {
+        checks.push({ kind: "partial", start, end });
+        owner.push({ partial: k });
+      }
     }
-    const result = verifyRenderedPlaces(env.restore(over), checks, marks);
-    if (result.refused.size === 0 && result.outside.size === 0) {
+    const result = verifyRenderedPlaces(restored.html, checks);
+    const refusedValues = new Map<number, string>();
+    for (const i of nowhere) refusedValues.set(i, `${RENDERED_RULE_PREFIX}missing`);
+    for (const [c, rule] of result.refused) {
+      const o = owner[c];
+      if (o && "value" in o && !refusedValues.has(o.value)) refusedValues.set(o.value, rule);
+    }
+    const outside = new Set<number>();
+    for (const c of result.outside) {
+      const o = owner[c];
+      if (o && "partial" in o) outside.add(o.partial);
+    }
+    if (refusedValues.size === 0 && outside.size === 0) {
       return {
         changed,
         pluginValues: values.length > 0 || partials.length > 0,
@@ -455,7 +637,7 @@ export function verifyPlacedValues(env: {
     changed = true;
     const keptValues: PlacedPluginValue[] = [];
     for (const [i, v] of values.entries()) {
-      const rule = result.refused.get(i);
+      const rule = refusedValues.get(i);
       if (rule === undefined) {
         keptValues.push(v);
         continue;
@@ -466,7 +648,7 @@ export function verifyPlacedValues(env: {
     }
     const keptPartials: PlacedPartial[] = [];
     for (const [k, p] of partials.entries()) {
-      if (!result.outside.has(values.length + k)) {
+      if (!outside.has(k)) {
         keptPartials.push(p);
         continue;
       }
@@ -477,19 +659,22 @@ export function verifyPlacedValues(env: {
   }
 }
 
+// ─── A part's end ──────────────────────────────────────────────────────
+
 /** How many rendered parts' ends {@link renderedEndsInContent} keeps: the chrome every page repeats. */
 const RENDERED_END_CACHE_SIZE = 256;
 const renderedEnds = new Map<string, boolean>();
 
 /**
  * #1822 — whether a part's rendered HTML (a placed module's render) ends in
- * plain HTML content, read as a browser reads it: the render-time check of
- * what `templateEndsInContent` reads from a template. A page that carries
- * plugin values holds every part to it, whether the part has plugin values
- * of its own or not: a part that leaves raw text, SVG, MathML, a `<select>`
- * or a comment open moves every value after it. Kept for the most recent
- * renders (a page's chrome renders the same on every page of a language);
- * a parse that fails reads as outside content.
+ * plain HTML content, read as a browser reads it (scripting on and, with a
+ * `<noscript>`, off): the render-time check of what `templateEndsInContent`
+ * reads from a template. A page that carries plugin values holds every part
+ * to it, whether the part has plugin values of its own or not: a part that
+ * leaves raw text, SVG, MathML, a `<select>` or a comment open moves every
+ * value after it. Kept for the most recent renders (a page's chrome renders
+ * the same on every page of a language); a parse that fails reads as
+ * outside content.
  */
 export function renderedEndsInContent(html: string): boolean {
   const hit = renderedEnds.get(html);
@@ -498,35 +683,11 @@ export function renderedEndsInContent(html: string): boolean {
     renderedEnds.set(html, hit);
     return hit;
   }
-  let ends = false;
-  try {
-    ends = endsInContent(html);
-  } catch {
-    ends = false;
-  }
+  const ends = verifyRenderedPlaces(html, []).endsInContent;
   renderedEnds.set(html, ends);
   if (renderedEnds.size > RENDERED_END_CACHE_SIZE) {
     const oldest = renderedEnds.keys().next().value;
     if (oldest !== undefined) renderedEnds.delete(oldest);
   }
   return ends;
-}
-
-/**
- * Whether `html` read as a `<body>`'s content ends in plain content. Parsed
- * without source locations (a third faster) unless a `<select>` needs them:
- * parse5 and browsers read the markup inside one differently, and only its
- * source says where that starts.
- */
-function endsInContent(html: string): boolean {
-  const marks = renderedMarks();
-  const text = `${html}${marks.mark(0)}`;
-  const select = /<select/i.test(html);
-  const body = defaultTreeAdapter.createElement("body", H.NS.HTML, []);
-  const root = parseFragment(body, text, {
-    scriptingEnabled: true,
-    sourceCodeLocationInfo: select,
-  });
-  if (!isPlainContent(placesOf(root, marks).get(0))) return false;
-  return !select || html.length < selectDivergence(root, text);
 }

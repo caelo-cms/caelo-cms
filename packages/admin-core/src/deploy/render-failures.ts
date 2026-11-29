@@ -56,6 +56,7 @@ import {
   parsePluginValueRefused,
   parseSeoTitleVariableMarker,
   RECORD_TOO_LARGE_RULE,
+  RENDERED_REPEATED_RULE_PREFIX,
   RENDERED_RULE_PREFIX,
   renderFailureKind,
   renderFailureMarker,
@@ -393,6 +394,19 @@ export function placementRefusalRepair(
   }
   // #1822 — the render put the value elsewhere than Caelo's reading of the
   // markup did: a shape the reading gets wrong, never the plugin's data.
+  if (rule.startsWith(RENDERED_REPEATED_RULE_PREFIX)) {
+    const name = rule.slice(RENDERED_REPEATED_RULE_PREFIX.length);
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} writes the attribute ${name} twice in one tag (twice in its markup, or inside a section that repeats it), and a browser keeps only the first, so ${value} in the second is dropped and Caelo leaves it raw. Write ${name} once per tag (update_modules_many): put what repeats inside its value (${name}="{{#items}}{{label}} {{/items}}") or the section around the whole element.`,
+    };
+  }
+  if (rule === `${RENDERED_RULE_PREFIX}unquoted-empty`) {
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} puts ${value} in an unquoted attribute with more of the tag right after it: empty, it is written "" and what follows becomes a new attribute (or, after a /, closes an SVG element), so Caelo leaves it raw. Quote the attribute (title="{{…}}") or put a space after the placeholder (update_modules_many).`,
+    };
+  }
   if (rule.startsWith(RENDERED_RULE_PREFIX)) {
     const where = rule.slice(RENDERED_RULE_PREFIX.length);
     return {

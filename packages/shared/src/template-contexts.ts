@@ -490,26 +490,31 @@ function computeContexts(html: string): PlaceholderContexts {
 }
 
 /**
- * #1822 (C) — the offsets of the section tags (`{{#…}}`, `{{^…}}`, `{{/…}}`)
- * that stand inside a tag: in a start tag's name, attribute list or an
- * attribute's value, or anywhere the parse drops them (an end tag). A
- * section the engine cannot render (no field of that name) keeps its tags
- * as literal text, and there they change the tag (`<noscript{{#cls}}` is no
- * `<noscript>` to a browser) and everything read after it. The reading puts
- * every tag in as a marker of letters, which stands where literal text
- * would.
+ * #1822 (C) — the section tags (`{{#…}}`, `{{^…}}`, `{{/…}}`) that stand
+ * inside a tag, by the offset of their `{{`: `"tag"` in a start tag's name or
+ * attribute list, or where the parse drops them (an end tag), `"value"` in
+ * an attribute's value. A section the engine cannot render (no field of
+ * that name) keeps its tags as literal text: in a tag they change it
+ * (`<noscript{{#cls}}` is no `<noscript>` to a browser) and everything read
+ * after it; in a value they show as text. The reading puts every tag in as a
+ * marker of letters, which stands where literal text would.
  */
-export function sectionTagsInMarkup(html: string): ReadonlySet<number> {
+export function sectionTagsInMarkup(html: string): ReadonlyMap<number, "tag" | "value"> {
   const tags = mustacheSpans(html);
-  const out = new Set<number>();
+  const out = new Map<number, "tag" | "value">();
   if (!tags.some((t) => t.kind === "open" || t.kind === "close")) return out;
   const markers = markerSet(html);
   const places = placesOf(parseBody(markedTemplate(html, tags, markers, new Set()).text), markers);
   for (const [i, tag] of tags.entries()) {
     if (tag.kind !== "open" && tag.kind !== "close") continue;
     const found = places.get(i) ?? [];
-    if (found.length === 0 || found.some((p) => p.at !== "text" && p.at !== "comment")) {
-      out.add(tag.start);
+    if (
+      found.length === 0 ||
+      found.some((p) => p.at !== "text" && p.at !== "comment" && p.at !== "attr-value")
+    ) {
+      out.set(tag.start, "tag");
+    } else if (found.some((p) => p.at === "attr-value")) {
+      out.set(tag.start, "value");
     }
   }
   return out;

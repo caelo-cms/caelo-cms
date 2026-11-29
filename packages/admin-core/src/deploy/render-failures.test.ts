@@ -491,6 +491,22 @@ describe("renderRepairOf — a plugin value the host refused (#1729)", () => {
     expect(rendered.hint).toContain("somewhere else than its markup reads (event-handler)");
     expect(rendered.hint).not.toContain("plugin's data");
     expect(rendered.hint.length).toBeLessThan(500);
+    // #1823 review — a repeated attribute and an empty unquoted value name the fix.
+    const repeated = renderRepairOf({
+      reason:
+        "plugin-value-refused:consent-manager.consent_categories.label:context-rendered-repeated-title",
+      moduleSlug: "cookie-banner",
+    });
+    expect(repeated.hint).toContain("writes the attribute title twice in one tag");
+    expect(repeated.hint).toContain('title="{{#items}}{{label}} {{/items}}"');
+    expect(repeated.hint.length).toBeLessThan(500);
+    const empty = renderRepairOf({
+      reason:
+        "plugin-value-refused:consent-manager.consent_categories.label:context-rendered-unquoted-empty",
+      moduleSlug: "cookie-banner",
+    });
+    expect(empty.hint).toContain("Quote the attribute");
+    expect(empty.hint.length).toBeLessThan(500);
     const handler = renderRepairOf({
       reason: "plugin-value-refused:consent-manager.consent_categories.label:context-event-handler",
       moduleSlug: "cookie-banner",
