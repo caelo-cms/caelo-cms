@@ -24,6 +24,7 @@
 
 import type { LinkResolver } from "../link-refs.js";
 import { parseLinkRef } from "../link-refs.js";
+import { onSourceMarkup } from "../markup-segments.js";
 import type { PageUrlStyle } from "../seo.js";
 import { SITE_TEXTS_LIST_TYPE } from "./default-types.js";
 import { type FieldDef, TERM_REF_RE, validateFieldValue } from "./fields.js";
@@ -373,7 +374,13 @@ function prepareOverlays(
             prepared.listValues,
             `${listId}/${itemId}`,
             fieldName,
-            pluginOverlayValue(overlay, field as FieldDef, value, address),
+            pluginOverlayValue(
+              overlay,
+              field as FieldDef,
+              value,
+              address,
+              hit.item.values[fieldName],
+            ),
           );
         continue;
       }
@@ -405,7 +412,7 @@ function prepareOverlays(
               prepared.pageProps,
               pageId,
               prop,
-              pluginOverlayValue(overlay, def as FieldDef, value, address),
+              pluginOverlayValue(overlay, def as FieldDef, value, address, page.properties[prop]),
             );
         }
         continue;
@@ -448,12 +455,25 @@ function fieldOf(
  * stand-in, which renders raw and records `plugin-value-refused` (a render
  * failure that blocks Publish live), never a cleaned or source-language
  * value. An overlay without owners carries core's own values: unchanged.
+ *
+ * #1819 — a richtext that is no prose still stands when it is the core
+ * value stored at the same address (`source`) with other text: a
+ * translation changes words, never markup, and an inline graphic's
+ * translation keeps the graphic. The host rebuilds it on the core value's
+ * markup (`onSourceMarkup`: same skeleton byte for byte, the plugin's text
+ * escaped for its place), so no byte of markup is the plugin's. Any other
+ * difference keeps the refusal. Plugin list sources have no core value at
+ * their address and never get here.
+ *
+ * @param source the core value stored at `address` (the entry's, the
+ *   instance entry's or the page's own value).
  */
 function pluginOverlayValue(
   overlay: Pick<ListVariantOverlay, "owners" | "media">,
   field: FieldDef,
   value: unknown,
   address: string,
+  source: unknown,
 ): unknown {
   const owner = overlay.owners?.get(address);
   if (owner === undefined) return value;
@@ -462,12 +482,28 @@ function pluginOverlayValue(
   const checked = mediaRule
     ? ({ ok: false, rule: mediaRule } as const)
     : checkPluginValue(field, value);
-  return checked.ok
-    ? pluginValue(
-        { plugin: owner, point: "list-resolve", address, type: field.type },
-        checked.value,
-      )
+  const origin = { plugin: owner, point: "list-resolve", address, type: field.type };
+  if (checked.ok) return pluginValue(origin, checked.value);
+  const onSource = translationOnSource(field, source, value);
+  return onSource !== null
+    ? pluginValue({ ...origin, markup: "source" }, onSource)
     : refusedPluginValue(pluginValueRefusedMarker(owner, "list-resolve", address, checked.rule));
+}
+
+/**
+ * #1819 — a plugin's richtext rebuilt on the markup of the core value at
+ * its address, or null when it is none, has other markup or cannot be
+ * read (a value no check can read stays refused).
+ */
+function translationOnSource(field: FieldDef, source: unknown, value: unknown): string | null {
+  if (field.type !== "richtext" || typeof source !== "string" || typeof value !== "string") {
+    return null;
+  }
+  try {
+    return onSourceMarkup(source, value);
+  } catch {
+    return null;
+  }
 }
 
 const NO_MEDIA: ReadonlyMap<string, PluginMediaFacts> = new Map();
@@ -1643,7 +1679,9 @@ function createPageContext(
           pageIssues.push({ variant, address, reason: problem });
         }
         if (problem !== null) return undefined;
-        return { value: overlay ? pluginOverlayValue(overlay, f, v, address) : v };
+        return {
+          value: overlay ? pluginOverlayValue(overlay, f, v, address, item.values[f.name]) : v,
+        };
       },
       termLink: false,
     };

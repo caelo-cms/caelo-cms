@@ -80,10 +80,10 @@ const values = {
 describe("translatableStrings", () => {
   it("collects text, list items and link labels — never addresses or numbers", () => {
     expect(translatableStrings(fields, values, LAYOUT)).toEqual([
-      { path: "tagline", text: "Made with care" },
-      { path: `nav[${E1}].label`, text: "About" },
-      { path: `nav[${E2}].label`, text: "Pricing" },
-      { path: `tags[${T1}].text`, text: "fast" },
+      { path: "tagline", text: "Made with care", richtext: false },
+      { path: `nav[${E1}].label`, text: "About", richtext: false },
+      { path: `nav[${E2}].label`, text: "Pricing", richtext: false },
+      { path: `tags[${T1}].text`, text: "fast", richtext: false },
     ]);
     expect(
       translatableStrings([{ name: "logo", kind: "image" }], { logo: "x.png" }, LAYOUT),
@@ -118,7 +118,8 @@ describe("translatableStrings", () => {
     const ctx = { listTypes: new Map([["faq", type]]), includeLists: true };
     const v = { faq: [{ id: E1, node: "qa", values: { title: "Q-17", body: "<p>Yes</p>" } }] };
     expect(translatableStrings([{ name: "faq", kind: "list", listType: "faq" }], v, ctx)).toEqual([
-      { path: `faq[${E1}].body`, text: "<p>Yes</p>" },
+      // #1819 — marked as rich text: offered to the translator by its segments.
+      { path: `faq[${E1}].body`, text: "<p>Yes</p>", richtext: true },
     ]);
   });
 

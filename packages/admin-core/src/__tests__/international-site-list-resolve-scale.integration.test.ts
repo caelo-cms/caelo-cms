@@ -480,7 +480,13 @@ beforeAll(async () => {
     (tx) => tx`UPDATE page_modules SET content_instance_id = ${ids.ci}::uuid, sync_mode = 'synced'
                WHERE page_id = ${ids.de}::uuid`,
   );
-  await sysOp("pages.update", { pageId: ids.de, pageType: `${PFX}-product` });
+  // #1819 — a language version holds its own property (translate_variant
+  // writes it there); no overlay carries it.
+  await sysOp("pages.update", {
+    pageId: ids.de,
+    pageType: `${PFX}-product`,
+    properties: { tagline: "DE:Fast" },
+  });
   await sysOp("pages.set_status", { pageId: ids.de, status: "published" });
   await tick();
   await op("translate_chrome", { localeCode: "de" });
@@ -567,14 +573,15 @@ describe("#1223 — list-resolve per previewed page", () => {
       hidden: whole.hidden.filter((a) => inScope(scope, a)),
     };
     expect(scoped).toEqual(golden);
-    // Not vacuous: shared list, local list, page property and a hidden entry.
+    // Not vacuous: shared list, local list and a hidden entry. A page
+    // property is no overlay (#1819): the language page holds it.
     expect(Object.keys(scoped.values)).toEqual(
       expect.arrayContaining([
         `list/${ids.list}/item/${E(1)}/label`,
         `instance/${ids.ci}/features/item/${E(21)}/title`,
-        `page/${ids.de}/props/tagline`,
       ]),
     );
+    expect(Object.keys(scoped.values)).not.toContain(`page/${ids.de}/props/tagline`);
     expect(scoped.hidden).toContain(`list/${ids.list}/item/${E(2)}`);
   });
 

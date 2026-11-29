@@ -18,6 +18,7 @@
  * strict result contract survive unchanged in spirit.
  */
 
+import { type OfferedString, offeredStringLines } from "./segment-strings.js";
 import {
   HEAD_TEXT_KEYS,
   HEAD_TEXT_LABEL,
@@ -204,6 +205,11 @@ export interface TranslationResultPayload {
      *  untouched fields keep their current value. */
     readonly values: Readonly<Record<string, string>>;
   }>;
+  /**
+   * #1819 — page property → translated text (or, before decoding, a
+   * rich text's segment path → text). Absent: the page has none offered.
+   */
+  readonly properties?: Readonly<Record<string, string>>;
 }
 
 export function renderGlossaryBlock(glossary: readonly GlossaryEntry[]): string {
@@ -233,12 +239,16 @@ export function renderStyleGuideBlock(styleGuide: string | null): string {
 function renderSlots(
   slots: readonly ContentSlot[],
   idFor: (slot: ContentSlot, index: number) => string | null,
+  contextOf?: SegmentContext,
 ): string {
   return slots
     .map((s, i) => {
       const fields = Object.entries(s.values)
         .filter((e): e is [string, string] => typeof e[1] === "string")
-        .map(([k, v]) => `${k}:\n\`\`\`\n${v}\n\`\`\``);
+        .map(([k, v]) => {
+          const context = contextOf?.(s, k);
+          return offeredStringLines({ path: k, text: v, ...(context ? { context } : {}) });
+        });
       const id = idFor(s, i);
       // The id leads; the module slug is context only. Anything the
       // model might mistake for an identifier has to come after the
@@ -258,6 +268,15 @@ function renderSlots(
 /** Id resolver for the source listing: plain positional order. */
 const bySourceOrder = (_s: ContentSlot, i: number): string => slotIdOf(i);
 
+/** #1819 — where an offered rich-text segment of a slot sits (undefined for plain text). */
+export type SegmentContext = (slot: ContentSlot, path: string) => string | undefined;
+
+/** #1819 — the page properties section of a prompt (nothing when none are offered). */
+function propertyLines(heading: string, props: readonly OfferedString[] | undefined): string[] {
+  if (!props || props.length === 0) return [];
+  return ["", heading, "", ...props.map((p) => offeredStringLines(p))];
+}
+
 export interface FullPromptInput {
   sourceLocale: string;
   targetLocale: string;
@@ -270,6 +289,10 @@ export interface FullPromptInput {
   /** #1752 — the source page's own head texts; none when omitted. */
   sourceHeadTexts?: HeadTexts;
   sourceSlots: readonly ContentSlot[];
+  /** #1819 — the page properties offered (rich texts as segments); none when omitted. */
+  sourceProperties?: readonly OfferedString[];
+  /** #1819 — where each offered segment of a source slot sits. */
+  contextOf?: SegmentContext;
   glossary: readonly GlossaryEntry[];
   styleGuide: string | null;
 }
@@ -285,7 +308,7 @@ export function buildFullTranslationPrompt(input: FullPromptInput): {
     `Source locale: ${input.sourceLocale}.`,
     `Target locale: ${input.targetLocale} (${targetLabel}).`,
     "",
-    `STRUCTURAL LOCK — the page's module layout (block names + positions) is identical across locales. You may NOT add, remove, or reorder modules. Translate ONLY the content fields of each existing module, plus the page title and its short title (the label in breadcrumbs and menus — keep it as short as the source's)${input.sourceMetaDescription.length > 0 ? " and the meta description (write it as a search-result snippet in the target language, not a word-for-word rendering)" : ""}${headTextsRule(input.sourceHeadTexts ?? NO_HEAD_TEXTS)}.`,
+    `STRUCTURAL LOCK — the page's module layout (block names + positions) is identical across locales. You may NOT add, remove, or reorder modules. Translate ONLY the content fields of each existing module, plus the page title and its short title (the label in breadcrumbs and menus — keep it as short as the source's)${input.sourceMetaDescription.length > 0 ? " and the meta description (write it as a search-result snippet in the target language, not a word-for-word rendering)" : ""}${headTextsRule(input.sourceHeadTexts ?? NO_HEAD_TEXTS)}${(input.sourceProperties?.length ?? 0) > 0 ? ", and the page properties listed under Page properties" : ""}.`,
     "",
     `${translationContractText(
       translationContractOf({
@@ -310,7 +333,8 @@ export function buildFullTranslationPrompt(input: FullPromptInput): {
     ...metaDescriptionLines(input.sourceMetaDescription),
     ...headTextLines(input.sourceHeadTexts ?? NO_HEAD_TEXTS),
     "",
-    renderSlots(input.sourceSlots, bySourceOrder),
+    renderSlots(input.sourceSlots, bySourceOrder, input.contextOf),
+    ...propertyLines("## Page properties", input.sourceProperties),
   ].join("\n");
   return { system, user };
 }
@@ -323,6 +347,10 @@ export interface UpdatePromptInput extends FullPromptInput {
   /** #1752 — the variant's own head texts; none when omitted. */
   variantHeadTexts?: HeadTexts;
   variantSlots: readonly ContentSlot[];
+  /** #1819 — the variant's current property texts (segments as for the source). */
+  variantProperties?: readonly OfferedString[];
+  /** #1819 — where each listed segment of a variant slot sits. */
+  variantContextOf?: SegmentContext;
   alignment: readonly SlotAlignment[];
 }
 
@@ -373,7 +401,8 @@ export function buildUpdateTranslationPrompt(input: UpdatePromptInput): {
     ...metaDescriptionLines(input.sourceMetaDescription),
     ...headTextLines(input.sourceHeadTexts ?? NO_HEAD_TEXTS),
     "",
-    renderSlots(input.sourceSlots, bySourceOrder),
+    renderSlots(input.sourceSlots, bySourceOrder, input.contextOf),
+    ...propertyLines("### Page properties (source)", input.sourceProperties),
     "",
     "## Existing translation (preserve unchanged slots verbatim)",
     "",
@@ -387,12 +416,19 @@ export function buildUpdateTranslationPrompt(input: UpdatePromptInput): {
       input.variantHeadTexts ?? NO_HEAD_TEXTS,
     ),
     "",
-    renderSlots(input.variantSlots, (slot) => {
-      const source = sourceKeyOfVariant.get(slotKeyOf(slot));
-      const i =
-        source === undefined ? -1 : input.sourceSlots.findIndex((src) => slotKeyOf(src) === source);
-      return i === -1 ? null : slotIdOf(i);
-    }),
+    renderSlots(
+      input.variantSlots,
+      (slot) => {
+        const source = sourceKeyOfVariant.get(slotKeyOf(slot));
+        const i =
+          source === undefined
+            ? -1
+            : input.sourceSlots.findIndex((src) => slotKeyOf(src) === source);
+        return i === -1 ? null : slotIdOf(i);
+      },
+      input.variantContextOf,
+    ),
+    ...propertyLines("### Page properties (existing translation)", input.variantProperties),
     "",
     "## Structural alignment",
   ];

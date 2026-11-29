@@ -435,6 +435,27 @@ describe("renderRepairOf — a plugin value the host refused (#1729)", () => {
     expect(r.hint.length).toBeLessThan(500);
   });
 
+  it("#1819 — a list text translated with markup of its own names the ways that work", () => {
+    const r = renderRepairOf({
+      reason:
+        "plugin-value-refused:international-site.list-resolve.list/l1/item/i1/svg:element-svg",
+      moduleSlug: "hub-icons",
+    });
+    expect(r.tool).toBe("translate_chrome");
+    expect(r.hint).toContain("source's markup");
+    expect(r.hint).toContain("media library");
+    expect(r.hint).toContain("page property or module field");
+    expect(r.hint).not.toContain("submit_plugin");
+    expect(r.hint.length).toBeLessThan(500);
+    // Another plugin's overlay: the same rule, its own translation step.
+    const other = renderRepairOf({
+      reason: "plugin-value-refused:acme.list-resolve.list/l1/item/i1/svg:element-svg",
+      moduleSlug: "hub-icons",
+    });
+    expect(other.tool).toBe("get_plugin");
+    expect(other.hint).toContain("media library");
+  });
+
   it("sends a refusal for where the page puts the value to the markup, never the plugin (#1787)", () => {
     // The real-AI cookie banner: its values were refused by placement, and
     // the hint told the AI to fix the plugin's data, which it cannot.

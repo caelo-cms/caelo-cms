@@ -57,6 +57,7 @@ import {
   type ValueTranslationRow,
 } from "./list-translation-ops.js";
 import type { NeutralTermRow } from "./neutral-terms.js";
+import { pendingPropertyMoves } from "./page-prop-move.js";
 import type { GlossaryRow } from "./page-translation.js";
 import { chunked, listAll, listWhereAnyOf, STORE_READ_MAX } from "./store-reads.js";
 import { onePerValueAddress } from "./translation-rows.js";
@@ -127,7 +128,6 @@ export async function pluginTextsKeptAsIs(
     listTypes: new Map(),
     lists: [],
     instances: [],
-    pageProps: [],
     pluginSources,
   });
   const addresses = units.map((u) => u.address);
@@ -414,9 +414,7 @@ async function listTranslationFindings(
     rule:
       f.code === "list-link-variant-missing"
         ? "list-link-target-missing"
-        : f.code === "page-property-missing"
-          ? "page-property-translation-missing"
-          : "list-translation-missing",
+        : "list-translation-missing",
     severity: "warning" as const,
     message:
       `${f.code === "list-link-variant-missing" ? "Link target has no version" : "Translation missing"}: ${f.message}`.slice(
@@ -428,6 +426,27 @@ async function listTranslationFindings(
       hint: f.nextStep.slice(0, 500),
     },
   }));
+}
+
+/**
+ * #1819 — page property translations stored by this plugin before they
+ * became the pages' own fields: they no longer render until they are
+ * moved into their pages (one draft change, ./page-prop-move.ts).
+ */
+async function unmovedPropertyTranslationsFinding(deps: ChromeDeps): Promise<PluginAuditFinding[]> {
+  const pending = await pendingPropertyMoves(deps);
+  if (pending === 0) return [];
+  return [
+    {
+      rule: "page-property-translations-not-moved",
+      severity: "warning",
+      message: `${pending} page property translation${pending === 1 ? " is" : "s are"} still kept by the language plugin from before page properties became each language page's own fields, so the language pages show their own stored values instead.`,
+      fix: {
+        tool: "translate_all_stale",
+        hint: "translate_all_stale writes them into their language pages first (one change per page; a value someone set on a language page on purpose is kept), then translates what is out of date. Then Stage.",
+      },
+    },
+  ];
 }
 
 /** The `audit_findings` operation. */
@@ -455,8 +474,9 @@ export async function auditFindings(
     variants,
     listInstances: shared.listInstances,
   });
+  const unmoved = await unmovedPropertyTranslationsFinding(deps);
   return {
-    findings: capFindings([...listed, ...siteFindings(model)]),
+    findings: capFindings([...unmoved, ...listed, ...siteFindings(model)]),
     // #1721 — the batch calls need only their own pages: the others their
     // rules name are read by the audit run, so a batch call costs the same
     // on a site of 500 pages and one of 50,000.

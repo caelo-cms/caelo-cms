@@ -19,10 +19,36 @@
  * contract the install's own model is held to.
  */
 
-import type { ListTypeDef, PluginAdminQuery, PluginAi } from "@caelo-cms/plugin-sdk";
+import {
+  type ListTypeDef,
+  type PageTypeDef,
+  type PluginAdminQuery,
+  type PluginAi,
+  segmentMarkup,
+} from "@caelo-cms/plugin-sdk";
 import { applyStrings, type ChromeField, translatableStrings } from "./chrome.js";
+import {
+  contentRef,
+  type FieldWrite,
+  type FieldWriteRow,
+  fieldStateOf,
+  loadFieldWrites,
+  propRef,
+  recordFieldWrites,
+  settleFieldWrites,
+  sourceChangedSince,
+  valueDigest,
+} from "./field-writes.js";
 import type { LocaleRow, PageVariantRow } from "./index.js";
+import { isTranslatableField } from "./list-translation.js";
 import { translationGlossary } from "./neutral-terms.js";
+import {
+  decodeAnswers,
+  existingTranslation,
+  type OfferedString,
+  type SegmentedStrings,
+  segmentStrings,
+} from "./segment-strings.js";
 import { basisOf, stableJson } from "./stable-json.js";
 import {
   alignSlots,
@@ -117,6 +143,24 @@ export interface PreparedPageTranslation {
   readonly alignment: readonly SlotAlignment[];
   readonly glossary: readonly GlossaryEntry[];
   readonly styleGuide: string | null;
+  /**
+   * #1819 — the source slots as the translator sees them (same order and
+   * ids as `sourceSlots`): own versions left out, rich texts as their
+   * segments. The answer contract is built from these.
+   */
+  readonly offeredSlots: readonly ContentSlot[];
+  /** Per source slot key: how its answer becomes values again. */
+  readonly slotSegments: ReadonlyMap<string, SegmentedStrings>;
+  /** The source page's translatable property texts (the fingerprint's). */
+  readonly sourceProperties: Readonly<Record<string, string>>;
+  /** The variant's own properties as stored now. */
+  readonly variantProperties: Readonly<Record<string, unknown>>;
+  /** The properties as the translator sees them, and how their answer decodes. */
+  readonly propertySegments: SegmentedStrings;
+  /** Fields of the language page kept as own versions (ledger keys, ./field-writes.ts). */
+  readonly ownFields: ReadonlySet<string>;
+  /** Fields handed back to the translator by `resumeAutomatic`. */
+  readonly resumedFields: ReadonlySet<string>;
 }
 
 /** What a written translation did. */
@@ -124,6 +168,12 @@ export interface PageTranslationOutcome {
   mode: "full" | "update";
   slotsApplied: number;
   titleApplied: boolean;
+  /** #1819 — page properties written into the language page. */
+  propertiesApplied: number;
+  /** #1819 — fields kept as the page's own versions (not translated). */
+  ownVersionsKept: number;
+  /** #1821 review — fields set on the page while the translation ran: kept as its own. */
+  changedMeanwhile?: string[];
   seo: TranslatedSeoOutcome;
 }
 
@@ -164,6 +214,8 @@ export interface SlotBase {
 export interface PageSlots {
   readonly slots: ContentSlot[];
   readonly bases: Map<string, SlotBase>;
+  /** #1819 — per slot key, the paths that hold rich text. */
+  readonly rich: Map<string, Set<string>>;
 }
 
 /**
@@ -186,11 +238,15 @@ export function effectiveValues(
   return out;
 }
 
-/** The translatable strings of one piece of content, as a slot's path → text. */
+/**
+ * The translatable strings of one piece of content, as a slot's path →
+ * text, and which of those paths hold rich text (#1819: offered to the
+ * translator by their segments).
+ */
 function slotTexts(
   content: ContentRead,
   listTypes: ReadonlyMap<string, ListTypeDef>,
-): Record<string, unknown> {
+): { values: Record<string, unknown>; rich: Set<string> } {
   const strings = translatableStrings(
     content.fields,
     effectiveValues(content.fields, content.values),
@@ -207,7 +263,7 @@ function slotTexts(
   for (const [k, v] of Object.entries(content.values)) {
     if (!declared.has(k) && typeof v === "string" && v.trim().length > 0) out[k] = v;
   }
-  return out;
+  return { values: out, rich: new Set(strings.filter((t) => t.richtext).map((t) => t.path)) };
 }
 
 /**
@@ -220,12 +276,14 @@ export function pageSlotsOf(
 ): PageSlots {
   const slots: ContentSlot[] = [];
   const bases = new Map<string, SlotBase>();
+  const rich = new Map<string, Set<string>>();
   for (const p of placements) {
+    const texts = slotTexts(p, listTypes);
     const slot: ContentSlot = {
       blockName: p.blockName,
       position: p.position,
       moduleSlug: p.moduleSlug,
-      values: slotTexts(p, listTypes),
+      values: texts.values,
     };
     slots.push(slot);
     bases.set(slotKeyOf(slot), {
@@ -233,13 +291,15 @@ export function pageSlotsOf(
       fields: p.fields,
       contentInstanceId: p.contentInstanceId,
     });
+    rich.set(slotKeyOf(slot), texts.rich);
     for (const n of p.nested) {
+      const nestedTexts = slotTexts(n, listTypes);
       const nested: ContentSlot = {
         blockName: p.blockName,
         position: p.position,
         nestedPath: n.path,
         moduleSlug: n.moduleSlug,
-        values: slotTexts(n, listTypes),
+        values: nestedTexts.values,
       };
       slots.push(nested);
       bases.set(slotKeyOf(nested), {
@@ -247,9 +307,10 @@ export function pageSlotsOf(
         fields: n.fields,
         contentInstanceId: n.contentInstanceId,
       });
+      rich.set(slotKeyOf(nested), nestedTexts.rich);
     }
   }
-  return { slots, bases };
+  return { slots, bases, rich };
 }
 
 async function loadPageSlots(
@@ -397,10 +458,20 @@ export interface PageSource {
   /** #1752 — its own SEO title, og:title, og:description; none when omitted. */
   readonly headTexts?: HeadTexts;
   readonly slots: readonly ContentSlot[];
+  /**
+   * #1819 — its translatable page property texts by name (text and rich
+   * text properties its type translates, with a value); none when omitted.
+   */
+  readonly properties?: Readonly<Record<string, string>>;
 }
 
-/** Fingerprint of a page's translatable source content ({@link PageSource}). */
+/**
+ * Fingerprint of a page's translatable source content ({@link PageSource}).
+ * Properties count only when the page has translatable ones, so a page
+ * without fingerprints exactly as before #1819.
+ */
 export function pageSourceFingerprint(src: PageSource): Promise<string> {
+  const properties = src.properties ?? {};
   return basisOf({
     kind: "page-source",
     title: src.title,
@@ -408,6 +479,93 @@ export function pageSourceFingerprint(src: PageSource): Promise<string> {
     metaDescription: src.metaDescription,
     ...headTextsBasis(src.headTexts),
     slots: src.slots,
+    ...(Object.keys(properties).length > 0 ? { properties } : {}),
+  });
+}
+
+/** Page fields a page translation reads (`pages.list`). */
+interface PageRead {
+  readonly id: string;
+  readonly title: string;
+  readonly shortTitle: string;
+  readonly pageType?: string;
+  readonly properties?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * #1819 — the page properties a translation covers: the text and rich
+ * text properties the page's type translates (the `translate` attribute,
+ * as for list fields) that hold a text. A language version holds its own
+ * copy of each (create_variant copies them); the translation writes it.
+ *
+ * @returns the texts by name and which of them are rich text.
+ */
+export function translatableProperties(
+  pageType: PageTypeDef | undefined,
+  properties: Readonly<Record<string, unknown>> | undefined,
+): { readonly texts: Record<string, string>; readonly rich: Set<string> } {
+  const texts: Record<string, string> = {};
+  const rich = new Set<string>();
+  for (const f of pageType?.properties ?? []) {
+    const v = properties?.[f.name];
+    if (!isTranslatableField(f) || typeof v !== "string" || v.trim() === "") continue;
+    texts[f.name] = v;
+    if (f.type === "richtext") rich.add(f.name);
+  }
+  return { texts, rich };
+}
+
+/** The site's page types by slug (`page_types.list` returns each definition on the row). */
+export async function loadPageTypes(
+  deps: Pick<TranslationDeps, "cms">,
+): Promise<Map<string, PageTypeDef>> {
+  const r = await deps.cms.call<{ pageTypes: PageTypeDef[] }>("page_types.list", {});
+  return new Map(r.pageTypes.map((t) => [t.slug, t]));
+}
+
+/**
+ * #1819 — whether a variant translated before page properties joined the
+ * page translation still shows a source property untranslated: one it
+ * lacks, or one that equals the source's, with no translation stored the
+ * old way
+ * (which ./page-prop-move.ts moves into the page). Such a variant is out
+ * of date, not up to date with a fingerprint that only lacked its
+ * properties.
+ */
+export async function propertiesStillCopies(
+  deps: Pick<TranslationDeps, "cms" | "q">,
+  variantPageId: string,
+  source: PageSource,
+): Promise<boolean> {
+  const names = Object.keys(source.properties ?? {});
+  if (names.length === 0) return false;
+  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", {
+    pageIds: [variantPageId],
+  });
+  const own = listed.pages.find((p) => p.id === variantPageId)?.properties ?? {};
+  const stored = (await deps.q.list("page_prop_translations", {
+    page_id: variantPageId,
+    limit: 1000,
+  })) as unknown as { field: string; value: string | null; source_hash: string | null }[];
+  // #1821 review — only a translation of the CURRENT source text counts:
+  // one made from an older source (needs_update, or a hash that no longer
+  // matches) leaves the variant out of date.
+  const translatedOldWay = new Set(
+    stored
+      .filter(
+        (r) => r.value !== null && r.source_hash === valueDigest(source.properties?.[r.field]),
+      )
+      .map((r) => r.field),
+  );
+  // A property the version lacks is as untranslated as a copy of the source's.
+  return names.some((n) => {
+    if (translatedOldWay.has(n)) return false;
+    const value = own[n];
+    return (
+      typeof value !== "string" ||
+      value.trim() === "" ||
+      valueDigest(value) === valueDigest(source.properties?.[n])
+    );
   });
 }
 
@@ -450,20 +608,22 @@ export async function loadPageSource(
   deps: Pick<TranslationDeps, "cms">,
   pageId: string,
   listTypes: ReadonlyMap<string, ListTypeDef>,
+  pageTypes?: ReadonlyMap<string, PageTypeDef>,
 ): Promise<PageSource | null> {
-  const listed = await deps.cms.call<{
-    pages: { id: string; title: string; shortTitle: string }[];
-  }>("pages.list", { pageIds: [pageId] });
+  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: [pageId] });
   const page = listed.pages.find((p) => p.id === pageId);
   if (!page) return null;
   const seo = await loadSeoTexts(deps, pageId);
   const { slots } = await loadPageSlots(deps, pageId, listTypes);
+  const types = pageTypes ?? (await loadPageTypes(deps));
+  const props = translatableProperties(types.get(page.pageType ?? ""), page.properties);
   return {
     title: page.title,
     shortTitle: page.shortTitle,
     metaDescription: seo.metaDescription,
     headTexts: seo.head,
     slots,
+    properties: props.texts,
   };
 }
 
@@ -495,7 +655,12 @@ export async function currentSourceFingerprint(
  */
 export async function preparePageTranslation(
   deps: TranslationDeps,
-  args: { variantPageId: string; mode?: "auto" | "full" | "update" },
+  args: {
+    variantPageId: string;
+    mode?: "auto" | "full" | "update";
+    /** #1819 — fields (intl_status refs) handed back from an own version to the translator. */
+    resumeAutomatic?: readonly string[];
+  },
 ): Promise<PreparedPageTranslation> {
   const { q, cms } = deps;
   const variantRows = (await q.list("page_variants", {
@@ -527,11 +692,10 @@ export async function preparePageTranslation(
     throw new Error("group references locales that are no longer registered — fix via set_locales");
   }
 
-  // Page titles via the open read surface.
-  const pages = await cms.call<{ pages: { id: string; title: string; shortTitle: string }[] }>(
-    "pages.list",
-    {},
-  );
+  // Titles and properties of the two pages via the open read surface.
+  const pages = await cms.call<{ pages: PageRead[] }>("pages.list", {
+    pageIds: [sourceRow.page_id, args.variantPageId],
+  });
   const sourcePage = pages.pages.find((p) => p.id === sourceRow.page_id);
   const variantPage = pages.pages.find((p) => p.id === args.variantPageId);
   const sourceTitle = sourcePage?.title ?? "";
@@ -551,6 +715,21 @@ export async function preparePageTranslation(
   const sourceSlots = source.slots;
   const variantSlots = variant.slots;
   const alignment = alignSlots(sourceSlots, variantSlots);
+  const pageTypes = await loadPageTypes(deps);
+  const sourceProps = translatableProperties(
+    pageTypes.get(sourcePage?.pageType ?? ""),
+    sourcePage?.properties,
+  );
+  const variantProperties = { ...(variantPage?.properties ?? {}) };
+  const fields = offerFields({
+    sourceSlots,
+    alignment,
+    sourceRich: source.rich,
+    sourceProps,
+    variantProperties,
+    ledger: await loadFieldWrites(q, args.variantPageId),
+    resume: args.resumeAutomatic ?? [],
+  });
 
   // Glossary + style guide for the TARGET locale.
   const glossary = await translationGlossary(q, targetLocale.code, [
@@ -558,9 +737,10 @@ export async function preparePageTranslation(
     sourceShortTitle,
     sourceMetaDescription,
     ...HEAD_TEXT_KEYS.map((k) => sourceHeadTexts[k]),
-    ...sourceSlots.flatMap((s) =>
+    ...fields.offeredSlots.flatMap((s) =>
       Object.values(s.values).filter((v): v is string => typeof v === "string"),
     ),
+    ...fields.propertySegments.offered.map((o) => o.text),
   ]);
   const styleRows = (await q.list("style_guides", {
     locale_code: targetLocale.code,
@@ -585,6 +765,13 @@ export async function preparePageTranslation(
     mode = untouched ? "full" : "update";
   }
 
+  const segmentContext =
+    (offered: ReadonlyMap<string, readonly OfferedString[]>) =>
+    (slot: ContentSlot, path: string): string | undefined =>
+      offered.get(slotKeyOf(slot))?.find((o) => o.path === path)?.context;
+  const sourceOffered = new Map(
+    [...fields.slotSegments].map(([key, seg]) => [key, seg.offered] as const),
+  );
   const prompt =
     mode === "full"
       ? buildFullTranslationPrompt({
@@ -595,7 +782,9 @@ export async function preparePageTranslation(
           sourceShortTitle,
           sourceMetaDescription,
           sourceHeadTexts,
-          sourceSlots,
+          sourceSlots: fields.offeredSlots,
+          sourceProperties: fields.propertySegments.offered,
+          contextOf: segmentContext(sourceOffered),
           glossary,
           styleGuide,
         })
@@ -606,13 +795,17 @@ export async function preparePageTranslation(
           sourceTitle,
           sourceShortTitle,
           sourceMetaDescription,
-          sourceSlots,
+          sourceSlots: fields.offeredSlots,
+          sourceProperties: fields.propertySegments.offered,
+          contextOf: segmentContext(sourceOffered),
           variantTitle,
           variantShortTitle,
           variantMetaDescription,
           sourceHeadTexts,
           variantHeadTexts,
-          variantSlots,
+          variantSlots: fields.offeredVariantSlots,
+          variantProperties: fields.variantPropertyStrings,
+          variantContextOf: segmentContext(fields.variantOffered),
           alignment,
           glossary,
           styleGuide,
@@ -640,7 +833,123 @@ export async function preparePageTranslation(
     alignment,
     glossary,
     styleGuide,
+    offeredSlots: fields.offeredSlots,
+    slotSegments: fields.slotSegments,
+    sourceProperties: sourceProps.texts,
+    variantProperties,
+    propertySegments: fields.propertySegments,
+    ownFields: fields.own,
+    resumedFields: new Set(args.resumeAutomatic ?? []),
   };
+}
+
+/** What {@link offerFields} decides: what the translator sees, and what it must not touch. */
+interface OfferedFields {
+  readonly offeredSlots: ContentSlot[];
+  readonly slotSegments: Map<string, SegmentedStrings>;
+  readonly offeredVariantSlots: ContentSlot[];
+  /** Per variant slot key: the strings its existing translation is listed by. */
+  readonly variantOffered: Map<string, readonly OfferedString[]>;
+  readonly propertySegments: SegmentedStrings;
+  readonly variantPropertyStrings: readonly OfferedString[];
+  readonly own: Set<string>;
+}
+
+/**
+ * #1819 — the fields a translation offers. A field the language page
+ * holds an own version of (./field-writes.ts) is left out entirely —
+ * the translator never sees it, and the write cannot touch it — unless
+ * `resume` hands it back. Every rich text is offered by its segments.
+ *
+ * @throws on a `resume` ref that names no field this translation covers.
+ */
+function offerFields(input: {
+  readonly sourceSlots: readonly ContentSlot[];
+  readonly alignment: readonly SlotAlignment[];
+  readonly sourceRich: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly sourceProps: {
+    readonly texts: Readonly<Record<string, string>>;
+    readonly rich: ReadonlySet<string>;
+  };
+  readonly variantProperties: Readonly<Record<string, unknown>>;
+  readonly ledger: ReadonlyMap<string, FieldWriteRow>;
+  readonly resume: readonly string[];
+}): OfferedFields {
+  const variantOf = variantSlotsBySource(input.alignment);
+  const resume = new Set(input.resume);
+  const known = new Set<string>();
+  const own = new Set<string>();
+  const decide = (ref: string, current: unknown, source: unknown) => {
+    known.add(ref);
+    if (resume.has(ref)) return;
+    if (fieldStateOf(input.ledger.get(ref), current, source) === "own") own.add(ref);
+  };
+  for (const a of input.alignment) {
+    if (a.kind !== "aligned") continue;
+    for (const [path, text] of Object.entries(a.source.values)) {
+      if (typeof text !== "string") continue;
+      decide(contentRef(slotKeyOf(a.variant), path), a.variant.values[path], text);
+    }
+  }
+  for (const [name, text] of Object.entries(input.sourceProps.texts)) {
+    decide(propRef(name), input.variantProperties[name], text);
+  }
+  const unknown = [...resume].filter((r) => !known.has(r));
+  if (unknown.length > 0) {
+    throw new Error(
+      `resumeAutomatic: ${unknown.map((r) => `"${r}"`).join(", ")} ${unknown.length === 1 ? "is no field" : "are no fields"} this page's translation covers — intl_status({ pageId }) lists each field's ref (valid here: ${[...known].slice(0, 20).join(", ")}${known.size > 20 ? ", …" : ""})`,
+    );
+  }
+  const slotSegments = new Map<string, SegmentedStrings>();
+  const offeredSlots = input.sourceSlots.map((s) => {
+    const v = variantOf.get(slotKeyOf(s));
+    const rich = input.sourceRich.get(slotKeyOf(s));
+    const segmented = segmentStrings(
+      Object.entries(s.values).flatMap(([path, text]) =>
+        typeof text !== "string" || (v !== undefined && own.has(contentRef(slotKeyOf(v), path)))
+          ? []
+          : [{ path, text, kind: kindOf(rich?.has(path) === true) }],
+      ),
+    );
+    slotSegments.set(slotKeyOf(s), segmented);
+    return { ...s, values: Object.fromEntries(segmented.offered.map((o) => [o.path, o.text])) };
+  });
+  // #1821 review — the existing translation is listed under the SOURCE's
+  // paths and ids (one numbering), each text where the source's sits.
+  const variantOffered = new Map<string, readonly OfferedString[]>();
+  const offeredVariantSlots = input.alignment.flatMap((a) => {
+    if (a.kind !== "aligned") return [];
+    const segmented = slotSegments.get(slotKeyOf(a.source));
+    const listed = segmented ? existingTranslation(segmented, a.variant.values) : [];
+    variantOffered.set(slotKeyOf(a.variant), listed);
+    return [{ ...a.variant, values: Object.fromEntries(listed.map((o) => [o.path, o.text])) }];
+  });
+  const propertySegments = segmentStrings(
+    Object.entries(input.sourceProps.texts).flatMap(([name, text]) =>
+      own.has(propRef(name))
+        ? []
+        : [{ path: name, text, kind: kindOf(input.sourceProps.rich.has(name)) }],
+    ),
+  );
+  const variantPropertyStrings = existingTranslation(propertySegments, input.variantProperties);
+  return {
+    offeredSlots,
+    slotSegments,
+    offeredVariantSlots,
+    variantOffered,
+    propertySegments,
+    variantPropertyStrings,
+    own,
+  };
+}
+
+/**
+ * A page translation writes into core fields, which core substitutes raw:
+ * a plain text is read as markup too, so a translated answer can never
+ * become markup there (#1821 review, ./segment-strings.ts).
+ */
+function kindOf(rich: boolean): "rich" | "core-text" {
+  return rich ? "rich" : "core-text";
 }
 
 /**
@@ -673,6 +982,11 @@ export function pageTranslationBasis(p: PreparedPageTranslation): Promise<string
     variantSlots: p.variantSlots,
     glossary: p.glossary,
     styleGuide: p.styleGuide,
+    // #1819 — only when the page has them (older bases stay equal).
+    ...(Object.keys(p.sourceProperties).length > 0
+      ? { sourceProperties: p.sourceProperties, variantProperties: p.variantProperties }
+      : {}),
+    ...(p.ownFields.size > 0 ? { ownFields: [...p.ownFields].sort() } : {}),
   });
 }
 
@@ -708,7 +1022,87 @@ export function parsePageTranslationAnswer(
   validateStructuralLock(payload, p.alignment, p.mode, buildSlotIndex(p.sourceSlots));
   validateMetaDescription(payload, p.mode, p.sourceMetaDescription, p.variantMetaDescription);
   validateHeadTexts(payload, p.mode, p.sourceHeadTexts, p.variantHeadTexts);
-  return payload;
+  try {
+    return decodePageAnswer(p, payload);
+  } catch (e) {
+    throw new Error(
+      `translation response did not match the contract: ${(e as Error).message}. ${retryHint}`,
+    );
+  }
+}
+
+/** Whether `text` holds markup (a tag, a comment), as a browser reads it. */
+function holdsMarkup(text: string): boolean {
+  const seg = segmentMarkup(text);
+  return seg.parts.some((p) => p.kind === "raw" && p.source.trim() !== "");
+}
+
+/**
+ * #1819 — hold an answer to exactly what was offered and decode it: a
+ * slot's fields and the properties must be offered paths (an own version
+ * is never one, so no answer can overwrite it), full mode answers every
+ * offered property, and each rich text's segments become its value again
+ * on the source's markup.
+ */
+function decodePageAnswer(
+  p: PreparedPageTranslation,
+  payload: TranslationResultPayload,
+): TranslationResultPayload {
+  // #1821 review — a title is plain text, used outside HTML too (a <title>,
+  // a menu, a feed): markup in it is refused, never escaped into entities.
+  for (const key of ["title", "shortTitle"] as const) {
+    const text = payload[key];
+    if (text !== undefined && holdsMarkup(text)) {
+      throw new Error(
+        `${key} "${text}" holds markup; a title is plain text — answer it without tags`,
+      );
+    }
+  }
+  const slotIndex = buildSlotIndex(p.sourceSlots);
+  const slots = payload.slots.map((entry) => {
+    const target = slotIndex.get(entry.slot);
+    const key = target ? slotKeyOf(target) : "";
+    const offered = p.offeredSlots.find((s) => slotKeyOf(s) === key);
+    const paths = new Set(Object.keys(offered?.values ?? {}));
+    for (const field of Object.keys(entry.values)) {
+      if (!paths.has(field)) {
+        throw new Error(
+          `slot ${entry.slot} answers "${field}", which was not offered in it (offered: ${[...paths].join(", ") || "none"})`,
+        );
+      }
+    }
+    const segmented = p.slotSegments.get(key);
+    return {
+      slot: entry.slot,
+      values: segmented
+        ? decodeAnswers(segmented, entry.values, `slot ${entry.slot}`)
+        : { ...entry.values },
+    };
+  });
+  const offeredProps = new Set(p.propertySegments.offered.map((o) => o.path));
+  const answered = payload.properties ?? {};
+  for (const path of Object.keys(answered)) {
+    if (!offeredProps.has(path)) {
+      throw new Error(
+        `properties answer "${path}", which was not offered (offered: ${[...offeredProps].join(", ") || "none"})`,
+      );
+    }
+  }
+  if (p.mode === "full") {
+    const missing = [...offeredProps].filter((path) => !Object.hasOwn(answered, path));
+    if (missing.length > 0) {
+      throw new Error(`properties are missing ${missing.join(", ")} (full mode translates each)`);
+    }
+  }
+  // A text-free rich property (a graphic only) follows its source: it is
+  // part of every decoded answer, and written where it differs.
+  const properties = decodeAnswers(p.propertySegments, answered, "properties");
+  const { properties: _raw, ...rest } = payload;
+  return {
+    ...rest,
+    slots,
+    ...(Object.keys(properties).length > 0 ? { properties } : {}),
+  };
 }
 
 /** The answer contract of a prepared translation — what the prompt
@@ -716,12 +1110,13 @@ export function parsePageTranslationAnswer(
 export function pageTranslationContract(p: PreparedPageTranslation): TranslationContract {
   return translationContractOf({
     mode: p.mode,
-    sourceSlots: p.sourceSlots,
+    sourceSlots: p.offeredSlots,
     alignment: p.alignment,
     sourceMetaDescription: p.sourceMetaDescription,
     variantMetaDescription: p.variantMetaDescription,
     sourceHeadTexts: p.sourceHeadTexts,
     variantHeadTexts: p.variantHeadTexts,
+    propertyPaths: p.propertySegments.offered.map((o) => o.path),
   });
 }
 
@@ -852,10 +1247,23 @@ async function sharingOf(
  */
 export async function writePageTranslation(
   deps: TranslationDeps,
-  p: PreparedPageTranslation,
-  payload: TranslationResultPayload,
+  prepared: PreparedPageTranslation,
+  answered: TranslationResultPayload,
 ): Promise<PageTranslationOutcome> {
   const { q, cms } = deps;
+  // #1821 review — compare-and-set: the model call takes time, and the
+  // language page may be written meanwhile (an own value set by an editor
+  // or the AI). It is read again now: a field that no longer holds what the
+  // prepare step read is someone's own and is not written, and every other
+  // field is merged over the page as it is now, so nothing written
+  // meanwhile reverts.
+  const fresh = await variantNow(deps, prepared);
+  const { payload, changedMeanwhile } = withoutChangedMeanwhile(prepared, answered, fresh);
+  const p: PreparedPageTranslation = {
+    ...prepared,
+    variantBases: fresh.bases,
+    variantProperties: fresh.properties,
+  };
   const slotIndex = buildSlotIndex(p.sourceSlots);
   const variantOf = variantSlotsBySource(p.alignment);
   const changes = payload.slots.flatMap((entry): SlotChange[] => {
@@ -873,6 +1281,10 @@ export async function writePageTranslation(
     return [{ source, variant, variantKey, strings: entry.values }];
   });
 
+  // #1819 / #1821 review — the ledger first, naming the value each field
+  // holds now: a write that fails below leaves no false own version.
+  const ledgerWrites = fieldWritesOf(p, payload);
+  await recordFieldWrites(q, p.variantPageId, ledgerWrites);
   const { copied, otherPages } = await sharingOf(deps, p, changes);
   const forks = new Map<string, { root: boolean; nestedPaths: Set<string>; slot: ContentSlot }>();
   for (const c of changes) {
@@ -938,14 +1350,26 @@ export async function writePageTranslation(
     payload.shortTitle && payload.shortTitle !== p.variantShortTitle
       ? payload.shortTitle
       : undefined;
-  if (title !== undefined || shortTitle !== undefined) {
+  // #1819 — the page's own properties, written into the language page
+  // with its title (an own version was never offered, so none is here).
+  const properties = Object.fromEntries(
+    Object.entries(payload.properties ?? {}).filter(
+      ([name, value]) =>
+        !p.ownFields.has(propRef(name)) &&
+        valueDigest(p.variantProperties[name]) !== valueDigest(value),
+    ),
+  );
+  const propertiesApplied = Object.keys(properties).length;
+  if (title !== undefined || shortTitle !== undefined || propertiesApplied > 0) {
     await cms.call("pages.update", {
       pageId: p.variantPageId,
       ...(title !== undefined ? { title } : {}),
       ...(shortTitle !== undefined ? { shortTitle } : {}),
+      ...(propertiesApplied > 0 ? { properties } : {}),
     });
-    titleApplied = true;
+    titleApplied = title !== undefined || shortTitle !== undefined;
   }
+  await settleFieldWrites(q, p.variantPageId, ledgerWrites);
   let seo: TranslatedSeoOutcome = "untranslated";
   // #1752 — every own SEO text the answer carries, in one call: core
   // decides fill-once per text (pages_seo.apply_translation).
@@ -970,12 +1394,148 @@ export async function writePageTranslation(
     metaDescription: p.sourceMetaDescription,
     headTexts: p.sourceHeadTexts,
     slots: p.sourceSlots,
+    properties: p.sourceProperties,
   });
   await q.update("page_variants", p.variantRowId, {
     translation_status: "up_to_date",
     source_hash: sourceHash,
   });
-  return { mode: p.mode, slotsApplied, titleApplied, seo };
+  return {
+    mode: p.mode,
+    slotsApplied,
+    titleApplied,
+    propertiesApplied,
+    ownVersionsKept: p.ownFields.size + changedMeanwhile.length,
+    ...(changedMeanwhile.length > 0 ? { changedMeanwhile } : {}),
+    seo,
+  };
+}
+
+/** The language page as it is now: its content by slot key, and its properties. */
+async function variantNow(
+  deps: TranslationDeps,
+  p: PreparedPageTranslation,
+): Promise<{
+  readonly values: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+  readonly bases: Map<string, SlotBase>;
+  readonly properties: Readonly<Record<string, unknown>>;
+  readonly title: string;
+  readonly shortTitle: string;
+}> {
+  const slots = await loadPageSlots(deps, p.variantPageId, await loadListTypes(deps));
+  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", {
+    pageIds: [p.variantPageId],
+  });
+  const page = listed.pages.find((x) => x.id === p.variantPageId);
+  return {
+    values: new Map(slots.slots.map((s) => [slotKeyOf(s), s.values])),
+    bases: slots.bases,
+    properties: { ...(page?.properties ?? {}) },
+    title: page?.title ?? p.variantTitle,
+    shortTitle: page?.shortTitle ?? p.variantShortTitle,
+  };
+}
+
+/**
+ * #1821 review — `payload` without the fields the language page changed
+ * since the prepare step read it (compared by digest), and their ledger
+ * refs: those are own versions now.
+ */
+function withoutChangedMeanwhile(
+  p: PreparedPageTranslation,
+  payload: TranslationResultPayload,
+  fresh: Awaited<ReturnType<typeof variantNow>>,
+): { payload: TranslationResultPayload; changedMeanwhile: string[] } {
+  const changed: string[] = [];
+  const slotIndex = buildSlotIndex(p.sourceSlots);
+  const variantOf = variantSlotsBySource(p.alignment);
+  const slots = payload.slots.map((entry) => {
+    const target = slotIndex.get(entry.slot);
+    const variant = target ? variantOf.get(slotKeyOf(target)) : undefined;
+    if (!variant) return entry;
+    const now = fresh.values.get(slotKeyOf(variant)) ?? {};
+    const values: Record<string, string> = {};
+    for (const [path, value] of Object.entries(entry.values)) {
+      if (valueDigest(now[path]) !== valueDigest(variant.values[path])) {
+        changed.push(contentRef(slotKeyOf(variant), path));
+        continue;
+      }
+      values[path] = value;
+    }
+    return { slot: entry.slot, values };
+  });
+  const properties: Record<string, string> = {};
+  for (const [name, value] of Object.entries(payload.properties ?? {})) {
+    if (valueDigest(fresh.properties[name]) !== valueDigest(p.variantProperties[name])) {
+      changed.push(propRef(name));
+      continue;
+    }
+    properties[name] = value;
+  }
+  // A title set meanwhile stands too.
+  const { title, shortTitle, ...rest } = payload;
+  if (title !== undefined && fresh.title !== p.variantTitle) changed.push("title");
+  if (shortTitle !== undefined && fresh.shortTitle !== p.variantShortTitle) {
+    changed.push("shortTitle");
+  }
+  return {
+    payload: {
+      ...rest,
+      ...(title !== undefined && fresh.title === p.variantTitle ? { title } : {}),
+      ...(shortTitle !== undefined && fresh.shortTitle === p.variantShortTitle
+        ? { shortTitle }
+        : {}),
+      slots,
+      ...(payload.properties !== undefined ? { properties } : {}),
+    },
+    changedMeanwhile: changed,
+  };
+}
+
+/**
+ * #1819 — the ledger rows a written answer leaves: per answered field of
+ * the language page, the source text it was made from and the value it
+ * holds now (./field-writes.ts). Fields the answer repeats unchanged are
+ * recorded too: from then on the page's value is the plugin's, so a later
+ * edit of it reads as an own version.
+ */
+function fieldWritesOf(
+  p: PreparedPageTranslation,
+  payload: TranslationResultPayload,
+): FieldWrite[] {
+  const out: FieldWrite[] = [];
+  const slotIndex = buildSlotIndex(p.sourceSlots);
+  const variantOf = variantSlotsBySource(p.alignment);
+  const sourceByKey = new Map(p.sourceSlots.map((s) => [slotKeyOf(s), s]));
+  for (const entry of payload.slots) {
+    const target = slotIndex.get(entry.slot);
+    if (!target) continue;
+    const variant = variantOf.get(slotKeyOf(target));
+    const source = sourceByKey.get(slotKeyOf(target));
+    if (!variant || !source) continue;
+    for (const [path, written] of Object.entries(entry.values)) {
+      const ref = contentRef(slotKeyOf(variant), path);
+      if (p.ownFields.has(ref)) continue;
+      out.push({
+        field: ref,
+        source: source.values[path],
+        written,
+        by: "translation",
+        prior: variant.values[path],
+      });
+    }
+  }
+  for (const [name, written] of Object.entries(payload.properties ?? {})) {
+    if (p.ownFields.has(propRef(name))) continue;
+    out.push({
+      field: propRef(name),
+      source: p.sourceProperties[name],
+      written,
+      by: "translation",
+      prior: p.variantProperties[name],
+    });
+  }
+  return out;
 }
 
 /**
@@ -987,7 +1547,11 @@ export async function writePageTranslation(
 export async function translateVariantPage(
   deps: TranslationDeps,
   ai: PluginAi,
-  args: { variantPageId: string; mode?: "auto" | "full" | "update" },
+  args: {
+    variantPageId: string;
+    mode?: "auto" | "full" | "update";
+    resumeAutomatic?: readonly string[];
+  },
 ): Promise<PageTranslationOutcome> {
   const prepared = await preparePageTranslation(deps, args);
   const retryHint =
@@ -1010,4 +1574,126 @@ export async function translateVariantPage(
     retryHint,
   );
   return writePageTranslation(deps, prepared, payload);
+}
+
+/**
+ * #1819 — record a fresh language version's copied fields (create_variant)
+ * in the ledger: from then on a value someone writes there on purpose
+ * differs from what the plugin wrote, and the translation keeps it.
+ */
+export async function recordCopiedFields(
+  deps: Pick<TranslationDeps, "q" | "cms">,
+  pageId: string,
+): Promise<void> {
+  const listTypes = await loadListTypes(deps);
+  const { slots } = await loadPageSlots(deps, pageId, listTypes);
+  const writes: FieldWrite[] = [];
+  for (const slot of slots) {
+    for (const [path, value] of Object.entries(slot.values)) {
+      if (typeof value !== "string") continue;
+      writes.push({
+        field: contentRef(slotKeyOf(slot), path),
+        source: value,
+        written: value,
+        by: "copy",
+        prior: value,
+      });
+    }
+  }
+  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: [pageId] });
+  const page = listed.pages.find((p) => p.id === pageId);
+  const types = await loadPageTypes(deps);
+  const props = translatableProperties(types.get(page?.pageType ?? ""), page?.properties);
+  for (const [name, value] of Object.entries(props.texts)) {
+    writes.push({ field: propRef(name), source: value, written: value, by: "copy", prior: value });
+  }
+  await recordFieldWrites(deps.q, pageId, writes);
+}
+
+/** #1819 — one field of a language page, as intl_status shows it. */
+export interface PageFieldState {
+  /** The ledger ref (`props.<name>`, `content:<slot>:<path>`); `resumeAutomatic` takes it. */
+  readonly ref: string;
+  /** `automatic` (the translation's), `own` (set on purpose, kept), `untranslated` (the source's copy). */
+  readonly state: "automatic" | "own" | "untranslated";
+  /** The source text changed since the plugin last wrote this field. */
+  readonly sourceChanged: boolean;
+  /** Where its source text is: the group's source page and the field there. */
+  readonly source: { readonly pageId: string; readonly ref: string };
+}
+
+/**
+ * #1819 — per field of one language page (module content and page
+ * properties the translation covers): automatic translation or own
+ * version, and whether its source changed since. Read-only; values are
+ * not repeated here — the page reads return them whole, markup included.
+ *
+ * @returns null when the page is no language version (a group's source,
+ *   or in no group).
+ */
+export async function pageFieldStates(
+  deps: TranslationDeps,
+  variantPageId: string,
+): Promise<{
+  readonly pageId: string;
+  readonly locale: string;
+  readonly sourcePageId: string;
+  readonly fields: readonly PageFieldState[];
+} | null> {
+  const { q, cms } = deps;
+  const own = (
+    (await q.list("page_variants", {
+      page_id: variantPageId,
+      limit: 1,
+    })) as unknown as PageVariantRow[]
+  )[0];
+  if (!own || own.translation_status === "source") return null;
+  const source = (
+    (await q.list("page_variants", {
+      group_id: own.group_id,
+      translation_status: "source",
+      limit: 1,
+    })) as unknown as PageVariantRow[]
+  )[0];
+  if (!source) return null;
+  const listTypes = await loadListTypes(deps);
+  const [sourceSlots, variantSlots, listed, pageTypes, ledger] = await Promise.all([
+    loadPageSlots(deps, source.page_id, listTypes),
+    loadPageSlots(deps, variantPageId, listTypes),
+    cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: [source.page_id, variantPageId] }),
+    loadPageTypes(deps),
+    loadFieldWrites(q, variantPageId),
+  ]);
+  const sourcePage = listed.pages.find((p) => p.id === source.page_id);
+  const variantPage = listed.pages.find((p) => p.id === variantPageId);
+  const fields: PageFieldState[] = [];
+  const add = (ref: string, sourceRef: string, current: unknown, sourceText: unknown) => {
+    const row = ledger.get(ref);
+    fields.push({
+      ref,
+      state: fieldStateOf(row, current, sourceText),
+      sourceChanged: sourceChangedSince(row, sourceText),
+      source: { pageId: source.page_id, ref: sourceRef },
+    });
+  };
+  for (const a of alignSlots(sourceSlots.slots, variantSlots.slots)) {
+    if (a.kind !== "aligned") continue;
+    for (const [path, text] of Object.entries(a.source.values)) {
+      if (typeof text !== "string") continue;
+      add(
+        contentRef(slotKeyOf(a.variant), path),
+        contentRef(slotKeyOf(a.source), path),
+        a.variant.values[path],
+        text,
+      );
+    }
+  }
+  const props = translatableProperties(
+    pageTypes.get(sourcePage?.pageType ?? ""),
+    sourcePage?.properties,
+  );
+  for (const [name, text] of Object.entries(props.texts)) {
+    add(propRef(name), propRef(name), variantPage?.properties?.[name], text);
+  }
+  return { pageId: variantPageId, locale: own.locale_code, sourcePageId: source.page_id, fields };
 }

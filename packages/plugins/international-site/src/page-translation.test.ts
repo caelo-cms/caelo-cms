@@ -19,6 +19,7 @@ import {
   translatedValues,
   writePageTranslation,
 } from "./page-translation.js";
+import { segmentStrings } from "./segment-strings.js";
 import { alignSlots, buildSlotIndex } from "./translation.js";
 import { NO_HEAD_TEXTS } from "./translation-contract.js";
 
@@ -224,6 +225,13 @@ describe("writePageTranslation", () => {
       alignment: alignSlots(source.slots, variant.slots),
       glossary: [],
       styleGuide: null,
+      offeredSlots: source.slots,
+      slotSegments: new Map(),
+      sourceProperties: {},
+      variantProperties: {},
+      propertySegments: segmentStrings([]),
+      ownFields: new Set(),
+      resumedFields: new Set(),
     };
   }
 
@@ -235,6 +243,8 @@ describe("writePageTranslation", () => {
    */
   function deps(
     opts: {
+      /** #1821 review — what the write's re-read finds (the prepared variant by default). */
+      current?: ReturnType<typeof placements>;
       relisted?: ReturnType<typeof placements>;
       renderedOn?: Record<string, string[]>;
       languages?: Record<string, string>;
@@ -243,9 +253,12 @@ describe("writePageTranslation", () => {
   ) {
     const calls: [string, unknown][] = [];
     const statuses: unknown[] = [];
+    const ledger: { key: unknown; values: unknown }[] = [];
+    let listed = 0;
     return {
       calls,
       statuses,
+      ledger,
       deps: {
         q: indexCheckedQuery(plugin, "adminSchema", {
           list: async (_t: string, filter: { anyOf: { page_id: string[] } }) =>
@@ -256,10 +269,27 @@ describe("writePageTranslation", () => {
           update: async (_t: string, _id: string, data: unknown) => {
             statuses.push(data);
           },
+          // #1819 — the ledger of what the translation wrote.
+          upsert: async (_t: string, key: unknown, values: unknown) => {
+            ledger.push({ key, values });
+            return { created: true };
+          },
         }) as unknown as PluginAdminQuery,
         cms: {
           call: async <O>(op: string, input: unknown): Promise<O> => {
-            calls.push([op, input]);
+            // #1821 review — the compare-and-set re-read before the write is
+            // not recorded: the tests below count what the write does.
+            const reRead =
+              listed === 0 &&
+              (op === "page_module_content.list_for_page" || op === "list_types.list");
+            if (!reRead && op !== "pages.list") calls.push([op, input]);
+            if (reRead && op === "page_module_content.list_for_page") {
+              listed += 1;
+              return {
+                placements: opts.current ?? placements({ nestedTitle: "Karte" }),
+              } as O;
+            }
+            if (op === "pages.list") return { pages: [] } as O;
             if (op === "content_instances.rendered_on_many") {
               return {
                 instances: (input as { ids: string[] }).ids.map((id) => ({
@@ -308,8 +338,22 @@ describe("writePageTranslation", () => {
       mode: "full",
       slotsApplied: 2,
       titleApplied: false,
+      propertiesApplied: 0,
+      ownVersionsKept: 0,
       seo: "untranslated",
     });
+    // #1819 — what was written is recorded per field of the language page:
+    // before the page is written (naming the value it held), and settled
+    // after (#1821 review: a failed write leaves no false own version).
+    const fields = ["content:main|0:submit_label", "content:main|2|cards[0]:card_title"];
+    expect(d.ledger.map((l) => (l.key as { field: string }).field)).toEqual([...fields, ...fields]);
+    expect(
+      d.ledger.slice(0, 2).every((l) => (l.values as { prior_hash: unknown }).prior_hash !== null),
+    ).toBe(true);
+    expect(d.ledger.slice(2).map((l) => l.values)).toEqual([
+      { prior_hash: null },
+      { prior_hash: null },
+    ]);
     expect(d.calls).toEqual([
       ["content_instances.rendered_on_many", { ids: ["ci-form", "ci-cards", "ci-card-1"] }],
       [
@@ -453,12 +497,13 @@ describe("writePageTranslation", () => {
     const p: PreparedPageTranslation = {
       ...prepared(),
       sourceSlots: slots.slots,
+      offeredSlots: slots.slots,
       variantSlots: slots.slots,
       sourceBases: slots.bases,
       variantBases: slots.bases,
       alignment: alignSlots(slots.slots, slots.slots),
     };
-    const d = deps();
+    const d = deps({ current: big });
     await writePageTranslation(d.deps, p, {
       slots: ids(p)
         .slice(3)
@@ -466,6 +511,42 @@ describe("writePageTranslation", () => {
     });
     const reads = d.calls.filter(([op]) => op === "content_instances.rendered_on_many");
     expect(reads.map(([, input]) => (input as { ids: string[] }).ids.length)).toEqual([1000, 2]);
+  });
+
+  it("#1821 review — a field set on the page while the model ran is kept, and nothing written meanwhile reverts", async () => {
+    const p = prepared();
+    const [form] = ids(p);
+    // The language page as the write finds it: an editor set the heading
+    // (an own version) after the prepare step read it.
+    const current = placements({ nestedTitle: "Karte" }).map((pl) =>
+      pl.position === 0 ? { ...pl, values: { heading: "Eigene Überschrift" } } : pl,
+    );
+    const d = deps({ current });
+    const out = await writePageTranslation(d.deps, p, {
+      slots: [
+        {
+          slot: form as string,
+          values: { heading: "Try it now", submit_label: "Request a demo" },
+        },
+      ],
+    });
+    expect(out.changedMeanwhile).toEqual(["content:main|0:heading"]);
+    expect(writes(d)).toEqual([
+      [
+        "page_module_content.set",
+        {
+          pageId: "page-en",
+          blockName: "main",
+          position: 0,
+          contentValues: { heading: "Eigene Überschrift", submit_label: "Request a demo" },
+          alsoChangesPages: [],
+        },
+      ],
+    ]);
+    // The ledger records only what was written: the heading reads as own.
+    expect(d.ledger.map((l) => (l.key as { field: string }).field)).not.toContain(
+      "content:main|0:heading",
+    );
   });
 
   it("#1453 — an answer that repeats the current text writes and asks nothing", async () => {
@@ -504,7 +585,7 @@ describe("writePageTranslation", () => {
     };
     expect(p.alignment.every((a) => a.kind === "aligned")).toBe(true);
     const [formSlot, , , card] = ids(p);
-    const d = deps();
+    const d = deps({ current: variantPlacements });
     await writePageTranslation(d.deps, p, {
       slots: [
         { slot: formSlot as string, values: { submit_label: "Request a demo" } },

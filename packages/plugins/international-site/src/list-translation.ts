@@ -19,9 +19,10 @@
  *     translatable fields. Vocabulary entries' `name` and `slug` are
  *     terms (stored in `term_translations`, slug unique per locale);
  *   - local lists inside content instances (a module's `list` field):
- *     the same, for the languages of the pages the instance is placed on;
- *   - page properties of a language version of a page: the source page's
- *     value is the source text.
+ *     the same, for the languages of the pages the instance is placed on.
+ * Page properties of a language version are no unit since #1819: they are
+ * that page's own core fields, translated with the page
+ * (./page-translation.ts) and written into it.
  * A field is translatable when it is text or rich text and its attribute
  * does not say `translate: false` (text and rich text default to true —
  * the plugin's default suggestion; the AI sets the attribute in the same
@@ -64,7 +65,14 @@
  *     one language is not a translator's call.
  */
 
-import type { FieldDef, ListItem, ListResolveSource, ListTypeDef } from "@caelo-cms/plugin-sdk";
+import {
+  carriesActiveMarkup,
+  type FieldDef,
+  type ListItem,
+  type ListResolveSource,
+  type ListTypeDef,
+  segmentMarkup,
+} from "@caelo-cms/plugin-sdk";
 
 /** This plugin's slug: the key of its attributes under `ext`. */
 export const PLUGIN_SLUG = "international-site";
@@ -115,13 +123,13 @@ export function textHash(text: string): string {
 }
 
 /** Where a unit's translation is stored. */
-export type UnitStore = "value" | "term" | "pageProp";
+export type UnitStore = "value" | "term";
 
 /** One translatable source value. */
 export interface SourceUnit {
   /** The value address (also the key of the overlay and of the work item path). */
   readonly address: string;
-  /** The entry the value belongs to (hidden as a whole), null for a page property. */
+  /** The entry the value belongs to (hidden as a whole), null for a plugin source's text. */
   readonly entry: string | null;
   /** The group it is offered in (one per list / local list / page). */
   readonly target: string;
@@ -139,8 +147,6 @@ export interface SourceUnit {
     readonly itemId: string;
     readonly part: "name" | "slug";
   };
-  /** pageProp units: the language version and the property. */
-  readonly pageProp?: { readonly pageId: string; readonly field: string };
   /** Link units: the stored link; a translation replaces only its `href` (#1324). */
   readonly link?: Readonly<Record<string, unknown>>;
   /** A plugin source's text: only a translation of the current text shows (#1323). */
@@ -196,22 +202,11 @@ export interface SourceInstance {
   readonly locales: ReadonlySet<string>;
 }
 
-/** A language version of a page whose properties are translated. */
-export interface SourcePageProps {
-  readonly pageId: string;
-  readonly label: string;
-  readonly locale: string;
-  readonly properties: readonly FieldDef[];
-  /** The group's source page's values (the text to translate). */
-  readonly source: Readonly<Record<string, unknown>>;
-}
-
 /** Inputs of {@link collectSources}. */
 export interface SourceInput {
   readonly listTypes: ReadonlyMap<string, ListTypeDef>;
   readonly lists: readonly SourceList[];
   readonly instances: readonly SourceInstance[];
-  readonly pageProps: readonly SourcePageProps[];
   /** Plugin list sources with fields offered to this plugin (#1323). */
   readonly pluginSources?: readonly ListResolveSource[];
 }
@@ -287,6 +282,17 @@ function walkTree(
         continue;
       }
       if (!isTranslatableField(f) || typeof v !== "string" || v.trim() === "") continue;
+      // #1819 — a rich text without one readable text (a purely graphic
+      // SVG) is the same in every language: the stored value renders. So is
+      // one with markup that runs or styles anything (#1821 review): no
+      // translation of it could reach a page (the host frames no plugin
+      // text with it).
+      if (
+        f.type === "richtext" &&
+        (carriesActiveMarkup(v) || segmentMarkup(v).segments.length === 0)
+      ) {
+        continue;
+      }
       const part = ctx.vocabularyListId !== null && (f.name === "name" || f.name === "slug");
       out.units.push({
         address,
@@ -389,30 +395,6 @@ export function collectSources(input: SourceInput): ListSourceSnapshot {
         into,
       );
     }
-  }
-  for (const p of input.pageProps) {
-    const key = `page:${p.pageId}`;
-    let any = false;
-    for (const f of p.properties) {
-      const address = `page/${p.pageId}/props/${f.name}`;
-      const v = p.source[f.name];
-      if (v !== undefined && v !== null) out.existing.add(address);
-      if (!isTranslatableField(f) || typeof v !== "string" || v.trim() === "") continue;
-      any = true;
-      out.units.push({
-        address,
-        entry: null,
-        target: key,
-        store: "pageProp",
-        text: v,
-        hash: textHash(v),
-        required: f.required === true,
-        field: f,
-        locales: new Set([p.locale]),
-        pageProp: { pageId: p.pageId, field: f.name },
-      });
-    }
-    if (any) targets.set(key, { key, label: `page properties of ${p.label}` });
   }
   for (const source of input.pluginSources ?? []) {
     const key = `source:${source.name}`;
@@ -553,9 +535,8 @@ export function overlayFor(
       values[u.address] = u.link ? { ...u.link, href: stored } : stored;
       continue;
     }
-    // A page cannot be hidden by a list overlay; a missing property
-    // renders as stored and is reported as a finding.
-    if (u.store === "pageProp" || u.entry === null) continue;
+    // A plugin source's text has no entry to hide: it shows as stored.
+    if (u.entry === null) continue;
     if (u.required) hidden.add(u.entry);
     else values[u.address] = "";
   }
@@ -569,7 +550,7 @@ export function overlayFor(
 
 /** One problem a language has with lists — a Stage-audit finding. */
 export interface ListTranslationFinding {
-  readonly code: "list-translation-missing" | "list-link-variant-missing" | "page-property-missing";
+  readonly code: "list-translation-missing" | "list-link-variant-missing";
   readonly severity: "warning";
   readonly localeCode: string;
   readonly target: string;
@@ -601,14 +582,11 @@ export function findingsFor(
   }
   for (const [target, units] of missingByTarget) {
     const label = snapshot.targets.get(target)?.label ?? target;
-    const isPage = units[0]?.store === "pageProp";
-    const effect = isPage
-      ? ""
-      : units[0]?.faithful
-        ? "; a text without a current translation shows in the source language on that language's pages"
-        : "; entries whose required text is missing are hidden on that language's pages";
+    const effect = units[0]?.faithful
+      ? "; a text without a current translation shows in the source language on that language's pages"
+      : "; entries whose required text is missing are hidden on that language's pages";
     out.push({
-      code: isPage ? "page-property-missing" : "list-translation-missing",
+      code: "list-translation-missing",
       severity: "warning",
       localeCode: locale.code,
       target,

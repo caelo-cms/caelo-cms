@@ -9,7 +9,8 @@
  *     (`loadListTranslationState`), read once for every language (a
  *     list's source preview asks so);
  *   - with core's `scope` (the shared lists, the content instances whose
- *     local lists render, the pages whose properties render): the editor
+ *     local lists render; its pages are only read for their variants: a
+ *     page's own properties are no overlay since #1819): the editor
  *     preview asks for the one page it renders, a build for each page
  *     batch (#1307). Only those sources and their stored translations are
  *     read, so the answer costs what the page or the batch costs, not
@@ -30,12 +31,7 @@
  * batch.
  */
 
-import {
-  type ListItem,
-  type ListResolveScope,
-  listResolveArgs,
-  type PageTypeDef,
-} from "@caelo-cms/plugin-sdk";
+import { type ListItem, type ListResolveScope, listResolveArgs } from "@caelo-cms/plugin-sdk";
 import type { ChromeDeps } from "./chrome-ops.js";
 import type { PageVariantRow } from "./index.js";
 import {
@@ -57,8 +53,6 @@ import {
   normalisePath,
   PAGE_REF_RE,
   type PageInfo,
-  type PagePropTranslationRow,
-  pagePropSources,
   type TermTranslationRow,
   translationIndexOf,
   type ValueTranslationRow,
@@ -161,10 +155,6 @@ async function loadScopedListState(
     onceIn(memo, "listResolve.modules", () =>
       cms.call<{ modules: ModuleInfo[] }>("modules.list", {}),
     );
-  const allPageTypes = () =>
-    onceIn(memo, "listResolve.pageTypes", () =>
-      cms.call<{ pageTypes: PageTypeDef[] }>("page_types.list", {}),
-    );
   const defaultCode = [...deps.locales.values()].find((l) => l.is_default)?.code ?? null;
   const nonDefault = [...deps.locales.values()].filter((l) => !l.is_default).map((l) => l.code);
   // A variant row of a language the registry no longer has is no variant.
@@ -197,8 +187,8 @@ async function loadScopedListState(
         ])
       : [[] as InstanceInfo[], { modules: [] as ModuleInfo[] }];
 
-  // 2. The variants of the pages those instances sit on and of the scope's
-  //    pages (shared with the render pass's link_resolve).
+  // 2. The variants of the pages those instances sit on (shared with the
+  //    render pass's link_resolve).
   const variantByPage = new Map<string, PageVariantRow>();
   const learnVariants = async (pageIds: readonly string[]): Promise<void> => {
     const missing = pageIds.filter((id) => !variantByPage.has(id));
@@ -208,7 +198,7 @@ async function loadScopedListState(
       if (k) variantByPage.set(id, k);
     }
   };
-  await learnVariants([...new Set([...[...pagesOfInstance.values()].flat(), ...scope.pageIds])]);
+  await learnVariants([...new Set([...pagesOfInstance.values()].flat())]);
   const localeOfPage = (pageId: string): string | null =>
     variantByPage.get(pageId)?.locale_code ?? defaultCode;
 
@@ -228,7 +218,6 @@ async function loadScopedListState(
     listTypes: deps.listTypes,
     lists: sourceLists,
     instances: sourceInstances,
-    pageProps: [],
   });
   const hrefs = linked.entries.filter((e) => appliesTo(e, locale)).flatMap((e) => e.links);
   const refIds = hrefs.flatMap((h) => {
@@ -239,38 +228,14 @@ async function loadScopedListState(
     ...new Set(hrefs.filter((h) => !PAGE_REF_RE.test(h) && h.startsWith("/")).map(normalisePath)),
   ];
 
-  // 3. The language versions among the scope's pages, their groups' source
-  //    pages, and the pages the links' paths name.
-  const propVariants = scope.pageIds.flatMap((id) => {
-    const v = variantByPage.get(id);
-    return v && v.translation_status !== "source" && v.locale_code === locale ? [v] : [];
-  });
-  const sourceByGroup = new Map<string, string>();
-  for (const members of (
-    await reads.groupMembers([...new Set(propVariants.map((v) => v.group_id))])
-  ).values()) {
-    for (const m of members) {
-      if (known(m) && m.translation_status === "source") sourceByGroup.set(m.group_id, m.page_id);
-    }
-  }
-  const pageIds = [...new Set([...propVariants.map((v) => v.page_id), ...sourceByGroup.values()])];
-  const [pages, pageTypes] = await Promise.all([
-    readPages(cms, pageIds, paths),
-    propVariants.length > 0 ? allPageTypes() : { pageTypes: [] as PageTypeDef[] },
-  ]);
-  const pageById = new Map(pages.map((p) => [p.id, p]));
+  // 3. The pages the links' paths name. (A page's own properties are no
+  //    overlay since #1819: a language version holds them itself.)
+  const pages = await readPages(cms, [], paths);
   const pageIdByPath = new Map<string, string>();
   for (const p of pages) {
     const path = normalisePath(p.currentPath);
     if (paths.includes(path)) pageIdByPath.set(path, p.id);
   }
-  const pageProps = pagePropSources({
-    variants: propVariants,
-    sourceByGroup,
-    pageById,
-    pageTypes: pageTypes.pageTypes,
-    nonDefault,
-  });
 
   // 4. The link targets' variants and their groups' languages.
   const targetIds = [...new Set([...refIds, ...pageIdByPath.values()])];
@@ -289,30 +254,21 @@ async function loadScopedListState(
       .filter((v) => known(v) !== undefined),
   );
 
-  // 5. The sources with their pages' properties, and their stored rows in
-  //    `locale`.
+  // 5. The sources and their stored rows in `locale`.
   const snapshot = collectSources({
     listTypes: deps.listTypes,
     lists: sourceLists,
     instances: sourceInstances,
-    pageProps,
     pluginSources: scope.sources ?? [],
   });
   const inLocale = { locale_code: locale };
   // Every unit's address, as the whole-site index would hold a value row
-  // for it (a term or property row still wins, as there).
+  // for it (a term row still wins, as there).
   const valueAddresses = snapshot.units.map((u) => u.address);
   const termLists = snapshot.units.flatMap((u) => (u.term ? [u.term.listId] : []));
-  const [values, terms, props, visibility] = await Promise.all([
+  const [values, terms, visibility] = await Promise.all([
     listWhereAnyOf(q, "list_value_translations", "address", valueAddresses, inLocale),
     listWhereAnyOf(q, "term_translations", "list_id", termLists, inLocale),
-    listWhereAnyOf(
-      q,
-      "page_prop_translations",
-      "page_id",
-      pageProps.map((p) => p.pageId),
-      inLocale,
-    ),
     listWhereAnyOf(
       q,
       "list_item_visibility",
@@ -324,7 +280,6 @@ async function loadScopedListState(
   const { index, hiddenByOperator } = translationIndexOf({
     values: values as ValueTranslationRow[],
     terms: terms as TermTranslationRow[],
-    props: props as PagePropTranslationRow[],
     visibility: visibility as VisibilityRow[],
   });
   const check = linkVersionCheck({ pageIdByPath, variantByPage, groupLocales, defaultCode });

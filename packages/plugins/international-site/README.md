@@ -33,7 +33,19 @@ What is translated (a *unit*):
 | shared list entry field | `list/<listId>/item/<itemId>/<field>` | `list_value_translations` |
 | vocabulary entry `name` / `slug` (categories, tags) | `list/<listId>/item/<itemId>/name\|slug` | `term_translations` (slug unique per list and language) |
 | local list in a content instance (a module's `list` field) | `instance/<ciId>/<field>/item/<itemId>/<itemField>` — only for the languages of the pages the instance is placed on | `list_value_translations` |
-| page property of a language version | `page/<pageId>/props/<field>` — the group's source page holds the text | `page_prop_translations` |
+
+A language version's **page properties** are no list text (#1819): they
+are the page's own core fields, translated with the page
+(`translate_variant`, below). Until #1819 they were stored in
+`page_prop_translations` and laid over the page; that table is read only
+by the one-time move into the pages (`src/page-prop-move.ts`), which
+`translate_all_stale` and `translate_variant` run before they translate.
+A stored translation reaches a page only as the old overlay showed it: a
+text property escaped, a rich text property as prose or on its source's
+markup; any other row is left out and its page marked out of date, a
+translation of an older source keeps the page out of date, and rows of a
+page in the trash are kept (counting toward no notice), and rows of a
+page deleted for good are dropped.
 
 Each table holds one row per language and address (or entry, or page
 property). Every write goes through `ctx.adminQuery.upsert`, so two chats
@@ -54,6 +66,22 @@ plugin's default suggestion; the AI sets `translate: false` in the same
 type upsert for values that are the same in every language (SKUs,
 codes, brand names). Media alt texts are not translated here: core has
 no per-variant address for a media asset's alt text yet.
+
+A rich text (an inline SVG, a table) keeps its source's markup: the
+translator gets only its readable texts (core's segment helper,
+`packages/shared/src/markup-segments.ts`, through
+`src/segment-strings.ts`) and the translation is rebuilt on the source's
+markup. A rich text without a readable text (a graphic only) is no unit:
+the stored value renders in every language. The host lets a translated
+list text through when its texts fit the places of its core source's
+(the same number of texts and attributes, in order): it rebuilds it on
+the source's markup, so only the source's bytes reach the page — after a
+source markup edit too, until the translation is redone. One that does
+not fit is refused when written (`apply_translations`) and when it
+renders, and a source with `<script>`, `<style>` or `on*` frames no
+plugin text at all. Another graphic per language belongs in an image
+from the media library or in a field the language page holds itself (a
+page property or module field).
 
 A layout placement's local list lives in the module's field defaults,
 which have no address; its entries are translated with the placement's
@@ -135,11 +163,14 @@ may decide on such a text, so the rules are stricter than a menu label's:
   **Languages** tab (`apps/admin/.../content/lists/[slug]/languages`,
   shown while the plugin is active).
 - `intl_status` carries `lists` and `listFindings` next to pages and
-  chrome.
+  chrome; with `pageId`, `pageFields`: per field of the language page
+  `automatic`, `own` or `untranslated`, and `sourceChanged` (#1819).
+  `pagePropertyMoves` counts the page property translations still
+  waiting for the move (`translate_all_stale` does it).
 - `audit_findings` (core's `auditFindingsOperation`) contributes the
   checks below to the Stage audit, including the list warnings
   `plugin.international-site/list-translation-missing`,
-  `…/list-link-target-missing` and `…/page-property-translation-missing`.
+  `…/list-link-target-missing` and `…/page-property-translations-not-moved`.
 - `write_hints` (core's `writeHintsOperation`) tells the AI in the tool
   result when a module or content write hardcodes a link into another
   language (`src/write-hints.ts`).
@@ -178,7 +209,40 @@ every text the page shows, read through `page_module_content.list_for_page`:
 - the entries of the page's own local lists (paths `field[<entry>].key`,
   as for chrome);
 - nested content (`module` / `module-list` values, also inside list
-  entries), one slot per nested instance, at its path (`cards[2]`).
+  entries), one slot per nested instance, at its path (`cards[2]`);
+- the page's properties (#1819): the text and rich text properties its
+  page type translates (the `translate` attribute, as for list fields),
+  written into the language page with its title (`pages.update`).
+
+Every rich text goes to the translator as its readable texts only, each
+with the element or attribute it sits in (`body#t1`, …), and comes back
+rebuilt on the source's markup: an SVG's paths, classes and links never
+reach the model, and an answer that misses a segment or names one that
+was not offered is refused before anything is written. A plain text
+field is read the same way, since core substitutes it raw: its answer is
+written as text (a `<` stays `&lt;`), so a model's answer can never become
+markup on the page. An update lists the existing translation under the
+source's ids, one numbering.
+
+**Own versions** (`src/field-writes.ts`). An editor or the AI may give a
+language version its own value on purpose — an SVG with other text or
+another graphic (`update_pages_many`, `set_page_module_content_many`). The
+plugin records per field what it last wrote (`translated_fields`: the
+source's digest and the written value's; create_variant records the
+copy). The row is written before the page and settled after, naming the
+page's previous value meanwhile, so a page write that fails leaves no
+false own version. Before it writes, the translation reads the page
+again: a field someone set while the model ran is kept as own
+(`changedMeanwhile`), and the rest is merged over the page as it is then.
+A rich text with markup that runs or styles anything (`<script>`,
+`<style>`, `on*`) is never offered; the language page keeps its own
+value of it. A translated title is plain text: an answer with markup in
+the title or short title is refused. A field whose value differs from that is an own version: never
+offered to the translator, never overwritten, shown as `own` in
+`intl_status({ pageId })`, with `sourceChanged` once the source changed
+since. `translate_variant({ variantPageId, resumeAutomatic: [ref] })`
+hands it back. A field written before the ledger existed counts as
+automatic until its next translation records it.
 
 The translation is written into the content the variant shows: a
 default becomes a stored value, a list takes the source's entries with
