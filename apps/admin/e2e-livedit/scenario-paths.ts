@@ -355,6 +355,9 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
     paths: [
       ...PLUGIN_RUNTIME,
       "packages/plugins/international-site/**",
+      // #1819 — the segments a translation sees, and the rule that lets a
+      // translated list text keep its source's markup.
+      `${SHARED}/markup-segments.ts`,
       `${A}/ai/chat-runner/approval*.ts`,
       `${A}/ai/chat-runner/e2e-auto-approve.ts`,
       `${A}/ai/queued-tool-approval.ts`,
