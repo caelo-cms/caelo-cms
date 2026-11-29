@@ -642,7 +642,7 @@ describe("renderRepairOf — the module that makes the page refuse its plugin va
     expect(r.hint).toContain(
       'Module "tool-eingabefeld" (041427a9-0000-4000-8000-000000000001) (nested in "seo-check") does not end in plain HTML content',
     );
-    expect(r.hint).toContain(`Rewrite its markup from: ${field.markup}`);
+    expect(r.hint).toContain(`Rewrite its markup from ${field.markup} with update_modules_many`);
     expect(r.hint).toContain(
       'the plugin "international-site"\'s href value in module "footer" too',
     );
@@ -660,7 +660,7 @@ describe("renderRepairOf — the module that makes the page refuse its plugin va
     });
     expect(template.tool).toBe("propose_update_template");
     expect(template.hint).toContain("The page's template does not end in plain HTML content");
-    expect(template.hint).toContain("; 1 more part(s) the same way)");
+    expect(template.hint).toContain("1 more part(s) do the same.");
     const placeholder = renderRepairOf({
       reason,
       moduleSlug: "footer",
@@ -692,7 +692,7 @@ describe("renderRepairOf — the module that makes the page refuse its plugin va
       1,
     );
     expect(report?.aiText).toContain('module "tool-eingabefeld" (nested in "seo-check")');
-    expect(report?.aiText).toContain("Rewrite its markup from:");
+    expect(report?.aiText).toContain("Rewrite its markup from {{#r}}");
     // The operator reads places, not module names (CLAUDE.md §1A).
     expect(report?.operatorText).not.toContain("tool-eingabefeld");
   });

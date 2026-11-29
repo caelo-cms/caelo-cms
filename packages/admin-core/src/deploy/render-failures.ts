@@ -345,26 +345,27 @@ function openMarkupRepair(
   parts: readonly MarkupLeftOpen[],
 ): RenderRepair {
   const [first] = parts;
-  const others = parts.length > 1 ? `; ${parts.length - 1} more part(s) the same way` : "";
-  // The part and the markup first: a finding's hint is cut at 500 characters.
-  const effect = `so every plugin value on this page stays raw (${value} in ${mod} too${others})`;
+  const others = parts.length > 1 ? ` ${parts.length - 1} more part(s) do the same.` : "";
+  // The part, the markup and the fix first: a finding's hint is cut at 500
+  // characters, and a list value's field path alone can take 150.
+  const effect = `Until then every plugin value on this page stays raw, ${value} in ${mod} too.${others}`;
   if (first === undefined || first.part === "template") {
     return {
       tool: "propose_update_template",
-      hint: `The page's template does not end in plain HTML content inside its layout, ${effect}. It leaves open: ${first?.markup ?? "(see inspect_page_render)"}. Close it in the template (propose_update_template).`,
+      hint: `The page's template does not end in plain HTML content inside its layout: close what it leaves open from ${first?.markup ?? "(see inspect_page_render)"} (propose_update_template). ${effect}`,
     };
   }
   const name = `"${first.moduleSlug}" (${first.moduleId})`;
   if (first.part === "placeholder") {
     return {
       tool: "list_plugins",
-      hint: `The placeholder shown for withheld module ${name} does not end in plain HTML content, ${effect}. It leaves open: ${first.markup}. That markup is the plugin's: tell the operator (list_plugins names the plugin that withholds it).`,
+      hint: `The placeholder shown for withheld module ${name} does not end in plain HTML content, from ${first.markup}. That markup is the plugin's: tell the operator (list_plugins names the plugin that withholds it). ${effect}`,
     };
   }
   const where = first.nestedIn !== null ? ` (nested in "${first.nestedIn}")` : "";
   return {
     tool: "update_modules_many",
-    hint: `Module ${name}${where} does not end in plain HTML content, ${effect}. Rewrite its markup from: ${first.markup} with update_modules_many: close what it leaves open, or let each section wrap whole elements or attributes, after whitespace or a quote.`,
+    hint: `Module ${name}${where} does not end in plain HTML content. Rewrite its markup from ${first.markup} with update_modules_many: close what it leaves open, or let each section wrap whole elements or attributes, after whitespace or a quote. ${effect}`,
   };
 }
 
