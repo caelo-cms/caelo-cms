@@ -460,6 +460,16 @@ describe("renderRepairOf — a plugin value the host refused (#1729)", () => {
       moduleSlug: "cookie-banner",
     });
     expect(slot.tool).toBe("move_module");
+    // #1822 — the render put it elsewhere than the reading of the markup.
+    const rendered = renderRepairOf({
+      reason:
+        "plugin-value-refused:consent-manager.consent_categories.label:context-rendered-event-handler",
+      moduleSlug: "cookie-banner",
+    });
+    expect(rendered.tool).toBe("update_modules_many");
+    expect(rendered.hint).toContain("somewhere else than its markup reads (event-handler)");
+    expect(rendered.hint).not.toContain("plugin's data");
+    expect(rendered.hint.length).toBeLessThan(500);
     const handler = renderRepairOf({
       reason: "plugin-value-refused:consent-manager.consent_categories.label:context-event-handler",
       moduleSlug: "cookie-banner",

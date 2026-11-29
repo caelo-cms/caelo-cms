@@ -3,6 +3,10 @@
 /**
  * #1729 (docs/dev/external-plugin-brokers.md §4.5) — where each `{{…}}` tag
  * of a module template sits in its HTML, for the value a plugin hands it.
+ * This static reading decides how a value is escaped; since #1822 the
+ * render-time verification (`template-verification.ts`) checks each value
+ * where it then lands in the rendered HTML and wins where the two disagree,
+ * so a gap in this reading refuses a value instead of running it.
  * Module HTML substitutes raw (CMS_REQUIREMENTS §3.1), so a value is safe
  * only for the place it lands: HTML-escaped text is safe in element content
  * and in a quoted attribute, but not in an event handler, and a URL needs
@@ -213,7 +217,45 @@ export interface PlaceholderContexts {
    * the reading lost (a marker parse5 dropped) has no entry.
    */
   readonly corePlaces: ReadonlyMap<number, readonly CorePlace[]>;
+  /**
+   * #1822 — where the values reading puts each value tag, by the offset of
+   * its `{{` (the inner one of a `{{{…}}}` too), for a tag the reading put
+   * in one place (a formatting element parse5 reopens copies its attributes:
+   * each copy is the same place). The render-time verification
+   * (`template-verification.ts`) holds a plugin's value to it: the value
+   * must land there in the rendered HTML.
+   */
+  readonly expected: ReadonlyMap<number, ValuePlace>;
 }
+
+/**
+ * #1822 — a place a value can land in a parse, as the static reading
+ * expects it and as the render-time verification finds it
+ * ({@link valuePlaceOf}). Two places are the same when they are equal
+ * field by field.
+ *
+ * - `text`: a text node; `kind` says how its element reads text
+ *   ({@link textPlaceKind}): `content`, `select`, `foreign:svg`,
+ *   `foreign:math`, `text-only:<element>` (RCDATA, RAWTEXT, PLAINTEXT) or
+ *   `raw:<script|style>`;
+ * - `comment`: a comment's text (a bogus comment included);
+ * - `attribute`: the value of attribute `attribute` (lowercased, `xlink:href`
+ *   for an adjusted foreign one) of `element` in `namespace`, quoted or not;
+ * - `name`: a tag's or an attribute's name;
+ * - `doctype`: a doctype.
+ */
+export type ValuePlace =
+  | { readonly at: "text"; readonly kind: string }
+  | { readonly at: "comment" }
+  | {
+      readonly at: "attribute";
+      readonly namespace: string;
+      readonly element: string;
+      readonly attribute: string;
+      readonly quoted: boolean;
+    }
+  | { readonly at: "name" }
+  | { readonly at: "doctype" };
 
 /**
  * #1748 — where a value tag sits, as the structure rule for a CORE value
@@ -260,6 +302,12 @@ export type CorePlace =
       /** The template's text right before (up to another value tag): a name may start right after its `<`. */
       readonly before: string;
       readonly after: string;
+      /**
+       * #1822 — the tag is an SVG or MathML element's, where a `/` right
+       * before its `>` closes the element (`<foreignObject a/{{c}}>` with an
+       * empty `c`).
+       */
+      readonly foreign: boolean;
     };
 
 /**
@@ -352,6 +400,7 @@ function computeContexts(html: string): PlaceholderContexts {
       byStart,
       nestedOutsideContent: new Set(),
       corePlaces: new Map(),
+      expected: new Map(),
       endsInContent: ends && select === Number.POSITIVE_INFINITY,
       endsOutsideFrom:
         select !== Number.POSITIVE_INFINITY
@@ -386,6 +435,12 @@ function computeContexts(html: string): PlaceholderContexts {
     byStart.set(tag.start, context);
     // A triple-stache's inner `{{` is where the section pass sees the tag.
     if (html[tag.start + 2] === "{") byStart.set(tag.start + 1, context);
+  }
+  const expected = new Map<number, ValuePlace>();
+  for (const [i, place] of values.expected) {
+    const tag = tags[i] as MustacheSpan;
+    expected.set(tag.start, place);
+    if (html[tag.start + 2] === "{") expected.set(tag.start + 1, place);
   }
   const corePlaces = new Map<number, readonly CorePlace[]>();
   for (const [i, tag] of tags.entries()) {
@@ -424,6 +479,7 @@ function computeContexts(html: string): PlaceholderContexts {
     byStart,
     nestedOutsideContent,
     corePlaces,
+    expected,
     endsInContent,
     endsOutsideFrom: endsInContent
       ? null
@@ -431,6 +487,32 @@ function computeContexts(html: string): PlaceholderContexts {
         ? changesFrom
         : html.length,
   };
+}
+
+/**
+ * #1822 (C) — the offsets of the section tags (`{{#…}}`, `{{^…}}`, `{{/…}}`)
+ * that stand inside a tag: in a start tag's name, attribute list or an
+ * attribute's value, or anywhere the parse drops them (an end tag). A
+ * section the engine cannot render (no field of that name) keeps its tags
+ * as literal text, and there they change the tag (`<noscript{{#cls}}` is no
+ * `<noscript>` to a browser) and everything read after it. The reading puts
+ * every tag in as a marker of letters, which stands where literal text
+ * would.
+ */
+export function sectionTagsInMarkup(html: string): ReadonlySet<number> {
+  const tags = mustacheSpans(html);
+  const out = new Set<number>();
+  if (!tags.some((t) => t.kind === "open" || t.kind === "close")) return out;
+  const markers = markerSet(html);
+  const places = placesOf(parseBody(markedTemplate(html, tags, markers, new Set()).text), markers);
+  for (const [i, tag] of tags.entries()) {
+    if (tag.kind !== "open" && tag.kind !== "close") continue;
+    const found = places.get(i) ?? [];
+    if (found.length === 0 || found.some((p) => p.at !== "text" && p.at !== "comment")) {
+      out.add(tag.start);
+    }
+  }
+  return out;
 }
 
 /** The name a `{{#name}}` / `{{>name}}` tag names. */
@@ -446,7 +528,8 @@ function tagName(html: string, tag: MustacheSpan): string {
 /** Letters a marker's number is written in; the fence around it uses others. */
 const DIGITS = "abcdefghijklmnop";
 
-interface MarkerSet {
+/** Markers of letters standing for numbered tags (or, in the verification, numbered values) in a text to parse. */
+export interface MarkerSet {
   /** The marker of tag `i`. */
   mark(i: number): string;
   /** The tag numbers of the markers in `text`, in order. */
@@ -509,8 +592,8 @@ function markerSet(html: string): MarkerSet {
 
 // ── Reading a marked template ──────────────────────────────────────────
 
-/** Where parse5 put a marker. */
-type Place =
+/** Where parse5 put a marker (shared with `template-verification.ts`, which reads a render the same way). */
+export type Place =
   | {
       readonly at: "text";
       readonly parent: Element | null;
@@ -537,7 +620,7 @@ interface Ancestors {
 }
 
 /** Parse `text` as a `<body>`'s content, the way a browser with scripting on reads it. */
-function parseBody(text: string): DefaultTreeAdapterTypes.DocumentFragment {
+export function parseBody(text: string): DefaultTreeAdapterTypes.DocumentFragment {
   const body = defaultTreeAdapter.createElement("body", H.NS.HTML, []);
   return parseFragment(body, text, { sourceCodeLocationInfo: true, scriptingEnabled: true });
 }
@@ -548,7 +631,7 @@ function parseBody(text: string): DefaultTreeAdapterTypes.DocumentFragment {
  * stack of its own, never by recursion: a template nested thousands deep
  * is read, not a stack overflow.
  */
-function placesOf(root: Node, markers: MarkerSet): Map<number, Place[]> {
+export function placesOf(root: Node, markers: Pick<MarkerSet, "find">): Map<number, Place[]> {
   const out = new Map<number, Place[]>();
   const add = (s: string, place: Place) => {
     for (const i of markers.find(s)) {
@@ -613,12 +696,15 @@ function placesOf(root: Node, markers: MarkerSet): Map<number, Place[]> {
 }
 
 /** An attribute's name as written (`xlink:href` for an adjusted foreign one), lowercased. */
-function attributeName(a: Attribute): string {
+export function attributeName(a: Attribute): string {
   return (a.prefix ? `${a.prefix}:${a.name}` : a.name).toLowerCase();
 }
 
 /** Where an attribute's source location is, by the name it was written with. */
-function attributeLocation(element: Element, a: Attribute) {
+export function attributeLocation(
+  element: Element,
+  a: Attribute,
+): { readonly startOffset: number; readonly endOffset: number } | undefined {
   const attrs = element.sourceCodeLocation?.attrs;
   if (!attrs) return undefined;
   return attrs[attributeName(a)] ?? attrs[a.name] ?? attrs[a.name.toLowerCase()];
@@ -628,7 +714,7 @@ function attributeLocation(element: Element, a: Attribute) {
  * The value part of an attribute written at `[start, end)` of `text`:
  * `[valueStart, valueEnd)` without the quotes, and whether it is quoted.
  */
-function attributeValueSpan(
+export function attributeValueSpan(
   text: string,
   start: number,
   end: number,
@@ -687,6 +773,8 @@ function readValues(
   readonly endHolds: boolean;
   /** Per value tag (by index), its places for a core value. */
   readonly corePlaces: ReadonlyMap<number, readonly CorePlace[]>;
+  /** Per value tag (by index) the reading put in one place (each copy of it the same), that place (#1822). */
+  readonly expected: ReadonlyMap<number, ValuePlace>;
 } {
   let text = "";
   const segments: Segment[] = [];
@@ -776,9 +864,16 @@ function readValues(
   }
   const tableRanges = tableStructureRanges(root);
   const corePlaces = new Map<number, readonly CorePlace[]>();
+  const expected = new Map<number, ValuePlace>();
   for (const [i, tag] of tags.entries()) {
     if (tag.kind !== "value") continue;
     const found = places.get(i) ?? [];
+    // Where parse5 copied the marker (a formatting element it reopened), every copy is the same place.
+    const where = found.map((place) => valuePlaceOf(place, text));
+    const one = where[0];
+    if (one && where.every((w) => w !== null && JSON.stringify(w) === JSON.stringify(one))) {
+      expected.set(i, one);
+    }
     const near = around.get(i) ?? NOWHERE;
     const core = found
       .map((place) =>
@@ -840,6 +935,7 @@ function readValues(
     endsInContent: isPlainContent(places.get(end)),
     endHolds,
     corePlaces,
+    expected,
   };
 }
 
@@ -942,9 +1038,21 @@ function corePlaceOf(
       };
     }
     case "tag-name":
-      return { kind: "tag", inName: true, before, after };
+      return {
+        kind: "tag",
+        inName: true,
+        before,
+        after,
+        foreign: place.element.namespaceURI !== H.NS.HTML,
+      };
     case "attr-name":
-      return { kind: "tag", inName: false, before, after };
+      return {
+        kind: "tag",
+        inName: false,
+        before,
+        after,
+        foreign: place.element.namespaceURI !== H.NS.HTML,
+      };
     case "doctype":
       return null;
   }
@@ -1134,7 +1242,7 @@ function tagEndHolds(text: string, element: Element, ranges: ReadonlyMap<number,
  * HTML element content: one text place, not in raw text, SVG, MathML or a
  * `<select>` (and not a comment, an attribute or an unfinished tag).
  */
-function isPlainContent(found: readonly Place[] | undefined): boolean {
+export function isPlainContent(found: readonly Place[] | undefined): boolean {
   if (found?.length !== 1) return false;
   const place = found[0] as Place;
   if (place.at !== "text" || place.foreign || place.select) return false;
@@ -1221,7 +1329,7 @@ function couldBeReadingElement(pieces: readonly string[]): boolean {
  * nothing), and each one's own source is read by its tokens, so a tag the
  * tree dropped counts. A `<select>` without its end tag diverges at once.
  */
-function selectDivergence(root: Node, text: string): number {
+export function selectDivergence(root: Node, text: string): number {
   let first = Number.POSITIVE_INFINITY;
   const stack: Node[] = [root];
   for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
@@ -1280,6 +1388,69 @@ interface ReadingEnv {
   readonly markers: MarkerSet;
 }
 
+/**
+ * #1822 — how a text place reads, as {@link ValuePlace}'s `kind`: a
+ * `<script>` or `<style>` body (HTML or SVG), the text of an HTML text-only
+ * element, text inside SVG or MathML, inside a `<select>`, or element
+ * content. Shared by the reading and the render-time verification.
+ */
+export function textPlaceKind(place: Extract<Place, { readonly at: "text" }>): string {
+  const parent = place.parent;
+  const name = parent?.tagName.toLowerCase() ?? "";
+  if (name === "script" || name === "style") return `raw:${name}`;
+  if (parent?.namespaceURI === H.NS.HTML && TEXT_ONLY_ELEMENTS.has(name)) {
+    return `text-only:${name}`;
+  }
+  if (place.foreign)
+    return place.foreign.namespaceURI === H.NS.SVG ? "foreign:svg" : "foreign:math";
+  return place.select ? "select" : "content";
+}
+
+/**
+ * The context of a value in a text place: refused in a script or style
+ * body; markup only in element content. Markup inside SVG or MathML leaves
+ * it (`<p>` breaks out), so a richtext there is escaped like every other
+ * value; so it is inside a `<select>`, whose content browsers and parse5
+ * read differently, and in a text-only element.
+ */
+export function textContext(place: Extract<Place, { readonly at: "text" }>): PlaceholderContext {
+  const kind = textPlaceKind(place);
+  if (kind === "raw:script") return refusal("context-script");
+  if (kind === "raw:style") return refusal("context-style");
+  return kind === "content" ? CONTENT : PLAIN_TEXT;
+}
+
+/**
+ * #1822 — `place` as a {@link ValuePlace}, `text` being the parsed text
+ * (for an attribute's quoting); null for an attribute whose source the
+ * parse does not locate (a formatting element parse5 cloned).
+ */
+export function valuePlaceOf(place: Place, text: string): ValuePlace | null {
+  switch (place.at) {
+    case "text":
+      return { at: "text", kind: textPlaceKind(place) };
+    case "comment":
+      return { at: "comment" };
+    case "doctype":
+      return { at: "doctype" };
+    case "tag-name":
+    case "attr-name":
+      return { at: "name" };
+    case "attr-value": {
+      const loc = attributeLocation(place.element, place.attribute);
+      const span = loc ? attributeValueSpan(text, loc.startOffset, loc.endOffset) : null;
+      if (!span) return null;
+      return {
+        at: "attribute",
+        namespace: place.element.namespaceURI,
+        element: place.element.tagName.toLowerCase(),
+        attribute: attributeName(place.attribute),
+        quoted: span.quoted,
+      };
+    }
+  }
+}
+
 /** The context of a value tag at `place`. */
 function valueContext(place: Place, tag: MustacheSpan, env: ReadingEnv): PlaceholderContext {
   switch (place.at) {
@@ -1290,17 +1461,8 @@ function valueContext(place: Place, tag: MustacheSpan, env: ReadingEnv): Placeho
     case "tag-name":
     case "attr-name":
       return refusal("context-tag");
-    case "text": {
-      const parent = place.parent;
-      const name = parent?.tagName.toLowerCase() ?? "";
-      if (name === "script") return refusal("context-script");
-      if (name === "style") return refusal("context-style");
-      if (parent?.namespaceURI === H.NS.HTML && TEXT_ONLY_ELEMENTS.has(name)) return PLAIN_TEXT;
-      // Markup inside SVG or MathML leaves it (`<p>` breaks out), so a
-      // richtext there is escaped like every other value; so it is inside a
-      // `<select>`, whose content browsers and parse5 read differently.
-      return place.foreign || place.select ? PLAIN_TEXT : CONTENT;
-    }
+    case "text":
+      return textContext(place);
     case "attr-value": {
       const element = place.element;
       const name = attributeName(place.attribute);
@@ -1321,6 +1483,44 @@ function valueContext(place: Place, tag: MustacheSpan, env: ReadingEnv): Placeho
   }
 }
 
+/**
+ * #1822 — what a value in attribute `n` of `element` is held to, before its
+ * position in the value counts: refused, a form's target, a URL or a plain
+ * attribute. Shared by the reading ({@link attributeContext}) and the
+ * render-time verification, which works out a URL's position from the
+ * rendered value instead of the template.
+ */
+export type AttributeClass =
+  | { readonly kind: "refused"; readonly rule: string }
+  | { readonly kind: "form-target" }
+  | { readonly kind: "url" }
+  | { readonly kind: "attribute" };
+
+/** The {@link AttributeClass} of attribute `n` (as {@link attributeName} writes it) of `element`. */
+export function attributeClass(element: Element, n: string): AttributeClass {
+  const el = element.tagName.toLowerCase();
+  const ns = element.namespaceURI;
+  const refused = (rule: string): AttributeClass => ({ kind: "refused", rule });
+  if (n.startsWith("on")) return refused("context-event-handler");
+  if (n === "style") return refused("context-style-attribute");
+  if (n === "srcdoc") return refused("context-srcdoc");
+  // It decides how the content is read, like a tag name would.
+  if (readingAttribute(element, n)) return refused("context-tag");
+  if (ns === H.NS.HTML && el === "meta") return refused("context-meta");
+  if (ns === H.NS.HTML && el === "base") return refused("context-base");
+  if (ns === H.NS.SVG && SVG_ANIMATION.has(el) && SVG_ANIMATION_ATTRIBUTES.has(n)) {
+    return refused("context-svg-animation");
+  }
+  // #1817 — a form sends what the visitor typed: a plugin's value may name
+  // its target only as the whole attribute, held to the same-origin path
+  // rule (`formTargetProblem`). Text around it or a section in the value
+  // could make it a host or a scheme, which no check of the value can see.
+  if (n === "formaction" || (el === "form" && n === "action")) return { kind: "form-target" };
+  const target = loadsOrSends(ns, el, n);
+  if (target) return refused(target);
+  return URL_ATTRIBUTES.has(n) ? { kind: "url" } : { kind: "attribute" };
+}
+
 /** The context of `tag` inside the value of attribute `n` of `element`. */
 function attributeContext(
   element: Element,
@@ -1334,33 +1534,22 @@ function attributeContext(
     readonly end: number;
   },
 ): PlaceholderContext {
-  const el = element.tagName.toLowerCase();
-  const ns = element.namespaceURI;
-  if (n.startsWith("on")) return refusal("context-event-handler");
-  if (n === "style") return refusal("context-style-attribute");
-  if (n === "srcdoc") return refusal("context-srcdoc");
-  // It decides how the content is read, like a tag name would.
-  if (readingAttribute(element, n)) return refusal("context-tag");
-  if (ns === H.NS.HTML && el === "meta") return refusal("context-meta");
-  if (ns === H.NS.HTML && el === "base") return refusal("context-base");
-  if (ns === H.NS.SVG && SVG_ANIMATION.has(el) && SVG_ANIMATION_ATTRIBUTES.has(n)) {
-    return refusal("context-svg-animation");
+  const cls = attributeClass(element, n);
+  switch (cls.kind) {
+    case "refused":
+      return refusal(cls.rule);
+    case "attribute":
+      return { kind: "attribute", quoted };
+    case "form-target":
+      return tag.start === value.start && tag.end === value.end
+        ? { kind: "form-target", quoted }
+        : refusal("context-form-target");
+    case "url": {
+      const { position, afterSlash } = urlPosition(value.html, value.tags, n, value, tag);
+      if (position === "template-scheme") return refusal("context-url-scheme");
+      return { kind: "url", quoted, position, afterSlash };
+    }
   }
-  // #1817 — a form sends what the visitor typed: a plugin's value may name
-  // its target only as the whole attribute, held to the same-origin path
-  // rule (`formTargetProblem`). Text around it or a section in the value
-  // could make it a host or a scheme, which no check of the value can see.
-  if (n === "formaction" || (el === "form" && n === "action")) {
-    return tag.start === value.start && tag.end === value.end
-      ? { kind: "form-target", quoted }
-      : refusal("context-form-target");
-  }
-  const target = loadsOrSends(ns, el, n);
-  if (target) return refusal(target);
-  if (!URL_ATTRIBUTES.has(n)) return { kind: "attribute", quoted };
-  const { position, afterSlash } = urlPosition(value.html, value.tags, n, value, tag);
-  if (position === "template-scheme") return refusal("context-url-scheme");
-  return { kind: "url", quoted, position, afterSlash };
 }
 
 /**

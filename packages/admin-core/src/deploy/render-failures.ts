@@ -56,6 +56,7 @@ import {
   parsePluginValueRefused,
   parseSeoTitleVariableMarker,
   RECORD_TOO_LARGE_RULE,
+  RENDERED_RULE_PREFIX,
   renderFailureKind,
   renderFailureMarker,
   replacementMediaUrls,
@@ -389,6 +390,15 @@ export function placementRefusalRepair(
   const value = `the plugin "${plugin}"'s ${field} value`;
   if (rule === OPEN_MARKUP_RULE && leftOpen.length > 0) {
     return openMarkupRepair(value, mod, leftOpen);
+  }
+  // #1822 — the render put the value elsewhere than Caelo's reading of the
+  // markup did: a shape the reading gets wrong, never the plugin's data.
+  if (rule.startsWith(RENDERED_RULE_PREFIX)) {
+    const where = rule.slice(RENDERED_RULE_PREFIX.length);
+    return {
+      tool: "update_modules_many",
+      hint: `${mod} renders ${value} somewhere else than its markup reads (${where === "nested" ? "a nested module outside plain content" : where}), so Caelo leaves it raw. Markup that does this: a section or {{! }} tag inside a tag or a {{{…}}}, a repeated block that leaves an element open, a section over no field, an empty value before />. Rewrite it (update_modules_many) so each section wraps whole elements or attributes.`,
+    };
   }
   switch (rule) {
     case "context-conditional-markup":

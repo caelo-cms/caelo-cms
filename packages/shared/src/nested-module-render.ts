@@ -68,10 +68,12 @@ import { nestedModuleWithheldMarker } from "./render-failure-markers.js";
 import {
   caeloMissingComment,
   NESTED_PLACEMENT_RULE,
+  type NestedPartial,
   type NestedPlacement,
   renderTemplate,
   type TemplateField,
 } from "./template-engine.js";
+import { RENDERED_NESTED_RULE } from "./template-verification.js";
 
 const MAX_RECURSION_DEPTH = 8;
 
@@ -142,6 +144,26 @@ export interface NestedRenderResult {
   readonly missingSlots: readonly string[];
   /** The same markers as `missingSlots`, each with its field trail. */
   readonly failures: readonly NestedRenderFailure[];
+  /** #1822 — a plugin's value renders in the HTML, in the module or a nested one. */
+  readonly pluginValues: boolean;
+  /**
+   * #1822 — whether the rendered HTML ends in plain HTML content, as the
+   * render-time verification of its plugin values read it; unset when the
+   * render carried none (the static reading of its template stands then).
+   */
+  readonly endsInContent?: boolean;
+}
+
+/** One module's render inside the recursion: its HTML and what the verification learnt of it. */
+interface InnerRender {
+  readonly html: string;
+  readonly pluginValues: boolean;
+  readonly endsInContent?: boolean;
+}
+
+/** A render that is a failure comment: no plugin value in it. */
+function failed(html: string): InnerRender {
+  return { html, pluginValues: false };
 }
 
 /**
@@ -237,7 +259,7 @@ export function renderModuleWithContent(
   const touched = new Set<string>();
   const missing: string[] = [];
   const failures: NestedRenderFailure[] = [];
-  const html = renderInner(moduleId, contentInstanceId, {
+  const rendered = renderInner(moduleId, contentInstanceId, {
     ...(refusePluginValues !== undefined ? { refusePluginValues } : {}),
     ...(withheld ? { withheld } : {}),
     resolver,
@@ -252,38 +274,38 @@ export function renderModuleWithContent(
     listHolder: null,
     linkResolver,
   });
-  return { html, touchedModuleIds: touched, missingSlots: missing, failures };
+  return { ...rendered, touchedModuleIds: touched, missingSlots: missing, failures };
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-function renderInner(moduleId: string, contentInstanceId: string, ctx: RenderContext): string {
+function renderInner(moduleId: string, contentInstanceId: string, ctx: RenderContext): InnerRender {
   if (ctx.depth >= MAX_RECURSION_DEPTH) {
     fail(ctx, `depth-limit:${moduleId}/${contentInstanceId}`);
-    return comment(`depth-limit-${MAX_RECURSION_DEPTH}`);
+    return failed(comment(`depth-limit-${MAX_RECURSION_DEPTH}`));
   }
   const cycleKey = `${moduleId}:${contentInstanceId}`;
   if (ctx.path.has(cycleKey)) {
     fail(ctx, `cycle:${cycleKey}`);
-    return comment(`cycle ${cycleKey}`);
+    return failed(comment(`cycle ${cycleKey}`));
   }
 
   const mod = ctx.resolver.getModule(moduleId);
   if (!mod) {
     fail(ctx, `module-missing:${moduleId}`);
-    return comment(`module-missing ${moduleId}`);
+    return failed(comment(`module-missing ${moduleId}`));
   }
   const ci = ctx.resolver.getContentInstance(contentInstanceId);
   if (!ci || ci.deletedAt !== null) {
     fail(ctx, `content-instance-missing:${contentInstanceId}`);
-    return comment(`content-instance-missing ${contentInstanceId}`);
+    return failed(comment(`content-instance-missing ${contentInstanceId}`));
   }
   if (ci.moduleId !== moduleId) {
     fail(
       ctx,
       `content-instance-mismatch:${contentInstanceId} (for ${ci.moduleId}, expected ${moduleId})`,
     );
-    return comment(`content-instance-mismatch ${contentInstanceId}`);
+    return failed(comment(`content-instance-mismatch ${contentInstanceId}`));
   }
   ctx.touched.add(moduleId);
 
@@ -342,23 +364,30 @@ function substituteWithRecursion(
   fields: readonly TemplateField[],
   values: Readonly<Record<string, unknown>>,
   ctx: RenderContext,
-): string {
+): InnerRender {
   // Resolved lazily: the engine asks only for the refs the template
   // dispatches (a `{{>name}}` it reaches, a `{{#name}}` module-list
   // section). A declared field the HTML never references is not
   // rendered, so a stale ref in it cannot fail the build and its CSS/JS
   // stays off the page. Memoised: `{{>name}}` twice renders it once.
   const fieldByName = new Map(fields.map((f) => [f.name, f]));
-  const rendered = new Map<string, string | undefined>();
+  const rendered = new Map<string, NestedPartial | undefined>();
   const partials = (
     key: string,
     ref?: NestedRefValue,
     placement?: NestedPlacement,
-  ): string | undefined => {
+  ): NestedPartial | undefined => {
     // A nested module its parent puts outside plain element content
     // refuses its plugins' values: its own reading does not hold there.
-    const at: RenderContext =
-      placement === "outside" ? { ...ctx, refusePluginValues: NESTED_PLACEMENT_RULE } : ctx;
+    // #1822 — so does one the reading put in content that the parent's
+    // render-time verification found elsewhere.
+    const refusal =
+      placement === "outside"
+        ? NESTED_PLACEMENT_RULE
+        : placement === "rendered-outside"
+          ? RENDERED_NESTED_RULE
+          : undefined;
+    const at: RenderContext = refusal !== undefined ? { ...ctx, refusePluginValues: refusal } : ctx;
     const memo = `${placement ?? "content"}|${key}`;
     if (!rendered.has(memo)) rendered.set(memo, renderPartial(key, ref, fieldByName, values, at));
     return rendered.get(memo);
@@ -383,7 +412,11 @@ function substituteWithRecursion(
     if (isLinkFailureMarker(m) && ctx.missing.includes(m)) continue;
     fail(ctx, m);
   }
-  return result.html;
+  return {
+    html: result.html,
+    pluginValues: result.pluginValues,
+    ...(result.endsInContent !== undefined ? { endsInContent: result.endsInContent } : {}),
+  };
 }
 
 /**
@@ -399,7 +432,7 @@ function renderPartial(
   fieldByName: ReadonlyMap<string, TemplateField>,
   values: Readonly<Record<string, unknown>>,
   ctx: RenderContext,
-): string | undefined {
+): NestedPartial | undefined {
   const hit = nestedRefForPartial(key, ref, fieldByName, values);
   if (!hit) return undefined;
   const at = descend(ctx, hit.step);
@@ -417,17 +450,15 @@ function renderPartial(
       reason: withheld.reason,
     });
     fail(at, marker);
-    return comment(marker);
+    return failed(comment(marker));
   }
   // #1027 — a nested module's root carries its own id, exactly like a
   // page placement's (the composer tags those), so the live-edit overlay
   // and the quality checks attribute its markup to the nested module
   // instead of reading it as free HTML of the parent. A failure comment
   // has no element and stays as it is.
-  return tagModuleId(
-    renderInner(hit.ref.moduleId, hit.ref.contentInstanceId, at),
-    hit.ref.moduleId,
-  );
+  const inner = renderInner(hit.ref.moduleId, hit.ref.contentInstanceId, at);
+  return { html: tagModuleId(inner.html, hit.ref.moduleId), pluginValues: inner.pluginValues };
 }
 
 /**
@@ -582,7 +613,7 @@ export function renderPlacedModule(
   const touched = new Set<string>();
   const missing: string[] = [];
   const failures: NestedRenderFailure[] = [];
-  const html = substituteWithRecursion(placement.html, placement.fields, placement.values, {
+  const rendered = substituteWithRecursion(placement.html, placement.fields, placement.values, {
     ...(options.withheld ? { withheld: options.withheld } : {}),
     resolver,
     touched,
@@ -602,7 +633,7 @@ export function renderPlacedModule(
       ? { refusePluginValues: options.refusePluginValues }
       : {}),
   });
-  return { html, touchedModuleIds: touched, missingSlots: missing, failures };
+  return { ...rendered, touchedModuleIds: touched, missingSlots: missing, failures };
 }
 
 /**

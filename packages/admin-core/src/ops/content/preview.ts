@@ -55,7 +55,7 @@ import {
   uuidArray,
 } from "@caelo-cms/query-api";
 import {
-  anyEndsOutsideContent,
+  anyPartEndsOutsideContent,
   applyDocumentLanguage,
   buildMediaUrl,
   buildPageGraph,
@@ -96,6 +96,7 @@ import {
   pluginValueRefusedMarker,
   type RenderedPart,
   type Result,
+  readRenderedParts,
   renderModuleWithContent,
   renderSeoHead,
   resolveDocumentLanguage,
@@ -592,9 +593,10 @@ async function renderPreview(
       layoutHtml: pageRow.layout_html,
     });
     const open = refuseAll || frame.open;
-    const pageTemplates: string[] = [];
-    // #1818 — the same templates as parts, to name the one that ends outside content.
+    // #1818 — the templates the render used, as parts, to name the one that ends outside content.
     const pageParts: RenderedPart[] = [];
+    // #1822 — a page module's render carries plugin values.
+    let pagePluginValues = false;
     const known = withheldNested;
     const withheld = known ? (id: string) => known[id] : undefined;
     // Modules this render showed nested in a page module's field.
@@ -617,16 +619,23 @@ async function renderPreview(
         frame.refusalFor(m.block_name, false, open),
         withheld,
       );
+      if (result.pluginValues) pagePluginValues = true;
       for (const id of result.touchedModuleIds) {
         const used = resolver.getModule(id);
         if (used) {
-          pageTemplates.push(used.html);
+          const placed = id === m.module_id;
           pageParts.push({
             part: "module",
             html: used.html,
             moduleId: id,
             moduleSlug: used.slug,
-            nestedIn: id === m.module_id ? null : m.slug,
+            nestedIn: placed ? null : m.slug,
+            // #1822 — the placed module's render, and what the verification
+            // of its plugin values read of its end.
+            ...(placed ? { rendered: result.html } : {}),
+            ...(placed && result.endsInContent !== undefined
+              ? { renderedOpen: !result.endsInContent }
+              : {}),
           });
         }
         if (id !== m.module_id) nestedShown.add(id);
@@ -765,6 +774,9 @@ async function renderPreview(
       return renderBody(pagination, refuseAll);
     }
 
+    // #1822 — on a page that carries plugin values (or refuses them all),
+    // each page module's end is read from its render too.
+    const read = readRenderedParts(pageParts, open || pagePluginValues);
     const composed = composePageWithLayout({
       deferredModules,
       // Page-block modules already had their lists applied; LAYOUT modules
@@ -782,13 +794,22 @@ async function renderPreview(
       layoutBlocks,
       layoutSlug: pageRow.layout_slug,
       linkResolver,
-      refusePluginValues: open || anyEndsOutsideContent(pageTemplates),
+      refusePluginValues: open || anyPartEndsOutsideContent(read),
+      pluginValues: pagePluginValues,
     });
+    // #1822 — the layout's modules carry plugin values: the page does, so
+    // the page modules' renders are read too.
+    const pageRead =
+      composed.pluginValues && !(open || pagePluginValues)
+        ? readRenderedParts(pageParts, true)
+        : read;
     // A layout module, or a page module, ends outside content: render the
     // page modules again, refusing their plugin values too.
-    if (!open && composed.openMarkup) return renderBody(pagination, true);
+    if (!open && (composed.openMarkup || anyPartEndsOutsideContent(pageRead))) {
+      return renderBody(pagination, true);
+    }
     // The page modules first (the composer never reads those it got rendered), then its own.
-    const pageOpen = anyEndsOutsideContent(pageTemplates) ? partsLeftOpen(pageParts) : [];
+    const pageOpen = anyPartEndsOutsideContent(pageRead) ? partsLeftOpen(pageRead) : [];
     const markupLeftOpen = [...pageOpen, ...composed.markupLeftOpen]
       .filter(
         (p, k, all) => all.findIndex((q) => q.part === p.part && q.moduleId === p.moduleId) === k,

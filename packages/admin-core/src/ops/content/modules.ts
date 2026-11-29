@@ -59,6 +59,7 @@ import {
   type ModulePlacements,
   usageOfModules,
 } from "./module-placements.js";
+import { undeclaredSectionRefusal } from "./undeclared-sections.js";
 import { moduleWriteValueProblems } from "./value-structure.js";
 
 const moduleRowSchema = z.object({
@@ -385,6 +386,24 @@ export const createModuleOp = defineOperation({
     // #1433 — a path its field cannot answer is refused here, where it is
     // authored: it would render as literal `{{…}}` and stop the Stage.
     const createPathProblems = fieldPathProblems(candidateHtml, candidateFields);
+    // #1822 (C) — a section over no field, inside a tag.
+    const createUndeclared = undeclaredSectionRefusal(candidateHtml, candidateFields);
+    if (createUndeclared !== null) {
+      await recordAudit(tx, {
+        actorId: ctx.actorId,
+        requestId: ctx.requestId,
+        operation: "modules.create",
+        input,
+        succeeded: false,
+        resultSummary: "undeclared-section-in-markup",
+      });
+      return err({
+        kind: "HandlerError",
+        operation: "modules.create",
+        message: createUndeclared,
+        refusal: true,
+      });
+    }
     if (createPathProblems.length > 0) {
       await recordAudit(tx, {
         actorId: ctx.actorId,
@@ -716,10 +735,28 @@ export const updateModuleOp = defineOperation({
     // #1433 — see modules.create. Only a write that changes the HTML or the
     // fields answers for them: renaming a module is not the moment to refuse.
     if (input.html !== undefined || input.fields !== undefined) {
-      const pathProblems = fieldPathProblems(
-        extractedHtml ?? (branchBase ? branchBase.html : prev.html),
-        extractedFields ?? input.fields ?? prevFields,
-      );
+      const nextHtml = extractedHtml ?? (branchBase ? branchBase.html : prev.html);
+      const nextFields = extractedFields ?? input.fields ?? prevFields;
+      const pathProblems = fieldPathProblems(nextHtml, nextFields);
+      // #1822 (C) — a section over no field, inside a tag.
+      const undeclared = undeclaredSectionRefusal(nextHtml, nextFields);
+      if (undeclared !== null) {
+        await recordAudit(tx, {
+          actorId: ctx.actorId,
+          requestId: ctx.requestId,
+          operation: "modules.update",
+          input,
+          succeeded: false,
+          entityId: input.moduleId,
+          resultSummary: "undeclared-section-in-markup",
+        });
+        return err({
+          kind: "HandlerError",
+          operation: "modules.update",
+          message: undeclared,
+          refusal: true,
+        });
+      }
       if (pathProblems.length > 0) {
         await recordAudit(tx, {
           actorId: ctx.actorId,
