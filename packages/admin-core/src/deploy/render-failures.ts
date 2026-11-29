@@ -524,6 +524,9 @@ export function pluginValueRefusedHint(
       )
     );
   }
+  if (source === "list-resolve" && MARKUP_RULE_RE.test(rule)) {
+    return `The plugin "${plugin}" translated the list text ${field} with markup its source does not have (${rule}). ${listOverlayMarkupFix(plugin)}`;
+  }
   const where =
     source === "list-resolve"
       ? `the translated value at ${field} (its list-resolve overlay)`
@@ -541,6 +544,24 @@ export function pluginValueRefusedHint(
       ? "a form's target may only be a path of this site (/de/suche/), never another address. "
       : "richtext may hold only prose (p, a, strong, em, lists, h2-h6, blockquote, code, br, span; no on* or style), links only https, http, mailto, tel or a page, media only library images. ";
   return `The plugin "${plugin}" handed the page ${where} that Caelo refuses (${rule}): ${allowed}${fix}`;
+}
+
+/** The prose rules a translated rich text breaks with markup of its own (`richtextProblem`). */
+const MARKUP_RULE_RE = /^(element|attribute|end-tag)-|^richtext-/;
+
+/**
+ * #1819 — a list text's translation with markup its core source does not
+ * have. A translation that keeps the source's markup passes (the host's
+ * rule, `pluginOverlayValue`), so the translation is redone; markup of its
+ * own per language cannot come from an overlay, and the hint names the
+ * two ways that work.
+ */
+function listOverlayMarkupFix(plugin: string): string {
+  const again =
+    plugin === "international-site"
+      ? "translate_chrome for that language redoes it on the source's markup"
+      : "redo the plugin's translation on the source's markup";
+  return `A translation may change only its words: ${again}. Another graphic per language: a media library image, or a page property or module field (each language page holds its own). Tell the operator.`;
 }
 
 /** The fix for a part a plugin derives from the site's data: the shipped seo plugin reads the page, any other is its author's to fix. */
@@ -655,12 +676,18 @@ export function renderRepairOf(
       if (placement) return placement;
       const { source, rule } = parsePluginValueRefused(path);
       // #1761 — the one refusal the site's own settings repair, not the plugin.
+      const { plugin } = parsePluginValueRefused(path);
       const tool =
         source === PLUGIN_SITEMAP_ENTRIES_POINT && rule === "site-name-unset"
           ? "set_site_identity"
           : rule === RECORD_TOO_LARGE_RULE
             ? "update_pages_many"
-            : "get_plugin";
+            : // #1819 — a list text translated with markup of its own.
+              source === "list-resolve" &&
+                MARKUP_RULE_RE.test(rule) &&
+                plugin === "international-site"
+              ? "translate_chrome"
+              : "get_plugin";
       return { tool, hint: pluginValueRefusedHint(path, mod) };
     }
     case VALUE_BREAKS_MARKUP:

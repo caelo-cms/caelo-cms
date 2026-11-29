@@ -408,7 +408,13 @@ describe("#592 — menus and footer per language", () => {
     // #1729 (§4.5) — the host checks every value a variant hands the page;
     // a real translation (prose, and text keeping the source's `&amp;`)
     // renders byte for byte as the raw values did before that check.
-    expect(de.html).toContain(`<div class="note">DE:${NOTE}</div>`);
+    // #1819 — the rich text reached the translator as its texts only and
+    // was rebuilt on the source's markup: each text translated, the tags
+    // and the `&amp;` the source's.
+    expect(de.html).toContain(
+      '<div class="note"><p>DE:Free for <strong>DE:small</strong> DE:teams &amp; <em>DE:schools</em><br>DE:No card needed.</p></div>',
+    );
+    expect(aiPrompts.at(-1)).not.toContain("<strong>");
     expect(de.html).toContain("<small>DE:Terms &amp; conditions apply</small>");
     expect(de.missingSlots.filter((m) => m.startsWith("plugin-value-refused:"))).toEqual([]);
     // English keeps its own chrome.

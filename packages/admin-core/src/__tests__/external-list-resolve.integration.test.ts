@@ -88,7 +88,7 @@ const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
       const at = (item, field) => "list/" + list + "/item/" + item + "/" + field;
       Object.assign(values, {
         [at("${FIRST}", "name")]: "<img src=x onerror=alert(1)>",
-        [at("${FIRST}", "description")]: "<p>x</p><script>alert(1)</script>",
+        [at("${FIRST}", "description")]: "<p>x</p><p>y</p><script>alert(1)</script>",
         [at("${FIRST}", "landing_page")]: { href: "javascript:alert(1)" },
         [at("${SECOND}", "name")]: "Zweite",
         [at("${SECOND}", "description")]: "<p>Gut <em>so</em></p>",

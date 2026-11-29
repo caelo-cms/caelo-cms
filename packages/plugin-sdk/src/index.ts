@@ -133,6 +133,27 @@ export {
   parseValueAddress,
   validateFieldValue,
 } from "@caelo-cms/shared/lists-model";
+/**
+ * #1819 — a translation sees only the text of a rich text or an inline
+ * graphic (its segments) and rebuilds the value on its own markup, so no
+ * tag, attribute or SVG path goes through the model or can be broken by
+ * it. The list resolver holds a `list-resolve` overlay to the same rule:
+ * the core value's markup with other text passes as that value would.
+ */
+export type {
+  MarkupSegment,
+  SegmentedMarkup,
+  SegmentedPart,
+} from "@caelo-cms/shared/markup-segments";
+export {
+  carriesActiveMarkup,
+  onSourceMarkup,
+  rebuildMarkup,
+  segmentAnswerProblem,
+  segmentMarkup,
+  translationMarkupProblem,
+  translationOnSource,
+} from "@caelo-cms/shared/markup-segments";
 export * from "./admin-panels.js";
 export * from "./client-assets.js";
 export * from "./editor-toolbar.js";

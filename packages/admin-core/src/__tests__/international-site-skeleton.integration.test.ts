@@ -99,6 +99,7 @@ describe("#394 — international-site skeleton on the foundation", () => {
         "settings",
         "style_guides",
         "term_translations",
+        "translated_fields",
       ]);
       expect(meta.every((m) => m.relforcerowsecurity)).toBe(true);
     } finally {

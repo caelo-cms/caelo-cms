@@ -13,7 +13,6 @@
  *   list/<listId>/…          → `list:<listId>`         (a shared list)
  *   instance/<ciId>/…        → `instance:<ciId>`       (an instance's local lists)
  *   source/<name>/…          → `source:<name>`         (a plugin's texts, #1323)
- *   page/<pageId>/props/…    → the page                (page_prop_translations)
  *
  * and its status depends only on that target's source. So reconciling the
  * targets a batch changed, with their stored rows, gives exactly what the
@@ -26,18 +25,21 @@
  *   - a list → that list;
  *   - a content instance → that instance;
  *   - a page, its placements or its content → the instances placed on it
- *     (a new placement can make an instance show in another language) and
- *     its language-version properties (its own, or its group's when it is
- *     the source);
+ *     (a new placement can make an instance show in another language);
  *   - a module whose fields changed, or that was removed or restored →
  *     its instances (a local list field added or removed);
  *   - a page variant written → the same as its page;
  *   - plugin texts → every batch (another plugin's storage sends this
  *     plugin no changes; they are few).
- * A list type or page type changes the shape of every list or property of
- * that type, the site's languages are an input of every target, a removed
+ * A list type changes the shape of every list of that type, the site's
+ * languages are an input of every target, a removed
  * variant no longer names its page, and a truncate names nothing: those
  * take the whole reconcile, which is also the rebuild.
+ *
+ * Page properties of language versions are the pages' own fields since
+ * #1819 (./field-writes.ts); the rows `page_prop_translations` still holds
+ * from before are left alone here — no reconcile orphans or collects them
+ * before ./page-prop-move.ts has moved them into their pages.
  *
  * An instance shown in no other language keeps its rows (collectSources):
  * a removed placement names no instance, so only a removed instance, field
@@ -49,7 +51,7 @@
  * reconciling their targets first (an entry restored since keeps them).
  */
 
-import type { ListTypeDef, PageTypeDef } from "@caelo-cms/plugin-sdk";
+import type { ListTypeDef } from "@caelo-cms/plugin-sdk";
 import type { ChromeDeps } from "./chrome-ops.js";
 import type { PageVariantRow } from "./index.js";
 import {
@@ -65,9 +67,6 @@ import {
   loadPluginSources,
   localListSources,
   type ModuleInfo,
-  type PageInfo,
-  type PagePropTranslationRow,
-  pagePropSources,
   type TermTranslationRow,
   type ValueTranslationRow,
 } from "./list-translation-ops.js";
@@ -79,8 +78,6 @@ export type ReconcileScope =
   | {
       readonly lists: ReadonlySet<string>;
       readonly instances: ReadonlySet<string>;
-      /** Pages whose language-version properties to check (see the header). */
-      readonly pages: ReadonlySet<string>;
     };
 
 /** Settings key: the production build whose removals were last collected. */
@@ -104,7 +101,6 @@ interface ReconcileInput {
   readonly snapshot: ListSourceSnapshot;
   readonly values: readonly ValueTranslationRow[];
   readonly terms: readonly TermTranslationRow[];
-  readonly props: readonly PagePropTranslationRow[];
 }
 
 /**
@@ -164,50 +160,6 @@ async function loadInstances(
   return { instances, modules, pagesOfInstance };
 }
 
-/**
- * The language versions whose properties `scope` covers, with their
- * groups' source pages: for a page of the scope that is a language
- * version, itself; for one that is its group's source, every language
- * version of the group.
- */
-async function loadPropVariants(
-  deps: ChromeDeps,
-  scope: ReconcileScope,
-): Promise<{ targets: PageVariantRow[]; sourceByGroup: Map<string, string> }> {
-  const known = (v: PageVariantRow) => deps.locales.has(v.locale_code);
-  let rows: PageVariantRow[];
-  let named: (v: PageVariantRow) => boolean;
-  if (scope === "all") {
-    rows = ((await listAll(deps.q, "page_variants")) as unknown as PageVariantRow[]).filter(known);
-    named = () => true;
-  } else {
-    if (scope.pages.size === 0) return { targets: [], sourceByGroup: new Map() };
-    const own = (await listWhereAnyOf(deps.q, "page_variants", "page_id", [
-      ...scope.pages,
-    ])) as unknown as PageVariantRow[];
-    const groups = [...new Set(own.map((v) => v.group_id))];
-    rows = (
-      (await listWhereAnyOf(
-        deps.q,
-        "page_variants",
-        "group_id",
-        groups,
-      )) as unknown as PageVariantRow[]
-    ).filter(known);
-    const sourceGroups = new Set(
-      own.filter((v) => v.translation_status === "source").map((v) => v.group_id),
-    );
-    named = (v) => scope.pages.has(v.page_id) || sourceGroups.has(v.group_id);
-  }
-  const sourceByGroup = new Map(
-    rows.filter((v) => v.translation_status === "source").map((v) => [v.group_id, v.page_id]),
-  );
-  return {
-    targets: rows.filter((v) => v.translation_status !== "source" && named(v)),
-    sourceByGroup,
-  };
-}
-
 /** Load the source of `scope`'s targets and their stored rows. */
 async function loadReconcileInput(
   deps: ChromeDeps,
@@ -261,28 +213,6 @@ async function loadReconcileInput(
     nonDefault,
   });
 
-  // Page properties of language versions.
-  const { targets: propVariants, sourceByGroup } = await loadPropVariants(deps, scope);
-  const propPageIds = [
-    ...new Set([...propVariants.map((v) => v.page_id), ...sourceByGroup.values()]),
-  ];
-  const pageById = new Map<string, PageInfo>();
-  for (const part of chunked(propPageIds)) {
-    const r = await cms.call<{ pages: PageInfo[] }>("pages.list", { pageIds: part });
-    for (const p of r.pages) pageById.set(p.id, p);
-  }
-  const pageTypes =
-    propVariants.length === 0
-      ? []
-      : (await cms.call<{ pageTypes: PageTypeDef[] }>("page_types.list", {})).pageTypes;
-  const pageProps = pagePropSources({
-    variants: propVariants,
-    sourceByGroup,
-    pageById,
-    pageTypes,
-    nonDefault,
-  });
-
   // Plugin texts: every reconcile (see the header).
   const pluginSources = await loadPluginSources(cms, await anyPageId(deps));
 
@@ -290,7 +220,6 @@ async function loadReconcileInput(
     listTypes,
     lists,
     instances: sourceInstances,
-    pageProps,
     pluginSources,
   });
 
@@ -298,30 +227,23 @@ async function loadReconcileInput(
   await fillValueTargets(deps);
   let values: ValueTranslationRow[];
   let terms: TermTranslationRow[];
-  let props: PagePropTranslationRow[];
   if (all) {
-    [values, terms, props] = (await Promise.all([
+    [values, terms] = (await Promise.all([
       listAll(q, "list_value_translations"),
       listAll(q, "term_translations"),
-      listAll(q, "page_prop_translations"),
-    ])) as unknown as [ValueTranslationRow[], TermTranslationRow[], PagePropTranslationRow[]];
+    ])) as unknown as [ValueTranslationRow[], TermTranslationRow[]];
   } else {
     const valueTargets = [
       ...[...scope.lists].map((id) => `list:${id}`),
       ...[...scope.instances].map((id) => `instance:${id}`),
       ...pluginSources.map((s) => `source:${s.name}`),
     ];
-    [values, terms, props] = (await Promise.all([
+    [values, terms] = (await Promise.all([
       listWhereAnyOf(q, "list_value_translations", "target", valueTargets),
       listWhereAnyOf(q, "term_translations", "list_id", [...scope.lists]),
-      // A page of the scope that is no language version any more (removed,
-      // made the source) has rows to orphan too.
-      listWhereAnyOf(q, "page_prop_translations", "page_id", [
-        ...new Set([...scope.pages, ...propVariants.map((v) => v.page_id)]),
-      ]),
-    ])) as unknown as [ValueTranslationRow[], TermTranslationRow[], PagePropTranslationRow[]];
+    ])) as unknown as [ValueTranslationRow[], TermTranslationRow[]];
   }
-  return { snapshot, values, terms, props };
+  return { snapshot, values, terms };
 }
 
 /** Any page of the site: plugin texts are asked for "the site", by one of its pages. */
@@ -398,16 +320,6 @@ async function reconcileTargets(
       status: r.status,
       orphanedAt: iso(r.orphaned_at),
     })),
-    ...input.props.map((r) => ({
-      table: "page_prop_translations",
-      id: r.id,
-      locale: r.locale_code,
-      address: `page/${r.page_id}/props/${r.field}`,
-      hasValue: r.value !== null,
-      hash: r.source_hash,
-      status: r.status,
-      orphanedAt: iso(r.orphaned_at),
-    })),
   ];
   const rowById = new Map(rows.map((r) => [r.id, r]));
   const plan = reconcile(input.snapshot, locales, rows, new Date().toISOString());
@@ -450,13 +362,6 @@ async function reconcileTargets(
         { name: null, slug: null, ...missing },
         placeholder,
       );
-    } else if (u.store === "pageProp" && u.pageProp) {
-      await deps.q.upsert(
-        "page_prop_translations",
-        { locale_code: ins.locale, page_id: u.pageProp.pageId, field: u.pageProp.field },
-        { value: null, ...missing },
-        placeholder,
-      );
     }
   }
   return {
@@ -471,11 +376,7 @@ function isLive(liveAt: number | null, orphanedAt: string | null): boolean {
   return liveAt !== null && orphanedAt !== null && Date.parse(orphanedAt) < liveAt;
 }
 
-const TRANSLATION_TABLES = [
-  "list_value_translations",
-  "term_translations",
-  "page_prop_translations",
-];
+const TRANSLATION_TABLES = ["list_value_translations", "term_translations"];
 
 /**
  * Delete the orphaned rows whose removal a production build has made live:
@@ -512,10 +413,8 @@ async function collectLiveOrphans(
   if (candidates.length > 0) {
     const lists = new Set<string>();
     const instances = new Set<string>();
-    const pages = new Set<string>();
     for (const { table, row } of candidates) {
       if (table === "term_translations") lists.add(String(row.list_id));
-      else if (table === "page_prop_translations") pages.add(String(row.page_id));
       else {
         const [kind, id] = targetOfAddress(String(row.address)).split(":") as [string, string];
         if (kind === "list") lists.add(id);
@@ -523,7 +422,7 @@ async function collectLiveOrphans(
         // Plugin texts are part of every reconcile.
       }
     }
-    outcome = await reconcileTargets(deps, lastLiveAt, { lists, instances, pages });
+    outcome = await reconcileTargets(deps, lastLiveAt, { lists, instances });
     for (const { table, row } of candidates) {
       // Restored, or already collected by the reconcile: nothing left to do.
       if (outcome.touched.has(row.id)) continue;
@@ -557,7 +456,6 @@ export async function reconcileScopeOf(
 ): Promise<{ scope: ReconcileScope } | { whole: string }> {
   const lists = new Set<string>();
   const instances = new Set<string>();
-  const pages = new Set<string>();
   const placementPages = new Set<string>();
   const visibleModules = new Set<string>();
   // A variant write arrives as its row's change and its history
@@ -573,8 +471,7 @@ export async function reconcileScopeOf(
         lists.add(c.rowId);
         break;
       case "list_type":
-      case "page_type":
-        return { whole: `a ${c.kind} change reshapes every list or page of that type` };
+        return { whole: `a ${c.kind} change reshapes every list of that type` };
       case "content_instance":
         instances.add(c.rowId);
         break;
@@ -584,7 +481,6 @@ export async function reconcileScopeOf(
         if (touches(c, "fields") || touches(c, "deleted_at")) visibleModules.add(c.rowId);
         break;
       case "page":
-        pages.add(c.rowId);
         placementPages.add(c.rowId);
         break;
       case "page_layout":
@@ -611,10 +507,7 @@ export async function reconcileScopeOf(
   if (variants.length < variantIds.size) {
     return { whole: "a removed page variant no longer names its page" };
   }
-  for (const v of variants) {
-    pages.add(v.page_id);
-    placementPages.add(v.page_id);
-  }
+  for (const v of variants) placementPages.add(v.page_id);
   for (const part of chunked([...placementPages])) {
     const r = await cms.call<{ listInstances: { contentInstanceId: string }[] }>(
       "pages.list_shared_content",
@@ -628,5 +521,5 @@ export async function reconcileScopeOf(
     });
     for (const ci of r.instances) instances.add(ci.id);
   }
-  return { scope: { lists, instances, pages } };
+  return { scope: { lists, instances } };
 }

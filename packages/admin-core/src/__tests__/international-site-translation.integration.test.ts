@@ -24,7 +24,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { type ExecutionContext, ok } from "@caelo-cms/shared";
+import { type ExecutionContext, ok, segmentMarkup } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { adoptTemplateIntoHomePageType } from "./_template-page-type.js";
@@ -124,8 +124,18 @@ const scriptedProvider = {
 };
 
 /** One slot's translated fields in the contract's `[{field, value}]` shape. */
+/**
+ * One slot's translated fields in the contract's `[{field, value}]` shape.
+ * #1819 / #1821 review — a value with markup is answered by its texts
+ * (`body_html#t1`, …): the model never sees or returns markup, and the
+ * page keeps the source's.
+ */
 const fields = (values: Record<string, string>) =>
-  Object.entries(values).map(([field, value]) => ({ field, value }));
+  Object.entries(values).flatMap(([field, value]) =>
+    value.includes("<")
+      ? segmentMarkup(value).segments.map((s) => ({ field: `${field}#${s.id}`, value: s.text }))
+      : [{ field, value }],
+  );
 
 async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(ADMIN_URL);
@@ -345,7 +355,9 @@ describe("#397 — context-aware translation", () => {
     expect(prompt?.system).not.toContain("Zeppelin");
     expect(prompt?.user).toContain("Title: Pricing");
     expect(prompt?.user).toContain("Short title: Pricing");
-    expect(prompt?.user).toContain("<p>Hello <b>world</b></p>");
+    // #1819 — the field's texts, each where it sits; never its markup.
+    expect(prompt?.user).toContain("(text in p > b)\nbody_html#t2:\n```\nworld\n```");
+    expect(prompt?.user).not.toContain("<b>");
     // The source has no meta description, so the request neither asks
     // for one nor lets the model return one — the live failures were the
     // model answering an invented description, or "" for "none".
@@ -522,7 +534,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
       ],
     }));
     await op("translate_variant", { variantPageId: variant.pageId });
@@ -605,7 +620,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
       ],
     }));
     await op("translate_variant", { variantPageId: variant.pageId });
@@ -766,7 +784,12 @@ describe("#397 — context-aware translation", () => {
       aiScript.push(() => ({
         title: "Preise",
         shortTitle: "Preise",
-        slots: [{ slot: "s0", values: fields({ headline: "Hallo", body_html: "<p>Hallo</p>" }) }],
+        slots: [
+          {
+            slot: "s0",
+            values: fields({ headline: "Hallo", body_html: "<p>Hallo <b>Welt</b></p>" }),
+          },
+        ],
       }));
       await op("translate_variant", { variantPageId: v.pageId });
     }
@@ -1079,7 +1102,10 @@ describe("#397 — context-aware translation", () => {
       shortTitle: "Preise",
       metaDescription: meta,
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
       ],
     });
 
@@ -1216,7 +1242,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo Welt</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
       ],
     }));
     const translated = await asToolCall({ variantPageId: variant.pageId });
@@ -1285,7 +1314,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo Welt</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
         { slot: "s1", values: fields({ heading: "Jetzt testen", submit_label: "Demo anfragen" }) },
         { slot: "s2", values: [] },
         { slot: "s3", values: fields({ card_title: "Schnell eingerichtet" }) },
@@ -1412,7 +1444,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo Welt</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
         { slot: "s1", values: [] },
         { slot: "s2", values: fields({ tile_title: "Funktionen" }) },
         { slot: "s3", values: fields({ card_title: "Schnell eingerichtet" }) },
@@ -1515,7 +1550,10 @@ describe("#397 — context-aware translation", () => {
       title: "Preise",
       shortTitle: "Preise",
       slots: [
-        { slot: "s0", values: fields({ headline: "Willkommen", body_html: "<p>Hallo</p>" }) },
+        {
+          slot: "s0",
+          values: fields({ headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" }),
+        },
         { slot: "s1", values: fields({ question: "Warum?" }) },
       ],
     }));
@@ -1533,7 +1571,7 @@ describe("#397 — context-aware translation", () => {
     );
     expect(v.map((r) => r.values)).toEqual([
       { question: "Warum?" },
-      { headline: "Willkommen", body_html: "<p>Hallo</p>" },
+      { headline: "Willkommen", body_html: "<p>Hallo <b>Welt</b></p>" },
     ]);
   }, 60_000);
 });

@@ -82,7 +82,7 @@ function entry(id: string, values: Record<string, unknown>, children?: ListItem[
   return { id, node: "entry", values, ...(children ? { children } : {}) };
 }
 
-function snapshot(items: ListItem[], extra: { instance?: ListItem[]; props?: string } = {}) {
+function snapshot(items: ListItem[], extra: { instance?: ListItem[] } = {}) {
   return collectSources({
     listTypes: types,
     lists: [
@@ -106,18 +106,6 @@ function snapshot(items: ListItem[], extra: { instance?: ListItem[]; props?: str
           },
         ]
       : [],
-    pageProps:
-      extra.props !== undefined
-        ? [
-            {
-              pageId: PAGE,
-              label: "Preise",
-              locale: "de",
-              properties: [{ name: "subtitle", label: "Subtitle", type: "text" }],
-              source: { subtitle: extra.props },
-            },
-          ]
-        : [],
   });
 }
 
@@ -316,19 +304,43 @@ describe("terms, local lists and page properties", () => {
     expect(overlay(s, index({})).hidden).toContain(`instance/${CI}/links/item/${C}`);
   });
 
-  it("a page property is translated from the source page and never hides the page", () => {
-    const s = snapshot([], { props: "Fair plans" });
-    const u = s.units.find((x) => x.address === `page/${PAGE}/props/subtitle`);
-    expect(u?.text).toBe("Fair plans");
-    const o = overlay(s, index({}));
-    expect(Object.hasOwn(o.values, `page/${PAGE}/props/subtitle`)).toBe(false);
-    const done = overlay(
-      s,
-      index({
-        [`page/${PAGE}/props/subtitle`]: { value: "Faire Preise", hash: textHash("Fair plans") },
-      }),
-    );
-    expect(done.values[`page/${PAGE}/props/subtitle`]).toBe("Faire Preise");
+  it("#1819 — a rich text is a unit while it holds text; a graphic alone is the same in every language", () => {
+    const icons: ListTypeDef = {
+      slug: "icons",
+      name: "Icons",
+      purpose: "Feature icons",
+      role: "content",
+      root: { allow: ["icon"] },
+      nodes: {
+        icon: {
+          label: "Icon",
+          fields: [{ name: "svg", label: "Graphic", type: "richtext", required: true }],
+        },
+      },
+    };
+    const s = collectSources({
+      listTypes: new Map([["icons", icons]]),
+      lists: [
+        {
+          id: LIST,
+          slug: "icons",
+          name: "Icons",
+          type: "icons",
+          items: [
+            {
+              id: A,
+              node: "icon",
+              values: { svg: '<svg role="img" aria-label="Fast"><path d="M0 0h1"/></svg>' },
+            },
+            { id: B, node: "icon", values: { svg: '<svg><path d="M0 0h1"/></svg>' } },
+          ],
+        },
+      ],
+      instances: [],
+    });
+    expect(s.units.map((u) => u.address)).toEqual([`list/${LIST}/item/${A}/svg`]);
+    // No unit: nothing missing, nothing hidden — the stored graphic renders.
+    expect(overlay(s, index({})).hidden).toEqual([`list/${LIST}/item/${A}`]);
   });
 });
 

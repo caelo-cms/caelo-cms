@@ -7,13 +7,15 @@
  * to library images. A refused value fails with `plugin-value-refused`
  * (the spot stays raw and Publish live refuses), never a cleaned value and
  * never the stored, untranslated one. Values without an owner are core's
- * own and stay as they are.
+ * own and stay as they are. #1819: a richtext with the core value's markup
+ * and other text stands as that value would.
  */
 
 import { describe, expect, it } from "bun:test";
 import type { LinkPageVariant } from "../link-refs.js";
-import { renderTemplate } from "../template-engine.js";
-import { fixtureData, fixtureLinkIndex, ITEM, LIST, PAGE } from "./list-fixtures.test.js";
+import { renderTemplate, type TemplateField } from "../template-engine.js";
+import type { FieldDef } from "./fields.js";
+import { fixtureData, fixtureLinkIndex, ITEM, LIST, PAGE, PAGES } from "./list-fixtures.test.js";
 import type { ListTypeDef } from "./list-type.js";
 import type { PluginMediaFacts } from "./plugin-values.js";
 import type { ListRenderData, ListVariantOverlay } from "./render-data.js";
@@ -161,7 +163,7 @@ describe("list-resolve values (#1729, §4.5)", () => {
           pageVariants: variants,
           overlays: overlay(
             [
-              [at("caption"), "<p>x</p><script>alert(1)</script>"],
+              [at("caption"), "<p>x</p><p>y</p><script>alert(1)</script>"],
               [at("image"), `caelo:media/${REFERENCE}`],
             ],
             true,
@@ -222,5 +224,231 @@ describe("a plugin's translation of a site text (#1729, §4.5)", () => {
     const r = render('<a href="{{site_text.breadcrumb_label}}">x</a>', "javascript:alert(1)");
     expect(r.html).not.toContain("javascript:");
     expect(r.missingSlots).toContain(`plugin-value-refused:probe.list-resolve.${at}:url-scheme`);
+  });
+});
+
+describe("#1819 — a translated overlay on the core value's markup (§4.5)", () => {
+  const SHARED = "00000000-0000-4000-8000-0000000001a1";
+  const PIC = "00000000-0000-4000-9000-0000000001a2";
+  const at = `list/${SHARED}/item/${PIC}/caption`;
+  const DE =
+    '<svg role="img" aria-label="Grafik Umsatz" viewBox="0 0 10 10"><title>Umsatz</title><path d="M0 0h10"/></svg>';
+  const EN =
+    '<svg role="img" aria-label="Revenue chart" viewBox="0 0 10 10"><title>Revenue</title><path d="M0 0h10"/></svg>';
+  const PICS: TemplateField = {
+    name: "pics",
+    kind: "list",
+    listType: "gallery",
+    bind: "shared",
+    list: `caelo:list/${SHARED}`,
+  };
+  const render = (html: string, translated: string) => {
+    const data = withGallery(
+      fixtureData({
+        pageVariants: variants,
+        overlays: overlay([[at, translated]]),
+        lists: [
+          {
+            id: SHARED,
+            slug: "charts",
+            name: "Charts",
+            typeSlug: "gallery",
+            items: [{ id: PIC, node: "pic", values: { caption: DE } }],
+          },
+        ],
+      }),
+    );
+    return renderTemplate({
+      html,
+      fields: [PICS],
+      contentValues: {},
+      lists: createListRenderContext(data).forPage(PAGE.home, {
+        linkResolver: fixtureLinkIndex(variants).forPage(PAGE.home),
+      }),
+      linkResolver: fixtureLinkIndex(variants).forPage(PAGE.home),
+    });
+  };
+
+  it("a translation that changes only text renders as markup, like the source", () => {
+    const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", EN);
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).toContain(`">${EN}</li></ul>`);
+  });
+
+  it.each([
+    ["an added element", EN.replace("</svg>", '<a href="https://x.example">x</a></svg>')],
+    ["a changed path", EN.replace("M0 0h10", "M0 0h9")],
+    ["an added handler", EN.replace('role="img"', 'role="img" onload="alert(1)"')],
+    ["an added script", EN.replace("</svg>", "<script>alert(1)</script></svg>")],
+  ])(
+    "%s never reaches the page: the texts stand on the source's markup (#1821 review)",
+    (_what, value) => {
+      const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", value);
+      expect(r.missingSlots).toEqual([]);
+      expect(r.html).toContain(`">${EN}</li></ul>`);
+      expect(r.html).not.toMatch(/onload|<script|<a |M0 0h9/);
+    },
+  );
+
+  it("another number of texts is refused", () => {
+    const value = EN.replace("</svg>", "<text>More</text></svg>");
+    const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", value);
+    expect(r.missingSlots).toEqual([`plugin-value-refused:probe.list-resolve.${at}:element-svg`]);
+    expect(r.html).not.toContain("Revenue");
+  });
+
+  it("a source whose markup changed since the translation frames the old texts in its new markup", () => {
+    // A stale translation is redone by its plugin (its source text changed);
+    // until then it renders on the source as it is now, never refused for it.
+    const r = render(
+      "<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>",
+      EN.replace("M0 0h10", "M5 5h1"),
+    );
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).toContain('<path d="M0 0h10"/>');
+  });
+
+  it("the plugin's text is escaped again by the host, never its own bytes", () => {
+    const sneaky = EN.replace("<title>Revenue", "<title>Rev &lt;img src=x onerror=alert(1)&gt;");
+    const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", sneaky);
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).toContain("<title>Rev &lt;img src=x onerror=alert(1)></title>");
+    expect(r.html).not.toContain("<img");
+  });
+
+  it("in an attribute it is escaped, as every plugin richtext", () => {
+    const r = render('{{#pics}}<span title="{{caption}}"></span>{{/pics}}', EN);
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).not.toContain("<svg");
+    expect(r.html).toContain("&lt;svg");
+  });
+
+  it("a local list's richtext keeps the instance entry's markup the same way", () => {
+    const cap = `instance/${CI}/pics/item/${ITEM_ID}/caption`;
+    const ok = galleryEntry(
+      withGallery(fixtureData({ pageVariants: variants, overlays: overlay([[cap, EN]]) })),
+      { caption: DE },
+    );
+    expect(failed(ok.get("caption"))).toBeNull();
+    const bad = galleryEntry(
+      withGallery(
+        fixtureData({
+          pageVariants: variants,
+          overlays: overlay([[cap, EN.replace("</svg>", "<text>More</text></svg>")]]),
+        }),
+      ),
+      { caption: DE },
+    );
+    expect(failed(bad.get("caption"))).toBe(
+      `plugin-value-refused:probe.list-resolve.${cap}:element-svg`,
+    );
+  });
+
+  it("a page property's overlay keeps the page's own markup the same way", () => {
+    const pageVariants = new Map<string, LinkPageVariant>([
+      [PAGE.newsA, { variant: "de", group: null }],
+    ]);
+    const prop = `page/${PAGE.newsA}/props/grafik`;
+    const renderProp = (translated: string) => {
+      const data = fixtureData({
+        pageVariants,
+        overlays: overlay([[prop, translated]]),
+        pages: PAGES.map((p) =>
+          p.id === PAGE.newsA ? { ...p, properties: { ...p.properties, grafik: DE } } : p,
+        ),
+      });
+      const news = data.pageTypes.get("news");
+      if (!news) throw new Error("the fixture has no news page type");
+      (news.def.properties as FieldDef[]).push({
+        name: "grafik",
+        label: "Grafik",
+        type: "richtext",
+      });
+      return renderTemplate({
+        html: "<figure>{{page.props.grafik}}</figure>",
+        fields: [],
+        contentValues: {},
+        lists: createListRenderContext(data).forPage(PAGE.newsA, {
+          linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+        }),
+        linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+      });
+    };
+    expect(renderProp(EN)).toMatchObject({ html: `<figure>${EN}</figure>`, missingSlots: [] });
+    expect(renderProp(EN.replace("</svg>", "<text>1</text></svg>")).missingSlots).toEqual([
+      `plugin-value-refused:probe.list-resolve.${prop}:element-svg`,
+    ]);
+  });
+
+  describe("#1821 review — no plugin text inside code, and the core value's own checks", () => {
+    const renderCore = (core: string, translated: string) => {
+      const data = withGallery(
+        fixtureData({
+          pageVariants: variants,
+          overlays: overlay([[at, translated]]),
+          lists: [
+            {
+              id: SHARED,
+              slug: "charts",
+              name: "Charts",
+              typeSlug: "gallery",
+              items: [{ id: PIC, node: "pic", values: { caption: core } }],
+            },
+          ],
+        }),
+      );
+      return renderTemplate({
+        html: "<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>",
+        fields: [PICS],
+        contentValues: {},
+        lists: createListRenderContext(data).forPage(PAGE.home, {
+          linkResolver: fixtureLinkIndex(variants).forPage(PAGE.home),
+        }),
+        linkResolver: fixtureLinkIndex(variants).forPage(PAGE.home),
+      });
+    };
+
+    it.each([
+      [
+        "an SVG left open before a script",
+        "<svg><text>Label</svg><script>var x = 1; /* <b> */ y = 2;</script>",
+        "<svg><text>Etikett</svg><script>var x = 1; /* <b> */ window.__pwned = 1; //</script>",
+      ],
+      [
+        "a </p> breakout inside SVG text",
+        "<svg><text>A</p><script>/*<b>*/ go();</script></text></svg>",
+        "<svg><text>B</p><script>/*<b>*/ window.__pwned = 2;</script></text></svg>",
+      ],
+      [
+        "an ignored </foreignObject> over an open div",
+        "<svg><foreignObject><div></foreignObject><script>/*<b>*/ go();</script></div></svg>",
+        "<svg><foreignObject><div></foreignObject><script>/*<b>*/ window.__pwned = 3;</script></div></svg>",
+      ],
+      [
+        "an ignored </title> over an open p",
+        "<svg><title><p></title><script>/*<b>*/ go();</script></svg>",
+        "<svg><title><p></title><script>/*<b>*/ window.__pwned = 4;</script></svg>",
+      ],
+    ])("%s: the plugin's text never lands in the script", (_what, core, translated) => {
+      const r = renderCore(core, translated);
+      expect(r.html).not.toContain("__pwned");
+      expect(r.missingSlots).toEqual([`plugin-value-refused:probe.list-resolve.${at}:element-svg`]);
+    });
+
+    it("a CDATA section inside SVG text is no place for a translation", () => {
+      const r = renderCore(
+        "<svg><text><![CDATA[a>b]]></text></svg>",
+        "<svg><text><![CDATA[a>c]]></text></svg>",
+      );
+      expect(r.html).not.toContain("a>c");
+    });
+
+    it("a core value that breaks the markup around it is flagged in every language (#1748)", () => {
+      const r = renderCore(
+        "<svg><text>Hi</text></svg><b>open",
+        "<svg><text>Hallo</text></svg><b>offen",
+      );
+      expect(r.missingSlots.some((m) => m.startsWith("value-breaks-markup:"))).toBe(true);
+    });
   });
 });

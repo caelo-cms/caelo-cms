@@ -464,6 +464,15 @@ export interface PluginValueOrigin {
   readonly address: string;
   /** The field type it was checked as (`text`, `richtext`, `link`, `media`, …). */
   readonly type: string;
+  /**
+   * #1819 — `"source"`: the host rebuilt this richtext on the markup of the
+   * core value stored at the same address, with only the plugin's text in
+   * it (`onSourceMarkup`, `markup-segments.ts`), so it is markup as core
+   * wrote it. Set only by the host: a plugin's overlay richtext is
+   * type-checked as a string before the host wraps it, so no plugin can
+   * hand over an origin.
+   */
+  readonly markup?: "source";
 }
 
 /**
@@ -582,6 +591,10 @@ export function contextualPluginValue(
       if (origin.type !== "richtext" || !context.markup) {
         return { ok: true, html: escapePluginText(value) };
       }
+      // #1819 — the core value's own markup with the plugin's text in it:
+      // it stands as markup as the core value would. Only element content
+      // takes it as markup; every other place escapes it, as any richtext.
+      if (origin.markup === "source") return { ok: true, html: value };
       // Markup where it lands: held to the prose rules here too, whichever
       // path brought it (the plugin host checked it already; this check
       // must not depend on that).

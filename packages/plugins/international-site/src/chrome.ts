@@ -28,6 +28,7 @@
 
 import { type ListTypeDef, z } from "@caelo-cms/plugin-sdk";
 import { isTranslatableField } from "./list-translation.js";
+import { offeredStringLines, SEGMENTS_RULE } from "./segment-strings.js";
 import { stableJson } from "./stable-json.js";
 
 /** A field as the chrome helpers need it. */
@@ -76,6 +77,13 @@ export interface TranslatableString {
   /** `field`, or `field[<entry id>].<key>` for a local list entry's text. */
   readonly path: string;
   readonly text: string;
+  /**
+   * #1819 — a rich text: offered to the translator by its segments
+   * (./segment-strings.ts), rebuilt on its own markup.
+   */
+  readonly richtext?: boolean;
+  /** #1819 — an offered segment: the element or attribute it sits in. */
+  readonly context?: string;
 }
 
 interface ListEntryLike {
@@ -114,7 +122,7 @@ export function translatableStrings(
   for (const f of fields) {
     const v = values[f.name];
     if (TEXT_KINDS.has(f.kind) && typeof v === "string" && v.trim().length > 0) {
-      out.push({ path: f.name, text: v });
+      out.push({ path: f.name, text: v, richtext: f.kind === "richtext" });
     } else if (f.kind === "list" && lists.includeLists && (f.bind ?? "local") === "local") {
       if (!Array.isArray(v)) continue;
       const type = f.listType ? lists.listTypes.get(f.listType) : undefined;
@@ -128,7 +136,11 @@ export function translatableStrings(
         for (const nf of node?.fields ?? []) {
           const text = entry.values?.[nf.name];
           if (isTranslatableField(nf) && typeof text === "string" && text.trim().length > 0) {
-            out.push({ path: `${f.name}[${entry.id}].${nf.name}`, text });
+            out.push({
+              path: `${f.name}[${entry.id}].${nf.name}`,
+              text,
+              richtext: nf.type === "richtext",
+            });
           }
         }
       });
@@ -287,7 +299,7 @@ export function buildChromeTranslationPrompt(input: {
     `Source locale: ${input.sourceLocale}.`,
     `Target locale: ${input.targetLocale} (${input.targetLocaleDisplayName}).`,
     "",
-    "Translate every string listed below. Menu labels stay short (navigation labels, not sentences); keep the same term for the same thing across targets. Preserve HTML tags and attributes inside a string verbatim.",
+    `Translate every string listed below. Menu labels stay short (navigation labels, not sentences); keep the same term for the same thing across targets. ${SEGMENTS_RULE}`,
     ...(input.targets.some((t) => t.faithful)
       ? [
           "Targets marked (exact meaning) state what a site feature does, and a visitor may decide on them, for example a consent choice. Translate them faithfully: the same purpose and the same scope in the target language's usual wording. Do not soften, shorten, extend or market them, and do not leave one empty.",
@@ -311,7 +323,7 @@ export function buildChromeTranslationPrompt(input: {
     ...input.targets.map((t) =>
       [
         `### Target ${t.id} (${t.label})${t.faithful ? " (exact meaning)" : ""}`,
-        ...t.strings.map((s) => `${s.path}:\n\`\`\`\n${s.text}\n\`\`\``),
+        ...t.strings.map((s) => offeredStringLines(s)),
       ].join("\n"),
     ),
   ].join("\n\n");

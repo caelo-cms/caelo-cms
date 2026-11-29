@@ -268,6 +268,7 @@ class SectionRenderer {
     origin: PluginValueOrigin,
     value: string,
     source: string,
+    field?: string,
   ): string {
     this.pluginTag = true;
     const context = this.env.refusePluginValues
@@ -279,6 +280,13 @@ class SectionRenderer {
         source,
         pluginValueRefusedMarker(origin.plugin, origin.point, origin.address, result.rule),
       );
+    }
+    // #1819 / #1821 review — a value the host rebuilt on the core value's
+    // own markup stands as that core value would, so it meets the same
+    // structure check (#1748): a core value that breaks the markup around
+    // it is flagged in every language, not only in its own.
+    if (origin.markup === "source" && result.html === value) {
+      this.coreValue(start, value, field ?? origin.address);
     }
     return result.html.length === 0 ? "" : this.env.mkSentinel(result.html);
   }
@@ -594,7 +602,9 @@ class SectionRenderer {
     const name = t.name;
     switch (v.kind) {
       case "text":
-        if (v.plugin) return this.pluginText(t.start, v.plugin, v.text, source);
+        if (v.plugin) {
+          return this.pluginText(t.start, v.plugin, v.text, source, this.coreFieldName(t, st));
+        }
         this.coreValue(t.start, v.text, this.coreFieldName(t, st));
         return v.text.length === 0 ? "" : this.env.mkSentinel(v.text);
       case "bool":
@@ -602,7 +612,9 @@ class SectionRenderer {
         return String(v.value);
       case "record":
         if (v.text === null) return this.raw(source, this.unrenderable(name, st, v));
-        if (v.plugin) return this.pluginText(t.start, v.plugin, v.text, source);
+        if (v.plugin) {
+          return this.pluginText(t.start, v.plugin, v.text, source, this.coreFieldName(t, st));
+        }
         this.coreValue(t.start, v.text, this.coreFieldName(t, st));
         return v.text.length === 0 ? "" : this.env.mkSentinel(v.text);
       case "failed":
