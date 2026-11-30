@@ -170,6 +170,9 @@ function adminTarget(install: InstallRecord): GoogleAdminTarget | null {
  * project's install.json alone: for commands run from any terminal signed in
  * to gcloud, without this machine's `~/.caelo-<id>/` (#1827).
  *
+ * `readProjectInstall` refuses a record that names another project, so the
+ * target is always in the project that was asked for.
+ *
  * @throws when install.json cannot be read, with what to do about it
  */
 export function readProjectAdmin(

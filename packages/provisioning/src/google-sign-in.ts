@@ -31,6 +31,7 @@ import {
   callAdminInternal,
   type GoogleAdminTarget,
 } from "./admin-internal.js";
+import { lbCertProbe } from "./cert-wait.js";
 import { activeAccount, gcloud as defaultGcloud } from "./gcloud.js";
 import type { InstallMetadata } from "./install-state.js";
 import { resolveGoogleOrgDomain } from "./remote-mcp.js";
@@ -180,16 +181,46 @@ export function googleSignInTarget(
   }
 }
 
-function call<T>(
+/**
+ * Why a request must not go to the admin `target` names, or null when it
+ * may. Every request here carries the install's internal token, and two of
+ * them the client secret, so the host has to be one this project serves.
+ *
+ * On `gcp` the admin answers on `admin.<domain>`, and the domain comes from
+ * install.json, which a run with `--project` reads from the project's bucket
+ * (the update job can write there). The request goes out only when a
+ * managed certificate of this project's own load balancer is active for that
+ * host: a file cannot point it at a host the project does not serve. On
+ * `gcp-firebase` the address is read from the admin's Cloud Run service
+ * itself (admin-internal-google.ts), so there is nothing to compare.
+ */
+export async function adminHostProblem(
+  target: AdminInternalTarget,
+  deps: AdminInternalDeps,
+): Promise<string | null> {
+  if (target.provider !== "gcp") return null;
+  const hostname = `admin.${target.domain}`;
+  const probe = await lbCertProbe(deps.run ?? defaultGcloud, {
+    projectId: target.projectId,
+    hostname,
+  });
+  if (probe.state === "ready") return null;
+  return `${hostname} is not a host the load balancer of ${target.projectId} holds an active certificate for (${probe.state === "error" ? probe.error : probe.detail}). The request would carry the install's internal token and the client secret, so it was not sent. Check the domain recorded for this install (install.json) and that the admin's certificate is active (\`gcloud compute ssl-certificates list --global --project=${target.projectId}\`).`;
+}
+
+async function call<T>(
   target: AdminInternalTarget,
   body: Record<string, unknown>,
   deps: AdminInternalDeps,
 ): Promise<AdminInternalResult<T>> {
-  return callAdminInternal<T>(
+  const problem = await adminHostProblem(target, deps);
+  if (problem) return { ok: false, error: problem };
+  const r = await callAdminInternal<T>(
     target,
     { endpoint: ENDPOINT, scope: GOOGLE_SIGN_IN_SCOPE, body, introducedBy: INTRODUCED_BY },
     deps,
-  ).then((r) => (r.ok ? { ok: true, value: r.value.answer } : r));
+  );
+  return r.ok ? { ok: true, value: r.value.answer } : r;
 }
 
 /** Where Google sign-in stands on the install. Changes nothing. */
@@ -470,6 +501,10 @@ export interface OwnerSignInDeps extends AdminInternalDeps {
  *
  * @param args.prompts - the operator's terminal; null on a run that must
  *   not ask (non-interactive, or output that goes to a log)
+ * Never throws: the step is advice at the end of a finished install, and a
+ * network error here must not keep the installer from showing the setup
+ * link and the DNS records. What went wrong is in the lines it returns.
+ *
  * @returns lines for the summary under the setup link; empty when the Owner
  *   can sign in as things are
  */
@@ -480,6 +515,24 @@ export async function ownerSignInStep(
     readonly prompts: SignInPrompts | null;
   },
   deps: OwnerSignInDeps = {},
+): Promise<string[]> {
+  try {
+    return await ownerSignIn(args, deps);
+  } catch (e) {
+    return [
+      `Could not check whether ${args.ownerEmail} can sign in to the admin: ${e instanceof Error ? e.message : String(e)}`,
+      `If Google answers "You don't have access", run: ${selfCommand("google-sign-in", "--project", args.target.projectId)}`,
+    ];
+  }
+}
+
+async function ownerSignIn(
+  args: {
+    readonly target: GoogleAdminTarget;
+    readonly ownerEmail: string;
+    readonly prompts: SignInPrompts | null;
+  },
+  deps: OwnerSignInDeps,
 ): Promise<string[]> {
   const { target, ownerEmail, prompts } = args;
   const readOrg =

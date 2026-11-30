@@ -34,7 +34,9 @@
  *      and leaves any other client alone: one set in Google directly is how
  *      an Owner outside the project's organisation reaches the admin, and
  *      clearing it every hour locked them out of the page that would set it
- *      up. The run reports that client, and the page offers to take it over;
+ *      up. The run reports that client, and the page offers to take it over.
+ *      Once IAP no longer holds the removed client, the job drops the record
+ *      of that removal (`operator_oauth.removal_applied`, its second write);
  *   4. #970 — records a report of the run (`users.record_operator_access_run`:
  *      which members Google refused, how many other errors, any sign-in
  *      client problem) so /settings/users can name the refused users;
@@ -43,9 +45,9 @@
  *      in Cloud Run. A run whose only problem is refused members exits 0
  *      ("done with warnings", run-report.ts).
  *
- * Writing the report is the one write the job's database role may make
- * (migration 0341: INSERT on `operator_access_sync_runs` and its audit
- * rows, nothing else).
+ * The job's database role may make two writes: the report (migration 0341:
+ * INSERT on `operator_access_sync_runs` and its audit rows) and dropping an
+ * applied removal (migration 0960: DELETE on `operator_oauth_removed_client`).
  *
  *
  * Its whole input is the database and the env the provisioner set on the
@@ -56,7 +58,10 @@
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { cloudSqlIamDatabaseUrls, iapRedirectUri } from "@caelo-cms/shared";
 import { SYSTEM_ACTOR_ID } from "../../audit.js";
-import { operatorOAuthClientForSyncOp } from "../../ops/security/operator_oauth.js";
+import {
+  operatorOAuthClientForSyncOp,
+  operatorOAuthRemovalAppliedOp,
+} from "../../ops/security/operator_oauth.js";
 import { operatorAccessMembersOp, recordOperatorAccessRunOp } from "../../ops/user_access.js";
 import {
   oauthClientConsoleUrl,
@@ -151,16 +156,23 @@ export interface LogEntry {
   readonly [field: string]: unknown;
 }
 
+/** A client the Owner removed in Caelo and the job has yet to take out of IAP. */
+export interface RemovedOAuthClient {
+  readonly clientId: string;
+  /** When it was removed, as the database wrote it: names this removal exactly. */
+  readonly removedAt: string;
+}
+
 /**
  * What Caelo's database says about the Google sign-in client
  * (`operator_oauth.client_for_sync`): the one configured, or the one the
- * Owner last removed. Never both.
+ * Owner removed. Never both.
  */
 export interface OAuthClientIntent {
   /** The configured client's ID, null when none is set. */
   readonly clientId: string | null;
-  /** The client removed under Settings → Google sign-in, null when none was. */
-  readonly removedClientId: string | null;
+  /** The client removed under Settings → Google sign-in, null when none is on record. */
+  readonly removed: RemovedOAuthClient | null;
 }
 
 export interface SyncDeps {
@@ -168,6 +180,11 @@ export interface SyncDeps {
   readonly readEmails: () => Promise<string[]>;
   /** #914 — the Google sign-in client Caelo has configured, or removed. */
   readonly readOAuthClient: () => Promise<OAuthClientIntent>;
+  /**
+   * #1827 — IAP no longer holds the removed client: drop the record of that
+   * removal (`operator_oauth.removal_applied`).
+   */
+  readonly removalApplied: (removed: RemovedOAuthClient) => Promise<void>;
   /** #914 — the sign-in client as stored in Secret Manager (read only when an ID is set). */
   readonly readOAuthClientFile: () => Promise<OAuthClientFile>;
   /** #967 — Google's public OAuth endpoints, to check IAP's redirect URI before applying a client. */
@@ -363,12 +380,27 @@ export async function runSync(config: SyncJobConfig, deps: SyncDeps): Promise<Sy
           deps,
           iapResourceUrl,
           RESOURCE_OAUTH_SETTINGS,
-          oauth.intent.removedClientId,
+          oauth.intent.removed?.clientId ?? null,
         );
   // Each undefined step logged its own ERROR (a failed `apply` counted itself).
   if (!oauthSettings) errorCount += 1;
   if (oauthSettings && !resourceOAuthOverride) errorCount += 1;
   if (oauth && !oauth.intent.clientId) {
+    const { removed } = oauth.intent;
+    // Both levels are free of the removed client: the removal is done, and
+    // its record goes. Kept while a level could not be read or updated, so
+    // the next run tries again.
+    if (removed && resourceOAuthOverride) {
+      try {
+        await deps.removalApplied(removed);
+      } catch (e) {
+        errorCount += 1;
+        deps.log({
+          severity: "ERROR",
+          message: `took ${removed.clientId} out of Google IAP but could not drop the record of its removal: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
     // The resource's own client wins over the project's in IAP's hierarchy,
     // so that is the one people sign in with when both are set.
     const unmanaged = resourceOAuthOverride?.after.clientId ?? oauth.settings.after.clientId;
@@ -378,6 +410,20 @@ export async function runSync(config: SyncJobConfig, deps: SyncDeps): Promise<Sy
         severity: "WARNING",
         message: `Google IAP signs people in with the OAuth client ${unmanaged}, which was set in Google directly and is not set up in Caelo. Left as it is. Next step: enter this client under Settings → Google sign-in, or run \`cms-provision google-sign-in\`, so Caelo keeps it in place and remote MCP can use it.`,
         clientId: unmanaged,
+      });
+    }
+    // Clients IAP accepts tokens of without Caelo having set them stay too,
+    // and are named: until now the job removed them every hour.
+    const programmatic = new Set([
+      ...oauth.settings.after.programmaticClients,
+      ...(resourceOAuthOverride?.after.programmaticClients ?? []),
+    ]);
+    for (const id of programmatic) {
+      if (id === unmanaged) continue;
+      deps.log({
+        severity: "WARNING",
+        message: `Google IAP accepts tokens of the OAuth client ${id} (programmatic access), which was set in Google directly and is not set up in Caelo. Left as it is; remove it in Google's IAP settings if nothing of yours uses it.`,
+        clientId: id,
       });
     }
   }
@@ -437,7 +483,7 @@ async function syncOAuthSettings(
       deps,
       projectSettingsUrl,
       what,
-      intent.removedClientId,
+      intent.removed?.clientId ?? null,
     );
     return settings ? { settings, intent } : undefined;
   }
@@ -677,6 +723,7 @@ async function main(): Promise<void> {
   const registry = new OperationRegistry();
   registry.register(operatorAccessMembersOp);
   registry.register(operatorOAuthClientForSyncOp);
+  registry.register(operatorOAuthRemovalAppliedOp);
   registry.register(recordOperatorAccessRunOp);
   /** One connection for the reads and the run report, opened on first use. */
   const call = async (op: string, input: unknown): Promise<unknown> => {
@@ -708,12 +755,16 @@ async function main(): Promise<void> {
     ((await read("users.operator_access_members")) as { emails: string[] }).emails;
   const readOAuthClient = async () =>
     (await read("operator_oauth.client_for_sync")) as OAuthClientIntent;
+  const removalApplied = async (removed: RemovedOAuthClient) => {
+    await call("operator_oauth.removal_applied", removed);
+  };
   const readOAuthClientFile = () => readOAuthClientSecret(google, config.oauthClientSecret);
   try {
     const report = await runSync(config, {
       google,
       readEmails,
       readOAuthClient,
+      removalApplied,
       readOAuthClientFile,
       oauthProbe: { fetch },
       log,

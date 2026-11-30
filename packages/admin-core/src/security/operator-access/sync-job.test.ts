@@ -82,7 +82,11 @@ function fakeGoogle(
 }
 
 /** Caelo has no Google sign-in client configured and removed none. */
-const NO_CLIENT = async () => ({ clientId: null, removedClientId: null });
+const NO_CLIENT = async () => ({ clientId: null, removed: null });
+/** With no removal on record there is none to report as applied. */
+const NO_REMOVAL = async () => {
+  throw new Error("no removal was on record");
+};
 
 function collect() {
   const logs: LogEntry[] = [];
@@ -117,6 +121,7 @@ describe("runSync", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com"],
       log,
@@ -154,6 +159,7 @@ describe("runSync", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com", "Nobody@x.com"],
       log,
@@ -194,6 +200,7 @@ describe("runSync", () => {
         google: deps,
         oauthProbe: OAUTH_OK,
         readOAuthClient: NO_CLIENT,
+        removalApplied: NO_REMOVAL,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -217,6 +224,7 @@ describe("runSync", () => {
         google: deps,
         oauthProbe: OAUTH_OK,
         readOAuthClient: NO_CLIENT,
+        removalApplied: NO_REMOVAL,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -241,6 +249,7 @@ describe("runSync", () => {
         google: deps,
         oauthProbe: OAUTH_OK,
         readOAuthClient: NO_CLIENT,
+        removalApplied: NO_REMOVAL,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -261,6 +270,7 @@ describe("runSync", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => [],
       log,
@@ -278,6 +288,7 @@ describe("runSync", () => {
         google: deps,
         oauthProbe: OAUTH_OK,
         readOAuthClient: NO_CLIENT,
+        removalApplied: NO_REMOVAL,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => ["not an email", "*@x.com"],
         log,
@@ -298,6 +309,7 @@ describe("runSync", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com"],
       log,
@@ -319,6 +331,7 @@ describe("runSync", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => {
         throw new Error("permission denied for table users");
@@ -351,6 +364,7 @@ describe("#970 run classification", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["nobody@x.com"],
       log: () => {},

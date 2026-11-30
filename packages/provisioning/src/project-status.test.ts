@@ -26,6 +26,7 @@ import {
   type ProjectStatusDeps,
   projectStatusFailure,
   projectStatusLines,
+  readProjectAdmin,
   readProjectStatus,
   setupLinkLines,
   setupLinkRefusal,
@@ -567,5 +568,33 @@ describe("readOwnerSetupState", () => {
     );
     expect(r.ok).toBe(false);
     expect(r.ok ? "" : r.error).toContain("Google IAP refused");
+  });
+});
+
+describe("readProjectAdmin (#1827)", () => {
+  const reads = (install: unknown): SyncGcloud =>
+    project({ objects: { [`${BUCKET}/install.json`]: install } }).deps.syncRun;
+
+  it("names the admin and the Owner of the install in the project", () => {
+    expect(readProjectAdmin(PROJECT, reads(INSTALL))).toEqual({
+      target: { provider: "gcp", projectId: PROJECT, domain: "acme.test" },
+      ownerEmail: "owner@acme.test",
+    });
+    expect(
+      readProjectAdmin(PROJECT, reads({ ...INSTALL, provider: "gcp-firebase" })).target,
+    ).toEqual({ provider: "gcp-firebase", projectId: PROJECT, region: "europe-west1" });
+  });
+
+  it("refuses a record that names another project: secrets go to what the target names", () => {
+    expect(() => readProjectAdmin(PROJECT, reads({ ...INSTALL, projectId: "other-site" }))).toThrow(
+      "does not describe an install in project acme-site",
+    );
+  });
+
+  it("refuses a gcp-firebase record without a region, and a missing record", () => {
+    expect(() =>
+      readProjectAdmin(PROJECT, reads({ ...INSTALL, provider: "gcp-firebase", region: null })),
+    ).toThrow("records no region");
+    expect(() => readProjectAdmin(PROJECT, project({ objects: {} }).deps.syncRun)).toThrow();
   });
 });

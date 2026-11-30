@@ -184,9 +184,14 @@ const byHand = (): LiveOAuthSettings => ({
 });
 
 /** What `operator_oauth.client_for_sync` answers. */
-const CONFIGURED = async () => ({ clientId: CLIENT, removedClientId: null });
-const NO_CLIENT = async () => ({ clientId: null, removedClientId: null });
-const REMOVED = async () => ({ clientId: null, removedClientId: CLIENT });
+const REMOVAL = { clientId: CLIENT, removedAt: "2026-11-30 10:17:04.123456+00" };
+const CONFIGURED = async () => ({ clientId: CLIENT, removed: null });
+const NO_CLIENT = async () => ({ clientId: null, removed: null });
+const REMOVED = async () => ({ clientId: null, removed: REMOVAL });
+/** With no removal on record there is none to report as applied. */
+const NO_REMOVAL = async () => {
+  throw new Error("no removal was on record");
+};
 
 describe("oauthSettings comparison", () => {
   it("compares client lists as sets", () => {
@@ -399,6 +404,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -426,6 +432,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -451,6 +458,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -466,11 +474,18 @@ describe("runSync — oauthSettings step", () => {
     const { deps, current, currentService } = fakeIap(configured(), { service: configured() });
     let fileReads = 0;
     const logs: LogEntry[] = [];
+    const applied: unknown[] = [];
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        // Only once IAP is free of the client on both levels.
+        expect(current()).toEqual({});
+        expect(currentService()).toEqual({});
+        applied.push(removed);
+      },
       readOAuthClientFile: async () => {
         fileReads += 1;
         return {};
@@ -482,6 +497,9 @@ describe("runSync — oauthSettings step", () => {
     expect(currentService()).toEqual({});
     expect(fileReads).toBe(0);
     expect(r.unmanagedSignInClientId).toBeNull();
+    // The record of this removal goes, so the same client set in Google
+    // later is one Caelo does not know.
+    expect(applied).toEqual([REMOVAL]);
     expect(logs).toContainEqual(
       expect.objectContaining({
         severity: "WARNING",
@@ -501,6 +519,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -518,19 +537,88 @@ describe("runSync — oauthSettings step", () => {
     );
   });
 
-  it("leaves it alone too when another client was removed in Caelo", async () => {
+  it("leaves it alone too when another client was removed in Caelo, whose removal is done", async () => {
     const { deps, calls, current } = fakeIap(byHand());
+    const applied: unknown[] = [];
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        applied.push(removed);
+      },
       readOAuthClientFile: file,
       log: () => {},
     });
     expect(current()).toEqual(byHand());
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
     expect(r.unmanagedSignInClientId).toBe(OTHER);
+    expect(applied).toEqual([REMOVAL]);
+  });
+
+  it("keeps the record of a removal while IAP could not be updated, and fails the run", async () => {
+    const { deps, current } = fakeIap(configured(), { failPatch: true });
+    const applied: unknown[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        applied.push(removed);
+      },
+      readOAuthClientFile: file,
+      log: () => {},
+    });
+    expect(r.ok).toBe(false);
+    expect(current()).toEqual(configured());
+    expect(applied).toEqual([]);
+  });
+
+  it("fails the run when the applied removal cannot be recorded, after IAP was updated", async () => {
+    const { deps, current } = fakeIap(configured());
+    const logs: LogEntry[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: REMOVED,
+      removalApplied: async () => {
+        throw new Error("permission denied for table operator_oauth_removed_client");
+      },
+      readOAuthClientFile: file,
+      log: (e) => logs.push(e),
+    });
+    expect(current()).toEqual({});
+    expect(r.ok).toBe(false);
+    expect(
+      logs.some((l) => l.severity === "ERROR" && l.message.includes("record of its removal")),
+    ).toBe(true);
+  });
+
+  it("names a client left among the programmatic clients, which it used to remove", async () => {
+    const { deps, calls } = fakeIap({ programmaticClients: [OTHER] });
+    const logs: LogEntry[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
+      readOAuthClientFile: file,
+      log: (e) => logs.push(e),
+    });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    // Nobody signs in with it, so it is not the page's "set in Google directly" client.
+    expect(r.unmanagedSignInClientId).toBeNull();
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        severity: "WARNING",
+        clientId: OTHER,
+        message: expect.stringContaining("programmatic access"),
+      }),
+    );
   });
 
   it("reports the client on the admin's resource when both levels hold one: IAP uses that one", async () => {
@@ -540,6 +628,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: () => {},
     });
@@ -555,6 +644,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: () => {},
     });
@@ -573,6 +663,7 @@ describe("runSync — oauthSettings step", () => {
       readOAuthClient: async () => {
         throw new Error("permission denied for table operator_oauth_client");
       },
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -592,6 +683,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       log: (e) => logs.push(e),
     });
@@ -614,6 +706,7 @@ describe("runSync — oauthSettings step", () => {
       },
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -634,6 +727,7 @@ describe("runSync — oauthSettings step", () => {
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
       readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: () => {},
     });

@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import type { GcloudResult } from "./gcloud.js";
 import {
+  adminHostProblem,
   builtInSignIn,
   checkLineText,
   GOOGLE_SIGN_IN_SCOPE,
@@ -37,6 +38,15 @@ function fakeGcloud(
     "secrets versions access": ok("s".repeat(40)),
     "auth print-access-token": ok("ya29.operator\n"),
     "services enable iamcredentials.googleapis.com": ok(),
+    // The project's load balancer serves the admin host with an active certificate.
+    "compute ssl-certificates list": ok(
+      JSON.stringify([
+        {
+          name: "caelo-production-admin-cert",
+          managed: { status: "ACTIVE", domainStatus: { "admin.example.com": "ACTIVE" } },
+        },
+      ]),
+    ),
     ...overrides,
   };
   return async (args) => {
@@ -432,6 +442,51 @@ describe("runGoogleSignInSetup", () => {
   });
 });
 
+describe("where the request goes", () => {
+  it("is not sent to a host the project's load balancer holds no certificate for", async () => {
+    // install.json names the domain, and a `--project` run reads that file
+    // from a bucket the update job can write to.
+    const elsewhere = { provider: "gcp" as const, projectId: "proj-123", domain: "evil.example" };
+    const { doFetch, calls } = fakeAdmin({});
+    expect(await adminHostProblem(elsewhere, { run: fakeGcloud() })).toContain(
+      "admin.evil.example is not a host the load balancer of proj-123",
+    );
+    const outcome = await runGoogleSignInSetup(elsewhere, scripted({}).prompts, {
+      run: fakeGcloud(),
+      fetch: doFetch,
+    });
+    expect(outcome.kind === "failed" && outcome.error).toContain("it was not sent");
+    expect(calls).toEqual([]);
+  });
+
+  it("is not sent while the certificate is not active, or cannot be read", async () => {
+    const pending = fakeGcloud({
+      "compute ssl-certificates list": ok(
+        JSON.stringify([
+          {
+            managed: {
+              status: "PROVISIONING",
+              domainStatus: { "admin.example.com": "PROVISIONING" },
+            },
+          },
+        ]),
+      ),
+    });
+    expect(await adminHostProblem(target, { run: pending })).toContain("admin.example.com");
+    const denied = fakeGcloud({ "compute ssl-certificates list": fail("PERMISSION_DENIED") });
+    expect(await adminHostProblem(target, { run: denied })).toContain("PERMISSION_DENIED");
+  });
+
+  it("needs no certificate on gcp-firebase, where the address is read from the service", async () => {
+    const firebase = {
+      provider: "gcp-firebase" as const,
+      projectId: "proj-123",
+      region: "europe-west1",
+    };
+    expect(await adminHostProblem(firebase, { run: fakeGcloud() })).toBeNull();
+  });
+});
+
 describe("ownerSignInStep", () => {
   const org = (domain: string) => async () => ({ ok: true as const, domain });
 
@@ -537,6 +592,30 @@ describe("ownerSignInStep", () => {
     );
     expect(unreachable.join("\n")).toContain("PERMISSION_DENIED");
     expect(unreachable.join("\n")).toContain("google-sign-in --project proj-123");
+  });
+
+  it("never throws: a network error ends in lines, so the installer still shows its summary", async () => {
+    const down = (async () => {
+      throw new TypeError("fetch failed");
+    }) as unknown as typeof fetch;
+    const lines = await ownerSignInStep(
+      { target, ownerEmail: "owner@gmail.com", prompts: scripted({}).prompts },
+      { run: fakeGcloud(), fetch: down, readOrgDomain: org("none") },
+    );
+    expect(lines.join("\n")).toContain("fetch failed");
+    expect(lines.join("\n")).toContain("google-sign-in --project proj-123");
+
+    const broken = await ownerSignInStep(
+      { target, ownerEmail: "owner@gmail.com", prompts: null },
+      {
+        run: fakeGcloud(),
+        fetch: down,
+        readOrgDomain: async () => {
+          throw new Error("gcloud is not installed");
+        },
+      },
+    );
+    expect(broken.join("\n")).toContain("gcloud is not installed");
   });
 });
 

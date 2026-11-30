@@ -670,6 +670,7 @@ import {
   clearOperatorOAuthClientOp,
   getOperatorOAuthClientOp,
   operatorOAuthClientForSyncOp,
+  operatorOAuthRemovalAppliedOp,
   setOperatorOAuthClientOp,
 } from "./ops/security/operator_oauth.js";
 import { getTelemetryOp, setTelemetryOp, testSendTelemetryOp } from "./ops/security/telemetry.js";
@@ -1181,6 +1182,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(setOperatorOAuthClientOp);
   registry.register(clearOperatorOAuthClientOp);
   registry.register(operatorOAuthClientForSyncOp);
+  registry.register(operatorOAuthRemovalAppliedOp);
   registry.register(mcpSendChatOp);
   registry.register(mcpAuthorizeUploadOp);
   registry.register(mcpGetVersionOp);

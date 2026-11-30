@@ -17,10 +17,13 @@
  *     synced before the Owner confirmed the re-login AND the client passed
  *     the preflight against (recorded) Google — a client missing IAP's
  *     redirect URI or with a wrong secret changes nothing;
- *   - #1827: removing the client leaves its ID for the sync job (0960), which
- *     takes exactly that client out of IAP; setting one forgets it; the job's
- *     role reads that ID and nothing else; a client stored from a terminal
- *     (a system actor) names who asked in its audit row;
+ *   - #1827: removing the client leaves its ID for the sync job (0960, by a
+ *     trigger, so also for a release that knows nothing of it), which takes
+ *     exactly that client out of IAP and then drops the record
+ *     (`operator_oauth.removal_applied`, exactly the removal it read);
+ *     setting a client forgets it; the job's role reads it, may delete it,
+ *     and can neither record nor change one; a client stored from a
+ *     terminal (a system actor) names who asked in its audit row;
  *   - the identity-gate guard on user creation (users.create for the panel,
  *     users.propose_create for the AI): an address outside the project's
  *     Google organisation is refused with the next step until the sign-in
@@ -33,7 +36,10 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { iapRedirectUri } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
-import { operatorOAuthClientForSyncOp } from "../ops/security/operator_oauth.js";
+import {
+  operatorOAuthClientForSyncOp,
+  operatorOAuthRemovalAppliedOp,
+} from "../ops/security/operator_oauth.js";
 import { registerAdminOps } from "../register.js";
 import {
   removeGoogleSignInClient,
@@ -211,37 +217,97 @@ describe("the sync job's read (operator_access_reader, 0324)", () => {
       await tx.execute(sql`SELECT set_config('caelo.actor_kind', '', true)`);
       return operatorOAuthClientForSyncOp.handler(SYSTEM, {}, tx);
     });
-    expect(result.ok && result.value).toEqual({ clientId: CLIENT, removedClientId: null });
+    expect(result.ok && result.value).toEqual({ clientId: CLIENT, removed: null });
   });
 
   it("reads nothing when none was ever configured (the job then leaves IAP's clients alone)", async () => {
     const r = await execute(registry, adapter, SYSTEM, "operator_oauth.client_for_sync", {});
-    expect(r.ok && r.value).toEqual({ clientId: null, removedClientId: null });
+    expect(r.ok && r.value).toEqual({ clientId: null, removed: null });
   });
 
+  /** The job's read and its one write on the removal record, as its database role. */
+  const asJob = <T>(fn: (tx: Parameters<typeof operatorOAuthClientForSyncOp.handler>[2]) => T) =>
+    adapter.withAdminTransaction(SYSTEM, async (tx) => {
+      await tx.execute(sql`SET LOCAL ROLE operator_access_reader`);
+      return fn(tx);
+    });
+  const readAsJob = async () => {
+    const r = await asJob((tx) => operatorOAuthClientForSyncOp.handler(SYSTEM, {}, tx));
+    if (!r.ok) throw new Error(JSON.stringify(r.error));
+    return r.value as {
+      clientId: string | null;
+      removed: { clientId: string; removedAt: string } | null;
+    };
+  };
+
   it("#1827: a removed client stays known to the job until another one is set", async () => {
-    const asJob = () =>
-      adapter.withAdminTransaction(SYSTEM, async (tx) => {
-        await tx.execute(sql`SET LOCAL ROLE operator_access_reader`);
-        await tx.execute(sql`SELECT set_config('caelo.actor_kind', '', true)`);
-        return operatorOAuthClientForSyncOp.handler(SYSTEM, {}, tx);
-      });
     await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
     await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
-    const removed = await asJob();
-    expect(removed.ok && removed.value).toEqual({ clientId: null, removedClientId: CLIENT });
+    const removed = await readAsJob();
+    expect(removed.clientId).toBeNull();
+    expect(removed.removed?.clientId).toBe(CLIENT);
 
     // Clearing again, with nothing configured, keeps what was removed.
     await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
-    const still = await asJob();
-    expect(still.ok && still.value).toEqual({ clientId: null, removedClientId: CLIENT });
+    expect(await readAsJob()).toEqual(removed);
 
     await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: OTHER });
-    const replaced = await asJob();
-    expect(replaced.ok && replaced.value).toEqual({ clientId: OTHER, removedClientId: null });
+    expect(await readAsJob()).toEqual({ clientId: OTHER, removed: null });
     expect(
       await admin((tx) => tx`SELECT count(*)::int AS n FROM operator_oauth_removed_client`),
     ).toEqual([{ n: 0 }]);
+  });
+
+  it("#1827: the database records the removal itself, also for a release that only deletes the row", async () => {
+    // The admin of the release before this one, still running (or rolled
+    // back to) while the sync job already runs the new one.
+    await admin(
+      (tx) =>
+        tx`INSERT INTO operator_oauth_client (client_id, configured_by) VALUES (${CLIENT}, ${ownerId}::uuid)`,
+    );
+    await admin((tx) => tx`DELETE FROM operator_oauth_client`);
+    expect((await readAsJob()).removed?.clientId).toBe(CLIENT);
+    // ...and setting a client the old way forgets it.
+    await admin(
+      (tx) =>
+        tx`INSERT INTO operator_oauth_client (client_id, configured_by) VALUES (${OTHER}, ${ownerId}::uuid)`,
+    );
+    expect(await readAsJob()).toEqual({ clientId: OTHER, removed: null });
+  });
+
+  it("#1827: the job drops the record of the removal it applied, and only that one", async () => {
+    await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
+    await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
+    const first = (await readAsJob()).removed;
+    if (!first) throw new Error("no removal on record");
+
+    // The Owner sets the client up and removes it again while a run that
+    // read the first removal is still at work: that run must not consume
+    // the second one.
+    await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
+    await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
+    const second = (await readAsJob()).removed;
+    expect(second?.clientId).toBe(CLIENT);
+    expect(second?.removedAt).not.toBe(first.removedAt);
+    const stale = await asJob((tx) => operatorOAuthRemovalAppliedOp.handler(SYSTEM, first, tx));
+    expect(stale.ok && stale.value).toEqual({ applied: false });
+    expect((await readAsJob()).removed).toEqual(second);
+
+    if (!second) throw new Error("no second removal on record");
+    const applied = await asJob((tx) => operatorOAuthRemovalAppliedOp.handler(SYSTEM, second, tx));
+    expect(applied.ok && applied.value).toEqual({ applied: true });
+    // From here the same client set in Google directly is unknown to Caelo.
+    expect(await readAsJob()).toEqual({ clientId: null, removed: null });
+  });
+
+  it("#1827: only the job reports a removal as applied", async () => {
+    for (const ctx of [OWNER, AI]) {
+      const r = await execute(registry, adapter, ctx, "operator_oauth.removal_applied", {
+        clientId: CLIENT,
+        removedAt: "2026-11-30 10:17:04.123456+00",
+      });
+      expect(r.ok === false && r.error.kind).toBe("ActorScopeRejected");
+    }
   });
 
   it("#1827: the removed client's table takes a client ID only, from an Owner only", async () => {
@@ -263,8 +329,8 @@ describe("the sync job's read (operator_access_reader, 0324)", () => {
       "SELECT * FROM operator_oauth_client",
       "DELETE FROM operator_oauth_client",
       "UPDATE operator_oauth_client SET client_id = client_id",
-      "SELECT removed_at FROM operator_oauth_removed_client",
-      "DELETE FROM operator_oauth_removed_client",
+      "SELECT id FROM operator_oauth_removed_client",
+      "UPDATE operator_oauth_removed_client SET client_id = client_id",
       `INSERT INTO operator_oauth_removed_client (client_id) VALUES ('${CLIENT}')`,
     ]) {
       const denied = await adapter
