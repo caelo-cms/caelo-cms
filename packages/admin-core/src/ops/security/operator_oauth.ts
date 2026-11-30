@@ -206,9 +206,11 @@ export const operatorOAuthRemovalAppliedOp = defineOperation({
   input: removedClient.strict(),
   output: z.object({ applied: z.boolean() }),
   handler: async (ctx, input, tx) => {
+    // By the primary key first: the table holds one row, and a filter on
+    // the other columns alone would be a scan without an index.
     const rows = (await tx.execute(sql`
       DELETE FROM operator_oauth_removed_client
-      WHERE client_id = ${input.clientId} AND removed_at = ${input.removedAt}::timestamptz
+      WHERE id AND client_id = ${input.clientId} AND removed_at = ${input.removedAt}::timestamptz
       RETURNING client_id
     `)) as unknown as { client_id: string }[];
     await recordAudit(tx, {
