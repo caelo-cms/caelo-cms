@@ -14,6 +14,11 @@
  * which sets the project's IAP `oauthSettings` to exactly this client
  * ({@link operatorOAuthClientForSyncOp}), for the setup pages, and for the
  * identity-gate check on user creation (security/identity-gate.ts).
+ *
+ * Removing the client leaves its ID in `operator_oauth_removed_client`
+ * (migration 0960), so the sync job takes exactly that client out of IAP.
+ * Without a configured client the job touches no other: one set in Google
+ * directly is not Caelo's to clear (security/operator-access/sync-job.ts).
  */
 
 import { defineOperation } from "@caelo-cms/query-api";
@@ -72,7 +77,17 @@ export const setOperatorOAuthClientOp = defineOperation({
   // secret, which the AI must never handle (CLAUDE.md §11.A credential rule).
   actorScope: ["human", "system"],
   database: "cms_admin",
-  input: z.object({ clientId: googleOAuthClientIdSchema }).strict(),
+  input: z
+    .object({
+      clientId: googleOAuthClientIdSchema,
+      /**
+       * Who asked, when it was not a signed-in user: `cms-provision
+       * google-sign-in` names the operator's cloud account here (self-asserted,
+       * for the audit row).
+       */
+      source: z.string().min(1).max(500).optional(),
+    })
+    .strict(),
   output: z.object({}),
   handler: async (ctx, input, tx) => {
     const actorId = ctx.actorId ?? SYSTEM_ACTOR_ID;
@@ -84,13 +99,19 @@ export const setOperatorOAuthClientOp = defineOperation({
             configured_by = EXCLUDED.configured_by,
             configured_at = EXCLUDED.configured_at
     `);
+    // A configured client ends any earlier removal: the sync job replaces
+    // whatever IAP holds with this one.
+    await tx.execute(sql`DELETE FROM operator_oauth_removed_client WHERE id`);
     await recordAudit(tx, {
       actorId,
       requestId: ctx.requestId,
       operation: "operator_oauth.set",
-      input: { clientId: input.clientId },
+      input: {
+        clientId: input.clientId,
+        ...(input.source !== undefined ? { source: input.source } : {}),
+      },
       succeeded: true,
-      resultSummary: `Google sign-in client set to ${input.clientId}`,
+      resultSummary: `Google sign-in client set to ${input.clientId}${input.source !== undefined ? ` (${input.source})` : ""}`,
     });
     return ok({});
   },
@@ -111,6 +132,17 @@ export const clearOperatorOAuthClientOp = defineOperation({
     const rows = (await tx.execute(sql`
       DELETE FROM operator_oauth_client WHERE id RETURNING client_id
     `)) as unknown as { client_id: string }[];
+    const removed = rows[0]?.client_id;
+    if (removed !== undefined) {
+      // What the sync job takes out of IAP. Without a row there was no
+      // client of Caelo's, and an earlier removal stays as it is.
+      await tx.execute(sql`
+        INSERT INTO operator_oauth_removed_client (id, client_id, removed_at)
+        VALUES (true, ${removed}, now())
+        ON CONFLICT (id) DO UPDATE
+          SET client_id = EXCLUDED.client_id, removed_at = EXCLUDED.removed_at
+      `);
+    }
     await recordAudit(tx, {
       actorId: ctx.actorId ?? SYSTEM_ACTOR_ID,
       requestId: ctx.requestId,
@@ -125,9 +157,11 @@ export const clearOperatorOAuthClientOp = defineOperation({
 
 /**
  * `operator_oauth.client_for_sync` — the client ID the operator-access sync
- * job sets as IAP's `oauthSettings` (browser client + programmatic clients).
- * Selects only `client_id`: the job's `operator_access_reader` role may read
- * nothing else of the table (migration 0324).
+ * job sets as IAP's `oauthSettings` (browser client + programmatic clients),
+ * or, with none configured, the client the Owner removed and the job takes
+ * out of IAP. Selects only `client_id` of each table: the job's
+ * `operator_access_reader` role may read nothing else of them (migrations
+ * 0324, 0960).
  */
 export const operatorOAuthClientForSyncOp = defineOperation({
   name: "operator_oauth.client_for_sync",
@@ -137,11 +171,16 @@ export const operatorOAuthClientForSyncOp = defineOperation({
   actorScope: ["system"],
   database: "cms_admin",
   input: z.object({}).strict(),
-  output: z.object({ clientId: z.string().nullable() }),
+  output: z.object({ clientId: z.string().nullable(), removedClientId: z.string().nullable() }),
   handler: async (_ctx, _input, tx) => {
     const rows = (await tx.execute(sql`
       SELECT client_id FROM operator_oauth_client
     `)) as unknown as { client_id: string }[];
-    return ok({ clientId: rows[0]?.client_id ?? null });
+    const clientId = rows[0]?.client_id ?? null;
+    if (clientId !== null) return ok({ clientId, removedClientId: null });
+    const removed = (await tx.execute(sql`
+      SELECT client_id FROM operator_oauth_removed_client
+    `)) as unknown as { client_id: string }[];
+    return ok({ clientId: null, removedClientId: removed[0]?.client_id ?? null });
   },
 });

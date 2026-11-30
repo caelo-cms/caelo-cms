@@ -31,10 +31,14 @@
  * the project at the client and the admin's resource free of one of its own
  * (sync-job.ts).
  *
- * The operator-access sync job keeps all three fields at EXACTLY the
- * configured client, or clears all three when none is configured; a value
- * set by hand is replaced and logged, the same "exactly this" rule the job
- * applies to the IAP accessor role.
+ * With a client configured in Caelo, the operator-access sync job keeps all
+ * three fields at EXACTLY that client; another one set by hand is replaced
+ * and logged ({@link reconcileOAuthSettings}). With none configured it takes
+ * out only the client the Owner removed in Caelo and leaves every other
+ * client as it is ({@link removeOAuthClient}): a client set in Google
+ * directly is how an Owner outside the project's organisation gets into the
+ * admin at all, so clearing it would lock them out of the page that sets
+ * the client up properly. The job reports such a client instead (sync-job.ts).
  *
  * API (docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings, checked
  * 2026-10-21): `OAuthSettings` sits at `accessSettings.oauthSettings` with
@@ -217,5 +221,60 @@ export async function reconcileOAuthSettings(
     after,
     changed: true,
     ...(compared.secretReason ? { secretReason: compared.secretReason } : {}),
+  };
+}
+
+const LEAF = "iapSettings.accessSettings.oauthSettings";
+
+/**
+ * Take the client `removed` out of `oauthSettings` at `resourceUrl` and
+ * leave every other client as it is: the browser client and its secret go
+ * only when the browser client is `removed`, and `removed` leaves the
+ * programmatic clients. With `removed` null this only reads the settings.
+ *
+ * The PATCH's mask names just the leaves that change, so a browser client
+ * Caelo does not know keeps its secret (the job could not send it again:
+ * the secret is input only).
+ *
+ * @returns the owned fields before and after; `after.clientId` is then a
+ *   client Caelo did not set, or null
+ */
+export async function removeOAuthClient(
+  deps: GoogleDeps,
+  resourceUrl: string,
+  removed: string | null,
+): Promise<OAuthSettingsReconciled> {
+  const settings = (await googleCall(deps, `${resourceUrl}:iapSettings`, "GET")) as IapSettings;
+  const live = settings.accessSettings?.oauthSettings ?? {};
+  const before: OAuthSettingsState = {
+    clientId: live.clientId ?? null,
+    programmaticClients: [...(live.programmaticClients ?? [])],
+  };
+  const dropBrowser = removed !== null && before.clientId === removed;
+  const programmaticClients = before.programmaticClients.filter((id) => id !== removed);
+  const dropProgrammatic = programmaticClients.length !== before.programmaticClients.length;
+  if (!dropBrowser && !dropProgrammatic) return { before, after: before, changed: false };
+  const mask = [
+    ...(dropBrowser ? [`${LEAF}.clientId`, `${LEAF}.clientSecret`] : []),
+    ...(dropProgrammatic ? [`${LEAF}.programmaticClients`] : []),
+  ].join(",");
+  const name = resourceUrl.replace(/^https:\/\/iap\.googleapis\.com\/v1\//, "");
+  await googleCall(
+    deps,
+    `${resourceUrl}:iapSettings?updateMask=${encodeURIComponent(mask)}`,
+    "PATCH",
+    {
+      name,
+      accessSettings: {
+        // A masked leaf the body leaves out is cleared (see the file comment).
+        oauthSettings:
+          dropProgrammatic && programmaticClients.length > 0 ? { programmaticClients } : {},
+      },
+    },
+  );
+  return {
+    before,
+    after: { clientId: dropBrowser ? null : before.clientId, programmaticClients },
+    changed: true,
   };
 }

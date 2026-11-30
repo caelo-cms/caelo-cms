@@ -164,10 +164,11 @@ export const recordOperatorAccessRunOp = defineOperation({
   handler: async (ctx, input, tx) => {
     await tx.execute(sql`
       INSERT INTO operator_access_sync_runs
-        (execution, outcome, refused_members, error_count, sign_in_client_problem)
+        (execution, outcome, refused_members, error_count, sign_in_client_problem,
+         unmanaged_sign_in_client)
       VALUES (
         ${input.execution}, ${input.outcome}, ${jsonbParam(input.refusedMembers)},
-        ${input.errorCount}, ${input.signInClientProblem}
+        ${input.errorCount}, ${input.signInClientProblem}, ${input.unmanagedSignInClientId}
       )
     `);
     await tx.execute(sql`
@@ -201,7 +202,8 @@ export const operatorAccessRunOp = defineOperation({
   output: z.object({ run: recordedSyncRunSchema.nullable() }),
   handler: async (_ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      SELECT execution, outcome, refused_members, error_count, sign_in_client_problem, finished_at
+      SELECT execution, outcome, refused_members, error_count, sign_in_client_problem,
+             unmanaged_sign_in_client, finished_at
       FROM operator_access_sync_runs
       ${input.execution === undefined ? sql`` : sql`WHERE execution = ${input.execution}`}
       ORDER BY finished_at DESC
@@ -212,6 +214,7 @@ export const operatorAccessRunOp = defineOperation({
       refused_members: string[];
       error_count: number;
       sign_in_client_problem: string | null;
+      unmanaged_sign_in_client: string | null;
       finished_at: string | Date;
     }[];
     const r = rows[0];
@@ -223,6 +226,7 @@ export const operatorAccessRunOp = defineOperation({
             refusedMembers: r.refused_members,
             errorCount: r.error_count,
             signInClientProblem: r.sign_in_client_problem,
+            unmanagedSignInClientId: r.unmanaged_sign_in_client,
             finishedAt:
               r.finished_at instanceof Date ? r.finished_at.toISOString() : String(r.finished_at),
           }

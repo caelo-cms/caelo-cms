@@ -16,15 +16,43 @@
  * before anything is stored; a passing client still needs the explicit
  * "Every user signs in to the admin once more" confirmation before Caelo
  * stores it.
+ *
+ * #1827: a sign-in client set in Google directly (how an Owner outside the
+ * organisation got in before this page was reachable) is named, with one
+ * click to take its ID into step 3; Caelo's own status stays "Off".
  */
 
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket } from "./helpers.js";
+import { clearLoginRateBucket, runBunInline } from "./helpers.js";
 
 const GATEWAY = "https://caelo-production-gateway-e2e-ew.a.run.app";
 const CLIENT = "123456789012-abc123def456.apps.googleusercontent.com";
 const NO_IAP_URI = "123456789012-noiap123.apps.googleusercontent.com";
 const SECRET = "GOCSPX-e2e-not-a-real-secret";
+const BY_HAND = "999888777666-byhand000.apps.googleusercontent.com";
+
+/**
+ * Record a run of the operator-access sync job, as the job does, that found
+ * `unmanagedClient` in Google IAP (null: none). Run reports are append-only
+ * and the page reads the newest one.
+ */
+function recordSyncRun(unmanagedClient: string | null): void {
+  runBunInline(
+    `
+    import { SQL } from "bun";
+    const sql = new SQL(process.env.ADMIN_DATABASE_URL);
+    await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx\`INSERT INTO operator_access_sync_runs
+                  (execution, outcome, error_count, unmanaged_sign_in_client)
+                VALUES (\${"e2e-1827-" + Date.now()}, 'succeeded', 0,
+                        \${process.env.E2E_UNMANAGED_CLIENT || null})\`;
+    });
+    await sql.end();
+  `,
+    { E2E_UNMANAGED_CLIENT: unmanagedClient ?? "" },
+  );
+}
 
 test.beforeEach(async ({ page }) => {
   clearLoginRateBucket();
@@ -199,4 +227,38 @@ test("#967: a passing client needs the re-login confirmation; only then does Cae
   await expect(error).toContainText("Nothing was changed");
   await expect(error).not.toContainText(SECRET);
   await expect(page.getByTestId("google-sign-in-status")).toHaveText("Off");
+});
+
+test("#1827: a client set in Google directly is named, and one click takes its ID into step 3", async ({
+  page,
+}) => {
+  try {
+    const notice = page.getByTestId("google-sign-in-unmanaged-client");
+    // Specs running beside this one record sync runs of their own, and the
+    // page reads the newest report: record and load until this one is it.
+    await expect(async () => {
+      recordSyncRun(BY_HAND);
+      await page.goto("/settings/google-sign-in");
+      await expect(notice).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 30_000 });
+    await expect(notice).toContainText(BY_HAND);
+    await expect(notice).toContainText("set in Google directly");
+    // Caelo has none set up: its own status stays Off and the form is untouched.
+    await expect(page.getByTestId("google-sign-in-status")).toHaveText("Off");
+    await expect(page.getByTestId("google-sign-in-redirect-uris-pending")).toBeVisible();
+
+    // The button works once the page is interactive; the notice above is
+    // server-rendered and can be there earlier.
+    const clientId = page.getByTestId("google-sign-in-form").getByLabel("Client ID");
+    await expect(async () => {
+      await page.getByTestId("google-sign-in-unmanaged-use").click();
+      await expect(clientId).toHaveValue(BY_HAND, { timeout: 1_000 });
+    }).toPass({ timeout: 15_000 });
+    await expect(page.getByTestId("google-sign-in-iap-redirect-uri")).toHaveText(
+      `https://iap.googleapis.com/v1/oauth/clientIds/${BY_HAND}:handleRedirect`,
+    );
+  } finally {
+    // The next report supersedes this one, as the job's next run would.
+    recordSyncRun(null);
+  }
 });

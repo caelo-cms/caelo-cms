@@ -18,6 +18,8 @@ import { activeAccount, gcloud } from "../gcloud.js";
 import type { GcloudRunner, Sleep } from "../gcloud-retry.js";
 import { realSleep } from "../gcloud-retry.js";
 import { GCP_STACK_ENV } from "../gcp-names.js";
+import { googleSignInTarget, ownerSignInStep } from "../google-sign-in.js";
+import { onTerminal, terminalSignInPrompts } from "../google-sign-in-prompts.js";
 import {
   acquireLaunchLock,
   claimInstallJobStatus,
@@ -244,14 +246,22 @@ function announceFollowing(projectId: string, execution: string): void {
   });
 }
 
-/** Tail `execution` and finish the terminal side: the result, or a failure that says what next. */
-async function followToTheEnd(meta: InstallMetadata, execution: string): Promise<void> {
+/**
+ * Tail `execution` and finish the terminal side: the result, or a failure that says what next.
+ *
+ * @param interactive - whether the result may ask the operator ({@link showResult})
+ */
+async function followToTheEnd(
+  meta: InstallMetadata,
+  execution: string,
+  interactive: boolean,
+): Promise<void> {
   const projectId = meta.projectId ?? "";
   const region = meta.region ?? "";
   announceFollowing(projectId, execution);
   const outcome = await tailInstallJob({ projectId, region, execution });
   if (outcome.kind === "succeeded") {
-    await showResult(meta);
+    await showResult(meta, interactive);
     return;
   }
   log.error(red(`The install job failed: ${outcome.why}`));
@@ -265,8 +275,13 @@ async function followToTheEnd(meta: InstallMetadata, execution: string): Promise
   process.exit(1);
 }
 
-/** The finished install: the Owner setup link (from Secret Manager) and next steps. */
-async function showResult(meta: InstallMetadata): Promise<void> {
+/**
+ * The finished install: the Owner setup link (from Secret Manager) and next steps.
+ *
+ * @param interactive - whether this run may ask the operator: an Owner who
+ *   could not sign in is offered the Google sign-in setup (#1827)
+ */
+async function showResult(meta: InstallMetadata, interactive: boolean): Promise<void> {
   const projectId = meta.projectId ?? "";
   const link = await readSetupLink(gcloud, projectId);
   if (!link) {
@@ -286,6 +301,18 @@ async function showResult(meta: InstallMetadata): Promise<void> {
     cancel(`Could not store the Owner setup link: ${issued.error}`);
     process.exit(1);
   }
+  // #1827 — an Owner outside the project's Google organisation cannot pass
+  // IAP's built-in sign-in, so the link below would lead to "You don't have
+  // access". This is the operator's terminal (the job's output is a log), so
+  // the sign-in client is set up here, also on a later run of the installer.
+  const signInTarget = googleSignInTarget(meta);
+  const signInLines = signInTarget.ok
+    ? await ownerSignInStep({
+        target: signInTarget.value,
+        ownerEmail: meta.ownerEmail,
+        prompts: interactive && onTerminal() ? terminalSignInPrompts() : null,
+      })
+    : [];
   // The records from the stack's outputs, as the pulumi-up step recorded
   // them — not from the log, which a re-run after the install no longer shows.
   // Uncached: this process may hold progress.json from before the job ran.
@@ -308,6 +335,7 @@ async function showResult(meta: InstallMetadata): Promise<void> {
       bold("Next steps:"),
       `  1. Owner setup — open in your browser (sign in with ${meta.ownerEmail}):`,
       `     ${cyan(issued.link)}  ${dim(`(valid until ${issued.expiresAt})`)}`,
+      ...signInLines.map((l) => `     ${yellow(l)}`),
       `  2. AI provider — visit ${cyan(`${adminBase}/settings/ai`)} and paste your Anthropic API key.`,
       `  3. Set the go-live DNS records above once your new site is published`,
       `     (the admin lists them too, at ${cyan(`${adminBase}/settings/domains`)}).`,
@@ -343,11 +371,11 @@ export async function launchInstallJob(opts: {
   const decision = await decideInstallRun(gcloud, realSyncGcloud, target);
   if (decision.kind === "attach") {
     announceHandoff(projectId);
-    await followToTheEnd(meta, decision.status.execution);
+    await followToTheEnd(meta, decision.status.execution, !opts.nonInteractive);
     return;
   }
   if (decision.kind === "done") {
-    await showResult(meta);
+    await showResult(meta, !opts.nonInteractive);
     return;
   }
   if (decision.previous) {
@@ -400,8 +428,8 @@ export async function launchInstallJob(opts: {
       release();
       if (now.kind === "attach") {
         announceHandoff(projectId);
-        await followToTheEnd(meta, now.status.execution);
-      } else await showResult(meta);
+        await followToTheEnd(meta, now.status.execution, !opts.nonInteractive);
+      } else await showResult(meta, !opts.nonInteractive);
       return;
     }
     // #1558 — the release the job deploys, recorded from the bucket as it is
@@ -470,7 +498,7 @@ export async function launchInstallJob(opts: {
     throw e;
   }
   release();
-  await followToTheEnd(meta, execution);
+  await followToTheEnd(meta, execution, !opts.nonInteractive);
 }
 
 /** What {@link prepareJobModeInstall} found for the project. */
@@ -564,7 +592,7 @@ export async function prepareJobModeInstall(opts: {
       refuseOwnerChangeDuringRun(meta, opts.ownerEmail, decision.status.execution);
     }
     announceHandoff(projectId);
-    await followToTheEnd(meta, decision.status.execution);
+    await followToTheEnd(meta, decision.status.execution, !owner.nonInteractive);
     return { kind: "handled" };
   }
   // A finished install too: a wrong address only shows once the install is
@@ -572,7 +600,7 @@ export async function prepareJobModeInstall(opts: {
   const changed = await resolveResumedOwnerEmail(meta, owner);
   if (changed) ({ meta, decision } = await recordOwnerEmailForJob(meta, changed, region));
   if (decision.kind === "done") {
-    await showResult(meta);
+    await showResult(meta, !owner.nonInteractive);
     return { kind: "handled" };
   }
   return { kind: "existing", meta };

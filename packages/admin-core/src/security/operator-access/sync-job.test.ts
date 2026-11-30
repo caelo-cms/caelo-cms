@@ -81,6 +81,9 @@ function fakeGoogle(
   return { deps, sets, policies };
 }
 
+/** Caelo has no Google sign-in client configured and removed none. */
+const NO_CLIENT = async () => ({ clientId: null, removedClientId: null });
+
 function collect() {
   const logs: LogEntry[] = [];
   return { logs, log: (e: LogEntry) => logs.push(e) };
@@ -113,7 +116,7 @@ describe("runSync", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com"],
       log,
@@ -150,7 +153,7 @@ describe("runSync", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com", "Nobody@x.com"],
       log,
@@ -190,7 +193,7 @@ describe("runSync", () => {
       {
         google: deps,
         oauthProbe: OAUTH_OK,
-        readOAuthClientId: async () => null,
+        readOAuthClient: NO_CLIENT,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -213,7 +216,7 @@ describe("runSync", () => {
       {
         google: deps,
         oauthProbe: OAUTH_OK,
-        readOAuthClientId: async () => null,
+        readOAuthClient: NO_CLIENT,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -237,7 +240,7 @@ describe("runSync", () => {
       {
         google: deps,
         oauthProbe: OAUTH_OK,
-        readOAuthClientId: async () => null,
+        readOAuthClient: NO_CLIENT,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => [],
         log,
@@ -257,7 +260,7 @@ describe("runSync", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => [],
       log,
@@ -274,7 +277,7 @@ describe("runSync", () => {
       {
         google: deps,
         oauthProbe: OAUTH_OK,
-        readOAuthClientId: async () => null,
+        readOAuthClient: NO_CLIENT,
         readOAuthClientFile: async () => ({}),
         readEmails: async () => ["not an email", "*@x.com"],
         log,
@@ -294,7 +297,7 @@ describe("runSync", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["anna@x.com"],
       log,
@@ -315,7 +318,7 @@ describe("runSync", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => {
         throw new Error("permission denied for table users");
@@ -347,7 +350,7 @@ describe("#970 run classification", () => {
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
-      readOAuthClientId: async () => null,
+      readOAuthClient: NO_CLIENT,
       readOAuthClientFile: async () => ({}),
       readEmails: async () => ["nobody@x.com"],
       log: () => {},
@@ -364,6 +367,7 @@ describe("recordRunReport", () => {
     refusedMembers: ["nobody@x.com"],
     errorCount: 0,
     signInClientProblem: null,
+    unmanagedSignInClientId: null,
   };
 
   it("records the report under the Cloud Run execution", async () => {
@@ -386,6 +390,7 @@ describe("recordRunReport", () => {
           refusedMembers: ["nobody@x.com"],
           errorCount: 0,
           signInClientProblem: null,
+          unmanagedSignInClientId: null,
         },
       ],
     ]);
