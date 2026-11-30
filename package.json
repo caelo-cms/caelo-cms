@@ -35,8 +35,8 @@
     "e2e-livedit": "bun run --filter '@caelo-cms/admin' e2e-livedit"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "1.12.0",
-    "@biomejs/biome": "2.6.8",
+    "@anthropic-ai/sdk": "1.14.0",
+    "@biomejs/biome": "2.6.9",
     "@playwright/mcp": "0.0.86",
     "@types/bun": "1.4.5",
     "ajv": "8.20.0",
