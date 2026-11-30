@@ -124,10 +124,16 @@ test("#967: both redirect URIs appear together right after the client ID is past
   await expect(page.getByTestId("google-sign-in-broker-redirect-uri")).toHaveCount(0);
   await expect(page.getByTestId("google-sign-in-iap-redirect-uri")).toHaveCount(0);
 
-  await page.getByTestId("google-sign-in-form").getByLabel("Client ID").fill(CLIENT);
-  await expect(page.getByTestId("google-sign-in-broker-redirect-uri")).toHaveText(
-    `${GATEWAY}/api/mcp/oauth/google-callback`,
-  );
+  // The URIs follow the field once the page is interactive. A fill before
+  // that sets the value without the page noticing, so type until it answers
+  // (run alone on a freshly started admin, this failed 2 of 4 times, #1827).
+  await expect(async () => {
+    await page.getByTestId("google-sign-in-form").getByLabel("Client ID").fill(CLIENT);
+    await expect(page.getByTestId("google-sign-in-broker-redirect-uri")).toHaveText(
+      `${GATEWAY}/api/mcp/oauth/google-callback`,
+      { timeout: 1_000 },
+    );
+  }).toPass({ timeout: 15_000 });
   await expect(page.getByTestId("google-sign-in-iap-redirect-uri")).toHaveText(
     `https://iap.googleapis.com/v1/oauth/clientIds/${CLIENT}:handleRedirect`,
   );
