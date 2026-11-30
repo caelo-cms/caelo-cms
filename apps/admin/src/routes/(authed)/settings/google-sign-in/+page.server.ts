@@ -16,6 +16,12 @@
  * the page load asks Google whether both redirect URIs are still on it, so
  * a URI removed in the console later shows here with the fix.
  *
+ * Without a client set up here, the page also names a client Google IAP
+ * signs people in with anyway: one set in Google directly, which the sync
+ * job found and left in place (its run report). An Owner outside the
+ * project's organisation gets in that way; the page offers to take the
+ * client over, so Caelo keeps it and remote MCP can use it.
+ *
  * `settings.write` for every action: the client decides who can get past
  * the admin's first gate.
  */
@@ -37,10 +43,7 @@ import { fail } from "@sveltejs/kit";
 import { assertCsrfToken } from "#lib/server/csrf.js";
 import {
   currentGoogleSignInAvailability,
-  E2E_GOOGLE_OAUTH,
-  E2E_NO_GOOGLE,
-  E2E_SELF_CHECK,
-  googleIapE2e,
+  googleSignInConfigureDeps,
 } from "#lib/server/google-iap.js";
 import { requirePermission } from "#lib/server/guards.js";
 import { getQueryContext } from "#lib/server/query.js";
@@ -73,6 +76,26 @@ async function usersNeedingClient(
   return emailsNeedingSignInClient(googleIapGate(organisationDomains), emails);
 }
 
+/** A sign-in client Google IAP uses although none is set up in Caelo. */
+type UnmanagedClient = { clientId: string; seenAt: string } | null;
+
+/**
+ * The client the operator-access sync job's newest run found in Google IAP
+ * and left in place because Caelo did not set it; null when it found none
+ * (or no run has reported yet).
+ */
+async function unmanagedClient(locals: App.Locals): Promise<UnmanagedClient> {
+  const { adapter, registry } = getQueryContext();
+  const r = await execute(registry, adapter, locals.ctx, "users.operator_access_run", {});
+  if (!r.ok) throw new Error(`users.operator_access_run failed: ${JSON.stringify(r.error)}`);
+  const run = (
+    r.value as { run: { unmanagedSignInClientId: string | null; finishedAt: string } | null }
+  ).run;
+  return run?.unmanagedSignInClientId
+    ? { clientId: run.unmanagedSignInClientId, seenAt: run.finishedAt }
+    : null;
+}
+
 export const load: PageServerLoad = async ({ locals }) => {
   requirePermission(locals, "settings.read");
   const availability = currentGoogleSignInAvailability();
@@ -80,13 +103,15 @@ export const load: PageServerLoad = async ({ locals }) => {
     return {
       availability,
       client: null,
+      unmanagedClient: null as UnmanagedClient,
       outsideOrganisation: [] as string[],
       redirectChecks: [] as SelfCheckLine[],
     };
   }
-  const [client, outsideOrganisation] = await Promise.all([
+  const [client, outsideOrganisation, unmanaged] = await Promise.all([
     configuredClient(locals),
     usersNeedingClient(locals, availability.organisationDomains),
+    unmanagedClient(locals),
   ]);
   // Two read-only GETs of Google's authorize endpoint (preflight.ts).
   const redirectChecks = client
@@ -96,7 +121,15 @@ export const load: PageServerLoad = async ({ locals }) => {
         brokerRedirectUri: availability.brokerRedirectUri,
       })
     : [];
-  return { availability, client, outsideOrganisation, redirectChecks };
+  return {
+    availability,
+    client,
+    // With a client set up here the sync job replaces any other, so an older
+    // report's finding no longer applies.
+    unmanagedClient: client ? null : unmanaged,
+    outsideOrganisation,
+    redirectChecks,
+  };
 };
 
 /** A configure result as the page's `form`; failures as 4xx/5xx with the step. */
@@ -128,10 +161,7 @@ function available() {
 
 const NOT_AVAILABLE = "Google sign-in is not available on this install.";
 
-const deps = () =>
-  googleIapE2e()
-    ? { google: E2E_NO_GOOGLE, preflight: E2E_GOOGLE_OAUTH, check: E2E_SELF_CHECK }
-    : {};
+const deps = () => googleSignInConfigureDeps();
 
 /** The client form, parsed; a field-error result to return as-is when it is invalid. */
 function parseClientForm(action: "preflight" | "save", form: FormData) {

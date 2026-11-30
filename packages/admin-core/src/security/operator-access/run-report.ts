@@ -20,6 +20,10 @@
  * through `users.record_operator_access_run`, keyed by its Cloud Run
  * execution, and the admin reads it for the execution it started or the
  * latest one.
+ *
+ * The report also names a sign-in client Google IAP uses although Caelo has
+ * none configured (`unmanagedSignInClientId`, migration 0960): the job
+ * leaves it in place, and Settings → Google sign-in offers to take it over.
  */
 
 import { z } from "zod";
@@ -54,6 +58,12 @@ export const syncRunReportSchema = z
     errorCount: z.number().int().min(0),
     /** #967 — why the Google sign-in client was not (re)applied, with the fix; null when it was fine. */
     signInClientProblem: z.string().max(2000).nullable(),
+    /**
+     * The OAuth client IAP signs people in with while Caelo has none
+     * configured (set in Google directly; the job left it); null when there
+     * is none. Free text: whatever IAP reports, shown as text.
+     */
+    unmanagedSignInClientId: z.string().min(1).max(200).nullable(),
   })
   .strict();
 export type SyncRunReport = z.infer<typeof syncRunReportSchema>;

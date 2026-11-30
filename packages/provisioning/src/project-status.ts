@@ -165,6 +165,33 @@ function adminTarget(install: InstallRecord): GoogleAdminTarget | null {
   return region ? { provider, projectId, region } : null;
 }
 
+/**
+ * The admin of the install in `projectId` and its Owner email, read from the
+ * project's install.json alone: for commands run from any terminal signed in
+ * to gcloud, without this machine's `~/.caelo-<id>/` (#1827).
+ *
+ * `readProjectInstall` refuses a record that names another project, so the
+ * target is always in the project that was asked for.
+ *
+ * @throws when install.json cannot be read, with what to do about it
+ */
+export function readProjectAdmin(
+  projectId: string,
+  syncRun: SyncGcloud = realSyncGcloud,
+): { readonly target: GoogleAdminTarget; readonly ownerEmail: string } {
+  const record = readProjectInstall(projectId, syncRun);
+  if (!record.ok) throw new Error(record.error);
+  const parsed = InstallRecordSchema.safeParse(JSON.parse(record.text));
+  if (!parsed.success) {
+    throw new Error(
+      `install.json of ${projectId} is not a Google Cloud install this CLI understands (${parsed.error.message}). Run this command with the CLI of the release the install runs.`,
+    );
+  }
+  const target = adminTarget(parsed.data);
+  if (!target) throw new Error(`install.json of ${projectId} records no region.`);
+  return { target, ownerEmail: parsed.data.ownerEmail };
+}
+
 async function readOwnerSetup(
   args: {
     readonly install: InstallRecord;

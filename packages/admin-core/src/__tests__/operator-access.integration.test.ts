@@ -117,6 +117,7 @@ function fakeTrigger(
           refusedMembers: refused,
           errorCount: state === "failed" ? 1 : 0,
           signInClientProblem: null,
+          unmanagedSignInClientId: null,
         });
         if (!r.ok) throw new Error(`fake job report: ${JSON.stringify(r.error)}`);
       }
@@ -355,6 +356,8 @@ describe("syncOperatorAccess — the admin starts the job and records the outcom
           refusedMembers: ["opaccess-nogoogle@example.com"],
           errorCount: 0,
           signInClientProblem: null,
+          // #1827 — a client set in Google directly, which the job left in place.
+          unmanagedSignInClientId: "999-byhand.apps.googleusercontent.com",
         },
         tx,
       );
@@ -363,9 +366,15 @@ describe("syncOperatorAccess — the admin starts the job and records the outcom
     const read = await execute(registry, adapter, OWNER, "users.operator_access_run", {
       execution,
     });
-    expect(
-      read.ok && (read.value as { run: { refusedMembers: string[] } }).run.refusedMembers,
-    ).toEqual(["opaccess-nogoogle@example.com"]);
+    const run = read.ok
+      ? (
+          read.value as {
+            run: { refusedMembers: string[]; unmanagedSignInClientId: string | null };
+          }
+        ).run
+      : null;
+    expect(run?.refusedMembers).toEqual(["opaccess-nogoogle@example.com"]);
+    expect(run?.unmanagedSignInClientId).toBe("999-byhand.apps.googleusercontent.com");
     for (const forbidden of [
       "SELECT refused_members FROM operator_access_sync_runs LIMIT 1",
       "UPDATE operator_access_sync_runs SET outcome = 'succeeded' WHERE false",
@@ -390,6 +399,7 @@ describe("syncOperatorAccess — the admin starts the job and records the outcom
         refusedMembers: [],
         errorCount: 0,
         signInClientProblem: null,
+        unmanagedSignInClientId: null,
       });
       expect(r.ok === false && r.error.kind).toBe("ActorScopeRejected");
     }

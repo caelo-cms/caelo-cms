@@ -85,6 +85,8 @@ import {
   schedulerServiceAccountEmail,
   upgraderServiceAccountEmail,
 } from "../gcp-names.js";
+import { ownerSignInStep } from "../google-sign-in.js";
+import { onTerminal, terminalSignInPrompts } from "../google-sign-in-prompts.js";
 import { INFRA_CONTRACT_VERSION } from "../infra-contract.js";
 import { INSTALL_JOB_NAME, INSTALL_JOB_ROLES } from "../install-job.js";
 import {
@@ -744,7 +746,7 @@ export async function runGcpConverge(opts: GcpConvergeOpts): Promise<void> {
   // === 12. DNS records + bootstrap URL ===
   // IAP is enabled directly on the LB BackendService (Pulumi-managed);
   // no post-up gcloud step needed.
-  await stepFinalize(installId, opts.setupLink);
+  await stepFinalize(installId, opts.setupLink, !opts.nonInteractive && onTerminal());
 }
 
 /**
@@ -2824,7 +2826,15 @@ async function stepGcpDnsRecords(
   }
 }
 
-async function stepFinalize(installId: string, setupLink: "print" | "secret"): Promise<void> {
+/**
+ * @param interactive - whether this run may ask the operator (the Owner
+ *   sign-in setup, #1827); never in the install job, whose output is a log
+ */
+async function stepFinalize(
+  installId: string,
+  setupLink: "print" | "secret",
+  interactive: boolean,
+): Promise<void> {
   const meta = readMetadata(installId);
   if (!meta?.projectId) return;
   const outputs = await recordedStackOutputs(installId, meta.projectId);
@@ -2859,6 +2869,22 @@ async function stepFinalize(installId: string, setupLink: "print" | "secret"): P
     setupLink === "print"
       ? `     ${cyan(issued.link)}  ${dim(`(valid until ${issued.expiresAt})`)}`
       : `     ${dim(`(shown in your Cloud Shell terminal; or, from any terminal: ${selfCommand("status", "--project", meta.projectId)})`)}`;
+
+  // #1827 — an Owner outside the project's Google organisation cannot pass
+  // IAP's built-in sign-in, so the link above would lead to "You don't have
+  // access". In the operator's terminal the sign-in client is set up now; in
+  // the install job the launcher does it (gcp-install-job.ts showResult).
+  const signInLines =
+    setupLink === "print"
+      ? await ownerSignInStep({
+          target:
+            provider === "gcp-firebase"
+              ? { provider: "gcp-firebase", projectId: meta.projectId, region: meta.region }
+              : { provider: "gcp", projectId: meta.projectId, domain: meta.domain },
+          ownerEmail: meta.ownerEmail,
+          prompts: interactive ? terminalSignInPrompts() : null,
+        })
+      : [];
 
   // Both providers report their records in `dnsRecordsRequiredOut`; the
   // summary lists them in two groups so the main-domain records that take a
@@ -2911,6 +2937,7 @@ async function stepFinalize(installId: string, setupLink: "print" | "secret"): P
       bold("Next steps:"),
       `  1. Owner setup — open in your browser (sign in with ${meta.ownerEmail}):`,
       setupLinkLine,
+      ...signInLines.map((l) => `     ${yellow(l)}`),
       `  2. AI provider — visit ${cyan(`${adminBase}/settings/ai`)} and paste your Anthropic API key`,
       `     (encrypted under the project KEK and stored in the database, no env vars).`,
       `  3. Optional: connect Claude Code or another MCP client — at ${cyan(`${adminBase}/settings/mcp`)}`,

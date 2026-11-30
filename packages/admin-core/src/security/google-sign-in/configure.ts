@@ -174,6 +174,10 @@ export async function preflightGoogleSignInClient(
  * Store the Owner's Google sign-in client, hand it to IAP, then self-check —
  * only once the Owner confirmed the re-login and the client passed the
  * preflight. Replacing or rotating a client goes through the same path.
+ *
+ * @param source - who asked when `ctx` is not a signed-in user (the
+ *   operator's cloud account behind `cms-provision google-sign-in`), for the
+ *   audit row
  */
 export async function saveGoogleSignInClient(
   registry: OperationRegistry,
@@ -182,6 +186,7 @@ export async function saveGoogleSignInClient(
   available: Available,
   input: GoogleSignInClientInput,
   deps: ConfigureDeps = {},
+  source?: string,
 ): Promise<GoogleSignInConfigureResult> {
   if (!input.reLoginConfirmed) {
     return {
@@ -204,6 +209,7 @@ export async function saveGoogleSignInClient(
   }
   const set = await execute(registry, adapter, ctx, "operator_oauth.set", {
     clientId: input.clientId,
+    ...(source !== undefined ? { source } : {}),
   });
   if (!set.ok) {
     return {

@@ -12,6 +12,11 @@
    * appear at once), add them, paste the secret, let Caelo check the client
    * against Google, confirm that everyone signs in once more — only then is
    * the client stored and handed to IAP.
+   *
+   * A client set in Google directly (how an Owner outside the organisation
+   * gets in before this page is reachable) is named under Status with one
+   * click to take its ID into step 3; the status itself stays "Off", because
+   * Caelo has none set up.
    */
 
   import { GOOGLE_OAUTH_CLIENT_ID, iapRedirectUri, oauthClientConsoleUrl } from "@caelo-cms/shared";
@@ -64,6 +69,16 @@
     data.availability.status === "available" ? data.availability.organisationDomains : "unknown",
   );
   const brokenRedirects = $derived(data.redirectChecks.filter((c) => !c.ok));
+
+  /** Put the client Google already uses into step 3, as if it had been pasted. */
+  function takeOverClientId(clientId: string) {
+    const input = document.getElementById("clientId");
+    if (!(input instanceof HTMLInputElement)) return;
+    input.value = clientId;
+    typedClientId = clientId;
+    editedSinceCheck = true;
+    input.focus();
+  }
 
   function submitting(action: string) {
     return () => {
@@ -161,7 +176,38 @@
           </Alert>
         </CardContent>
       {/if}
-      {#if !data.client && data.outsideOrganisation.length > 0}
+      {#if data.unmanagedClient}
+        {@const unmanaged = data.unmanagedClient}
+        <CardContent>
+          <Alert data-testid="google-sign-in-unmanaged-client">
+            <AlertDescription class="space-y-2">
+              <p class="font-medium">
+                Google already signs people in with a client that was set in Google directly.
+              </p>
+              <p>
+                Client <code class="break-all">{unmanaged.clientId}</code>, found by the sync on
+                {unmanaged.seenAt.slice(0, 10)}. Caelo leaves it in place but does not manage it:
+                remote MCP cannot use it, and Caelo cannot check it for you.
+              </p>
+              <p>
+                To take it over, enter its ID and secret in steps 3 and 4. Steps 1 and 2 are done
+                already if signing in works today.
+              </p>
+              {#if GOOGLE_OAUTH_CLIENT_ID.test(unmanaged.clientId)}
+                <Button
+                  type="button"
+                  variant="outline"
+                  onclick={() => takeOverClientId(unmanaged.clientId)}
+                  data-testid="google-sign-in-unmanaged-use"
+                >
+                  Use this client ID
+                </Button>
+              {/if}
+            </AlertDescription>
+          </Alert>
+        </CardContent>
+      {/if}
+      {#if !data.client && !data.unmanagedClient && data.outsideOrganisation.length > 0}
         <CardContent>
           <Alert variant="destructive" data-testid="google-sign-in-blocked-users">
             <AlertDescription>
