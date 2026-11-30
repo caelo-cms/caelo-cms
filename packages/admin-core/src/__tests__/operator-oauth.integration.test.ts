@@ -329,7 +329,6 @@ describe("the sync job's read (operator_access_reader, 0324)", () => {
       "SELECT * FROM operator_oauth_client",
       "DELETE FROM operator_oauth_client",
       "UPDATE operator_oauth_client SET client_id = client_id",
-      "SELECT id FROM operator_oauth_removed_client",
       "UPDATE operator_oauth_removed_client SET client_id = client_id",
       `INSERT INTO operator_oauth_removed_client (client_id) VALUES ('${CLIENT}')`,
     ]) {

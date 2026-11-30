@@ -94,9 +94,10 @@ ALTER TABLE operator_access_sync_runs
   CHECK (unmanaged_sign_in_client IS NULL OR length(unmanaged_sign_in_client) BETWEEN 1 AND 200);
 
 -- The sync job's role (0239): it reads the removed client and when it was
--- removed, deletes that record once IAP no longer holds the client, and
--- writes the new report column. Nothing else: it can neither record a
--- removal nor change one. A compromised job could only forget a removal it
+-- removed (and the key, which its DELETE names so that the primary key's
+-- index serves it), deletes that record once IAP no longer holds the
+-- client, and writes the new report column. Nothing else: it can neither
+-- record a removal nor change one. A compromised job could only forget a removal it
 -- was meant to apply, and that job already decides what IAP holds. The
 -- policies are the role's own, as in 0324: the writer rule above reads
 -- tables the role may not. Same guard as 0239: an install whose admin_role
@@ -104,7 +105,7 @@ ALTER TABLE operator_access_sync_runs
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'operator_access_reader') THEN
-    EXECUTE 'GRANT SELECT (client_id, removed_at), DELETE ON operator_oauth_removed_client TO operator_access_reader';
+    EXECUTE 'GRANT SELECT (id, client_id, removed_at), DELETE ON operator_oauth_removed_client TO operator_access_reader';
     EXECUTE 'DROP POLICY IF EXISTS operator_oauth_removed_client_operator_access_read ON operator_oauth_removed_client';
     EXECUTE 'CREATE POLICY operator_oauth_removed_client_operator_access_read ON operator_oauth_removed_client FOR SELECT TO operator_access_reader USING (true)';
     EXECUTE 'DROP POLICY IF EXISTS operator_oauth_removed_client_operator_access_applied ON operator_oauth_removed_client';
