@@ -77,6 +77,9 @@ export function valueBreaksMarkupEffect(rule: string, spelling: string): string 
   if (rule === "tag-self-closing") {
     return "its last unquoted value takes in the `/` of the module's self-closing tag, so the element stays open";
   }
+  if (rule === "empty-closes-tag") {
+    return "empty, it leaves the module's `/` right before the tag's `>`, which closes the SVG or MathML element, so what follows lands outside it";
+  }
   if (rule === "markup-in-table") {
     return `${s} stands right inside the module's table, where any tag restructures the table`;
   }
@@ -108,6 +111,9 @@ export function valueBreaksMarkupFix(rule: string, spelling: string): string {
   if (rule === "ends-comment") return "Write the > of it as &gt;.";
   if (rule === "tag-self-closing") {
     return "Quote the last attribute value, or end the value with a space.";
+  }
+  if (rule === "empty-closes-tag") {
+    return "Fill the field, or remove the `/` before the placeholder in the module HTML.";
   }
   if (rule === "markup-in-table") {
     return "Put the placeholder in a cell in the module HTML (<td>{{field}}</td>), or write a < meant as text as &lt;.";

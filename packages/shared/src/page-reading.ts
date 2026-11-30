@@ -34,6 +34,7 @@ import {
 } from "parse5";
 import { listSlotNames } from "./preview-scanner.js";
 import { placeholderContexts } from "./template-contexts.js";
+import { renderedEndsInContent } from "./template-verification.js";
 
 /** The rule a plugin value is refused with when its module is placed outside plain content. */
 export const SLOT_PLACEMENT_RULE = "context-slot-placement";
@@ -168,10 +169,7 @@ const EXCERPT_LENGTH = 80;
 export function markupLeavingContent(html: string): string | null {
   const at = placeholderContexts(html).endsOutsideFrom;
   if (at === null) return null;
-  if (at >= html.length) {
-    const from = Math.max(0, html.length - EXCERPT_LENGTH);
-    return `${from > 0 ? "…" : ""}${html.slice(from)}`;
-  }
+  if (at >= html.length) return templateEnd(html);
   const end = Math.min(html.length, at + EXCERPT_LENGTH);
   return `${html.slice(at, end)}${end < html.length ? "…" : ""}`;
 }
@@ -209,6 +207,38 @@ export interface RenderedPart {
   readonly moduleId: string | null;
   readonly moduleSlug: string | null;
   readonly nestedIn: string | null;
+  /**
+   * #1822 — the part's rendered HTML (a placed module's render), when the
+   * caller has it: on a page that carries plugin values its end is read
+   * from the render too ({@link readRenderedParts}).
+   */
+  readonly rendered?: string;
+  /**
+   * #1822 — whether its render ends outside plain content, as the
+   * render-time verification of its plugin values read it
+   * (`template-verification.ts`, `true` when it does), whatever the
+   * reading of its template says: the render wins. Unset when no render
+   * was read.
+   */
+  readonly renderedOpen?: boolean;
+}
+
+/**
+ * #1822 — `parts` with the end of each render read where it matters: on a
+ * page that carries plugin values (`read`), a part whose template's reading
+ * ends in content and whose render was not verified already is read from
+ * its render ({@link renderedEndsInContent}), so a module without plugin
+ * values of its own that leaves markup open still refuses the page's. The
+ * same reading of the template and of the engine can disagree there as
+ * anywhere (#1822 A–D); the render is what the page holds.
+ */
+export function readRenderedParts(parts: readonly RenderedPart[], read: boolean): RenderedPart[] {
+  if (!read) return [...parts];
+  return parts.map((p) =>
+    p.renderedOpen !== undefined || p.rendered === undefined || !templateEndsInContent(p.html)
+      ? p
+      : { ...p, renderedOpen: !renderedEndsInContent(p.rendered) },
+  );
 }
 
 /**
@@ -224,7 +254,7 @@ export function partsLeftOpen(parts: Iterable<RenderedPart>): MarkupLeftOpen[] {
     const id = `${p.part}:${p.moduleId ?? ""}:${p.moduleId === null ? p.html : ""}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    const markup = markupLeavingContent(p.html);
+    const markup = markupLeavingContent(p.html) ?? (p.renderedOpen ? templateEnd(p.html) : null);
     if (markup === null) continue;
     out.push({
       part: p.part,
@@ -238,16 +268,29 @@ export function partsLeftOpen(parts: Iterable<RenderedPart>): MarkupLeftOpen[] {
 }
 
 /**
- * Whether one of the templates a page's render used ends outside plain
- * content. The caller passes what the renderer itself rendered: each
- * placed module's template and the template of every module the render
- * embedded at any depth, whatever carried the reference (a `module` field,
- * a module list, a shared or local list entry, a plugin list source, a
- * content variant), as the renderer reports them. When one does, the
+ * #1822 — the end of a template whose reading ends in content while its
+ * render did not: the reading cannot say where its markup goes wrong, so
+ * the AI is shown where the template ends.
+ */
+function templateEnd(html: string): string {
+  const from = Math.max(0, html.length - EXCERPT_LENGTH);
+  return `${from > 0 ? "…" : ""}${html.slice(from)}`;
+}
+
+/**
+ * Whether one of the parts of a page's render ends outside plain content.
+ * The caller passes what the renderer itself rendered: each placed
+ * module's template and the template of every module the render embedded
+ * at any depth, whatever carried the reference (a `module` field, a module
+ * list, a shared or local list entry, a plugin list source, a content
+ * variant), as the renderer reports them, and the markup the composer
+ * inserts. A part ends outside content when its template's reading says so
+ * ({@link templateEndsInContent}) or (#1822) when its render-time
+ * verification did ({@link RenderedPart.renderedOpen}). When one does, the
  * page is rendered again with every plugin value refused
  * ({@link OPEN_MARKUP_RULE}).
  */
-export function anyEndsOutsideContent(templates: Iterable<string>): boolean {
-  for (const html of templates) if (!templateEndsInContent(html)) return true;
+export function anyPartEndsOutsideContent(parts: Iterable<RenderedPart>): boolean {
+  for (const p of parts) if (p.renderedOpen === true || !templateEndsInContent(p.html)) return true;
   return false;
 }

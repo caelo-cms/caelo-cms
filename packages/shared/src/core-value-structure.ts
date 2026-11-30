@@ -177,7 +177,7 @@ export function coreValueProblem(place: CorePlace, value: string): CoreValueProb
     case "attribute":
       return attributeProblem(place, value);
     case "tag":
-      return tagProblem(place.inName, value, place.before, place.after);
+      return tagProblem(place.inName, value, place.before, place.after, place.foreign);
     case "unknown": {
       // Whatever could end or start something where the place is unknown.
       const at = value.search(/[<>"']/);
@@ -671,8 +671,26 @@ function tagProblem(
   value: string,
   before: string,
   after: string,
+  foreign: boolean,
 ): CoreValueProblem | null {
   const where = inName ? "a tag's name" : "a tag's attributes";
+  // #1822 (D) — on an SVG or MathML element a `/` the template writes right
+  // before the value closes the element when the value is empty and the
+  // template's `>` follows (`<foreignObject a/{{c}}>`): what follows it then
+  // lands outside the element, while the reading, with a word there, kept
+  // it inside. A value with a character of its own keeps the `/` apart.
+  if (!inName && foreign && before.endsWith("/")) {
+    const read = htmlTokens(`<x /${value}${after}`)[0];
+    const base = htmlTokens(`<x /y${after}`)[0];
+    if (
+      read?.kind === "start" &&
+      base?.kind === "start" &&
+      read.end === base.end - 1 + value.length &&
+      read.selfClosing !== base.selfClosing
+    ) {
+      return { rule: "empty-closes-tag", spelling: value, place: where };
+    }
+  }
   // A value that starts the name right after the template's `<`: only a
   // letter makes a tag of it (`<{{tag}}>` with `!--note` is a comment).
   const opens = inName ? /<\/?$/.exec(before)?.[0] : undefined;

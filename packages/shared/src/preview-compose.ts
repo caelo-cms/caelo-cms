@@ -43,12 +43,13 @@ import {
   renderPlacedModule,
 } from "./nested-module-render.js";
 import {
-  anyEndsOutsideContent,
+  anyPartEndsOutsideContent,
   type MarkupLeftOpen,
   type PageFrame,
   pageFrame,
   partsLeftOpen,
   type RenderedPart,
+  readRenderedParts,
 } from "./page-reading.js";
 import {
   applySlotReplacements,
@@ -363,7 +364,7 @@ function composePagePreviewOnce(
   const nestedAssetIds: string[] = [];
   // Template CSS first so module CSS can override it via source-order specificity.
   if (input.templateCss.trim().length > 0) allCss.push(input.templateCss);
-  const used = new RenderedTemplates(input.nestedModules);
+  const used = new RenderedTemplates(input.nestedModules, open);
 
   for (const block of input.blocks) {
     // P6.7 — tag every module's outermost element with
@@ -489,6 +490,10 @@ interface RenderedModuleFields {
   readonly failures: readonly NestedRenderFailure[];
   /** Nested modules rendered inside it, in first-seen order. */
   readonly nestedModuleIds: readonly string[];
+  /** #1822 — a plugin's value renders in it (or in a module nested in it). */
+  readonly pluginValues: boolean;
+  /** #1822 — set when the render verified plugin values: whether its HTML ends in plain content. */
+  readonly endsInContent?: boolean;
 }
 
 /**
@@ -536,6 +541,7 @@ function renderModuleFields(
       html,
       failures: missing.map((reason) => ({ field: "", reason })),
       nestedModuleIds: [],
+      pluginValues: false,
     };
   }
   const fields: TemplateField[] = (m.fields ?? []).map((f) => ({ ...f, kind: f.kind ?? "text" }));
@@ -570,7 +576,13 @@ function renderModuleFields(
         ...(refusePluginValues !== undefined ? { refusePluginValues } : {}),
       },
     );
-    return { html: r.html, failures: r.failures, nestedModuleIds: [...r.touchedModuleIds] };
+    return {
+      html: r.html,
+      failures: r.failures,
+      nestedModuleIds: [...r.touchedModuleIds],
+      pluginValues: r.pluginValues,
+      ...(r.endsInContent !== undefined ? { endsInContent: r.endsInContent } : {}),
+    };
   }
   const r = renderTemplate({
     html: m.html,
@@ -586,6 +598,8 @@ function renderModuleFields(
     html: r.html,
     failures: r.missingSlots.map((reason) => ({ field: "", reason })),
     nestedModuleIds: [],
+    pluginValues: r.pluginValues,
+    ...(r.endsInContent !== undefined ? { endsInContent: r.endsInContent } : {}),
   };
 }
 
@@ -599,9 +613,27 @@ function renderModuleFields(
  */
 class RenderedTemplates {
   private readonly parts: RenderedPart[] = [];
-  constructor(private readonly resolver: NestedRenderResolver | undefined) {}
+  /** #1822 — the parts with their renders read ({@link readRenderedParts}), once all are added. */
+  private read: RenderedPart[] | null = null;
+  /** #1822 — a plugin's value renders somewhere on the page. */
+  private pluginValues: boolean;
+  /**
+   * @param readRenders #1822 — read every part's render (a round that
+   *   refuses the page's plugin values names the parts that made it).
+   * @param pluginValues #1822 — the caller's own renders on this page
+   *   carry plugin values (modules it passed `rendered`).
+   */
+  constructor(
+    private readonly resolver: NestedRenderResolver | undefined,
+    private readonly readRenders = false,
+    pluginValues = false,
+  ) {
+    this.pluginValues = pluginValues;
+  }
 
   add(m: ComposeModule, rendered: RenderedModuleFields): void {
+    this.read = null;
+    if (rendered.pluginValues) this.pluginValues = true;
     if (m.rendered !== true) {
       this.parts.push({
         part: "module",
@@ -609,6 +641,9 @@ class RenderedTemplates {
         moduleId: m.moduleId,
         moduleSlug: m.slug,
         nestedIn: null,
+        rendered: rendered.html,
+        // #1822 — what the verification of its plugin values read of its end.
+        ...(rendered.endsInContent !== undefined ? { renderedOpen: !rendered.endsInContent } : {}),
       });
     }
     for (const id of rendered.nestedModuleIds) {
@@ -632,6 +667,7 @@ class RenderedTemplates {
    * per placeholder.
    */
   addInserted(html: string, m: ComposeModule): void {
+    this.read = null;
     this.parts.push({
       part: "placeholder",
       html,
@@ -642,12 +678,23 @@ class RenderedTemplates {
   }
 
   anyEndsOutsideContent(): boolean {
-    return anyEndsOutsideContent(this.parts.map((p) => p.html));
+    return anyPartEndsOutsideContent(this.readParts());
+  }
+
+  /** #1822 — whether a plugin's value renders on the page, in a part this composer rendered or the caller's. */
+  carriesPluginValues(): boolean {
+    return this.pluginValues;
   }
 
   /** #1818 — the parts that do not end in content, as the AI repairs them; `first` go before them. */
   leftOpen(first: readonly RenderedPart[] = []): MarkupLeftOpen[] {
-    return partsLeftOpen([...first, ...this.parts]);
+    return partsLeftOpen([...first, ...this.readParts()]);
+  }
+
+  /** The parts, their renders read where the page carries plugin values or refuses them. */
+  private readParts(): RenderedPart[] {
+    this.read ??= readRenderedParts(this.parts, this.readRenders || this.pluginValues);
+    return this.read;
   }
 }
 
@@ -797,6 +844,12 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * (its pre-rendered modules): refuse every plugin value the composer renders.
    */
   readonly refusePluginValues?: boolean;
+  /**
+   * #1822 — the caller's pre-rendered modules carry plugin values: the page
+   * does, so the composer reads the end of every part it renders from the
+   * render (`readRenderedParts`).
+   */
+  readonly pluginValues?: boolean;
 }
 
 /**
@@ -871,6 +924,8 @@ export interface ComposeWithLayoutOutput extends ComposeOutput {
    * them again refusing theirs.
    */
   readonly openMarkup: boolean;
+  /** #1822 — a plugin's value renders in a part this composer rendered, or the caller said its own do. */
+  readonly pluginValues: boolean;
 }
 
 export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWithLayoutOutput {
@@ -925,7 +980,7 @@ function composePageWithLayoutOnce(
   if (input.layoutCss.trim().length > 0) cssParts.push(input.layoutCss);
   if (input.templateCss.trim().length > 0) cssParts.push(input.templateCss);
 
-  const used = new RenderedTemplates(input.nestedModules);
+  const used = new RenderedTemplates(input.nestedModules, open, input.pluginValues === true);
 
   // 1. Render the page modules into the template (slot replacement only;
   //    no head/body manipulation here — that belongs to the layout).
@@ -1105,6 +1160,7 @@ function composePageWithLayoutOnce(
     moduleFailures,
     contentHtml: innerBody,
     openMarkup: open || used.anyEndsOutsideContent(),
+    pluginValues: used.carriesPluginValues(),
     // Read only when a part is open: most pages have none, and each part
     // costs a lookup. The template ends outside content in the layout
     // when `frame.open`.

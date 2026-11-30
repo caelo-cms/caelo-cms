@@ -70,6 +70,11 @@
  * Unlike `field-not-declared` these block Publish live: an unknown
  * `{{name}}` can be literal copy, a broken path cannot. A Stage reports
  * them instead of stopping (#1604).
+ * #1729: `plugin-value-refused:<plugin>.<source>.<field>:<rule>` for a
+ * plugin's value refused where its placeholder stands (§4.5 of
+ * docs/dev/external-plugin-brokers.md); #1822: `…:context-rendered-<where>`
+ * for one the render-time verification found elsewhere in the rendered HTML
+ * than the reading of the template put it (`template-verification.ts`).
  * #1748: `value-breaks-markup:<field>:<rule>` for a core value that
  * changes the markup around its placeholder (a `<?xml` in element content,
  * a `</div>`, a quote in its attribute; `core-value-structure.ts`). The
@@ -119,13 +124,27 @@ import type { ListHolder, ListPageContext } from "./lists/resolve.js";
 import { parseLinkFieldValue } from "./lists/resolve-values.js";
 import { stripCdataGuards } from "./strip-cdata.js";
 import { placeholderContexts } from "./template-contexts.js";
-import { renderSections } from "./template-sections.js";
+import { renderSections, type SectionPartialResolver } from "./template-sections.js";
+import {
+  type PlacedPartial,
+  type PlacedPluginValue,
+  type TrackedRestore,
+  verifyPlacedValues,
+} from "./template-verification.js";
 
 export {
   describeFieldPathProblems,
+  describeUndeclaredSections,
   type FieldPathProblem,
   fieldPathProblems,
+  type UndeclaredSection,
+  undeclaredSectionsInMarkup,
 } from "./template-sections.js";
+export {
+  RENDERED_NESTED_RULE,
+  RENDERED_REPEATED_RULE_PREFIX,
+  RENDERED_RULE_PREFIX,
+} from "./template-verification.js";
 
 // Override Mustache's default HTML escape — module HTML substitutes
 // raw. The engine module is the only workspace importer of mustache,
@@ -203,20 +222,32 @@ export function templateFieldsFromJson(raw: unknown): TemplateField[] {
  * {@link RenderTemplateInput.partials}) on demand, or `undefined` when
  * the caller has no renderer for it. `ref` is passed for the module
  * field of a list entry (key `list:<field>/<itemId>/<entryField>`),
- * whose value the caller cannot look up by field name.
+ * whose value the caller cannot look up by field name. A
+ * {@link NestedPartial} also says whether a plugin's value renders in it,
+ * so the parent verifies where it lands (#1822); a plain string is taken
+ * as carrying none.
  */
 export type PartialResolver = (
   key: string,
   ref?: { readonly moduleId: string; readonly contentInstanceId: string },
   placement?: NestedPlacement,
-) => string | undefined;
+) => string | NestedPartial | undefined;
+
+/** #1822 — a nested module's rendered HTML, and whether a plugin's value renders in it (at any depth). */
+export interface NestedPartial {
+  readonly html: string;
+  readonly pluginValues: boolean;
+}
 
 /**
  * #1729 — where a nested module renders in its parent: `content` (plain
  * HTML element content, where its own template's reading holds) or
  * `outside` (anywhere else: render it with `refusePluginValues`).
+ * #1822: `rendered-outside` — the reading put it in plain content, but the
+ * rendered parent does not (`template-verification.ts`): render it
+ * refusing its plugins' values with `context-rendered-nested`.
  */
-export type NestedPlacement = "content" | "outside";
+export type NestedPlacement = "content" | "outside" | "rendered-outside";
 
 /** The rule a nested module placed outside plain element content refuses its plugins' values with. */
 export const NESTED_PLACEMENT_RULE = "context-nested-placement";
@@ -289,6 +320,14 @@ export interface RenderTemplateOutput {
   readonly html: string;
   /** Structured failure channel — see file-level comment for the markers. */
   readonly missingSlots: readonly string[];
+  /** #1822 — a plugin's value renders in the HTML, in this module or a nested one. */
+  readonly pluginValues: boolean;
+  /**
+   * #1822 — whether the rendered HTML ends in plain HTML content, as the
+   * render-time verification read it; set only when the render verified
+   * plugin values (see `template-verification.ts`).
+   */
+  readonly endsInContent?: boolean;
 }
 
 interface NestedRef {
@@ -435,6 +474,10 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
     sentinels.set(key, original);
     return key;
   };
+  // #1822 — the plugin values and the nested modules carrying them that
+  // this render placed, verified where they land once it rendered.
+  const placedValues: PlacedPluginValue[] = [];
+  const placedPartials: PlacedPartial[] = [];
 
   // 0. Defensively unwrap XHTML-style CDATA guards the model sometimes
   //    emits around inline <style>/<script> — they otherwise survive the
@@ -443,9 +486,11 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   //    modules; this covers any already-stored HTML + the deploy render.
   const sourceHtml = stripCdataGuards(input.html);
 
-  // #1729 — a nested module learns where its parent puts it.
+  // #1729 — a nested module learns where its parent puts it. The partial
+  // comes back wrapped in its sentinel; one placed in content that carries
+  // plugin values is verified where it lands (#1822).
   let outside: ReadonlySet<string> | null = null;
-  const partials: PartialResolver = (key, ref) => {
+  const partials: SectionPartialResolver = (key, ref) => {
     outside ??= new Set(
       [...placeholderContexts(sourceHtml).nestedOutsideContent].map((n) => n.toLowerCase()),
     );
@@ -453,7 +498,14 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
       input.refusePluginValues !== undefined || outside.has(partialName(key))
         ? "outside"
         : "content";
-    return resolve(key, ref, placement);
+    const nested = resolve(key, ref, placement);
+    if (nested === undefined) return undefined;
+    const html = typeof nested === "string" ? nested : nested.html;
+    const sentinel = mkSentinel(html);
+    if (placement === "content" && typeof nested !== "string" && nested.pluginValues) {
+      placedPartials.push({ sentinel, key, ...(ref ? { ref } : {}) });
+    }
+    return sentinel;
   };
 
   // The view Mustache renders the {{name}} primitives with (step 3).
@@ -522,7 +574,8 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
       ? { refusePluginValues: input.refusePluginValues }
       : {}),
     renderModuleList: (name, field) =>
-      renderModuleList(name, field as TemplateField, cvs, partials, missing, mkSentinel),
+      renderModuleList(name, field as TemplateField, cvs, partials, missing),
+    placed: (value) => placedValues.push(value),
   });
 
   // 2. {{>name}} single partials.
@@ -618,13 +671,54 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   // 5. Restore sentinels in one pass. A single replace never re-scans
   //    the text it inserts, so restored content cannot be mistaken for a
   //    sentinel (and a list of N items costs one scan, not N).
-  let final =
+  const sentinelRe = new RegExp(`${sentinelPrefix}\\d+__`, "g");
+  const restore = (): string =>
     sentinels.size === 0
       ? rendered
-      : rendered.replace(
-          new RegExp(`${sentinelPrefix}\\d+__`, "g"),
-          (key) => sentinels.get(key) ?? key,
-        );
+      : rendered.replace(sentinelRe, (key) => sentinels.get(key) ?? key);
+  // The same restore, saying where it pasted the text of `keys` (#1822).
+  const restoreTracked = (keys: ReadonlySet<string>): TrackedRestore => {
+    let html = "";
+    let at = 0;
+    const ranges = new Map<string, [number, number][]>();
+    for (const m of rendered.matchAll(sentinelRe)) {
+      html += rendered.slice(at, m.index);
+      const text = sentinels.get(m[0]) ?? m[0];
+      if (keys.has(m[0])) {
+        const list = ranges.get(m[0]) ?? [];
+        list.push([html.length, html.length + text.length]);
+        ranges.set(m[0], list);
+      }
+      html += text;
+      at = m.index + m[0].length;
+    }
+    return { html: html + rendered.slice(at), ranges };
+  };
+  let final = restore();
+
+  // 5b. #1822 — check every plugin value where it landed (see
+  //     template-verification.ts): the rendered HTML is parsed as a browser
+  //     parses it, and each value's bytes must stand where its escaping
+  //     assumed. A value that landed anywhere else is refused like any
+  //     other: its tag stays raw. A refusal changes the page around it, so
+  //     the check runs again on what is left until nothing more is refused.
+  const verified = verifyPlacedValues({
+    sourceHtml,
+    values: placedValues,
+    partials: placedPartials,
+    sentinels,
+    restore: restoreTracked,
+    missing,
+    renderOutside: (p) => {
+      const nested = resolve(p.key, p.ref, "rendered-outside");
+      if (nested !== undefined) return typeof nested === "string" ? nested : nested.html;
+      // A renderer that cannot render it again leaves no partial at all:
+      // the module with values nothing vouches for never ships.
+      missing.push(`${NESTED_RENDERER_UNAVAILABLE}:${p.key}`);
+      return caeloMissingComment(`${NESTED_RENDERER_UNAVAILABLE} ${p.key}`);
+    },
+  });
+  if (verified.changed) final = restore();
 
   // 6. Resolve internal references (epic #724). Last, so values,
   //    defaults and list items substituted above are covered; nested
@@ -632,7 +726,12 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   //    resolved URL never matches the reference grammar again.
   final = resolveLinkRefsInHtml(final, input.linkResolver, missing);
 
-  return { html: final, missingSlots: missing };
+  return {
+    html: final,
+    missingSlots: missing,
+    pluginValues: verified.pluginValues,
+    ...(verified.endsInContent !== undefined ? { endsInContent: verified.endsInContent } : {}),
+  };
 }
 
 /**
@@ -705,9 +804,8 @@ function renderModuleList(
   name: string,
   field: TemplateField,
   cvs: Readonly<Record<string, unknown>>,
-  partials: PartialResolver,
+  partials: SectionPartialResolver,
   missing: string[],
-  mkSentinel: (original: string) => string,
 ): string {
   const raw = Object.hasOwn(cvs, name) ? cvs[name] : field.default;
   if (!Array.isArray(raw)) return "";
@@ -720,6 +818,7 @@ function renderModuleList(
       continue;
     }
     const partialKey = `${name}__${i}`;
+    // Already wrapped in its sentinel (SectionPartialResolver).
     const partialHtml = partials(partialKey);
     if (partialHtml === undefined) {
       // The caller rendered without a nested-module resolver (the
@@ -731,7 +830,7 @@ function renderModuleList(
       parts.push(`<!-- caelo:module-list ${name} needs recursive renderer (compose path) -->`);
       continue;
     }
-    parts.push(mkSentinel(partialHtml));
+    parts.push(partialHtml);
   }
   return parts.join("");
 }
@@ -741,7 +840,7 @@ function renderPartialRef(
   name: string,
   fields: Map<string, TemplateField>,
   cvs: Readonly<Record<string, unknown>>,
-  partials: PartialResolver,
+  partials: SectionPartialResolver,
   missing: string[],
   mkSentinel: (original: string) => string,
 ): string {
@@ -767,11 +866,12 @@ function renderPartialRef(
     missing.push(`module-ref-malformed:${name}`);
     return comment(`module-ref-malformed ${name}`);
   }
+  // Already wrapped in its sentinel (SectionPartialResolver).
   const partialHtml = partials(name);
   if (partialHtml === undefined) {
     // See renderModuleList: rendered without a nested-module resolver.
     missing.push(`${NESTED_RENDERER_UNAVAILABLE}:${name}`);
     return `<!-- caelo:module ${name} needs recursive renderer (compose path) -->`;
   }
-  return mkSentinel(partialHtml);
+  return partialHtml;
 }

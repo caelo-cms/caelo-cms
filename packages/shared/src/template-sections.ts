@@ -38,7 +38,8 @@ import {
 } from "./lists/resolve-values.js";
 import type { ScopeEntry, ScopeValue } from "./lists/scope.js";
 import { pairSections } from "./section-pairs.js";
-import { placeholderContextAt } from "./template-contexts.js";
+import { placeholderContextAt, sectionTagsInMarkup } from "./template-contexts.js";
+import type { PlacedPluginValue } from "./template-verification.js";
 
 /** A field as the section pass needs it (subset of `TemplateField`). */
 export interface SectionField extends Partial<Omit<ListFieldSpec, "name" | "default">> {
@@ -47,7 +48,11 @@ export interface SectionField extends Partial<Omit<ListFieldSpec, "name" | "defa
   readonly default?: unknown;
 }
 
-/** Renders the nested-module partial for `key`; `ref` is set for an entry's module field. */
+/**
+ * Renders the nested-module partial for `key`; `ref` is set for an entry's
+ * module field. Returns the partial's HTML already wrapped in a sentinel
+ * (`SectionEnv.mkSentinel`), so the engine can verify where it lands (#1822).
+ */
 export type SectionPartialResolver = (
   key: string,
   ref?: { readonly moduleId: string; readonly contentInstanceId: string },
@@ -85,6 +90,8 @@ export interface SectionEnv {
   readonly moduleText?: (name: string) => string | null;
   /** Renders a `module-list` field (inner block ignored), shared with the old engine path. */
   readonly renderModuleList: (name: string, field: SectionField) => string;
+  /** #1822 — told of every plugin value this pass placed (not of a refused or empty one). */
+  readonly placed?: (value: PlacedPluginValue) => void;
 }
 
 /** One `{{…}}` tag of the template. */
@@ -288,7 +295,23 @@ class SectionRenderer {
     if (origin.markup === "source" && result.html === value) {
       this.coreValue(start, value, field ?? origin.address);
     }
-    return result.html.length === 0 ? "" : this.env.mkSentinel(result.html);
+    // Empty, it adds nothing to the page; only in a URL does its place
+    // count, where the template's text around it makes the URL (#1822): an
+    // attribute the reading calls a URL, or the text of a `<noscript>` (or
+    // another text-only place), which is markup with scripting off.
+    const urlLike = context.kind === "url" || (context.kind === "text" && !context.markup);
+    if (result.html.length === 0 && !urlLike) return "";
+    const key = this.env.mkSentinel(result.html);
+    this.env.placed?.({
+      key,
+      start,
+      context,
+      origin,
+      source,
+      markup: result.html === value && context.kind === "text" && origin.type === "richtext",
+      emptyUnquoted: result.html === '""' && "quoted" in context && !context.quoted,
+    });
+    return key;
   }
 
   private text(from: number, to: number, st: RenderState): string {
@@ -638,12 +661,13 @@ class SectionRenderer {
       const frame = st.chain[st.chain.length - 1] as Frame;
       const field = this.listField(st);
       const key = `list:${field}/${frame.entry.id}/${t.name}`;
-      const html = this.env.partials(key, v.ref);
-      if (html === undefined) {
+      // Already wrapped in its sentinel (SectionPartialResolver).
+      const wrapped = this.env.partials(key, v.ref);
+      if (wrapped === undefined) {
         this.env.missing.push(`nested-renderer-unavailable:${field}[${frame.entry.id}].${t.name}`);
         return `<!-- caelo:module ${field}[${frame.entry.id}].${t.name} needs recursive renderer (compose path) -->`;
       }
-      return this.env.mkSentinel(html);
+      return wrapped;
     }
     if (v.kind === "text" && v.text.length === 0) return "";
     if (v.kind === "failed") return this.raw(source, v.marker);
@@ -1030,6 +1054,76 @@ export function moduleValueTags(
     if (field !== undefined) out.push({ start: at, name: field });
   }
   return out;
+}
+
+/** A section over no field of the module that stands inside a tag ({@link undeclaredSectionsInMarkup}). */
+export interface UndeclaredSection {
+  /** The open tag as written, e.g. `{{#cls}}`. */
+  readonly tag: string;
+  readonly name: string;
+  /** Where its tags stand: in a tag's name or attribute list, or only in an attribute's value. */
+  readonly where: "tag" | "value";
+}
+
+/**
+ * #1822 (C) — the sections of `html` over a name that is neither a field of
+ * the module nor a plugin's list source (`listSources`), outside list
+ * entries (whose keys only the render knows), whose open or close tag stands
+ * inside a tag ({@link sectionTagsInMarkup}). The engine renders such a
+ * section's tags as literal text (`field-not-declared`), so
+ * `<noscript{{#cls}} class="x"{{/cls}}>` becomes an element a browser does
+ * not read as `<noscript>`, and the markup after it, plugin values included,
+ * lands elsewhere than the module's reading says. Read at write time, so it
+ * is refused where it is authored; a section like that in text content (a
+ * code sample) is text and stays allowed.
+ */
+export function undeclaredSectionsInMarkup(
+  html: string,
+  fields: readonly { readonly name: string; readonly kind?: string }[],
+  listSources: ReadonlySet<string>,
+): UndeclaredSection[] {
+  const byName = new Map(fields.map((f) => [f.name.toLowerCase(), f.kind ?? "text"]));
+  const tokens = tokenize(html);
+  const pairs = matchSections(tokens);
+  if (pairs.size === 0) return [];
+  let inMarkup: ReadonlyMap<number, "tag" | "value"> | null = null;
+  const out: UndeclaredSection[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i] as Token;
+    const close = pairs.get(i);
+    if (close === undefined) continue;
+    const name = t.name.toLowerCase();
+    const head = name.split(".")[0] as string;
+    const kind = byName.get(head);
+    const source = kind === undefined && !name.includes(".") && listSources.has(name);
+    // A list, a module list, a plugin source or `page.*` opens entries:
+    // their keys are the entries', which only the render knows.
+    if (source || isContextHead(name) || (kind !== undefined && ENTRY_SCOPE_KINDS.has(kind))) {
+      i = close;
+      continue;
+    }
+    if (kind !== undefined) continue;
+    inMarkup ??= sectionTagsInMarkup(html);
+    const closing = tokens[close] as Token;
+    const at = [inMarkup.get(t.start), inMarkup.get(closing.start)];
+    if (at.includes("tag")) out.push({ tag: html.slice(t.start, t.end), name, where: "tag" });
+    else if (at.includes("value")) {
+      out.push({ tag: html.slice(t.start, t.end), name, where: "value" });
+    }
+  }
+  return out;
+}
+
+/** What the author does about `undeclared` (non-empty), for a write's refusal. */
+export function describeUndeclaredSections(undeclared: readonly UndeclaredSection[]): string {
+  const lines = undeclared.map(({ tag, name, where }) => {
+    const effect =
+      where === "tag"
+        ? "Caelo would write its tags into the tag as text, which changes how a browser reads the tag and everything after it"
+        : "Caelo would write its tags into the attribute's value as text, which visitors then see";
+    return `${tag}…{{/${name}}} stands inside a tag, and no field of this module is called \`${name}\`: ${effect}. Declare a field \`${name}\` in fields (kind boolean for a condition, list for entries), or remove the section tags.`;
+  });
+  return `Section(s) over no field of this module inside a tag, nothing was saved. ${lines.join(" ")}`;
 }
 
 /** What the author does about `problems` (non-empty): names the forms that work. */
