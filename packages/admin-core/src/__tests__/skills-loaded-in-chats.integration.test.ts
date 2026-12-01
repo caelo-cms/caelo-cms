@@ -41,15 +41,16 @@ async function makeSession(): Promise<string> {
   return id;
 }
 
-/** An assistant turn with these tool calls, written as the chat-runner writes it. */
+/** A turn with these tool calls; an assistant turn as the chat-runner writes it by default. */
 async function turn(
   chatSessionId: string,
   calls: { name: string; arguments: unknown }[],
+  role: "assistant" | "user" | "tool" = "assistant",
 ): Promise<string> {
   const r = await execute(registry, adapter, SYSTEM, "chat.append_message", {
     chatSessionId,
-    role: "assistant",
-    content: "",
+    role,
+    content: role === "assistant" ? "" : "a message that carries tool calls",
     toolCalls: calls.map((c, i) => ({ id: `${RUN}-${i}`, ...c })),
   });
   if (!r.ok) throw new Error(`append_message: ${JSON.stringify(r.error)}`);
@@ -124,6 +125,13 @@ describe("skills.loaded_in_chats", () => {
     await turn(chat, [{ name: "list_skills", arguments: { slugs: [slug("named-only")] } }]);
     await turn(chat, [{ name: "load_skill", arguments: { slugs: [slug("other")] } }]);
     expect(await loaded([slug("named-only")], daysAgo(14))).toEqual([]);
+  });
+
+  it("counts only assistant turns: a user or tool row carrying a load_skill call is not a load", async () => {
+    const chat = await makeSession();
+    await turn(chat, [{ name: "load_skill", arguments: { slugs: [slug("by-user")] } }], "user");
+    await turn(chat, [{ name: "load_skill", arguments: { slugs: [slug("by-tool")] } }], "tool");
+    expect(await loaded([slug("by-user"), slug("by-tool")], daysAgo(14))).toEqual([]);
   });
 
   it("ignores loads before `since`", async () => {

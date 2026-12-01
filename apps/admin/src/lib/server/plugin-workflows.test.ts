@@ -5,7 +5,9 @@ import {
   MAX_WORKFLOW_CHIPS,
   NEW_WORKFLOW_DAYS,
   newPluginWorkflows,
+  offeredPluginWorkflows,
   pluginWorkflowSuggestions,
+  USAGE_BATCH,
 } from "./plugin-workflows.js";
 
 const NOW = new Date("2026-12-01T12:00:00Z");
@@ -116,5 +118,50 @@ describe("plugin workflow chips (#519)", () => {
     expect(fresh.map((s) => s.slug)).toEqual(["new", "mid"]);
     // The caller asks about loads since the oldest of them went active.
     expect(fresh.at(-1)?.activatedAt).toBe(daysAgo(5));
+  });
+
+  test("asks about usage in batches, newest first, until three unused are found", async () => {
+    // More new workflows than one usage read takes, the newest batch all used.
+    const count = USAGE_BATCH + 5;
+    const skills = Array.from({ length: count }, (_, i) => ({
+      slug: `w-${i}`,
+      displayName: `Workflow ${i}`,
+      // i = 0 is the newest.
+      activatedAt: daysAgo(1 + i / 100),
+    }));
+    const plugins = new Set(skills.map((s) => s.slug));
+    const asked: { slugs: string[]; since: string }[] = [];
+    const usedNewest = new Set(skills.slice(0, USAGE_BATCH).map((s) => s.slug));
+    const shown = await offeredPluginWorkflows(skills, plugins, NOW, async (slugs, since) => {
+      asked.push({ slugs, since });
+      return slugs.filter((slug) => usedNewest.has(slug));
+    });
+    expect(labels(shown)).toEqual([
+      `Workflow ${USAGE_BATCH}`,
+      `Workflow ${USAGE_BATCH + 1}`,
+      `Workflow ${USAGE_BATCH + 2}`,
+    ]);
+    expect(asked.map((a) => a.slugs.length)).toEqual([USAGE_BATCH, 5]);
+    // Each batch asks since its own oldest workflow went active.
+    expect(asked[0]?.since).toBe(skills[USAGE_BATCH - 1]?.activatedAt);
+
+    // The common case: three unused in the first batch, one read.
+    asked.length = 0;
+    const first = await offeredPluginWorkflows(skills, plugins, NOW, async (slugs, since) => {
+      asked.push({ slugs, since });
+      return [];
+    });
+    expect(labels(first)).toEqual(["Workflow 0", "Workflow 1", "Workflow 2"]);
+    expect(asked).toHaveLength(1);
+
+    // Nothing new: no read at all.
+    asked.length = 0;
+    expect(
+      await offeredPluginWorkflows([], plugins, NOW, async (slugs, since) => {
+        asked.push({ slugs, since });
+        return [];
+      }),
+    ).toEqual([]);
+    expect(asked).toHaveLength(0);
   });
 });

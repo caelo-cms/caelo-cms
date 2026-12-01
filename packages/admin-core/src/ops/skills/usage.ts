@@ -46,7 +46,8 @@ export const skillsLoadedInChatsOp = defineOperation({
       FROM unnest(${textArray([...new Set(input.slugs)])}) AS s(slug)
       WHERE EXISTS (
         SELECT 1 FROM chat_messages m
-        WHERE m.tool_calls @> '[{"name": "load_skill"}]'::jsonb
+        WHERE m.role = 'assistant'
+          AND m.tool_calls @> '[{"name": "load_skill"}]'::jsonb
           AND m.created_at >= ${input.since}::timestamptz
           AND m.tool_calls @> jsonb_build_array(jsonb_build_object(
                 'name', 'load_skill',

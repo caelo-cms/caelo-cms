@@ -30,7 +30,7 @@ import {
 } from "#lib/server/link-notice.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { loadEditorToolbar } from "#lib/server/plugin-toolbar.js";
-import { newPluginWorkflows, pluginWorkflowSuggestions } from "#lib/server/plugin-workflows.js";
+import { offeredPluginWorkflows } from "#lib/server/plugin-workflows.js";
 import { publishChangedPages } from "#lib/server/publish-changed-pages.js";
 import { publishLiveFailure } from "#lib/server/publish-live-failure.js";
 import { getQueryContext } from "#lib/server/query.js";
@@ -426,27 +426,23 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
           .flatMap((plugin) => (plugin.definition.skills ?? []).map((skill) => skill.slug)),
       );
       // Only a plugin's new workflows are offered, and only until a chat
-      // used them (plugin-workflows.ts): ask about the new ones alone,
-      // since the oldest of them went active.
-      const now = new Date();
-      const fresh = newPluginWorkflows(skills, slugs, now);
-      const oldest = fresh.at(-1);
-      if (oldest) {
-        const usedR = await timing.time("suggestions-used", () =>
-          execute(registry, adapter, locals.ctx, "skills.loaded_in_chats", {
-            slugs: fresh.map((skill) => skill.slug),
-            since: new Date(oldest.activatedAt).toISOString(),
+      // used them (plugin-workflows.ts).
+      try {
+        pluginSuggestions = await timing.time("suggestions-used", () =>
+          offeredPluginWorkflows(skills, slugs, new Date(), async (asked, since) => {
+            const r = await execute(registry, adapter, locals.ctx, "skills.loaded_in_chats", {
+              slugs: asked,
+              since,
+            });
+            if (!r.ok) throw new Error(opErrorMessage(r.error, "skills.loaded_in_chats failed"));
+            return (r.value as { loaded: string[] }).loaded;
           }),
         );
-        if (usedR.ok) {
-          const used = new Set((usedR.value as { loaded: string[] }).loaded);
-          pluginSuggestions = pluginWorkflowSuggestions(fresh, slugs, used, now);
-          firstRunSuggestions = pluginSuggestions;
-        } else {
-          // Without the answer every new workflow would read as unused; the
-          // chat opens without chips instead, and the log says why.
-          console.error("[edit] workflow usage read failed", { error: usedR.error });
-        }
+        firstRunSuggestions = pluginSuggestions;
+      } catch (e) {
+        // Without the answer every new workflow would read as unused; the
+        // chat opens without chips instead, and the log says why.
+        console.error("[edit] workflow usage read failed", { error: (e as Error).message });
       }
     }
   }

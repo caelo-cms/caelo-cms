@@ -24,13 +24,8 @@ export const MAX_WORKFLOW_CHIPS = 3;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * The most new workflows {@link newPluginWorkflows} returns: what
- * `skills.loaded_in_chats` takes in one call. No install activates more
- * plugin skills than that within {@link NEW_WORKFLOW_DAYS}; if one did, the
- * newest are the ones that matter.
- */
-const MAX_NEW_WORKFLOWS = 50;
+/** The most slugs one `skills.loaded_in_chats` call takes. */
+export const USAGE_BATCH = 50;
 
 interface VisibleSkill {
   slug: string;
@@ -46,8 +41,8 @@ interface VisibleSkill {
 /**
  * The plugin workflows new enough to offer: skills of a plugin that runs
  * here and went active within {@link NEW_WORKFLOW_DAYS} before `now`,
- * newest first, at most {@link MAX_NEW_WORKFLOWS}. Whether a chat used
- * them is the caller's next question, asked only for these.
+ * newest first. Whether a chat used them is the next question, asked only
+ * for these ({@link offeredPluginWorkflows}).
  *
  * @param pluginSkillSlugs - the skills of the plugins that run here; a
  *   standalone skill is not a plugin workflow and is never offered.
@@ -66,8 +61,7 @@ export function newPluginWorkflows<S extends VisibleSkill>(
   );
   // Stable: the skills one activation brought share the stamp and keep the
   // order they were listed in.
-  fresh.sort((a, b) => Date.parse(b.activatedAt) - Date.parse(a.activatedAt));
-  return fresh.slice(0, MAX_NEW_WORKFLOWS);
+  return fresh.sort((a, b) => Date.parse(b.activatedAt) - Date.parse(a.activatedAt));
 }
 
 /**
@@ -100,4 +94,47 @@ export function pluginWorkflowSuggestions(
       label: skill.displayName,
       message: `Help me with “${skill.displayName}”. First ask what I want to achieve.`,
     }));
+}
+
+/**
+ * Which slugs of `slugs` a chat loaded at or after `since` (ISO); throws
+ * when it cannot tell. Live Edit answers it with `skills.loaded_in_chats`.
+ */
+export type LoadedAmong = (slugs: string[], since: string) => Promise<readonly string[]>;
+
+/**
+ * The chips a new chat shows ({@link pluginWorkflowSuggestions}), asking
+ * which new workflows a chat used in batches of {@link USAGE_BATCH}, newest
+ * first, until {@link MAX_WORKFLOW_CHIPS} unused ones are found. Usually
+ * one call: an install rarely activates more than a handful of plugin
+ * skills in two weeks, but a used newest batch must not hide an unused
+ * older workflow.
+ */
+export async function offeredPluginWorkflows(
+  skills: readonly VisibleSkill[],
+  pluginSkillSlugs: ReadonlySet<string>,
+  now: Date,
+  loadedAmong: LoadedAmong,
+): Promise<ChatSuggestion[]> {
+  const fresh = newPluginWorkflows(skills, pluginSkillSlugs, now);
+  const used = new Set<string>();
+  let shown: ChatSuggestion[] = [];
+  for (let start = 0; start < fresh.length; start += USAGE_BATCH) {
+    const batch = fresh.slice(start, start + USAGE_BATCH);
+    const oldest = batch[batch.length - 1] as (typeof batch)[number];
+    const loaded = await loadedAmong(
+      batch.map((skill) => skill.slug),
+      new Date(oldest.activatedAt).toISOString(),
+    );
+    for (const slug of loaded) used.add(slug);
+    // The chips of the batches asked so far come before any later one.
+    shown = pluginWorkflowSuggestions(
+      fresh.slice(0, start + USAGE_BATCH),
+      pluginSkillSlugs,
+      used,
+      now,
+    );
+    if (shown.length === MAX_WORKFLOW_CHIPS) break;
+  }
+  return shown;
 }

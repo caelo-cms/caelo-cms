@@ -10,8 +10,8 @@
 -- turns since the workflow went active, at most 14 days, across every
 -- chat; chat_messages has no index on created_at alone, so without this
 -- one it would scan every message ever written. Partial: only the few
--- turns that loaded a skill are indexed, and the op's WHERE repeats the
--- predicate as a literal so the planner can prove it.
+-- assistant turns that loaded a skill are indexed, and the op's WHERE
+-- repeats the predicate as a literal so the planner can prove it.
 --
 -- CONCURRENTLY, like 0463: chat_messages grows with every turn, and a plain
 -- CREATE INDEX would hold its writes for the whole build. Dropped first so
@@ -21,4 +21,4 @@ DROP INDEX CONCURRENTLY IF EXISTS chat_messages_skill_loads_idx;
 --> statement-breakpoint
 CREATE INDEX CONCURRENTLY chat_messages_skill_loads_idx
   ON chat_messages (created_at)
-  WHERE tool_calls @> '[{"name": "load_skill"}]'::jsonb;
+  WHERE role = 'assistant' AND tool_calls @> '[{"name": "load_skill"}]'::jsonb;
