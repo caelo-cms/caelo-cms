@@ -735,6 +735,13 @@ interface CloudRunArgs {
   readonly resourceName?: string;
   readonly minInstances: number;
   readonly maxInstances: number;
+  /**
+   * #1772 — the labels recording which of the service's budgeted settings
+   * this stack set from the database tier's size (pool-budget-stack.ts
+   * BUDGET_RECORD_LABELS). `upgrade` reads them to tell Caelo's values,
+   * which follow the database, from the operator's, which stay.
+   */
+  readonly budgetLabels?: Readonly<Record<string, string>>;
   readonly memory: string;
   readonly timeout: string;
   /**
@@ -792,6 +799,8 @@ function cloudRunService(args: CloudRunArgs): gcp.cloudrunv2.Service {
       // others get a 403 from IAP's login challenge.
       iapEnabled: args.iapEnabled ?? false,
       deletionProtection,
+      // Labels another writer adds stay (the provider manages only these).
+      ...(args.budgetLabels ? { labels: { ...args.budgetLabels } } : {}),
       template: {
         serviceAccount: serviceSa[args.serviceName].email,
         scaling: {
@@ -898,6 +907,7 @@ const gatewaySvc = deployGateways
       resourceName: `${namePrefix}-data-gateway`,
       minInstances: gatewayMinInstances,
       maxInstances: gatewayMaxInstances,
+      budgetLabels: poolBudget.recordLabels.gateway,
       // Epic #1644 — collection index files are cached in memory.
       memory: GATEWAY_MEMORY_DEFAULT,
       // Firebase Hosting cuts a rewritten request at 60 s anyway.
@@ -940,6 +950,7 @@ const adminSvc = cloudRunService({
   serviceName: "admin",
   minInstances: adminMinInstances,
   maxInstances: adminMaxInstances,
+  budgetLabels: poolBudget.recordLabels.admin,
   memory: adminMemory,
   timeout: "3600s",
   // v0.3.1 — admin is internet-reachable but gated by Cloud Run

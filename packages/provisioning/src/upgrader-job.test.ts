@@ -492,7 +492,7 @@ describe("runUpgraderJob", () => {
       expect.objectContaining({
         level: "warn",
         message:
-          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100). The admin: at most 1 instance (Cloud Run's default of 100 before), each with a cms_admin pool of 4 and a cms_public pool of 4. The visitor gateway: at most 8 instances (Cloud Run's default of 100 before). A larger database tier holds more instances and larger pools.",
+          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (none set before, which is Cloud Run's 100); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 8 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one.",
       }),
     );
     const describe = step(
@@ -509,6 +509,12 @@ describe("runUpgraderJob", () => {
     expect(roll).toContain("--image ");
     expect(roll).toContain("--max-instances=1");
     expect(roll).toMatch(/CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4/);
+    // What it set is recorded on the service in the same revision, with
+    // the right the job holds to update that service: the next update
+    // tells Caelo's values, which follow the database, from the Owner's.
+    expect(roll).toContain(
+      "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+    );
     // The upgrader changes nothing on the database server.
     expect(order.some((l) => /^gcloud sql instances patch/.test(l))).toBe(false);
   });

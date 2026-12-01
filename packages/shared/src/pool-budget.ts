@@ -170,6 +170,17 @@ export interface PoolBudgetInput {
    * upgrader, converge). They run one query at a time.
    */
   readonly jobsReserve: number;
+  /**
+   * #1772 — the most connections one admin instance's cms_admin pool may
+   * get, whatever the splits leave. A pool is at its cap whenever its
+   * instance works (docs/dev/connection-budget.md), so an install that runs
+   * fewer instances than its server holds must not hand one instance all
+   * the rest: on a 3.75 GB server that is 43 connections on one instance.
+   * The callers pass the pool of the tier's own scale-out
+   * (pool-budget-fit.ts) or, for a pool an operator set, that value. Absent:
+   * the splits alone size the pool.
+   */
+  readonly adminPoolCeiling?: number;
 }
 
 /** The named consumers the budget sets aside before it sizes the admin's cms_admin pool. */
@@ -223,10 +234,11 @@ export interface PoolBudget {
   /** Connections no pool may use (the remainder of the per-instance split). */
   readonly unassigned: number;
   /**
-   * #1772 — which of the two splits sized {@link adminPoolMax}: the
-   * server's `max_connections` or its memory.
+   * #1772 — what sized {@link adminPoolMax}: the server's
+   * `max_connections`, its memory, or the caller's
+   * {@link PoolBudgetInput.adminPoolCeiling} when that is below both.
    */
-  readonly limitedBy: "connections" | "memory";
+  readonly limitedBy: "connections" | "memory" | "ceiling";
   /** #1772 — the memory half; `null` when the input states no server memory. */
   readonly memory: PoolBudgetMemory | null;
 }
@@ -330,7 +342,8 @@ function evaluate(input: PoolBudgetInput): Evaluation {
         );
   if (byConnections < ADMIN_POOL_FLOOR) return { ok: false, half: "connections", reserves, memory };
   if (byMemory < ADMIN_POOL_FLOOR) return { ok: false, half: "memory", reserves, memory };
-  const adminPoolMax = Math.min(byConnections, byMemory);
+  const bySplits = Math.min(byConnections, byMemory);
+  const adminPoolMax = Math.min(bySplits, input.adminPoolCeiling ?? bySplits);
   const adminPoolsMb = input.adminMaxInstances * adminPoolMax * BACKEND_MEMORY_MB.adminPool;
   return {
     ok: true,
@@ -342,7 +355,8 @@ function evaluate(input: PoolBudgetInput): Evaluation {
       generatorPoolMax: GENERATOR_POOL_MAX,
       reserves,
       unassigned: forAdmin - adminPoolMax * input.adminMaxInstances,
-      limitedBy: byMemory < byConnections ? "memory" : "connections",
+      limitedBy:
+        adminPoolMax < bySplits ? "ceiling" : byMemory < byConnections ? "memory" : "connections",
       memory:
         memory === null
           ? null
@@ -401,12 +415,61 @@ export function largestFittingCount(
   return low * step;
 }
 
+/**
+ * #1772 — the formula's refusal of a scale-out the server cannot hold.
+ *
+ * Its `message` is worded for a stack (it names the stack's knobs, and is
+ * what `pulumi preview` prints). A caller with no knobs to offer, an update
+ * that reads a running server, words its own from the fields
+ * (provisioning `upgrade/budget-refusal.ts`).
+ */
+export class PoolBudgetRefusal extends Error {
+  /** Which half the scale-out does not fit: the server's connections or its memory. */
+  readonly half: "connections" | "memory";
+  /** The scale-out that was refused. */
+  readonly input: PoolBudgetInput;
+  readonly reserves: readonly PoolBudgetReserve[];
+  /** `max_connections` this scale-out needs (reserves plus the minimum pools). */
+  readonly neededConnections: number;
+  /** The memory half's numbers; `null` when the input states no server memory. */
+  readonly memory: BackendMemory | null;
+  /** MB the scale-out's connections hold (reserves plus the minimum pools). */
+  readonly neededBackendsMb: number;
+
+  constructor(
+    message: string,
+    facts: Pick<
+      PoolBudgetRefusal,
+      "half" | "input" | "reserves" | "neededConnections" | "memory" | "neededBackendsMb"
+    >,
+  ) {
+    super(message);
+    this.name = "PoolBudgetRefusal";
+    this.half = facts.half;
+    this.input = facts.input;
+    this.reserves = facts.reserves;
+    this.neededConnections = facts.neededConnections;
+    this.memory = facts.memory;
+    this.neededBackendsMb = facts.neededBackendsMb;
+  }
+}
+
+/** What a refused scale-out needs, in connections and in MB. */
+function neededFor(input: PoolBudgetInput, reserves: readonly PoolBudgetReserve[]) {
+  const pools = ADMIN_POOL_FLOOR * input.adminMaxInstances;
+  return {
+    neededConnections: reserves.reduce((sum, r) => sum + r.connections, 0) + pools,
+    neededBackendsMb:
+      reserves.reduce((sum, r) => sum + r.memoryMb, 0) + pools * BACKEND_MEMORY_MB.adminPool,
+  };
+}
+
 /** The refusal for a server whose memory cannot hold the scale-out, with the next step. */
 function memoryRefusal(
   input: PoolBudgetInput,
   reserves: readonly PoolBudgetReserve[],
   memory: BackendMemory,
-): Error {
+): PoolBudgetRefusal {
   const perInstanceMb = ADMIN_POOL_FLOOR * BACKEND_MEMORY_MB.adminPool;
   const reservedMb = reserves.reduce((sum, r) => sum + r.memoryMb, 0);
   const poolsMb = input.adminMaxInstances * perInstanceMb;
@@ -430,11 +493,12 @@ function memoryRefusal(
         ? `Lower ${input.adminMaxInstances === 1 ? "" : "adminMaxInstances to 1 and "}gatewayMaxInstances to ${fewerGateway}, or choose ${tier}.`
         : `Choose ${tier}.`;
   const instances = `${input.adminMaxInstances} admin instance${input.adminMaxInstances === 1 ? "" : "s"}`;
-  return new Error(
+  return new PoolBudgetRefusal(
     `pool budget: a database server with ${memory.serverMb} MB of memory cannot hold ${instances} with the minimum of ${ADMIN_POOL_FLOOR} cms_admin connections each. ` +
       `After shared_buffers (${memory.sharedBuffersMb} MB) and the headroom for the server itself (${memory.headroomMb} MB), ${memory.backendsMb} MB are left for connections; ` +
       `the reserved ones hold ${reservedMb} MB (${breakdown}), and ${input.adminMaxInstances} × ${ADMIN_POOL_FLOOR} cms_admin connections hold ${poolsMb} MB (${BACKEND_MEMORY_MB.adminPool} MB each): ${neededMb} MB in all. ` +
       nextStep,
+    { half: "memory", input, reserves, memory, ...neededFor(input, reserves) },
   );
 }
 
@@ -459,10 +523,13 @@ function memoryRefusal(
  *   (adminMaxInstances × BACKEND_MEMORY_MB.adminPool))`, every reserve
  *   counted at what its connections hold (pool-budget-memory.ts).
  *
- * @throws Error naming what to change when the server cannot give every
- *   admin instance at least {@link ADMIN_POOL_FLOOR} cms_admin connections:
- *   the connections needed, or the admin instances its memory holds and the
- *   memory a larger tier needs.
+ * A caller's {@link PoolBudgetInput.adminPoolCeiling} bounds the result: the
+ * pool is the smaller of the two splits and the ceiling.
+ *
+ * @throws PoolBudgetRefusal naming what to change when the server cannot
+ *   give every admin instance at least {@link ADMIN_POOL_FLOOR} cms_admin
+ *   connections: the connections needed, or the admin instances its memory
+ *   holds and the memory a larger tier needs.
  *
  * @example
  *   computePoolBudget({ maxConnections: 100, database: { memoryMb: 3840 },
@@ -479,6 +546,9 @@ export function computePoolBudget(input: PoolBudgetInput): PoolBudget {
   positiveInteger(input.maintenanceReserve, "maintenanceReserve", 0);
   positiveInteger(input.migrationsReserve, "migrationsReserve", 0);
   positiveInteger(input.jobsReserve, "jobsReserve", 0);
+  if (input.adminPoolCeiling !== undefined) {
+    positiveInteger(input.adminPoolCeiling, "adminPoolCeiling", MIN_POOL_MAX);
+  }
   if (input.database !== null) {
     positiveInteger(input.database.memoryMb, "database.memoryMb", 1);
     if (input.database.sharedBuffersMb !== undefined) {
@@ -505,13 +575,17 @@ export function computePoolBudget(input: PoolBudgetInput): PoolBudget {
   if (result.half === "memory" && result.memory !== null) {
     throw memoryRefusal(input, result.reserves, result.memory);
   }
-  const reserved = result.reserves.reduce((sum, r) => sum + r.connections, 0);
-  const needed = reserved + ADMIN_POOL_FLOOR * input.adminMaxInstances;
+  const needed = neededFor(input, result.reserves);
   const breakdown = result.reserves.map((r) => `${r.name} ${r.connections}`).join(", ");
-  throw new Error(
-    `pool budget: max_connections ${input.maxConnections} cannot give each of ${input.adminMaxInstances} admin instances the minimum of ${ADMIN_POOL_FLOOR} cms_admin connections ` +
-      `(reserved: ${breakdown}; ${needed} needed). Raise maxConnections to at least ${needed} (a larger database tier may be required), ` +
-      "or lower adminMaxInstances / gatewayMaxInstances / stagingGatewayMaxInstances.",
+  // The smallest scale-out has nothing left to lower.
+  const smallest = input.adminMaxInstances === 1 && input.gatewayMaxInstances <= 1;
+  throw new PoolBudgetRefusal(
+    `pool budget: max_connections ${input.maxConnections} cannot give each of ${input.adminMaxInstances} admin instance${input.adminMaxInstances === 1 ? "" : "s"} the minimum of ${ADMIN_POOL_FLOOR} cms_admin connections ` +
+      `(reserved: ${breakdown}; ${needed.neededConnections} needed). Raise maxConnections to at least ${needed.neededConnections} (a larger database tier may be required)` +
+      (smallest
+        ? "."
+        : ", or lower adminMaxInstances / gatewayMaxInstances / stagingGatewayMaxInstances."),
+    { half: "connections", input, reserves: result.reserves, memory: result.memory, ...needed },
   );
 }
 

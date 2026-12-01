@@ -28,11 +28,13 @@ pulumi.runtime.setAllConfig(
 
 /**
  * #1772 — what the connection budget sets on a Cloud Run service: the most
- * instances it may start and its pool env.
+ * instances it may start, its pool env, and the labels that record which of
+ * them the stack set from the database tier's size.
  */
 interface ServiceBudget {
   readonly maxInstances?: number;
   readonly poolEnv?: Record<string, string>;
+  readonly budgetLabels?: Record<string, string>;
 }
 
 function serviceBudget(inputs: Record<string, unknown>): ServiceBudget {
@@ -47,11 +49,17 @@ function serviceBudget(inputs: Record<string, unknown>): ServiceBudget {
       .filter((e) => /^CAELO_DB_(PUBLIC_)?POOL_MAX$/.test(e.name))
       .map((e) => [e.name, e.value ?? ""]),
   );
+  const budgetLabels = Object.fromEntries(
+    Object.entries((inputs.labels as Record<string, string> | undefined) ?? {}).filter(([key]) =>
+      key.startsWith("caelo-budget-"),
+    ),
+  );
   return {
     ...(template?.scaling?.maxInstanceCount === undefined
       ? {}
       : { maxInstances: template.scaling.maxInstanceCount }),
     poolEnv,
+    budgetLabels,
   };
 }
 
