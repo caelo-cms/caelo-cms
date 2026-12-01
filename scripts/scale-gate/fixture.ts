@@ -119,6 +119,14 @@ async function main(): Promise<void> {
   const historyShape = argValue("--history", "pages");
   if (historyShape !== "pages" && historyShape !== "searchviu")
     throw new Error("--history must be pages or searchviu");
+  // With the searchVIU shape: scale what is pending by this page count
+  // instead of the site's. The per-flow budget compares two site sizes
+  // that hold the same open work.
+  const pendingPagesArg = argValue("--pending-pages", "");
+  const pendingPages = pendingPagesArg === "" ? undefined : Number.parseInt(pendingPagesArg, 10);
+  if (pendingPages !== undefined && (!Number.isInteger(pendingPages) || pendingPages < 1)) {
+    throw new Error("--pending-pages must be a positive integer");
+  }
   const historyFactor = Number.parseFloat(argValue("--history-factor", "1"));
   if (!Number.isFinite(historyFactor) || historyFactor <= 0)
     throw new Error("--history-factor must be a positive number");
@@ -599,6 +607,7 @@ async function main(): Promise<void> {
           tx,
           pages: n,
           factor: historyFactor,
+          ...(pendingPages === undefined ? {} : { pendingPages }),
           generation: "sg",
           pending: true,
           actorId: owner.id,

@@ -86,6 +86,14 @@ export interface HistoryShapeInput {
   /** History per page relative to searchVIU's (1 = the same). */
   readonly factor: number;
   /**
+   * The page count what is pending is scaled by (default: `pages`). A
+   * comparison of two site sizes gives both the same number here, so the
+   * larger site has more pages and more closed history but the same open
+   * work: what an editor or a Stage reads of pending changes follows the
+   * work in progress, not the site.
+   */
+  readonly pendingPages?: number;
+  /**
    * Names this call's rows: a second call with another generation adds
    * history to the same fixture instead of colliding with the first.
    */
@@ -424,7 +432,10 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
     return { headers: headerCount, instanceSnapshots, pluginRowSnapshots };
   }
   // The shared draft: what is pending now.
-  const pending = count(per.draftPendingHeaders, 10);
+  const pendingPages = input.pendingPages ?? n;
+  const countPending = (perPage: number, least = 1) =>
+    Math.max(least, Math.round(perPage * pendingPages * factor));
+  const pending = countPending(per.draftPendingHeaders, 10);
   await group(
     "draft-pending",
     pending,
@@ -439,14 +450,14 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
   // An isolated branch: pending plugin rows written outside any chat.
   await group(
     "isolated-pending",
-    count(per.isolatedPendingHeaders),
+    countPending(per.isolatedPendingHeaders),
     {
       opKind: "plugin_storage.update",
       branch: input.isolatedBranchId,
       chats: false,
       staged: false,
     },
-    { pluginRows: count(per.isolatedPendingHeaders), distinctPluginRows: true },
+    { pluginRows: countPending(per.isolatedPendingHeaders), distinctPluginRows: true },
   );
   return { headers: headerCount, instanceSnapshots, pluginRowSnapshots };
 }

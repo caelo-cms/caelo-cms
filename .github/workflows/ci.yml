@@ -468,6 +468,9 @@ jobs:
         run: |
           chmod +x packages/migrations/src/bootstrap.sh
           mkdir -p flow-budget/site
+          # Both sizes hold the same pending changes (--pending-pages): the
+          # larger site has ten times the pages and the closed history, not
+          # ten times the open work.
           for pages in 362 3620; do
             for db in cms_admin cms_public cms_public_staging; do
               docker exec flow-budget-pg psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
@@ -476,7 +479,8 @@ jobs:
             packages/migrations/src/bootstrap.sh
             bun run db:migrate
             SCALE_GATE_PAGES=$pages bun scripts/scale-gate/fixture.ts \
-              --out flow-budget/fixture-$pages.json --history searchviu --history-factor 1
+              --out flow-budget/fixture-$pages.json --history searchviu --history-factor 1 \
+              --pending-pages 362
             (cd apps/admin && PORT=4391 NODE_ENV=development \
               CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
               CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
