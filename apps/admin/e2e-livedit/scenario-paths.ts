@@ -198,7 +198,7 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // it or not.
       `${A}/collections/stage.ts`,
       `${A}/collections/promote.ts`,
-      `${A}/ops/content_feed.ts`,
+      `${A}/ops/content_feed*.ts`,
       `${A}/plugin-batches/triggers.ts`,
       // #1654 — the pricing every AI call is reserved and settled with.
       `${SHARED}/ai-cost.ts`,
