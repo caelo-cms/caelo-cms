@@ -492,7 +492,7 @@ describe("runUpgraderJob", () => {
       expect.objectContaining({
         level: "warn",
         message:
-          "this update brings the admin to the connection budget of its database server (db-f1-micro, 614 MB, max_connections 100): at most 1 instance (Cloud Run's default of 100 before), each with a cms_admin pool of 4 and a cms_public pool of 4. A larger database tier holds more instances and larger pools.",
+          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100). The admin: at most 1 instance (Cloud Run's default of 100 before), each with a cms_admin pool of 4 and a cms_public pool of 4. The visitor gateway: at most 8 instances (Cloud Run's default of 100 before). A larger database tier holds more instances and larger pools.",
       }),
     );
     const describe = step(

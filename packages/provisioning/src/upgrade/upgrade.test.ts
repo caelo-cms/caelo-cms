@@ -1141,7 +1141,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(lines).toContain("info: admin env CAELO_DB_PUBLIC_POOL_MAX: (unset) → 4");
       // … and as the note Settings → Updates shows.
       expect(lines).toContain(
-        "warn: this update brings the admin to the connection budget of its database server (db-f1-micro, 614 MB, max_connections 100): at most 1 instance (5 before), each with a cms_admin pool of 4 and a cms_public pool of 4. A larger database tier holds more instances and larger pools.",
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100). The admin: at most 1 instance (5 before), each with a cms_admin pool of 4 and a cms_public pool of 4. The visitor gateway: at most 8 instances (Cloud Run's default of 100 before). A larger database tier holds more instances and larger pools.",
       );
       // … and eight of the gateways' ten instances next to that one.
       expect(rollOf(events, GATEWAY)).toContain("--max-instances=8");
@@ -1163,6 +1163,10 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     });
 
     it("an install already inside the budget rolls without touching either", async () => {
+      // What a fresh db-f1-micro install runs: one admin instance with its
+      // pools, eight gateway instances.
+      const gateway = JSON.parse(GATEWAY_JSON);
+      gateway.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] = "8";
       const events: string[] = [];
       const { deps, lines } = upgradeDeps(events, {
         overrides: [
@@ -1173,6 +1177,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
               { name: "CAELO_DB_PUBLIC_POOL_MAX", value: "4" },
             ]),
           ],
+          [new RegExp(`describe ${GATEWAY} .*--format=json`), ok(JSON.stringify(gateway))],
         ],
       });
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
@@ -1180,8 +1185,33 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(admin).toContain("--image registry/admin@");
       expect(admin).not.toContain("--max-instances");
       expect(admin).not.toContain("CAELO_DB_POOL_MAX");
-      expect(lines.some((l) => l.includes("admin resources: max instances"))).toBe(false);
+      expect(rollOf(events, GATEWAY)).not.toContain("--max-instances");
+      expect(lines.some((l) => l.includes("resources: max instances: 1 →"))).toBe(false);
       expect(lines.some((l) => l.includes("connection budget"))).toBe(false);
+    });
+
+    it("says when only the gateway's maximum comes down", async () => {
+      // The admin already runs inside the budget; the gateway still has ten.
+      const gateway = JSON.parse(GATEWAY_JSON);
+      gateway.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] = "10";
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            describeAdmin,
+            adminWith(1, [
+              { name: "CAELO_DB_POOL_MAX", value: "4" },
+              { name: "CAELO_DB_PUBLIC_POOL_MAX", value: "4" },
+            ]),
+          ],
+          [new RegExp(`describe ${GATEWAY} .*--format=json`), ok(JSON.stringify(gateway))],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=8");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100). The visitor gateway: at most 8 instances (10 before). A larger database tier holds more instances and larger pools.",
+      );
     });
 
     it("lowers, never raises: a smaller count an operator set stays, its pools follow", async () => {

@@ -503,8 +503,8 @@ export async function planAppRoll(
   }
   // #1772 — an update from Settings → Updates shows the plan's notes, not
   // its change lines: say there when this roll changes how far the admin
-  // scales and how many connections it opens.
-  const note = budgetNote(budget, rolls.find((s) => s.slug === "admin") as RollPlan);
+  // and the gateway scale and how many connections the admin opens.
+  const note = budgetNote(budget, rolls);
   if (note !== null) warnings.push(note);
   return {
     ok: true,
@@ -543,30 +543,41 @@ function budgetedMaxInstances(
   }
 }
 
-/**
- * What this roll changes on the admin for the connection budget, in the
- * Owner's terms; null when the admin already runs inside it.
- */
-function budgetNote(budget: AppRollBudget, admin: RollPlan): string | null {
-  const { database, scaleOut } = budget;
-  const lowered = admin.resourceChanges.some((c) => c.startsWith("max instances:"));
-  const pools = scaleOut.env.admin.some((e) => admin.envChanges.some((c) => c.name === e.name));
-  if (!lowered && !pools) return null;
-  const count = scaleOut.adminMaxInstances;
+/** `at most N instances (M before)` for a service whose maximum this roll lowers, else null. */
+function loweredInstances(roll: RollPlan, most: number): string | null {
+  if (!roll.resourceChanges.some((c) => c.startsWith("max instances:"))) return null;
   const before =
-    admin.liveMaxInstances !== null && Number.isInteger(admin.liveMaxInstances)
-      ? String(admin.liveMaxInstances)
+    roll.liveMaxInstances !== null && Number.isInteger(roll.liveMaxInstances)
+      ? String(roll.liveMaxInstances)
       : "Cloud Run's default of 100";
-  const instances = `at most ${count} instance${count === 1 ? "" : "s"}${lowered ? ` (${before} before)` : ""}`;
+  return `at most ${most} instance${most === 1 ? "" : "s"} (${before} before)`;
+}
+
+/**
+ * What this roll changes for the connection budget, in the Owner's terms:
+ * the admin's instances and pools, and the visitor gateway's instances.
+ * Null when both already run inside it.
+ */
+function budgetNote(budget: AppRollBudget, rolls: readonly RollPlan[]): string | null {
+  const { database, scaleOut } = budget;
+  const roll = (slug: RollSlug) => rolls.find((s) => s.slug === slug) as RollPlan;
+  const admin = roll("admin");
+  const adminLowered = loweredInstances(admin, scaleOut.adminMaxInstances);
+  const gatewayLowered = loweredInstances(roll("gateway"), scaleOut.gatewayMaxInstances);
+  const pools = scaleOut.env.admin.some((e) => admin.envChanges.some((c) => c.name === e.name));
+  if (adminLowered === null && gatewayLowered === null && !pools) return null;
+  const count = scaleOut.adminMaxInstances;
+  const adminPart =
+    adminLowered !== null || pools
+      ? ` The admin: ${adminLowered ?? `at most ${count} instance${count === 1 ? "" : "s"}`}, each with a cms_admin pool of ${scaleOut.budget.adminPoolMax} and a cms_public pool of ${scaleOut.budget.adminPublicPoolMax}.`
+      : "";
+  const gatewayPart = gatewayLowered !== null ? ` The visitor gateway: ${gatewayLowered}.` : "";
   // Only a server whose memory is the limit gets more from a larger tier.
   const more =
     scaleOut.budget.limitedBy === "memory"
       ? " A larger database tier holds more instances and larger pools."
       : "";
-  return (
-    `this update brings the admin to the connection budget of its database server (${database.tier}, ${database.memory.memoryMb} MB, max_connections ${database.maxConnections}): ` +
-    `${instances}, each with a cms_admin pool of ${scaleOut.budget.adminPoolMax} and a cms_public pool of ${scaleOut.budget.adminPublicPoolMax}.${more}`
-  );
+  return `this update brings the services to the connection budget of their database server (${database.tier}, ${database.memory.memoryMb} MB, max_connections ${database.maxConnections}).${adminPart}${gatewayPart}${more}`;
 }
 
 /** Env the converge half adds to, or keeps out of, the rolls ({@link AppRollHooks.afterMigrations}). */
