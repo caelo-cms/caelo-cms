@@ -329,7 +329,8 @@ export async function runQualityAuditJob(
       .inFlight()
       .filter((call) => !lane.abandoned().includes(call))
       .map((call) => `plugin-findings (${call})`),
-    ...watched.inFlight().filter((action) => action !== "plugin-findings"),
+    // The lane names its own reports (a later attempt's probe included).
+    ...watched.inFlight().filter((action) => !action.startsWith("plugin-findings")),
   ];
   let report: AuditReport | null = null;
   let failure: unknown = null;

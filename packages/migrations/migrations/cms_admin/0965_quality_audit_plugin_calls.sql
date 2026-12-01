@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 0905 — the plugin calls of a running quality audit (issue #1839).
+-- 0965 — the plugin calls of a running quality audit (issue #1839).
 --
 -- A Stage audit asks every contributing plugin for its findings: one call,
 -- then one per fact batch, each a report from the audit's job to the admin

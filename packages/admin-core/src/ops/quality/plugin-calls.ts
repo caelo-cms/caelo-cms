@@ -2,7 +2,7 @@
 
 /**
  * Issue #1839 — the plugin calls of a running quality audit (migration
- * 0905): which admin process runs each one, and its answer once it has one.
+ * 0965): which admin process runs each one, and its answer once it has one.
  *
  *   quality_audits.claim_plugin_call   take a call to run it, or hear its
  *                                      recorded answer, or that another

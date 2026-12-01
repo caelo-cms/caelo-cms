@@ -376,6 +376,13 @@ async function stopped(
       outcome: "stopped",
       note: e.message.slice(0, 2000),
     });
+    // Its CPU came free: start what waited now, as a `done` report does.
+    await admitWaitingJobs(deps).catch((admitFailure: unknown) =>
+      console.error(
+        `[job-capacity] admission after a stopped ${def.kind} failed (the next tick runs it):`,
+        admitFailure instanceof Error ? admitFailure.message : admitFailure,
+      ),
+    );
   } catch (finishFailure) {
     // The job stops on the 409 either way; its row then ends with its lease.
     console.error(
