@@ -430,7 +430,11 @@ async function main(): Promise<void> {
     return `${ran.length} tasks${failed.length ? `, not ok: ${failed.map((f) => `${f.key} ${f.outcome}`).join(", ")}` : ""}`;
   };
   await flow("scheduler tick", tick);
-  // Right after the tick above: no task is due.
+  // Right after a tick: only the tasks that run on every tick are due. An
+  // unmeasured tick goes first, because the measured one above takes
+  // longer on a larger site (the plugins' backfills), and what comes due
+  // meanwhile would count as growth with the site.
+  await tick();
   await flow("scheduler tick with nothing due", tick);
   const stage = async (): Promise<string> => {
     const answer = await tool("stage_changes", {});
@@ -471,6 +475,23 @@ async function main(): Promise<void> {
     }).catch((e) => console.log(`[flow] update_modules_many: ${String(e).slice(0, 300)}`));
     await flow("Stage (one shared module changed, used on every page)", stage);
   }
+  // Undo: one unstaged change of this chat (written outside the measured
+  // flow), taken back. What it reads of the draft is this chat's pending
+  // work, not the branch's history.
+  await tool("set_page_module_content_many", {
+    items: [
+      {
+        pageId: page(9).id,
+        blockName: "content",
+        position: 0,
+        contentValues: { heading: "To be undone", body: "<p>This change is undone.</p>" },
+      },
+    ],
+  });
+  await flow("undo (this chat's one unstaged change)", async () => {
+    const answer = await tool("undo_this_chat", {});
+    return answer.replace(/\s+/g, " ").slice(0, 200);
+  });
 
   const lines = [
     "| flow | statements | rows | buffers | temp bytes | db ms | calls above the JIT cost |",
