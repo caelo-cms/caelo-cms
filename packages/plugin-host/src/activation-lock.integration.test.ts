@@ -64,17 +64,42 @@ describe("runActivationSerialized", () => {
   });
 
   it("does not serialize different plugins", async () => {
+    // No wall-clock window: plugin a's activation ends only once plugin b's
+    // ran. Were the two serialized, b would wait for a and a for b, so a
+    // gives up after the bound below and the test fails with the reason
+    // (a fixed 250 ms window missed on a loaded CI runner, PR #1840).
     const order: string[] = [];
+    let slowStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      slowStarted = resolve;
+    });
+    let fastRan!: () => void;
+    const ran = new Promise<void>((resolve) => {
+      fastRan = resolve;
+    });
     const slow = async () => {
       order.push("slow:start");
-      await new Promise((r) => setTimeout(r, 300));
+      slowStarted();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const serialized = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("plugin b's activation waited for plugin a's: serialized")),
+          10_000,
+        );
+      });
+      try {
+        await Promise.race([ran, serialized]);
+      } finally {
+        clearTimeout(timer);
+      }
       order.push("slow:end");
     };
     const fast = async () => {
       order.push("fast");
+      fastRan();
     };
     const first = runActivationSerialized({ adapter: a }, SYSTEM_ACTOR_ID, "t1144-a", slow);
-    await new Promise((r) => setTimeout(r, 50));
+    await started;
     await runActivationSerialized({ adapter: b }, SYSTEM_ACTOR_ID, "t1144-b", fast);
     await first;
     expect(order).toEqual(["slow:start", "fast", "slow:end"]);

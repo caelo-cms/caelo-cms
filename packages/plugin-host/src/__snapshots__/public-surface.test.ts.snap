@@ -650,17 +650,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
-          "captchaToken": {
-            "anyOf": [
-              {
-                "maxLength": 200,
-                "type": "string",
-              },
-              {
-                "type": "null",
-              },
-            ],
-          },
           "data": {
             "additionalProperties": {
               "anyOf": [
@@ -691,19 +680,13 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
             "minLength": 1,
             "type": "string",
           },
-          "honeypot": {
-            "anyOf": [
-              {
-                "maxLength": 500,
-                "type": "string",
-              },
-              {
-                "type": "null",
-              },
-            ],
+          "hp_address": {
+            "maxLength": 500,
+            "type": "string",
           },
           "pageId": {
-            "maxLength": 200,
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string",
           },
         },
@@ -719,9 +702,7 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
         "max": 10,
         "windowSeconds": 60,
       },
-      "reads": [
-        "forms",
-      ],
+      "reads": [],
       "run": {
         "action": "insert",
         "answer": {
@@ -738,26 +719,17 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
             "keyField": "formSlug",
             "missing": "submit: this form does not exist",
             "source": {
-              "of": "schema",
+              "of": "adminSchema",
               "table": "forms",
             },
           },
         ],
         "honeypot": {
           "answer": {
-            "honeypot": true,
-            "submissionId": {
-              "from": "inserted-id",
-            },
+            "submissionId": "00000000-0000-0000-0000-000000000000",
           },
-          "field": "honeypot",
-          "store": "marked",
-          "values": {
-            "status": {
-              "from": "const",
-              "value": "spam",
-            },
-          },
+          "field": "hp_address",
+          "store": "nothing",
         },
         "table": "form_submissions",
         "values": {
@@ -791,12 +763,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
       "kind": "inbox",
       "visitorPrivileges": [
         "INSERT",
-      ],
-    },
-    "forms": {
-      "kind": "published",
-      "visitorPrivileges": [
-        "SELECT",
       ],
     },
   },

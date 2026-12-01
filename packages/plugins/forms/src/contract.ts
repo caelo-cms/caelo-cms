@@ -170,9 +170,39 @@ function tagsOf(html: string): Tag[] {
   return out;
 }
 
-/** Markup without comments and script/style bodies, so neither hides or fakes a tag. */
+/**
+ * Markup without comments and script/style bodies, so neither hides or
+ * fakes a tag. One forward pass that copies what lies between them: never
+ * rendered, only scanned for tags, and no regex replace that a nested
+ * `<!--` or `<script` could survive.
+ */
 function scannable(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "");
+  const lower = html.toLowerCase();
+  let out = "";
+  let at = 0;
+  while (at < html.length) {
+    const lt = html.indexOf("<", at);
+    if (lt === -1) {
+      out += html.slice(at);
+      break;
+    }
+    out += html.slice(at, lt);
+    if (lower.startsWith("<!--", lt)) {
+      const end = lower.indexOf("-->", lt + 4);
+      at = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    const raw = /^<(script|style)\b/.exec(lower.slice(lt, lt + 8))?.[1];
+    if (raw) {
+      const end = lower.indexOf(`</${raw}`, lt + raw.length + 1);
+      const close = end === -1 ? -1 : lower.indexOf(">", end);
+      at = close === -1 ? html.length : close + 1;
+      continue;
+    }
+    out += "<";
+    at = lt + 1;
+  }
+  return out;
 }
 
 function isTemplated(value: string): boolean {

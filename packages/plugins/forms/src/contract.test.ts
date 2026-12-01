@@ -147,3 +147,15 @@ describe("sameFields / fieldDifferences", () => {
     ]);
   });
 });
+
+describe("extractForms skips what is no markup", () => {
+  it("reads no field inside comments or script/style bodies, nested or unclosed", () => {
+    const form = extractForms(
+      '<form data-caelo-form="a"><input name="real">' +
+        '<!-- <input name="c1"> <!-- <input name="c2"> --> ' +
+        '<script>var s = "<input name=\\"s1\\">";</script><STYLE>x{} /* <input name="s2"> */</STYLE >' +
+        '<input name="after"></form><!-- <input name="open"',
+    )[0];
+    expect(form?.fields.map((f) => f.name)).toEqual(["real", "after"]);
+  });
+});
