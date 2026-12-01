@@ -616,7 +616,11 @@ import {
   rejectRoleProposalOp,
 } from "./ops/role_pending.js";
 import { createRoleOp, deleteRoleOp, listRolesOp, updateRolePermissionsOp } from "./ops/roles.js";
-import { scheduledTasksClaimOp, scheduledTasksFinishOp } from "./ops/scheduled_tasks.js";
+import {
+  scheduledTasksClaimOp,
+  scheduledTasksDueOp,
+  scheduledTasksFinishOp,
+} from "./ops/scheduled_tasks.js";
 import { planPluginDataSearchFeedOp } from "./ops/search-feed.js";
 import {
   claimSearchNotificationsOp,
@@ -1582,6 +1586,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(platformUpdatesSkipScheduledOp);
   // #1140 — the scheduler tick's due-table (system only).
   registry.register(scheduledTasksClaimOp);
+  registry.register(scheduledTasksDueOp);
   registry.register(scheduledTasksFinishOp);
   // #1359 — reporting jobs: long work in a container job that reports back.
   registry.register(beginReportingJobAttemptOp);

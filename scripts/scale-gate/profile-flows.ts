@@ -37,6 +37,36 @@ export interface FlowStatement {
   readonly query: string;
 }
 
+/**
+ * A flow's top-level statements by what they are, so a flow's size can be
+ * read as scaffolding, repetition and work:
+ *
+ * - `transactions`: BEGIN, COMMIT and ROLLBACK;
+ * - `settings`: the per-transaction settings (`set_config`, `SET LOCAL`);
+ * - `access`: the branch and permission checks every operation makes
+ *   (`caelo_branch_visible`, the caller's permissions, the session);
+ * - `audit`: audit log inserts;
+ * - `journal`: journal-mark checks and change polls (cache freshness);
+ * - `repeats`: calls of a statement text beyond its first in the flow,
+ *   not counted in the kinds above (the same read asked again, or the same
+ *   write once per row);
+ * - `distinct`: the statement texts left, each counted once.
+ *
+ * `nested` is not part of the sum: calls of statements run inside
+ * triggers and SQL functions (`pg_stat_statements.track = all`), which
+ * cost the database work without a round trip.
+ */
+export interface FlowBreakdown {
+  readonly transactions: number;
+  readonly settings: number;
+  readonly access: number;
+  readonly audit: number;
+  readonly journal: number;
+  readonly repeats: number;
+  readonly distinct: number;
+  readonly nested: number;
+}
+
 /** One flow's database cost. */
 export interface FlowCost {
   /** Wall time of the flow's requests, milliseconds. */
@@ -49,6 +79,10 @@ export interface FlowCost {
   /** Rows read by sequential scans, per table (the five largest). */
   readonly seqRows: Readonly<Record<string, number>>;
   readonly top: readonly FlowStatement[];
+  /** What the statements are, by kind ({@link FlowBreakdown}). */
+  readonly breakdown: FlowBreakdown;
+  /** The statements sent most often (the thirty with the most calls). */
+  readonly topByCalls: readonly { readonly calls: number; readonly query: string }[];
   /**
    * Statements whose planned cost is above `jit_above_cost` (100,000 by
    * default): with `jit = on` Postgres compiles each execution of them.
@@ -173,6 +207,32 @@ async function main(): Promise<void> {
       string,
       string | number
     >[];
+    const kinds = (await pg`
+      WITH st AS (
+        SELECT toplevel, calls,
+               CASE
+                 WHEN query ~* '^\\s*(begin|commit|rollback|start transaction)' THEN 'transactions'
+                 WHEN query ~* '^\\s*select\\s+set_config' OR query ~* '^\\s*set\\s+local' THEN 'settings'
+                 WHEN query ~* 'caelo_branch_visible|FROM user_roles ur|FROM sessions s' THEN 'access'
+                 WHEN query ~* '^\\s*insert into audit_events' THEN 'audit'
+                 WHEN query ~* 'pg_current_snapshot|FROM entity_changes' THEN 'journal'
+                 ELSE 'other'
+               END AS kind
+          FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%')
+      SELECT COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'transactions'), 0)::bigint AS transactions,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'settings'), 0)::bigint AS settings,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'access'), 0)::bigint AS access,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'audit'), 0)::bigint AS audit,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'journal'), 0)::bigint AS journal,
+             COALESCE(sum(calls - 1) FILTER (WHERE toplevel AND kind = 'other'), 0)::bigint AS repeats,
+             COALESCE(count(*) FILTER (WHERE toplevel AND kind = 'other'), 0)::bigint AS distinct_statements,
+             COALESCE(sum(calls) FILTER (WHERE NOT toplevel), 0)::bigint AS nested
+        FROM st`) as Record<string, string>[];
+    const byCalls = (await pg`
+      SELECT calls::bigint AS calls, left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
+        FROM pg_stat_statements
+       WHERE toplevel AND query NOT ILIKE '%pg_stat_statements%'
+       ORDER BY calls DESC, query LIMIT 30`) as { calls: string; query: string }[];
     const seq = (await pg`
       SELECT schemaname || '.' || relname AS t, seq_tup_read::bigint AS n
         FROM pg_stat_user_tables WHERE seq_tup_read > 0 ORDER BY seq_tup_read DESC LIMIT 5`) as {
@@ -200,7 +260,19 @@ async function main(): Promise<void> {
     }
     overJit.sort((a, b) => b.cost - a.cost);
     const t = total[0] ?? {};
+    const k = kinds[0] ?? {};
     flows[name] = {
+      breakdown: {
+        transactions: Number(k.transactions ?? 0),
+        settings: Number(k.settings ?? 0),
+        access: Number(k.access ?? 0),
+        audit: Number(k.audit ?? 0),
+        journal: Number(k.journal ?? 0),
+        repeats: Number(k.repeats ?? 0),
+        distinct: Number(k.distinct_statements ?? 0),
+        nested: Number(k.nested ?? 0),
+      },
+      topByCalls: byCalls.map((c) => ({ calls: Number(c.calls), query: c.query })),
       jit: {
         statements: overJit.length,
         calls: overJit.reduce((sum, o) => sum + o.calls, 0),
@@ -332,7 +404,7 @@ async function main(): Promise<void> {
     });
     return undefined;
   });
-  await flow("scheduler tick", async () => {
+  const tick = async (): Promise<string> => {
     const res = await fetch(`${baseUrl}/api/internal/scheduler/tick`, {
       method: "POST",
       headers: {
@@ -346,8 +418,11 @@ async function main(): Promise<void> {
     const ran = (JSON.parse(text) as { ran?: { key: string; outcome: string }[] }).ran ?? [];
     const failed = ran.filter((r) => r.outcome !== "ok");
     return `${ran.length} tasks${failed.length ? `, not ok: ${failed.map((f) => `${f.key} ${f.outcome}`).join(", ")}` : ""}`;
-  });
-  await flow("Stage (merge, staging build, finish)", async () => {
+  };
+  await flow("scheduler tick", tick);
+  // Right after the tick above: no task is due.
+  await flow("scheduler tick with nothing due", tick);
+  const stage = async (): Promise<string> => {
     const answer = await tool("stage_changes", {});
     for (let i = 0; i < 600; i += 1) {
       const status = await tool("get_stage_status", {}).catch(() => "");
@@ -355,7 +430,37 @@ async function main(): Promise<void> {
       await Bun.sleep(1000);
     }
     return answer.replace(/\s+/g, " ").slice(0, 300);
+  };
+  await flow("Stage (the first after seeding: merge, staging build, finish)", stage);
+  // The change is written outside the measured flow, and the plugins'
+  // change consumers settle before the Stage starts (`flow` waits).
+  await tool("set_page_module_content_many", {
+    items: [
+      {
+        pageId: page(8).id,
+        blockName: "content",
+        position: 0,
+        contentValues: { heading: "One page changed", body: "<p>Only this page changed.</p>" },
+      },
+    ],
   });
+  await flow("Stage (one page changed)", stage);
+  const articleModule = (await pg`
+    SELECT id::text AS id FROM modules WHERE slug = 'sg-article' AND deleted_at IS NULL`) as {
+    id: string;
+  }[];
+  const moduleId = articleModule[0]?.id;
+  if (moduleId) {
+    await tool("update_modules_many", {
+      items: [
+        {
+          moduleId,
+          html: '<article class="changed"><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
+        },
+      ],
+    }).catch((e) => console.log(`[flow] update_modules_many: ${String(e).slice(0, 300)}`));
+    await flow("Stage (one shared module changed, used on every page)", stage);
+  }
 
   const lines = [
     "| flow | statements | rows | buffers | temp bytes | db ms | calls above the JIT cost |",

@@ -132,9 +132,28 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
   const deferred: string[] = [];
   let notDue = 0;
 
+  // One read says which tasks are due; only those are claimed. A tick
+  // with nothing due is this one statement, not a transaction per task
+  // (#1853). A task that turns due while this tick runs waits for the
+  // next one: its cadence is never shorter than the tick's.
+  const due =
+    deps.tasks.length === 0
+      ? new Set<string>()
+      : new Set(
+          (
+            await call<{ due: string[] }>(deps, "scheduled_tasks.due", {
+              taskKeys: deps.tasks.map((t) => t.key),
+            })
+          ).due,
+        );
+
   for (const task of deps.tasks) {
     if (now() - started >= budget) {
       deferred.push(task.key);
+      continue;
+    }
+    if (!due.has(task.key)) {
+      notDue += 1;
       continue;
     }
     const { claimed } = await call<{ claimed: boolean }>(deps, "scheduled_tasks.claim", {

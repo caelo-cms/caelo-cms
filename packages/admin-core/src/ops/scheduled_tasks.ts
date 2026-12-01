@@ -18,7 +18,7 @@
  * own audited ops.
  */
 
-import { defineOperation } from "@caelo-cms/query-api";
+import { defineOperation, textArray } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -65,6 +65,45 @@ export const scheduledTasksClaimOp = defineOperation({
        RETURNING task_key
     `)) as unknown as { task_key: string }[];
     return ok({ claimed: rows.length > 0 });
+  },
+});
+
+/**
+ * Which of a tick's tasks are due now and not leased: one statement for
+ * the whole task list, so a tick with nothing due asks once instead of
+ * opening a transaction per task (24 core tasks plus every plugin worker,
+ * on every tick of every install: 220 of an idle tick's 346 statements,
+ * #1853). The answer is advice, not a claim: the tick still claims each
+ * due task with `scheduled_tasks.claim`, which alone decides who runs it.
+ */
+export const scheduledTasksDueOp = defineOperation({
+  name: "scheduled_tasks.due",
+  readScope: "request",
+  // Why system-only: see scheduled_tasks.claim.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ taskKeys: z.array(taskKey).min(1).max(2000) }).strict(),
+  output: z.object({ due: z.array(z.string()) }),
+  handler: async (_ctx, input, tx) => {
+    const keys = textArray(input.taskKeys);
+    // A task the table has never seen is due at once: its row is written
+    // here and reported, like the rows that are due already (the SELECT
+    // does not see the rows its own statement inserts).
+    const rows = (await tx.execute(sql`
+      WITH seen AS (
+        INSERT INTO scheduled_tasks (task_key)
+        SELECT k FROM unnest(${keys}) AS k
+        ON CONFLICT (task_key) DO NOTHING
+        RETURNING task_key
+      )
+      SELECT task_key FROM seen
+      UNION
+      SELECT t.task_key FROM scheduled_tasks t
+       WHERE t.task_key = ANY(${keys})
+         AND t.next_due_at <= now()
+         AND (t.lease_until IS NULL OR t.lease_until <= now())
+    `)) as unknown as { task_key: string }[];
+    return ok({ due: rows.map((r) => r.task_key) });
   },
 });
 

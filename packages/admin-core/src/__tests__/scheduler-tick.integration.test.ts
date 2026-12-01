@@ -124,6 +124,43 @@ describe("runSchedulerTick (#1140)", () => {
     expect(hourly.runs()).toBe(1);
   });
 
+  it("a tick with nothing due asks the due-table once, not once per task (#1853)", async () => {
+    // Thirty hourly tasks, run once so none is due on the next tick.
+    const tasks = Array.from({ length: 30 }, (_, i) =>
+      counting(`${PFX}idle-${i}`, { everySeconds: 3600 }),
+    );
+    expect((await tick(tasks)).ran).toHaveLength(30);
+
+    const statements: string[] = [];
+    const counted = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      onStatement: (statement) => statements.push(statement),
+    });
+    try {
+      const idle = await runSchedulerTick({
+        adapter: counted,
+        registry,
+        tasks,
+        holder: "test/idle",
+        log: () => undefined,
+      });
+      expect(idle.ran).toEqual([]);
+      expect(idle.notDue).toBe(30);
+    } finally {
+      await counted.close();
+    }
+    // One statement names the due-table, whatever the number of tasks.
+    expect(statements.filter((s) => s.includes("scheduled_tasks"))).toHaveLength(1);
+    expect(tasks.every((t) => t.runs() === 1)).toBe(true);
+
+    // A task the table has never seen is due at once, through the same read.
+    const fresh = counting(`${PFX}idle-fresh`, { everySeconds: 3600 });
+    const next = await tick([...tasks, fresh]);
+    expect(next.ran.map((r) => r.key)).toEqual([fresh.key]);
+    expect(next.notDue).toBe(30);
+  });
+
   it("an every-tick task runs on every tick", async () => {
     const each = counting(`${PFX}each`, { everySeconds: 0 });
     await tick([each]);
@@ -186,8 +223,12 @@ describe("runSchedulerTick (#1140)", () => {
     expect(report.ran.map((r) => r.key)).toEqual([first.key]);
     expect(report.deferred).toEqual([later.key]);
     expect(later.runs()).toBe(0);
-    // Never claimed: the next tick runs it.
-    expect(await row(later.key)).toBeUndefined();
+    // Never claimed: the tick's due read wrote its row (#1853), but no
+    // lease and no run, and it is still due. The next tick runs it.
+    const deferred = await row(later.key);
+    expect(deferred?.lease_holder).toBeNull();
+    expect(deferred?.last_outcome).toBeNull();
+    expect(deferred?.due_in_s).toBeLessThanOrEqual(0);
     expect((await tick([later])).ran.map((r) => r.key)).toEqual([later.key]);
   });
 
