@@ -193,10 +193,10 @@ export const contentFeedReadOp = defineOperation({
 
 export const contentFeedSweepOp = defineOperation({
   name: "content_feed.sweep",
-  // Why site-wide: at the end of a full pass, the store's pages the plugin
-  // has not received under the pass's digest (a Stage changed them after
-  // the walk passed them) and the pages it received that are gone. Once
-  // per pass end, in the background.
+  // At the end of a full pass: the store's pages the plugin has not
+  // received under the pass's digest (a Stage changed them after the walk
+  // passed them), and the pages it received that are gone.
+  // Why site-wide: the whole store against its deliveries, once per pass end.
   readScope: "site",
   // Why system-only: the full pass's own bookkeeping.
   actorScope: ["system"],
