@@ -12,12 +12,14 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 | Core tasks and their cadences | `coreScheduledTasks` (`packages/admin-core/src/scheduler/core-tasks.ts`) |
 | Plugin workers | `pluginWorkerTasks` (`packages/admin-core/src/scheduler/plugin-workers.ts`), over the registry in `packages/plugin-host/src/scheduler.ts` |
 | Plugin change consumers | `pluginChangeConsumersTask` (same file): `core:plugin-change-consumers`, every tick |
-| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.claim` / `scheduled_tasks.finish` |
+| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.due` / `scheduled_tasks.claim` / `scheduled_tasks.finish` |
 | Interval | install knob `schedulerIntervalMinutes`, 1–15, default 5 |
 
 ## How a tick runs
 
-For each task, in order:
+First `scheduled_tasks.due` says, in one statement for the whole list, which tasks can be due within the next 15 seconds; the others are skipped without a transaction each (#1853). The answer only filters: it leaves out a task that cannot be claimed for 15 seconds (due later, or leased longer), the tick asks again whenever 15 seconds have passed, and the claim below still decides what runs. So a task that turns due while a slow task ahead of it runs is claimed in the same tick. A key the table's rule refuses (a control or invisible character in a plugin worker's name) is not written and stops nothing: every tick reports it as a failed run, in its answer and its log.
+
+Then for each listed task, in order:
 
 1. `scheduled_tasks.claim` leases it. The claim succeeds only when the task is due and no other tick holds it, so concurrent ticks on several admin instances run it once. A task the table has never seen is due at once.
 2. The tick runs the task. It stops waiting after the task's lease. Such a run keeps its lease until the lease expires, so no other tick starts it twice.

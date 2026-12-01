@@ -9,7 +9,10 @@
  * runs {@link runSchedulerTick}, holding the request open until the work is
  * done, so the work runs on the CPU the request is billed for.
  *
- * For each task, in the order given: claim it in the due-table
+ * First one read says which tasks can be due within the next seconds
+ * (`scheduled_tasks.due`), so the others cost no transaction each; the
+ * tick asks again whenever that many seconds have passed. Then for each
+ * listed task, in the order given: claim it in the due-table
  * (`scheduled_tasks.claim`, which succeeds only when it is due and nobody
  * holds it), run it, record the outcome and its next due time
  * (`scheduled_tasks.finish`). Claiming right before running means a task
@@ -40,6 +43,15 @@ import {
 /** How long one tick keeps claiming tasks. Below every scheduler's request timeout. */
 export const TICK_BUDGET_MS = 4 * 60 * 1000;
 
+/**
+ * How far ahead the due-read looks. A task it leaves out cannot be claimed
+ * for this long, so the tick skips it without asking; once this long has
+ * passed since the read, the tick reads again. Short, so a tick with
+ * little to do claims little (a 5-minute task is not looked at four
+ * minutes early), and a long tick pays one statement per this many seconds.
+ */
+export const DUE_LOOKAHEAD_MS = 15 * 1000;
+
 /** What happened to one task in a tick. */
 export interface TaskRunReport {
   readonly key: string;
@@ -66,6 +78,8 @@ export interface SchedulerTickDeps {
   /** Names this tick in the leases (instance + request). */
   readonly holder: string;
   readonly budgetMs?: number;
+  /** How far ahead the due-read looks ({@link DUE_LOOKAHEAD_MS}); tests shorten it. */
+  readonly dueLookaheadMs?: number;
   /** Milliseconds since the epoch; tests pin it. */
   readonly now?: () => number;
   readonly log?: (line: string) => void;
@@ -132,27 +146,45 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
   const deferred: string[] = [];
   let notDue = 0;
 
-  // One read says which tasks are due; only those are claimed. A tick
-  // with nothing due is this one statement, not a transaction per task
-  // (#1853). A task that turns due while this tick runs waits for the
-  // next one: its cadence is never shorter than the tick's.
-  const due =
-    deps.tasks.length === 0
-      ? new Set<string>()
-      : new Set(
-          (
-            await call<{ due: string[] }>(deps, "scheduled_tasks.due", {
-              taskKeys: deps.tasks.map((t) => t.key),
-            })
-          ).due,
-        );
+  // One read says which tasks can be due within the lookahead; the others
+  // are skipped without a transaction each (#1853). The read is a filter
+  // only: it is repeated once the lookahead has passed, so a task that
+  // turns due while a slow task ahead of it runs is still claimed in this
+  // tick, and the claim below alone decides what runs.
+  const lookahead = deps.dueLookaheadMs ?? DUE_LOOKAHEAD_MS;
+  let candidates = new Set<string>();
+  let readAt = Number.NEGATIVE_INFINITY;
+  const reported = new Set<string>();
+  const readDue = async (): Promise<void> => {
+    // Stamped before the read: the database's answer is never older than this.
+    const asked = now();
+    const answer = await call<{ due: string[]; refused: string[] }>(deps, "scheduled_tasks.due", {
+      taskKeys: deps.tasks.map((t) => t.key),
+      withinSeconds: Math.ceil(lookahead / 1000),
+    });
+    candidates = new Set(answer.due);
+    readAt = asked;
+    // A key the due-table refuses never runs. That must not stop the
+    // others, and it must not pass unnoticed: reported as a failed run, in
+    // every tick's answer and log.
+    for (const key of answer.refused) {
+      if (reported.has(key)) continue;
+      reported.add(key);
+      const detail =
+        "the due-table refuses this key (a control or invisible character in the worker's name): it never runs until the name is changed";
+      ran.push({ key, outcome: "failed", durationMs: 0, detail });
+      log(`[scheduler] ${key} failed: ${detail}`);
+    }
+  };
 
   for (const task of deps.tasks) {
     if (now() - started >= budget) {
       deferred.push(task.key);
       continue;
     }
-    if (!due.has(task.key)) {
+    if (now() - readAt >= lookahead) await readDue();
+    if (reported.has(task.key)) continue;
+    if (!candidates.has(task.key)) {
       notDue += 1;
       continue;
     }

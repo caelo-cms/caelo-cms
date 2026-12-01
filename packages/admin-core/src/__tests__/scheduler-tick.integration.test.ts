@@ -18,6 +18,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
+import { SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
 import { registerAdminOps } from "../register.js";
 import type { ScheduledTask } from "../scheduler/task.js";
 import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
@@ -86,8 +87,11 @@ function counting(
   };
 }
 
-const tick = (tasks: ScheduledTask[], holder = "test/1", extra: { budgetMs?: number } = {}) =>
-  runSchedulerTick({ adapter, registry, tasks, holder, log: () => undefined, ...extra });
+const tick = (
+  tasks: ScheduledTask[],
+  holder = "test/1",
+  extra: { budgetMs?: number; dueLookaheadMs?: number } = {},
+) => runSchedulerTick({ adapter, registry, tasks, holder, log: () => undefined, ...extra });
 
 beforeAll(() => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
@@ -159,6 +163,95 @@ describe("runSchedulerTick (#1140)", () => {
     const next = await tick([...tasks, fresh]);
     expect(next.ran.map((r) => r.key)).toEqual([fresh.key]);
     expect(next.notDue).toBe(30);
+  });
+
+  // The due-read is a filter only. Deciding at the tick's start what is
+  // due put a task off to the next tick when a slow task ran ahead of it
+  // (a 5-minute task behind a minute of SMTP timeouts ran every 10).
+  it("claims a task that turns due while a slow task ahead of it runs (#1853)", async () => {
+    const slow = counting(`${PFX}slow`, { everySeconds: 0 }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      return undefined;
+    });
+    const behind = counting(`${PFX}behind`, { everySeconds: 3600 });
+    expect((await tick([slow, behind])).ran).toHaveLength(2);
+    const dueIn = (seconds: number) =>
+      asSystem(
+        (tx) => tx`
+          UPDATE scheduled_tasks SET next_due_at = now() + make_interval(secs => ${seconds})
+           WHERE task_key = ${behind.key}`,
+      );
+
+    // Due in one second, inside the read's lookahead: listed, then claimed
+    // once the slow task is done and it is due.
+    await dueIn(1);
+    const within = await tick([slow, behind]);
+    expect(within.ran.map((r) => r.key)).toEqual([slow.key, behind.key]);
+
+    // Due in two seconds with a lookahead of one: not listed at the start,
+    // but the tick reads again after the slow task and claims it then.
+    await dueIn(2);
+    const reread = await tick([slow, behind], "test/1", { dueLookaheadMs: 1000 });
+    expect(reread.ran.map((r) => r.key)).toEqual([slow.key, behind.key]);
+    expect(behind.runs()).toBe(3);
+
+    // Due in an hour: skipped, and nobody claims it.
+    await dueIn(3600);
+    const later = await tick([slow, behind]);
+    expect(later.ran.map((r) => r.key)).toEqual([slow.key]);
+    expect(later.notDue).toBe(1);
+  }, 30_000);
+
+  // 0550's CHECK refuses [:cntrl:] in a worker's name, which under a UTF-8
+  // locale is more than the ASCII controls. The due-read writes every
+  // unseen key in one statement, so one refused key failed that statement
+  // and with it every task of every tick.
+  it("a key the due-table refuses is reported and stops no other task (#1853)", async () => {
+    const good = counting(`${PFX}good`, { everySeconds: 0 });
+    // A tab: every locale's [:cntrl:] holds it.
+    const refusedKey = "plugin:t1140/drain\tsends";
+    const refused = counting(refusedKey, { everySeconds: 0 });
+    const lines: string[] = [];
+    const report = await runSchedulerTick({
+      adapter,
+      registry,
+      tasks: [refused, good],
+      holder: "test/refused",
+      log: (line) => lines.push(line),
+    });
+    expect(good.runs()).toBe(1);
+    expect(refused.runs()).toBe(0);
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [refusedKey, "failed"],
+      [good.key, "ok"],
+    ]);
+    expect(lines.join("\n")).toContain("the due-table refuses this key");
+    expect(await row(refusedKey)).toBeUndefined();
+
+    // The rule in code refuses what any locale's [:cntrl:] can hold, so
+    // such a worker is left out (and logged) before it reaches the tick:
+    // a C1 control, a line separator, a zero-width joiner.
+    for (const name of ["a\u0085b", "a\u2028b", "a\u200db", "a\tb", "a/b"]) {
+      expect(SCHEDULED_TASK_KEY.test(`plugin:t1140/${name}`)).toBe(false);
+    }
+    expect(SCHEDULED_TASK_KEY.test("plugin:t1140/drain sends ü")).toBe(true);
+    // What the database makes of them depends on its locale. Whatever it
+    // refuses, the rule in code refuses too, so a key that passes in code
+    // is one the table takes.
+    const asked = ["plugin:t1140/drain sends ü", "plugin:t1140/a\u0085b", "plugin:t1140/a\u2028b"];
+    const answer = await execute(registry, adapter, SYSTEM, "scheduled_tasks.due", {
+      taskKeys: asked,
+      withinSeconds: 0,
+    });
+    if (!answer.ok) throw new Error(JSON.stringify(answer.error));
+    const value = answer.value as { due: string[]; refused: string[] };
+    expect(value.due).toContain("plugin:t1140/drain sends ü");
+    expect([...value.due, ...value.refused].sort()).toEqual([...asked].sort());
+    for (const key of value.refused) expect(SCHEDULED_TASK_KEY.test(key)).toBe(false);
+    console.log(
+      `[scheduler-tick test] this database's [:cntrl:] refuses ${value.refused.length} of the two non-ASCII names`,
+    );
+    await asSystem((tx) => tx`DELETE FROM scheduled_tasks WHERE task_key LIKE 'plugin:t1140/%'`);
   });
 
   it("an every-tick task runs on every tick", async () => {
