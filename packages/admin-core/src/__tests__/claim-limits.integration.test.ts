@@ -4,24 +4,24 @@
  * #1830 — a claim never takes more rows than its limit, whatever plan
  * Postgres picks.
  *
- * Every claim that takes up to n rows runs here through the Query API under
- * the plan that broke the statements they were first written as
- * (`underRescanPlan`). `mail_outbox.claim` did this in CI: it leased 205
- * rows with a limit of 200, and the drain failed on the 200 mails
+ * The four claims that were written as `IN (SELECT … LIMIT n FOR UPDATE …)`
+ * run here through the Query API under the plan that broke them
+ * (`executeUnderRescanPlan`). `mail_outbox.claim` did this in CI: it leased
+ * 205 rows with a limit of 200, and the drain failed on the 200 mails
  * `public_mail_deliveries.reserve_many` accepts.
  *
- * Claims that take one row through `id = (SELECT … LIMIT 1 FOR UPDATE …)`
- * are not here: Postgres runs such a subquery once under every plan
- * (docs/dev/claim-queries.md).
+ * Each case seeds its rows in the order the claim picks them: only then
+ * does the wrong form take more than its limit. The statement shape itself
+ * is refused by `scripts/claim-queries.test.ts` (docs/dev/claim-queries.md).
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
+import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { MAIL_OUTBOX_CLAIM_MAX, MAIL_OUTBOX_EXPIRE_MAX } from "../ops/mail_outbox.js";
 import { registerAdminOps } from "../register.js";
 import { rawSystemSql } from "./_raw-system-sql.js";
-import { underRescanPlan } from "./_rescan-plan.js";
+import { executeUnderRescanPlan } from "./_rescan-plan.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -40,14 +40,8 @@ let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 
 /** Runs one claim under the rescan plan and returns its value. */
-async function claim<T>(
-  database: "cms_admin" | "cms_public",
-  name: string,
-  input: unknown,
-): Promise<T> {
-  const result = await underRescanPlan(adapter, database, SYSTEM, () =>
-    execute(registry, adapter, SYSTEM, name, input),
-  );
+async function claim<T>(name: string, input: unknown): Promise<T> {
+  const result = await executeUnderRescanPlan(registry, adapter, SYSTEM, name, input);
   if (!result.ok) throw new Error(`${name}: ${JSON.stringify(result.error)}`);
   return result.value as T;
 }
@@ -90,7 +84,7 @@ describe("a claim takes at most its limit under a plan that runs its row pick ag
           FROM generate_series(1, ${MAIL_OUTBOX_CLAIM_MAX + EXTRA}) AS g`,
       PUBLIC_URL,
     );
-    const claimed = await claim<{ rows: unknown[] }>("cms_public", "mail_outbox.claim", {
+    const claimed = await claim<{ rows: unknown[] }>("mail_outbox.claim", {
       limit: MAIL_OUTBOX_CLAIM_MAX,
       ttlMinutes: 60,
     });
@@ -112,7 +106,7 @@ describe("a claim takes at most its limit under a plan that runs its row pick ag
           FROM generate_series(1, ${MAIL_OUTBOX_EXPIRE_MAX + EXTRA}) AS g`,
       PUBLIC_URL,
     );
-    const peek = await claim<{ expired: number }>("cms_public", "mail_outbox.claim", {
+    const peek = await claim<{ expired: number }>("mail_outbox.claim", {
       limit: 0,
       ttlMinutes: 60,
     });
@@ -133,7 +127,7 @@ describe("a claim takes at most its limit under a plan that runs its row pick ag
         SELECT ${SYSTEM.actorId}::uuid, 't1830 report ' || g, 'It failed.', 'It works.', 'queued'
           FROM generate_series(1, ${limit + EXTRA}) AS g`,
     );
-    const claimed = await claim<{ reports: unknown[] }>("cms_admin", "bug_forwarding.claim_due", {
+    const claimed = await claim<{ reports: unknown[] }>("bug_forwarding.claim_due", {
       limit,
     });
     expect(claimed.reports).toHaveLength(limit);
@@ -155,7 +149,6 @@ describe("a claim takes at most its limit under a plan that runs its row pick ag
           FROM generate_series(1, ${limit + EXTRA}) AS g`,
     );
     const claimed = await claim<{ notifications: unknown[] }>(
-      "cms_admin",
       "platform_updates.notification_claim",
       { limit },
     );
