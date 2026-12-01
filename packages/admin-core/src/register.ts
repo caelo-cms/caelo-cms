@@ -726,6 +726,7 @@ import {
   reviewSkillProposalOp,
 } from "./ops/skills/proposals.js";
 import { archiveSkillOp, getSkillOp, listSkillsOp, setSkillOp } from "./ops/skills/skills.js";
+import { skillsLoadedInChatsOp } from "./ops/skills/usage.js";
 import {
   executeSnapshotRevertProposalOp,
   listPendingSnapshotRevertProposalsOp,
@@ -1726,6 +1727,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(getSkillOp);
   registry.register(setSkillOp);
   registry.register(archiveSkillOp);
+  registry.register(skillsLoadedInChatsOp);
   registry.register(proposeSkillOp);
   registry.register(listSkillProposalsOp);
   registry.register(reviewSkillProposalOp);
