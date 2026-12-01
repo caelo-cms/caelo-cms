@@ -2791,6 +2791,16 @@ export interface PluginInvocation {
    */
   readonly renderId?: string;
   /**
+   * #1843 — set for origin `render` on every plugin call of ONE build (a
+   * Stage, a production build): the same id on all of them, a new one for
+   * the next build. A plugin may reuse what it read for one call of the
+   * build in the others, across its render points and page batches: the
+   * locale registry once per build, a page's rows once for every point
+   * that asks about it. It is not a `renderId`: a build's call keeps the
+   * build's time budget, an editor preview's the preview's.
+   */
+  readonly buildPassId?: string;
+  /**
    * #650 — set for origin `render` by a static build: the public origin
    * the build renders for (`https://staging.<domain>` on a Stage with its
    * own staging host, else the site base URL). Core operations the plugin

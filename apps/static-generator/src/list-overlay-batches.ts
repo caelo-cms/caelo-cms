@@ -22,7 +22,7 @@
  * and the batch's own pages — is asked per batch and dropped with it, so
  * the build's memory does not grow with the site (#1271, #1301).
  *
- * All calls of one build share one pass id (`RenderScope.renderId`): a
+ * All calls of one build share one pass id (`RenderScope.buildPassId`): a
  * plugin reads what no scope changes (its list types, every list, the
  * page types) once per build, not once per batch.
  */

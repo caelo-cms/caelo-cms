@@ -122,7 +122,7 @@ export interface BuildPluginServices {
    * for what one page batch can show (#1307): a build never asks for the
    * whole site. Every call of one build carries the same `passId`, so a
    * plugin reads what does not depend on the scope once per build
-   * (`RenderScope.renderId`).
+   * (`RenderScope.buildPassId`).
    */
   resolveListOverlays(
     variants: string[],
@@ -198,6 +198,16 @@ export interface BuildPluginServices {
     builtPageIds: string[],
     moduleCounts: [string, number][],
   ): Promise<FeedStageFinish>;
+  /**
+   * #1843 — these services for one build: every render point of it then
+   * carries `passId` as `invocation.buildPassId`, so a plugin reads what
+   * does not depend on the page batch once per build and shares what
+   * several points need of the same pages. Without it each point of each
+   * batch asked alone. Only the services of the admin's own process have
+   * it: a generator subprocess calls through its plain services, and the
+   * admin answering it scopes them (generator-subprocess.ts).
+   */
+  forBuild?(passId: string): BuildPluginServices;
 }
 
 /** What one `staticRender` of a build renders for: the origin, URL style and page language. */
@@ -213,81 +223,92 @@ export interface StaticRenderContext extends PublicUrlContext {
  * carries (docs/data-imports.md), never the editors' draft imports and
  * never those a later Stage stamped while this build still renders.
  */
-function buildRender(runId: string): RenderScope {
-  return { ...MAIN_RENDER, importView: { kind: "build", runId } };
+function buildRender(base: RenderScope, runId: string): RenderScope {
+  return { ...base, importView: { kind: "build", runId } };
+}
+
+/**
+ * The plugin host of this process as a build's services, its render
+ * points under `base`: main, and for one build its pass id (`forBuild`).
+ */
+function localServices(base: RenderScope): BuildPluginServices {
+  return {
+    resolveListSources: (pageIds, urlContext) =>
+      resolveListSources(
+        pageIds,
+        { ...base, siteBaseUrl: urlContext.siteBaseUrl },
+        urlContext.pageUrlStyle,
+      ),
+    dormantListSourceNames: async () => dormantListSourceNames(),
+    declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
+    hasListResolveContributors: async () => hasListResolveContributors(),
+    // The build's pass (#1307), as its marker and never as a `renderId`: a
+    // render with one has the preview's time budget. Build-scoped services
+    // carry the build's own id; the plain ones take the caller's.
+    resolveListOverlays: (variants, scope, passId) =>
+      resolveListOverlays(variants, { ...base, buildPassId: base.buildPassId ?? passId }, scope),
+    reportListOverlayIssues: (resolved, issues) => reportListOverlayIssues(resolved, issues),
+    hasDeferralContributors: async () => hasDeferralContributors(),
+    resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, base),
+    hasContentVariantContributors: async () => hasContentVariantContributors(),
+    resolveContentVariants: (pages) => resolveContentVariants(pages, base),
+    hasLinkResolveContributors: async () => hasLinkResolveContributors(),
+    resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, base),
+    collectContributions: (pageIds, urlContext) =>
+      collectContributions(pageIds, { ...base, ...urlContext }),
+    resolveShareImages: (pageIds) => resolveShareImages(pageIds, base),
+    hasStructuredDataContributors: async () => hasStructuredDataContributors(),
+    collectStructuredData: (input, urlContext) =>
+      collectStructuredData(input, { ...base, ...urlContext }),
+    hasSitemapEntriesContributors: async () => hasSitemapEntriesContributors(),
+    collectSitemapEntries: (input, urlContext) =>
+      collectSitemapEntries(input, { ...base, ...urlContext }),
+    resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, base),
+    collectBuildAssets: () => collectBuildAssets(base),
+    staticRenderPlugins: async () =>
+      loadedPlugins
+        .all()
+        // A hot-disabled plugin stays loaded until restart; it must not
+        // keep rendering into published pages.
+        .filter((lp) => !isPluginDisabled(lp.slug))
+        .filter((lp) => lp.tier === 1 && typeof lp.definition.staticRender === "function")
+        .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version })),
+    metaSignatureBatch: (pluginSlug, pageIds, runId) =>
+      runPluginMetaSignatureBatch({
+        invocation: renderInvocation(buildRender(base, runId)),
+        pluginSlug,
+        pageIds,
+      }),
+    metaSignature: (pluginSlug, pageId, runId) =>
+      runPluginMetaSignature({
+        invocation: renderInvocation(buildRender(base, runId)),
+        pluginSlug,
+        pageId,
+      }),
+    staticRender: async (pluginSlug, pageId, context) =>
+      (await runPluginStaticRender({
+        invocation: renderInvocation({
+          ...buildRender(base, context.runId),
+          siteBaseUrl: context.siteBaseUrl,
+        }),
+        pluginSlug,
+        pageId,
+        pageUrlStyle: context.pageUrlStyle,
+        lang: context.lang,
+      })) ?? "",
+    resolveAgentFiles: () => resolveAgentFiles(),
+    hasFeedSubscribers: async () => hasStageFeedSubscribers(),
+    feedStageNeeds: (runId, pages, publishedPageCount) =>
+      feedStageNeeds(runId, pages, publishedPageCount),
+    feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
+    feedStageFinish: (runId, builtPageIds, moduleCounts) =>
+      feedStageFinish(runId, builtPageIds, moduleCounts),
+    forBuild: (passId) => localServices({ ...base, buildPassId: passId }),
+  };
 }
 
 /** The plugin host of THIS process — the admin's, where plugins run. */
-export const localBuildPluginServices: BuildPluginServices = {
-  resolveListSources: (pageIds, urlContext) =>
-    resolveListSources(
-      pageIds,
-      { ...MAIN_RENDER, siteBaseUrl: urlContext.siteBaseUrl },
-      urlContext.pageUrlStyle,
-    ),
-  dormantListSourceNames: async () => dormantListSourceNames(),
-  declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
-  hasListResolveContributors: async () => hasListResolveContributors(),
-  resolveListOverlays: (variants, scope, passId) =>
-    resolveListOverlays(variants, { ...MAIN_RENDER, renderId: passId }, scope),
-  reportListOverlayIssues: (resolved, issues) => reportListOverlayIssues(resolved, issues),
-  hasDeferralContributors: async () => hasDeferralContributors(),
-  resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, MAIN_RENDER),
-  hasContentVariantContributors: async () => hasContentVariantContributors(),
-  resolveContentVariants: (pages) => resolveContentVariants(pages, MAIN_RENDER),
-  hasLinkResolveContributors: async () => hasLinkResolveContributors(),
-  resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, MAIN_RENDER),
-  collectContributions: (pageIds, urlContext) =>
-    collectContributions(pageIds, { ...MAIN_RENDER, ...urlContext }),
-  resolveShareImages: (pageIds) => resolveShareImages(pageIds, MAIN_RENDER),
-  hasStructuredDataContributors: async () => hasStructuredDataContributors(),
-  collectStructuredData: (input, urlContext) =>
-    collectStructuredData(input, { ...MAIN_RENDER, ...urlContext }),
-  hasSitemapEntriesContributors: async () => hasSitemapEntriesContributors(),
-  collectSitemapEntries: (input, urlContext) =>
-    collectSitemapEntries(input, { ...MAIN_RENDER, ...urlContext }),
-  resolvePublicPageUrls: (pages, urlContext) =>
-    resolvePublicPageUrls(pages, urlContext, MAIN_RENDER),
-  collectBuildAssets: () => collectBuildAssets(MAIN_RENDER),
-  staticRenderPlugins: async () =>
-    loadedPlugins
-      .all()
-      // A hot-disabled plugin stays loaded until restart; it must not
-      // keep rendering into published pages.
-      .filter((lp) => !isPluginDisabled(lp.slug))
-      .filter((lp) => lp.tier === 1 && typeof lp.definition.staticRender === "function")
-      .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version })),
-  metaSignatureBatch: (pluginSlug, pageIds, runId) =>
-    runPluginMetaSignatureBatch({
-      invocation: renderInvocation(buildRender(runId)),
-      pluginSlug,
-      pageIds,
-    }),
-  metaSignature: (pluginSlug, pageId, runId) =>
-    runPluginMetaSignature({
-      invocation: renderInvocation(buildRender(runId)),
-      pluginSlug,
-      pageId,
-    }),
-  staticRender: async (pluginSlug, pageId, context) =>
-    (await runPluginStaticRender({
-      invocation: renderInvocation({
-        ...buildRender(context.runId),
-        siteBaseUrl: context.siteBaseUrl,
-      }),
-      pluginSlug,
-      pageId,
-      pageUrlStyle: context.pageUrlStyle,
-      lang: context.lang,
-    })) ?? "",
-  resolveAgentFiles: () => resolveAgentFiles(),
-  hasFeedSubscribers: async () => hasStageFeedSubscribers(),
-  feedStageNeeds: (runId, pages, publishedPageCount) =>
-    feedStageNeeds(runId, pages, publishedPageCount),
-  feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
-  feedStageFinish: (runId, builtPageIds, moduleCounts) =>
-    feedStageFinish(runId, builtPageIds, moduleCounts),
-};
+export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_RENDER);
 
 /**
  * #1495 — re-render one bake region for a plugin-data build, on what the

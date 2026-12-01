@@ -118,7 +118,8 @@ export function externalPluginDefinition(opts: {
  * What a call is for (#1729 Q10): the caller's explicit kind (a journal
  * batch, a rebuild chunk), else the invocation's origin. A render with a
  * `renderId` is one editor preview pass; any other render (a build, a Stage
- * audit, a link migration) has the build budget.
+ * audit, a link migration) has the build budget, whether or not it names
+ * its pass (`buildPassId`).
  */
 export function sandboxKindOf(context: PluginContext): SandboxKind {
   const explicit = (context as PluginContext & SandboxKindCarrier)[SANDBOX_KIND];

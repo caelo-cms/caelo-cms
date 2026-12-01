@@ -516,11 +516,19 @@ export interface RenderScope {
    * pass as `invocation.renderId`, so a plugin can read its data once per
    * pass instead of once per composition point. Set it only on a scope
    * that lives for exactly one pass (the editor preview creates one per
-   * render, a build one per build for its per-batch `list-resolve`
-   * calls, #1307); a long-lived scope such as {@link MAIN_RENDER} leaves
-   * it out, because a plugin would then reuse reads across passes.
+   * render); a long-lived scope such as {@link MAIN_RENDER} leaves it out,
+   * because a plugin would then reuse reads across passes. A build names
+   * its pass with {@link buildPassId} instead: a render with a `renderId`
+   * has the preview's time budget (`sandboxKindOf`).
    */
   readonly renderId?: string;
+  /**
+   * #1843 — one id per build, handed to every plugin call of it as
+   * `invocation.buildPassId` (its render points and page batches), so a
+   * plugin reads what does not depend on the page batch once per build.
+   * `BuildPluginServices.forBuild` sets it.
+   */
+  readonly buildPassId?: string;
   /**
    * #650 — the public origin a static build renders for (see
    * `PluginInvocation.siteBaseUrl`). Unset outside a build: core then
@@ -538,6 +546,19 @@ export interface RenderScope {
 /** A render of the deployed site / live state: no branch. */
 export const MAIN_RENDER: RenderScope = Object.freeze({ chatBranchId: null });
 
+/**
+ * `scope` as a pass of its own: a plugin's per-pass memo starts empty for
+ * the calls made under it. The pass keeps its kind — an editor preview's
+ * gets a new `renderId`, any other render (a build, a Stage audit, a link
+ * migration) a new `buildPassId` — because the kind decides the time a
+ * runtime-installed plugin has for the call (`sandboxKindOf`): a build's
+ * call under a `renderId` had the preview's 5 s (#1843).
+ */
+export function ownPass(scope: RenderScope): RenderScope {
+  const id = crypto.randomUUID();
+  return scope.renderId ? { ...scope, renderId: id } : { ...scope, buildPassId: id };
+}
+
 /** The invocation a render-time plugin call runs under. */
 export function renderInvocation(scope: RenderScope): PluginInvocation {
   return {
@@ -545,6 +566,7 @@ export function renderInvocation(scope: RenderScope): PluginInvocation {
     actorId: hostSystemActorId(),
     ...(scope.chatBranchId ? { chatBranchId: scope.chatBranchId } : {}),
     ...(scope.renderId ? { renderId: scope.renderId } : {}),
+    ...(scope.buildPassId ? { buildPassId: scope.buildPassId } : {}),
     ...(scope.siteBaseUrl ? { siteBaseUrl: scope.siteBaseUrl } : {}),
     ...(scope.importView ? { importView: scope.importView } : {}),
   };

@@ -838,8 +838,9 @@ provides five neutral hooks:
    shared lists and the pages a query or system source generates are asked
    once per variant and kept for the build, the batch's instances and own
    pages per batch, and every call of one build carries one pass id
-   (`renderId`) so a plugin reads its scope-independent rows once per
-   build. A build never asks without a scope; only a list's source preview
+   (`invocation.buildPassId`, #1843: never a `renderId`, which marks an
+   editor preview and its time budget) so a plugin reads its
+   scope-independent rows once per build. A build never asks without a scope; only a list's source preview
    (`lists.preview_source`) still does (the whole site). A scoped answer must hold the
    whole-site answer's values for every address in the scope (it may
    hold more). Both pass the merged overlays as `ListRenderData.overlays`

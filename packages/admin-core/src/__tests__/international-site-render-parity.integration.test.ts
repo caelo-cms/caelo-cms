@@ -14,6 +14,10 @@
  * appearance, with `international-site-render-parity.golden.json`: the
  * digests of the same documents rendered on main before the move
  * (aa2e1eab4), written by this file there (`CAELO_WRITE_RENDER_GOLDEN=1`).
+ * The theme's style block is left out of the comparison since wave 4b (the
+ * seeded theme is another file's to change); the digests were written
+ * again without it on a tree whose documents, block included, matched
+ * main's.
  *
  * `CAELO_RENDER_PARITY_DUMP=<dir>` writes the normalized documents, to
  * diff a mismatch against a dump of the other tree.
@@ -131,14 +135,23 @@ async function pinRenderedSettings(): Promise<() => Promise<void>> {
  */
 function normalized(text: string): string {
   const seen = new Map<string, string>();
-  return text
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (id) => {
-      const name = seen.get(id) ?? `<id ${seen.size + 1}>`;
-      seen.set(id, name);
-      return name;
-    })
-    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})/g, "<time>")
-    .replace(/<lastmod>[^<]*<\/lastmod>/g, "<lastmod><day></lastmod>");
+  return (
+    text
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (id) => {
+        const name = seen.get(id) ?? `<id ${seen.size + 1}>`;
+        seen.set(id, name);
+        return name;
+      })
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})/g, "<time>")
+      .replace(/<lastmod>[^<]*<\/lastmod>/g, "<lastmod><day></lastmod>")
+      // The seeded theme's tokens are not this plugin's to render, and another
+      // file changes them for good (stage-chats-open-changes stages a body
+      // font on `site-default`): which file ran first must not decide here.
+      .replace(
+        /<style data-source="theme">[\s\S]*?<\/style>/g,
+        '<style data-source="theme"></style>',
+      )
+  );
 }
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
