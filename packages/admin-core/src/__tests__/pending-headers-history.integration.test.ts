@@ -25,7 +25,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
-import { draftStageSelection } from "../draft.js";
+import { draftStageSelection, type PendingHeader, pendingHeaders } from "../draft.js";
 import { registerAdminOps } from "../register.js";
 import {
   type FixtureRefs,
@@ -99,5 +99,23 @@ describe("#1852 — a Stage's selection reads what is pending", () => {
     // empty one, that lookup is a scan of its one page: a thousand rows in
     // all is the allowance for those.)
     expect(result.scans).toEqual([]);
+  });
+  // The read has two forms: index lookups up to a limit of headers, the
+  // planner's choice above it. Both must return the same headers with the
+  // same entities, in the same order, and so must the two sides of the
+  // limit itself.
+  it("returns the same headers and entities from both reads, and on both sides of the limit", async () => {
+    const read = (limit?: number) =>
+      adapter.withAdminTransaction(SYSTEM, (tx) => pendingHeaders(tx, refs.chatBranchId, limit));
+    const sorted = (headers: PendingHeader[]) =>
+      headers.map((h) => ({ ...h, keys: [...h.keys].sort() }));
+    const lookups = sorted(await read());
+    expect(lookups.length).toBeGreaterThanOrEqual(100);
+    expect(lookups.some((h) => h.keys.length > 0)).toBe(true);
+    // Every header's entities by the planner's read (limit 0), then with
+    // the limit exactly at the number of headers and one below it.
+    expect(sorted(await read(0))).toEqual(lookups);
+    expect(sorted(await read(lookups.length))).toEqual(lookups);
+    expect(sorted(await read(lookups.length - 1))).toEqual(lookups);
   });
 });

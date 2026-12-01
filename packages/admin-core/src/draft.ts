@@ -417,7 +417,7 @@ function splitKey(key: string): [string, string] {
 }
 
 /** One pending header with the chat it belongs to and the entities it records. */
-interface PendingHeader {
+export interface PendingHeader {
   readonly id: string;
   /** Owning chat (null = written outside any chat). */
   readonly owner: string | null;
@@ -427,13 +427,22 @@ interface PendingHeader {
 }
 
 /**
+ * Up to this many pending headers, {@link pendingHeaders} looks each one's
+ * entities up by index: at most this many lookups per snapshot table
+ * (about 50,000 buffers in all), whatever the history holds.
+ */
+const PENDING_PROBE_LIMIT = 1000;
+
+/**
  * The pending headers of a branch, oldest first, each with the entities it
  * records.
  *
- * Three reads, each sized by what is pending: the headers (the partial
- * pending index), the owner of each distinct chat task, and the entity rows
- * under exactly those headers, looked up in every snapshot table by header
- * id. One statement that joined the snapshot tables to a
+ * Three reads: the headers (the partial pending index), the owner of each
+ * distinct chat task, and the entity rows under exactly those headers. Up
+ * to {@link PENDING_PROBE_LIMIT} headers the third is one index lookup per
+ * header and snapshot table, sized by what is pending; above that the
+ * planner decides with the real number of headers, and the read is
+ * bounded by the tables (see the two branches below). One statement that joined the snapshot tables to a
  * `pending` CTE left the count to the planner's estimate, which takes the shared
  * draft for thousands of pending headers (it multiplies "the draft's" by
  * "`staged_at IS NULL`", and every main-line header is that too). On
@@ -442,15 +451,15 @@ interface PendingHeader {
  * cost of 506,001, above every JIT threshold; at ten times that history
  * it read all of them whole, 613,000 content-instance states included, at
  * every classify, merge and undo of a Stage (#1852).
+ *
+ * @param probeLimit up to how many headers the entity rows are looked up
+ *   by index; tests pass other values to compare the two reads.
  */
-/**
- * Up to this many pending headers, {@link pendingHeaders} looks each one's
- * entities up by index: at most this many lookups per snapshot table
- * (about 50,000 buffers in all), whatever the history holds.
- */
-const PENDING_PROBE_LIMIT = 1000;
-
-async function pendingHeaders(tx: TransactionRunner, branchId: string): Promise<PendingHeader[]> {
+export async function pendingHeaders(
+  tx: TransactionRunner,
+  branchId: string,
+  probeLimit = PENDING_PROBE_LIMIT,
+): Promise<PendingHeader[]> {
   const headers = (await tx.execute(sql`
     SELECT ss.id::text AS id, ss.chat_task_id::text AS task,
            to_char(ss.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
@@ -474,7 +483,7 @@ async function pendingHeaders(tx: TransactionRunner, branchId: string): Promise<
   const entityKey = (t: (typeof ENTITY_TABLES)[number]) =>
     sql`${t.key} || ':' || (${sql.raw(t.idExpr ?? `${t.column}::text`)})`;
   let entities: { h: string; k: string }[];
-  if (headers.length <= PENDING_PROBE_LIMIT) {
+  if (headers.length <= probeLimit) {
     // What a Stage normally holds: one lookup per header and table through
     // the `site_snapshot_id` indexes, so the read follows the pending work
     // and never the history. The plan is fixed by the statement's shape

@@ -10,15 +10,25 @@
  * (`flow-budgets.json`) and fails when
  *
  * 1. a flow costs more than its budget at the small size (statements or
- *    buffers, beyond the noise recorded for the flow);
- * 2. a flow that must not follow the site (`growth: "flat"`) costs more at
- *    the large size than at the small one, beyond the noise; or a flow
- *    that rebuilds pages (`growth: "pages"`) adds more statements or
- *    buffers per added page than its budget allows;
- * 3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is flat now
- *    or adds more per page than recorded, or a flow is well below its
- *    budget: the list and the budgets only shrink, so a win is recorded
- *    and cannot be lost again unnoticed.
+ *    buffers, beyond the noise measured for that flow);
+ * 2. a flow reads a table whole that its budget does not name;
+ * 3. a flow that must not follow the site (`growth: "flat"`) costs more at
+ *    the large size than at the small one: more statements beyond the
+ *    noise, or more than a quarter more buffers; or a flow that rebuilds
+ *    pages (`growth: "pages"`) costs more, or far less, than the small
+ *    size plus its recorded growth per added page;
+ * 4. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is clearly
+ *    flat now or adds more per page than recorded, or a flow is well
+ *    below its budget: the list and the budgets only shrink, so a win is
+ *    recorded and cannot be lost again unnoticed.
+ *
+ * There is no allowance beyond each flow's own noise: what lands in a
+ * flow by chance (the plugin host's heartbeat, a cron worker's minute) is
+ * kept out of the measurement by the profiler, not allowed for here.
+ *
+ * What it does not hold: growth with the pending work. Both sizes are
+ * seeded with the same open changes, so a read that follows the number of
+ * pending changes is flat here.
  *
  *   bun scripts/scale-gate/flow-budget.ts --small flows-362.json \
  *     --large flows-3620.json [--budgets scripts/scale-gate/flow-budgets.json] [--record]
@@ -32,6 +42,8 @@
 export interface MeasuredFlow {
   readonly statements: number;
   readonly buffers: number;
+  /** Tables the flow read whole (profile-flows.ts, `wholeReads`). */
+  readonly wholeReads?: readonly string[];
   readonly note?: string;
 }
 
@@ -43,26 +55,34 @@ export interface FlowBudget {
   readonly buffers: number;
   /**
    * `flat`: the flow must cost the same at both sizes. `pages`: the flow
-   * rebuilds pages and may grow with them, by at most `perPage`.
+   * rebuilds pages and may grow with them, by `perPage`.
    */
   readonly growth: "flat" | "pages";
   /**
-   * Statements and buffers one more page may add: required with `growth:
+   * Statements and buffers one more page adds: required with `growth:
    * "pages"`, and recorded for a `notFlat` flow, so what it still follows
    * the site by cannot grow either.
    */
   readonly perPage?: { readonly statements: number; readonly buffers: number };
   /**
-   * How far statements may be off between two runs of the same code
-   * (0.05 = 5 %). Buffers get twice that: a B-tree level, a page split.
+   * How far statements were off between runs of the same code, measured
+   * for this flow (0.01 = 1 %). A flow whose statements repeat exactly
+   * gets a small number and is held exactly.
    */
   readonly noise: number;
+  /** The same for buffers; twice `noise` when not given. */
+  readonly bufferNoise?: number;
   /**
    * The flow follows the site today although it must not: the issue that
    * fixes it. It is held to `perPage` instead of to "flat"; the check
-   * fails once the flow is flat, so the entry is removed.
+   * fails once the flow is clearly flat, so the entry is removed.
    */
   readonly notFlat?: string;
+  /**
+   * Tables the flow may read whole, at each size. A table it reads whole
+   * that is not listed fails the check by name.
+   */
+  readonly wholeReads?: { readonly small: readonly string[]; readonly large: readonly string[] };
 }
 
 /** The recorded budgets of a pair of sizes. */
@@ -80,26 +100,19 @@ export interface FlowBudgetVerdict {
   readonly failures: readonly string[];
 }
 
-/** Buffers one statement may touch on top of the noise (a deeper B-tree). */
-const BUFFERS_PER_STATEMENT_SLACK = 2;
+/**
+ * What "flat" allows in buffers at ten times the pages: the same lookups
+ * walk deeper indexes. Measured: up to 19 % more (a repeated preview),
+ * most flows under 10 %. A flow above this follows the site.
+ */
+const FLAT_BUFFER_GROWTH = 1.25;
 
 /**
- * What the plugin host's timed work may add to any flow. Every admin
- * request starts with it (`pluginHostRequestStart`): the throttled sync of
- * the plugin rows, the runtime heartbeat once it is 30 s old (7 statements
- * measured) and a change-consumer retry that came due (a plugin storage
- * call, 13). It lands in whichever flow is running when it is due, so it
- * is an absolute allowance, not a share of the flow: the largest
- * difference between six runs of the same code was 22 statements.
+ * A flow this many noise margins below what its budget expects must be
+ * recorded: at the small size, and for a page-rebuilding flow at the large
+ * one (a Stage that did a fraction of its work is not a pass).
  */
-const HOST_TIMED = { statements: 30, buffers: 150 } as const;
-
-/** A flow well below its budget must be recorded: this many noise margins. */
 const RATCHET_MARGINS = 3;
-
-function over(value: number, bar: number, noise: number, slack = 0): boolean {
-  return value > bar * (1 + noise) + slack;
-}
 
 /**
  * Compare the two profiles with the budgets. Every budgeted flow must be
@@ -126,50 +139,70 @@ export function checkFlowBudgets(
       failures.push(`${name}: not measured at ${!s ? pagesSmall : pagesLarge} pages`);
       continue;
     }
+    let failed = false;
     for (const [size, flow] of [
       [pagesSmall, s],
       [pagesLarge, l],
     ] as const) {
       if (flow.note?.startsWith("failed")) {
         failures.push(`${name}: failed at ${size} pages: ${flow.note}`);
+        failed = true;
       }
     }
-    const bufferNoise = budget.noise * 2;
-    const slack = BUFFERS_PER_STATEMENT_SLACK * budget.statements + HOST_TIMED.buffers;
+    // A failed flow did less than its work: its numbers say nothing.
+    if (failed) continue;
+    const noise = budget.noise;
+    const bufferNoise = budget.bufferNoise ?? noise * 2;
     report.push(
       `${name}: statements ${s.statements} / ${l.statements} (budget ${budget.statements}), ` +
         `buffers ${s.buffers} / ${l.buffers} (budget ${budget.buffers})`,
     );
     // 1. The budget, at the small size.
-    if (over(s.statements, budget.statements, budget.noise, HOST_TIMED.statements)) {
+    if (s.statements > budget.statements * (1 + noise)) {
       failures.push(
         `${name}: ${s.statements} statements at ${pagesSmall} pages, budget ${budget.statements}`,
       );
     }
-    if (over(s.buffers, budget.buffers, bufferNoise, slack)) {
+    if (s.buffers > budget.buffers * (1 + bufferNoise)) {
       failures.push(
         `${name}: ${s.buffers} buffers at ${pagesSmall} pages, budget ${budget.buffers}`,
       );
     }
-    if (s.statements < budget.statements * (1 - RATCHET_MARGINS * budget.noise)) {
+    if (s.statements < budget.statements * (1 - RATCHET_MARGINS * noise)) {
       failures.push(
         `${name}: ${s.statements} statements at ${pagesSmall} pages is well below the budget of ${budget.statements}: record the lower number (--record)`,
       );
     }
-    // 2. Growth with the site.
-    // The larger site may cost what the small one does plus the recorded
-    // growth per added page, with the flow's noise on the whole.
-    const holdPerPage = (per: NonNullable<FlowBudget["perPage"]>) => {
+    // 2. Whole-table reads: none the budget does not name.
+    for (const [size, flow, allowed] of [
+      [pagesSmall, s, budget.wholeReads?.small ?? []],
+      [pagesLarge, l, budget.wholeReads?.large ?? []],
+    ] as const) {
+      const fresh = (flow.wholeReads ?? []).filter((t) => !allowed.includes(t));
+      if (fresh.length > 0) {
+        failures.push(
+          `${name}: reads ${fresh.join(", ")} whole at ${size} pages, which it did not before`,
+        );
+      }
+    }
+    // 3. Growth with the site. The larger site may cost what the small one
+    // does plus the recorded growth per added page.
+    const holdPerPage = (per: NonNullable<FlowBudget["perPage"]>, lowerBound: boolean) => {
       const statements = s.statements + per.statements * added;
       const buffers = s.buffers + per.buffers * added;
-      if (over(l.statements, statements, budget.noise, HOST_TIMED.statements)) {
+      if (l.statements > statements * (1 + noise)) {
         failures.push(
           `${name}: ${l.statements} statements at ${pagesLarge} pages, budget ${s.statements} + ${per.statements} per added page`,
         );
       }
-      if (over(l.buffers, buffers, bufferNoise, slack)) {
+      if (l.buffers > buffers * (1 + bufferNoise)) {
         failures.push(
           `${name}: ${l.buffers} buffers at ${pagesLarge} pages, budget ${s.buffers} + ${per.buffers} per added page`,
+        );
+      }
+      if (lowerBound && l.statements < statements * (1 - RATCHET_MARGINS * noise)) {
+        failures.push(
+          `${name}: ${l.statements} statements at ${pagesLarge} pages is well below ${s.statements} + ${per.statements} per added page: did it do its work? If so, record the lower number (--record)`,
         );
       }
     };
@@ -178,22 +211,26 @@ export function checkFlowBudgets(
         failures.push(`${name}: growth "pages" needs perPage in its budget`);
         continue;
       }
-      holdPerPage(budget.perPage);
+      holdPerPage(budget.perPage, true);
       continue;
     }
-    const grows =
-      over(l.statements, s.statements, budget.noise, HOST_TIMED.statements) ||
-      over(l.buffers, s.buffers, bufferNoise, slack);
+    // "Flat" with all of its allowance, and with half of it: a flow leaves
+    // the notFlat list only when it is flat with room to spare, so the
+    // same numbers can never ask for the entry's removal in one run and
+    // fail as growing in the next.
+    const within = (share: number) =>
+      l.statements <= s.statements * (1 + noise * share) &&
+      l.buffers <= s.buffers * (1 + (FLAT_BUFFER_GROWTH - 1) * share) * (1 + bufferNoise * share);
+    const grows = !within(1);
     if (budget.notFlat) {
-      // 3. The list only shrinks, and what is on it does not grow.
-      if (!grows) {
+      if (within(0.5)) {
         failures.push(
           `${name}: costs the same at ${pagesLarge} pages now: remove its notFlat entry (${budget.notFlat})`,
         );
       } else if (!budget.perPage) {
         failures.push(`${name}: a notFlat flow needs perPage in its budget (--record)`);
       } else {
-        holdPerPage(budget.perPage);
+        holdPerPage(budget.perPage, false);
       }
     } else if (grows) {
       failures.push(
@@ -206,11 +243,10 @@ export function checkFlowBudgets(
 
 /**
  * The budgets a pair of profiles record: each flow's numbers at the small
- * size, and for a `pages` or `notFlat` flow its growth per added page,
- * rounded up. What
- * a flow may grow with (`growth`), its noise and its `notFlat` reason are
- * decisions, kept from `previous`; a flow new to the file starts flat with
- * 5 % noise.
+ * size, the tables it reads whole at each size, and for a `pages` or
+ * `notFlat` flow its growth per added page, rounded up. What a flow may
+ * grow with (`growth`), its noise and its `notFlat` reason are decisions,
+ * kept from `previous`; a flow new to the file starts flat with 1 % noise.
  */
 export function recordFlowBudgets(
   previous: FlowBudgets | null,
@@ -231,13 +267,19 @@ export function recordFlowBudgets(
             buffers: Math.ceil(((l.buffers - s.buffers) / (pages[1] - pages[0])) * 10) / 10,
           }
         : undefined;
+    const wholeSmall = [...(s.wholeReads ?? [])].sort();
+    const wholeLarge = [...(l?.wholeReads ?? [])].sort();
     flows[name] = {
       statements: s.statements,
       buffers: s.buffers,
       growth,
       ...(perPage ? { perPage } : {}),
-      noise: was?.noise ?? 0.05,
+      noise: was?.noise ?? 0.01,
+      ...(was?.bufferNoise !== undefined ? { bufferNoise: was.bufferNoise } : {}),
       ...(was?.notFlat ? { notFlat: was.notFlat } : {}),
+      ...(wholeSmall.length + wholeLarge.length > 0
+        ? { wholeReads: { small: wholeSmall, large: wholeLarge } }
+        : {}),
     };
   }
   return { pages, flows };
