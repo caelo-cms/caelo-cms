@@ -19,12 +19,26 @@
 
 import type { DatabaseMemory } from "@caelo-cms/shared";
 
-/** What reading a tier's memory gives: the memory, or why it is unknown. */
+/**
+ * What reading a tier's memory gives: the memory, or why it is unknown.
+ *
+ * `error` is worded for someone choosing a tier (a stack at `pulumi
+ * preview`). `kind` lets a caller that reads a running server word its own:
+ * an update must not tell anyone to change a database that works
+ * (upgrade/live-database.ts).
+ */
 export type DatabaseMemoryResult =
   | { readonly ok: true; readonly database: DatabaseMemory }
-  | { readonly ok: false; readonly error: string };
+  | {
+      readonly ok: false;
+      readonly kind: "unknown-tier" | "unreadable-flag";
+      readonly error: string;
+    };
 
 const GIB = 1024;
+
+/** Where an operator reports a database tier this release does not know. */
+export const REPORT_URL = "https://github.com/caelo-cms/caelo-cms/issues";
 
 /**
  * Cloud SQL's shared-core tiers. db-f1-micro's shared_buffers is the value
@@ -36,13 +50,38 @@ const CLOUD_SQL_SHARED_CORE: Readonly<Record<string, DatabaseMemory>> = {
   "db-g1-small": { memoryMb: 1740 },
 };
 
-/** GiB of memory per vCPU of Cloud SQL's predefined machine families. */
+/**
+ * GiB of memory per vCPU of Cloud SQL's predefined machine families, as
+ * Google's "Choose a machine series" and "About instance settings" pages
+ * for Cloud SQL for PostgreSQL state them (read 2026-12-01).
+ *
+ * Not listed, because their tier names could not be confirmed there: the
+ * C4 and C4D series of Enterprise Plus. Such an instance is refused by name
+ * until a release adds it.
+ */
 const CLOUD_SQL_FAMILY_GIB_PER_VCPU: readonly (readonly [RegExp, number])[] = [
-  // Enterprise Plus: `db-perf-optimized-N-<vCPU>`.
+  // Enterprise Plus on N2: `db-perf-optimized-N-<vCPU>`, 8 GB per vCPU.
   [/^db-perf-optimized-N-(\d+)$/, 8],
+  // Enterprise Plus on C4A (Arm): `db-c4a-highmem-<vCPU>`, 8 GB per vCPU.
+  [/^db-c4a-highmem-(\d+)$/, 8],
   [/^db-n1-standard-(\d+)$/, 3.75],
   [/^db-n1-highmem-(\d+)$/, 6.5],
 ];
+
+/**
+ * Tiers whose memory is not their family's ratio: the largest N2 machine
+ * has 864 GB for its 128 vCPUs (6.75 GB each).
+ */
+const CLOUD_SQL_TIER_GIB: Readonly<Record<string, number>> = {
+  "db-perf-optimized-N-128": 864,
+};
+
+/**
+ * MB per vCPU a custom N4 tier may state (`db-custom-N4-<vCPU>-<memory>`:
+ * 2 to 8 GB per vCPU). The bounds confirm that the name's last number is
+ * MB, as in `db-custom-<vCPU>-<memory MB>`.
+ */
+const CUSTOM_N4_MB_PER_VCPU = { min: 2 * 1024, max: 8 * 1024 } as const;
 
 /** A bare `shared_buffers` value counts 8 kB pages (Postgres's unit for it). */
 const SHARED_BUFFERS_PAGE_KB = 8;
@@ -84,7 +123,8 @@ export function cloudSqlMemory(tier: string, sharedBuffersFlag?: string): Databa
   if (tierMemory === null) {
     return {
       ok: false,
-      error: `the Cloud SQL tier "${tier}" is not one whose memory Caelo knows, so the connection budget cannot be sized for it. Use db-f1-micro, db-g1-small, a custom tier (db-custom-<vCPU>-<memory MB>, whose name states its memory) or db-perf-optimized-N-<vCPU>.`,
+      kind: "unknown-tier",
+      error: `the Cloud SQL tier "${tier}" is not one whose memory this release knows, so the connection budget cannot be sized for it. Use db-f1-micro, db-g1-small, a custom tier (db-custom-<vCPU>-<memory MB> or db-custom-N4-<vCPU>-<memory MB>, whose name states its memory), db-perf-optimized-N-<vCPU> or db-c4a-highmem-<vCPU>. Another tier is not wrong, only unknown here: report its name at ${REPORT_URL}.`,
     };
   }
   if (sharedBuffersFlag === undefined) return { ok: true, database: tierMemory };
@@ -92,6 +132,7 @@ export function cloudSqlMemory(tier: string, sharedBuffersFlag?: string): Databa
   if (buffersMb === null) {
     return {
       ok: false,
+      kind: "unreadable-flag",
       error: `the Cloud SQL instance's shared_buffers flag is "${sharedBuffersFlag}", which is neither a number of 8 kB pages nor a size like 128MB`,
     };
   }
@@ -103,6 +144,15 @@ function cloudSqlTierMemory(tier: string): DatabaseMemory | null {
   if (sharedCore) return sharedCore;
   const custom = /^db-custom-(\d+)-(\d+)$/.exec(tier);
   if (custom) return { memoryMb: Number(custom[2]) };
+  const customN4 = /^db-custom-N4-(\d+)-(\d+)$/.exec(tier);
+  if (customN4) {
+    const perVcpu = Number(customN4[2]) / Number(customN4[1]);
+    return perVcpu >= CUSTOM_N4_MB_PER_VCPU.min && perVcpu <= CUSTOM_N4_MB_PER_VCPU.max
+      ? { memoryMb: Number(customN4[2]) }
+      : null;
+  }
+  const exact = CLOUD_SQL_TIER_GIB[tier];
+  if (exact !== undefined) return { memoryMb: exact * GIB };
   for (const [pattern, gibPerVcpu] of CLOUD_SQL_FAMILY_GIB_PER_VCPU) {
     const match = pattern.exec(tier);
     if (match) return { memoryMb: Math.round(Number(match[1]) * gibPerVcpu * GIB) };
@@ -155,6 +205,7 @@ export function rdsMemory(instanceClass: string): DatabaseMemoryResult {
   if (gib === undefined) {
     return {
       ok: false,
+      kind: "unknown-tier",
       error: `the RDS instance class "${instanceClass}" is not one whose memory Caelo knows, so the connection budget cannot be sized for it. Use a db.t3 / db.t4g class (micro to 2xlarge) or a db.m* / db.r* class (large to 24xlarge).`,
     };
   }
@@ -194,6 +245,7 @@ export function azureFlexibleServerMemory(sku: string): DatabaseMemoryResult {
   }
   return {
     ok: false,
+    kind: "unknown-tier",
     error: `the flexible-server SKU "${sku}" is not one whose memory Caelo knows, so the connection budget cannot be sized for it. Use a burstable SKU (Standard_B1ms to Standard_B20ms), a general-purpose one (Standard_D<vCores>…) or a memory-optimised one (Standard_E<vCores>…).`,
   };
 }

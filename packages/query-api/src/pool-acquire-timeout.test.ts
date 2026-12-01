@@ -36,13 +36,15 @@ describe("#1772 — an exhausted pool's error says what the pool looked like", (
     });
   });
 
-  it("a pool that is not full: the wait was for a new connection, and the database is the limit", () => {
+  it("a pool that is not full: the wait was for a new connection, and either end can be the cause", () => {
     const empty = pressureOf(5, [], 1);
     expect(describeAcquireTimeout(empty)).toEqual({
       state:
         "0 of its 5 connections are in use, so the pool is not full: a new connection to the database did not open in time",
+      // Not "the database, not the admin": an admin instance without CPU
+      // cannot finish a handshake either.
       ifItPersists:
-        "the database server is the limit, not the admin (out of CPU or memory, or at its connection limit) — check the database server's load",
+        "the limit is not the pool's size: the database server is slow to accept connections (out of CPU or memory, or at its connection limit) or this admin instance has no CPU left for opening one — check the database server's load first, then the admin's",
     });
     expect(describeAcquireTimeout(pressureOf(5, ["pages.list"], 2)).state).toBe(
       "1 of its 5 connections is in use, so the pool is not full: a new connection to the database did not open in time; 1 other caller is waiting too",
@@ -60,7 +62,7 @@ describe("#1772 — an exhausted pool's error says what the pool looked like", (
       "the admin database pool had no free connection for modules.list within 10000 ms: " +
         "0 of its 5 connections are in use, so the pool is not full: a new connection to the database did not open in time. " +
         "Nothing was changed. Retry in a few seconds (wait about 5 s, then send the same call again unchanged); " +
-        "if it keeps happening the database server is the limit, not the admin (out of CPU or memory, or at its connection limit) — check the database server's load.",
+        "if it keeps happening the limit is not the pool's size: the database server is slow to accept connections (out of CPU or memory, or at its connection limit) or this admin instance has no CPU left for opening one — check the database server's load first, then the admin's.",
     );
     // scripts/scale-gate/run.ts POOL_EXHAUSTED.
     expect(error.message).toMatch(/pool had no free connection/);

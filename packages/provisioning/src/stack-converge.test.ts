@@ -15,11 +15,14 @@ import {
   liveContainerEnv,
   liveDatabaseHost,
   liveDirectVpc,
+  liveLabels,
   liveMaxInstances,
   liveMinInstances,
   liveServiceAccount,
+  liveServiceMinInstances,
   planContractEnv,
   planEnvUpdate,
+  planLabels,
   planMaxInstances,
   planNoVpc,
   policyGrants,
@@ -1357,5 +1360,68 @@ describe("planMaxInstances (#1463)", () => {
     expect(planMaxInstances(5, 1, { liveMin: 1 }).flags).toEqual(["--max-instances=1"]);
     expect(planMaxInstances(5, 1, { liveMin: null }).flags).toEqual(["--max-instances=1"]);
     expect(planMaxInstances(1, 1, { liveMin: 1 }).flags).toEqual([]);
+  });
+
+  it("#1772 — brings a service-level minimum above the ceiling down too", () => {
+    // The console's service scaling and `--min` write the service's own
+    // annotation, not the revision template's.
+    const service = JSON.stringify({
+      metadata: { annotations: { "run.googleapis.com/minScale": "3" } },
+      spec: { template: { metadata: { annotations: {} } } },
+    });
+    expect(liveServiceMinInstances(service)).toBe(3);
+    expect(liveMinInstances(service)).toBeNull();
+    expect(liveServiceMinInstances(described({}))).toBeNull();
+    expect(planMaxInstances(5, 1, { liveServiceMin: 3 })).toEqual({
+      ok: true,
+      flags: ["--max-instances=1", "--min=1"],
+      changes: ["max instances: 5 → 1", "service min instances: 3 → 1 (no more than the maximum)"],
+    });
+    expect(planMaxInstances(5, 2, { liveMin: 4, liveServiceMin: 3 }).flags).toEqual([
+      "--max-instances=2",
+      "--min-instances=2",
+      "--min=2",
+    ]);
+    expect(planMaxInstances(5, 4, { liveServiceMin: 3 }).flags).toEqual(["--max-instances=4"]);
+  });
+
+  it("#1772 — sets exactly the count when the caller decided whose value it is", () => {
+    // Caelo's own value follows the database both ways.
+    expect(planMaxInstances(1, 4, { exact: true, why: "what the server holds" })).toEqual({
+      ok: true,
+      flags: ["--max-instances=4"],
+      changes: ["max instances: 1 → 4 (what the server holds)"],
+    });
+    expect(planMaxInstances(4, 4, { exact: true }).flags).toEqual([]);
+    expect(planMaxInstances(null, 4, { exact: true }).flags).toEqual(["--max-instances=4"]);
+    // Raising the maximum leaves a minimum below it alone.
+    expect(planMaxInstances(1, 4, { exact: true, liveMin: 1 }).flags).toEqual([
+      "--max-instances=4",
+    ]);
+  });
+});
+
+describe("the budget's record labels (#1772)", () => {
+  it("reads a service's own labels", () => {
+    const service = JSON.stringify({
+      metadata: { labels: { "caelo-budget-pool": "4", "cloud.googleapis.com/location": "eu" } },
+    });
+    expect(liveLabels(service).get("caelo-budget-pool")).toBe("4");
+    expect(liveLabels("{}").size).toBe(0);
+  });
+
+  it("updates only the labels that are missing or different, in one flag", () => {
+    const live = new Map([
+      ["caelo-budget-pool", "4"],
+      ["caelo-budget-max-instances", "5"],
+    ]);
+    expect(
+      planLabels(live, {
+        "caelo-budget-max-instances": "1",
+        "caelo-budget-pool": "4",
+        "caelo-budget-public-pool": "4",
+      }),
+    ).toEqual(["--update-labels=caelo-budget-max-instances=1,caelo-budget-public-pool=4"]);
+    expect(planLabels(live, { "caelo-budget-pool": "4" })).toEqual([]);
   });
 });

@@ -422,21 +422,37 @@ export interface PluginSchemaProvisionOutcome {
   readonly droppedColumns: readonly string[];
 }
 
+/** How a reserved connection goes back to its pool or is dropped. */
+const ENDS_A_RESERVATION: ReadonlySet<string | symbol> = new Set([
+  "release",
+  "close",
+  // `using reserved = await sql.reserve()` releases through these.
+  Symbol.dispose,
+  Symbol.asyncDispose,
+]);
+
 /**
  * #1772 — a connection reserved from the raw pool, with `endHold` called
- * once when it goes back (`release()`) or is dropped (`close()`), so the
- * pool's in-use count covers it for exactly as long as it is held.
+ * once when it goes back (`release()`, or leaving a `using` block) or is
+ * dropped (`close()`), so the pool's in-use count covers it for exactly as
+ * long as it is held.
  */
 function countedReservation<T extends object>(reserved: T, endHold: () => void): T {
+  let held = true;
+  const end = () => {
+    if (!held) return;
+    held = false;
+    endHold();
+  };
   return new Proxy(reserved, {
     get(target, property) {
       // Read on the connection itself, never on the proxy: an accessor of
       // the driver's object must see its own state.
       const value = Reflect.get(target, property, target);
       if (typeof value !== "function") return value;
-      if (property !== "release" && property !== "close") return value.bind(target);
+      if (!ENDS_A_RESERVATION.has(property)) return value.bind(target);
       return (...args: unknown[]) => {
-        endHold();
+        end();
         return value.apply(target, args);
       };
     },
@@ -1650,7 +1666,7 @@ export function thrownToQueryError(
       kind: "HandlerError",
       operation,
       message: raw,
-      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS },
+      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS, pressure: thrown.pressure },
     };
   }
   if (isRlsDenial(thrown)) {

@@ -34,6 +34,14 @@
  * The prepared statements a pooled connection adds on top are not a
  * property of the schema; the doc has their measurement, and
  * pool-guard.integration.test.ts pins the driver's cap on them.
+ *
+ * What a backend keeps per table is the server's own bookkeeping, so the
+ * numbers belong to the PostgreSQL majors they were measured on
+ * (`MEASURED_POSTGRES_MAJORS`: 16, which production and the release gate
+ * run, and 17, which PR CI runs). On any other major the first test fails
+ * and says what to do; scripts/backend-memory-majors.test.ts keeps every
+ * workflow and adapter on a measured one, so that happens in the pull
+ * request that changes a major, not at a release cut.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -55,7 +63,11 @@ import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
-import { BACKEND_MEMORY_MB, installNamesFromEnv } from "@caelo-cms/shared";
+import {
+  BACKEND_MEMORY_MB,
+  installNamesFromEnv,
+  MEASURED_POSTGRES_MAJORS,
+} from "@caelo-cms/shared";
 import { SQL } from "bun";
 
 const env = process.env;
@@ -293,6 +305,25 @@ describe("#1772 — what a connection holds stays within the connection budget's
   afterAll(async () => {
     await dropPluginSchemas();
   }, 120_000);
+
+  it("runs on a PostgreSQL major the budget's constants were measured on", async () => {
+    const admin = new SQL({ url: ADMIN_URL, max: 1 });
+    try {
+      const rows = (await admin`SELECT current_setting('server_version_num')::int AS num`) as {
+        num: number;
+      }[];
+      const major = Math.floor((rows[0]?.num ?? 0) / 10_000);
+      // Not a skip: constants nobody measured here must not read as checked.
+      // On a new major, run this file, compare the numbers with
+      // docs/dev/connection-budget.md, then add the major to the list.
+      expect({ major, measured: MEASURED_POSTGRES_MAJORS.includes(major) }).toEqual({
+        major,
+        measured: true,
+      });
+    } finally {
+      await admin.close();
+    }
+  });
 
   it("a connection that ran nothing: idle", async () => {
     const { mb } = await heldAfter(names.databases.admin, async (tx) => {

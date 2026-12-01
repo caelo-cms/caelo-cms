@@ -24,6 +24,12 @@
  * injected reporter, so the whole sequence runs against a fake in tests.
  */
 
+import {
+  DB_POOL_MAX_ENV,
+  DB_PUBLIC_POOL_MAX_ENV,
+  GATEWAY_ROLE_CONNECTION_LIMIT,
+  GATEWAY_ROLE_INSTANCE_LIMIT,
+} from "@caelo-cms/shared";
 import type { GcloudRunner, Sleep } from "../gcloud-retry.js";
 import {
   gatewayServiceAccountEmail,
@@ -32,7 +38,15 @@ import {
   stagingGatewayServiceAccountEmail,
 } from "../gcp-names.js";
 import type { ImageDigests } from "../install-state.js";
-import { GATEWAY_POOL_ENV, liveScaleOut, type StackScaleOut } from "../pool-budget-stack.js";
+import {
+  BUDGET_RECORD_LABELS,
+  GATEWAY_POOL_ENV,
+  type LiveScaleOut,
+  type LiveSetting,
+  liveScaleOut,
+  type SettledSetting,
+  UNSET_LIVE_SETTING,
+} from "../pool-budget-stack.js";
 import {
   adminMediaVolume,
   CLOUD_RUN_SLUGS,
@@ -55,12 +69,15 @@ import {
   liveContainerMemory,
   liveCpuIdle,
   liveDirectVpc,
+  liveLabels,
   liveMaxInstances,
   liveMinInstances,
+  liveServiceMinInstances,
   liveTimeoutSeconds,
   liveVolumes,
   planContractEnv,
   planCpuIdle,
+  planLabels,
   planMaxInstances,
   planMediaVolume,
   planNoVpc,
@@ -72,6 +89,7 @@ import {
 } from "../stack-converge.js";
 import { adminImageJobs, describeJobImage, setJobImage } from "./admin-image-jobs.js";
 import { restoreCommand, type SqlBackup } from "./backup.js";
+import { budgetRefusal } from "./budget-refusal.js";
 import {
   describeServiceJson,
   findCurrentRevision,
@@ -149,8 +167,12 @@ export interface ServicePlan {
   readonly liveDirectVpc: boolean;
   /** Most instances the service may start now (null = Cloud Run's default). */
   readonly liveMaxInstances: number | null;
-  /** Instances the service keeps warm now (null = none). */
+  /** Instances the revision keeps warm now (null = none). */
   readonly liveMinInstances: number | null;
+  /** Instances the service keeps warm across its revisions (null = none). */
+  readonly liveServiceMinInstances: number | null;
+  /** The service's labels, among them the budget's records (#1772). */
+  readonly liveLabels: ReadonlyMap<string, string>;
 }
 
 /** A service plan plus the changes its roll applies. */
@@ -161,8 +183,9 @@ export interface RollPlan extends ServicePlan {
    * #553 — e.g. `--memory=2Gi` when the admin runs below the stack default;
    * #806 — `--timeout=3600` when the gateway runs below its contract timeout;
    * `--cpu-throttling` when the contract wants request-based CPU;
-   * #1463, #1772 — `--max-instances=<n>` when the admin or a gateway may
-   * start more instances than the connection budget has room for.
+   * #1463, #1772 — `--max-instances=<n>` when the admin or a gateway does
+   * not run with the count the connection budget gives it, and
+   * `--update-labels=…` for the budget's records.
    */
   readonly resourceFlags: readonly string[];
   readonly resourceChanges: readonly string[];
@@ -182,7 +205,7 @@ export interface RollPlan extends ServicePlan {
  */
 export interface AppRollBudget {
   readonly database: LiveDatabase;
-  readonly scaleOut: StackScaleOut;
+  readonly scaleOut: LiveScaleOut;
 }
 
 /** Everything an app-roll will do, computed read-only before anything changes. */
@@ -259,15 +282,6 @@ export type BudgetServerResult =
   | { readonly ok: true; readonly database: LiveDatabase }
   | { readonly ok: false; readonly error: string };
 
-/** A refusal of the formula, with where an Owner changes what it names. */
-function budgetRefusal(database: LiveDatabase, thrown: unknown): string {
-  const reason = (thrown instanceof Error ? thrown.message : String(thrown)).replace(
-    /^pool budget: /,
-    "",
-  );
-  return `the database server ${database.instance} (${database.tier}, max_connections ${database.maxConnections}) cannot hold this install's connection pools: ${reason} Change the instance in the Google Cloud console (SQL → ${database.instance} → Edit) and start the update again`;
-}
-
 /**
  * #1772 — read the install's database server (its Cloud SQL tier and
  * `max_connections`) and make sure it holds this install's pools at all:
@@ -291,8 +305,12 @@ export async function readBudgetServer(
     liveScaleOut(install.provider, {
       maxConnections: database.maxConnections,
       database: database.memory,
-      adminMaxInstances: null,
-      gatewayMaxInstances: null,
+      admin: {
+        maxInstances: UNSET_LIVE_SETTING,
+        pool: UNSET_LIVE_SETTING,
+        publicPool: UNSET_LIVE_SETTING,
+      },
+      gateway: { maxInstances: UNSET_LIVE_SETTING },
       stagingGatewayMaxInstances: null,
     });
   } catch (e) {
@@ -301,12 +319,32 @@ export async function readBudgetServer(
   return { ok: true, database };
 }
 
+/** A whole number of at least `min`, or null: an unreadable setting counts as none. */
+function countOrNull(raw: number | null, min: number): number | null {
+  return raw !== null && Number.isInteger(raw) && raw >= min ? raw : null;
+}
+
+/** A service's maximum instances with its record ({@link BUDGET_RECORD_LABELS}). */
+function liveMaxSetting(service: ServicePlan): LiveSetting {
+  return {
+    value: countOrNull(service.liveMaxInstances, 1),
+    record: service.liveLabels.get(BUDGET_RECORD_LABELS.maxInstances) ?? null,
+  };
+}
+
+/** A pool env var of the admin with its record; a secret or a non-number counts as unset. */
+function livePoolSetting(admin: ServicePlan, name: string, label: string): LiveSetting {
+  const env = admin.liveEnv.get(name);
+  const raw = env?.kind === "value" && /^\d+$/.test(env.value) ? Number(env.value) : null;
+  return { value: countOrNull(raw, 1), record: admin.liveLabels.get(label) ?? null };
+}
+
 /**
  * #1772 — the connection budget of the install as it runs: its database
- * server, and the most instances each service may start now. An install
- * set up before the budget (#1254), or before it counted memory, still
- * runs the old pools and counts, and `upgrade` runs no `pulumi up`, so the
- * roll is what brings it there.
+ * server, and each service's budgeted settings with their records. An
+ * install set up before the budget (#1254), or before it counted memory,
+ * still runs the old pools and counts, and `upgrade` runs no `pulumi up`,
+ * so the roll is what brings it there.
  */
 function planBudget(
   install: AppRollInstall,
@@ -315,18 +353,19 @@ function planBudget(
 ):
   | { readonly ok: true; readonly budget: AppRollBudget }
   | { readonly ok: false; readonly error: string } {
-  // An unreadable annotation counts as none, like planMaxInstances reads it.
-  const maxInstances = (slug: RollSlug) => {
-    const now = (services.find((s) => s.slug === slug) as ServicePlan).liveMaxInstances;
-    return now !== null && Number.isInteger(now) && now >= 1 ? now : null;
-  };
+  const service = (slug: RollSlug) => services.find((s) => s.slug === slug) as ServicePlan;
+  const admin = service("admin");
   try {
     const scaleOut = liveScaleOut(install.provider, {
       maxConnections: database.maxConnections,
       database: database.memory,
-      adminMaxInstances: maxInstances("admin"),
-      gatewayMaxInstances: maxInstances("gateway"),
-      stagingGatewayMaxInstances: maxInstances("staging-gateway"),
+      admin: {
+        maxInstances: liveMaxSetting(admin),
+        pool: livePoolSetting(admin, DB_POOL_MAX_ENV, BUDGET_RECORD_LABELS.pool),
+        publicPool: livePoolSetting(admin, DB_PUBLIC_POOL_MAX_ENV, BUDGET_RECORD_LABELS.publicPool),
+      },
+      gateway: { maxInstances: liveMaxSetting(service("gateway")) },
+      stagingGatewayMaxInstances: countOrNull(service("staging-gateway").liveMaxInstances, 1),
     });
     return { ok: true, budget: { database, scaleOut } };
   } catch (e) {
@@ -390,6 +429,8 @@ export async function planAppRoll(
       liveDirectVpc: liveDirectVpc(json),
       liveMaxInstances: liveMaxInstances(json),
       liveMinInstances: liveMinInstances(json),
+      liveServiceMinInstances: liveServiceMinInstances(json),
+      liveLabels: liveLabels(json),
     });
   }
   const server: BudgetServerResult = checks.database
@@ -470,7 +511,8 @@ export async function planAppRoll(
     const vpc = SERVICE_VPC_EGRESS[s.slug] ? null : planNoVpc(s.liveDirectVpc);
     const vpcFlags = vpc?.ok ? vpc.flags : [];
     // #1463, #1772 — every instance holds its pools' connections and their
-    // memory, so the scale-out rides the roll with the pool env (planEnv).
+    // memory, so the scale-out rides the roll with the pool env (planEnv),
+    // and so do the records of what Caelo set.
     const most = budgetedMaxInstances(budget, s.slug);
     const scale =
       most === null
@@ -478,8 +520,14 @@ export async function planAppRoll(
         : planMaxInstances(s.liveMaxInstances, most.count, {
             why: most.why,
             liveMin: s.liveMinInstances,
+            liveServiceMin: s.liveServiceMinInstances,
+            exact: most.exact,
           });
-    const scaleFlags = scale?.ok ? scale.flags : [];
+    const records =
+      s.slug === "admin" || s.slug === "gateway"
+        ? planLabels(s.liveLabels, budget.scaleOut.recordLabels[s.slug])
+        : [];
+    const scaleFlags = [...(scale?.ok ? scale.flags : []), ...records];
     return {
       ...s,
       envFlags: env.services[s.slug].flags,
@@ -504,7 +552,7 @@ export async function planAppRoll(
   // #1772 — an update from Settings → Updates shows the plan's notes, not
   // its change lines: say there when this roll changes how far the admin
   // and the gateway scale and how many connections the admin opens.
-  const note = budgetNote(budget, rolls);
+  const note = budgetNote(budget);
   if (note !== null) warnings.push(note);
   return {
     ok: true,
@@ -518,66 +566,123 @@ export async function planAppRoll(
   };
 }
 
+/** Why a setting has the value the roll gives it, for the line the roll prints. */
+function settledWhy(setting: SettledSetting, held: string): string {
+  return setting.how === "over" ? `it was set outside Caelo to more than ${held}` : held;
+}
+
 /**
- * The most instances the budget gives `slug`, and why in the operator's
- * terms; null for a service that opens no database connection.
+ * The instances the budget gives `slug`, whether the service gets exactly
+ * that count or at most it, and why in the operator's terms; null for a
+ * service that opens no database connection.
  */
 function budgetedMaxInstances(
   budget: AppRollBudget,
   slug: RollSlug,
-): { readonly count: number; readonly why: string } | null {
+): { readonly count: number; readonly why: string; readonly exact: boolean } | null {
   const { database, scaleOut } = budget;
   const server = `${database.tier} with max_connections ${database.maxConnections}`;
   switch (slug) {
     case "admin":
       return {
         count: scaleOut.adminMaxInstances,
-        why: `the most ${server} holds: each instance a cms_admin pool of ${scaleOut.budget.adminPoolMax}, sized by its ${scaleOut.budget.limitedBy}`,
+        why: settledWhy(scaleOut.settings.adminMaxInstances, `what ${server} holds`),
+        exact: true,
       };
-    case "gateway":
-      return { count: scaleOut.gatewayMaxInstances, why: `the most ${server} holds` };
+    case "gateway": {
+      // At the login's limit the server is not what bounds the gateway.
+      const held =
+        scaleOut.gatewayMaxInstances >= GATEWAY_ROLE_INSTANCE_LIMIT
+          ? `what the gateway's database login has room for: public_role's CONNECTION LIMIT is ${GATEWAY_ROLE_CONNECTION_LIMIT}`
+          : `what ${server} holds next to the admin`;
+      return {
+        count: scaleOut.gatewayMaxInstances,
+        why: settledWhy(scaleOut.settings.gatewayMaxInstances, held),
+        exact: true,
+      };
+    }
     case "staging-gateway":
-      return { count: scaleOut.stagingGatewayMaxInstances, why: "staging serves the team" };
+      return {
+        count: scaleOut.stagingGatewayMaxInstances,
+        why: "staging serves the team",
+        exact: false,
+      };
     case "mcp-auth-proxy":
       return null;
   }
 }
 
-/** `at most N instances (M before)` for a service whose maximum this roll lowers, else null. */
-function loweredInstances(roll: RollPlan, most: number): string | null {
-  if (!roll.resourceChanges.some((c) => c.startsWith("max instances:"))) return null;
-  const before =
-    roll.liveMaxInstances !== null && Number.isInteger(roll.liveMaxInstances)
-      ? String(roll.liveMaxInstances)
-      : "Cloud Run's default of 100";
-  return `at most ${most} instance${most === 1 ? "" : "s"} (${before} before)`;
+/** `N instance(s)`. */
+function instances(count: number): string {
+  return `${count} instance${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * What one setting's roll means, for the note; null when nothing about it
+ * changes for the Owner.
+ *
+ * @param unset what a service without the setting ran with, e.g. "which is 10".
+ */
+function settingNote(
+  what: string,
+  setting: SettledSetting,
+  unit: (n: number) => string,
+  unset: string,
+): string | null {
+  if (setting.was === setting.value) return null;
+  if (setting.how === "over") {
+    return `${what} was set outside Caelo to ${setting.was}, more than the database server holds: now ${unit(setting.value)}`;
+  }
+  const before = setting.was === null ? `none set before, ${unset}` : `${setting.was} before`;
+  return `${what}: ${unit(setting.value)} (${before})`;
 }
 
 /**
  * What this roll changes for the connection budget, in the Owner's terms:
- * the admin's instances and pools, and the visitor gateway's instances.
- * Null when both already run inside it.
+ * the admin's instances and pools and the visitor gateway's instances.
+ * Null when nothing changes.
+ *
+ * It says only what holds afterwards: a value Caelo sets follows the
+ * database server at every update, up as well as down, so a larger machine
+ * type does bring more; a value set outside Caelo stays as it is.
  */
-function budgetNote(budget: AppRollBudget, rolls: readonly RollPlan[]): string | null {
+function budgetNote(budget: AppRollBudget): string | null {
   const { database, scaleOut } = budget;
-  const roll = (slug: RollSlug) => rolls.find((s) => s.slug === slug) as RollPlan;
-  const admin = roll("admin");
-  const adminLowered = loweredInstances(admin, scaleOut.adminMaxInstances);
-  const gatewayLowered = loweredInstances(roll("gateway"), scaleOut.gatewayMaxInstances);
-  const pools = scaleOut.env.admin.some((e) => admin.envChanges.some((c) => c.name === e.name));
-  if (adminLowered === null && gatewayLowered === null && !pools) return null;
-  const count = scaleOut.adminMaxInstances;
-  const adminPart =
-    adminLowered !== null || pools
-      ? ` The admin: ${adminLowered ?? `at most ${count} instance${count === 1 ? "" : "s"}`}, each with a cms_admin pool of ${scaleOut.budget.adminPoolMax} and a cms_public pool of ${scaleOut.budget.adminPublicPoolMax}.`
+  const { settings } = scaleOut;
+  const connections = (n: number) => `${n}`;
+  const notes = [
+    settingNote(
+      "the admin's maximum",
+      settings.adminMaxInstances,
+      instances,
+      "which is Cloud Run's 100",
+    ),
+    settingNote("the admin's cms_admin pool", settings.adminPool, connections, "which is 10"),
+    settingNote(
+      "the admin's cms_public pool",
+      settings.adminPublicPool,
+      connections,
+      "which is 10",
+    ),
+    settingNote(
+      "the visitor gateway's maximum",
+      settings.gatewayMaxInstances,
+      instances,
+      "which is Cloud Run's 100",
+    ),
+  ].filter((n): n is string => n !== null);
+  if (notes.length === 0) return null;
+  const all = Object.values(settings);
+  // Only a server whose memory is the limit gets more from a larger one,
+  // and only for the values Caelo sets.
+  const grows =
+    scaleOut.tier?.limitedBy === "memory" && all.some((s) => s.owner === "caelo")
+      ? " Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one."
       : "";
-  const gatewayPart = gatewayLowered !== null ? ` The visitor gateway: ${gatewayLowered}.` : "";
-  // Only a server whose memory is the limit gets more from a larger tier.
-  const more =
-    scaleOut.budget.limitedBy === "memory"
-      ? " A larger database tier holds more instances and larger pools."
-      : "";
-  return `this update brings the services to the connection budget of their database server (${database.tier}, ${database.memory.memoryMb} MB, max_connections ${database.maxConnections}).${adminPart}${gatewayPart}${more}`;
+  const yours = all.some((s) => s.owner === "operator")
+    ? " A value set outside Caelo that the server holds stays as it is."
+    : "";
+  return `this update brings the services to the connection budget of their database server (${database.tier}, ${database.memory.memoryMb} MB, max_connections ${database.maxConnections}): ${notes.join("; ")}.${grows}${yours}`;
 }
 
 /** Env the converge half adds to, or keeps out of, the rolls ({@link AppRollHooks.afterMigrations}). */

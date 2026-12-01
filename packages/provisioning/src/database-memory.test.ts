@@ -62,13 +62,34 @@ describe("Cloud SQL tiers", () => {
     );
   });
 
-  it("refuses a tier it cannot size, naming the ones it can", () => {
-    const unknown = cloudSqlMemory("db-c4a-highmem-4");
-    expect(unknown.ok).toBe(false);
-    expect(mb(unknown)).toBe(
-      'the Cloud SQL tier "db-c4a-highmem-4" is not one whose memory Caelo knows, so the connection budget cannot be sized for it. Use db-f1-micro, db-g1-small, a custom tier (db-custom-<vCPU>-<memory MB>, whose name states its memory) or db-perf-optimized-N-<vCPU>.',
-    );
+  it("knows the Enterprise Plus families Google's machine-series page lists", () => {
+    // N2: 8 GB per vCPU, except the largest (864 GB for 128 vCPUs).
+    expect(mb(cloudSqlMemory("db-perf-optimized-N-2"))).toEqual({ memoryMb: 16 * 1024 });
+    expect(mb(cloudSqlMemory("db-perf-optimized-N-96"))).toEqual({ memoryMb: 768 * 1024 });
+    expect(mb(cloudSqlMemory("db-perf-optimized-N-128"))).toEqual({ memoryMb: 864 * 1024 });
+    // C4A: 8 GB per vCPU, 2 to 72 vCPUs.
+    expect(mb(cloudSqlMemory("db-c4a-highmem-2"))).toEqual({ memoryMb: 16 * 1024 });
+    expect(mb(cloudSqlMemory("db-c4a-highmem-72"))).toEqual({ memoryMb: 576 * 1024 });
+  });
+
+  it("reads a custom N4 tier's memory from its name, within the series' 2 to 8 GB per vCPU", () => {
+    expect(mb(cloudSqlMemory("db-custom-N4-2-8192"))).toEqual({ memoryMb: 8192 });
+    expect(mb(cloudSqlMemory("db-custom-N4-80-655360"))).toEqual({ memoryMb: 655360 });
+    // A last number that is no MB count of this series is not guessed at.
+    expect(cloudSqlMemory("db-custom-N4-2-8").ok).toBe(false);
+    expect(cloudSqlMemory("db-custom-N4-2-32768").ok).toBe(false);
+  });
+
+  it("refuses a tier it cannot size: unknown here, not wrong, with where to report it", () => {
+    const unknown = cloudSqlMemory("db-zz-standard-4");
+    expect(unknown).toEqual({
+      ok: false,
+      kind: "unknown-tier",
+      error:
+        'the Cloud SQL tier "db-zz-standard-4" is not one whose memory this release knows, so the connection budget cannot be sized for it. Use db-f1-micro, db-g1-small, a custom tier (db-custom-<vCPU>-<memory MB> or db-custom-N4-<vCPU>-<memory MB>, whose name states its memory), db-perf-optimized-N-<vCPU> or db-c4a-highmem-<vCPU>. Another tier is not wrong, only unknown here: report its name at https://github.com/caelo-cms/caelo-cms/issues.',
+    });
     expect(() => requireDatabaseMemory(unknown)).toThrow(/^pool budget: the Cloud SQL tier/);
+    expect(cloudSqlMemory("db-f1-micro", "lots")).toMatchObject({ kind: "unreadable-flag" });
   });
 });
 

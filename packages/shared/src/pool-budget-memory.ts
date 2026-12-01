@@ -25,10 +25,12 @@
  * follows the schema it works on and how long it lives, not the query it is
  * running.
  *
- * Measured on PostgreSQL 17 with the migrated schema and every shipped
- * plugin's tables, as the sum of the backend's memory contexts and rounded
- * up for what a process holds outside them (the method and every number:
- * docs/dev/connection-budget.md, "The memory half"). admin-core's
+ * Measured on PostgreSQL 16 and 17 ({@link MEASURED_POSTGRES_MAJORS}) with
+ * the migrated schema and every shipped plugin's tables, as the sum of the
+ * backend's memory contexts and rounded up for what a process holds outside
+ * them (the method and every number: docs/dev/connection-budget.md, "The
+ * memory half"). The comments below give the PostgreSQL 17 numbers; 16
+ * measures within half a MB of each. admin-core's
  * `backend-memory.integration.test.ts` measures the schema's share again
  * on every run and fails when it outgrows these.
  */
@@ -66,6 +68,21 @@ export const BACKEND_MEMORY_MB = {
    */
   idle: 2,
 } as const;
+
+/**
+ * The PostgreSQL majors {@link BACKEND_MEMORY_MB} was measured on: 16,
+ * which every adapter deploys and the release gate runs, and 17, which PR
+ * CI and the dev stack run (2026-12-01: 16.16 and 17.12 agree within
+ * 0.5 MB on every number).
+ *
+ * What a backend keeps per table and per trigger is the server's own
+ * bookkeeping, so another major has to be measured before the constants
+ * may be trusted on it. The memory test refuses to pass on a major that is
+ * not listed, and `scripts/backend-memory-majors.test.ts` fails the pull
+ * request that moves a workflow or an adapter to one, long before a
+ * release is cut on it.
+ */
+export const MEASURED_POSTGRES_MAJORS: readonly number[] = [16, 17];
 
 /**
  * The share of the server's memory the budget gives to no connection: the

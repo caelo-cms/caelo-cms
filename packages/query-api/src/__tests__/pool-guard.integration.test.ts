@@ -25,6 +25,7 @@ import { z } from "zod";
 import {
   afterCommit,
   DatabaseAdapter,
+  DatabaseUnresponsiveError,
   defineOperation,
   execute,
   joinHeldTransaction,
@@ -527,7 +528,10 @@ describe("pool acquire deadline", () => {
           "all 2 of its connections are in use (longest: raw.reserve for",
         );
         expect(r.error.message).toContain("the admin is overloaded or a request holds");
-        expect(r.error.busy).toEqual({ retryAfterMs: 5_000 });
+        expect(r.error.busy).toMatchObject({
+          retryAfterMs: 5_000,
+          pressure: { pool: "admin", max: 2, inUse: 2 },
+        });
       } else {
         throw new Error(`expected a HandlerError, got ${JSON.stringify(r)}`);
       }
@@ -618,15 +622,205 @@ describe("pool acquire deadline", () => {
       expect(r.error.message).toContain(
         "the admin database pool had no free connection for pool_guard.inner within 300 ms: 0 of its 4 connections are in use, so the pool is not full: a new connection to the database did not open in time.",
       );
-      expect(r.error.message).toContain("the database server is the limit, not the admin");
+      expect(r.error.message).toContain(
+        "the database server is slow to accept connections (out of CPU or memory, or at its connection limit) or this admin instance has no CPU left for opening one",
+      );
       expect(r.error.message).not.toContain("every connection is busy");
-      // Still load, not a defect: the caller is told when to come back.
-      expect(r.error.busy).toEqual({ retryAfterMs: 5_000 });
+      // Still load, not a defect: the caller is told when to come back, and
+      // a surface that words its own answer (MCP) gets the pool as it was.
+      expect(r.error.busy).toMatchObject({ retryAfterMs: 5_000, pressure: { inUse: 0 } });
     } finally {
       silent.stop(true);
       await Promise.race([adapter.close(), Bun.sleep(2_000)]);
     }
   });
+});
+
+describe("#1772 — the in-use count and the driver agree after trouble", () => {
+  it("a reservation released by leaving a `using` block is no longer counted", async () => {
+    const small = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+    });
+    try {
+      const reserved = await small.rawAdmin().reserve();
+      expect(small.poolPressure("admin").inUse).toBe(1);
+      // What `using reserved = …` calls at the end of its block.
+      reserved[Symbol.dispose]();
+      expect(small.poolPressure("admin").inUse).toBe(0);
+      // Released for real, and counted once: a second end changes nothing.
+      const [a, b] = await Promise.all([small.rawAdmin().reserve(), small.rawAdmin().reserve()]);
+      expect(small.poolPressure("admin").inUse).toBe(2);
+      a.release();
+      a.release();
+      b.release();
+      expect(small.poolPressure("admin").inUse).toBe(0);
+    } finally {
+      await small.close();
+    }
+  });
+
+  it("a wait that ran out while its connection was still opening leaves no slot taken when the database answers later", async () => {
+    // The not-full message blames the database (or the admin's CPU) when a
+    // new connection does not open in time. That is only honest while the
+    // driver does not keep the slot of the aborted wait: if it did, later
+    // callers would time out on a pool the count calls empty, and the
+    // message would blame the database for a leak in the admin.
+    //
+    // A proxy that holds each new connection for a while before it reaches
+    // Postgres is a database that is slow to accept connections.
+    let holdMs = 1_500;
+    interface Held {
+      upstream: { write(data: Uint8Array): number; end(): void } | null;
+      pending: Uint8Array[];
+      closed: boolean;
+    }
+    const target = new URL(ADMIN_URL);
+    const slow = Bun.listen<Held>({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open(client) {
+          client.data = { upstream: null, pending: [], closed: false };
+          setTimeout(async () => {
+            if (client.data.closed) return;
+            const upstream = await Bun.connect({
+              hostname: target.hostname,
+              port: Number(target.port),
+              socket: {
+                data: (_socket, data) => void client.write(data),
+                close: () => void client.end(),
+                error: () => void client.end(),
+              },
+            });
+            client.data.upstream = upstream;
+            for (const data of client.data.pending) upstream.write(data);
+            client.data.pending = [];
+          }, holdMs);
+        },
+        data(client, data) {
+          if (client.data.upstream) client.data.upstream.write(data);
+          else client.data.pending.push(new Uint8Array(data));
+        },
+        close(client) {
+          client.data.closed = true;
+          client.data.upstream?.end();
+        },
+        error() {},
+      },
+    });
+    const through = new URL(ADMIN_URL);
+    through.hostname = "127.0.0.1";
+    through.port = String(slow.port);
+    const adapter = new DatabaseAdapter({
+      adminDatabaseUrl: through.toString(),
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+      poolAcquireTimeoutMs: 300,
+      skipRoleVerification: true,
+    });
+    try {
+      // As many waits as the pool has slots run out while their connections open.
+      for (let i = 0; i < 2; i++) {
+        const r = await execute(registry, adapter, ctx, "pool_guard.inner", {});
+        if (r.ok || r.error.kind !== "HandlerError") {
+          throw new Error(`expected a HandlerError, got ${JSON.stringify(r)}`);
+        }
+        expect(r.error.message).toContain("0 of its 2 connections are in use");
+      }
+      expect(adapter.poolPressure("admin")).toMatchObject({ inUse: 0, waiting: 0 });
+      // The database answers, late; from here on at once.
+      await Bun.sleep(holdMs + 500);
+      holdMs = 0;
+      // A whole pool's worth of transactions at the same time: every slot
+      // must be there to take, within the same 300 ms deadline.
+      const pids = await Promise.all(
+        [1, 2].map((n) =>
+          adapter.withAdminTransaction(
+            ctx,
+            async (tx) => {
+              const rows = (await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as unknown as {
+                pid: number;
+              }[];
+              await Bun.sleep(150);
+              return rows[0]?.pid;
+            },
+            { holder: `pool_guard.late_${n}` },
+          ),
+        ),
+      );
+      expect(new Set(pids).size).toBe(2);
+    } finally {
+      slow.stop(true);
+      await Promise.race([adapter.close(), Bun.sleep(2_000)]);
+    }
+  }, 30_000);
+});
+
+describe("#1772 — the health probe on a busy pool of the minimum size", () => {
+  // `/_caelo/health` reserves a connection of each pool with a 5 s
+  // deadline, and an update rolls back when twelve such probes in a row
+  // fail. On the default database tier the admin's pools are 4 and 4, so a
+  // busy instance must not look unreachable to its own health check.
+  it("is served in its turn while eight callers keep a pool of 4 busy", async () => {
+    const small = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 4,
+      publicPoolMax: 4,
+    });
+    let running = true;
+    try {
+      // Eight loops of 200 ms transactions on four connections: four hold,
+      // four wait, for as long as the probes run.
+      const load = Array.from({ length: 8 }, async (_, n) => {
+        while (running) {
+          await small.withAdminTransaction(
+            ctx,
+            async (tx) => {
+              await tx.execute(sql`SELECT pg_sleep(0.2)`);
+            },
+            { holder: `pool_guard.busy_${n}` },
+          );
+        }
+      });
+      while (small.poolPressure("admin").waiting < 3) await Bun.sleep(10);
+      const waits: number[] = [];
+      for (let probe = 0; probe < 5; probe++) {
+        const started = performance.now();
+        await small.ping(5_000);
+        waits.push(performance.now() - started);
+        expect(small.poolPressure("admin").inUse).toBe(4);
+      }
+      // One round of the queue ahead of it, not the deadline.
+      expect(Math.max(...waits)).toBeLessThan(2_500);
+      running = false;
+      await Promise.all(load);
+    } finally {
+      running = false;
+      await small.close();
+    }
+  }, 60_000);
+
+  it("fails only when every connection stays held past its deadline", async () => {
+    const small = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+      publicPoolMax: 2,
+    });
+    try {
+      const held = await Promise.all([small.rawAdmin().reserve(), small.rawAdmin().reserve()]);
+      await expect(small.ping(300)).rejects.toThrow(DatabaseUnresponsiveError);
+      // The probe gave its wait up: it holds nothing and waits for nothing.
+      expect(small.poolPressure("admin")).toMatchObject({ inUse: 2, waiting: 0 });
+      for (const connection of held) connection.release();
+      await small.ping(2_000);
+    } finally {
+      await small.close();
+    }
+  }, 30_000);
 });
 
 describe("detached operations", () => {

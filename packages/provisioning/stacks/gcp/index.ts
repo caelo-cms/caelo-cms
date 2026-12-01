@@ -855,6 +855,13 @@ interface CloudRunArgs {
   readonly serviceName: Exclude<CloudRunSlug, "mcp-auth-proxy" | "staging-gateway">;
   readonly minInstances: number;
   readonly maxInstances: number;
+  /**
+   * #1772 — the labels recording which of the service's budgeted settings
+   * this stack set from the database tier's size (pool-budget-stack.ts
+   * BUDGET_RECORD_LABELS). `upgrade` reads them to tell Caelo's values,
+   * which follow the database, from the operator's, which stay.
+   */
+  readonly budgetLabels?: Readonly<Record<string, string>>;
   readonly memory: string;
   /**
    * Per-request timeout. Cloud Run's default is 300s (5min), which is too
@@ -921,6 +928,8 @@ function cloudRunService(args: CloudRunArgs): gcp.cloudrunv2.Service {
       // teardown); production deploys flip the `deletionProtection`
       // config knob to true.
       deletionProtection,
+      // Labels another writer adds stay (the provider manages only these).
+      ...(args.budgetLabels ? { labels: { ...args.budgetLabels } } : {}),
       template: {
         serviceAccount: serviceSa[args.serviceName].email,
         scaling: {
@@ -987,6 +996,7 @@ const adminSvc = cloudRunService({
   serviceName: "admin",
   minInstances: adminMinInstances,
   maxInstances: adminMaxInstances,
+  budgetLabels: poolBudget.recordLabels.admin,
   memory: adminMemory,
   // 1 hour — covers the longest realistic SSE chat session (multi-tool
   // compose-page runs that orchestrate 10+ tool calls). Cloud Run's
@@ -1014,6 +1024,7 @@ const gatewaySvc = deployGateways
       serviceName: "gateway",
       minInstances: gatewayMinInstances,
       maxInstances: gatewayMaxInstances,
+      budgetLabels: poolBudget.recordLabels.gateway,
       // Epic #1644 — collection index files are cached in memory.
       memory: GATEWAY_MEMORY_DEFAULT,
       // Visitor requests only (#1328 moved remote MCP's long streams to the
