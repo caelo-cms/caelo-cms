@@ -99,7 +99,10 @@ ${LOGIC}
       return crypto.subtle
         .digest("SHA-256", enc.encode(challenge + "|forms.submit|" + nonce))
         .then(function (d) {
-          return hex(d).indexOf(target) === 0 ? { challenge: challenge, nonce: nonce } : next();
+          // The gateway's meetsPowTarget: the first digits at most the target.
+          return hex(d).slice(0, target.length) <= target
+            ? { challenge: challenge, nonce: nonce }
+            : next();
         });
     }
     return next();
