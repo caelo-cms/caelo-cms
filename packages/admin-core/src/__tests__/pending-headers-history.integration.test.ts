@@ -14,15 +14,11 @@
  *
  * The fixture is that shape in small (rows-read/history-shape.ts): a
  * draft with a few pending changes and thousands of staged ones, and a
- * main line of plugin writes. The selection of a Stage must not scan the
- * largest snapshot table, the content-instance states:
- * `pg_stat_xact_user_tables` counts the scans of the transaction that
- * asked. (A small table may still be read whole: for 120 headers that is
- * the cheaper plan, and the planner now knows it is 120.)
- *
- * The margin is wide on purpose: 120 index probes against a table of
- * 150,000 states (about 10,000 pages), a cost ratio of about four, so the
- * assertion does not hang on the planner's arithmetic.
+ * main line of plugin writes. The selection of a Stage must read no
+ * snapshot table whole: `pg_stat_xact_user_tables` counts the scans of the
+ * transaction that asked. That holds by the statement's shape (one index
+ * lookup per pending header and table, #1853), not by the planner's
+ * arithmetic.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -81,13 +77,13 @@ afterAll(async () => {
 });
 
 describe("#1852 — a Stage's selection reads what is pending", () => {
-  it("selects a chat's pending headers without scanning the content-instance history", async () => {
+  it("selects a chat's pending headers without reading any snapshot table whole", async () => {
     const result = await adapter.withAdminTransaction(SYSTEM, async (tx) => {
       const selection = await draftStageSelection(tx, refs.chatBranchId, [refs.chatSessionId]);
       const scans = (await tx.execute(sql`
         SELECT relname, seq_scan::int AS scans, seq_tup_read::int AS rows
           FROM pg_stat_xact_user_tables
-         WHERE relname = 'content_instance_snapshots'
+         WHERE relname ~ '_snapshots$' AND relname <> 'site_snapshots' AND seq_tup_read > 1000
       `)) as unknown as { relname: string; scans: number; rows: number }[];
       // Counted after the scans were read: the count itself scans.
       const sizes = (await tx.execute(sql`
@@ -98,6 +94,10 @@ describe("#1852 — a Stage's selection reads what is pending", () => {
     // The fixture holds a history worth scanning, and the chat a selection.
     expect(result.instances).toBeGreaterThan(140_000);
     expect(result.selection.headerIds.length).toBeGreaterThanOrEqual(20);
-    expect(result.scans).toEqual([{ relname: "content_instance_snapshots", scans: 0, rows: 0 }]);
+    // By construction, not by the planner's arithmetic: each header looks
+    // its entities up in every table. (For a table of a few rows, or an
+    // empty one, that lookup is a scan of its one page: a thousand rows in
+    // all is the allowance for those.)
+    expect(result.scans).toEqual([]);
   });
 });
