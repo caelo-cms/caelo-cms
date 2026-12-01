@@ -11,6 +11,7 @@ import {
   cloudSqlMemory,
   rdsMemory,
   requireDatabaseMemory,
+  sharedBuffersMb,
 } from "./database-memory.js";
 
 const mb = (result: ReturnType<typeof cloudSqlMemory>) =>
@@ -44,7 +45,21 @@ describe("Cloud SQL tiers", () => {
       memoryMb: 7680,
       sharedBuffersMb: 2560,
     });
-    expect(mb(cloudSqlMemory("db-f1-micro", "128MB"))).toContain("not a number of 8 kB pages");
+    // … or a size with one of Postgres's memory units.
+    expect(mb(cloudSqlMemory("db-f1-micro", "128MB"))).toEqual({
+      memoryMb: 614,
+      sharedBuffersMb: 128,
+    });
+    expect(sharedBuffersMb("16384")).toBe(128);
+    expect(sharedBuffersMb("131072kB")).toBe(128);
+    expect(sharedBuffersMb("2GB")).toBe(2048);
+    expect(sharedBuffersMb(" 256 MB ")).toBe(256);
+    for (const bad of ["", "0", "lots", "128mb", "1.5GB", "-1"]) {
+      expect(sharedBuffersMb(bad)).toBeNull();
+    }
+    expect(mb(cloudSqlMemory("db-f1-micro", "lots"))).toBe(
+      'the Cloud SQL instance\'s shared_buffers flag is "lots", which is neither a number of 8 kB pages nor a size like 128MB',
+    );
   });
 
   it("refuses a tier it cannot size, naming the ones it can", () => {

@@ -23,11 +23,11 @@ adminPoolMax   = min(by connections, by memory)
 | `migrations` | 2 | 13 | one connection per database during a migration run |
 | `jobs` | 4 (GCP), 2 (others) | 4 | operator-access sync, upgrader and converge jobs, or the operator's lifecycle commands |
 | `generator` | `concurrentBuilds` (2) × 2 pools × `GENERATOR_POOL_MAX` (2) | 13 + 4 per build | static-generator subprocesses: a Stage, a Publish live and a plugin-data build can overlap. A build runs in one transaction, so the admin sets the minimum pool on the child (`generatorEnv`, admin-core `deploy/generator-subprocess.ts`). The slots are the pools' caps; the memory is what a build opens, one connection per database |
-| `gateway` | `gatewayMaxInstances` × `GATEWAY_POOL_MAX` (2) | 3 | the gateway's only pool (`public_role` on `cms_public`). The database caps `public_role` at `GATEWAY_ROLE_CONNECTION_LIMIT` (30) connections, pool and LISTEN together (#1338, [gateway-hardening.md](./gateway-hardening.md)), so `computePoolBudget` refuses more than 10 gateway instances |
+| `gateway` | `gatewayMaxInstances` × `GATEWAY_POOL_MAX` (2) | 4 | the gateway's only pool (`public_role` on `cms_public`). The database caps `public_role` at `GATEWAY_ROLE_CONNECTION_LIMIT` (30) connections, pool and LISTEN together (#1338, [gateway-hardening.md](./gateway-hardening.md)), so `computePoolBudget` refuses more than 10 gateway instances |
 | `listen` | `adminMaxInstances` × 1 | 2 | the change journal's `LISTEN` connection, one per admin instance (#1267, `LISTEN_CONNECTIONS_PER_ADMIN_INSTANCE`). A LISTEN connection stays open for the instance's lifetime and never serves a pool query, so it is budgeted outside the pools |
 | `gateway-listen` | `gatewayMaxInstances` × 1 | 2 | the gateway's `LISTEN caelo_gateway_settings` connection on `cms_public` (`LISTEN_CONNECTIONS_PER_GATEWAY_INSTANCE`), held outside its pool |
 | `admin-public` | `adminMaxInstances` × `ADMIN_PUBLIC_POOL_MAX` (4) | 4 | the admin's `cms_public` pool: plugin-data reads and the gateway projection |
-| `staging-gateway` | `stagingGatewayMaxInstances` (1) × (`GATEWAY_POOL_MAX` + 1 LISTEN) | 3 and 2 | the staging gateway (#1329, served from #1330): the same image on `cms_public_staging` as `public_staging_role`, capped by that role's `CONNECTION LIMIT` of 30 like the live one (`STAGING_GATEWAY_ROLE_CONNECTION_LIMIT`) |
+| `staging-gateway` | `stagingGatewayMaxInstances` (1) × (`GATEWAY_POOL_MAX` + 1 LISTEN) | 4 and 2 | the staging gateway (#1329, served from #1330): the same image on `cms_public_staging` as `public_staging_role`, capped by that role's `CONNECTION LIMIT` of 30 like the live one (`STAGING_GATEWAY_ROLE_CONNECTION_LIMIT`) |
 | `admin-public-staging` | `adminMaxInstances` × `ADMIN_PUBLIC_STAGING_POOL_MAX` (2) | 4 | the admin's `cms_public_staging` pool (#1329): the staging database's plugin tables and its half of the projection. Fixed in code at the minimum pool, no env var |
 
 If either split cannot give every admin instance at least `ADMIN_POOL_FLOOR` (4) connections, the formula throws. The message names the breakdown and what is needed: the `max_connections`, or the admin instances the server's memory does hold and the memory a larger tier needs. A stack therefore fails at `pulumi preview`, and an update before it changes anything, never under load.
@@ -42,26 +42,26 @@ A Postgres backend is a process that keeps what it looked up and compiled until 
 
 ### What a connection holds
 
-Measured on PostgreSQL 17.11 with the schema at migration 0950, as the sum of the backend's memory contexts (`pg_backend_memory_contexts`) once its transaction is over. `BACKEND_MEMORY_MB` in `pool-budget-memory.ts` rounds each up, for what a process holds outside its memory contexts.
+Measured on PostgreSQL 17.11 with the schema at migration 0950, as the sum of the backend's memory contexts (`pg_backend_memory_contexts`) once its transaction is over. Two shapes: the core schema alone (210 tables, 333 triggers), and the core schema with every shipped plugin's tables provisioned (238 tables, 445 triggers), the largest schema a release has. `BACKEND_MEMORY_MB` in `pool-budget-memory.ts` rounds each up, for what a process holds outside its memory contexts.
 
-| Connection | Measured | Budget (`BACKEND_MEMORY_MB`) |
-|---|---|---|
-| ran nothing of its own (LISTEN, a provider agent) | 1.3 MB | `idle` 2 |
-| a gateway's, `public_role` on `cms_public`: read every table it may | 2.0 MB (2.1 MB at most in the integration suite) | `gateway` 3 |
-| the admin's on `cms_public`: read every table | 3.1 MB (3.9 MB at most in the integration suite) | `small` 4 |
-| `admin_role` on `cms_admin`: read every table once (210 tables) | 11.7 MB | `schemaWork` 13 |
-| … and fired every trigger once (333 triggers) | 25.7 MB (27.6 MB with the shipped plugins' schemas: 224 tables, 390 triggers) | |
-| … and prepared the 1,024 statements the integration suite ran most | 56.2 MB | |
-| a pooled `cms_admin` connection in production, on average | 30–33 MB | `adminPool` 32 |
+| Connection | Core schema | With every shipped plugin | Budget (`BACKEND_MEMORY_MB`) |
+|---|---|---|---|
+| ran nothing of its own (LISTEN, a provider agent) | 1.3 MB | 1.3 MB | `idle` 2 |
+| a gateway's, `public_role` on `cms_public`: read every table it may | 2.0 MB | 3.1 MB | `small` 4 |
+| the admin's on `cms_public`: read every table | 3.1 MB | 3.2 MB | `small` 4 |
+| `admin_role` on `cms_admin`: read every table once | 11.7 MB | 12.0 MB | `schemaWork` 13 |
+| … and fired every trigger once | 25.7 MB | 30.3 MB | `adminPool` 32 |
+| … and prepared the 1,024 statements the integration suite ran most | | up to 28.6 MB more: about 59 MB | |
+| a pooled `cms_admin` connection in production, on average | | 30–33 MB | |
 
 The last two rows need explaining.
 
 - **Prepared statements.** Bun.SQL prepares every parameterised statement by name and keeps up to 1,024 per connection (measured: the 1,025th distinct statement is no longer prepared). The integration suite's first 40 files alone ran 1,237 distinct statements as `admin_role`, so a connection that lives long enough fills the cache. Preparing 977 of the 1,024 most-run ones cost 20.7 MB (21.5 kB each), and the 251 generic plans Postgres kept after six runs another 7.9 MB.
 - **The production average.** Cloud SQL's swap and backend counts on 2026-12-01 (17–26 backends with 170–200 MB of swap when idle, 44 backends with 776 MB at the peak) put a pooled `cms_admin` connection at about 30–33 MB. That is an estimate: the lighter connections are taken at the numbers above, and the server itself at 130–250 MB.
 
-`adminPool` is that average, not the 56 MB ceiling. With the ceiling the default db-f1-micro could not hold the smallest install (one admin instance with the minimum pool of 4 next to one gateway instance needs 352 MB of the 332 MB it has for connections), so the default tier would have to change. What stands against that risk on a db-f1-micro: the pool of 4 can exceed its budget by 4 × (56 − 32) = 96 MB, and the headroom is 154 MB.
+`adminPool` is the schema's share at its largest, not the 59 MB a connection reaches once it has also run every statement. Production agrees with it: a pooled connection there holds part of the schema's share and part of the statement cache, about 32 MB together. With the ceiling instead, the default db-f1-micro could not hold the smallest install (one admin instance with the minimum pool of 4 next to one gateway instance would need 368 MB of the 332 MB it has for connections), so the default tier would have to change. What stands against that risk on a db-f1-micro: the pool of 4 can exceed its budget by 4 × (59 − 32) = 108 MB, and the headroom is 154 MB.
 
-`packages/migrations/src/backend-memory.integration.test.ts` repeats the schema's rows on every run and fails when one outgrows its constant. A migration that adds tables or triggers moves these numbers; the test says which constant to raise, and the pool-budget tests then show what the smallest tier still holds.
+`packages/admin-core/src/__tests__/backend-memory.integration.test.ts` repeats the schema's rows on every run, for both shapes, and fails when one outgrows its constant. A migration or a shipped plugin that adds tables or triggers moves these numbers; the test says which constant to raise, and the pool-budget tests then show what the smallest tier still holds.
 
 ### What the server leaves for connections
 
@@ -73,27 +73,27 @@ for connections = memory − shared_buffers − headroom
 - **shared_buffers**: the server's setting where it is known. A db-f1-micro reports 128 MB (`SHOW shared_buffers` in production), RDS sets a quarter of the class's memory, and an instance's own `shared_buffers` flag is read by `upgrade`. Otherwise the budget sets aside a third of the memory (`sharedBuffersAllowanceMb`), the largest default among the managed providers, so an unstated setting never over-commits the rest.
 - **headroom**: a quarter of the memory (`SERVER_MEMORY_HEADROOM_SHARE`), given to no connection: the operating system and the provider's agents, Postgres's own processes and its shared memory beyond shared_buffers, the working memory of running queries (`work_mem` per sort or hash) and autovacuum.
 
-A db-f1-micro: 614 − 128 − 154 = 332 MB for connections. The reserves of the default install hold 200 MB of it (ten gateway instances 80, two overlapping builds 34, a migration run 26, the jobs 16, the provider's agents 10, the staging gateway 8, and the one admin instance's LISTEN and public pools 26). The remaining 132 MB are four `cms_admin` connections.
+A db-f1-micro: 614 − 128 − 154 = 332 MB for connections. The reserves of the default install hold 202 MB of it (eight gateway instances 80, two overlapping builds 34, a migration run 26, the jobs 16, the provider's agents 10, the staging gateway 10, and the one admin instance's LISTEN and public pools 26). The remaining 130 MB are four `cms_admin` connections. All ten gateway instances would leave room for three, below the minimum pool, so the gateways' ceiling on this tier is eight.
 
 ### The scale-out follows from it
 
 How many instances a service may start is part of the budget, because every instance opens its pools (see "A pool is always at its cap" below). `fitPoolBudget` (`pool-budget-fit.ts`) finds the most a server holds below given ceilings, in two steps: the gateway instances that still leave one admin instance its minimum pool (visitors keep their scale-out before the admin gets a second instance), then the admin instances that fit next to them.
 
-| Tier | Admin instances | `cms_admin` pool each | Sized by |
-|---|---|---|---|
-| db-f1-micro (614 MB), the default | 1 | 4 | memory |
-| db-g1-small (1.7 GB) | 3 | 4 | memory |
-| db-custom-1-3840 and larger | 4 | 5 | connections (100) |
+| Tier | Admin instances | `cms_admin` pool each | Gateway instances | Sized by |
+|---|---|---|---|---|
+| db-f1-micro (614 MB), the default | 1 | 4 | 8 | memory |
+| db-g1-small (1.7 GB) | 3 | 4 | 10 | memory |
+| db-custom-1-3840 and larger | 4 | 5 | 10 | connections (100) |
 
 A count the operator sets is never changed. One the server cannot hold is refused:
 
 ```
 pool budget: a database server with 614 MB of memory cannot hold 4 admin instances with the
 minimum of 4 cms_admin connections each. After shared_buffers (128 MB) and the headroom for
-the server itself (154 MB), 332 MB are left for connections; the reserved ones hold 278 MB
+the server itself (154 MB), 332 MB are left for connections; the reserved ones hold 300 MB
 (maintenance 10, migrations 26, …), and 4 × 4 cms_admin connections hold 512 MB (32 MB
-each): 790 MB in all. Lower adminMaxInstances to 1, or choose a database tier with at least
-1896 MB of memory.
+each): 812 MB in all. Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a
+database tier with at least 1950 MB of memory.
 ```
 
 ## Where the numbers are set
@@ -111,14 +111,14 @@ What each stack deploys with no knob set (the default tier in brackets):
 
 | Adapter | `max_connections` | Admin-side instances | Gateway instances | cms_admin pool per admin instance |
 |---|---|---|---|---|
-| `gcp`, `gcp-firebase` [db-f1-micro] | 100 (`maxConnections`, Cloud SQL flag) | 1, the most the tier holds up to 4 (`adminMaxInstances`; 4 before #1772, 5 before #1329) | 10 (`gatewayMaxInstances`, was a fixed 100), staging 1 | 4 (5 from db-custom-1-3840 up) |
+| `gcp`, `gcp-firebase` [db-f1-micro] | 100 (`maxConnections`, Cloud SQL flag) | 1, the most the tier holds up to 4 (`adminMaxInstances`; 4 before #1772, 5 before #1329) | 8, the most the tier holds up to 10 (`gatewayMaxInstances`; 10 before #1772, a fixed 100 before #1254), staging 1 | 4 (5 from db-custom-1-3840 up) |
 | `aws` [db.t4g.small] | 100 (`maxConnections`, RDS parameter group) | 4 (5 before #1329) | 10, staging 1 | 5, exported as `poolBudgetEnvOut` with `scaleOutOut` until the task definitions exist (#749) |
 | `azure` [Standard_B2s] | 429 (`maxConnections`, server parameter; the Standard_B2s limit) | 9: the admin, orchestrator and runner apps at 3 replicas each (10 each before #1772) | 10, staging 1 | 4 |
 | `self-hosted` | 100 (Compose `command`) | 1 | 1, staging 1 | 72 (77 before #1329) |
 
 `adminMaxInstances` and `gatewayMaxInstances` are empty by default in each `Pulumi.yaml`. Empty means "the most the tier holds"; a number is the operator's and is kept or refused.
 
-Self-hosted has no memory half. Postgres is one container on a machine the operator sizes, so there is no tier to read, and the Compose budget bounds connections alone. The numbers above say what that machine needs: with the admin's pool of 72 in use, about 2.3 GB for the `cms_admin` connections.
+Self-hosted has no memory half. Postgres is one container on a machine the operator sizes, so there is no tier to read, and the Compose budget bounds connections alone. The numbers above say what that machine needs: with the admin's pool of 72 in use, about 2.3 GB for the `cms_admin` connections (up to 4.2 GB at their ceiling).
 
 ### #1329: the staging database, and why `max_connections` stayed at 100
 
@@ -135,7 +135,7 @@ An install whose operator set `adminMaxInstances` to 5 explicitly gets the formu
 
 **The gateways (#1463).** An install from before the budget kept 100 gateway instances and no pool env against `public_role`'s limit of 30, and bursts failed with `too many connections for role "public_role"`. Their pool size depends on nothing else, so the roll sets `CAELO_DB_PUBLIC_POOL_MAX=2` (`GATEWAY_POOL_ENV`) and lowers their max instances to at most 10, staging 1 (`GATEWAY_MAX_INSTANCES_CEILING`).
 
-**The admin (#1772).** An install from before #1254 ran its admin with no pool env at all, which is Bun's 10 connections per pool, and with the max instances of its day. The admin's pools depend on the server, so the roll reads the server: the Cloud SQL instance's tier and `max_connections` flag (`upgrade/live-database.ts`, one `gcloud sql instances describe`), and each service's maximum instances as it runs. From those it takes the same fit a stack takes (`liveScaleOut`) and sets `CAELO_DB_POOL_MAX`, `CAELO_DB_PUBLIC_POOL_MAX` and `--max-instances` on the admin. On a db-f1-micro with 100 connections that is one instance with pools of 4 and 4.
+**The admin (#1772).** An install from before #1254 ran its admin with no pool env at all, which is Bun's 10 connections per pool, and with the max instances of its day. The admin's pools depend on the server, so the roll reads the server: the Cloud SQL instance's tier and `max_connections` flag (`upgrade/live-database.ts`, one `gcloud sql instances describe`), and each service's maximum instances as it runs. From those it takes the same fit a stack takes (`liveScaleOut`) and sets `CAELO_DB_POOL_MAX`, `CAELO_DB_PUBLIC_POOL_MAX` and `--max-instances` on the admin. On a db-f1-micro with 100 connections that is one instance with pools of 4 and 4, and the gateways' maximum comes down from 10 to 8.
 
 Rules both follow:
 
@@ -153,7 +153,7 @@ Measured on Bun 1.4.4 (the adapter's minimum): a pool does not grow with its loa
 Three consequences:
 
 - **Every instance that does anything holds its whole pools**, however little it does. Without the pool env an admin instance held 10 `cms_admin` and up to 10 `cms_public` connections, a staging pool of 2 and a LISTEN connection, and an install from before #1254 could start five such instances. That is how 32 `cms_admin` backends came to be open at once. "Every pool full" is the normal state, not the worst case, which is why the budget counts every pool at its cap and why the number of instances matters as much as the pool size.
-- **All connections of a pool age alike.** Each one gets every n-th transaction, so over an instance's life each sees every table, trigger and statement. That is the route to the 56 MB above.
+- **All connections of a pool age alike.** Each one gets every n-th transaction, so over an instance's life each sees every table, trigger and statement. That is the route to the 59 MB above.
 - **The idle time does not shrink a pool while its instance works.** Any trickle of transactions touches every connection again, the scheduler's tick included.
 
 ### Why the idle time stays at 300 seconds
@@ -162,7 +162,7 @@ Three consequences:
 
 | | |
 |---|---|
-| held by an idle, warm `cms_admin` connection | 26–56 MB of the database server's memory |
+| held by an idle, warm `cms_admin` connection | 26–59 MB of the database server's memory |
 | opening a new connection (SCRAM, loopback, no TLS) | 5–35 ms |
 | first read of a table on a new connection | 3.5 ms per table (816 ms for all 224, 23 ms the second time) |
 | parsing a statement again | 0.14 ms each (54 ms for the 400 most-run ones) |

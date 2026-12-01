@@ -272,7 +272,7 @@ function reservesOf(input: PoolBudgetInput): PoolBudgetReserve[] {
     reserve(
       "gateway",
       input.gatewayMaxInstances * GATEWAY_POOL_MAX,
-      input.gatewayMaxInstances * GATEWAY_POOL_MAX * mb.gateway,
+      input.gatewayMaxInstances * GATEWAY_POOL_MAX * mb.small,
     ),
     reserve(
       "listen",
@@ -293,7 +293,7 @@ function reservesOf(input: PoolBudgetInput): PoolBudgetReserve[] {
       "staging-gateway",
       input.stagingGatewayMaxInstances * GATEWAY_INSTANCE_CONNECTIONS,
       input.stagingGatewayMaxInstances *
-        (GATEWAY_POOL_MAX * mb.gateway + LISTEN_CONNECTIONS_PER_GATEWAY_INSTANCE * mb.idle),
+        (GATEWAY_POOL_MAX * mb.small + LISTEN_CONNECTIONS_PER_GATEWAY_INSTANCE * mb.idle),
     ),
     reserve(
       "admin-public-staging",
@@ -375,10 +375,30 @@ export function poolBudgetFits(input: PoolBudgetInput): boolean {
   return evaluate(input).ok;
 }
 
-/** The largest count from `from` down to 1 for which `fits` holds, or null. */
-function largestBelow(from: number, fits: (n: number) => boolean): number | null {
-  for (let n = from; n >= 1; n -= 1) if (fits(n)) return n;
-  return null;
+/**
+ * #1772 — the largest count up to `most`, in multiples of `step`, for which
+ * `fits` holds, or null when not even one `step` does.
+ *
+ * `fits` must be monotone: once a count does not fit, no larger one does.
+ * Instance counts are (every instance only adds connections and memory),
+ * so this is a binary search: a ceiling of any size, a live service's
+ * unlimited maximum or a mistyped knob, costs a few dozen evaluations.
+ */
+export function largestFittingCount(
+  most: number,
+  fits: (count: number) => boolean,
+  step = 1,
+): number | null {
+  let low = 1;
+  let high = Math.floor(most / step);
+  if (high < 1 || !fits(step)) return null;
+  // `low` steps always fit; the answer lies in [low, high].
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle * step)) low = middle;
+    else high = middle - 1;
+  }
+  return low * step;
 }
 
 /** The refusal for a server whose memory cannot hold the scale-out, with the next step. */
@@ -392,13 +412,14 @@ function memoryRefusal(
   const poolsMb = input.adminMaxInstances * perInstanceMb;
   const neededMb = reservedMb + poolsMb;
   const breakdown = reserves.map((r) => `${r.name} ${r.memoryMb}`).join(", ");
-  const fewerAdmin = largestBelow(input.adminMaxInstances - 1, (n) =>
+  const fewerAdmin = largestFittingCount(input.adminMaxInstances - 1, (n) =>
     poolBudgetFits({ ...input, adminMaxInstances: n }),
   );
   const fewerGateway =
     fewerAdmin === null
-      ? largestBelow(input.gatewayMaxInstances - 1, (n) =>
-          poolBudgetFits({ ...input, adminMaxInstances: 1, gatewayMaxInstances: n }),
+      ? largestFittingCount(
+          Math.min(input.gatewayMaxInstances - 1, GATEWAY_ROLE_INSTANCE_LIMIT),
+          (n) => poolBudgetFits({ ...input, adminMaxInstances: 1, gatewayMaxInstances: n }),
         )
       : null;
   const tier = `a database tier with at least ${serverMemoryFor(neededMb)} MB of memory`;

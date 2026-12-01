@@ -231,7 +231,7 @@ export interface TransactionOptions {
  * (live-release-lock.ts, deploy.promote). {@link MIN_BUN_VERSION} guards it.
  *
  * #1772 — why not shorter, to hand an idle connection's memory back to the
- * database sooner (a warm cms_admin connection holds 26–56 MB of it). A
+ * database sooner (a warm cms_admin connection holds 26–59 MB of it). A
  * pool does not shrink to what its load needs: every transaction reserves
  * the NEXT connection of the pool, opening one until the pool is at its cap
  * (pool-guard.integration.test.ts pins it), so a pool is at its cap

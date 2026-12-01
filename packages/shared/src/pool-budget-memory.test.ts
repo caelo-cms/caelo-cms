@@ -18,6 +18,7 @@ import {
   ADMIN_PUBLIC_STAGING_POOL_MAX,
   computePoolBudget,
   GATEWAY_POOL_MAX,
+  largestFittingCount,
   type PoolBudgetInput,
   poolBudgetEnv,
   poolBudgetFits,
@@ -43,7 +44,8 @@ const GCP = {
   jobsReserve: 4,
 } as const;
 
-const onF1Micro = (adminMaxInstances: number, gatewayMaxInstances = 10): PoolBudgetInput => ({
+/** The default GCP install on its default tier holds eight gateway instances. */
+const onF1Micro = (adminMaxInstances: number, gatewayMaxInstances = 8): PoolBudgetInput => ({
   ...GCP,
   database: F1_MICRO,
   adminMaxInstances,
@@ -72,7 +74,7 @@ describe("memoryForBackends", () => {
   });
 
   it("serverMemoryFor is the smallest memory that leaves the MB asked for", () => {
-    for (const neededMb of [1, 256, 328, 790, 5000]) {
+    for (const neededMb of [1, 260, 350, 812, 5000]) {
       const memoryMb = serverMemoryFor(neededMb);
       expect(memoryForBackends({ memoryMb }).backendsMb).toBeGreaterThanOrEqual(neededMb);
       expect(memoryForBackends({ memoryMb: memoryMb - 1 }).backendsMb).toBeLessThan(neededMb);
@@ -90,9 +92,9 @@ describe("computePoolBudget — the memory half", () => {
     expect(mb.get("jobs")).toBe(4 * m.small);
     // What two overlapping builds open: one connection per database each.
     expect(mb.get("generator")).toBe(2 * (m.schemaWork + m.small));
-    expect(mb.get("gateway")).toBe(10 * GATEWAY_POOL_MAX * m.gateway);
-    expect(mb.get("gateway-listen")).toBe(10 * m.idle);
-    expect(mb.get("staging-gateway")).toBe(GATEWAY_POOL_MAX * m.gateway + m.idle);
+    expect(mb.get("gateway")).toBe(8 * GATEWAY_POOL_MAX * m.small);
+    expect(mb.get("gateway-listen")).toBe(8 * m.idle);
+    expect(mb.get("staging-gateway")).toBe(GATEWAY_POOL_MAX * m.small + m.idle);
     expect(mb.get("listen")).toBe(m.idle);
     expect(mb.get("admin-public")).toBe(ADMIN_PUBLIC_POOL_MAX * m.small);
     expect(mb.get("admin-public-staging")).toBe(ADMIN_PUBLIC_STAGING_POOL_MAX * m.small);
@@ -102,16 +104,16 @@ describe("computePoolBudget — the memory half", () => {
     const b = computePoolBudget(onF1Micro(1));
     expect(b.limitedBy).toBe("memory");
     expect(b.adminPoolMax).toBe(4);
-    // The connections alone would hand that instance 41.
-    expect(computePoolBudget({ ...onF1Micro(1), database: null }).adminPoolMax).toBe(41);
+    // The connections alone would hand that instance 47.
+    expect(computePoolBudget({ ...onF1Micro(1), database: null }).adminPoolMax).toBe(47);
     expect(b.memory).toEqual({
       serverMb: 614,
       sharedBuffersMb: 128,
       headroomMb: 154,
       backendsMb: 332,
-      reservedMb: 200,
+      reservedMb: 202,
       adminPoolsMb: 4 * BACKEND_MEMORY_MB.adminPool,
-      unassignedMb: 332 - 200 - 4 * BACKEND_MEMORY_MB.adminPool,
+      unassignedMb: 332 - 202 - 4 * BACKEND_MEMORY_MB.adminPool,
     });
     expect(poolBudgetEnv(b, "admin")).toEqual([
       { name: "CAELO_DB_POOL_MAX", value: "4" },
@@ -153,31 +155,36 @@ describe("computePoolBudget — the memory half", () => {
 
   it("refuses the four admin instances a db-f1-micro ran with, naming the one it holds", () => {
     expect(poolBudgetFits(onF1Micro(4))).toBe(false);
+    expect(poolBudgetFits(onF1Micro(2))).toBe(false);
     expect(() => computePoolBudget(onF1Micro(4))).toThrow(
       "pool budget: a database server with 614 MB of memory cannot hold 4 admin instances with the minimum of 4 cms_admin connections each. " +
         "After shared_buffers (128 MB) and the headroom for the server itself (154 MB), 332 MB are left for connections; " +
-        "the reserved ones hold 278 MB (maintenance 10, migrations 26, jobs 16, generator 34, gateway 60, listen 8, gateway-listen 20, admin-public 64, staging-gateway 8, admin-public-staging 32), " +
-        "and 4 × 4 cms_admin connections hold 512 MB (32 MB each): 790 MB in all. " +
-        "Lower adminMaxInstances to 1, or choose a database tier with at least 1896 MB of memory.",
+        "the reserved ones hold 280 MB (maintenance 10, migrations 26, jobs 16, generator 34, gateway 64, listen 8, gateway-listen 16, admin-public 64, staging-gateway 10, admin-public-staging 32), " +
+        "and 4 × 4 cms_admin connections hold 512 MB (32 MB each): 792 MB in all. " +
+        "Lower adminMaxInstances to 1, or choose a database tier with at least 1902 MB of memory.",
     );
   });
 
   it("names fewer gateway instances when not even one admin instance fits", () => {
-    // 520 MB leave 262 MB for connections. One admin instance next to ten
-    // gateway instances needs 328 MB, next to one 256 MB.
+    // The default tier next to all ten gateway instances: 350 MB of its 332.
+    expect(() => computePoolBudget(onF1Micro(1, 10))).toThrow(
+      /: 350 MB in all\. Lower gatewayMaxInstances to 8, or choose a database tier with at least 840 MB of memory\.$/,
+    );
+    expect(() => computePoolBudget(onF1Micro(4, 10))).toThrow(
+      /Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier/,
+    );
+    // 520 MB leave 262 MB for connections: one admin instance next to one
+    // gateway instance (260 MB), not next to two.
     const small = { memoryMb: 520, sharedBuffersMb: 128 } as const;
     expect(() => computePoolBudget({ ...onF1Micro(1), database: small })).toThrow(
-      /: 328 MB in all\. Lower gatewayMaxInstances to 1, or choose a database tier with at least 788 MB of memory\.$/,
-    );
-    expect(() => computePoolBudget({ ...onF1Micro(2), database: small })).toThrow(
-      /Lower adminMaxInstances to 1 and gatewayMaxInstances to 1, or choose a database tier/,
+      /: 330 MB in all\. Lower gatewayMaxInstances to 1, or choose a database tier/,
     );
   });
 
   it("names only a larger tier when nothing smaller fits", () => {
     expect(() =>
       computePoolBudget({ ...onF1Micro(1, 1), database: { memoryMb: 300, sharedBuffersMb: 64 } }),
-    ).toThrow(/: 256 MB in all\. Choose a database tier with at least 615 MB of memory\.$/);
+    ).toThrow(/: 260 MB in all\. Choose a database tier with at least 624 MB of memory\.$/);
   });
 
   it("names the connections first when both halves refuse", () => {
@@ -196,14 +203,39 @@ describe("computePoolBudget — the memory half", () => {
   });
 });
 
+describe("largestFittingCount", () => {
+  it("finds the largest count a monotone check accepts, in steps", () => {
+    expect(largestFittingCount(10, (n) => n <= 7)).toBe(7);
+    expect(largestFittingCount(10, () => true)).toBe(10);
+    expect(largestFittingCount(10, () => false)).toBeNull();
+    expect(largestFittingCount(0, () => true)).toBeNull();
+    // Multiples of three up to 30: 9 is the largest at most 11.
+    expect(largestFittingCount(30, (n) => n <= 11, 3)).toBe(9);
+    expect(largestFittingCount(2, () => true, 3)).toBeNull();
+  });
+
+  it("answers a ceiling of any size with a few dozen checks", () => {
+    let checks = 0;
+    const largest = largestFittingCount(1_000_000_000, (n) => {
+      checks += 1;
+      return n <= 123_456;
+    });
+    expect(largest).toBe(123_456);
+    expect(checks).toBeLessThan(40);
+  });
+});
+
 describe("fitPoolBudget", () => {
   const base = { ...GCP, database: F1_MICRO } as const;
 
-  it("db-f1-micro under the default ceilings: one admin instance, the gateways keep ten", () => {
+  it("db-f1-micro under the default ceilings: one admin instance next to eight gateway instances", () => {
     const fitted = fitPoolBudget(base, { adminMaxInstances: 4, gatewayMaxInstances: 10 });
     expect(fitted.adminMaxInstances).toBe(1);
-    expect(fitted.gatewayMaxInstances).toBe(10);
-    expect(fitted.budget).toEqual(computePoolBudget(onF1Micro(1)));
+    // The gateways give way before the first admin instance goes without
+    // its minimum pool: all ten would leave it three connections.
+    expect(fitted.gatewayMaxInstances).toBe(8);
+    expect(fitted.budget).toEqual(computePoolBudget(onF1Micro(1, 8)));
+    expect(fitted.budget.memory?.unassignedMb).toBe(2);
   });
 
   it("a server with room keeps the ceilings", () => {
@@ -233,7 +265,7 @@ describe("fitPoolBudget", () => {
 
   it("lowers the gateways before it gives up on the first admin instance", () => {
     // 262 MB for connections: one admin instance fits next to one gateway
-    // instance (256 MB), not next to two.
+    // instance (260 MB), not next to two.
     const fitted = fitPoolBudget(
       { ...base, database: { memoryMb: 520, sharedBuffersMb: 128 } },
       { adminMaxInstances: 4, gatewayMaxInstances: 10 },
@@ -259,7 +291,7 @@ describe("fitPoolBudget", () => {
         fixed: { admin: true },
       }),
     ).toThrow(
-      /cannot hold 4 admin instances .*gateway 60.* Lower adminMaxInstances to 1, or choose/,
+      /cannot hold 4 admin instances .*gateway 80.* Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose/,
     );
     // A set gateway count is kept; the admin instances fit around it.
     const fitted = fitPoolBudget(
@@ -278,7 +310,7 @@ describe("fitPoolBudget", () => {
       ),
     ).toThrow(
       // Counted next to the ten gateway instances that were asked for.
-      /cannot hold 1 admin instance .*gateway 60.*: 328 MB in all\. Choose a database tier with at least 788 MB of memory\.$/,
+      /cannot hold 1 admin instance .*gateway 80.*: 350 MB in all\. Choose a database tier with at least 840 MB of memory\.$/,
     );
     expect(() =>
       fitPoolBudget(
@@ -295,6 +327,20 @@ describe("fitPoolBudget", () => {
     );
     expect(fitted.adminMaxInstances % 3).toBe(0);
     expect(fitted.adminMaxInstances).toBe(9);
+  });
+
+  it("is not slowed by a ceiling of any size (a live service's unlimited maximum, a mistyped knob)", () => {
+    const started = performance.now();
+    const fitted = fitPoolBudget(
+      { ...GCP, database: { memoryMb: 7680 } },
+      { adminMaxInstances: 1_000_000_000, gatewayMaxInstances: 1_000_000_000 },
+    );
+    expect([fitted.adminMaxInstances, fitted.gatewayMaxInstances]).toEqual([4, 10]);
+    // The refusal's own search for a count that fits is bounded too.
+    expect(() =>
+      computePoolBudget({ ...onF1Micro(1_000_000_000, 10), maxConnections: 2_000_000_000_000 }),
+    ).toThrow(/Lower adminMaxInstances to 1 and gatewayMaxInstances to 8/);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("fits connections alone where the adapter states no memory", () => {

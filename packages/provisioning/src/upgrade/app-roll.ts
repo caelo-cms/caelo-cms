@@ -251,24 +251,70 @@ export async function describeLiveService(
   return { ok: true, serviceName: lookup.name, json };
 }
 
+/** How a refusal of the connection budget starts, wherever an upgrade meets it. */
+export const BUDGET_REFUSED = "the connection budget can't be applied";
+
+/** The server an install's connection budget is computed for, or why it cannot be. */
+export type BudgetServerResult =
+  | { readonly ok: true; readonly database: LiveDatabase }
+  | { readonly ok: false; readonly error: string };
+
+/** A refusal of the formula, with where an Owner changes what it names. */
+function budgetRefusal(database: LiveDatabase, thrown: unknown): string {
+  const reason = (thrown instanceof Error ? thrown.message : String(thrown)).replace(
+    /^pool budget: /,
+    "",
+  );
+  return `the database server ${database.instance} (${database.tier}, max_connections ${database.maxConnections}) cannot hold this install's connection pools: ${reason} Change the instance in the Google Cloud console (SQL → ${database.instance} → Edit) and start the update again`;
+}
+
 /**
- * #1772 — the connection budget of the install as it runs: the Cloud SQL
- * instance's tier and `max_connections`, and the most instances each
- * service may start now. An install set up before the budget (#1254), or
- * before it counted memory, still runs the old pools and counts, and
- * `upgrade` runs no `pulumi up`, so the roll is what brings it there.
+ * #1772 — read the install's database server (its Cloud SQL tier and
+ * `max_connections`) and make sure it holds this install's pools at all:
+ * one admin instance next to the gateways. Read-only.
+ *
+ * An upgrade that sets up services before it plans (`cms-provision
+ * upgrade` and the converge job: the accounts, secrets and services an
+ * older install lacks) calls this before that first write, so a server
+ * that cannot be budgeted stops the run with nothing changed. Whether
+ * anything fits does not depend on how far the services scale now, so the
+ * answer is the plan's.
  */
-async function planBudget(
+export async function readBudgetServer(
+  install: Pick<AppRollInstall, "provider" | "projectId" | "env" | "credentials">,
+  run: GcloudRunner,
+): Promise<BudgetServerResult> {
+  const live = await describeLiveDatabase(install, run);
+  if (!live.ok) return live;
+  const { database } = live;
+  try {
+    liveScaleOut(install.provider, {
+      maxConnections: database.maxConnections,
+      database: database.memory,
+      adminMaxInstances: null,
+      gatewayMaxInstances: null,
+      stagingGatewayMaxInstances: null,
+    });
+  } catch (e) {
+    return { ok: false, error: budgetRefusal(database, e) };
+  }
+  return { ok: true, database };
+}
+
+/**
+ * #1772 — the connection budget of the install as it runs: its database
+ * server, and the most instances each service may start now. An install
+ * set up before the budget (#1254), or before it counted memory, still
+ * runs the old pools and counts, and `upgrade` runs no `pulumi up`, so the
+ * roll is what brings it there.
+ */
+function planBudget(
   install: AppRollInstall,
   services: readonly ServicePlan[],
-  run: GcloudRunner,
-): Promise<
+  database: LiveDatabase,
+):
   | { readonly ok: true; readonly budget: AppRollBudget }
-  | { readonly ok: false; readonly error: string }
-> {
-  const live = await describeLiveDatabase(install, run);
-  if (!live.ok) return { ok: false, error: live.error };
-  const { database } = live;
+  | { readonly ok: false; readonly error: string } {
   // An unreadable annotation counts as none, like planMaxInstances reads it.
   const maxInstances = (slug: RollSlug) => {
     const now = (services.find((s) => s.slug === slug) as ServicePlan).liveMaxInstances;
@@ -284,11 +330,7 @@ async function planBudget(
     });
     return { ok: true, budget: { database, scaleOut } };
   } catch (e) {
-    const reason = (e instanceof Error ? e.message : String(e)).replace(/^pool budget: /, "");
-    return {
-      ok: false,
-      error: `the database server ${database.instance} (${database.tier}, max_connections ${database.maxConnections}) cannot hold this install's connection pools: ${reason} Change the instance in the Google Cloud console (SQL → ${database.instance} → Edit) and start the update again`,
-    };
+    return { ok: false, error: budgetRefusal(database, e) };
   }
 }
 
@@ -310,6 +352,12 @@ export async function planAppRoll(
      * (upgrader-setup.ts), so it passes false.
      */
     readonly secretVolumes: boolean;
+    /**
+     * #1772 — the database server, when the caller already read it
+     * ({@link readBudgetServer}, before its first write); otherwise the
+     * plan reads it.
+     */
+    readonly database?: LiveDatabase;
   },
 ): Promise<PlanResult> {
   const services: ServicePlan[] = [];
@@ -344,9 +392,12 @@ export async function planAppRoll(
       liveMinInstances: liveMinInstances(json),
     });
   }
-  const budgeted = await planBudget(install, services, run);
+  const server: BudgetServerResult = checks.database
+    ? { ok: true, database: checks.database }
+    : await readBudgetServer(install, run);
+  const budgeted = server.ok ? planBudget(install, services, server.database) : server;
   if (!budgeted.ok) {
-    return { ok: false, error: `the connection budget can't be applied: ${budgeted.error}` };
+    return { ok: false, error: `${BUDGET_REFUSED}: ${budgeted.error}` };
   }
   const { budget } = budgeted;
   const env = planEnv(install, services, {}, budget);

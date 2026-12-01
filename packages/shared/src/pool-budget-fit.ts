@@ -22,6 +22,7 @@
 import {
   computePoolBudget,
   GATEWAY_ROLE_INSTANCE_LIMIT,
+  largestFittingCount,
   type PoolBudget,
   type PoolBudgetInput,
   poolBudgetFits,
@@ -77,6 +78,9 @@ function refusalOf(input: PoolBudgetInput): Error {
  *    admin gets a second instance;
  * 2. admin instances: the most that fit next to those gateways.
  *
+ * Each step is a binary search (`largestFittingCount`), so a ceiling of
+ * any size is answered at once.
+ *
  * @throws Error ({@link computePoolBudget}'s, for the smallest admin
  *   scale-out next to the gateways asked for) when nothing fits: it names
  *   the connections or the memory needed.
@@ -108,27 +112,23 @@ export function fitPoolBudget(
   const mostGateway = ceilings.fixed?.gateway
     ? ceilings.gatewayMaxInstances
     : Math.min(ceilings.gatewayMaxInstances, GATEWAY_ROLE_INSTANCE_LIMIT);
-  let gateway: number | null = null;
-  if (ceilings.fixed?.gateway) {
-    gateway = mostGateway;
-  } else {
-    for (let n = mostGateway; n >= Math.min(mostGateway, 1) && gateway === null; n -= 1) {
-      if (poolBudgetFits(at(smallestAdmin, n))) gateway = n;
-    }
-  }
+  const fitGateway = (): number | null => {
+    if (ceilings.fixed?.gateway) return mostGateway;
+    if (mostGateway === 0) return poolBudgetFits(at(smallestAdmin, 0)) ? 0 : null;
+    return largestFittingCount(mostGateway, (n) => poolBudgetFits(at(smallestAdmin, n)));
+  };
+  const gateway = fitGateway();
   // Nothing fits: refuse the scale-out that was asked for, so the message
   // counts what the caller knows and names the step that makes it fit.
   if (gateway === null) throw refusalOf(at(smallestAdmin, mostGateway));
 
-  let admin: number | null = null;
-  if (ceilings.fixed?.admin) {
-    admin = ceilings.adminMaxInstances;
-  } else {
-    const from = ceilings.adminMaxInstances - (ceilings.adminMaxInstances % adminStep);
-    for (let n = from; n >= adminStep && admin === null; n -= adminStep) {
-      if (poolBudgetFits(at(n, gateway))) admin = n;
-    }
-  }
+  const admin = ceilings.fixed?.admin
+    ? ceilings.adminMaxInstances
+    : largestFittingCount(
+        ceilings.adminMaxInstances,
+        (n) => poolBudgetFits(at(n, gateway)),
+        adminStep,
+      );
   if (admin === null) throw refusalOf(at(smallestAdmin, gateway));
   return {
     adminMaxInstances: admin,

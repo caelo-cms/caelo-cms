@@ -31,8 +31,8 @@ pulumi config set caelo-gcp:region europe-west1
 # computed from the database tier's memory and max_connections
 # (docs/dev/connection-budget.md). With nothing set, the default
 # db-f1-micro (614 MB, max_connections 100) holds 1 admin instance with a
-# cms_admin pool of 4 and 10 gateway instances; a larger tier brings up to
-# 4 admin instances by itself. Set the counts only for more than that: a
+# cms_admin pool of 4 and 8 gateway instances; a larger tier brings up to
+# 4 admin and 10 gateway instances by itself. Set the counts only for more than that: a
 # scale-out the server cannot hold fails at preview with the connections
 # or the memory it needs.
 # pulumi config set caelo-gcp:cloudSqlTier db-custom-2-7680

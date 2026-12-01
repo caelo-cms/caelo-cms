@@ -44,14 +44,36 @@ const CLOUD_SQL_FAMILY_GIB_PER_VCPU: readonly (readonly [RegExp, number])[] = [
   [/^db-n1-highmem-(\d+)$/, 6.5],
 ];
 
-/** Cloud SQL's `shared_buffers` flag counts 8 kB pages. */
+/** A bare `shared_buffers` value counts 8 kB pages (Postgres's unit for it). */
 const SHARED_BUFFERS_PAGE_KB = 8;
+
+/** kB per unit Postgres accepts on a memory setting. */
+const MEMORY_UNIT_KB: Readonly<Record<string, number>> = {
+  kB: 1,
+  MB: 1024,
+  GB: 1024 * 1024,
+  TB: 1024 * 1024 * 1024,
+};
+
+/**
+ * MB of a `shared_buffers` value as Postgres reads it: a bare number of
+ * 8 kB pages, or a number with one of Postgres's memory units (`128MB`).
+ * Null for anything else.
+ */
+export function sharedBuffersMb(value: string): number | null {
+  const match = /^(\d+)\s*(kB|MB|GB|TB)?$/.exec(value.trim());
+  if (!match) return null;
+  const kb =
+    Number(match[1]) * (match[2] ? (MEMORY_UNIT_KB[match[2]] ?? 0) : SHARED_BUFFERS_PAGE_KB);
+  return kb > 0 ? Math.ceil(kb / 1024) : null;
+}
 
 /**
  * The memory of a Cloud SQL tier (`cloudSqlTier`).
  *
  * @param sharedBuffersFlag the instance's `shared_buffers` database flag
- *   when it sets one (8 kB pages), which then replaces the tier's default.
+ *   when it sets one ({@link sharedBuffersMb}), which then replaces the
+ *   tier's default.
  *
  * @example
  *   cloudSqlMemory("db-custom-2-7680")
@@ -66,20 +88,14 @@ export function cloudSqlMemory(tier: string, sharedBuffersFlag?: string): Databa
     };
   }
   if (sharedBuffersFlag === undefined) return { ok: true, database: tierMemory };
-  const pages = Number(sharedBuffersFlag);
-  if (!Number.isInteger(pages) || pages < 1) {
+  const buffersMb = sharedBuffersMb(sharedBuffersFlag);
+  if (buffersMb === null) {
     return {
       ok: false,
-      error: `the Cloud SQL instance's shared_buffers flag is "${sharedBuffersFlag}", not a number of 8 kB pages`,
+      error: `the Cloud SQL instance's shared_buffers flag is "${sharedBuffersFlag}", which is neither a number of 8 kB pages nor a size like 128MB`,
     };
   }
-  return {
-    ok: true,
-    database: {
-      memoryMb: tierMemory.memoryMb,
-      sharedBuffersMb: Math.ceil((pages * SHARED_BUFFERS_PAGE_KB) / 1024),
-    },
-  };
+  return { ok: true, database: { memoryMb: tierMemory.memoryMb, sharedBuffersMb: buffersMb } };
 }
 
 function cloudSqlTierMemory(tier: string): DatabaseMemory | null {

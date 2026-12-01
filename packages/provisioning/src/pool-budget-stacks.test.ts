@@ -64,16 +64,17 @@ const defaultScaleOut = (provider: Exclude<BudgetProvider, "self-hosted">) =>
 /**
  * [admin instances, gateway instances, cms_admin pool per admin instance,
  * which half sized it]. #1772 — the default database tier's memory decides:
- * a db-f1-micro (614 MB) holds one admin instance, where its 100
- * connections alone allowed four; Azure's Standard_B2s (4 GiB) nine
- * admin-side replicas, where its 429 connections allowed thirty.
+ * a db-f1-micro (614 MB) holds one admin instance next to eight gateway
+ * instances, where its 100 connections alone allowed four and ten; Azure's
+ * Standard_B2s (4 GiB) nine admin-side replicas, where its 429 connections
+ * allowed thirty.
  */
 const EXPECTED: Record<
   Exclude<BudgetProvider, "self-hosted">,
   [number, number, number, "connections" | "memory"]
 > = {
-  gcp: [1, 10, 4, "memory"],
-  "gcp-firebase": [1, 10, 4, "memory"],
+  gcp: [1, 8, 4, "memory"],
+  "gcp-firebase": [1, 8, 4, "memory"],
   aws: [4, 10, 5, "connections"],
   azure: [9, 10, 4, "memory"],
 };
@@ -106,7 +107,7 @@ describe("stack budgets at the default config", () => {
     });
   }
 
-  it("the default GCP install is the budget's tightest case: db-f1-micro, pool 4, 4 MB to spare", () => {
+  it("the default GCP install is the budget's tightest case: db-f1-micro, pool 4, 2 MB to spare", () => {
     // A release that grows what a connection holds (pool-budget-memory.ts
     // BACKEND_MEMORY_MB) moves this; the fit then lowers the gateways'
     // ceiling before it refuses the tier.
@@ -115,9 +116,9 @@ describe("stack budgets at the default config", () => {
       sharedBuffersMb: 128,
       headroomMb: 154,
       backendsMb: 332,
-      reservedMb: 200,
+      reservedMb: 202,
       adminPoolsMb: 128,
-      unassignedMb: 4,
+      unassignedMb: 2,
     });
   });
 
@@ -153,7 +154,7 @@ describe("stack budgets at the default config", () => {
         stagingGatewayMaxInstances: 1,
       }),
     ).toThrow(
-      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1, or choose a database tier with at least 1896 MB of memory\.$/,
+      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier with at least 1950 MB of memory\.$/,
     );
     const set = stackScaleOut("gcp", {
       maxConnections: 100,
@@ -339,8 +340,9 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
         maxInstances: 1,
         poolEnv: { CAELO_DB_POOL_MAX: "4", CAELO_DB_PUBLIC_POOL_MAX: "4" },
       });
+      // Eight of the gateways' ten: all ten would leave the admin no pool.
       expect(stack.service(gateway)).toMatchObject({
-        maxInstances: 10,
+        maxInstances: 8,
         poolEnv: { CAELO_DB_PUBLIC_POOL_MAX: "2" },
       });
     }, 60_000);
@@ -351,6 +353,7 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
         maxInstances: 4,
         poolEnv: { CAELO_DB_POOL_MAX: "5", CAELO_DB_PUBLIC_POOL_MAX: "4" },
       });
+      expect(stack.service(gateway)).toMatchObject({ maxInstances: 10 });
     }, 60_000);
 
     it(`${provider}: a count the tier cannot hold fails the program, as at \`pulumi preview\`, with the next step`, () => {
@@ -360,7 +363,7 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
         "pool budget: a database server with 614 MB of memory cannot hold 4 admin instances",
       );
       expect(stack.stderr).toContain(
-        "Lower adminMaxInstances to 1, or choose a database tier with at least 1896 MB of memory.",
+        "Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier with at least 1950 MB of memory.",
       );
       // Two instances kept warm where the tier holds one: Cloud Run would
       // refuse that only when the service is deployed.
@@ -418,7 +421,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
       stagingGatewayMaxInstances: 1,
     });
     expect(live.adminMaxInstances).toBe(1);
-    expect(live.gatewayMaxInstances).toBe(10);
+    expect(live.gatewayMaxInstances).toBe(8);
     expect(live.stagingGatewayMaxInstances).toBe(1);
     expect(live.env.admin).toEqual([
       { name: "CAELO_DB_POOL_MAX", value: "4" },
@@ -519,7 +522,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
         stagingGatewayMaxInstances: 1,
       }),
     ).toThrow(
-      /cannot hold 1 admin instance .*: 328 MB in all\. Choose a database tier with at least 788 MB of memory\.$/,
+      /cannot hold 1 admin instance .*: 350 MB in all\. Choose a database tier with at least 840 MB of memory\.$/,
     );
   });
 });

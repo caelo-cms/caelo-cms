@@ -483,7 +483,7 @@ describe("#1772 — a pool is at its cap whenever it is used", () => {
     // What a pooled connection can hold has a ceiling because of this cap:
     // each prepared statement stays in the backend until the connection
     // closes (about 21 kB for the admin's statements, measured), and
-    // BACKEND_MEMORY_MB.adminPool counts a connection well below the 56 MB
+    // BACKEND_MEMORY_MB.adminPool counts a connection well below the 59 MB
     // a full cache brings it to. If this fails, Bun changed its cap:
     // measure again (docs/dev/connection-budget.md, "What a connection
     // holds").

@@ -25,44 +25,41 @@
  * follows the schema it works on and how long it lives, not the query it is
  * running.
  *
- * Measured on PostgreSQL 17 with the migrated schema and the shipped
- * plugins' schemas, as the sum of the backend's memory contexts and rounded
+ * Measured on PostgreSQL 17 with the migrated schema and every shipped
+ * plugin's tables, as the sum of the backend's memory contexts and rounded
  * up for what a process holds outside them (the method and every number:
- * docs/dev/connection-budget.md, "The memory half"). The migrations
- * package's `backend-memory.integration.test.ts` measures the schema's
- * share again on every run and fails when it outgrows these.
+ * docs/dev/connection-budget.md, "The memory half"). admin-core's
+ * `backend-memory.integration.test.ts` measures the schema's share again
+ * on every run and fails when it outgrows these.
  */
 export const BACKEND_MEMORY_MB = {
   /**
-   * A pooled cms_admin connection of the admin, as production holds it on
-   * average: 30–33 MB (searchVIU, 2026-12-01: swap against backend count
-   * in two incidents). Not its ceiling. One that has read every table and
-   * fired every trigger holds 25.7 MB (27.6 MB with the shipped plugins'
-   * schemas), and the driver's cache of prepared statements (Bun.SQL keeps
-   * up to 1,024 per connection) adds up to 28.6 MB: 56 MB for a connection
-   * that has run everything. The headroom covers the difference for a
-   * small pool; docs/dev/connection-budget.md has the arithmetic.
+   * A pooled cms_admin connection of the admin: one that has read every
+   * table and fired every trigger of the largest schema a release has, the
+   * core schema with every shipped plugin's tables (30.3 MB; the core
+   * schema alone 25.7 MB). Not its ceiling: the driver's cache of prepared
+   * statements (Bun.SQL keeps up to 1,024 per connection) adds up to
+   * 28.6 MB for a connection that has run everything. Production puts the
+   * average of a pooled connection at 30–33 MB (searchVIU, 2026-12-01:
+   * swap against backend count), so a connection holds part of each. The
+   * headroom covers the difference for a small pool;
+   * docs/dev/connection-budget.md has the arithmetic.
    */
   adminPool: 32,
   /**
    * A short-lived cms_admin connection that walks the schema once and
    * closes: a migration run, a static-generator build. Reading every table
-   * once: 11.7 MB.
+   * once: 12.0 MB with every shipped plugin's tables.
    */
   schemaWork: 13,
   /**
-   * A connection that works on a few tables: the admin's pools on
-   * cms_public and cms_public_staging, and a job's serial query stream.
-   * Reading every table of cms_public: 3.1 MB; up to 3.9 MB in the
-   * integration suite.
+   * A connection that works on a few tables: every connection on
+   * cms_public or cms_public_staging (the admin's and the gateways'), and a
+   * job's serial query stream. Reading every table of cms_public with
+   * every shipped plugin's tables: 3.2 MB as the admin, 3.1 MB as the
+   * gateway's login.
    */
   small: 4,
-  /**
-   * A gateway's pooled connection (`public_role` / `public_staging_role`
-   * on a public database of 26 tables). Reading every table it may: 2.0 MB;
-   * up to 2.1 MB in the integration suite.
-   */
-  gateway: 3,
   /**
    * A connection that runs no queries of its own: LISTEN, the provider's
    * agents. 1.3 MB.

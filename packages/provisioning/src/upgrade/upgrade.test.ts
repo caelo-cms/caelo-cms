@@ -1083,6 +1083,11 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       overrides: [
         [new RegExp(`describe ${GATEWAY} .*--format=json`), before(GATEWAY_JSON)],
         [new RegExp(`describe ${STAGING} .*--format=json`), before(STAGING_JSON)],
+        // A server with room: only the logins' CONNECTION LIMIT bounds them.
+        [
+          /^sql instances describe /,
+          ok(sqlInstanceJson("db-custom-2-7680", { max_connections: "100" })),
+        ],
       ],
     });
     expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
@@ -1138,8 +1143,9 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(lines).toContain(
         "warn: this update brings the admin to the connection budget of its database server (db-f1-micro, 614 MB, max_connections 100): at most 1 instance (5 before), each with a cms_admin pool of 4 and a cms_public pool of 4. A larger database tier holds more instances and larger pools.",
       );
-      // A db-f1-micro still holds the gateways' ten instances.
-      expect(rollOf(events, GATEWAY)).toContain("--max-instances=10");
+      // … and eight of the gateways' ten instances next to that one.
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=8");
+      expect(rollOf(events, STAGING)).toContain("--max-instances=1");
     });
 
     it("a larger tier keeps four instances with pools of 5 (five before #1329 become four)", async () => {
@@ -1213,7 +1219,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       );
     });
 
-    it("refuses before anything changes when the server's settings cannot size the pools", async () => {
+    it("refuses before anything is set up when the server's settings cannot size the pools", async () => {
       for (const [json, message] of [
         [
           sqlInstanceJson("db-f1-micro", { "cloudsql.iam_authentication": "on" }),
@@ -1225,26 +1231,31 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
         ],
       ] as const) {
         const events: string[] = [];
-        const { deps, lines } = upgradeDeps(events, {
-          overrides: [[/^sql instances describe /, ok(json)]],
+        // An install that lacks a secret this release adds: the upgrade
+        // creates it before it plans. Not before it knows the server.
+        const { deps, lines, calls } = upgradeDeps(events, {
+          overrides: [
+            [/^sql instances describe /, ok(json)],
+            ...secretsMissing(["visitor-ai-key"]),
+          ],
         });
         expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
         expect(lines.some((l) => l.includes(message))).toBe(true);
-        expect(events.some((e) => /^gcloud (run services update|sql backups create)/.test(e))).toBe(
-          false,
-        );
+        expect(lines).toContain("failed: Pre-flight failed. Nothing was changed.");
+        expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
         expect(events.some((e) => e.startsWith("migrate "))).toBe(false);
       }
     });
 
     it("refuses a server that cannot hold one admin instance, naming the instance and the step", async () => {
       const events: string[] = [];
-      const { deps, lines } = upgradeDeps(events, {
+      const { deps, lines, calls } = upgradeDeps(events, {
         overrides: [
           [
             /^sql instances describe /,
             ok(sqlInstanceJson("db-f1-micro", { max_connections: "30" })),
           ],
+          ...secretsMissing(["visitor-ai-key"]),
         ],
       });
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
@@ -1256,9 +1267,23 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(refusal).toContain(
         `Change the instance in the Google Cloud console (SQL → ${SQL} → Edit) and start the update again`,
       );
-      expect(events.some((e) => /^gcloud (run services update|sql backups create)/.test(e))).toBe(
-        false,
+      // Nothing was set up, backed up or rolled.
+      expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+    });
+
+    it("reads the database server once, before the first write", async () => {
+      const events: string[] = [];
+      const { deps, calls } = upgradeDeps(events, {
+        overrides: [[describeAdmin, adminWith(5)], ...secretsMissing(["visitor-ai-key"])],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      // The budget's own read (the TLS step describes the instance too).
+      const reads = calls.filter(
+        (c) => c === `sql instances describe ${SQL} --project acme --format=json`,
       );
+      expect(reads).toHaveLength(1);
+      const firstWrite = calls.findIndex((c) => ANY_WRITE.test(c));
+      expect(calls.indexOf(reads[0] as string)).toBeLessThan(firstWrite);
     });
   });
 
