@@ -141,9 +141,13 @@ export function summariseCpu(
 }
 
 /** Run a command in a container; rejects on a non-zero exit. Exported for the #1772 evidence readings (evidence.ts). */
-export function dockerExec(container: string, args: readonly string[]): Promise<string> {
+export function dockerExec(
+  container: string,
+  args: readonly string[],
+  user?: string,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", ["exec", container, ...args], {
+    const child = spawn("docker", ["exec", ...(user ? ["-u", user] : []), container, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";

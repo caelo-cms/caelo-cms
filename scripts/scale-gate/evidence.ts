@@ -431,13 +431,19 @@ export async function readBackendMemory(
     role: string;
     ageSeconds: number;
   }[];
-  const smaps = await dockerExec(container, [
-    "sh",
-    "-c",
-    'for p in "$@"; do echo "pid $p"; grep -E "^(Rss|Pss_Anon|SwapPss):" "/proc/$p/smaps_rollup" 2>/dev/null; done',
-    "sh",
-    ...rows.map((r) => String(r.pid)),
-  ]).catch((e) => `failed ${(e as Error).message}`);
+  const smaps = await dockerExec(
+    container,
+    [
+      "sh",
+      "-c",
+      'for p in "$@"; do echo "pid $p"; grep -E "^(Rss|Pss_Anon|SwapPss):" "/proc/$p/smaps_rollup" 2>/dev/null; done',
+      "sh",
+      ...rows.map((r) => String(r.pid)),
+    ],
+    // As the server's own user: root in the container has no CAP_SYS_PTRACE,
+    // and reading another user's smaps needs it.
+    "postgres",
+  ).catch((e) => `failed ${(e as Error).message}`);
   const proc = new Map<number, Record<string, number>>();
   let current: Record<string, number> | null = null;
   for (const line of smaps.split("\n")) {
