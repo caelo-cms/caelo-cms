@@ -373,7 +373,9 @@ export function judgeStagedPages(args: ContentFeedArgs): ContentFeedAnswer {
       // A Stage after the glossary, the neutral terms or the languages
       // changed: every page's findings depend on them. A pass (and the
       // first run) delivers every page anyway.
-      requestFullPass = run.storedMark !== undefined && args.pass === null && args.runId !== null;
+      if (run.storedMark !== undefined && args.pass === null && args.runId !== null) {
+        requestFullPass = true;
+      }
     }
   }
 

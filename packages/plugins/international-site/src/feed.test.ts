@@ -400,6 +400,9 @@ describe("the content-feed handler on a language group", () => {
     });
     const staged = judgeStagedPages(call([nowGerman]));
     expect(staged.requestFullPass).toBe(true);
+    // Also when the page comes with a Stage's last call, on a first run
+    // that stores its mark (no stored mark asks for nothing by itself).
+    expect(judgeStagedPages(call([nowGerman], { final: true })).requestFullPass).toBe(true);
     const [row] = staged.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
     expect(noteOf(row).locale).toBe("de");
     // A pass delivers every page anyway; the same language asks nothing;
