@@ -25,7 +25,9 @@
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import { describeError } from "../ai/tools/_describe-error.js";
 import {
+  ActionBusy,
   ActionRefusal,
+  ActionStop,
   type AdminJobDeps,
   REPORTING_JOB_CTX,
   type ReportingJobKindDef,
@@ -201,9 +203,22 @@ export async function handleJobReport(
   return admission.admitted.run(signal);
 }
 
-/** The answer to an action that threw: a refusal is a 422, anything else a 500. */
+/**
+ * The answer to an action that threw: a refusal is a 422, the admin busy
+ * with the same work elsewhere a 429 (#1839), anything else a 500.
+ */
 function failure(def: ReportingJobKindDef, envelope: ReportEnvelope, e: unknown): ReportResponse {
   if (e instanceof ActionRefusal) return refused(422, "refused", e.message.slice(0, 2000));
+  if (e instanceof ActionBusy) {
+    return {
+      status: 429,
+      answer: {
+        ok: false,
+        error: { code: "busy", message: e.message.slice(0, 2000) },
+        retryAfterSeconds: e.retryAfterSeconds,
+      },
+    };
+  }
   const message = e instanceof Error ? e.message : String(e);
   console.error(`[reporting-jobs] ${def.kind} ${envelope.subjectId} ${envelope.action}:`, message);
   return refused(500, "failed", message.slice(0, 2000));
@@ -334,11 +349,41 @@ async function prepareAction(
           }
           return answered(result.value);
         } catch (e) {
+          if (e instanceof ActionStop) return stopped(deps, def, envelope, e);
           return failure(def, envelope, e);
         }
       },
     },
   };
+}
+
+/**
+ * #1839 — the work ended under the job (a newer Stage superseded the
+ * audit): finish its row, so this and every later report of the attempt is
+ * answered 409 and the job stops instead of doing more work nobody reads.
+ */
+async function stopped(
+  deps: AdminJobDeps,
+  def: ReportingJobKindDef,
+  envelope: ReportEnvelope,
+  e: ActionStop,
+): Promise<ReportResponse> {
+  try {
+    await op(deps, "reporting_jobs.finish", {
+      kind: def.kind,
+      subjectId: envelope.subjectId,
+      attempt: envelope.attempt,
+      outcome: "stopped",
+      note: e.message.slice(0, 2000),
+    });
+  } catch (finishFailure) {
+    // The job stops on the 409 either way; its row then ends with its lease.
+    console.error(
+      `[reporting-jobs] ${def.kind} ${envelope.subjectId}: could not finish a stopped job:`,
+      finishFailure instanceof Error ? finishFailure.message : finishFailure,
+    );
+  }
+  return refused(409, "finished", `${e.message.slice(0, 1900)}: stop`);
 }
 
 function isRefusal(error: QueryError): boolean {

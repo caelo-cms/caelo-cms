@@ -59,10 +59,16 @@ export interface PluginAuditAnswer {
  * One call of plugin `slug`'s `auditFindingsOperation`: plugin-host
  * `pluginAuditFindingsCall` in the admin; in the audit's job, a report
  * that asks the admin to make it (#1359).
+ *
+ * `signal` aborts when the caller stopped waiting (the call's budget ran
+ * out). The call may go on — a plugin operation in the admin cannot be
+ * cancelled — but the job then knows it raced and gives the attempt back
+ * (#1839, quality/audit-job.ts).
  */
 export type PluginAuditCall = (
   args: PluginAuditFindingsArgs,
   label: string,
+  signal: AbortSignal,
 ) => Promise<PluginAuditAnswer>;
 
 /**
@@ -161,8 +167,19 @@ export async function collectPluginFindings(
       `audit findings: concurrency must be a whole number of at least 1, not ${concurrency}`,
     );
   }
-  const budgeted = (args: PluginAuditFindingsArgs, label: string) =>
-    withTimeout(call(args, label), callTimeoutMs, `plugin "${slug}" (${label})`);
+  const budgeted = async (args: PluginAuditFindingsArgs, label: string) => {
+    const waiting = new AbortController();
+    try {
+      return await withTimeout(
+        call(args, label, waiting.signal),
+        callTimeoutMs,
+        `plugin "${slug}" (${label})`,
+      );
+    } finally {
+      // Settled or given up: either way nobody waits for it any more.
+      waiting.abort();
+    }
+  };
   const pageArgs = pages.map((p) => ({ pageId: p.pageId, path: p.path }));
   const first = await budgeted({ pages: pageArgs }, "pages");
   const batches = first.factBatches ?? [];

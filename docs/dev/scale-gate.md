@@ -159,6 +159,8 @@ CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5
   bun scripts/scale-gate/audit-check.ts --concurrency 1,2,4,8 --rtt-ms 0,100 --out /tmp/sg/audit.json
 ```
 
+It runs every active plugin that contributes findings, one after the other as a full audit asks them (`--slugs a,b` for some), and prints per plugin its broker calls by operation, its database statements and their execution time; `--seo-mapping` maps a page type to a schema type first, so the seo plugin's structured-data rules read every batch's page types.
+
 `--legacy-call` runs a tree from before #1721 (the before half of a comparison; copy the script into it). Measured on 2026-11-25 (M3 Pro, Bun 1.4.4, local Postgres 17 without the CPU cap, the job and the admin in one process), international-site, 50,000 pages in 15,000 language groups, 500 batches of 100:
 
 | | before (main ad4754b5c) | after, 1 at a time | after, 4 at a time |
@@ -209,3 +211,27 @@ The binary codes alone are coarse: a fixed 200 candidates lost two fifths of the
 **The whole search operation** has its own PR CI guard, `packages/plugin-host/src/collection-scale-guard.test.ts` (#1779): a cold search with link texts and vectors on 4,000 pages, 12,000 link texts and 12,000 passages reads 2 files in 1 round when each collection is one pack, and 32 files (1.16 MB) in 5 rounds with segments cut into files; before #1777 it read 92 files (1.30 MB) in 6 rounds. The engine's guard `packages/collection-index/src/scale-guard.test.ts` measures `searchText` alone: on 4,000 pages 9 files and 0.48 MB at p95, against bounds of 20 files and 1 MB. A change that reads more must say why here.
 
 On a Cloud Run gateway with one vCPU (searchviu.com, 322 pages with link texts and semantic search, 2026-11-26, before #1745's warm-up): the first search of a cold instance took 11 s (the query model's load and about 130 files read one by one from the store), each later new query 0.6–0.7 s (11–27 files it had not read yet), one fully cached 29 ms on an M3. With #1777 that index is one pack per collection, the model's load is a third of what it was, and the popular queries' vectors come with the release. The first search there is to be measured once a release ships it, and so is whether Firebase Hosting's CDN keeps the cacheable answers and release keys (`docs/dev/firebase-hosting-behaviour.md`).
+
+## A full audit on a busy database (#1839)
+
+`scripts/scale-gate/audit-attempts.ts` runs one whole Stage audit on the seeded fixture through its job's attempts: it stages the fixture's published pages on a local origin (`staged-site.ts` renders them as `audit-check.ts` does), queues a full audit (Lighthouse included, as every Stage outside a chat), and runs the attempts in this process through the real report handler until the audit ends: core's checks, every active plugin's check, and a Lighthouse stand-in that takes `--lighthouse-ms` and reads nothing. Every operation first waits for one of `--db-slots` shared database slots and holds it `--db-ms`, so concurrent work queues as on a fifth of a CPU, and the plugin call budget (`--budget-ms`, 60 s in production) scales to the local speed. Per attempt it prints how it ended, its time, the operations, the plugins' broker calls and the statements with their execution time.
+
+```sh
+CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=331 bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json
+CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
+  bun scripts/scale-gate/audit-attempts.ts --db-ms 300 --budget-ms 5000 --lighthouse-ms 0 --out /tmp/sg/attempts.json
+```
+
+The script also runs on a tree from before #1839 (copy it and `staged-site.ts` there). Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17), 331 pages in 99 language groups, every shipped plugin active, the seo plugin mapping a page type:
+
+| | before (main 3aa547236) | after |
+|---|---|---|
+| no added load: attempts, time | 1, 1.3 s | 1, 1.2 s |
+| no added load: operations, plugin broker calls, statements, statement time | 224, 156, 1,597, 230 ms | 246, 156, 1,697, 290 ms |
+| `--db-ms 40 --budget-ms 2000 --lighthouse-ms 3000` | errored in attempt 1, 13.1 s (`plugin "international-site" (facts batch 1) did not finish within 2000 ms`): the late answers came in before the attempt ended, so the timeouts were recorded as the audit's failure | completed in attempt 2, 18.8 s; plugin broker calls 146 + 13; Lighthouse once |
+| `--db-ms 300 --budget-ms 5000 --lighthouse-ms 0` | errored after 3 attempts, each deferred on `plugin-findings`, 102 s; plugin broker calls 44 + 44 + 44, the same calls every time, never past international-site's first call | completed in attempt 3, 117 s; plugin broker calls 44 + 115 + 3, every call once |
+
+The extra operations without load are the ledger's claim and record of each of the 11 plugin calls; the extra statement time is mostly the recorded answers. Under load the before half reproduces the production pattern: the same plugin work in every attempt, until the attempts run out.
+
+A run leaves its audit rows; the next run's Stage supersedes them. An integration test run with `CAELO_TEST_DB_RESET=1` empties the fixture: seed it again first.
+

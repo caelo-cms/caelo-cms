@@ -30,6 +30,7 @@ import {
   type AuditSourceRequest,
   type AuditStart,
   auditPluginCallSchema,
+  auditPluginRecordedSchema,
   auditSourceRequestSchema,
   pageIndexToWire,
 } from "./audit-job-wire.js";
@@ -40,6 +41,7 @@ import {
   referenceSourcesOf,
 } from "./checks/links-sources.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
+import { pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
 export const AUDIT_RUNNER_JOB_ENV_VAR = "CAELO_AUDIT_RUNNER_JOB";
@@ -194,25 +196,46 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
           );
         }
-        try {
-          // #1651 — the plugin learns which Stage it audits (a search plugin
-          // runs its test queries against that Stage's index).
-          const runId = await auditedDeployRun(deps, subjectId);
-          const args = input.args as Parameters<typeof pluginAuditFindingsCall>[1];
-          return {
-            value: await pluginAuditFindingsCall(
-              input.slug,
-              // #1721 — the handle of a batch call that carries only its
-              // own pages: this report's audit run, as its token proved it.
-              { ...args, runId, ...(args.batchPages === "own" ? { auditRunId: subjectId } : {}) },
-              input.label,
-            ),
-          };
-        } catch (e) {
-          // The plugin's own failure or a malformed answer: asking again
-          // changes nothing, so the job's plugin check fails with it.
-          throw new ActionRefusal(e instanceof Error ? e.message : String(e));
-        }
+        // #1839 — at most once at a time per audit, and its answer for
+        // every later report of the same call (the next attempt's after the
+        // job stopped waiting for this one): quality/plugin-call-ledger.ts.
+        const value = await pluginCallOnce(
+          deps,
+          { auditRunId: subjectId, slug: input.slug, label: input.label, args: input.args },
+          async () => {
+            try {
+              // #1651 — the plugin learns which Stage it audits (a search
+              // plugin runs its test queries against that Stage's index).
+              const runId = await auditedDeployRun(deps, subjectId);
+              const args = input.args as Parameters<typeof pluginAuditFindingsCall>[1];
+              return await pluginAuditFindingsCall(
+                input.slug,
+                // #1721 — the handle of a batch call that carries only its
+                // own pages: this report's audit run, as its token proved it.
+                { ...args, runId, ...(args.batchPages === "own" ? { auditRunId: subjectId } : {}) },
+                input.label,
+              );
+            } catch (e) {
+              // The plugin's own failure or a malformed answer: asking again
+              // changes nothing, so the job's plugin check fails with it.
+              throw new ActionRefusal(e instanceof Error ? e.message : String(e));
+            }
+          },
+        );
+        return { value };
+      },
+    },
+    // #1839 — a later attempt asks for a call's recorded answer before it
+    // sends the call with its arguments (a batch's facts, in upload parts).
+    "plugin-findings-recorded": {
+      input: auditPluginRecordedSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditPluginRecordedSchema>) {
+        const recorded = await recordedPluginCall(deps, {
+          auditRunId: subjectId,
+          slug: input.slug,
+          callKey: `${input.label}#${input.digest}`,
+        });
+        return { value: recorded ?? { answer: null } };
       },
     },
     result: {

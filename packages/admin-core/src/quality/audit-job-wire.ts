@@ -15,6 +15,7 @@
  *                    `quality_audits.record_result`
  */
 
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ClaimedAuditRun } from "./audit-run.js";
 import type { StructurePageIndex } from "./checks/structure-listing.js";
@@ -112,5 +113,36 @@ export const auditPluginCallSchema = z
           a.batchPages === undefined || (a.facts !== undefined && a.pages.length <= a.facts.length),
         { message: 'batchPages "own" belongs to a batch call, whose pages are its facts\' pages' },
       ),
+  })
+  .strict();
+
+/**
+ * #1839 — a plugin call's arguments as a digest both sides compute alike:
+ * SHA-256 of their JSON with object keys sorted (the admin reads them
+ * through a schema, which may order keys its own way). With the call's
+ * label it names the call in the admin's record of the audit's plugin
+ * calls (`quality_audit_plugin_calls`).
+ */
+export function pluginCallDigest(args: unknown): string {
+  const text = JSON.stringify(args, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(value).sort()) sorted[k] = (value as Record<string, unknown>)[k];
+    return sorted;
+  });
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/**
+ * What `plugin-findings-recorded` carries (#1839): a later attempt asks
+ * for the answer the admin recorded for one plugin call before it sends
+ * the call with its arguments (a batch's facts are a megabyte, uploaded
+ * in parts: on a busy database that alone can outlast the call's budget).
+ */
+export const auditPluginRecordedSchema = z
+  .object({
+    slug: auditPluginCallSchema.shape.slug,
+    label: auditPluginCallSchema.shape.label,
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
   })
   .strict();

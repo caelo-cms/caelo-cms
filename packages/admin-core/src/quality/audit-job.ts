@@ -21,6 +21,7 @@
  * chat's card, the gate of Publish live) reads that record.
  */
 
+import type { PluginAuditFindingsArgs } from "@caelo-cms/plugin-sdk";
 import type { JobReporter } from "../reporting-jobs/job-reporter.js";
 import {
   deferAttempt,
@@ -28,7 +29,12 @@ import {
   isPassingReportFault,
   JobStoppedError,
 } from "../reporting-jobs/job-reporter.js";
-import { type AuditStart, type PageIndexWire, pageIndexFromWire } from "./audit-job-wire.js";
+import {
+  type AuditStart,
+  type PageIndexWire,
+  pageIndexFromWire,
+  pluginCallDigest,
+} from "./audit-job-wire.js";
 import {
   type AuditReport,
   auditClaimedRun,
@@ -38,7 +44,9 @@ import {
 import type { LinkSources } from "./checks/links.js";
 import {
   collectPluginFindings,
+  PLUGIN_AUDIT_BATCH_CONCURRENCY,
   type PluginAuditAnswer,
+  type PluginAuditCallOptions,
   type PluginAuditSource,
   withPluginAuditChecks,
 } from "./checks/plugin-findings.js";
@@ -57,9 +65,12 @@ import { lighthouseRunnerFromEnv } from "./lighthouse-runner-select.js";
 export interface AuditJobDeps {
   /**
    * The checks; core's (sources asked from the admin) plus the active
-   * plugins' when omitted. A function gets the reporter its reads go through.
+   * plugins' when omitted. A function gets the reporter its reads go
+   * through, and the lane its plugin calls go through.
    */
-  readonly checks?: CheckRegistry | ((reporter: JobReporter) => CheckRegistry);
+  readonly checks?:
+    | CheckRegistry
+    | ((reporter: JobReporter, plugins: PluginCallLane) => CheckRegistry);
   readonly runJob?: LighthouseRunner;
   readonly fetchPage?: typeof fetch;
   readonly env?: OriginEnv;
@@ -109,20 +120,119 @@ export function reportedCheckSources(reporter: JobReporter): {
   };
 }
 
-/** The active plugins' audit contributions, each call asked from the admin. */
-export function reportedPluginAudit(
+/**
+ * #1839 — the plugin calls of one attempt, each a `plugin-findings` report:
+ * at most {@link PLUGIN_AUDIT_BATCH_CONCURRENCY} in flight, the most one
+ * plugin check runs at once. A call its check stopped waiting for keeps its
+ * place until the admin answers it, because the admin keeps running it: a
+ * timed-out call no longer frees room for the next plugin's calls to pile
+ * onto a database that is already too slow (searchVIU, 2026-12-01). A call
+ * whose check gave up before it got a place is never sent. On a later
+ * attempt a call first asks for the answer an earlier attempt left.
+ */
+export interface PluginCallLane {
+  call(
+    slug: string,
+    label: string,
+    args: PluginAuditFindingsArgs,
+    signal: AbortSignal,
+  ): Promise<PluginAuditAnswer>;
+  /** The calls a check stopped waiting for (`international-site: pages`). */
+  abandoned(): string[];
+  /** The calls sent and not answered yet. */
+  inFlight(): string[];
+}
+
+/** A {@link PluginCallLane} over `reporter`, `limit` reports at a time. */
+export function pluginCallLane(
   reporter: JobReporter,
+  limit: number = PLUGIN_AUDIT_BATCH_CONCURRENCY,
+): PluginCallLane {
+  const sent = new Set<string>();
+  const abandoned: string[] = [];
+  const queue: { grant: () => void; signal: AbortSignal }[] = [];
+  let free = limit;
+  const release = () => {
+    // The next caller still waiting; one that gave up meanwhile is skipped.
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      if (next.signal.aborted) continue;
+      next.grant();
+      return;
+    }
+    free += 1;
+  };
+  const place = (signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (free > 0) {
+        free -= 1;
+        resolve();
+        return;
+      }
+      const waiting = { grant: () => resolve(), signal };
+      queue.push(waiting);
+      signal.addEventListener(
+        "abort",
+        () => {
+          const at = queue.indexOf(waiting);
+          if (at < 0) return;
+          queue.splice(at, 1);
+          reject(new Error("the check stopped waiting before the call was sent"));
+        },
+        { once: true },
+      );
+    });
+  return {
+    async call(slug, label, args, signal) {
+      await place(signal);
+      if (signal.aborted) {
+        release();
+        throw new Error("the check stopped waiting before the call was sent");
+      }
+      const name = `${slug}: ${label}`;
+      sent.add(name);
+      signal.addEventListener("abort", () => sent.has(name) && abandoned.push(name), {
+        once: true,
+      });
+      try {
+        // An earlier attempt may have left the answer: ask for it first,
+        // without the call's arguments (a batch's facts are a megabyte).
+        if (reporter.attempt > 1) {
+          const recorded = await reporter.call<{ answer: PluginAuditAnswer | null }>(
+            "plugin-findings-recorded",
+            { slug, label, digest: pluginCallDigest(args) },
+          );
+          if (recorded.answer !== null) return recorded.answer;
+        }
+        return await reporter.call<PluginAuditAnswer>("plugin-findings", { slug, label, args });
+      } finally {
+        sent.delete(name);
+        release();
+      }
+    },
+    abandoned: () => [...new Set(abandoned)],
+    inFlight: () => [...sent],
+  };
+}
+
+/**
+ * The active plugins' audit contributions, each call asked from the admin
+ * through `lane`. `options` override the call budget and concurrency (tests).
+ */
+export function reportedPluginAudit(
+  lane: PluginCallLane,
   contributors: readonly string[],
   siteUrls: () => Promise<readonly string[]>,
+  options: PluginAuditCallOptions = {},
 ): PluginAuditSource {
   return {
     contributors: () => contributors,
     findings: (slug, pages, facts) =>
       collectPluginFindings(
-        (args, label) => reporter.call<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
+        (args, label, signal) => lane.call(slug, label, args, signal),
         slug,
         pages,
         facts,
+        options,
       ),
     siteUrls,
   };
@@ -164,6 +274,7 @@ export function reportedLighthouseReserve(reporter: JobReporter): LighthouseRese
 /** Core's checks over reported sources, plus one check per contributing plugin. */
 function auditChecks(
   reporter: JobReporter,
+  lane: PluginCallLane,
   run: ClaimedAuditRun,
   contributors: readonly string[],
 ): CheckRegistry {
@@ -177,8 +288,20 @@ function auditChecks(
   });
   return withPluginAuditChecks(
     core,
-    reportedPluginAudit(reporter, contributors, sources.links.siteUrls),
+    reportedPluginAudit(lane, contributors, sources.links.siteUrls),
   );
+}
+
+/**
+ * #1839 — thrown before Lighthouse when the attempt is spoiled already (a
+ * read faulted or a check stopped waiting for one): it will give the
+ * attempt back whatever Lighthouse measures, so it does not start the runs.
+ */
+class SpoiledAttempt extends Error {
+  constructor() {
+    super("the attempt is given back before Lighthouse runs");
+    this.name = "SpoiledAttempt";
+  }
 }
 
 /** One attempt of a Stage's quality audit (see the file comment). */
@@ -195,28 +318,47 @@ export async function runQualityAuditJob(
   // read the admin could not answer in time spoils the attempt even when a
   // check turned it into a check error.
   const watched = faultWatchingReporter(reporter);
+  const lane = pluginCallLane(watched.reporter);
+  // A read still in flight means a check stopped waiting for it (it timed
+  // out first); a plugin call the lane saw its check give up on raced too,
+  // also when its answer came before the end (#1839: the admin recorded
+  // it, and the next attempt gets it at once).
+  const racedNow = () => [
+    ...lane.abandoned().map((call) => `plugin-findings (${call})`),
+    ...lane
+      .inFlight()
+      .filter((call) => !lane.abandoned().includes(call))
+      .map((call) => `plugin-findings (${call})`),
+    ...watched.inFlight().filter((action) => action !== "plugin-findings"),
+  ];
   let report: AuditReport | null = null;
   let failure: unknown = null;
   try {
     const checks =
       typeof deps.checks === "function"
-        ? deps.checks(watched.reporter)
-        : (deps.checks ?? auditChecks(watched.reporter, start.run, start.pluginContributors));
+        ? deps.checks(watched.reporter, lane)
+        : (deps.checks ?? auditChecks(watched.reporter, lane, start.run, start.pluginContributors));
     report = await auditClaimedRun(start.run, {
       checks,
       ...(deps.runJob ? { runJob: deps.runJob } : {}),
       ...(deps.fetchPage ? { fetchPage: deps.fetchPage } : {}),
       ...(deps.env ? { env: deps.env } : {}),
+      // #1839 — a spoiled attempt gives itself back without the minutes of
+      // Lighthouse runs it would throw away.
+      beforeLighthouse: () => {
+        if (reporter.stopped) throw new JobStoppedError("stopped", "the admin ended this attempt");
+        if (watched.fault() !== null || racedNow().length > 0) throw new SpoiledAttempt();
+      },
     });
   } catch (e) {
     if (e instanceof JobStoppedError) throw e;
-    failure = e;
+    if (!(e instanceof SpoiledAttempt)) failure = e;
   }
-  // A read still in flight means a check stopped waiting for it (it timed
-  // out first): the outcome raced the admin, whatever the read ends with.
-  // Let every read end, so a fault it ends with is seen, then give the
-  // attempt back.
-  const raced = watched.inFlight();
+  if (reporter.stopped) throw new JobStoppedError("stopped", "the admin ended this attempt");
+  // The outcome raced the admin, whatever the read ends with. Let every
+  // read end, so a fault it ends with is seen (and the admin records the
+  // plugin answers for the next attempt), then give the attempt back.
+  const raced = racedNow();
   if (raced.length > 0) await watched.settled();
   const fault = watched.fault() ?? (isPassingReportFault(failure) ? failure : null);
   if (fault !== null || raced.length > 0) {
