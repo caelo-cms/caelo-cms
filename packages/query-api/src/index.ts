@@ -23,6 +23,7 @@ export {
 export {
   type AdapterConfig,
   AdminDatabaseUnavailableError,
+  CONNECTION_SETTINGS,
   DatabaseAdapter,
   type DatabaseTlsOptions,
   DatabaseUnresponsiveError,

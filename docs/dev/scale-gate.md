@@ -234,7 +234,7 @@ What the tables say:
 - **Rows returned by "agent reads"** are `content_instances.list` without a limit (the AI tool `list_content_instances`): every instance of the site in one answer (#1269, #1853).
 - 50,000 pages with this history per page are 7 million snapshot headers and about 26 GB; the largest size measured is 3,620 pages (1.5 GB).
 
-`jit_above_cost` (100,000): at 362 pages no statement of these flows is planned above it after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
+Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_workers_per_gather = 0` whatever the server's defaults are (`CONNECTION_SETTINGS`, the Query API's adapter), so a plan above `jit_above_cost` (100,000) is no longer compiled. What the count in the flow profile says is which statements a server default of `jit = on` compiled before: at 362 pages no statement of these flows is planned above the threshold after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
 
 ## The audit's plugin check at 50,000 pages (#1721)
 
