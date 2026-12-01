@@ -157,4 +157,15 @@ meaningful over the whole tier.
   slower and fixtures' bulk deletes past their hook timeouts. A stalled
   gate run prints the sessions that were busy for more than 5 s
   (`activity.sql`).
+- The gate proves that an index can serve a filter, not that the planner
+  takes it, and it says nothing about order. Two cases it cannot see
+  (#1852): a leading index column filtered with `IS NULL` is no constant
+  to the planner, so an index on `(chat_branch_id, created_at)` is no
+  ordered path for "the main line, newest first" (migration 0995 gives the
+  main line an index of its own); and a wrong row estimate makes the
+  planner prefer a whole-table join over an index that exists (correlated
+  columns: the planner took the shared draft for 12,000 pending snapshot
+  headers where 52 were pending). The rows-read test's history phases
+  measure what such a plan reads
+  ([state-and-changes.md](./state-and-changes.md), rule 7).
 - Production plan monitoring (`pg_stat_statements`) is out of scope.
