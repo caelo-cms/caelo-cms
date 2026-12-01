@@ -1830,6 +1830,11 @@ export const pluginManifest = z
             ["contentFeed", "subscriptions", i, "ownRows", j, "key"],
             `contentFeed ownRows keys "${own.table}" by "${own.key}", which adminSchema.${own.table} does not declare`,
           );
+        else if (own.group !== undefined && !(own.group in table))
+          issueAt(
+            ["contentFeed", "subscriptions", i, "ownRows", j, "group"],
+            `contentFeed ownRows groups "${own.table}" by "${own.group}", which adminSchema.${own.table} does not declare`,
+          );
       }
     }
     for (const t of m.contentFeed?.runInputs?.ownTables ?? []) {

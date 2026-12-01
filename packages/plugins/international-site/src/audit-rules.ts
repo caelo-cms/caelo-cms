@@ -633,10 +633,13 @@ function hreflang(
   model: BuildModel<BuildState>,
   f: PluginAuditPageFacts,
   byId: ReadonlyMap<string, PluginAuditPageFacts>,
+  brokenTargets: "judge" | "leave" = "judge",
 ): PluginAuditFinding[] {
   const out = [...hreflangCodes(f), ...hreflangToNoindex(model, f, byId)];
   const versions = hreflangVersions(model, f, byId);
-  if (versions.size >= 2) out.push(...hreflangSetFindings(model, f, byId, versions));
+  if (versions.size >= 2) {
+    out.push(...hreflangSetFindings(model, f, byId, versions, brokenTargets));
+  }
   out.push(...canonicalCrossLocale(model, f));
   return out;
 }
@@ -732,6 +735,7 @@ function hreflangSetFindings(
   f: PluginAuditPageFacts,
   byId: ReadonlyMap<string, PluginAuditPageFacts>,
   versions: ReadonlyMap<string, string>,
+  brokenTargets: "judge" | "leave" = "judge",
 ): PluginAuditFinding[] {
   const out: PluginAuditFinding[] = [];
   const locale = model.localeOf(f.pageId);
@@ -768,26 +772,8 @@ function hreflangSetFindings(
       },
     });
   }
-  const broken = f.alternates.filter(
-    (a) =>
-      a.hreflang.toLowerCase() !== "x-default" && (a.path === null || !model.pageAt.has(a.path)),
-  );
-  if (broken.length > 0) {
-    out.push({
-      rule: "hreflang-target-broken",
-      severity: "error",
-      pageId: f.pageId,
-      message: `hreflang to a missing page: ${broken
-        .slice(0, MAX_EXAMPLES)
-        .map((a) => `${a.hreflang} → ${a.href}`)
-        .join(
-          ", ",
-        )} is not a page of this build. Search engines drop the alternate and may distrust the set.`,
-      fix: {
-        tool: "intl_status",
-        hint: "Publish the missing version or unlink it from the group (unlink_page_variants).",
-      },
-    });
+  if (brokenTargets === "judge") {
+    out.push(...hreflangTargetBroken(model, f.pageId, alternatesOutside(model, f)));
   }
   // x-default follows the default language's version only while that one
   // takes part: a noindex default version leaves the set without one.
@@ -840,6 +826,58 @@ function hreflangSetFindings(
   }
   out.push(...sitemapAlternatesFindings(f, listed));
   return out;
+}
+
+/** A hreflang alternate as the broken-target rule reads it. */
+export interface AlternateRef {
+  readonly hreflang: string;
+  readonly href: string;
+  readonly path: string | null;
+}
+
+/**
+ * The alternates of `f` that name no page the model knows (x-default
+ * aside), in document order: with the whole build in the model these are
+ * the broken ones; with only `f`'s language group in it (a content-feed
+ * call) they are the ones the whole-site check decides.
+ */
+export function alternatesOutside(
+  model: BuildModel<BuildState>,
+  f: PluginAuditPageFacts,
+): AlternateRef[] {
+  return f.alternates
+    .filter(
+      (a) =>
+        a.hreflang.toLowerCase() !== "x-default" && (a.path === null || !model.pageAt.has(a.path)),
+    )
+    .map((a) => ({ hreflang: a.hreflang, href: a.href, path: a.path }));
+}
+
+/** `hreflang-target-broken` of one page: the `candidates` that are no page of the build. */
+export function hreflangTargetBroken(
+  model: BuildModel<BuildState>,
+  pageId: string,
+  candidates: readonly AlternateRef[],
+): PluginAuditFinding[] {
+  const broken = candidates.filter((a) => a.path === null || !model.pageAt.has(a.path));
+  if (broken.length === 0) return [];
+  return [
+    {
+      rule: "hreflang-target-broken",
+      severity: "error",
+      pageId,
+      message: `hreflang to a missing page: ${broken
+        .slice(0, MAX_EXAMPLES)
+        .map((a) => `${a.hreflang} → ${a.href}`)
+        .join(
+          ", ",
+        )} is not a page of this build. Search engines drop the alternate and may distrust the set.`,
+      fix: {
+        tool: "intl_status",
+        hint: "Publish the missing version or unlink it from the group (unlink_page_variants).",
+      },
+    },
+  ];
 }
 
 function canonicalCrossLocale(
@@ -900,10 +938,17 @@ function sitemapAlternatesFindings(
   ];
 }
 
-function languageLinks(
-  model: BuildModel<BuildState>,
-  f: PluginAuditPageFacts,
-): PluginAuditFinding[] {
+/** The facts of a page the language-link rules read. */
+export type LinkFacts = Pick<PluginAuditPageFacts, "pageId" | "links">;
+
+/**
+ * The language-link rules of one page. They ask about pages anywhere on
+ * the site (the page a link leads to, its versions, every language's
+ * home), so `model` holds the whole build. Links into the page's own
+ * language without a `hreflang` are no concern of any rule: a caller may
+ * pass only the others ({@link linkLocaleOf}).
+ */
+export function languageLinks(model: BuildModel<BuildState>, f: LinkFacts): PluginAuditFinding[] {
   const out: PluginAuditFinding[] = [];
   const locale = model.localeOf(f.pageId);
   const versions = model.versionsOf(f.pageId);
@@ -911,11 +956,9 @@ function languageLinks(
   let reachesVersion = false;
   for (const l of f.links) {
     if (l.path === null) continue;
-    const target = model.localeOfPath(l.path);
+    const path = l.path;
     const hinted = l.hreflang ?? null;
-    const linkLocale = hinted
-      ? ([...model.state.locales.keys()].find((c) => sameLanguage(hinted, c)) ?? target)
-      : target;
+    const linkLocale = linkLocaleOf(model.state.locales, l, () => model.localeOfPath(path));
     if (linkLocale === null || linkLocale === locale) continue;
     const counterpart = versions.get(linkLocale);
     const counterpartPath = counterpart ? model.pathOf.get(counterpart) : undefined;
@@ -977,6 +1020,72 @@ function languageLinks(
         hint: "Place a language switch module in the layout that iterates the language_links list source; one placement covers every page (skill add-language, step 6).",
       },
     });
+  }
+  return out;
+}
+
+/**
+ * The language a link names: its `hreflang` when that is a registered
+ * language, else the language of the page (or of the locale prefix) at its
+ * path as `localeOfPath` answers it; null for a link that names none.
+ */
+export function linkLocaleOf(
+  locales: ReadonlyMap<string, LocaleRow>,
+  link: { readonly hreflang: string | null },
+  localeOfPath: () => string | null,
+): string | null {
+  const hinted = link.hreflang ?? null;
+  if (hinted === null) return localeOfPath();
+  return [...locales.keys()].find((c) => sameLanguage(hinted, c)) ?? localeOfPath();
+}
+
+/** What the content-feed handler answers about the pages of one call. */
+export interface GroupFindings {
+  /** Findings that name their page: core keeps them per page. */
+  readonly byPage: Map<string, PluginAuditFinding[]>;
+  /**
+   * Per page, findings about shared markup (they name no page and read the
+   * same wherever the markup shows): kept with the page they were seen on,
+   * filed once by the whole-site check.
+   */
+  readonly shared: Map<string, PluginAuditFinding[]>;
+  /** Per page with a hreflang set, the alternates that name no page of its group. */
+  readonly alternates: Map<string, AlternateRef[]>;
+}
+
+/**
+ * The rules a page's own facts and those of its language group decide, for
+ * the pages of one content-feed call (whole language groups, #1843). The
+ * model holds these pages and their groups, nothing of the site beyond:
+ * whether an alternate outside the group is a page at all, and everything
+ * about links, is the whole-site check's ({@link languageLinks},
+ * {@link hreflangTargetBroken}).
+ */
+export function groupFindings(
+  model: BuildModel<PageRuleState>,
+  facts: readonly PluginAuditPageFacts[],
+): GroupFindings {
+  const byId = new Map(facts.map((f) => [f.pageId, f]));
+  const out: GroupFindings = { byPage: new Map(), shared: new Map(), alternates: new Map() };
+  for (const f of facts) {
+    const found: PluginAuditFinding[] = [
+      ...documentLanguage(model, f),
+      ...hreflang(model, f, byId, "leave"),
+    ];
+    const sourceId = model.sourceOf(f.pageId);
+    const source = sourceId && sourceId !== f.pageId ? byId.get(sourceId) : undefined;
+    if (source) found.push(...contentLanguage(model, f, source));
+    found.push(...glossary(model, f), ...numberFormat(model, f));
+    out.byPage.set(
+      f.pageId,
+      found.filter((x) => x.pageId !== undefined),
+    );
+    const shared = found.filter((x) => x.pageId === undefined);
+    if (shared.length > 0) out.shared.set(f.pageId, shared);
+    if (hreflangVersions(model, f, byId).size >= 2) {
+      const outside = alternatesOutside(model, f);
+      if (outside.length > 0) out.alternates.set(f.pageId, outside);
+    }
   }
   return out;
 }

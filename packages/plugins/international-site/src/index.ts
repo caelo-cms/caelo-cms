@@ -38,6 +38,7 @@
 import { escapeHtml } from "@caelo-cms/plugin-component-kit";
 import {
   type AiWorkItem,
+  type ContentFeedArgs,
   definePlugin,
   type HeadEntry,
   isAiDelegated,
@@ -74,6 +75,7 @@ import {
   translateChrome,
 } from "./chrome-ops.js";
 import { languageToolbarState } from "./editor-toolbar.js";
+import { judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
 import { hreflangSet } from "./hreflang.js";
 import { chromeLinkLocations } from "./link-locations.js";
 import { reconcileListTranslations, reconcileScopeOf } from "./list-reconcile.js";
@@ -109,6 +111,7 @@ import {
   translateVariantPage,
 } from "./page-translation.js";
 import { batchIn, onceIn, renderMemoOf } from "./render-memo.js";
+import { siteAudit } from "./site-audit.js";
 import { chunked, listAll, listWhereAnyOf, STORE_READ_MAX } from "./store-reads.js";
 import { writeHints } from "./write-hints.js";
 
@@ -1320,7 +1323,7 @@ async function allStaleWorkItems(
 
 export default definePlugin<PluginContextTier1>({
   slug: "international-site",
-  version: "0.1.0",
+  version: "0.2.0",
   tier: 1,
   // No cms_public tables — visitor-facing data (the language selector)
   // renders from published variant groups at build time (#398).
@@ -1338,6 +1341,7 @@ export default definePlugin<PluginContextTier1>({
     "term_translations",
     "page_prop_translations",
     "translated_fields",
+    "page_audit",
   ],
   adminSchema: {
     locales: {
@@ -1463,6 +1467,18 @@ export default definePlugin<PluginContextTier1>({
       orphaned_at: "timestamp_nullable",
       created_at: "timestamp",
     },
+    // #1843 — what the Stage audit's whole-site check needs of each staged
+    // page: its links into another language, hreflang alternates outside
+    // its group, findings about shared markup (./feed.ts writes it from
+    // the content feed, ./site-audit.ts reads it once per audit). Only
+    // pages with something to note have a row.
+    page_audit: {
+      page_id: "ref:pages:cascade",
+      links: "jsonb",
+      alternates: "jsonb",
+      shared: "jsonb",
+      created_at: "timestamp",
+    },
   },
   /**
    * #1292 — every table grows with pages × languages (#1003). `page_id`
@@ -1502,6 +1518,8 @@ export default definePlugin<PluginContextTier1>({
     "link_resolve",
     "list_sources",
     "list_resolve",
+    // #1843 — the staged pages with their facts, through the content feed.
+    "page_output",
     // #1729 — its locale prefixes and hosts shape page addresses: the
     // url_slots grant, as for a runtime-installed plugin (one plugin model).
     "url_slots",
@@ -1631,14 +1649,23 @@ export default definePlugin<PluginContextTier1>({
       setListItemVisibility(await chromeDepsOf(ctx), args),
 
     /**
-     * This plugin's Stage-audit contribution (core's
-     * `auditFindingsOperation` hook, docs/quality-checks.md "Plugin
-     * contributions"): the first call answers the site rules and the
-     * list-translation findings and asks for the facts of every staged
-     * page; each fact batch is then checked for hreflang, canonical,
-     * language links, page language and untranslated text (./audit.ts).
-     * Read-only, main line.
+     * The content-feed handler (#1843): the staged pages, whole language
+     * groups per call, answered with each page's Stage-audit findings and
+     * its notes for the whole-site check (./feed.ts). Pure: it reads
+     * nothing.
      */
+    content_feed: async (_ctx, args) => judgeStagedPages(args as ContentFeedArgs),
+
+    /**
+     * The one whole-site call of a Stage audit (`siteAuditOperation`): the
+     * site rules, the list-translation findings, and the rules that need
+     * every page's notes at once — language links, alternates outside a
+     * page's group, shared markup (./site-audit.ts). Main line; its one
+     * write is the plugin's own derived setting of texts kept as they are.
+     */
+    site_audit: async (ctx, args) => siteAudit(await chromeDepsOf(ctx), args),
+
+    /** The Stage audit before the content feed: kept for the parity test only. */
     audit_findings: async (ctx, args) => auditFindings(await chromeDepsOf(ctx), args),
 
     /**
@@ -3130,7 +3157,32 @@ export default definePlugin<PluginContextTier1>({
    */
   listExt: { field: LIST_EXT_FIELD_SCHEMA },
   listResolveOperation: "list_resolve",
-  auditFindingsOperation: "audit_findings",
+  /**
+   * #1843 — the staged pages on the content feed. A page comes with its
+   * audit facts (head signals, alternates, links, texts) and its output
+   * facts (the zone of each module, the page each link leads to), its
+   * variant row and its group's (`group`: the pages of one language group
+   * come together), the variant rows of the pages it links to (`linked`)
+   * and its `page_audit` row. The languages, the glossary, the neutral
+   * terms and the settings are read once per run.
+   */
+  contentFeed: {
+    operation: "content_feed",
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        details: ["audit", "output"],
+        ownRows: [
+          { table: "page_variants", key: "page_id", group: "group_id", linked: true },
+          { table: PAGE_AUDIT_TABLE, key: "page_id" },
+        ],
+      },
+    ],
+    runInputs: { ownTables: ["locales", "glossary", "neutral_terms", "settings"] },
+  },
+  siteAuditOperation: "site_audit",
   writeHintsOperation: "write_hints",
   contributionsOperation: "head_contributions",
   shareImagesOperation: "share_images",

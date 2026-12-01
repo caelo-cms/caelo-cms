@@ -85,9 +85,31 @@ const subscription = z
      * The plugin's own rows that come with each item: every row of the
      * `adminSchema` table whose `key` column holds the item's id. The key
      * must lead a declared index (docs/plugin-indexes.md).
+     *
+     * `group` (staged pages only, on one table): the column whose value
+     * ties rows into a group (the language versions of a page, the parts
+     * of a series). An item then also carries the rows that share that
+     * value with one of its own, and the pages of one group come
+     * together: when one is given to the plugin, the others the build
+     * ships are given in the same call, so a finding about the group is
+     * replaced for all of them at once. The column must lead a declared
+     * index too.
+     *
+     * `linked` (staged pages with `output`): the rows keyed to the pages
+     * the call's pages link to come with the call
+     * ({@link ContentFeedArgs.linkedRows}), one read per chunk.
      */
     ownRows: z
-      .array(z.object({ table: ident, key: ident }).strict())
+      .array(
+        z
+          .object({
+            table: ident,
+            key: ident,
+            group: ident.optional(),
+            linked: z.literal(true).optional(),
+          })
+          .strict(),
+      )
       .max(4)
       .optional(),
     /**
@@ -169,6 +191,29 @@ export const contentFeedManifest = z
           path: ["subscriptions", i, "items"],
           message: `the stage feed has pages only — read ${s.items} from the draft feed (feed: "draft")`,
         });
+      const grouped = (s.ownRows ?? []).filter((o) => o.group !== undefined);
+      const linked = (s.ownRows ?? []).filter((o) => o.linked);
+      if ((grouped.length > 0 || linked.length > 0) && s.feed !== "stage")
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "ownRows"],
+          message:
+            'ownRows `group` and `linked` describe staged pages (feed: "stage"): a draft item comes alone',
+        });
+      if (grouped.length > 1)
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "ownRows"],
+          message:
+            "two ownRows tables declare a `group` — one table says which pages belong together",
+        });
+      if (linked.length > 0 && !(s.details ?? []).includes("output"))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "ownRows"],
+          message:
+            'ownRows `linked` reads the pages a page links to from its output facts — add "output" to details',
+        });
       if (s.feed === "draft" && (s.details !== undefined || s.placementSteps !== undefined))
         ctx.addIssue({
           code: "custom",
@@ -207,7 +252,10 @@ export interface ContentFeedPage {
   readonly settings?: ContentFeedSettings;
   /** With `details: ["audit"]`. */
   readonly audit?: PluginAuditPageFacts;
-  /** Per `ownRows` table, the plugin's rows whose key column holds this page's id. */
+  /**
+   * Per `ownRows` table, the plugin's rows whose key column holds this
+   * page's id; for a table with a `group`, also the rows of its group.
+   */
   readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
 }
 
@@ -279,8 +327,18 @@ export interface ContentFeedArgs {
   readonly runId: string | null;
   /** Set on the calls of a full pass. */
   readonly pass: ContentFeedPassProgress | null;
-  /** Changed or new pages (empty on the final call). */
+  /**
+   * Changed or new pages (empty on the final call). With an `ownRows`
+   * `group`, also the other pages of each one's group that the build
+   * ships: a group is never split between calls.
+   */
   readonly pages: readonly ContentFeedPage[];
+  /**
+   * Per `ownRows` table declared `linked`: the plugin's rows keyed to the
+   * pages this call's pages link to (`output.links[].targetPageId`).
+   * Empty without such a table.
+   */
+  readonly linkedRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
   /** Pages the plugin saw before that are gone (final call only). */
   readonly removed: readonly string[];
   /** Placement counts that changed (final call only). */

@@ -14,6 +14,7 @@
  */
 
 import {
+  BULK_KEYS_MAX,
   type ConfigEntityKind,
   type ContentFeedList,
   type ContentFeedListEntry,
@@ -103,28 +104,142 @@ export async function readSettings(
   return out;
 }
 
-/** Per page, per `ownRows` table, the subscriber's rows keyed to it: one read per table. */
+/** What {@link readOwnRowsWithGroups} read for a chunk's pages. */
+export interface ChunkOwnRows {
+  /** Per page (the asked ones and their group's), per `ownRows` table, its rows. */
+  readonly rows: Map<string, Record<string, ContentFeedRow[]>>;
+  /** Pages the group rows name beside the asked ones (lower-case ids), in order. */
+  readonly siblings: string[];
+  /** Per page with a group, the id of the set of pages that belong together. */
+  readonly together: Map<string, string>;
+}
+
+const lower = (v: unknown): string => String(v ?? "").toLowerCase();
+
+async function rowsByKeys(
+  query: HostAdminQuery,
+  table: string,
+  column: string,
+  values: readonly string[],
+): Promise<ContentFeedRow[]> {
+  const out: ContentFeedRow[] = [];
+  for (let i = 0; i < values.length; i += BULK_KEYS_MAX)
+    out.push(
+      ...(await query.readByKeys<string, ContentFeedRow>(
+        table,
+        column,
+        values.slice(i, i + BULK_KEYS_MAX),
+      )),
+    );
+  return out;
+}
+
+/**
+ * Per page, per `ownRows` table, the subscriber's rows keyed to it: one
+ * read per table. A table with a `group` takes one read more: the rows
+ * that share the group column's value with a row of an asked page. Those
+ * rows name the other pages of each group (`siblings`); every page of a
+ * group, asked or sibling, carries the group's rows, and the other tables
+ * are read for the siblings too.
+ */
+export async function readOwnRowsWithGroups(
+  sub: PageSubscriber,
+  query: HostAdminQuery | null,
+  pageIds: readonly string[],
+): Promise<ChunkOwnRows> {
+  const rows = new Map<string, Record<string, ContentFeedRow[]>>();
+  const together = new Map<string, string>();
+  for (const id of pageIds) rows.set(id, {});
+  const tables = sub.subscription.ownRows ?? [];
+  if (tables.length === 0 || pageIds.length === 0) return { rows, siblings: [], together };
+  if (!query)
+    throw new Error(
+      `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
+    );
+  const asked = new Set(pageIds.map(lower));
+  const siblings: string[] = [];
+  const grouped = tables.find((t) => t.group !== undefined);
+  if (grouped?.group) {
+    const { table, key, group } = grouped;
+    const own = await rowsByKeys(query, table, key, [...pageIds]);
+    const groups = [...new Set(own.map((r) => r[group]).filter((g) => g !== null))].map(String);
+    const all = groups.length > 0 ? await rowsByKeys(query, table, group, groups) : own;
+    // The pages of each group, and the sets of pages tied by any group.
+    const byGroup = new Map<string, ContentFeedRow[]>();
+    const groupsOfPage = new Map<string, Set<string>>();
+    for (const r of all) {
+      const g = String(r[group]);
+      byGroup.set(g, [...(byGroup.get(g) ?? []), r]);
+      const page = lower(r[key]);
+      groupsOfPage.set(page, (groupsOfPage.get(page) ?? new Set()).add(g));
+      if (!asked.has(page) && !siblings.includes(page)) siblings.push(page);
+    }
+    const root = new Map<string, string>();
+    const find = (g: string): string => {
+      let at = g;
+      while (root.get(at) !== undefined && root.get(at) !== at) at = root.get(at) as string;
+      return at;
+    };
+    for (const gs of groupsOfPage.values()) {
+      const [first, ...rest] = [...gs].sort();
+      if (first === undefined) continue;
+      if (!root.has(first)) root.set(first, first);
+      for (const g of rest) root.set(find(g), find(first));
+    }
+    for (const id of siblings) rows.set(id, {});
+    for (const [page, gs] of groupsOfPage) {
+      const mine = rows.get(page);
+      if (!mine) continue;
+      const seen = new Set<unknown>();
+      mine[table] = [...gs]
+        .flatMap((g) => byGroup.get(g) ?? [])
+        .filter((r) => {
+          if (seen.has(r.id)) return false;
+          seen.add(r.id);
+          return true;
+        });
+      together.set(page, find([...gs].sort()[0] as string));
+    }
+    for (const mine of rows.values()) mine[table] ??= [];
+  }
+  const every = [...pageIds, ...siblings];
+  for (const { table, key, group } of tables) {
+    if (group !== undefined) continue;
+    for (const id of every) (rows.get(id) as Record<string, ContentFeedRow[]>)[table] = [];
+    for (const row of await rowsByKeys(query, table, key, every))
+      rows.get(lower(row[key]))?.[table]?.push(row);
+  }
+  return { rows, siblings, together };
+}
+
+/** Per page, per `ownRows` table, the subscriber's rows keyed to it (and its group's rows). */
 export async function readOwnRows(
   sub: PageSubscriber,
   query: HostAdminQuery | null,
   pageIds: readonly string[],
 ): Promise<Map<string, Record<string, ContentFeedRow[]>>> {
-  const out = new Map<string, Record<string, ContentFeedRow[]>>();
-  for (const id of pageIds) out.set(id, {});
-  const tables = sub.subscription.ownRows ?? [];
-  if (tables.length === 0 || pageIds.length === 0) return out;
+  return (await readOwnRowsWithGroups(sub, query, pageIds)).rows;
+}
+
+/**
+ * Per `ownRows` table declared `linked`, the subscriber's rows keyed to
+ * `targetIds` (the pages a call's pages link to): one read per table and
+ * {@link BULK_KEYS_MAX} ids.
+ */
+export async function readLinkedRows(
+  sub: PageSubscriber,
+  query: HostAdminQuery | null,
+  targetIds: readonly string[],
+): Promise<Record<string, ContentFeedRow[]>> {
+  const out: Record<string, ContentFeedRow[]> = {};
+  const tables = (sub.subscription.ownRows ?? []).filter((t) => t.linked);
+  if (tables.length === 0) return out;
   if (!query)
     throw new Error(
       `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
     );
-  for (const { table, key } of tables) {
-    for (const id of pageIds) (out.get(id) as Record<string, ContentFeedRow[]>)[table] = [];
-    const rows = await query.readByKeys<string, ContentFeedRow>(table, key, [...pageIds]);
-    for (const row of rows) {
-      const k = String(row[key] ?? "").toLowerCase();
-      out.get(k)?.[table]?.push(row);
-    }
-  }
+  for (const { table, key } of tables)
+    out[table] = targetIds.length > 0 ? await rowsByKeys(query, table, key, [...targetIds]) : [];
   return out;
 }
 

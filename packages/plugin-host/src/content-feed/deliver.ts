@@ -43,7 +43,13 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, runPluginOperation } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { type FeedAnswer, needsOf, parseAnswer, storeAnswer } from "./answers.js";
-import { readOwnRows, readOwnRowsByValues, readSettings } from "./reader.js";
+import {
+  readLinkedRows,
+  readOwnRows,
+  readOwnRowsByValues,
+  readOwnRowsWithGroups,
+  readSettings,
+} from "./reader.js";
 import {
   feedHash,
   feedReadInvocation,
@@ -180,27 +186,51 @@ export async function callHandler(
   return typeof answer === "string" ? new Error(answer) : answer;
 }
 
-/** Splits pages into calls of at most {@link FEED_CALL_PAGES} and the bytes left beside the run inputs. */
+/**
+ * Splits pages into calls of at most {@link FEED_CALL_PAGES} and the bytes
+ * left beside the run inputs. Pages that belong together (`together`: the
+ * same id, an `ownRows` group) are never split: they go into one call,
+ * which may then pass the limits by that one group.
+ */
 export function feedBatches(
   pages: readonly ContentFeedPage[],
   run: ContentFeedRunInputs,
+  together: ReadonlyMap<string, string> = new Map(),
 ): ContentFeedPage[][] {
   const room = Math.max(64 * 1024, FEED_CALL_BYTES - Buffer.byteLength(JSON.stringify(run)));
+  // Units in the order of their first page: a group, or a page alone.
+  const units = new Map<string, { pages: ContentFeedPage[]; bytes: number }>();
+  for (const p of pages) {
+    const key = together.get(p.pageId) ?? `page:${p.pageId}`;
+    const unit = units.get(key) ?? { pages: [], bytes: 0 };
+    unit.pages.push(p);
+    unit.bytes += Buffer.byteLength(JSON.stringify(p));
+    units.set(key, unit);
+  }
   const out: ContentFeedPage[][] = [];
   let batch: ContentFeedPage[] = [];
   let bytes = 0;
-  for (const p of pages) {
-    const size = Buffer.byteLength(JSON.stringify(p));
-    if (batch.length > 0 && (batch.length === FEED_CALL_PAGES || bytes + size > room)) {
+  for (const unit of units.values()) {
+    if (
+      batch.length > 0 &&
+      (batch.length + unit.pages.length > FEED_CALL_PAGES || bytes + unit.bytes > room)
+    ) {
       out.push(batch);
       batch = [];
       bytes = 0;
     }
-    batch.push(p);
-    bytes += size;
+    batch.push(...unit.pages);
+    bytes += unit.bytes;
   }
   if (batch.length > 0) out.push(batch);
   return out;
+}
+
+/** The pages a call's pages link to, as their output facts name them. */
+function linkTargetsOf(pages: readonly ChunkPage[]): string[] {
+  const ids = new Set<string>();
+  for (const p of pages) for (const l of p.facts.links) if (l.targetPageId) ids.add(l.targetPageId);
+  return [...ids];
 }
 
 /** A page as its subscription details it. */
@@ -256,7 +286,12 @@ function argsOf(
     readonly pass: ContentFeedPassProgress | null;
     readonly publishedPageCount: number;
   },
-  part: Partial<Pick<ContentFeedArgs, "pages" | "more" | "final" | "removed" | "placementChanges">>,
+  part: Partial<
+    Pick<
+      ContentFeedArgs,
+      "pages" | "linkedRows" | "more" | "final" | "removed" | "placementChanges"
+    >
+  >,
 ): ContentFeedArgs {
   return {
     feed: "stage",
@@ -264,6 +299,7 @@ function argsOf(
     runId: base.runId,
     pass: base.pass,
     pages: part.pages ?? [],
+    linkedRows: part.linkedRows ?? {},
     removed: part.removed ?? [],
     placementChanges: part.placementChanges ?? [],
     final: part.final ?? false,
@@ -407,23 +443,77 @@ export async function deliverChunk(input: {
       });
       if (receivedBefore !== receivedHash) toCall.push(page);
     }
-    // The pages given to the plugin in this chunk: their findings are replaced.
-    if (toCall.length > 0) for (const p of toCall) findingsOf(t).given.add(p.pageId);
+    /** The pages of this target's calls: the chunk's, and the group siblings read from the store. */
+    const known = new Map<string, ChunkPage>(input.pages);
     try {
-      const ownRows = await readOwnRows(
+      const own = await readOwnRowsWithGroups(
         t.sub,
         t.query,
         toCall.map((p) => p.pageId),
       );
+      // An `ownRows` group: the other pages of each group the build ships
+      // come in the same call, from this chunk or from the staged page
+      // store, and count as given like the page that brought them.
+      const settings = new Map(chunk.settings);
+      const due = new Set(toCall.map((p) => p.pageId));
+      const siblingIds = own.siblings.filter((id) => !due.has(id));
+      if (siblingIds.length > 0) {
+        const missing = siblingIds.filter((id) => !known.has(id));
+        for (let i = 0; i < missing.length; i += 1000)
+          for (const p of await storePages(missing.slice(i, i + 1000))) known.set(p.pageId, p);
+        const siblings = siblingIds
+          .map((id) => known.get(id))
+          .filter((p): p is ChunkPage => p !== undefined);
+        const read = await readSettings(
+          t.sub.plugin,
+          t.reader,
+          siblings.filter((p) => !settings.has(p.pageId)).map((p) => p.facts),
+        );
+        for (const [pageId, value] of read) settings.set(pageId, value);
+        for (const p of siblings) {
+          const settingsHash = settingsHashOf(settings.get(p.pageId));
+          const steps = stepsOf(p);
+          hashes.set(p.pageId, {
+            itemHash: itemHashOf(p.sourceHash, settingsHash, steps),
+            receivedHash: receivedHashOf(
+              p.facts.outputHash,
+              settingsHash,
+              steps,
+              auditHashFor(t, p),
+            ),
+          });
+          toCall.push(p);
+        }
+      }
+      // The pages given to the plugin in this chunk: their findings are replaced.
+      for (const p of toCall) findingsOf(t).given.add(p.pageId);
+      const linked = await readLinkedRows(t.sub, t.query, linkTargetsOf(toCall));
+      const linkedFor = (batch: readonly ContentFeedPage[]) => {
+        const targets = new Set(linkTargetsOf(batch.map((p) => known.get(p.pageId) as ChunkPage)));
+        return Object.fromEntries(
+          (t.sub.subscription.ownRows ?? [])
+            .filter((o) => o.linked)
+            .map((o) => [
+              o.table,
+              (linked[o.table] ?? []).filter((r) =>
+                targets.has(String(r[o.key] ?? "").toLowerCase()),
+              ),
+            ]),
+        );
+      };
       const pages = toCall.map((p) =>
-        feedPage(t, p, chunk.settings.get(p.pageId), ownRows.get(p.pageId) ?? {}),
+        feedPage(t, p, settings.get(p.pageId), own.rows.get(p.pageId) ?? {}),
       );
-      for (const batch of feedBatches(pages, t.run)) {
+      for (const batch of feedBatches(pages, t.run, own.together)) {
         calls++;
         if (
           !(await settle(
             chunk,
-            await callHandler(t, argsOf(t, base(t), { pages: batch }), input.runId),
+            await callHandler(
+              t,
+              argsOf(t, base(t), { pages: batch, linkedRows: linkedFor(batch) }),
+              input.runId,
+            ),
             1,
           ))
         )
@@ -434,7 +524,7 @@ export async function deliverChunk(input: {
     }
     if (failed.has(t.sub.plugin.pluginId)) continue;
     for (const [pageId, h] of hashes) {
-      const page = input.pages.get(pageId) as ChunkPage;
+      const page = known.get(pageId) as ChunkPage;
       records.push({
         pluginId: t.sub.plugin.pluginId,
         pageId,
