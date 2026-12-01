@@ -18,9 +18,13 @@
  * (`pg_backend_memory_contexts`) as the role the services connect as, once
  * its transaction is over, and fail when the schema's share outgrows the
  * budget's estimate. Then the estimate is wrong, and with it every pool
- * size and instance count derived from it: raise the constant in
- * `BACKEND_MEMORY_MB`, run the pool-budget tests (they show what the
- * default db-f1-micro still holds) and update docs/dev/connection-budget.md.
+ * size and instance count derived from it. Raising the constant is not a
+ * formality: it lowers what the default db-f1-micro holds for every install
+ * on it at its next update (one gateway instance fewer per MB or two on
+ * `adminPool`), so the failure names that consequence and sends the
+ * decision to the maintainer. After it: raise the constant in
+ * `BACKEND_MEMORY_MB`, run the pool-budget tests and update
+ * docs/dev/connection-budget.md.
  *
  * Two shapes are measured, both independent of what earlier test files
  * left in the database:
@@ -218,7 +222,29 @@ async function fireEveryTrigger(tx: Tx, role: string, schemas: readonly string[]
   return tables.reduce((n, t) => n + t.triggers, 0);
 }
 
-/** The assertion, shaped so a failure prints the measurement next to its budget. */
+/**
+ * What raising a constant does, for whoever reads this test's failure. A
+ * constant is not a number to bump until the test passes: each one decides
+ * what every install on the default database tier may run after its next
+ * update.
+ */
+const IF_RAISED: Record<keyof typeof BACKEND_MEMORY_MB, string> = {
+  adminPool:
+    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 33 to 35 MB seven gateway instances instead of eight, at 36 six, at 40 five, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
+  schemaWork:
+    "schemaWork is part of the reserves (migrations and builds): each MB more takes 4 MB from what a db-f1-micro has for the admin's pool and its gateway instances.",
+  small:
+    "small is what every cms_public connection is counted at, the gateways' included: each MB more costs a db-f1-micro about 30 MB, which is three of its gateway instances.",
+  idle: "idle is counted for every LISTEN connection and provider agent: each MB more costs a db-f1-micro about 15 MB.",
+};
+
+/**
+ * The assertion. A measurement over its constant fails with what the
+ * schema grew to, which constant that is, and what raising it costs: the
+ * decision behind it is about the default database tier, and belongs to
+ * the maintainer (docs/dev/connection-budget.md, "What schema growth costs
+ * the default tier").
+ */
 function expectWithin(
   measuredMb: number,
   constant: keyof typeof BACKEND_MEMORY_MB,
@@ -226,13 +252,16 @@ function expectWithin(
 ): void {
   const measured = Number(measuredMb.toFixed(2));
   const budgetMb = BACKEND_MEMORY_MB[constant];
-  expect({ what, measuredMb: measured, constant, budgetMb, within: measured <= budgetMb }).toEqual({
-    what,
-    measuredMb: measured,
-    constant,
-    budgetMb,
-    within: true,
-  });
+  if (measured > budgetMb) {
+    throw new Error(
+      `${what}: a connection now holds ${measured} MB, more than the ${budgetMb} MB the connection budget counts for it (BACKEND_MEMORY_MB.${constant} in packages/shared/src/pool-budget-memory.ts). ` +
+        "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.12 MB. " +
+        `${IF_RAISED[constant]} ` +
+        'So this is a decision about the default database tier for the maintainer, not a constant to raise in passing: docs/dev/connection-budget.md, "What schema growth costs the default tier". ' +
+        "After the decision: raise the constant, run the pool-budget tests (they show what each tier then holds) and update that doc.",
+    );
+  }
+  expect(measured).toBeLessThanOrEqual(budgetMb);
 }
 
 async function dropPluginSchemas(): Promise<void> {

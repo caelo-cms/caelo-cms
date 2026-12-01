@@ -150,6 +150,46 @@ describe("#1772 — the MCP refusal says what the pool looked like", () => {
     expect(text).not.toContain("let fewer of them call");
   });
 
+  it("an instance that is still opening its connections says so, and does not blame the database", async () => {
+    // A cold instance and a burst of first calls: a caller counts as
+    // waiting until its connection is there, so the pool holds nothing yet
+    // and sixteen calls wait. Nothing is slow; the gate fires on the
+    // queue's length alone. "Fewer parallel calls will not help: the
+    // database server … is overloaded" would be the wrong advice here.
+    const cold = pressure({ max: 4, inUse: 0, waiting: 16, oldestWaitMs: 40 });
+    const gate = mcpBackPressureResponse("/api/mcp/tool", cold);
+    expect(gate?.status).toBe(429);
+    const body = (await gate?.json()) as { message: string };
+    expect(body.message).toBe(
+      "Caelo is at capacity right now: this admin instance is still opening its database connections (0 of 4 are open) and 16 calls wait for one, so this call was not run and nothing was changed. Wait 5 s, then send the same call again unchanged. This happens when many calls arrive at once on an instance that just started, and passes by itself. Parallel sessions are fine.",
+    );
+    expect(body.message).not.toContain("did not open in time");
+    expect(body.message).not.toContain("overloaded");
+    // Half open is the same state.
+    expect(
+      mcpBusyMessage(5, {
+        pressure: pressure({ max: 4, inUse: 2, waiting: 16, oldestWaitMs: 300 }),
+        waited: false,
+      }),
+    ).toContain("is still opening its database connections (2 of 4 are open) and 16 calls wait");
+    // Once the queue's head has waited a second, a connection is not
+    // opening in time: that is the database, or this instance's CPU.
+    expect(
+      mcpBusyMessage(5, {
+        pressure: pressure({ max: 4, inUse: 0, waiting: 3, oldestWaitMs: 1_000 }),
+        waited: false,
+      }),
+    ).toContain("a new database connection did not open in time (0 of this admin instance's 4");
+    // A call whose own wait ran out waited the whole deadline, however
+    // young the queue's head is now.
+    expect(
+      mcpBusyMessage(5, {
+        pressure: pressure({ max: 4, inUse: 0, waiting: 1, oldestWaitMs: 0 }),
+        waited: true,
+      }),
+    ).toContain("a new database connection did not open in time");
+  });
+
   it("a call whose own wait ran out is not counted among the others", () => {
     const alone = { pressure: pressure({ max: 4, inUse: 4, waiting: 1 }), waited: true };
     expect(mcpBusyMessage(5, alone)).toContain(
@@ -193,9 +233,14 @@ describe("#1772 — the MCP refusal says what the pool looked like", () => {
   it("the bridge's answer stays inside the 500 characters the bridge reads", async () => {
     // packages/mcp-server/src/http.ts reads at most 500 characters of a
     // 429's body; a longer one would lose its message to a generic text.
-    for (const inUse of [0, 99]) {
+    // Each of the three states, at its longest numbers.
+    for (const [inUse, oldestWaitMs] of [
+      [0, 30_000],
+      [99, 30_000],
+      [0, 10],
+    ] as const) {
       const r = mcpBusyResponse("/api/mcp/tool", 30, {
-        pressure: pressure({ max: 99, inUse, waiting: 999, oldestWaitMs: 30_000 }),
+        pressure: pressure({ max: 99, inUse, waiting: 999, oldestWaitMs }),
         waited: false,
       });
       expect((await r.text()).length).toBeLessThanOrEqual(500);

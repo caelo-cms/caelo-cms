@@ -103,10 +103,20 @@ function waitingCalls(count: number): string {
  *
  * #1772 — it reports the pool as the adapter counted it. It used to say
  * "every database connection of this admin instance is in use" whatever
- * the pool looked like, also for a pool that held nothing and was waiting
- * for the database to accept a connection. The two cases need different
- * advice: fewer parallel calls help a full pool, and do nothing for a
- * database that is slow to accept connections.
+ * the pool looked like. There are three states, and each needs its own
+ * advice:
+ *
+ * - **full**: every connection is in use. Fewer parallel calls help.
+ * - **still opening**: the pool is not full, calls are queued, and none has
+ *   waited long. A caller counts as waiting from the moment it asks until
+ *   its connection is there, so an instance that just started and gets a
+ *   burst of first calls looks like this for a moment: nothing is slow
+ *   yet, the connections are being opened. Only the gate sees this state
+ *   (a call whose own wait ran out has waited the whole deadline).
+ * - **did not open in time**: the pool is not full and a caller has waited
+ *   {@link MCP_SATURATION_WAIT_MS} or more for a new connection. The
+ *   database server or this instance is overloaded; fewer parallel calls
+ *   do nothing for that.
  *
  * The local bridge reads at most 500 characters of the answer
  * (mcp-server http.ts), so the text stays well below that.
@@ -114,13 +124,23 @@ function waitingCalls(count: number): string {
 export function mcpBusyMessage(retryAfterSeconds: number, pool: McpBusyPool): string {
   const { pressure } = pool;
   const others = Math.max(0, pressure.waiting - (pool.waited ? 1 : 0));
-  const full = pressure.inUse >= pressure.max;
-  const state = full
-    ? `all ${pressure.max} database connections of this admin instance are in use${others > 0 ? ` and ${waitingCalls(others)} for one` : ""}`
-    : `a new database connection did not open in time (${pressure.inUse} of this admin instance's ${pressure.max} are in use${others > 0 ? `, ${waitingCalls(others)} for one` : ""})`;
-  const ifItPersists = full
-    ? "Parallel sessions are fine; if this keeps happening, let fewer of them call at the same moment."
-    : "If this keeps happening, fewer parallel calls will not help: the database server or this admin instance is overloaded, which the site's Owner can check.";
+  const queued = others > 0 ? waitingCalls(others) : "";
+  const ofMax = `${pressure.inUse} of this admin instance's ${pressure.max}`;
+  let state: string;
+  let ifItPersists: string;
+  if (pressure.inUse >= pressure.max) {
+    state = `all ${pressure.max} database connections of this admin instance are in use${queued ? ` and ${queued} for one` : ""}`;
+    ifItPersists =
+      "Parallel sessions are fine; if this keeps happening, let fewer of them call at the same moment.";
+  } else if (!pool.waited && pressure.oldestWaitMs < MCP_SATURATION_WAIT_MS) {
+    state = `this admin instance is still opening its database connections (${pressure.inUse} of ${pressure.max} are open) and ${queued || "calls wait"} for one`;
+    ifItPersists =
+      "This happens when many calls arrive at once on an instance that just started, and passes by itself. Parallel sessions are fine.";
+  } else {
+    state = `a new database connection did not open in time (${ofMax} are in use${queued ? `, ${queued} for one` : ""})`;
+    ifItPersists =
+      "If this keeps happening, fewer parallel calls will not help: the database server or this admin instance is overloaded, which the site's Owner can check.";
+  }
   return (
     `Caelo is at capacity right now: ${state}, so this call was not run and nothing was changed. ` +
     `Wait ${retryAfterSeconds} s, then send the same call again unchanged. ` +

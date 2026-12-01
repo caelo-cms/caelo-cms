@@ -32,6 +32,7 @@ import {
   LONG_TRANSACTION_ALLOWLIST,
   NestedPoolCheckoutError,
   OperationRegistry,
+  PoolAcquireTimeoutError,
 } from "../index.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -734,22 +735,49 @@ describe("#1772 — the in-use count and the driver agree after trouble", () => 
       await Bun.sleep(holdMs + 500);
       holdMs = 0;
       // A whole pool's worth of transactions at the same time: every slot
-      // must be there to take, within the same 300 ms deadline.
-      const pids = await Promise.all(
-        [1, 2].map((n) =>
-          adapter.withAdminTransaction(
-            ctx,
-            async (tx) => {
-              const rows = (await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as unknown as {
-                pid: number;
-              }[];
-              await Bun.sleep(150);
-              return rows[0]?.pid;
-            },
-            { holder: `pool_guard.late_${n}` },
+      // must be there to take. Tested as a condition, not against the
+      // clock: this adapter's deadline is 300 ms, which a busy machine can
+      // miss while a connection opens, so a try that runs out is repeated.
+      // A slot the driver had kept would make every try run out, until the
+      // limit below fails the test.
+      const together = () =>
+        Promise.allSettled(
+          [1, 2].map((n) =>
+            adapter.withAdminTransaction(
+              ctx,
+              async (tx) => {
+                const rows = (await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as unknown as {
+                  pid: number;
+                }[];
+                // Held until the other one has its connection too, or its
+                // wait has run out (then this try is repeated).
+                const giveUp = Date.now() + 1_000;
+                while (adapter.poolPressure("admin").inUse < 2 && Date.now() < giveUp) {
+                  await Bun.sleep(5);
+                }
+                return rows[0]?.pid;
+              },
+              { holder: `pool_guard.late_${n}` },
+            ),
           ),
-        ),
-      );
+        );
+      const limit = Date.now() + 20_000;
+      let pids: (number | undefined)[] = [];
+      while (pids.length === 0) {
+        const settled = await together();
+        if (settled.every((r) => r.status === "fulfilled")) {
+          pids = settled.map((r) => (r.status === "fulfilled" ? r.value : undefined));
+          break;
+        }
+        for (const r of settled) {
+          if (r.status === "rejected" && !(r.reason instanceof PoolAcquireTimeoutError)) {
+            throw r.reason;
+          }
+        }
+        if (Date.now() > limit) {
+          throw new Error("two transactions never held the pool's two connections together");
+        }
+      }
       expect(new Set(pids).size).toBe(2);
     } finally {
       slow.stop(true);
@@ -785,13 +813,22 @@ describe("#1772 — the health probe on a busy pool of the minimum size", () => 
           );
         }
       });
-      while (small.poolPressure("admin").waiting < 3) await Bun.sleep(10);
+      /** Every connection held and callers waiting: the pool the probe must get through. */
+      const busy = async () => {
+        for (;;) {
+          const pressure = small.poolPressure("admin");
+          if (pressure.inUse === 4 && pressure.waiting >= 1) return;
+          await Bun.sleep(5);
+        }
+      };
       const waits: number[] = [];
       for (let probe = 0; probe < 5; probe++) {
+        // Wait for the state, then probe it: what the pool looks like the
+        // moment the probe returns depends on scheduling, and is not asserted.
+        await busy();
         const started = performance.now();
         await small.ping(5_000);
         waits.push(performance.now() - started);
-        expect(small.poolPressure("admin").inUse).toBe(4);
       }
       // One round of the queue ahead of it, not the deadline.
       expect(Math.max(...waits)).toBeLessThan(2_500);
