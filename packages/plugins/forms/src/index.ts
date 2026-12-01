@@ -326,7 +326,7 @@ async function saveForms(ctx: PluginContextTier1, args: unknown) {
 
 export default definePlugin<PluginContextTier1>({
   slug: SLUG,
-  version: "2.0.0",
+  version: "2.1.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin",

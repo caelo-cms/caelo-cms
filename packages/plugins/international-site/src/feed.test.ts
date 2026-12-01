@@ -356,7 +356,7 @@ describe("the content-feed handler on a language group", () => {
 });
 
 describe("the content-feed handler's last call", () => {
-  const mark = (args: ContentFeedArgs) => runStateOf(args.run).mark;
+  const mark = (args: ContentFeedArgs) => runStateOf(args.run).mark();
 
   it("records what the pages were judged by, and drops the notes of pages that left", () => {
     const answer = judgeStagedPages(call([], { final: true, removed: [PRICES_DE] }));

@@ -59,6 +59,9 @@ const SYS: ExecutionContext = {
 const SLUG = "t1843g-groups";
 const SCHEMA = "plugin_t1843g_groups";
 
+/** The `terms` table's own allowance as a run input. */
+const TERMS_ALLOWANCE = 8 * 1024 * 1024;
+
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 const feedCalls: ContentFeedArgs[] = [];
@@ -77,8 +80,10 @@ const groupsPlugin = definePlugin<PluginContextTier1>({
   schema: {},
   adminSchema: {
     members: { page_id: "uuid", family: "string", created_at: "timestamp" },
+    // A table that grows with what editors enter, read whole once per run.
+    terms: { word: "string", note: "text", created_at: "timestamp" },
   },
-  indexes: { adminSchema: { members: [["page_id"], ["family"]] } },
+  indexes: { adminSchema: { members: [["page_id"], ["family"]], terms: [["word"]] } },
   requestedCapabilities: ["page_output", "cms_admin_schema"],
   contentFeed: {
     operation: "feed",
@@ -91,6 +96,7 @@ const groupsPlugin = definePlugin<PluginContextTier1>({
         ownRows: [{ table: "members", key: "page_id", group: "family", linked: true }],
       },
     ],
+    runInputs: { ownTables: [{ table: "terms", maxBytes: TERMS_ALLOWANCE }] },
   },
   operations: {
     feed: async (_ctx, args) => {
@@ -491,5 +497,83 @@ describe("a family across the chunks of an interrupted pass (#1843 wave 4)", () 
     // Its row still names the page that left; the page itself was not given.
     expect(found.p120).toBe("Family: (not given), p120-renamed.");
     expect(found.p055).toBeUndefined();
+  });
+});
+
+describe("a run-input table with its own allowance (#1843 wave 4)", () => {
+  /** `count` rows of the plugin's `terms` table, in bulk. */
+  async function terms(count: number): Promise<void> {
+    await sqlSystem(async (tx) => {
+      const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
+        id: string;
+      }[];
+      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin?.id}', true)`);
+      await tx.unsafe(`DELETE FROM ${SCHEMA}.terms`);
+      await tx.unsafe(
+        `INSERT INTO ${SCHEMA}.terms (word, note)
+         SELECT 'term-' || i, 'the note of term ' || i || ', a line of context as a glossary carries it'
+         FROM generate_series(1, ${count}) i`,
+      );
+    });
+  }
+
+  it("a table of 20,000 rows reaches every call whole, read once per run, and the pages still travel together", async () => {
+    await seed(["a1", "b1", "solo", "a2", "b2", "b3"], {
+      a1: "a",
+      a2: "a",
+      b1: "b",
+      b2: "b",
+      b3: "b",
+    });
+    await terms(20_000);
+    feedCalls.length = 0;
+    storageReads = [];
+    const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+    expect(slice.failed).toEqual({});
+    expect(slice.finished).toEqual([SLUG]);
+    const withPages = feedCalls.filter((c) => c.pages.length > 0);
+    // About 2.5 MB of rows: ten times the limit the run's inputs share.
+    const bytes = Buffer.byteLength(JSON.stringify(withPages[0]?.run.ownTables.terms ?? []));
+    expect(bytes).toBeGreaterThan(2 * 1024 * 1024);
+    for (const call of feedCalls) expect(call.run.ownTables.terms).toHaveLength(20_000);
+    // Handed over by reference in this process: the call keeps its pages.
+    expect(withPages).toHaveLength(1);
+    expect(withPages[0]?.pages).toHaveLength(6);
+    // One read of the table for the whole run, whatever the number of calls.
+    expect(storageReads.filter((r) => r === "plugin_storage.read_all terms")).toHaveLength(1);
+  });
+
+  it("a table past its allowance fails the run with the next step", async () => {
+    await seed(["a1", "a2"], { a1: "a", a2: "a" });
+    // 64 KB of note per row: 200 rows pass the 8 MB the plugin declares.
+    await sqlSystem(async (tx) => {
+      const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
+        id: string;
+      }[];
+      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin?.id}', true)`);
+      await tx.unsafe(`DELETE FROM ${SCHEMA}.terms`);
+      await tx.unsafe(
+        `INSERT INTO ${SCHEMA}.terms (word, note)
+         SELECT 'big-' || i, repeat('x', 65536) FROM generate_series(1, 200) i`,
+      );
+    });
+    const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+    expect(slice.failed[SLUG]).toContain('its run input table "terms" takes');
+    expect(slice.failed[SLUG]).toContain("a release that declares a larger allowance");
+    await terms(0);
+  });
+
+  it("the manifest takes a table by name or with an allowance of at most 32 MB", () => {
+    const feed = (ownTables: unknown) => ({
+      operation: "feed",
+      subscriptions: [{ name: "pages", feed: "stage", items: "pages" }],
+      runInputs: { ownTables },
+    });
+    expect(contentFeedManifest.safeParse(feed(["a", { table: "b", maxBytes: 4096 }])).success).toBe(
+      true,
+    );
+    expect(
+      contentFeedManifest.safeParse(feed([{ table: "b", maxBytes: 64 * 1024 * 1024 }])).success,
+    ).toBe(false);
   });
 });

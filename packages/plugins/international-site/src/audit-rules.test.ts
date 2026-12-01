@@ -667,6 +667,48 @@ describe("content in the right language", () => {
     expect(rules).toContainEqual(["glossary-violation", PRICES_EN]);
     expect(rules).toContainEqual(["locale-format", PRICES_EN]);
   });
+
+  it("#1843: finds the same terms in a glossary of 20,000 as trying every term would, in the glossary's order", () => {
+    const entry = (n: number, term: string, translation: string) => ({
+      id: `g${String(n).padStart(6, "0")}`,
+      term,
+      locale_code: "en",
+      translation,
+      context: null,
+    });
+    const glossary = [
+      // Terms no page uses, around the ones the page breaks.
+      ...Array.from({ length: 10_000 }, (_, i) => entry(i, `filler ${i}`, `Füller ${i}`)),
+      entry(10_000, "Checkout", "Basket"),
+      entry(10_001, "unique selling point", "USP"),
+      entry(10_002, ".NET", "dotnet"),
+      entry(10_003, "STRASSE", "street"),
+      // Used as the glossary says, part of a longer word, or the page's own word translated.
+      entry(10_004, "price", "price tag"),
+      entry(10_005, "check", "tick"),
+      entry(10_006, "Kasse", "till"),
+      ...Array.from({ length: 10_000 }, (_, i) => entry(20_000 + i, `more ${i}`, `mehr ${i}`)),
+    ];
+    const texts = [
+      t("Go to checkout"),
+      t("Our Unique Selling Point: built on .NET"),
+      t("Hauptstrasse 5 and Strasse 7, with a price tag"),
+      t("Kasse or till"),
+    ];
+    const model = new BuildModel(state({ glossary }));
+    const started = performance.now();
+    const found = pageFindings(model, [
+      facts(PRICES_DE, "/preise", "de"),
+      facts(PRICES_EN, "/en/pricing", "en", { texts }),
+    ]).filter((f) => f.rule === "glossary-violation");
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(found).toHaveLength(1);
+    // "check" is no word of the page, "price" comes with its translation,
+    // "Kasse" too; the others in the order of the glossary.
+    expect(found[0]?.message).toBe(
+      'Glossary not followed: the English version uses "Checkout" where the glossary says "Basket", "unique selling point" where the glossary says "USP", ".NET" where the glossary says "dotnet", "STRASSE" where the glossary says "street".',
+    );
+  });
 });
 
 describe("site rules and fact batches", () => {

@@ -25,6 +25,7 @@ import {
   FEED_RUN_INPUT_BYTES,
   type PageOutputFacts,
   type PluginConfigReader,
+  runInputTables,
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import { hostAdminQueryFor } from "../capabilities.js";
@@ -409,14 +410,53 @@ export async function readRunInputs(
       throw new Error(
         `plugin "${sub.plugin.slug}" reads its own tables as run inputs, but its private storage grant (cms_admin_schema) is missing`,
       );
-    for (const table of declared.ownTables ?? [])
+    for (const { table } of runInputTables(sub.plugin.definition.contentFeed))
       ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
   }
   const run = { lists, listsByRole, ownTables };
-  const bytes = Buffer.byteLength(JSON.stringify(run));
-  if (bytes > FEED_RUN_INPUT_BYTES)
+  // A table with its own allowance is measured against it; everything
+  // else shares the run's limit.
+  const allowed = runInputTables(sub.plugin.definition.contentFeed).filter(
+    (t) => t.maxBytes !== null,
+  );
+  let own = 0;
+  for (const { table, maxBytes } of allowed) {
+    const size = Buffer.byteLength(JSON.stringify(ownTables[table] ?? []));
+    own += size;
+    if (size > (maxBytes as number))
+      throw new Error(
+        `plugin "${sub.plugin.slug}": its run input table "${table}" takes ${size} bytes, more than the ${maxBytes} it declares (contentFeed.runInputs.ownTables[].maxBytes) — a release that declares a larger allowance, approved by the Owner, reads it again`,
+      );
+  }
+  const shared = Buffer.byteLength(JSON.stringify(run)) - own;
+  if (shared > FEED_RUN_INPUT_BYTES)
     throw new Error(
-      `plugin "${sub.plugin.slug}": its run inputs take ${bytes} bytes, more than the ${FEED_RUN_INPUT_BYTES} that travel with every call — key the rows to pages (contentFeed ownRows) instead of reading whole tables`,
+      `plugin "${sub.plugin.slug}": its run inputs take ${shared} bytes, more than the ${FEED_RUN_INPUT_BYTES} that travel with every call — key the rows to pages (contentFeed ownRows), or give a table that grows with what editors enter its own allowance (runInputs.ownTables: [{ table, maxBytes }])`,
+    );
+  // A runtime-installed plugin's call crosses the sandbox's line with its
+  // run inputs in it: they must leave room for the pages.
+  if (sub.plugin.provenance === "runtime-authored" && own + shared > RUN_INPUT_WIRE_BYTES)
+    throw new Error(
+      `plugin "${sub.plugin.slug}": its run inputs take ${own + shared} bytes, and at most ${RUN_INPUT_WIRE_BYTES} travel with a call across the sandbox — read the large table in the handler instead (ctx.adminQuery.readAll, which pages on the wire)`,
     );
   return run;
+}
+
+/** What a sandboxed call's run inputs may take: half of a feed call, the rest is its pages. */
+export const RUN_INPUT_WIRE_BYTES = 384 * 1024;
+
+/**
+ * The bytes of a run's inputs that count against a call's size: all of
+ * them for a runtime-installed plugin (its call crosses the sandbox's
+ * line), and for a plugin running in this process only the inputs under
+ * the shared limit (a table with its own allowance is handed over by
+ * reference, not copied per call).
+ */
+export function runInputCallBytes(sub: PageSubscriber, run: ContentFeedRunInputs): number {
+  const all = Buffer.byteLength(JSON.stringify(run));
+  if (sub.plugin.provenance === "runtime-authored") return all;
+  let own = 0;
+  for (const { table, maxBytes } of runInputTables(sub.plugin.definition.contentFeed))
+    if (maxBytes !== null) own += Buffer.byteLength(JSON.stringify(run.ownTables[table] ?? []));
+  return all - own;
 }

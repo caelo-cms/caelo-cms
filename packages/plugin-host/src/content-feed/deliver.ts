@@ -49,6 +49,7 @@ import {
   readOwnRowsByValues,
   readOwnRowsWithGroups,
   readSettings,
+  runInputCallBytes,
 } from "./reader.js";
 import {
   feedHash,
@@ -194,10 +195,12 @@ export async function callHandler(
  */
 export function feedBatches(
   pages: readonly ContentFeedPage[],
-  run: ContentFeedRunInputs,
+  run: ContentFeedRunInputs | number,
   together: ReadonlyMap<string, string> = new Map(),
 ): ContentFeedPage[][] {
-  const room = Math.max(64 * 1024, FEED_CALL_BYTES - Buffer.byteLength(JSON.stringify(run)));
+  // The run inputs' bytes that travel with the call (`runInputCallBytes`).
+  const runBytes = typeof run === "number" ? run : Buffer.byteLength(JSON.stringify(run));
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
   // Units in the order of their first page: a group, or a page alone.
   const units = new Map<string, { pages: ContentFeedPage[]; bytes: number }>();
   for (const p of pages) {
@@ -510,7 +513,7 @@ export async function deliverChunk(input: {
       const pages = toCall.map((p) =>
         feedPage(t, p, settings.get(p.pageId), own.rows.get(p.pageId) ?? {}),
       );
-      for (const batch of feedBatches(pages, t.run, own.together)) {
+      for (const batch of feedBatches(pages, runInputCallBytes(t.sub, t.run), own.together)) {
         calls++;
         if (
           !(await settle(

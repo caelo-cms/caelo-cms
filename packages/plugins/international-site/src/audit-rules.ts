@@ -149,6 +149,11 @@ export class BuildModel<S extends BuildState = AuditState> {
   readonly languageNameCache = new Map<string, ReadonlySet<string>>();
   /** {@link neutralIn} per locale code, computed once per model. */
   readonly neutralCache = new Map<string, RegExp | null>();
+  /** The glossary check's index per locale code, computed once per model. */
+  readonly glossaryCache = new Map<
+    string,
+    ReadonlyMap<string, readonly { readonly at: number; readonly entry: GlossaryRow }[]>
+  >();
 
   constructor(readonly state: S) {
     this.pathOf = new Map();
@@ -1101,19 +1106,55 @@ function contentLanguage(
   return out;
 }
 
+/** A word as the glossary index keys it: equal for every pair a case-insensitive match equates. */
+const foldWord = (word: string): string => word.toUpperCase().toLowerCase();
+
+const WORD = /[\p{L}\p{N}]+/gu;
+
+/**
+ * The glossary entries of `locale` a page could break, by the first word
+ * of their term, in the glossary's order. A term can only stand in a text
+ * that holds its first word as a word of its own, so a page asks about the
+ * entries of its own words instead of trying every entry (a glossary of
+ * 20,000 terms took 20,000 patterns per page).
+ */
+function glossaryIndex(
+  model: BuildModel<PageRuleState>,
+  locale: string,
+): ReadonlyMap<string, readonly { readonly at: number; readonly entry: GlossaryRow }[]> {
+  const cached = model.glossaryCache.get(locale);
+  if (cached) return cached;
+  const index = new Map<string, { at: number; entry: GlossaryRow }[]>();
+  for (const [at, entry] of model.state.glossary.entries()) {
+    if (entry.locale_code !== locale) continue;
+    const term = entry.term.trim();
+    const translation = entry.translation.trim();
+    if (term === "" || term.toLowerCase() === translation.toLowerCase()) continue;
+    // A term without a word in it (a symbol) is asked about on every page.
+    const key = foldWord(term.match(WORD)?.[0] ?? "");
+    index.set(key, [...(index.get(key) ?? []), { at, entry }]);
+  }
+  model.glossaryCache.set(locale, index);
+  return index;
+}
+
 function glossary(model: BuildModel<PageRuleState>, f: PluginAuditPageFacts): PluginAuditFinding[] {
   const locale = model.localeOf(f.pageId);
   if (locale === model.defaultLocale.code) return [];
+  const index = glossaryIndex(model, locale);
+  if (index.size === 0) return [];
   const text = languageTexts(f)
     .map((t) => t.text)
     .join(" \n ");
-  const hits = model.state.glossary.filter((g) => {
-    if (g.locale_code !== locale) return false;
-    const term = g.term.trim();
-    const translation = g.translation.trim();
-    if (term === "" || term.toLowerCase() === translation.toLowerCase()) return false;
-    return containsWord(text, term) && !containsWord(text, translation);
-  });
+  const candidates = new Map<number, GlossaryRow>();
+  for (const { at, entry } of index.get("") ?? []) candidates.set(at, entry);
+  for (const word of new Set((text.match(WORD) ?? []).map(foldWord))) {
+    for (const { at, entry } of index.get(word) ?? []) candidates.set(at, entry);
+  }
+  const hits = [...candidates]
+    .sort(([a], [b]) => a - b)
+    .map(([, g]) => g)
+    .filter((g) => containsWord(text, g.term.trim()) && !containsWord(text, g.translation.trim()));
   if (hits.length === 0) return [];
   return [
     {

@@ -74,7 +74,7 @@ import {
   translateChrome,
 } from "./chrome-ops.js";
 import { languageToolbarState } from "./editor-toolbar.js";
-import { judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
+import { GLOSSARY_RUN_BYTES, judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
 import { hreflangSet } from "./hreflang.js";
 import { chromeLinkLocations } from "./link-locations.js";
 import { reconcileListTranslations, reconcileScopeOf } from "./list-reconcile.js";
@@ -3221,7 +3221,17 @@ export default definePlugin<PluginContextTier1>({
         ],
       },
     ],
-    runInputs: { ownTables: ["locales", "glossary", "neutral_terms", "settings"] },
+    // The glossary grows with what editors enter (a large site keeps tens
+    // of thousands of terms): it has its own allowance, outside the limit
+    // the small tables share.
+    runInputs: {
+      ownTables: [
+        "locales",
+        "neutral_terms",
+        "settings",
+        { table: "glossary", maxBytes: GLOSSARY_RUN_BYTES },
+      ],
+    },
   },
   siteAuditOperation: "site_audit",
   writeHintsOperation: "write_hints",

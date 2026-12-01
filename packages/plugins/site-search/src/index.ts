@@ -237,7 +237,7 @@ const AUDIT_INDEX_WAIT_MS = 45_000;
 
 export default definePlugin({
   slug: "site-search",
-  version: "1.0.0",
+  version: "1.1.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin",

@@ -86,6 +86,7 @@ import {
   type PluginFeed,
   type RenderOwnRowsManifest,
   renderOwnRowsManifest,
+  runInputTables,
 } from "./content-feed.js";
 import {
   checkEditorToolbar,
@@ -1837,7 +1838,7 @@ export const pluginManifest = z
           );
       }
     }
-    for (const t of m.contentFeed?.runInputs?.ownTables ?? []) {
+    for (const { table: t } of runInputTables(m.contentFeed)) {
       if (!m.adminSchema?.[t])
         issueAt(
           ["contentFeed", "runInputs", "ownTables"],

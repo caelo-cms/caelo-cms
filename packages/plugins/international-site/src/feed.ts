@@ -62,6 +62,12 @@ export const FEED_INPUTS_KEY = "feed_inputs_mark";
 /** `settings` key: per language, plugin texts a translation keeps as they are (./site-audit.ts). */
 export const KEPT_TEXTS_KEY = "kept_plugin_texts";
 
+/**
+ * The glossary's allowance as a run input: 16 MB, about 80,000 terms with
+ * a line of context each (a row takes about 200 bytes).
+ */
+export const GLOSSARY_RUN_BYTES = 16 * 1024 * 1024;
+
 /** Most links into another language kept per page (a page's facts carry at most 2,000 links). */
 const MAX_LINKS = 200;
 
@@ -117,7 +123,8 @@ interface RunState {
   readonly neutralTerms: NeutralTermRow[];
   readonly sameOnPurpose: Map<string, Set<string>>;
   readonly storedMark: string | undefined;
-  readonly mark: string;
+  /** The digest of what every page is judged by (computed when asked: the last call). */
+  readonly mark: () => string;
 }
 
 /** Reads the run inputs (`runInputs.ownTables`) of a call. */
@@ -140,16 +147,17 @@ export function runStateOf(run: ContentFeedArgs["run"]): RunState {
   }
   const stored = settings.get(FEED_INPUTS_KEY) as { mark?: unknown } | undefined;
   // What every page is judged by: a change of any of it asks for a pass.
-  const mark = digest(
-    stable({
-      locales: [...locales.values()]
-        .map((l) => [l.code, l.display_name, l.is_default])
-        .sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1)),
-      glossary: glossary.map((g) => [g.locale_code, g.term, g.translation]).sort(),
-      neutral: neutralTerms.map((n) => [n.locale_code, n.term]).sort(),
-      kept: [...sameOnPurpose].map(([code, texts]) => [code, [...texts].sort()]).sort(),
-    }),
-  );
+  const mark = () =>
+    digest(
+      stable({
+        locales: [...locales.values()]
+          .map((l) => [l.code, l.display_name, l.is_default])
+          .sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1)),
+        glossary: glossary.map((g) => [g.locale_code, g.term, g.translation]).sort(),
+        neutral: neutralTerms.map((n) => [n.locale_code, n.term]).sort(),
+        kept: [...sameOnPurpose].map(([code, texts]) => [code, [...texts].sort()]).sort(),
+      }),
+    );
   return {
     locales,
     glossary,
@@ -302,8 +310,9 @@ export function judgeStagedPages(args: ContentFeedArgs): ContentFeedAnswer {
 
   if (args.final) {
     for (const pageId of args.removed) remove.push({ page_id: pageId });
-    if (run.storedMark !== run.mark) {
-      settingsUpsert.push({ key: { key: FEED_INPUTS_KEY }, values: { value: { mark: run.mark } } });
+    const mark = run.mark();
+    if (run.storedMark !== mark) {
+      settingsUpsert.push({ key: { key: FEED_INPUTS_KEY }, values: { value: { mark } } });
       // A Stage after the glossary, the neutral terms or the languages
       // changed: every page's findings depend on them. A pass (and the
       // first run) delivers every page anyway.

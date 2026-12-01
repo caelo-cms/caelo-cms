@@ -62,6 +62,8 @@ export const FEED_NEEDS_PAGES_MAX = 200;
 export const FEED_NEEDS_KEYS_MAX = 1000;
 /** What a run's inputs (`args.run`) may take, serialized: they travel with every call. */
 export const FEED_RUN_INPUT_BYTES = 256 * 1024;
+/** The most one run-input table may declare for itself (`runInputs.ownTables[].maxBytes`). */
+export const FEED_RUN_TABLE_BYTES_MAX = 32 * 1024 * 1024;
 /**
  * Findings one page may carry in one plugin's answers. Past it the call
  * fails: group repeats into one finding (one per rule and page), as the
@@ -154,7 +156,32 @@ export const contentFeedManifest = z
           .array(z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/))
           .max(4)
           .optional(),
-        ownTables: z.array(ident).max(8).optional(),
+        /**
+         * `adminSchema` tables read whole, once per run. A table named by
+         * itself shares {@link FEED_RUN_INPUT_BYTES} with the run's other
+         * inputs. A table that grows with what editors enter (a glossary)
+         * declares its own allowance instead (`{ table, maxBytes }`, up to
+         * {@link FEED_RUN_TABLE_BYTES_MAX}): it is then outside the shared
+         * limit, and the Owner sees the allowance with the release. A
+         * runtime-installed plugin's call crosses the sandbox's line, so its
+         * allowances together stay under what one call carries; a larger
+         * table it reads in its handler (`ctx.adminQuery.readAll`, which
+         * pages on the wire).
+         */
+        ownTables: z
+          .array(
+            z.union([
+              ident,
+              z
+                .object({
+                  table: ident,
+                  maxBytes: z.number().int().min(1024).max(FEED_RUN_TABLE_BYTES_MAX),
+                })
+                .strict(),
+            ]),
+          )
+          .max(8)
+          .optional(),
       })
       .strict()
       .optional(),
@@ -225,6 +252,15 @@ export const contentFeedManifest = z
   });
 
 export type ContentFeedManifest = z.infer<typeof contentFeedManifest>;
+
+/** A run-input table's name and its own byte allowance (null: it shares the run's limit). */
+export function runInputTables(
+  feed: Pick<ContentFeedManifest, "runInputs"> | undefined,
+): { readonly table: string; readonly maxBytes: number | null }[] {
+  return (feed?.runInputs?.ownTables ?? []).map((t) =>
+    typeof t === "string" ? { table: t, maxBytes: null } : { table: t.table, maxBytes: t.maxBytes },
+  );
+}
 export type ContentFeedSubscription = ContentFeedManifest["subscriptions"][number];
 
 /** A row of the plugin's own storage, as `ctx.adminQuery.list` returns it. */
