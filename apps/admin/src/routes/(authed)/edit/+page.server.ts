@@ -6,7 +6,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { groupAgentChats } from "#lib/agent-chat-groups.js";
-import type { ChatMessage, ChatSession } from "#lib/components/chat/types.js";
+import type { ChatMessage, ChatSession, ChatSuggestion } from "#lib/components/chat/types.js";
 import {
   DEFAULT_LAYOUT,
   type OverlayLayout,
@@ -30,7 +30,7 @@ import {
 } from "#lib/server/link-notice.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { loadEditorToolbar } from "#lib/server/plugin-toolbar.js";
-import { pluginWorkflowSuggestions } from "#lib/server/plugin-workflows.js";
+import { offeredPluginWorkflows } from "#lib/server/plugin-workflows.js";
 import { publishChangedPages } from "#lib/server/publish-changed-pages.js";
 import { publishLiveFailure } from "#lib/server/publish-live-failure.js";
 import { getQueryContext } from "#lib/server/query.js";
@@ -61,16 +61,19 @@ const FIRST_RUN_WELCOME = [
  * first user turn. Clicking SENDS the message — the entry-point
  * choice costs one click, not a typed paragraph (CLAUDE.md §1A).
  */
-const FIRST_RUN_SUGGESTIONS = [
+const FIRST_RUN_SUGGESTIONS: ChatSuggestion[] = [
   {
+    kind: "start",
     label: "I already have a website",
     message: "I have an existing website that I'd like to migrate to Caelo.",
   },
   {
+    kind: "start",
     label: "Start from scratch",
     message: "I'm starting from scratch — let's design a brand-new site.",
   },
   {
+    kind: "start",
     label: "I already have a design",
     message: "I already have a design (mockup or HTML) that the site should be built on.",
   },
@@ -401,8 +404,8 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
   // survives reloads, and lands in the AI's own transcript context.
   // The `messages.length === 0` guard makes the seed idempotent per
   // chat; once identity or pages exist the branch never fires again.
-  let firstRunSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
-  let pluginSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
+  let firstRunSuggestions: ChatSuggestion[] = [];
+  let pluginSuggestions: ChatSuggestion[] = [];
   // #1460 — no AI key, no chat: a welcome that asks the operator to type
   // into it would be a dead end, and its chips would have nowhere to go.
   const modeResult = await execute(registry, adapter, locals.ctx, "ai_providers.get_mode", {});
@@ -417,13 +420,32 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
           skills: { slug: string; displayName: string; activatedAt: string | null }[];
         }
       ).skills;
-      const slugs = new Set(
+      const pluginOf = new Map(
         loadedPlugins
           .all()
-          .flatMap((plugin) => (plugin.definition.skills ?? []).map((skill) => skill.slug)),
+          .flatMap((plugin) =>
+            (plugin.definition.skills ?? []).map((skill) => [skill.slug, plugin.slug] as const),
+          ),
       );
-      pluginSuggestions = pluginWorkflowSuggestions(skills, slugs);
-      firstRunSuggestions = pluginSuggestions;
+      // Only a new plugin's workflows are offered, and only until a chat
+      // used the plugin (plugin-workflows.ts).
+      try {
+        pluginSuggestions = await timing.time("suggestions-used", () =>
+          offeredPluginWorkflows(skills, pluginOf, new Date(), async (asked, since) => {
+            const r = await execute(registry, adapter, locals.ctx, "skills.loaded_in_chats", {
+              slugs: asked,
+              since,
+            });
+            if (!r.ok) throw new Error(opErrorMessage(r.error, "skills.loaded_in_chats failed"));
+            return (r.value as { loaded: string[] }).loaded;
+          }),
+        );
+        firstRunSuggestions = pluginSuggestions;
+      } catch (e) {
+        // Without the answer every new workflow would read as unused; the
+        // chat opens without chips instead, and the log says why.
+        console.error("[edit] workflow usage read failed", { error: (e as Error).message });
+      }
     }
   }
   // No page in the chat's view at all: neither the lookup, the root nor

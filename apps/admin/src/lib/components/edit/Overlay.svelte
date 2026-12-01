@@ -22,7 +22,12 @@
     Minimize2,
   } from "lucide-svelte";
   import { onDestroy, onMount, tick } from "svelte";
-  import type { ChatMessage, ChatModule, ChatSession } from "#lib/components/chat/types.js";
+  import type {
+    ChatMessage,
+    ChatModule,
+    ChatSession,
+    ChatSuggestion,
+  } from "#lib/components/chat/types.js";
   import ChatPanel from "#lib/components/chat/ChatPanel.svelte";
   import MediaPicker from "#lib/components/MediaPicker.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -69,7 +74,7 @@
     previewSelection?: PluginPreviewSelection | null;
     onClearPreviewSelection?: () => void;
     /** Onboarding quick replies forwarded to ChatPanel. */
-    firstRunSuggestions?: { label: string; message: string }[];
+    firstRunSuggestions?: ChatSuggestion[];
     session: ChatSession;
     initialMessages: ChatMessage[];
     /** #1216 — passed to ChatPanel: older transcript pages exist. */

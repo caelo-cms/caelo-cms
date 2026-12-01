@@ -19,6 +19,12 @@ const STAGING_RUN_SPECS = [
   "**/quality-page-checks.browser.ts",
 ];
 
+/** Specs that assert which plugin workflow chips a new chat shows (the `workflow-chips` project). */
+const WORKFLOW_CHIP_SPECS = [
+  "**/live-edit-workflow-chips.browser.ts",
+  "**/plugin-author-preview.browser.ts",
+];
+
 export default defineConfig({
   testDir: "./e2e",
   // Custom glob — file ends with `.browser.ts` so Bun's default test runner
@@ -47,6 +53,7 @@ export default defineConfig({
         "**/site-search-visitor.browser.ts",
         "**/site-assistant-visitor.browser.ts",
         "**/forms-visitor.browser.ts",
+        ...WORKFLOW_CHIP_SPECS,
       ],
     },
     // #1729 — these specs each write a staging build (a `deploy_runs` row)
@@ -83,12 +90,23 @@ export default defineConfig({
       testMatch: "**/forms-visitor.browser.ts",
       dependencies: ["site-assistant-visitor"],
     },
+    // A new chat offers the workflow chips of the plugins activated most
+    // recently, three at most. A spec that asserts a chip of the plugin it
+    // just activated lost it whenever a parallel spec activated a plugin
+    // with more skills in between, and the long-active case backdates every
+    // plugin skill: these run alone, after every spec that activates one.
+    {
+      name: "workflow-chips",
+      testMatch: WORKFLOW_CHIP_SPECS,
+      dependencies: ["forms-visitor"],
+      workers: 1,
+    },
     // #1460 — takes the AI providers away from the whole install, so it
     // runs alone, after everything else.
     {
       name: "no-ai-key",
       testMatch: "**/no-ai-key.browser.ts",
-      dependencies: ["forms-visitor"],
+      dependencies: ["workflow-chips"],
       fullyParallel: false,
     },
   ],
