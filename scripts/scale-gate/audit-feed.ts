@@ -11,6 +11,8 @@
  * the database's statements and execution time (`pg_stat_statements`,
  * admin_role's):
  *
+ * Per step also the core operations each plugin called through the broker.
+ *
  * 1. `catch-up` — the first Stage fills the staged page store through the
  *    generator's own collector (the fixture's pages rendered by
  *    ./staged-site.ts), then the subscribers' full passes deliver every
@@ -62,6 +64,10 @@ import { runInProcessAttempt } from "../../packages/admin-core/src/reporting-job
 import type { JobReporter } from "../../packages/admin-core/src/reporting-jobs/job-reporter.ts";
 import { startReportingJob } from "../../packages/admin-core/src/reporting-jobs/launcher.ts";
 import type { JobOrder } from "../../packages/admin-core/src/reporting-jobs/protocol.ts";
+import {
+  pluginRuntimeStats,
+  resetPluginRuntimeStats,
+} from "../../packages/plugin-host/src/plugin-runtime-stats.ts";
 import { SHIPPED_PLUGINS } from "./plugins.ts";
 import { readPages, renderSite, SITE } from "./staged-site.ts";
 
@@ -97,6 +103,10 @@ async function main(): Promise<void> {
   });
   const registry = new OperationRegistry();
   registerAdminOps(registry);
+  const generatorAdapter = new DatabaseAdapter({
+    adminDatabaseUrl: adminUrl,
+    publicDatabaseUrl: requireEnv("PUBLIC_ADMIN_DATABASE_URL"),
+  });
   const report = await bootstrap({
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
@@ -155,6 +165,7 @@ async function main(): Promise<void> {
   const measure = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     await superuser.unsafe("SELECT pg_stat_statements_reset()");
     reports.clear();
+    resetPluginRuntimeStats();
     const opsBefore = operations;
     const t0 = performance.now();
     const value = await fn();
@@ -166,6 +177,13 @@ async function main(): Promise<void> {
       statements: after.statements,
       execMs: Math.round(after.execMs),
       auditReports: Object.fromEntries([...reports].sort()),
+      // The core operations each plugin called through the broker.
+      brokerCalls: Object.fromEntries(
+        pluginRuntimeStats().map((p) => [
+          p.slug,
+          Object.values(p.opCost).reduce((n, c) => n + c.calls, 0),
+        ]),
+      ),
     };
     console.log("[audit-feed]", JSON.stringify(step));
     steps.push(step);
@@ -181,38 +199,45 @@ async function main(): Promise<void> {
                SELECT ${runId}::uuid, id, ${SYSTEM_ACTOR_ID}::uuid, 'running', now()
                FROM deploy_targets WHERE name = 'staging'`;
     });
-    await adapter.withAdminTransaction(SYS, async (tx) => {
-      const collector = await PageOutputCollector.open({
-        plugins: localBuildPluginServices,
-        tx,
-        runId,
-        siteBaseUrl: SITE,
-        siteOrigins: [SITE],
-        notFoundPageId: null,
-        statusFilter: sql`AND p.status = 'published'`,
-        pages: rows.map((r) => ({ pageId: r.id, path: r.path })),
-        sitemapAlternates: () => "no-sitemap",
-      });
-      if (!collector) throw new Error("no plugin subscribes to the staged pages");
-      for (let i = 0; i < rows.length; i += 200) {
-        await collector.chunk(
-          rows.slice(i, i + 200).map((r) => {
-            const page = html.get(r.id) as string;
-            return {
-              pageId: r.id,
-              html: edited.has(r.id) ? page.replace("</main>", "<p>Edited.</p></main>") : page,
-              path: r.path,
-              title: r.path,
-              breadcrumbTrail: null,
-              composed: [],
-              followUp: false,
-            };
-          }),
-        );
-      }
-      const finish = await collector.finish();
-      await commitContentFeedRun(tx, { runId, failed: finish.failed });
-    });
+    // The generator's own connection, as its subprocess has one; the
+    // plugin host serves the feed on the admin's (cli.ts, build-services).
+    await generatorAdapter
+      .withAdminTransaction(SYS, async (tx) => {
+        const collector = await PageOutputCollector.open({
+          plugins: localBuildPluginServices,
+          tx,
+          runId,
+          siteBaseUrl: SITE,
+          siteOrigins: [SITE],
+          notFoundPageId: null,
+          statusFilter: sql`AND p.status = 'published'`,
+          pages: rows.map((r) => ({ pageId: r.id, path: r.path })),
+          sitemapAlternates: () => "no-sitemap",
+        });
+        if (!collector) throw new Error("no plugin subscribes to the staged pages");
+        for (let i = 0; i < rows.length; i += 200) {
+          await collector.chunk(
+            rows.slice(i, i + 200).map((r) => {
+              const page = html.get(r.id) as string;
+              return {
+                pageId: r.id,
+                html: edited.has(r.id) ? page.replace("</main>", "<p>Edited.</p></main>") : page,
+                path: r.path,
+                title: r.path,
+                breadcrumbTrail: null,
+                composed: [],
+                followUp: false,
+              };
+            }),
+          );
+        }
+        return collector.finish();
+      })
+      .then((finish) =>
+        adapter.withAdminTransaction(SYS, (tx) =>
+          commitContentFeedRun(tx, { runId, failed: finish.failed }),
+        ),
+      );
     return runId;
   };
 
@@ -322,6 +347,7 @@ async function main(): Promise<void> {
   await admin.end();
   await superuser.end();
   await adapter.close();
+  await generatorAdapter.close();
   process.exit(0);
 }
 

@@ -235,3 +235,30 @@ The extra operations without load are the ledger's claim and record of each of t
 
 A run leaves its audit rows; the next run's Stage supersedes them. An integration test run with `CAELO_TEST_DB_RESET=1` empties the fixture: seed it again first.
 
+
+## The audit on the content feed (#1843)
+
+`scripts/scale-gate/audit-feed.ts` measures a Stage audit with the plugins' page checks on the content feed, on the same seeded fixture, in three steps: `catch-up` (the first Stage fills the staged page store through the generator's own collector, then the subscribers' full passes deliver every page: what activation costs, once), `stage` (a Stage that changed `--changed` pages: what each later Stage's delivery costs) and `audit` (one full audit through its job, as `audit-attempts.ts` runs it). Per step it prints the operations, the audit's reports by plugin and label, the core operations each plugin called through the broker, and the statements with their execution time.
+
+```sh
+CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=331 bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json
+CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
+  CAELO_COLLECTIONS_STAGING_STORE=file:///tmp/sg/coll/staging CAELO_COLLECTIONS_LIVE_STORE=file:///tmp/sg/coll/live \
+  bun scripts/scale-gate/audit-feed.ts --changed 5 --out /tmp/sg/audit-feed.json
+```
+
+Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17, no added load), 331 pages in two languages, every shipped plugin active, the seo plugin mapping a page type; before = `audit-attempts.ts --lighthouse-ms 0` on main aa2e1eab4, each tree on a freshly created and seeded database:
+
+| The audit | before (main) | after (wave 2) |
+|---|---|---|
+| operations, statements, statement time | 251, 1,722, 277 ms | 237, 1,644, 301 ms |
+| seo: audit calls, its broker calls | 3 (`pages` + 2 fact batches), 10 | 1 (`site`) + 1 stored-findings read, 4 |
+| site-search, site-assistant, forms: audit calls | 1 each (`pages`) | 1 each (`site`) |
+| international-site, consent-manager (not moved yet) | 5 and 1 calls, 103 and 43 broker calls | the same |
+
+| The feed (after only) | operations | statements, time | seo, site-search broker calls |
+|---|---|---|---|
+| catch-up: first Stage + full passes, 331 pages | 158 | 1,435, 874 ms | 28, 18 |
+| a Stage with 5 changed pages | 35 | 238, 31 ms | 4, 5 |
+
+The seo plugin's page checks no longer run in the audit: they run where its pages are delivered, once per changed page, and the audit reads what they found; its checks across pages are one call per audit, whatever the number of attempts (the call ledger). What still dominates the audit's plugin cost is the two plugins on the older path; waves 3 and 4 move them.
