@@ -89,22 +89,12 @@ export async function startFakeSmtp(opts: FakeSmtpOptions = {}): Promise<FakeSmt
         case "STARTTLS":
           return reply("454 4.7.0 TLS not available");
         case "AUTH": {
+          // RFC 4954: an initial response is the exchange's first line, so it
+          // takes the same path as a line sent after the 334 prompt.
           const [method = "", initial] = arg.split(" ");
-          if (method.toUpperCase() === "PLAIN") {
-            if (initial) {
-              const [, user = "", pass = ""] = b64(initial).split("\u0000");
-              return finishAuth("PLAIN", user, pass);
-            }
-            state = "plain";
-            return reply("334 ");
-          }
-          if (initial) {
-            loginUser = b64(initial);
-            state = "login-pass";
-            return reply("334 UGFzc3dvcmQ6");
-          }
-          state = "login-user";
-          return reply("334 VXNlcm5hbWU6");
+          state = method.toUpperCase() === "PLAIN" ? "plain" : "login-user";
+          if (initial !== undefined) return handle(initial);
+          return reply(state === "plain" ? "334 " : "334 VXNlcm5hbWU6");
         }
         case "MAIL":
           if (opts.refuseSender)
