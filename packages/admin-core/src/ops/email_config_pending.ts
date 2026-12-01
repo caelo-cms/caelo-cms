@@ -24,6 +24,8 @@ import { err, ok, type ProposalStatus, proposalStatus } from "@caelo-cms/shared"
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../audit.js";
+import { checkSmtpConfig } from "../email/smtp-config.js";
+import { SES_NOT_IMPLEMENTED } from "../email/transport.js";
 import { jsonbParam } from "../sql-helpers.js";
 import { requiresApproverPermission } from "./_approver-permission.js";
 import {
@@ -57,12 +59,11 @@ function containsTransportSecret(
   if (transport === "smtp") {
     const auth = config.auth as Record<string, unknown> | undefined;
     if (auth && (auth.pass !== undefined || auth.password !== undefined)) return true;
+    // The login misplaced at the top level is still a secret in the payload.
+    if (config.pass !== undefined || config.password !== undefined) return true;
   }
   if (transport === "resend") {
     if (config.apiKey !== undefined) return true;
-  }
-  if (transport === "ses") {
-    if (config.secretAccessKey !== undefined || config.accessKeyId !== undefined) return true;
   }
   return false;
 }
@@ -80,9 +81,14 @@ function requiredOwnerSecrets(
     return auth?.user ? ["smtpPassword"] : [];
   }
   if (transport === "resend") return ["resendApiKey"];
-  if (transport === "ses") return ["sesAccessKeyId", "sesSecretAccessKey"];
   return [];
 }
+
+/** What the approval form calls each secret, for the error that asks for it. */
+const SECRET_LABEL: Record<string, string> = {
+  smtpPassword: "SMTP password",
+  resendApiKey: "Resend API key",
+};
 
 export const proposeEmailConfigSetOp = defineOperation({
   name: "email_config.propose_set",
@@ -96,20 +102,21 @@ export const proposeEmailConfigSetOp = defineOperation({
     requiresSecrets: z.array(z.string()),
   }),
   handler: async (ctx, input, tx) => {
+    const refuse = (message: string) =>
+      err({ kind: "HandlerError" as const, operation: "email_config.propose_set", message });
+    // #1836 — nothing reaches the Owner's approval that could not send.
+    if (input.transport === "ses") return refuse(SES_NOT_IMPLEMENTED);
     if (containsTransportSecret(input.transport, input.config)) {
-      return err({
-        kind: "HandlerError",
-        operation: "email_config.propose_set",
-        message:
-          "config contains transport secret material — credentials are supplied by the Owner at approve time, not in the proposal payload",
-      });
+      return refuse(
+        "config contains transport secret material — credentials are supplied by the Owner at approve time, not in the proposal payload",
+      );
     }
     if (input.transport !== "none" && input.fromAddress.trim() === "") {
-      return err({
-        kind: "HandlerError",
-        operation: "email_config.propose_set",
-        message: "fromAddress is required for non-`none` transports",
-      });
+      return refuse("fromAddress is required for non-`none` transports");
+    }
+    if (input.transport === "smtp") {
+      const smtp = checkSmtpConfig(input.config, "proposal");
+      if (!smtp.ok) return refuse(`the SMTP settings cannot be used: ${smtp.problem}`);
     }
     const requiresSecrets = requiredOwnerSecrets(input.transport, input.config);
     const preview = {
@@ -182,8 +189,6 @@ const executeEmailConfigProposalOpDefinition = defineOperation({
       // execute time. None of these reach the proposal payload.
       smtpPassword: z.string().max(2048).optional(),
       resendApiKey: z.string().max(2048).optional(),
-      sesAccessKeyId: z.string().max(2048).optional(),
-      sesSecretAccessKey: z.string().max(2048).optional(),
     })
     .strict(),
   output: z.object({}),
@@ -213,6 +218,19 @@ const executeEmailConfigProposalOpDefinition = defineOperation({
       fromAddress: string;
       config: Record<string, unknown>;
     };
+    // #1836 — the in-chat Approve sends no secret, so a proposal that needs
+    // one is refused here with the place that asks for it; it stays pending.
+    const missing = requiredOwnerSecrets(payload.transport, payload.config).filter(
+      (name) => input[name as keyof typeof input] === undefined,
+    );
+    if (missing.length > 0) {
+      const labels = missing.map((name) => SECRET_LABEL[name] ?? name).join(" and ");
+      return err({
+        kind: "HandlerError",
+        operation: "email_config.execute_proposal",
+        message: `not applied: this transport needs the ${labels}, which only the approval form at /settings/email/pending asks for. The proposal stays pending (do not propose it again): approve it there and enter the ${labels}.`,
+      });
+    }
     const merged = mergeOwnerSecrets(payload.transport, payload.config, input);
     const r = await setEmailConfigOp.handler(
       ctx,
@@ -363,12 +381,7 @@ export const listPendingEmailConfigProposalsOp = defineOperation({
 function mergeOwnerSecrets(
   transport: z.infer<typeof transportEnum>,
   config: Record<string, unknown>,
-  secrets: {
-    smtpPassword?: string;
-    resendApiKey?: string;
-    sesAccessKeyId?: string;
-    sesSecretAccessKey?: string;
-  },
+  secrets: { smtpPassword?: string; resendApiKey?: string },
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...config };
   if (transport === "smtp" && secrets.smtpPassword !== undefined) {
@@ -378,24 +391,12 @@ function mergeOwnerSecrets(
   if (transport === "resend" && secrets.resendApiKey !== undefined) {
     merged.apiKey = secrets.resendApiKey;
   }
-  if (transport === "ses") {
-    if (secrets.sesAccessKeyId !== undefined) merged.accessKeyId = secrets.sesAccessKeyId;
-    if (secrets.sesSecretAccessKey !== undefined)
-      merged.secretAccessKey = secrets.sesSecretAccessKey;
-  }
   return merged;
 }
 
-function collectSecretNames(input: {
-  smtpPassword?: string;
-  resendApiKey?: string;
-  sesAccessKeyId?: string;
-  sesSecretAccessKey?: string;
-}): string[] {
+function collectSecretNames(input: { smtpPassword?: string; resendApiKey?: string }): string[] {
   const names: string[] = [];
   if (input.smtpPassword !== undefined) names.push("smtpPassword");
   if (input.resendApiKey !== undefined) names.push("resendApiKey");
-  if (input.sesAccessKeyId !== undefined) names.push("sesAccessKeyId");
-  if (input.sesSecretAccessKey !== undefined) names.push("sesSecretAccessKey");
   return names;
 }

@@ -2446,7 +2446,7 @@ export interface PluginCaptcha {
 
 /**
  * Outbound email, for a plugin granted `email`. Configurable transport
- * (SMTP / Resend / SES / no-op stub); the host's /settings/email page
+ * (SMTP or Resend, or none); the host's /settings/email page
  * configures which transport is live.
  *
  * #1729 — a mail goes out only from a call someone decided on: a worker or

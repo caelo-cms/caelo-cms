@@ -4,18 +4,20 @@
  * P12 review pass — email transport factory.
  *
  * Constructs an `EmailTransport` (the shape consumed by @caelo-cms/plugin-host's
- * `ctx.email.send`) from the singleton `email_config` row. Each transport
- * is a thin pass-through; we deliberately ship two:
+ * `ctx.email.send`) from the singleton `email_config` row:
  *   - `resend` — single fetch call to api.resend.com; zero deps.
- *   - `none`   — no-op stub (logs to stderr) used in dev or when Owner
- *                hasn't configured a real transport.
+ *   - `smtp`   — any mail provider's SMTP submission port, through
+ *                nodemailer (#1836, `smtp-transport.ts`).
+ *   - `none`   — no transport; the caller says no mail goes out.
  *
- * SMTP + SES are listed in the migration but not implemented here; those
- * transports require a heavier dep (nodemailer / aws-sdk) and land in P15
- * cloud adapters where the dep is justified by the provisioning pipeline.
+ * `ses` is accepted by the table but not implemented: every write path
+ * refuses it (`email_config.set`, `email_config.propose_set`, the panel) and
+ * points at SES's SMTP interface, which the `smtp` transport speaks.
  */
 
 import type { EmailTransport } from "@caelo-cms/plugin-host";
+import { checkSmtpConfig } from "./smtp-config.js";
+import { makeSmtpTransport } from "./smtp-transport.js";
 
 export interface EmailConfigRow {
   readonly transport: "none" | "smtp" | "resend" | "ses";
@@ -23,24 +25,47 @@ export interface EmailConfigRow {
   readonly config: Record<string, unknown>;
 }
 
+/**
+ * Why SES cannot be configured, with the way to send through it anyway.
+ * One text for every write path that refuses it.
+ */
+export const SES_NOT_IMPLEMENTED =
+  "the SES transport is not implemented: send through SES's SMTP interface instead — transport smtp, host email-smtp.<region>.amazonaws.com, port 587, secure false, auth.user = the SES SMTP user name (the Owner enters the SES SMTP password)";
+
+/**
+ * The transport for this config, or undefined for `none`. A config that
+ * cannot deliver (see {@link emailDeliveryProblem}) gets a transport whose
+ * every send throws that reason, so a caller that only sends still fails
+ * with the step to take.
+ */
 export function buildEmailTransport(cfg: EmailConfigRow): EmailTransport | undefined {
-  if (cfg.transport === "none") return undefined; // host falls back to stderr stub
+  if (cfg.transport === "none") return undefined;
   if (cfg.transport === "resend") return makeResendTransport(cfg);
-  if (cfg.transport === "smtp") return makeUnimplementedTransport("smtp");
-  if (cfg.transport === "ses") return makeUnimplementedTransport("ses");
-  return undefined;
+  if (cfg.transport === "smtp") {
+    const smtp = checkSmtpConfig(cfg.config, "stored");
+    if (!smtp.ok) {
+      return makeRefusingTransport(
+        `the SMTP settings cannot be used (${smtp.problem}); save them again at Settings → Email`,
+      );
+    }
+    return makeSmtpTransport(smtp.config, cfg.fromAddress);
+  }
+  return makeRefusingTransport(SES_NOT_IMPLEMENTED);
 }
 
 /**
- * Why this config cannot deliver mail, or null when it can. `buildEmailTransport`
- * returns a transport for SMTP/SES too, but those throw on every send, so a
- * caller that must tell the user "no mail will arrive" (the `/forgot` page)
- * asks this instead of checking for a transport.
+ * Why this config cannot deliver mail, or null when it can. A caller that
+ * must tell the user "no mail will arrive" (the `/forgot` page, plugin
+ * activation, the mail outbox) asks this instead of checking for a
+ * transport. "Can deliver" means complete settings; whether the provider
+ * accepts them only a send shows (`email_config.send_test`).
  */
 export function emailDeliveryProblem(cfg: EmailConfigRow): string | null {
   if (cfg.transport === "none") return "no email transport is set up";
-  if (cfg.transport === "smtp" || cfg.transport === "ses") {
-    return `the "${cfg.transport}" email transport is not implemented yet`;
+  if (cfg.transport === "ses") return 'the "ses" email transport is not implemented';
+  if (cfg.transport === "smtp") {
+    const smtp = checkSmtpConfig(cfg.config, "stored");
+    return smtp.ok ? null : `the SMTP settings are incomplete: ${smtp.problem}`;
   }
   if (!(cfg.config as { apiKey?: string }).apiKey) return "the Resend transport has no API key";
   return null;
@@ -49,7 +74,7 @@ export function emailDeliveryProblem(cfg: EmailConfigRow): string | null {
 function makeResendTransport(cfg: EmailConfigRow): EmailTransport {
   const apiKey = (cfg.config as { apiKey?: string }).apiKey;
   if (!apiKey) {
-    return makeUnimplementedTransport("resend (missing apiKey)");
+    return makeRefusingTransport("the Resend transport has no API key; add it at Settings → Email");
   }
   return {
     send: async ({ to, subject, html, replyTo, headers }) => {
@@ -78,12 +103,10 @@ function makeResendTransport(cfg: EmailConfigRow): EmailTransport {
   };
 }
 
-function makeUnimplementedTransport(name: string): EmailTransport {
+function makeRefusingTransport(reason: string): EmailTransport {
   return {
     send: async () => {
-      throw new Error(
-        `email transport "${name}" is not yet implemented; configure 'resend' or 'none' under /settings/email`,
-      );
+      throw new Error(`email transport cannot send: ${reason}`);
     },
   };
 }
