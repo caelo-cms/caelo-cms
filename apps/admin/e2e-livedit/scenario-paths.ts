@@ -180,6 +180,9 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       `${A}/ops/links*.ts`,
       `${A}/stage/**`,
       `${A}/quality/**`,
+      // #1843 — what the Stage's check and Publish live say while it waits
+      // for a plugin re-checking every page.
+      `${SHARED}/feed-wait.ts`,
       // #1359 — the Stage's audit runs as a reporting job (in-process on the
       // CI install; the GCP job shares the protocol, dispatch and lease).
       `${A}/reporting-jobs/**`,
