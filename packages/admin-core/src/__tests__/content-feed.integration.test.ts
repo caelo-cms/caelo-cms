@@ -49,6 +49,8 @@ import {
 } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import type { ToolContext } from "../ai/tools/dispatch.js";
+import { getPluginTool } from "../ai/tools/operator-dashboard-tools.js";
 import { commitContentFeedRun } from "../ops/content_feed.js";
 import { registerAdminOps } from "../register.js";
 
@@ -360,6 +362,12 @@ describe("the full pass (#1843)", () => {
       state: "caught_up",
       done: 250,
     });
+    // The AI reads it in the plugin's detail.
+    const detail = await getPluginTool.handler({ ...SYS, actorKind: "ai" }, { slug: OWN }, {
+      adapter,
+      registry,
+    } as ToolContext);
+    expect(detail.ok && detail.content).toContain("content feed: caught up");
   });
 
   it("delivers nothing again to a plugin that is caught up", async () => {

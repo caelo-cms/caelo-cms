@@ -18,6 +18,7 @@
 import { execute } from "@caelo-cms/query-api";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
+import type { contentFeedStatusOp } from "../../ops/content_feed_pass.js";
 import type { getEmailConfigOp } from "../../ops/email_config.js";
 import type {
   listGatewayAnalyticsOp,
@@ -246,10 +247,27 @@ function batchesLine(raw: unknown): string {
     .join("; ");
 }
 
+/** #1843 — where a plugin stands in the content feed, for `get_plugin`. */
+function contentFeedLine(
+  s: OpValue<typeof contentFeedStatusOp>["plugins"][number] | undefined,
+): string {
+  if (!s) return "content feed: no state yet (the next scheduler tick starts its full pass)";
+  switch (s.state) {
+    case "caught_up":
+      return "content feed: caught up — every Stage delivers it the pages that changed";
+    case "catching_up":
+      return `content feed: catching up in the background (${s.reason ?? "new"}): ${s.done} of ${s.total} pages; its search index carries them from the Stage after the pass`;
+    case "waiting_for_stage":
+      return "content feed: waiting for the next Stage to read the pages, then it catches up in the background";
+    case "failed":
+      return `content feed: its full pass stopped at ${s.done} of ${s.total} pages: ${s.error ?? "unknown error"} (the next scheduler tick retries from there)`;
+  }
+}
+
 export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
   name: "get_plugin",
   description:
-    "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), AI spend last 24h vs its cap. Never returns source.\n" +
+    "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), its content-feed catch-up, AI spend last 24h vs its cap. Never returns source.\n" +
     "USE FOR: when `list_plugins`' summary isn't enough: why it fails or a submission was rejected, what an inactive plugin adds before `activate_plugin`, whether it nears its AI cap.\n" +
     "Errors: `core` = Caelo's fault; its line says whether the bug report was only recorded on this site or sent to the Caelo team -> repeat exactly, never say the team knows unless it says sent | `plugin` = the plugin's own code | `transient` = retried. Errors never switch a plugin off.",
   schema: getPluginInput,
@@ -300,6 +318,17 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
     lines.push(...pluginBackgroundLines(h));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);
     for (const f of plugin.validationErrors) lines.push(`validator: ${JSON.stringify(f)}`);
+    // #1843 — a plugin on the content feed catches up in the background.
+    if (m.contentFeed) {
+      const feed = await execute(toolCtx.registry, toolCtx.adapter, ctx, "content_feed.status", {
+        plugins: [{ pluginId: plugin.id, slug: plugin.slug }],
+      });
+      lines.push(
+        feed.ok
+          ? contentFeedLine((feed.value as OpValue<typeof contentFeedStatusOp>).plugins[0])
+          : `content feed: unavailable (${describeError(feed.error)})`,
+      );
+    }
     const spend = await execute(
       toolCtx.registry,
       toolCtx.adapter,

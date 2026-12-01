@@ -134,6 +134,14 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Where each plugin stands is no secret to the people and the AI running the
+-- site (content_feed.status, get_plugin): they read the state and whether a
+-- Stage filled the store, never write them.
+CREATE POLICY plugin_feed_states_operator_read ON plugin_feed_states FOR SELECT
+  USING (caelo_setting_in('caelo.actor_kind', ARRAY['human', 'ai']));
+CREATE POLICY stage_page_store_operator_read ON stage_page_store FOR SELECT
+  USING (caelo_setting_in('caelo.actor_kind', ARRAY['human', 'ai']));
+
 -- A plugin asks for its own full pass (ctx.feed.requestFullPass): it may
 -- read and write only its own state row, and the op stamps only
 -- pass_requested_at.

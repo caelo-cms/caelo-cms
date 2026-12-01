@@ -427,8 +427,9 @@ export const contentFeedRequestPassOp = defineOperation({
   // The handle's own op (ctx.feed): no plugin calls it through ctx.cms.
   pluginAccess: "handle",
   readScope: "request",
-  // Why plugin-only: a plugin asks for its own pass; RLS scopes the row to
-  // the caller's plugin id. A person asks through the plugin's own tool.
+  // Why human-only: neither a person nor the AI asks here — a plugin asks
+  // for its own pass, and RLS scopes the row to the caller's plugin id; a
+  // person asks through the plugin's own tool or panel.
   actorScope: ["plugin"],
   database: "cms_admin",
   input: z.object({}).strict(),
