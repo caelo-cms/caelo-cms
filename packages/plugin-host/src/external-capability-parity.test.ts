@@ -313,9 +313,9 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       await sandboxed(
         `return ctx.invocation.origin`,
         {},
-        { origin: "observer", actorId: ID, stageRunId: ID },
+        { origin: "feed", actorId: ID, stageRunId: ID },
       ),
-    ).toBe("observer");
+    ).toBe("feed");
   },
   background_workers: async () => {
     const workers = (await fixtureManifest()).workers;

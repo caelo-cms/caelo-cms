@@ -9,7 +9,7 @@
  *   receipts; its `ctx.email` has no free-form `send` (decision Q5 A), on
  *   the admin side or the gateway.
  * - No plugin calls the AI from a render or a visitor call, and no plugin
- *   mails from a render, an observer, a batch or a chat.
+ *   mails from a render, a content-feed call, a batch or a chat.
  * - A `generateObject` schema is bounded before it reaches the provider.
  */
 
@@ -146,8 +146,8 @@ describe("#1729 — ctx.ai and ctx.email of a runtime-installed plugin come from
 
 describe("#1729 — rules every plugin's handles hold (Q2 A)", () => {
   for (const provenance of ["release-signed", "runtime-authored"] as const) {
-    it(`${provenance}: no mail from a render, an observer, a batch or a chat`, async () => {
-      for (const origin of ["render", "observer", "batch", "chat"] as const) {
+    it(`${provenance}: no mail from a render, a feed call, a batch or a chat`, async () => {
+      for (const origin of ["render", "feed", "batch", "chat"] as const) {
         const email = makePluginEmail(plugin(provenance, ["email"]), ADMIN_INFRA, {
           publicAdapter: ADMIN_INFRA.adapter,
           publicSide: false,

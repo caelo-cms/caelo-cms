@@ -186,7 +186,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
   "site-search": {
     "lists.get": {
       notBackground:
-        "the page-output observer and the Stage audit read the lists the settings name, by id, once per Stage",
+        "the Stage audit reads the lists the settings name, by id, once per Stage (the content feed hands them to the feed handler as run inputs)",
     },
   },
 };

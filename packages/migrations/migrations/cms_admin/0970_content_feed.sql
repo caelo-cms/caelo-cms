@@ -61,8 +61,6 @@ CREATE TABLE plugin_feed_states (
   CHECK ((pass_digest IS NULL) = (pass_reason IS NULL)),
   CHECK ((pass_digest IS NULL) = (pass_phase IS NULL))
 );
--- The tick finds the plugins whose pass is due without reading every row.
-CREATE INDEX plugin_feed_states_pass_idx ON plugin_feed_states (pass_cursor) WHERE pass_digest IS NOT NULL;
 
 CREATE TABLE plugin_feed_deliveries (
   plugin_id     uuid NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,

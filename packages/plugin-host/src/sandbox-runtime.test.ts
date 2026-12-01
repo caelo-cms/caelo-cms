@@ -62,7 +62,7 @@ describe("configuration and collections through the sandbox (#1645, #1648)", () 
     const ctx: PluginContext = {
       ...context,
       invocation: {
-        origin: "observer",
+        origin: "feed",
         actorId: "system",
         stageRunId: "33333333-3333-4333-8333-333333333333",
       },

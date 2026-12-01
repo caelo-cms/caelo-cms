@@ -192,12 +192,13 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // the request a build carrier holds open (in-process on the CI install).
       `${A}/build-carrier/**`,
       `${A}/ops/build_orders.ts`,
-      // Epic #1644 — every Stage plans the plugins' search indexes and page
-      // output, starts their Stage batches, and Publish live promotes the
-      // releases; each step runs on every Stage, a plugin using it or not.
+      // Epic #1644 — every Stage plans the plugins' search indexes and their
+      // content feed (#1843), starts their Stage batches, and Publish live
+      // promotes the releases; each step runs on every Stage, a plugin using
+      // it or not.
       `${A}/collections/stage.ts`,
       `${A}/collections/promote.ts`,
-      `${A}/ops/page_output.ts`,
+      `${A}/ops/content_feed.ts`,
       `${A}/plugin-batches/triggers.ts`,
       // #1654 — the pricing every AI call is reserved and settled with.
       `${SHARED}/ai-cost.ts`,

@@ -3,7 +3,7 @@
 /**
  * Epic #1644 (#1645) — `ctx.config.entities` takes any number of ids, as
  * the SDK promises: the reader asks the host op in its bounded chunks, so
- * an observer digest over a site with many configured modules never meets
+ * a feed digest over a site with many configured modules never meets
  * the op's input limit.
  */
 
@@ -33,7 +33,7 @@ describe("the config reader", () => {
     } as unknown as DatabaseAdapter;
     const infra = { registry: new OperationRegistry(), adapter } as unknown as PluginHostInfra;
     const reader = makePluginConfigReader(PLUGIN, infra, {
-      origin: "observer",
+      origin: "feed",
       actorId: PLUGIN.pluginActorId,
     });
     const ids = Array.from({ length: 12_001 }, (_, i) => `m${i}`);

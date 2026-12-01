@@ -50,7 +50,7 @@ page's one graph ([`docs/dev/structured-data.md`](../../../docs/dev/structured-d
   needs the site name (Settings → Site identity).
 
 **Topic pages and internal links (#1759).** Read from the published site
-of the last Stage (the page-output observer keeps the `page_index`):
+of the last Stage (the content feed keeps the `page_index`):
 
 - `list_topic_terms`: how many published pages carry each term, which term
   has enough (`topic_page_threshold`, 5) and no topic page yet, and

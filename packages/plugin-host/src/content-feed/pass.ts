@@ -253,20 +253,32 @@ export async function runContentFeedPasses(opts: {
       chunks.map((c) => c.target.sub.plugin.pluginId).filter((id) => !result.failed.has(id)),
     );
   };
-  const step = async (pluginId: string, phase: "walk" | "sweep", at: string | null, n: number) => {
-    const target = targets.get(pluginId) as FeedTarget;
+  /** Records one chunk's progress for every plugin it served, in one statement. */
+  const step = async (
+    pluginIds: readonly string[],
+    phase: "walk" | "sweep",
+    at: string | null,
+    n: number,
+  ) => {
+    const served = pluginIds.filter((id) => targets.has(id));
+    if (served.length === 0) return;
     await op("content_feed.pass_step", {
       kind: "progress",
-      pluginId,
-      digest: target.digest,
+      plugins: served.map((pluginId) => ({
+        pluginId,
+        digest: (targets.get(pluginId) as FeedTarget).digest,
+      })),
       phase,
       cursor: at,
       delivered: n,
     });
-    cursor.set(pluginId, { phase, at });
-    const before = progress.get(pluginId) as ContentFeedPassProgress;
-    progress.set(pluginId, { ...before, done: before.done + n });
-    delivered[target.sub.plugin.slug] = (delivered[target.sub.plugin.slug] ?? 0) + n;
+    for (const pluginId of served) {
+      const target = targets.get(pluginId) as FeedTarget;
+      cursor.set(pluginId, { phase, at });
+      const before = progress.get(pluginId) as ContentFeedPassProgress;
+      progress.set(pluginId, { ...before, done: before.done + n });
+      delivered[target.sub.plugin.slug] = (delivered[target.sub.plugin.slug] ?? 0) + n;
+    }
   };
 
   while (now() < opts.deadline) {
@@ -286,12 +298,13 @@ export async function runContentFeedPasses(opts: {
         pluginIds: group,
       });
       if (read.pages.length === 0) {
-        for (const id of group) if (await targetOf(id)) await step(id, "sweep", null, 0);
+        for (const id of group) await targetOf(id);
+        await step(group, "sweep", null, 0);
         continue;
       }
       const ok = await deliver(group, read.pages, read.deliveries);
       const last = (read.pages[read.pages.length - 1] as StoreRow).pageId;
-      for (const id of ok) await step(id, "walk", last, read.pages.length);
+      await step([...ok], "walk", last, read.pages.length);
       continue;
     }
     // Sweeping: what a Stage changed after the walk passed it, then the end.
@@ -309,7 +322,7 @@ export async function runContentFeedPasses(opts: {
         pluginIds: [pluginId],
       });
       const ok = await deliver([pluginId], read.pages, read.deliveries);
-      if (ok.has(pluginId)) await step(pluginId, "sweep", null, read.pages.length);
+      if (ok.has(pluginId)) await step([pluginId], "sweep", null, read.pages.length);
       continue;
     }
     const error = await callFinal(

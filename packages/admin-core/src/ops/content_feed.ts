@@ -550,6 +550,12 @@ export const contentFeedEnsurePassesOp = defineOperation({
           : s.version !== p.version
             ? "version"
             : "settings";
+      // A pass the plugin asked for delivers every page again, also under
+      // an unchanged digest: what it received counts for nothing.
+      if (reason === "request")
+        await tx.execute(
+          sql`DELETE FROM plugin_feed_deliveries WHERE plugin_id = ${p.pluginId}::uuid`,
+        );
       await tx.execute(sql`
         UPDATE plugin_feed_states SET pass_digest = ${p.digest}, pass_version = ${p.version},
           pass_reason = ${reason}, pass_phase = 'walk', pass_cursor = NULL, pass_done = 0,
@@ -689,7 +695,7 @@ export const contentFeedSweepOp = defineOperation({
     if (owed.length > 0) return ok({ owed, removed: [], placementChanges: [] });
     const inStore = new Set(store.map((f) => f.page_id));
     const [meta] = (await tx.execute(
-      sql`SELECT module_counts FROM stage_page_store WHERE id`,
+      sql`SELECT module_counts FROM stage_page_store WHERE id = true`,
     )) as unknown as { module_counts: Record<string, number> }[];
     return ok({
       owed: [],
@@ -712,9 +718,15 @@ export const contentFeedPassStepOp = defineOperation({
     z
       .object({
         kind: z.literal("progress"),
-        pluginId: uuid,
-        /** The pass's digest: a step of a pass that was restarted meanwhile changes nothing. */
-        digest: hash,
+        /**
+         * The plugins of one chunk, each with its pass's digest: a step of a
+         * pass that was restarted meanwhile changes nothing. One statement
+         * for all of them.
+         */
+        plugins: z
+          .array(z.object({ pluginId: uuid, digest: hash }).strict())
+          .min(1)
+          .max(64),
         phase: z.enum(["walk", "sweep"]),
         cursor: uuid.nullable(),
         delivered: z.number().int().min(0),
@@ -744,14 +756,16 @@ export const contentFeedPassStepOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     if (input.kind === "progress") {
       const r = (await tx.execute(sql`
-        UPDATE plugin_feed_states SET pass_phase = ${input.phase}, pass_cursor = ${input.cursor}::uuid,
-          pass_done = pass_done + ${input.delivered},
-          pass_total = GREATEST(pass_total, pass_done + ${input.delivered}),
+        UPDATE plugin_feed_states s SET pass_phase = ${input.phase}, pass_cursor = ${input.cursor}::uuid,
+          pass_done = s.pass_done + ${input.delivered},
+          pass_total = GREATEST(s.pass_total, s.pass_done + ${input.delivered}),
           pass_updated_at = now(), pass_error = NULL
-        WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
-        RETURNING plugin_id
+        FROM jsonb_to_recordset(${jsonbParam(input.plugins.map((p) => ({ plugin_id: p.pluginId, digest: p.digest })))})
+          AS x(plugin_id uuid, digest text)
+        WHERE s.plugin_id = x.plugin_id AND s.pass_digest = x.digest
+        RETURNING s.plugin_id
       `)) as unknown as unknown[];
-      return ok({ applied: r.length === 1 });
+      return ok({ applied: r.length === input.plugins.length });
     }
     if (input.kind === "failed") {
       const r = (await tx.execute(sql`
@@ -794,7 +808,7 @@ export const contentFeedStoreOp = defineOperation({
   }),
   handler: async (_ctx, _input, tx) => {
     const [row] = (await tx.execute(sql`
-      SELECT filled_run_id::text AS filled_run_id, page_count, module_counts FROM stage_page_store WHERE id
+      SELECT filled_run_id::text AS filled_run_id, page_count, module_counts FROM stage_page_store WHERE id = true
     `)) as unknown as {
       filled_run_id: string | null;
       page_count: number;
@@ -842,7 +856,7 @@ export const contentFeedStatusOp = defineOperation({
       ).map((s) => [s.pluginId, s] as const),
     );
     const [store] = (await tx.execute(
-      sql`SELECT filled_run_id FROM stage_page_store WHERE id`,
+      sql`SELECT filled_run_id FROM stage_page_store WHERE id = true`,
     )) as unknown as { filled_run_id: string | null }[];
     return ok({
       plugins: input.plugins.map((p) => {
