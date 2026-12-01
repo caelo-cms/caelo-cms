@@ -43,6 +43,8 @@ export interface OpCost {
 }
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
+/** The registry's operations that write (the rest are reads). */
+const WRITES = /\.(update|set_values|duplicate|refresh_current_path)$/;
 
 function argValue(flag: string): string | undefined {
   const i = process.argv.indexOf(flag);
@@ -148,12 +150,15 @@ async function main(): Promise<void> {
   const costs: Record<string, OpCost> = {};
   try {
     const refs = await fixtureRefs(raw);
-    // Every pooled connection runs every call shape once first: a
-    // backend's first use of a table or function loads its catalog rows,
-    // which pg_stat_statements counts as that statement's buffers.
+    // Every pooled connection runs every read once first: a backend's
+    // first use of a table or function loads its catalog rows, which
+    // pg_stat_statements counts as that statement's buffers. Writes are
+    // left out of the two lanes (two lanes writing the same targets at
+    // once would contend and fail) and warmed one after the other below.
     const lane = async (name: string) => {
       for (const entry of ROWS_READ_INPUTS) {
         if (only && !only.includes(inputKey(entry))) continue;
+        if (WRITES.test(entry.op)) continue;
         const ctx = entry.ctx === "chat" ? refs.chat : system;
         await execute(registry, adapter, ctx, entry.op, entry.input(refs, `${name}-${Date.now()}`));
       }
@@ -163,7 +168,19 @@ async function main(): Promise<void> {
       const key = inputKey(entry);
       if (only && !only.includes(key)) continue;
       const ctx = entry.ctx === "chat" ? refs.chat : system;
-      await execute(registry, adapter, ctx, entry.op, entry.input(refs, `warm-${Date.now()}`));
+      // A write is warmed three times in a row, so each pooled connection
+      // has very likely run its triggers before the measured call. Every
+      // warm-up is a real write: the measured one changes an entity that
+      // already has a few pending snapshots of this run.
+      for (let warm = 0; warm < (WRITES.test(entry.op) ? 3 : 1); warm += 1) {
+        await execute(
+          registry,
+          adapter,
+          ctx,
+          entry.op,
+          entry.input(refs, `warm-${warm}-${Date.now()}`),
+        );
+      }
       clearSiteViewCache();
       clearSiteFontUsageCache();
       clearBranchOverlayCache();
