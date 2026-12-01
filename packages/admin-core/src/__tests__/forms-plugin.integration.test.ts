@@ -112,9 +112,22 @@ async function provisionSchemaFor(
   await adapter.provisionPluginPublicSchema({ pluginId: id, sql: emitted.sql });
 }
 
+/** What the mail transport was handed (#1525). */
+const mails: { to: string; subject: string; html: string; replyTo?: string }[] = [];
+
 async function bootstrapForms(): Promise<void> {
+  mails.length = 0;
   await bootstrapPluginHost({
-    infra: { adapter, registry },
+    infra: {
+      adapter,
+      registry,
+      emailTransport: {
+        send: async ({ to, subject, html, replyTo }) => {
+          mails.push({ to, subject, html, ...(replyTo ? { replyTo } : {}) });
+          return { messageId: `test-${mails.length}` };
+        },
+      },
+    },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: formsPlugin }],
@@ -381,6 +394,64 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
     });
     if (!read.ok) throw new Error("list failed");
     expect((read.value as { submissions: unknown[] }).submissions).toHaveLength(0);
+  });
+
+  it("mails each new message to the form's addresses, with Reply-To, from the worker (#1525)", async () => {
+    await bootstrapForms();
+    await registerForm();
+    // The Owner sets the address: a confirmation mail goes out first.
+    const set = await runPluginOperation({
+      invocation: SYS,
+      pluginSlug: "forms",
+      operationName: "set_notifications",
+      args: { formSlug: FORM_SLUG, to: "Sales@Example.com" },
+    });
+    if (!set.ok) throw new Error(set.error.message);
+    expect(mails.map((m) => m.to)).toEqual(["sales@example.com"]);
+    expect(mails[0]?.subject).toContain("You will receive the messages");
+
+    const worker = { origin: "worker" as const, actorId: SYSTEM_ACTOR_ID };
+    const tick = async () => {
+      const r = await runPluginOperation({
+        invocation: worker,
+        pluginSlug: "forms",
+        operationName: "_notify",
+        args: {},
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value as Record<string, unknown>;
+    };
+    // The first run only sets the cursor: nothing from before is mailed.
+    const before = await runPluginOperation({
+      invocation: SYS,
+      pluginSlug: "forms",
+      operationName: "submit",
+      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { message: "old" } },
+    });
+    expect(before.ok).toBe(true);
+    expect(await tick()).toMatchObject({ started: true });
+    expect(mails).toHaveLength(1);
+
+    const sent = await runPluginOperation({
+      invocation: SYS,
+      pluginSlug: "forms",
+      operationName: "submit",
+      args: {
+        formSlug: FORM_SLUG,
+        pageId: PAGE_ID,
+        data: { email: "ada@example.org", message: "<b>Hi</b> there", topic: "sales" },
+      },
+    });
+    expect(sent.ok).toBe(true);
+    expect(await tick()).toMatchObject({ mailed: 1 });
+    const mail = mails[1];
+    expect(mail).toMatchObject({ to: "sales@example.com", replyTo: "ada@example.org" });
+    expect(mail?.subject).toBe(`New message from the form "${FORM_SLUG}" on your website`);
+    expect(mail?.html).toContain("&lt;b&gt;Hi&lt;/b&gt; there");
+    expect(mail?.html).not.toContain("old");
+    // Nothing new: nothing mailed again.
+    expect(await tick()).toMatchObject({ mailed: 0 });
+    expect(mails).toHaveLength(2);
   });
 
   it("cross-plugin isolation: another plugin can't read forms data", async () => {

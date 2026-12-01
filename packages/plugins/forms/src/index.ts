@@ -31,6 +31,9 @@
  *   mark_read / archive    one submission (panel row actions).
  *   set_submission_status  many at once (AI tool, panel bulk actions).
  *   summarize              the site's AI sums the inbox up (AI tool).
+ *   set_notifications      the addresses a form's messages are mailed to
+ *                          (Owner panel; AI tool, approval-gated; #1525).
+ *   _notify                the worker that mails new submissions.
  *   write_hints            core's hook after a module write by the AI.
  *   audit_findings         core's hook in every Stage audit.
  */
@@ -55,6 +58,8 @@ import {
   MAX_SLUG_LENGTH,
   sameFields,
 } from "./contract.js";
+import { MAX_NOTIFY_RECIPIENTS } from "./notify.js";
+import { notificationsBySlug, runNotifications, setNotifications } from "./notify-ops.js";
 import { FORMS_RUNTIME_JS, RUNTIME_CSS } from "./runtime.js";
 import { FORMS_SKILLS } from "./skills.js";
 import { formSlugsOf, writeHints } from "./write-hints.js";
@@ -326,7 +331,7 @@ async function saveForms(ctx: PluginContextTier1, args: unknown) {
 
 export default definePlugin<PluginContextTier1>({
   slug: SLUG,
-  version: "2.0.0",
+  version: "2.1.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin",
@@ -335,6 +340,8 @@ export default definePlugin<PluginContextTier1>({
     "chat_runner_tools",
     "client_assets",
     "companion_skills",
+    "email",
+    "background_workers",
   ],
   capabilityReasons: {
     cms_admin:
@@ -347,6 +354,10 @@ export default definePlugin<PluginContextTier1>({
     client_assets:
       "Sends the forms on the site's pages (runtime.js) and keeps their spam trap field out of sight (runtime.css).",
     companion_skills: "Teaches the AI how to put a form on a page in every language of the site.",
+    email:
+      "Mails each new message of a form to the addresses the Owner set for it, with the visitor's address as Reply-To.",
+    background_workers:
+      "Checks the inbox on every scheduler tick for new messages to mail (live site only).",
   },
   schema: {
     form_submissions: {
@@ -367,6 +378,23 @@ export default definePlugin<PluginContextTier1>({
       updated_at: "timestamp",
       created_at: "timestamp",
     },
+    /**
+     * #1525 — the addresses each form's messages are mailed to, one row per
+     * form slug (upsert only). Never projected: no address reaches the
+     * public side.
+     */
+    notify_settings: {
+      form_slug: "string",
+      recipients: "jsonb",
+      updated_at: "timestamp",
+      created_at: "timestamp",
+    },
+    /** #1525 — how far the notification worker read the inbox (one row, `name` "cursor"). */
+    notify_state: {
+      name: "string",
+      cursor_at: "timestamp",
+      created_at: "timestamp",
+    },
   },
   /** #1292 — the inbox reads newest first; a form is read by its slug. */
   indexes: {
@@ -377,7 +405,11 @@ export default definePlugin<PluginContextTier1>({
         ["form_slug", "submitted_at"],
       ],
     },
-    adminSchema: { forms: [["slug"]] },
+    adminSchema: {
+      forms: [["slug"]],
+      notify_settings: [["form_slug"]],
+      notify_state: [["name"]],
+    },
   },
   /** #1332 — submissions are an inbox visitors write into and never read back. */
   tableKinds: { form_submissions: "inbox" },
@@ -433,16 +465,24 @@ export default definePlugin<PluginContextTier1>({
     save_forms: saveForms,
 
     list_forms: async (ctx) => {
-      const rows = await registeredForms(adminQueryOf(ctx));
+      const q = adminQueryOf(ctx);
+      const rows = await registeredForms(q);
+      const notify = await notificationsBySlug(q);
       return {
         forms: rows.map((r) => ({
           slug: r.slug,
           moduleId: r.module_id,
           updatedAt: r.updated_at,
           fields: (r.schema_json?.fields ?? []).map(fieldSummary),
+          notifyTo: notify.get(r.slug) ?? [],
         })),
       };
     },
+
+    set_notifications: setNotifications,
+
+    /** The worker (`workers` below): mail the messages that arrived since the last run. */
+    _notify: runNotifications,
 
     delete_forms: async (ctx, args) => {
       const input = deleteFormsArgs.parse(args);
@@ -609,6 +649,12 @@ export default definePlugin<PluginContextTier1>({
       return { findings: formFindings(modules, definitions) };
     },
   },
+  /**
+   * #1525 — every tick: mail what arrived since the last run. Live only
+   * (the default): staging submissions are test data, and staging mails
+   * only the team.
+   */
+  workers: [{ name: "notify_new_submissions", cron: "* * * * *", operationName: "_notify" }],
   writeHintsOperation: "write_hints",
   auditFindingsOperation: "audit_findings",
   clientFiles: { "runtime.js": FORMS_RUNTIME_JS, "runtime.css": RUNTIME_CSS },
@@ -720,8 +766,37 @@ export default definePlugin<PluginContextTier1>({
           columns: [
             { key: "slug", label: "Form", format: "text" },
             { key: "fields", label: "Fields", format: "json" },
+            { key: "notifyTo", label: "Mailed to", format: "json" },
             { key: "updatedAt", label: "Changed", format: "datetime" },
           ],
+        },
+        {
+          kind: "form",
+          id: "notifications",
+          title: "Mail new messages",
+          description:
+            "Every new message of a form is mailed to these addresses within minutes, with the visitor's address as Reply-To. Each new address gets a confirmation mail first. Leave the addresses empty to stop the mail.",
+          operation: "set_notifications",
+          fields: [
+            {
+              arg: "formSlug",
+              label: "Form",
+              input: "text",
+              required: true,
+              maxLength: 64,
+              placeholder: "enquiry",
+            },
+            {
+              arg: "to",
+              label: "Addresses",
+              input: "textarea",
+              required: false,
+              maxLength: 2000,
+              placeholder: "sales@example.com, info@example.com",
+            },
+          ],
+          submitLabel: "Save",
+          successMessage: "Saved.",
         },
       ],
     },
@@ -751,7 +826,7 @@ export default definePlugin<PluginContextTier1>({
     {
       name: "list_forms",
       description:
-        "The registered visitor forms: slug, the module that registered it, and the fields the site accepts (type, required, choices).",
+        "The registered visitor forms: slug, the module that registered it, the fields the site accepts (type, required, choices) and the addresses its messages are mailed to.",
       operationName: "list_forms",
       inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
     },
@@ -771,6 +846,31 @@ export default definePlugin<PluginContextTier1>({
             minItems: 1,
             maxItems: MAX_DELETE_FORMS,
             items: { type: "string" },
+          },
+        },
+      },
+    },
+    {
+      name: "set_form_notifications",
+      description:
+        "Set the addresses that get every message of one form by mail (with the visitor's address as Reply-To), or turn the mail off with an empty list. " +
+        `Use the addresses the operator names (a shared mailbox like info@ works); at most ${MAX_NOTIFY_RECIPIENTS}, replacing the form's list. ` +
+        "APPROVAL-GATED: visitor data leaves the site, so this PAUSES for the Owner's Approve in the chat; do not claim it is set until approved. " +
+        "Each new address then gets a confirmation mail; without a working mail transport (Settings → Email) nothing is saved and the error says so. Mail goes out for the live site only.",
+      operationName: "set_notifications",
+      requiredPermission: "settings.write",
+      approvalMode: "user-approval",
+      approvalPreviewFullArgs: ["to"],
+      inputJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["formSlug", "to"],
+        properties: {
+          formSlug: { type: "string" },
+          to: {
+            type: "array",
+            maxItems: MAX_NOTIFY_RECIPIENTS,
+            items: { type: "string", format: "email", maxLength: 254 },
           },
         },
       },

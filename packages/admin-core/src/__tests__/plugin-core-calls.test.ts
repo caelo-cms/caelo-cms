@@ -92,6 +92,10 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
       notBackground:
         "save_forms (an AI tool, the modules it names) and audit_findings (the Stage audit, every module: readScope site by design, #1829)",
     },
+    // #1525 — the notification worker, every tick: the pages its new
+    // messages came from, and the site's name.
+    "pages.list": { measured: ["pages.list {pageIds}"] },
+    "site_defaults.get": { measured: ["site_defaults.get"] },
   },
   "international-site": {
     "content_instances.get": { measured: ["content_instances.get"] },

@@ -98,7 +98,8 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   {
     op: "site_defaults.get",
     ctx: "system",
-    plugins: ["international-site"],
+    // forms (#1525): the notification worker names the site in its mails.
+    plugins: ["international-site", "forms"],
     input: () => ({}),
   },
   // The Live Mode first paint and the changes pill.
@@ -128,7 +129,8 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     op: "pages.list",
     label: "pages.list {pageIds}",
     ctx: "chat",
-    plugins: ["international-site"],
+    // forms (#1525): the notification worker names the pages new messages came from.
+    plugins: ["international-site", "forms"],
     input: (r) => ({ pageIds: [r.pageId] }),
   },
   // #1269 — the editor's page search: the fixture's one "Zebrafinch"
