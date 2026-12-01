@@ -20,8 +20,8 @@ import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
 
-/** The shipped plugins, dependencies first (ratings requires consent-manager, site-assistant site-search). */
-export const SHIPPED_PLUGINS = [
+/** Every shipped plugin, dependencies first (ratings requires consent-manager, site-assistant site-search). */
+const EVERY_SHIPPED_PLUGIN = [
   intlPlugin,
   consentPlugin,
   authPlugin,
@@ -34,6 +34,26 @@ export const SHIPPED_PLUGINS = [
   // Requires site-search: after it.
   siteAssistantPlugin,
 ] as const;
+
+/**
+ * #1772 load evidence (evidence branch only) — `SCALE_GATE_PLUGINS` names
+ * the plugins a run activates (comma-separated slugs), for a site of a
+ * production install's shape instead of every shipped plugin. The fixture
+ * and the load read the same value, so both must run with it. Unset: all.
+ */
+function selectedPlugins(): readonly (typeof EVERY_SHIPPED_PLUGIN)[number][] {
+  const raw = (process.env.SCALE_GATE_PLUGINS ?? "").trim();
+  if (raw === "") return EVERY_SHIPPED_PLUGIN;
+  const wanted = raw.split(",").map((s) => s.trim());
+  const unknown = wanted.filter((w) => !EVERY_SHIPPED_PLUGIN.some((p) => p.slug === w));
+  if (unknown.length > 0) {
+    throw new Error(`SCALE_GATE_PLUGINS names no shipped plugin: ${unknown.join(", ")}`);
+  }
+  return EVERY_SHIPPED_PLUGIN.filter((p) => wanted.includes(p.slug));
+}
+
+/** The plugins this run activates, dependencies first. */
+export const SHIPPED_PLUGINS = selectedPlugins();
 
 /** Their slugs. */
 export const SHIPPED_PLUGIN_SLUGS: readonly string[] = SHIPPED_PLUGINS.map((p) => p.slug);

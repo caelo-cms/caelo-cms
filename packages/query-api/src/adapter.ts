@@ -489,8 +489,29 @@ export class DatabaseAdapter {
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
+    // #1772 LOAD EVIDENCE ONLY (branch perf/1772-load-evidence, never
+    // shipped): `CAELO_DB_PREPARE=off` opens both pools with Bun.SQL's
+    // documented `prepare: false` (bun-types sql.d.ts: "PostgreSQL only. Use
+    // named prepared statements. Each connection keeps the 1,024 it used
+    // last. @default true"), to measure what the statement cache costs a
+    // backend in memory and what it saves in time.
+    const prepareSwitch = process.env.CAELO_DB_PREPARE;
+    if (
+      prepareSwitch !== undefined &&
+      prepareSwitch !== "" &&
+      prepareSwitch !== "on" &&
+      prepareSwitch !== "off"
+    ) {
+      throw new Error(`CAELO_DB_PREPARE must be "on" or "off", got "${prepareSwitch}"`);
+    }
+    const prepare = prepareSwitch === "off" ? { prepare: false } : {};
     const open = (url: string, max: number | undefined): SQL =>
-      new SQL(url, max === undefined ? { idleTimeout, ...tls } : { max, idleTimeout, ...tls });
+      new SQL(
+        url,
+        max === undefined
+          ? { idleTimeout, ...tls, ...prepare }
+          : { max, idleTimeout, ...tls, ...prepare },
+      );
     this.#adminRaw =
       config.adminDatabaseUrl === null ? null : open(config.adminDatabaseUrl, poolMax);
     this.#publicRaw = open(config.publicDatabaseUrl, publicPoolMax);

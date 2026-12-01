@@ -140,7 +140,8 @@ export function summariseCpu(
   };
 }
 
-function dockerExec(container: string, args: readonly string[]): Promise<string> {
+/** Run a command in a container; rejects on a non-zero exit. Exported for the #1772 evidence readings (evidence.ts). */
+export function dockerExec(container: string, args: readonly string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn("docker", ["exec", container, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -174,11 +175,16 @@ export interface StatementCost {
 }
 
 /** psql in the database container as its superuser (the image's POSTGRES_USER). */
-function psqlInContainer(container: string, statement: string): Promise<string> {
+export function psqlInContainer(
+  container: string,
+  statement: string,
+  database = "postgres",
+): Promise<string> {
+  if (!/^[a-z_]+$/.test(database)) throw new Error(`not a database name: ${database}`);
   return dockerExec(container, [
     "sh",
     "-c",
-    'psql -X -q -At -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -c "$0"',
+    `psql -X -q -At -U "$POSTGRES_USER" -d ${database} -v ON_ERROR_STOP=1 -c "$0"`,
     statement,
   ]);
 }

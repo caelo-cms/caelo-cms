@@ -57,6 +57,15 @@ export interface ScaleGateFixture {
   readonly untranslated: ReadonlyArray<{ readonly id: string; readonly path: string }>;
   /** Published pages editors open and preview. */
   readonly editorPages: ReadonlyArray<{ readonly id: string; readonly path: string }>;
+  /**
+   * #1772 load evidence — every page but the homepage, in both languages:
+   * what the agents read and edit once the translation queue is empty.
+   */
+  readonly editPages: ReadonlyArray<{ readonly id: string; readonly path: string }>;
+  /** #1772 load evidence — the Power-MCP token of the caller that Stages in a loop. */
+  readonly stageToken: string;
+  /** #1772 load evidence — the plugins the fixture activated. */
+  readonly plugins: readonly string[];
 }
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
@@ -67,8 +76,21 @@ const SYS: ExecutionContext = {
 };
 const SITE_BASE_URL = "https://scale-gate.example";
 const PASSWORD = "scale gate password";
-const AGENTS = 20;
-const EDITORS = 5;
+/** #1772 load evidence — the client counts and the share of variants come from the run's inputs. */
+function intEnv(name: string, fallback: number, min: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}`);
+  return n;
+}
+const AGENTS = intEnv("SCALE_GATE_AGENTS", 20, 1);
+const EDITORS = intEnv("SCALE_GATE_EDITORS", 5, 1);
+/** The share of the pages that are German variants (the gate: 0.3; a fully bilingual site: 0.5). */
+const VARIANT_SHARE = Number(process.env.SCALE_GATE_VARIANT_SHARE || "0.3");
+if (!(VARIANT_SHARE > 0 && VARIANT_SHARE <= 0.5)) {
+  throw new Error("SCALE_GATE_VARIANT_SHARE must be in (0, 0.5]");
+}
 const OPEN_CHATS = 20;
 const CATEGORIES = 10;
 /** About one page in this many embeds the third-party video player. */
@@ -99,7 +121,7 @@ async function main(): Promise<void> {
   if (!Number.isInteger(n) || n < 100)
     throw new Error("SCALE_GATE_PAGES must be an integer >= 100");
   const out = argValue("--out", "scale-gate-fixture.json");
-  const sources = Math.round(n * 0.7);
+  const sources = Math.round(n * (1 - VARIANT_SHARE));
   const variants = n - sources;
   const started = Date.now();
   const step = (label: string) =>
@@ -209,13 +231,16 @@ async function main(): Promise<void> {
         '<button type="submit"></button><p data-form-status><span data-form-sent hidden></span>' +
         "<span data-form-error hidden></span></p></form>",
     });
-    const form = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "forms",
-      operationName: "save_forms",
-      args: { moduleIds: [formModule.moduleId] },
-    });
-    if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
+    const active = new Set(SHIPPED_PLUGINS.map((p) => p.slug as string));
+    if (active.has("forms")) {
+      const form = await runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "forms",
+        operationName: "save_forms",
+        args: { moduleIds: [formModule.moduleId] },
+      });
+      if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
+    }
     step(`plugins (${report.loaded.map((p) => p.slug).join(", ")}) + locales + form`);
 
     // --- Structure: categories, a news page type, modules, a mega menu.
@@ -424,12 +449,29 @@ async function main(): Promise<void> {
     });
     step(`pages: ${sources} en + ${variants} de`);
 
+    // #1772 load evidence — a Stage is refused without a published page at
+    // "/": the last English page becomes the homepage (the load leaves it alone).
+    const homeRows = (await asSystem(
+      (tx) => tx`SELECT id::text AS id FROM pages WHERE slug = ${`news-${sources}`}`,
+    )) as unknown as { id: string }[];
+    const homeId = homeRows[0]?.id ?? "";
+    if (!homeId) throw new Error("no page to designate as the homepage");
+    await op(SYS, "pages.set_home_page", { pageId: homeId });
+    // … and without the site's language (every page's <html lang>).
+    await op(SYS, "site_defaults.set_identity", {
+      siteName: "Scale gate",
+      sitePurpose: "A news site for the scale gate's load",
+      siteLanguage: "en",
+    });
+    step("homepage + site language");
+
     // --- Plugin components on pages the editors open (#1390), placed the
     // way add_plugin_to_page places them: one placeholder module per page
     // and plugin (the placeholder names its page), the placements in bulk.
     const editorPages = (await asSystem(
       (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
-                 WHERE slug ~ '^news-[0-9]+$' ORDER BY substring(slug from 6)::int LIMIT 500`,
+                 WHERE slug ~ '^news-[0-9]+$' AND id <> ${homeId}::uuid
+                 ORDER BY substring(slug from 6)::int LIMIT 500`,
     )) as unknown as { id: string; path: string }[];
     const placeholders: { pageId: string; moduleId: string }[] = [];
     for (const [k, slug] of COMPONENT_PLUGIN_SLUGS.entries()) {
@@ -462,23 +504,27 @@ async function main(): Promise<void> {
     });
     // Ratings on a tenth of the English pages, three each: the ratings
     // worker's aggregation has rows to read (visitor data, cms_public).
-    const ratingsRows = (await asSystem(
-      (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
-    )) as unknown as { id: string }[];
-    const ratingsId = ratingsRows[0]?.id ?? "";
-    if (!ratingsId) throw new Error("ratings plugin row missing");
-    const rated = (await asSystem(
-      (tx) => tx`SELECT id::text AS id FROM pages
+    const rated = active.has("ratings")
+      ? ((await asSystem(
+          (tx) => tx`SELECT id::text AS id FROM pages
                  WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
-    )) as unknown as { id: string }[];
-    await rawPublic.begin(async (tx) => {
-      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
-      await tx.unsafe(`
+        )) as unknown as { id: string }[])
+      : [];
+    if (active.has("ratings")) {
+      const ratingsRows = (await asSystem(
+        (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
+      )) as unknown as { id: string }[];
+      const ratingsId = ratingsRows[0]?.id ?? "";
+      if (!ratingsId) throw new Error("ratings plugin row missing");
+      await rawPublic.begin(async (tx) => {
+        await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
+        await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
         SELECT p.id, 'sg-visitor-' || v, 1 + (abs(hashtext(p.id || v::text)) % 5), now()
         FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[]) AS p(id),
              generate_series(1, 3) v`);
-    });
+      });
+    }
     step(`plugin data: ${placeholders.length} component placements, ${rated.length * 3} ratings`);
 
     // --- Chats: twenty open chats on the shared draft, one per editor.
@@ -577,12 +623,21 @@ async function main(): Promise<void> {
       });
       mcpTokens.push(t.plaintextToken);
     }
+    const stage = await op<{ plaintextToken: string }>(ownerCtx, "mcp_tokens.create", {
+      displayName: "scale-gate stage loop",
+      scope: "power",
+    });
     step("mcp tokens");
 
     const untranslated = (await asSystem(
       (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
                  WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int > ${variants}
+                   AND id <> ${homeId}::uuid
                  ORDER BY substring(slug from 6)::int`,
+    )) as unknown as { id: string; path: string }[];
+    const editPages = (await asSystem(
+      (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
+                 WHERE deleted_at IS NULL AND id <> ${homeId}::uuid ORDER BY created_at, id`,
     )) as unknown as { id: string; path: string }[];
     await asSystem((tx) => tx`ANALYZE`);
     await rawPublic`ANALYZE`;
@@ -594,6 +649,9 @@ async function main(): Promise<void> {
       mcpTokens,
       untranslated,
       editorPages,
+      editPages,
+      stageToken: stage.plaintextToken,
+      plugins: SHIPPED_PLUGINS.map((p) => p.slug),
     };
     await Bun.write(out, JSON.stringify(fixture, null, 2));
     step(`wrote ${out}`);

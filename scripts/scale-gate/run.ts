@@ -42,11 +42,26 @@
 import { readFileSync, statSync } from "node:fs";
 import { SQL } from "bun";
 import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts";
+import {
+  type BackendMemorySummary,
+  type HealthSummary,
+  type PgSummary,
+  type PoolLogSummary,
+  type RecordedRuns,
+  readBackendMemory,
+  readRecordedRuns,
+  runStageLoop,
+  type StageLoopSummary,
+  startHealthProbe,
+  startPgSampler,
+  summarisePoolLog,
+} from "./evidence.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
 import {
   addTick,
   countPluginFailures,
   type DbCpuSummary,
+  psqlInContainer,
   resetStatementStats,
   type StatementCost,
   samplePluginFailures,
@@ -150,6 +165,59 @@ export interface ScaleGateReport {
   readonly pass: boolean;
   /** First few distinct error messages, for diagnosis. */
   readonly sampleErrors: readonly string[];
+  /** #1772 load evidence (evidence branch only): the readings of evidence.ts. */
+  readonly evidence: LoadEvidence;
+}
+
+/** #1772 — what a run records to compare admin pool shapes (evidence.ts). */
+export interface LoadEvidence {
+  /** The run's label and the admin's pool settings, as the workflow passed them. */
+  readonly shape: string;
+  readonly adminEnv: Record<string, string>;
+  /** MCP calls of the agents: every request sent, the 429 answers among them, and the calls that never ran. */
+  readonly mcp: {
+    readonly requestsSent: number;
+    readonly answered429: number;
+    /** 429 answers that came within a second (the gate) and later (after waiting for a connection). */
+    readonly answered429AtOnce: number;
+    readonly answered429AfterWaiting: number;
+    /** Calls that ran (a sample each): reads + writes. */
+    readonly callsRun: number;
+    /** Calls that finally failed: an error answer, a timeout, or refused until the run ended. */
+    readonly callsFailed: number;
+    readonly failedByError: number;
+    readonly failedByTimeout: number;
+    readonly refusedUntilTheEnd: number;
+    /** All calls that ran, reads and writes together, ms. */
+    readonly all: {
+      readonly n: number;
+      readonly p50: number;
+      readonly p95: number;
+      readonly max: number;
+    };
+    /** Edits and reads on existing pages (after the translation queue was empty). */
+    readonly editRounds: number;
+    /** The agents' session opens (`/api/mcp/session`) and the 429 answers among them; not part of `requestsSent`. */
+    readonly sessionOpens: number;
+    readonly sessionOpens429: number;
+  };
+  /** Editor previews, first and unchanged together, ms. */
+  readonly previews: {
+    readonly n: number;
+    readonly p50: number;
+    readonly p95: number;
+    readonly max: number;
+  };
+  /** Pool-acquire errors in call answers, per pool. */
+  readonly poolErrorsInAnswers: Record<string, number>;
+  readonly poolLog: PoolLogSummary | null;
+  readonly health: HealthSummary | null;
+  readonly pg: PgSummary | null;
+  readonly backendMemory: BackendMemorySummary | null;
+  readonly stages: StageLoopSummary | null;
+  readonly recordedRuns: RecordedRuns | null;
+  /** Readings that could not be taken, and why. */
+  readonly notes: readonly string[];
 }
 
 /**
@@ -476,33 +544,58 @@ async function assertPluginsRunning(
 async function settle(
   adminDbUrl: string,
   timeoutS: number,
+  pgContainer: string | null = null,
 ): Promise<{ seconds: number; settled: boolean; state: string }> {
-  const sql = new SQL(adminDbUrl, { max: 1 });
+  // #1772 load evidence — with a container, read as its superuser: a shape
+  // whose admin pools fill the server leaves no slot for one more
+  // admin_role connection.
+  const sql = pgContainer ? null : new SQL(adminDbUrl, { max: 1 });
   const started = Date.now();
   let state = "";
-  try {
-    for (;;) {
-      // change_consumers is system-scoped (RLS, migration 0430).
-      const rows = (await sql.begin(async (tx) => {
-        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-        return tx`
+  type Row = { slug: string; registered: boolean; rebuild_pending: boolean; paging: boolean };
+  const readRows = async (): Promise<Row[]> => {
+    if (pgContainer) {
+      const out = await psqlInContainer(
+        pgContainer,
+        `SELECT coalesce(json_agg(t), '[]') FROM (
+           SELECT p.slug, c.name IS NOT NULL AS registered,
+                  coalesce(c.rebuild_pending, true) AS rebuild_pending,
+                  c.page_target IS NOT NULL AS paging
+             FROM plugins p LEFT JOIN change_consumers c ON c.plugin_id = p.id
+            WHERE p.slug IN (${CHANGE_CONSUMER_SLUGS.map((x) => `'${x}'`).join(", ") || "''"})) t`,
+        "cms_admin",
+      );
+      return JSON.parse(out.trim() || "[]") as Row[];
+    }
+    // change_consumers is system-scoped (RLS, migration 0430).
+    return (await (sql as SQL).begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      return tx`
           SELECT p.slug, c.name IS NOT NULL AS registered,
                  coalesce(c.rebuild_pending, true) AS rebuild_pending,
                  c.page_target IS NOT NULL AS paging
           FROM plugins p LEFT JOIN change_consumers c ON c.plugin_id = p.id
           WHERE p.slug IN ${tx(CHANGE_CONSUMER_SLUGS as string[])}`;
-      })) as unknown as {
-        slug: string;
-        registered: boolean;
-        rebuild_pending: boolean;
-        paging: boolean;
-      }[];
-      state = rows
-        .map(
-          (r) =>
-            `${r.slug}: ${!r.registered ? "not registered" : r.rebuild_pending ? "rebuilding" : r.paging ? "reading" : "settled"}`,
-        )
-        .join(", ");
+    })) as unknown as Row[];
+  };
+  try {
+    for (;;) {
+      let rows: Row[];
+      try {
+        rows = await readRows();
+      } catch (e) {
+        // A reading that fails is retried until the timeout, not fatal.
+        rows = [];
+        state = `unreadable: ${(e as Error).message.slice(0, 160)}`;
+      }
+      if (rows.length > 0) {
+        state = rows
+          .map(
+            (r) =>
+              `${r.slug}: ${!r.registered ? "not registered" : r.rebuild_pending ? "rebuilding" : r.paging ? "reading" : "settled"}`,
+          )
+          .join(", ");
+      }
       const seconds = Math.round((Date.now() - started) / 1000);
       if (
         rows.length === CHANGE_CONSUMER_SLUGS.length &&
@@ -514,7 +607,7 @@ async function settle(
       await new Promise((r) => setTimeout(r, 2000));
     }
   } finally {
-    await sql.end();
+    await sql?.end();
   }
 }
 
@@ -572,6 +665,106 @@ async function driveTicks(
   return { summary, errorSamples };
 }
 
+/** Markdown for the #1772 evidence readings. */
+export function evidenceTable(e: LoadEvidence): string {
+  const lines: string[] = ["", `## Load evidence (#1772): shape \`${e.shape}\``, ""];
+  lines.push(
+    `Admin env: ${Object.entries(e.adminEnv)
+      .map(([k, v]) => `${k}=${v === "" ? "(unset)" : v}`)
+      .join(", ")}`,
+    "",
+    "| MCP (agents) | value |",
+    "|---|---|",
+    `| requests sent | ${e.mcp.requestsSent} |`,
+    `| answered 429 | ${e.mcp.answered429} (${e.mcp.answered429AtOnce} within 1 s, ${e.mcp.answered429AfterWaiting} later) |`,
+    `| calls that ran | ${e.mcp.callsRun} |`,
+    `| calls that finally failed | ${e.mcp.callsFailed} (error ${e.mcp.failedByError}, timeout ${e.mcp.failedByTimeout}, refused until the end ${e.mcp.refusedUntilTheEnd}) |`,
+    `| all calls p50 / p95 / max ms (n) | ${e.mcp.all.p50} / ${e.mcp.all.p95} / ${e.mcp.all.max} (${e.mcp.all.n}) |`,
+    `| edit rounds on existing pages | ${e.mcp.editRounds} |`,
+    `| session opens (answered 429) | ${e.mcp.sessionOpens} (${e.mcp.sessionOpens429}) |`,
+    `| editor previews p50 / p95 / max ms (n) | ${e.previews.p50} / ${e.previews.p95} / ${e.previews.max} (${e.previews.n}) |`,
+    `| pool errors in call answers | ${JSON.stringify(e.poolErrorsInAnswers)} |`,
+  );
+  if (e.poolLog) {
+    lines.push(
+      `| pool-acquire error lines in the admin log, per pool | ${JSON.stringify(e.poolLog.acquireTimeoutLines)} |`,
+      `| … by what the pool looked like | ${JSON.stringify(e.poolLog.acquireTimeoutShape)} |`,
+      `| back-pressure log lines (one per 30 s window) | ${e.poolLog.backPressureLines} |`,
+      `| other database trouble in the admin log | ${JSON.stringify(e.poolLog.otherDatabaseLines)} |`,
+    );
+  }
+  if (e.health) {
+    const h = e.health;
+    lines.push(
+      "",
+      `Health (\`${h.url}\` every ${h.intervalSeconds} s, timeout ${h.probeTimeoutMs} ms): ${h.probes} probes, ${h.ok200} × 200, ${h.status503} × 503 ${JSON.stringify(h.errorKinds)}, other ${JSON.stringify(h.otherNon200)}; longest run without a 200: ${h.longestNon200Run}; latency p50 / p95 / max ${h.latencyMs.p50} / ${h.latencyMs.p95} / ${h.latencyMs.max} ms.`,
+    );
+  }
+  if (e.pg) {
+    const g = e.pg;
+    lines.push(
+      "",
+      `Postgres (${g.samples} samples every ${g.intervalSeconds} s, ${g.failedSamples} failed): backends peak ${g.peakBackends}, mean ${g.meanBackends}, peak active ${g.peakActive}, peak idle in transaction ${g.peakIdleInTransaction}; peak per database/role ${JSON.stringify(g.peakByDatabaseRole)}.`,
+      `Container memory: limit ${g.memoryMaxBytes === null ? "none" : Math.round(g.memoryMaxBytes / 1048576)} MB, swap limit ${g.swapMaxBytes === null ? "none / unreadable" : Math.round(g.swapMaxBytes / 1048576)} MB; sampled peak memory ${g.peakMemoryMb} MB (anon ${g.peakAnonMb} MB), sampled peak swap ${g.peakSwapMb} MB; kernel peak memory ${g.kernelPeakMemoryMb} MB, kernel peak swap ${g.kernelPeakSwapMb} MB; memory.events ${JSON.stringify(g.memoryEvents)}; postmaster restarts ${g.postmasterRestarts}.`,
+    );
+    if (g.sampleFailures.length > 0)
+      lines.push(`Sampler failures: ${g.sampleFailures.join(" | ")}`);
+  }
+  if (e.backendMemory) {
+    lines.push(
+      "",
+      "| backends after the load (database/role) | n | memory contexts total MB: median / max / sum | used MB: median / max / sum | private (Pss_Anon + SwapPss) MB: median / max / sum |",
+      "|---|---|---|---|---|",
+      ...Object.entries(e.backendMemory.perDatabaseRole).map(([k, v]) => {
+        const f = (x: { median: number; max: number; sum: number } | null) =>
+          x ? `${x.median} / ${x.max} / ${x.sum}` : "not read";
+        return `| ${k} | ${v.backends} | ${f(v.contextsTotalMb)} | ${f(v.contextsUsedMb)} | ${f(v.privateMb)} |`;
+      }),
+    );
+  }
+  if (e.stages) {
+    const st = e.stages;
+    lines.push(
+      "",
+      `Stages asked: ${st.asked}; builds succeeded ${st.buildsSucceeded}, failed ${st.buildsFailed}, unfinished ${st.unfinished}; audits settled ${st.auditsSettled}; the loop's own MCP calls ${st.calls} (${st.refused429} answered 429).`,
+      "",
+      "| # | sent at s | stage_changes answered after s | build | build seen done after s | build's own time | audit | audit settled after s | 429 | errors |",
+      "|---|---|---|---|---|---|---|---|---|---|",
+      ...st.stages.map(
+        (x) =>
+          `| ${x.n} | ${x.startedAtS} | ${x.answerSeconds} | ${x.build} | ${x.buildSeenAfterSeconds ?? "—"} | ${markdownCell(x.buildReported ?? "—").slice(0, 200)} | ${markdownCell(x.audit ?? "—")} | ${x.auditSeenAfterSeconds ?? "—"} | ${x.refused429} | ${markdownCell(x.errors.join(" ; ")).slice(0, 400)} |`,
+      ),
+    );
+  }
+  if (e.recordedRuns) {
+    lines.push(
+      "",
+      "Build runs the database recorded (deploy_runs):",
+      "",
+      "```json",
+      JSON.stringify(e.recordedRuns.builds, null, 1),
+      "```",
+      "",
+      "Audits the database recorded (quality_audit_runs):",
+      "",
+      "```json",
+      JSON.stringify(e.recordedRuns.audits, null, 1),
+      "```",
+    );
+  }
+  if (e.poolLog) {
+    const quote = (title: string, quotes: readonly string[]) =>
+      quotes.length === 0 ? [] : ["", title, "", ...quotes.flatMap((q) => ["```", q, "```"])];
+    lines.push(
+      ...quote("Pool-acquire errors in the admin log (quoted):", e.poolLog.acquireTimeoutQuotes),
+      ...quote("Back-pressure lines in the admin log (quoted):", e.poolLog.backPressureQuotes),
+      ...quote("Other database trouble in the admin log (quoted):", e.poolLog.otherDatabaseQuotes),
+    );
+  }
+  if (e.notes.length > 0) lines.push("", `Readings not taken: ${e.notes.join(" | ")}`);
+  return lines.join("\n");
+}
+
 async function main(): Promise<void> {
   const fixturePath = arg("--fixture") ?? "scale-gate-fixture.json";
   const baseUrl = (arg("--base-url") ?? process.env.BASE_URL ?? "http://localhost:4391").replace(
@@ -590,6 +783,13 @@ async function main(): Promise<void> {
   const settleConsumers = process.argv.includes("--settle-consumers");
   const settleTimeoutS = Number.parseInt(arg("--settle-timeout") ?? "900", 10);
   const noThink = process.argv.includes("--no-think");
+  // #1772 load evidence (evidence.ts).
+  const shape = arg("--shape") ?? "unnamed";
+  const stageLoop = process.argv.includes("--stage-loop");
+  const stageGraceS = Number.parseInt(arg("--stage-grace") ?? "180", 10);
+  const healthEveryS = Number.parseInt(arg("--health-every") ?? "0", 10);
+  const healthPath = arg("--health-path") ?? "/_caelo/health?deep=1";
+  const evidenceNotes: string[] = [];
   const thinkPath = arg("--think-times") ?? new URL("./think-times.json", import.meta.url).pathname;
   const thinkSeed = Number.parseInt(arg("--think-seed") ?? "1267", 10);
   const thinkTimes = noThink ? null : loadThinkTimes(thinkPath);
@@ -623,9 +823,24 @@ async function main(): Promise<void> {
   const refusals: Record<Measurement, number> = { ...errors };
   const sampleErrors = new Set<string>();
   let poolRefusals = 0;
+  const poolErrorsInAnswers: Record<string, number> = {};
+  const mcp = {
+    sent: 0,
+    at429: 0,
+    at429AtOnce: 0,
+    notRun: 0,
+    editRounds: 0,
+    sessionOpens: 0,
+    sessionOpens429: 0,
+  };
   const noteError = (m: Measurement, message: string) => {
     errors[m] += 1;
-    if (POOL_EXHAUSTED.test(message)) poolRefusals += 1;
+    if (POOL_EXHAUSTED.test(message)) {
+      poolRefusals += 1;
+      const pool = /the (admin|public) database pool had no free connection/.exec(message)?.[1];
+      const key = pool ?? "unnamed";
+      poolErrorsInAnswers[key] = (poolErrorsInAnswers[key] ?? 0) + 1;
+    }
     if (sampleErrors.size < 12) sampleErrors.add(`${m}: ${message.slice(0, 300)}`);
   };
 
@@ -672,7 +887,7 @@ async function main(): Promise<void> {
   await assertPluginsRunning(baseUrl, fixture, timeoutMs);
   if (pgContainer) await resetStatementStats(pgContainer);
   const pgSettleStart = sizeOf(pgLog);
-  const settled = settleConsumers ? await settle(adminDbUrl, settleTimeoutS) : null;
+  const settled = settleConsumers ? await settle(adminDbUrl, settleTimeoutS, pgContainer) : null;
   const settleStatements = pgContainer ? await topStatements(pgContainer, 15) : null;
   if (settled) {
     console.log(
@@ -693,15 +908,30 @@ async function main(): Promise<void> {
     const token = fixture.mcpTokens[index];
     if (!token) throw new Error(`fixture has no MCP token for agent ${index}`);
     const headers = { "content-type": "application/json", "x-caelo-mcp-token": token };
-    const opened = await fetch(`${baseUrl}/api/mcp/session`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ newSession: true, title: `Scale-gate agent ${index + 1}` }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!opened.ok)
-      throw new Error(`agent ${index}: open session ${opened.status} ${await opened.text()}`);
-    const chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
+    // #1772 load evidence — an agent whose session open is refused (429)
+    // waits and opens it again, as it does for a tool call; with small
+    // pools fifteen opens in the same instant are refused in part.
+    let chatSessionId = "";
+    for (;;) {
+      mcp.sessionOpens += 1;
+      const opened = await fetch(`${baseUrl}/api/mcp/session`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ newSession: true, title: `Scale-gate agent ${index + 1}` }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (opened.status === 429) {
+        mcp.sessionOpens429 += 1;
+        const wait = retryAfterSeconds(await opened.text());
+        if (Date.now() + wait * 1000 >= deadline) return;
+        await Bun.sleep(wait * 1000);
+        continue;
+      }
+      if (!opened.ok)
+        throw new Error(`agent ${index}: open session ${opened.status} ${await opened.text()}`);
+      chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
+      break;
+    }
     // The model writes each tool call before the agent sends it: one of the
     // measured steps (think.ts). False when the wait would outlast the run.
     const thinker = thinkTimes ? thinkSampler(thinkTimes, thinkSeed, index) : null;
@@ -719,6 +949,8 @@ async function main(): Promise<void> {
       const t0 = performance.now();
       for (;;) {
         let refusedFor: number | null = null;
+        mcp.sent += 1;
+        const sentAt = performance.now();
         const value = await timed(
           m,
           `${baseUrl}/api/mcp/tool`,
@@ -738,15 +970,49 @@ async function main(): Promise<void> {
         );
         if (refusedFor === null) return value;
         refusals[m] += 1;
+        mcp.at429 += 1;
+        if (performance.now() - sentAt < 1000) mcp.at429AtOnce += 1;
         // Out of time to retry: the call never ran, so the agent stops here
         // rather than go on to a step that needs it (a write after a refused read).
-        if (Date.now() + refusedFor * 1000 >= deadline) return NOT_RUN;
+        if (Date.now() + refusedFor * 1000 >= deadline) {
+          mcp.notRun += 1;
+          return NOT_RUN;
+        }
         await Bun.sleep(refusedFor * 1000);
       }
     };
+    // #1772 load evidence — once every page is translated the agent goes on
+    // with edits and reads on existing pages (its own share of them, so two
+    // agents never write the same page): read the page, write its content.
+    const mine = (fixture.editPages ?? []).filter((_, i) => i % agents === index);
+    let round = 0;
     while (Date.now() < deadline) {
       const page = queue.shift();
-      if (!page) return;
+      if (!page) {
+        const target = mine[round % Math.max(1, mine.length)];
+        if (!target) return;
+        round += 1;
+        if (!(await think())) return;
+        if ((await tool("mcp_read", "inspect_page_render", { pageId: target.id })) === NOT_RUN)
+          return;
+        if (!(await think())) return;
+        const wrote = await tool("mcp_write", "set_page_module_content_many", {
+          items: [
+            {
+              pageId: target.id,
+              blockName: "content",
+              position: 0,
+              contentValues: {
+                heading: `Edited ${round} by agent ${index + 1}: ${target.path}`,
+                body: `<p>${`Edit ${round} of agent ${index + 1}. `.repeat(20)}</p>`,
+              },
+            },
+          ],
+        });
+        if (wrote === NOT_RUN) return;
+        if (wrote !== null) mcp.editRounds += 1;
+        continue;
+      }
       if (!(await think())) return;
       if ((await tool("mcp_read", "inspect_page_render", { pageId: page.id })) === NOT_RUN) return;
       if (!(await think())) return;
@@ -833,7 +1099,30 @@ async function main(): Promise<void> {
   );
   if (pgContainer) await resetStatementStats(pgContainer);
   const sampler = pgContainer ? await startCpuSampler(pgContainer, cpuIntervalS) : null;
-  deadline = Date.now() + durationS * 1000;
+  const loadStartedMs = Date.now();
+  deadline = loadStartedMs + durationS * 1000;
+  // #1772 load evidence: the health probe, the database's backends and
+  // memory, and Stages one after the other, all for the whole load.
+  const health =
+    healthEveryS > 0 ? startHealthProbe(`${baseUrl}${healthPath}`, healthEveryS, timeoutMs) : null;
+  const pgSampler = pgContainer ? startPgSampler(pgContainer, cpuIntervalS) : null;
+  const stageRun =
+    stageLoop && fixture.stageToken
+      ? runStageLoop({
+          baseUrl,
+          token: fixture.stageToken,
+          deadline: () => deadline,
+          graceSeconds: stageGraceS,
+          pollSeconds: 5,
+          callTimeoutMs: 120_000,
+          loadStartedMs,
+        }).catch((e: unknown) => {
+          evidenceNotes.push(`stage loop stopped: ${(e as Error).message.slice(0, 300)}`);
+          return null;
+        })
+      : null;
+  if (stageLoop && !fixture.stageToken)
+    evidenceNotes.push("--stage-loop: the fixture has no stageToken");
   const ticks =
     tickEveryS > 0
       ? driveTicks(baseUrl, internalSecret, tickEveryS, () => Date.now() < deadline)
@@ -843,7 +1132,29 @@ async function main(): Promise<void> {
     ...Array.from({ length: editors }, (_, i) => editor(i)),
   ]);
   const dbCpu = sampler ? await sampler.stop() : null;
-  const loadStatements = pgContainer ? await topStatements(pgContainer, 15) : null;
+  const healthSummary = health ? await health.stop() : null;
+  // What the backends hold, before anything else touches them.
+  const note = async <T>(what: string, read: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await read();
+    } catch (e) {
+      evidenceNotes.push(`${what}: ${(e as Error).message.slice(0, 300)}`);
+      return null;
+    }
+  };
+  const backendMemory = pgContainer
+    ? await note("backend memory", () => readBackendMemory(pgContainer, pgLog))
+    : null;
+  const loadStatements = pgContainer
+    ? await note("pg_stat_statements", () => topStatements(pgContainer, 15))
+    : null;
+  // The Stage in flight is followed for its grace time; the database is
+  // sampled until then.
+  const stageSummary = stageRun ? await stageRun : null;
+  const pgSummary = pgSampler ? await note("database sampler", () => pgSampler.stop()) : null;
+  const recordedRuns = pgContainer
+    ? await note("recorded runs", () => readRecordedRuns(pgContainer, startedAt))
+    : null;
   const tickSummary = ticks ? await ticks : null;
   for (const r of results) {
     if (r.status === "rejected") {
@@ -870,6 +1181,52 @@ async function main(): Promise<void> {
     countNewMatches(adminLog, adminLogStart, POOL_EXHAUSTED),
   );
   const lockWaitsOver100ms = countNewMatches(pgLog, pgLogStart, /still waiting for/);
+  const flat = (xs: readonly number[]) => {
+    const sorted = [...xs].sort((a, b) => a - b);
+    return {
+      n: sorted.length,
+      p50: Math.round(percentile(sorted, 50)),
+      p95: Math.round(percentile(sorted, 95)),
+      max: Math.round(sorted.at(-1) ?? 0),
+    };
+  };
+  const failedByError = errors.mcp_read + errors.mcp_write;
+  const failedByTimeout = timeouts.mcp_read + timeouts.mcp_write;
+  const evidence: LoadEvidence = {
+    shape,
+    adminEnv: {
+      CAELO_DB_POOL_MAX: process.env.SCALE_GATE_ADMIN_POOL_MAX ?? "(not passed)",
+      CAELO_DB_PUBLIC_POOL_MAX: process.env.SCALE_GATE_ADMIN_PUBLIC_POOL_MAX ?? "(not passed)",
+      CAELO_DB_PREPARE: process.env.SCALE_GATE_ADMIN_PREPARE ?? "(not passed)",
+    },
+    mcp: {
+      requestsSent: mcp.sent,
+      answered429: mcp.at429,
+      answered429AtOnce: mcp.at429AtOnce,
+      answered429AfterWaiting: mcp.at429 - mcp.at429AtOnce,
+      callsRun:
+        samples.mcp_read.length + samples.mcp_write.length - failedByError - failedByTimeout,
+      callsFailed: failedByError + failedByTimeout + mcp.notRun,
+      failedByError,
+      failedByTimeout,
+      refusedUntilTheEnd: mcp.notRun,
+      all: flat([...samples.mcp_read, ...samples.mcp_write]),
+      editRounds: mcp.editRounds,
+      sessionOpens: mcp.sessionOpens,
+      sessionOpens429: mcp.sessionOpens429,
+    },
+    previews: flat([...samples.preview, ...samples.unchanged_preview]),
+    poolErrorsInAnswers,
+    poolLog: adminLog
+      ? summarisePoolLog(readFileSync(adminLog).subarray(adminLogStart).toString("utf8"))
+      : null,
+    health: healthSummary,
+    pg: pgSummary,
+    backendMemory,
+    stages: stageSummary,
+    recordedRuns,
+    notes: evidenceNotes,
+  };
   const report: ScaleGateReport = {
     startedAt,
     durationSeconds: durationS,
@@ -919,9 +1276,11 @@ async function main(): Promise<void> {
       settled?.settled !== false &&
       pluginsPass(pluginFailures, tickSummary ? tickSummary.summary : null),
     sampleErrors: [...sampleErrors],
+    evidence,
   };
   await Bun.write(reportPath, JSON.stringify(report, null, 2));
   console.log(reportTable(report));
+  console.log(evidenceTable(evidence));
   if (report.sampleErrors.length > 0) {
     console.log(`\nSample errors:\n${report.sampleErrors.map((s) => `- ${s}`).join("\n")}`);
   }

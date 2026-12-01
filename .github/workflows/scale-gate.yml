@@ -13,18 +13,60 @@ on:
     - cron: "17 2 * * *"
   pull_request:
     types: [labeled, synchronize]
+  # #1772 LOAD EVIDENCE (branch perf/1772-load-evidence only, never merged):
+  # a manual run takes the site's shape, the clients, the admin's pool
+  # settings and a label, so several shapes run side by side.
   workflow_dispatch:
+    inputs:
+      shape:
+        description: "Label of this run (part of the concurrency group, the report and the artifact name)"
+        required: true
+        default: "after"
+      pages:
+        description: "Pages of the fixture"
+        default: "362"
+      variant_share:
+        description: "Share of the pages that are German variants (0.5 = every page in two languages)"
+        default: "0.5"
+      plugins:
+        description: "Active plugins, comma-separated slugs (empty = every shipped plugin)"
+        default: "comments,consent-manager,international-site,seo,site-assistant,site-search"
+      agents:
+        description: "MCP agents"
+        default: "15"
+      editors:
+        description: "Editors in Live Mode"
+        default: "1"
+      duration:
+        description: "Seconds of load"
+        default: "600"
+      pool_max:
+        description: "CAELO_DB_POOL_MAX of the admin (empty = unset, Bun's 10)"
+        default: ""
+      public_pool_max:
+        description: "CAELO_DB_PUBLIC_POOL_MAX of the admin (empty = unset)"
+        default: ""
+      prepare:
+        description: "Bun.SQL prepared statements in the admin: on | off (measurement only)"
+        default: "on"
+      stage_loop:
+        description: "Stage in a loop for the whole load"
+        type: boolean
+        default: true
+      stage_grace:
+        description: "Seconds a Stage in flight is followed after the load ended"
+        default: "180"
 
 permissions:
   contents: read
 
 concurrency:
-  group: scale-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: scale-gate-${{ github.event.pull_request.number || github.ref }}-${{ inputs.shape || 'gate' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   scale-gate:
-    name: Scale gate (50k pages, 20 agents, 5 editors)
+    name: Scale gate (${{ inputs.shape || '50k pages, 20 agents, 5 editors' }})
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf-gate')
     runs-on: ubuntu-latest
@@ -49,8 +91,20 @@ jobs:
       CAELO_SECRET_KEK: "0000000000000000000000000000000000000000000000000000000000000001"
       # Signs the scheduler ticks the load drives (#1390); this run only.
       CAELO_INTERNAL_SECRET: scale-gate-internal-secret-0000000000000001
-      SCALE_GATE_PAGES: "50000"
-      SCALE_GATE_DURATION: "300"
+      SCALE_GATE_PAGES: ${{ inputs.pages || '50000' }}
+      SCALE_GATE_DURATION: ${{ inputs.duration || '300' }}
+      # #1772 load evidence: the fixture and the load read these.
+      SCALE_GATE_SHAPE: ${{ inputs.shape || 'gate' }}
+      SCALE_GATE_VARIANT_SHARE: ${{ inputs.variant_share || '0.3' }}
+      SCALE_GATE_PLUGINS: ${{ inputs.plugins }}
+      SCALE_GATE_AGENTS: ${{ inputs.agents || '20' }}
+      SCALE_GATE_EDITORS: ${{ inputs.editors || '5' }}
+      SCALE_GATE_STAGE_LOOP: ${{ inputs.stage_loop && '1' || '0' }}
+      SCALE_GATE_STAGE_GRACE: ${{ inputs.stage_grace || '180' }}
+      # What the admin container gets (empty = not set there).
+      SCALE_GATE_ADMIN_POOL_MAX: ${{ inputs.pool_max }}
+      SCALE_GATE_ADMIN_PUBLIC_POOL_MAX: ${{ inputs.public_pool_max }}
+      SCALE_GATE_ADMIN_PREPARE: ${{ inputs.prepare || 'on' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,8 +194,31 @@ jobs:
       # 1 vCPU / 2 GiB, like the Cloud Run admin. Non-production NODE_ENV so
       # the shipped plugins are dev-signed at boot, as in the E2E suite. The
       # load drives the scheduler tick itself, so the dev clock is off.
-      - name: Start the admin (1 vCPU, 2 GiB)
+      # #1772 load evidence — a Stage's audit reads the staged build over
+      # HTTP (a development checkout's staging port, CAELO_STAGING_BASE_URL):
+      # serve the directory the self-hosted publisher writes, resolved per
+      # request. The admin container shares the host network.
+      - name: Serve the staging directory (for the Stage loop's audits)
         run: |
+          mkdir -p apps/admin/output/staging/current
+          # The plugins' search indexes of a Stage (collections) need a store.
+          mkdir -p apps/admin/output/collections-staging apps/admin/output/collections-live
+          nohup python3 -m http.server 8081 --bind 127.0.0.1 \
+            --directory "$PWD/apps/admin/output/staging/current" > staging-server.log 2>&1 &
+          for i in $(seq 1 20); do
+            curl -s -o /dev/null http://127.0.0.1:8081/ && break
+            sleep 0.5
+          done
+
+      - name: Start the admin (1 vCPU, 2 GiB)
+        env:
+          # #1772 load evidence: the pool settings of this run's shape. An
+          # empty value reads as unset in the adapter (Bun's default of 10).
+          CAELO_DB_POOL_MAX: ${{ env.SCALE_GATE_ADMIN_POOL_MAX }}
+          CAELO_DB_PUBLIC_POOL_MAX: ${{ env.SCALE_GATE_ADMIN_PUBLIC_POOL_MAX }}
+          CAELO_DB_PREPARE: ${{ env.SCALE_GATE_ADMIN_PREPARE }}
+        run: |
+          echo "admin pools: CAELO_DB_POOL_MAX='$CAELO_DB_POOL_MAX' CAELO_DB_PUBLIC_POOL_MAX='$CAELO_DB_PUBLIC_POOL_MAX' CAELO_DB_PREPARE='$CAELO_DB_PREPARE'"
           docker run -d --name scale-gate-admin --network host --cpus=1 --memory=2g \
             -v "$PWD":/workspace -w /workspace/apps/admin \
             -e ADMIN_DATABASE_URL -e PUBLIC_ADMIN_DATABASE_URL -e PUBLIC_DATABASE_URL \
@@ -150,6 +227,11 @@ jobs:
             -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
             -e CAELO_SEARCH_NOTIFY=off \
             -e CAELO_SITE_URL=https://scale-gate.example \
+            -e CAELO_DB_POOL_MAX -e CAELO_DB_PUBLIC_POOL_MAX -e CAELO_DB_PREPARE \
+            -e CAELO_STAGING_BASE_URL=http://localhost:8081 \
+            -e CAELO_LIGHTHOUSE_CHILD=/workspace/scripts/scale-gate/lighthouse-standin.ts \
+            -e CAELO_COLLECTIONS_STAGING_STORE=file:///workspace/apps/admin/output/collections-staging \
+            -e CAELO_COLLECTIONS_LIVE_STORE=file:///workspace/apps/admin/output/collections-live \
             oven/bun:1.4.5 bun run build/index.js
           docker logs -f scale-gate-admin > admin.log 2>&1 &
           for i in $(seq 1 120); do
@@ -161,11 +243,30 @@ jobs:
       - name: Run the load
         run: |
           set -o pipefail
+          # #1772 load evidence: a manual run records without a verdict
+          # (--baseline), probes the deep health check every 5 s and, when
+          # asked, Stages in a loop.
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            EXTRA="--baseline --shape $SCALE_GATE_SHAPE --health-every 5 --stage-grace $SCALE_GATE_STAGE_GRACE"
+            if [ "$SCALE_GATE_STAGE_LOOP" = "1" ]; then EXTRA="$EXTRA --stage-loop"; fi
+          fi
           bun scripts/scale-gate/run.ts --fixture scale-gate-fixture.json \
             --base-url "$ORIGIN" --duration "$SCALE_GATE_DURATION" \
             --admin-log admin.log --pg-log pg-log/postgres.log --report scale-gate-report.json \
-            --pg-container scale-gate-pg --tick-every 60 --settle-consumers \
+            --pg-container scale-gate-pg --tick-every 60 --settle-consumers $EXTRA \
             | tee scale-gate-report.md
+
+      # #1772 load evidence: what the containers used, as Docker counted it.
+      - name: Container stats
+        if: always()
+        run: |
+          docker stats --no-stream scale-gate-pg scale-gate-admin | tee container-stats.txt || true
+          for c in scale-gate-pg scale-gate-admin; do
+            echo "== $c"; docker inspect -f '{{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' "$c" || true
+            docker exec "$c" sh -c 'for f in memory.current memory.peak memory.swap.current memory.swap.peak memory.max memory.swap.max; do printf "%s " "$f"; cat /sys/fs/cgroup/$f 2>/dev/null || echo NA; done; cat /sys/fs/cgroup/memory.events' || true
+          done | tee -a container-stats.txt
+          free -m | tee -a container-stats.txt
 
       - name: Summary
         if: always()
@@ -175,12 +276,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: scale-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          name: scale-gate-${{ inputs.shape || 'gate' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             scale-gate-report.json
             scale-gate-report.md
             admin.log
             pg-log/postgres.log
             postgres-stderr.log
+            container-stats.txt
+            staging-server.log
           if-no-files-found: warn
           retention-days: 30
