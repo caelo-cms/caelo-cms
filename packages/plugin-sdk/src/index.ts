@@ -1838,6 +1838,14 @@ export const pluginManifest = z
           );
       }
     }
+    for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
+      for (const [j, t] of (sub.tables ?? []).entries())
+        if (!m.adminSchema?.[t])
+          issueAt(
+            ["contentFeed", "subscriptions", i, "tables", j],
+            `contentFeed subscribes to rows of "${t}", which adminSchema does not declare`,
+          );
+    }
     for (const { table: t } of runInputTables(m.contentFeed)) {
       if (!m.adminSchema?.[t])
         issueAt(

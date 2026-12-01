@@ -429,13 +429,51 @@ describe("groups and linked pages on the content feed (#1843 wave 4)", () => {
     ).toEqual([
       "two ownRows tables declare a `group` — one table says which pages belong together",
     ]);
+    // A draft item may bring its group's rows (it comes alone); the pages
+    // a built page links to are a staged page's.
     expect(
       messages(
-        sub({ feed: "draft", items: "modules", ownRows: [{ table: "t", key: "id", group: "g" }] }),
+        sub({
+          feed: "draft",
+          lines: "main",
+          items: "modules",
+          ownRows: [{ table: "t", key: "id", group: "g" }],
+        }),
       ),
-    ).toEqual([
-      'ownRows `group` and `linked` describe staged pages (feed: "stage"): a draft item comes alone',
+    ).toEqual([]);
+    expect(
+      messages(
+        sub({
+          feed: "draft",
+          lines: "main",
+          items: "modules",
+          ownRows: [{ table: "t", key: "id", linked: true }],
+        }),
+      ),
+    ).toContain(
+      'ownRows `linked` describes staged pages (feed: "stage"): it reads the pages a built page links to',
+    );
+    // A draft subscription names its lines; the stage feed has one.
+    expect(messages(sub({ feed: "draft", items: "modules" }))[0]).toContain(
+      "a draft subscription names the lines it follows",
+    );
+    expect(messages(sub({ lines: "main" }))).toEqual([
+      "the stage feed has one line, the staged build: drop lines",
     ]);
+    // Details belong to one kind of item each.
+    expect(
+      messages(sub({ feed: "draft", lines: "main", items: "modules", details: ["content"] })),
+    ).toEqual(['draft modules do not carry "content" — they carry "layoutPlacements"']);
+    expect(messages(sub({ details: ["shownOn"] }))[0]).toContain(
+      '"shownOn" is a detail of draft items',
+    );
+    // Own rows as items name their tables, and only they do.
+    expect(messages(sub({ feed: "draft", lines: "main", items: "ownRows" }))[0]).toContain(
+      "names their tables",
+    );
+    expect(
+      messages(sub({ feed: "draft", lines: "main", items: "ownRows", tables: ["t"] })),
+    ).toEqual([]);
   });
 });
 

@@ -34,14 +34,18 @@ import {
   type ContentFeedDraftItems,
   type ContentFeedDraftList,
   type ContentFeedDraftPage,
+  type ContentFeedLayoutPlacement,
   type ContentFeedListEntry,
   type ContentFeedModule,
+  type ContentFeedOwnRowChange,
   type ContentFeedPassProgress,
   type ContentFeedRow,
   type ContentFeedRunInputs,
   type ContentFeedSharedContent,
   type ContentFeedSubscription,
   contentFeedAnswer,
+  type DraftFeedDetail,
+  type DraftFeedLines,
   FEED_CALL_BYTES,
   FEED_DRAFT_CALL_ITEMS,
   FEED_NEEDS_KEYS_MAX,
@@ -109,11 +113,33 @@ const READ_OP: Readonly<Record<DraftKind, string>> = {
   pages: "pages.list",
 };
 
+/** The journal kinds of a plugin's own storage rows. */
+const OWN_ROW_KINDS = ["plugin_storage", "plugin_row"] as const;
+
 /** An active plugin's draft-feed subscriptions. */
 export interface DraftSubscriber {
   readonly plugin: LoadedPlugin;
   /** Per kind it subscribes to, its subscription. */
   readonly kinds: ReadonlyMap<DraftKind, ContentFeedSubscription>;
+  /** Its subscription to its own rows (`items: "ownRows"`), if it has one. */
+  readonly own: ContentFeedSubscription | null;
+}
+
+/** The lines a subscription follows (the manifest requires them of a draft subscription). */
+function linesOf(s: ContentFeedSubscription): DraftFeedLines {
+  if (s.lines === undefined)
+    throw new Error(`draft subscription "${s.name}" names no lines — this is a fault in Caelo`);
+  return s.lines;
+}
+
+/** Whether a subscription following `lines` takes a change on `branchId`. */
+function follows(lines: DraftFeedLines, branchId: string | null): boolean {
+  return lines === "all" || (lines === "main") === (branchId === null);
+}
+
+/** Whether the subscription to `kind` asked for `detail`. */
+function wants(sub: DraftSubscriber, kind: DraftKind, detail: DraftFeedDetail): boolean {
+  return (sub.kinds.get(kind)?.details ?? []).includes(detail);
 }
 
 /** The draft feed's journal consumer of a plugin. */
@@ -136,18 +162,42 @@ export function draftSubscribers(): DraftSubscriber[] {
     if (!hasGrantedCapability(plugin, "change_journal")) continue;
     if (!hasGrantedCapability(plugin, "cms_admin")) continue;
     const kinds = new Map<DraftKind, ContentFeedSubscription>();
-    for (const s of feed.subscriptions) if (s.feed === "draft") kinds.set(s.items as DraftKind, s);
-    if (kinds.size > 0) out.push({ plugin, kinds });
+    let own: ContentFeedSubscription | null = null;
+    for (const s of feed.subscriptions) {
+      if (s.feed !== "draft") continue;
+      if (s.items === "ownRows") own = s;
+      else kinds.set(s.items as DraftKind, s);
+    }
+    if (kinds.size > 0 || own) out.push({ plugin, kinds, own });
   }
   return out.sort((a, b) => (a.plugin.slug < b.plugin.slug ? -1 : 1));
 }
 
 /** The journal rows a subscriber's consumer reads. */
 export function draftFilter(sub: DraftSubscriber): JournalFilter {
+  const all = [...sub.kinds.values(), ...(sub.own ? [sub.own] : [])];
   return {
-    kinds: [...new Set([...sub.kinds.keys()].flatMap((k) => JOURNAL_KINDS[k]))],
+    kinds: [
+      ...new Set([...sub.kinds.keys()].flatMap((k) => JOURNAL_KINDS[k])),
+      ...(sub.own ? OWN_ROW_KINDS : []),
+    ],
+    // Every subscription follows main alone: the branches' rows are not read.
+    ...(all.every((s) => linesOf(s) === "main") ? { branchId: null } : {}),
     pluginIds: [sub.plugin.pluginId],
+    ...(sub.own ? { pluginTables: sub.own.tables ?? [] } : {}),
   };
+}
+
+/**
+ * The own row a journal row changes: its table (bare) and id; null for
+ * another kind of row. A live row names its table as
+ * `plugin_<slug>.<table>`; a branch's row snapshot carries the bare table
+ * as its parent.
+ */
+export function ownRowOfChange(c: JournalChange): { table: string; id: string } | null {
+  if (!(OWN_ROW_KINDS as readonly string[]).includes(c.kind)) return null;
+  const table = c.kind === "plugin_row" ? c.parentId : (c.table.split(".")[1] ?? null);
+  return table ? { table, id: c.rowId } : null;
 }
 
 /** The item a journal row changes, or null for a row the feed does not hand out. */
@@ -223,6 +273,7 @@ function listEntries(items: readonly ListItem[]): ContentFeedListEntry[] {
 export async function readDraftContents(
   branchId: string | null,
   wanted: Wanted,
+  details: ReadonlySet<DraftFeedDetail> = new Set(),
 ): Promise<Contents> {
   const out: Contents = {
     modules: new Map(),
@@ -301,11 +352,78 @@ export async function readDraftContents(
     });
     for (const p of r.pages) out.pages.set(p.id, p);
   }
+  await readDraftDetails(branchId, out, details);
   return out;
 }
 
-/** What one subscriber is called about in one branch: ids per kind. */
-type Items = Record<DraftKind, string[]>;
+/** Pages one `page_module_content.list_for_pages` call reads. */
+const PAGE_CONTENT_CHUNK = 200;
+
+/**
+ * The details of the items read, each once for the whole batch: the pages'
+ * placements and SEO texts, the pages each content instance shows on, the
+ * modules' layout placements. As stored: links are page references.
+ */
+async function readDraftDetails(
+  branchId: string | null,
+  out: Contents,
+  details: ReadonlySet<DraftFeedDetail>,
+): Promise<void> {
+  if (details.has("content")) {
+    const ids = [...out.pages.keys()];
+    for (let i = 0; i < ids.length; i += PAGE_CONTENT_CHUNK) {
+      const r = await coreRead<{
+        pages: {
+          pageId: string;
+          seo: ContentFeedDraftPage["seo"];
+          placements: ContentFeedDraftPage["placements"];
+        }[];
+      }>(branchId, "page_module_content.list_for_pages", {
+        pageIds: ids.slice(i, i + PAGE_CONTENT_CHUNK),
+      });
+      for (const c of r.pages) {
+        const page = out.pages.get(c.pageId);
+        if (page) out.pages.set(c.pageId, { ...page, placements: c.placements, seo: c.seo });
+      }
+    }
+  }
+  if (details.has("shownOn")) {
+    const ids = [...out.sharedContent.keys()];
+    for (let i = 0; i < ids.length; i += READ_CHUNK) {
+      const r = await coreRead<{ instances: { id: string; pageIds: string[] }[] }>(
+        branchId,
+        "content_instances.rendered_on_many",
+        { ids: ids.slice(i, i + READ_CHUNK) },
+      );
+      for (const inst of r.instances) {
+        const content = out.sharedContent.get(inst.id);
+        if (content) out.sharedContent.set(inst.id, { ...content, shownOn: inst.pageIds });
+      }
+    }
+  }
+  if (details.has("layoutPlacements") && out.modules.size > 0) {
+    const r = await coreRead<{
+      placements: (ContentFeedLayoutPlacement & { moduleId: string })[];
+    }>(branchId, "content_feed.draft_layout_placements", { moduleIds: [...out.modules.keys()] });
+    const byModule = new Map<string, ContentFeedLayoutPlacement[]>();
+    for (const { moduleId, ...placement } of r.placements)
+      byModule.set(moduleId, [...(byModule.get(moduleId) ?? []), placement]);
+    for (const [id, m] of out.modules)
+      out.modules.set(id, { ...m, layoutPlacements: byModule.get(id) ?? [] });
+  }
+}
+
+/** The details any of `subs` asked for. */
+function detailsOf(subs: Iterable<DraftSubscriber>): Set<DraftFeedDetail> {
+  const out = new Set<DraftFeedDetail>();
+  for (const sub of subs)
+    for (const s of sub.kinds.values())
+      for (const d of s.details ?? []) out.add(d as DraftFeedDetail);
+  return out;
+}
+
+/** What one subscriber is called about in one branch: ids per kind, and its own written rows per table. */
+type Items = Record<DraftKind, string[]> & { own?: Record<string, string[]> };
 
 /** The invocation of a draft call: a feed call on the change's branch. */
 function draftInvocation(branchId: string | null): PluginInvocation {
@@ -366,6 +484,63 @@ async function ownRowsOf(
       for (const row of rows) out.get(String(row[key] ?? "").toLowerCase())?.[table]?.push(row);
     }
   }
+  // The rows that share a group value with an item's own row come with it.
+  for (const { table, group } of tables) {
+    if (group === undefined) continue;
+    const values = new Set<string>();
+    for (const rows of out.values())
+      for (const row of rows[table] ?? []) if (row[group] != null) values.add(String(row[group]));
+    const byGroup = new Map<string, ContentFeedRow[]>();
+    const all = [...values];
+    for (let i = 0; i < all.length; i += BULK_KEYS_MAX) {
+      const rows = await query.readByKeys<string, ContentFeedRow>(
+        table,
+        group,
+        all.slice(i, i + BULK_KEYS_MAX),
+      );
+      for (const row of rows)
+        byGroup.set(String(row[group]), [...(byGroup.get(String(row[group])) ?? []), row]);
+    }
+    for (const rows of out.values()) {
+      const own = rows[table] ?? [];
+      const have = new Set(own.map((r) => String(r.id)));
+      for (const g of new Set(own.map((r) => (r[group] == null ? null : String(r[group]))))) {
+        if (g === null) continue;
+        for (const row of byGroup.get(g) ?? []) {
+          if (have.has(String(row.id))) continue;
+          have.add(String(row.id));
+          own.push(row);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** The subscriber's own written rows of a call, as the branch shows them now. */
+async function ownRowChangesOf(
+  sub: DraftSubscriber,
+  query: HostAdminQuery | null,
+  own: Readonly<Record<string, readonly string[]>> | undefined,
+): Promise<ContentFeedOwnRowChange[]> {
+  const out: ContentFeedOwnRowChange[] = [];
+  for (const [table, ids] of Object.entries(own ?? {})) {
+    if (ids.length === 0) continue;
+    if (!query)
+      throw new Error(
+        `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
+      );
+    const found = new Map<string, ContentFeedRow>();
+    for (let i = 0; i < ids.length; i += BULK_KEYS_MAX) {
+      const rows = await query.readByKeys<string, ContentFeedRow>(
+        table,
+        "id",
+        ids.slice(i, i + BULK_KEYS_MAX),
+      );
+      for (const row of rows) found.set(String(row.id), row);
+    }
+    for (const id of ids) out.push({ table, id, row: found.get(id) ?? null });
+  }
   return out;
 }
 
@@ -376,39 +551,60 @@ async function itemsOf(
   items: Items,
   contents: Contents,
 ): Promise<ContentFeedDraftItems> {
-  const build = async <T>(kind: DraftKind, map: Map<string, T>) => {
+  const build = async <T>(kind: DraftKind, map: Map<string, T>, strip: (content: T) => T) => {
     const ids = items[kind];
     const own = await ownRowsOf(sub, query, kind, ids);
-    return ids.map(
-      (id): ContentFeedDraftItem<T> => ({
+    return ids.map((id): ContentFeedDraftItem<T> => {
+      const content = map.get(id);
+      return {
         id,
-        content: map.get(id) ?? null,
+        content: content === undefined ? null : strip(content),
         ownRows: own.get(id) ?? {},
-      }),
-    );
+      };
+    });
   };
+  // The batch's contents carry every detail some subscriber asked for; a
+  // subscriber gets the ones it asked for itself.
   return {
-    modules: await build("modules", contents.modules),
-    sharedContent: await build("sharedContent", contents.sharedContent),
-    lists: await build("lists", contents.lists),
-    pages: await build("pages", contents.pages),
+    modules: await build("modules", contents.modules, (m) => {
+      if (wants(sub, "modules", "layoutPlacements")) return m;
+      const { layoutPlacements: _placements, ...rest } = m;
+      return rest;
+    }),
+    sharedContent: await build("sharedContent", contents.sharedContent, (c) => {
+      if (wants(sub, "sharedContent", "shownOn")) return c;
+      const { shownOn: _pages, ...rest } = c;
+      return rest;
+    }),
+    lists: await build("lists", contents.lists, (l) => l),
+    pages: await build("pages", contents.pages, (p) => {
+      if (wants(sub, "pages", "content")) return p;
+      const { placements: _placements, seo: _seo, ...rest } = p;
+      return rest as ContentFeedDraftPage;
+    }),
+    ownRowChanges: await ownRowChangesOf(sub, query, items.own),
   };
 }
 
 /** Splits items into calls of at most {@link FEED_DRAFT_CALL_ITEMS} and {@link FEED_CALL_BYTES}. */
 export function draftCalls(items: ContentFeedDraftItems): ContentFeedDraftItems[] {
   const out: ContentFeedDraftItems[] = [];
-  let cur: { [K in DraftKind]: ContentFeedDraftItem<unknown>[] } = {
+  type Call = { [K in DraftKind]: ContentFeedDraftItem<unknown>[] } & {
+    ownRowChanges: ContentFeedOwnRowChange[];
+  };
+  const empty = (): Call => ({
     modules: [],
     sharedContent: [],
     lists: [],
     pages: [],
-  };
+    ownRowChanges: [],
+  });
+  let cur = empty();
   let n = 0;
   let bytes = 0;
   const flush = () => {
     if (n > 0) out.push(cur as unknown as ContentFeedDraftItems);
-    cur = { modules: [], sharedContent: [], lists: [], pages: [] };
+    cur = empty();
     n = 0;
     bytes = 0;
   };
@@ -420,6 +616,14 @@ export function draftCalls(items: ContentFeedDraftItems): ContentFeedDraftItems[
       n++;
       bytes += size;
     }
+  }
+  // A plugin's own written rows are few (a tool's writes): with the first call.
+  for (const change of items.ownRowChanges) {
+    const size = Buffer.byteLength(JSON.stringify(change));
+    if (n > 0 && (n === FEED_DRAFT_CALL_ITEMS || bytes + size > FEED_CALL_BYTES)) flush();
+    (cur as unknown as { ownRowChanges: ContentFeedOwnRowChange[] }).ownRowChanges.push(change);
+    n++;
+    bytes += size;
   }
   flush();
   return out;
@@ -558,6 +762,7 @@ export async function deliverDraft(input: {
     sharedContent: part.items?.sharedContent ?? [],
     lists: part.items?.lists ?? [],
     pages: part.items?.pages ?? [],
+    ownRowChanges: part.items?.ownRowChanges ?? [],
   });
   const settle = async (t: DraftTarget, answer: DraftAnswer | Error, round: 1 | 2) => {
     if (answer instanceof Error) {
@@ -609,7 +814,11 @@ export async function deliverDraft(input: {
     for (const k of DRAFT_KINDS) for (const id of needs.items[k]) wanted[k].add(id);
   let more: Contents;
   try {
-    more = await readDraftContents(input.branchId, wanted);
+    more = await readDraftContents(
+      input.branchId,
+      wanted,
+      detailsOf([...asked.values()].map((a) => a.target.sub)),
+    );
   } catch (e) {
     for (const id of asked.keys()) failWith(id, e);
     return { failed, calls };
@@ -840,7 +1049,10 @@ export async function drainDraftFeed(
       for (const [d, batch] of batches) {
         for (const c of batch.changes) {
           const item = itemOfChange(c);
-          if (!item || !d.sub.kinds.has(item.kind)) continue;
+          const ownRow = item ? null : ownRowOfChange(c);
+          const subscription = item ? d.sub.kinds.get(item.kind) : ownRow ? d.sub.own : null;
+          // Not subscribed, or a line the subscription does not follow.
+          if (!subscription || !follows(linesOf(subscription), c.chatBranchId)) continue;
           let per = byBranch.get(c.chatBranchId);
           if (!per) {
             per = new Map();
@@ -851,7 +1063,14 @@ export async function drainDraftFeed(
             items = emptyItems();
             per.set(d, items);
           }
-          if (!items[item.kind].includes(item.id)) items[item.kind].push(item.id);
+          if (item) {
+            if (!items[item.kind].includes(item.id)) items[item.kind].push(item.id);
+          } else if (ownRow) {
+            items.own ??= {};
+            const ids = items.own[ownRow.table] ?? [];
+            if (!ids.includes(ownRow.id)) ids.push(ownRow.id);
+            items.own[ownRow.table] = ids;
+          }
         }
         d.changes += batch.changes.length;
       }
@@ -861,7 +1080,11 @@ export async function drainDraftFeed(
           for (const k of DRAFT_KINDS) for (const id of items[k]) wanted[k].add(id);
         let contents: Contents;
         try {
-          contents = await readDraftContents(branchId, wanted);
+          contents = await readDraftContents(
+            branchId,
+            wanted,
+            detailsOf([...per.keys()].map((d) => d.sub)),
+          );
         } catch (e) {
           for (const d of per.keys())
             await fail(d, e instanceof Error ? e.message : String(e), false);
@@ -962,7 +1185,7 @@ async function beginPass(
             ? "settings"
             : "request";
   const { total } = await op<{ total: number }>("content_feed.draft_count", {
-    kinds: [...d.sub.kinds.keys()],
+    kinds: passKinds(d.sub),
   });
   await op("content_feed.draft_step", {
     kind: "begin",
@@ -1000,7 +1223,7 @@ async function runPass(
   holder: string,
   claimMs: number,
 ): Promise<"finished" | "resume" | "taken-over"> {
-  const kinds = DRAFT_KINDS.filter((k) => d.sub.kinds.has(k));
+  const kinds = passKinds(d.sub);
   const query = draftQuery(d.sub.plugin, null, "rebuild");
   const run = await runInputsOf(d.sub, query);
   const progress = (): ContentFeedPassProgress => ({
@@ -1013,12 +1236,16 @@ async function runPass(
     const r = await deliverDraft({
       branchId: null,
       contents: items
-        ? await readDraftContents(null, {
-            modules: new Set(items.modules),
-            sharedContent: new Set(items.sharedContent),
-            lists: new Set(items.lists),
-            pages: new Set(items.pages),
-          })
+        ? await readDraftContents(
+            null,
+            {
+              modules: new Set(items.modules),
+              sharedContent: new Set(items.sharedContent),
+              lists: new Set(items.lists),
+              pages: new Set(items.pages),
+            },
+            detailsOf([d.sub]),
+          )
         : { modules: new Map(), sharedContent: new Map(), lists: new Map(), pages: new Map() },
       targets: [{ sub: d.sub, items: items ?? emptyItems(), query, run }],
       pass: new Map([[d.sub.plugin.pluginId, progress()]]),
@@ -1093,6 +1320,18 @@ async function runPass(
   return "resume";
 }
 
+/**
+ * The kinds a subscriber's full pass walks, in order: main's items of the
+ * kinds whose subscription follows main. A subscription to the branches
+ * alone has nothing on main to be given.
+ */
+function passKinds(sub: DraftSubscriber): DraftKind[] {
+  return DRAFT_KINDS.filter((k) => {
+    const s = sub.kinds.get(k);
+    return s !== undefined && linesOf(s) !== "branches";
+  });
+}
+
 /** The pass's position from its stored cursor. */
 function parseCursor(
   cursor: string | null,
@@ -1114,7 +1353,9 @@ async function sweepOrphans(sub: DraftSubscriber, query: HostAdminQuery | null):
   if (!query) return;
   const infra = hostInfra();
   for (const [kind, s] of sub.kinds) {
-    for (const { table, key } of s.ownRows ?? []) {
+    for (const { table, key, keepWhenGone } of s.ownRows ?? []) {
+      // The plugin keeps these rows past their item (a restored page).
+      if (keepWhenGone) continue;
       const keys = (await query.distinct(table, key))
         .filter((v): v is string => typeof v === "string")
         .map((v) => v.toLowerCase());

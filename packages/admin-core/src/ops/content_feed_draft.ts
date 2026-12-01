@@ -12,6 +12,9 @@
  *   content_feed.draft_ids     the next item ids of a kind on main, by id
  *   content_feed.draft_exists  which of these ids exist on main (the pass's
  *                              end removes own rows of items that are gone)
+ *   content_feed.draft_layout_placements
+ *                              where the modules of a batch sit in the
+ *                              site's layouts (a detail of module items)
  *   content_feed.draft_states  the subscribers' state rows
  *   content_feed.draft_step    a pass begins, progresses, fails or ends
  *
@@ -22,6 +25,7 @@ import { defineOperation, uuidArray } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { loadLayoutPlacements } from "./content/shared-content.js";
 import { hash, uuid } from "./content_feed_shared.js";
 
 /** A kind of draft item, and the table it lives in. */
@@ -35,6 +39,47 @@ const TABLES: Readonly<Record<DraftKind, SQL>> = {
   lists: sql`lists`,
   pages: sql`pages`,
 };
+
+/**
+ * The layout placements of the given modules as the caller's branch shows
+ * them (`details: ["layoutPlacements"]` of the draft feed): one read for
+ * every module of a batch. Layouts are site chrome; the read is of every
+ * layout's placements, a few rows whatever the number of pages.
+ */
+export const contentFeedDraftLayoutPlacementsOp = defineOperation({
+  name: "content_feed.draft_layout_placements",
+  readScope: "request",
+  // Why system-only: see draft_ids.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ moduleIds: z.array(uuid).min(1).max(1000) }).strict(),
+  output: z.object({
+    placements: z.array(
+      z.object({
+        moduleId: z.string(),
+        layoutId: z.string(),
+        layoutSlug: z.string(),
+        blockName: z.string(),
+        index: z.number().int(),
+      }),
+    ),
+  }),
+  handler: async (ctx, input, tx) => {
+    const wanted = new Set(input.moduleIds.map((id) => id.toLowerCase()));
+    const all = await loadLayoutPlacements(tx, ctx.chatBranchId ?? null);
+    return ok({
+      placements: all
+        .filter((p) => wanted.has(p.moduleId))
+        .map((p) => ({
+          moduleId: p.moduleId,
+          layoutId: p.layoutId,
+          layoutSlug: p.layoutSlug,
+          blockName: p.blockName,
+          index: p.index,
+        })),
+    });
+  },
+});
 
 /** Why a draft pass runs. */
 const draftPassReason = z.enum(["new", "version", "settings", "request"]);
@@ -221,6 +266,7 @@ export const CONTENT_FEED_DRAFT_OPS = [
   contentFeedDraftIdsOp,
   contentFeedDraftCountOp,
   contentFeedDraftExistsOp,
+  contentFeedDraftLayoutPlacementsOp,
   contentFeedDraftStatesOp,
   contentFeedDraftStepOp,
 ] as const;

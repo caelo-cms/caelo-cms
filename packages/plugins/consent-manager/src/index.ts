@@ -572,6 +572,8 @@ export default definePlugin<PluginContextTier1>({
         name: "modules",
         feed: "draft",
         items: "modules",
+        // A chat's embed is judged on its branch, before its Stage.
+        lines: "all",
         ownRows: [
           { table: "module_guards", key: "module_id" },
           { table: "value_hosts", key: "module_id" },
@@ -581,6 +583,7 @@ export default definePlugin<PluginContextTier1>({
         name: "shared_content",
         feed: "draft",
         items: "sharedContent",
+        lines: "all",
         ownRows: [{ table: "value_hosts", key: "instance_id" }],
       },
     ],

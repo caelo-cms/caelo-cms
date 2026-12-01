@@ -34,10 +34,46 @@ export type ContentFeedName = (typeof CONTENT_FEEDS)[number];
 
 /**
  * What one item is. The stage feed has pages; the draft feed has modules,
- * shared content (content instances), lists and pages.
+ * shared content (content instances), lists and pages, and the plugin's
+ * own rows (`ownRows`: rows of the tables the subscription names, when
+ * they are written).
  */
-export const CONTENT_FEED_ITEMS = ["pages", "modules", "sharedContent", "lists"] as const;
+export const CONTENT_FEED_ITEMS = [
+  "pages",
+  "modules",
+  "sharedContent",
+  "lists",
+  "ownRows",
+] as const;
 export type ContentFeedItems = (typeof CONTENT_FEED_ITEMS)[number];
+
+/**
+ * The lines of the site a draft subscription follows, as the change
+ * journal names them. `main`: what is live in the editor (a chat's change
+ * arrives when its Stage lands it). `branches`: what chats change before
+ * that, each call on its branch. `all`: both.
+ */
+export const DRAFT_FEED_LINES = ["main", "branches", "all"] as const;
+export type DraftFeedLines = (typeof DRAFT_FEED_LINES)[number];
+
+/**
+ * What a draft item carries beyond its own row, each for one kind of item.
+ * `content` (pages): the page's placements with their content, module
+ * fields and nested content, and its own SEO texts, as stored (links are
+ * `caelo:page/<id>` references). `shownOn` (sharedContent): the pages the
+ * instance renders on, directly or through a parent. `layoutPlacements`
+ * (modules): where the module sits in the site's layouts. Caelo reads each
+ * once for all items of a batch.
+ */
+export const DRAFT_FEED_DETAILS = ["content", "shownOn", "layoutPlacements"] as const;
+export type DraftFeedDetail = (typeof DRAFT_FEED_DETAILS)[number];
+
+/** The draft detail each kind of item may carry. */
+export const DRAFT_DETAIL_OF: Readonly<Partial<Record<ContentFeedItems, DraftFeedDetail>>> = {
+  pages: "content",
+  sharedContent: "shownOn",
+  modules: "layoutPlacements",
+};
 
 /** Items one draft-feed call carries at most (per kind together). */
 export const FEED_DRAFT_CALL_ITEMS = 500;
@@ -81,21 +117,40 @@ const subscription = z
     name: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/),
     feed: z.enum(CONTENT_FEEDS),
     items: z.enum(CONTENT_FEED_ITEMS),
-    /** What each item carries; see {@link PAGE_FEED_DETAILS}. */
-    details: z.array(z.enum(PAGE_FEED_DETAILS)).max(PAGE_FEED_DETAILS.length).optional(),
+    /**
+     * What each item carries: {@link PAGE_FEED_DETAILS} for staged pages,
+     * {@link DRAFT_FEED_DETAILS} for draft items.
+     */
+    details: z
+      .array(z.enum([...PAGE_FEED_DETAILS, ...DRAFT_FEED_DETAILS]))
+      .max(PAGE_FEED_DETAILS.length)
+      .optional(),
+    /** The draft feed only, and required there: see {@link DRAFT_FEED_LINES}. */
+    lines: z.enum(DRAFT_FEED_LINES).optional(),
+    /**
+     * `items: "ownRows"` only: the `adminSchema` tables whose written rows
+     * arrive as items ({@link ContentFeedDraftItems.ownRowChanges}), on the
+     * line they were written.
+     */
+    tables: z.array(ident).min(1).max(8).optional(),
     /**
      * The plugin's own rows that come with each item: every row of the
      * `adminSchema` table whose `key` column holds the item's id. The key
      * must lead a declared index (docs/plugin-indexes.md).
      *
-     * `group` (staged pages only, on one table): the column whose value
-     * ties rows into a group (the language versions of a page, the parts
-     * of a series). An item then also carries the rows that share that
-     * value with one of its own, and the pages of one group come
+     * `group` (on one table): the column whose value ties rows into a
+     * group (the language versions of a page, the parts of a series). An
+     * item then also carries the rows that share that value with one of
+     * its own. On the stage feed the pages of one group also come
      * together: when one is given to the plugin, the others the build
      * ships are given in the same call, so a finding about the group is
-     * replaced for all of them at once. The column must lead a declared
-     * index too.
+     * replaced for all of them at once. A draft item brings its group's
+     * rows and comes alone. The column must lead a declared index too.
+     *
+     * `keepWhenGone` (draft items): the end of a full pass removes the
+     * rows keyed to an item that no longer exists. A table whose rows
+     * outlive their item on purpose (a deleted page can be restored, and
+     * its rows with it) says so, and removes its rows itself.
      *
      * `linked` (staged pages with `output`): the rows keyed to the pages
      * the call's pages link to come with the call
@@ -109,6 +164,7 @@ const subscription = z
             key: ident,
             group: ident.optional(),
             linked: z.literal(true).optional(),
+            keepWhenGone: z.literal(true).optional(),
           })
           .strict(),
       )
@@ -156,6 +212,10 @@ export const contentFeedManifest = z
           .array(z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/))
           .max(4)
           .optional(),
+        /** Every list type of the site, as `list_types.list` gives them. Needs the cms_admin grant for it. */
+        listTypes: z.literal(true).optional(),
+        /** Every page type of the site, as `page_types.list` gives them. Needs the cms_admin grant for it. */
+        pageTypes: z.literal(true).optional(),
         /**
          * `adminSchema` tables read whole, once per run. A table named by
          * itself shares {@link FEED_RUN_INPUT_BYTES} with the run's other
@@ -220,13 +280,55 @@ export const contentFeedManifest = z
         });
       const grouped = (s.ownRows ?? []).filter((o) => o.group !== undefined);
       const linked = (s.ownRows ?? []).filter((o) => o.linked);
-      if ((grouped.length > 0 || linked.length > 0) && s.feed !== "stage")
+      if (linked.length > 0 && s.feed !== "stage")
         ctx.addIssue({
           code: "custom",
           path: ["subscriptions", i, "ownRows"],
           message:
-            'ownRows `group` and `linked` describe staged pages (feed: "stage"): a draft item comes alone',
+            'ownRows `linked` describes staged pages (feed: "stage"): it reads the pages a built page links to',
         });
+      if (s.feed === "draft" && s.lines === undefined)
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "lines"],
+          message:
+            'a draft subscription names the lines it follows: lines: "main" (what is live in the editor), "branches" (what chats change before their Stage) or "all"',
+        });
+      if (s.feed === "stage" && s.lines !== undefined)
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "lines"],
+          message: "the stage feed has one line, the staged build: drop lines",
+        });
+      if ((s.items === "ownRows") !== (s.tables !== undefined))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "tables"],
+          message:
+            'a subscription to the plugin\'s own rows (items: "ownRows") names their tables, and only it does',
+        });
+      if (s.items === "ownRows" && (s.ownRows !== undefined || s.details !== undefined))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i],
+          message:
+            "a subscription to own rows carries the written rows themselves: drop ownRows and details",
+        });
+      for (const detail of s.details ?? []) {
+        const allowed =
+          s.feed === "stage"
+            ? (PAGE_FEED_DETAILS as readonly string[]).includes(detail)
+            : DRAFT_DETAIL_OF[s.items] === detail;
+        if (!allowed)
+          ctx.addIssue({
+            code: "custom",
+            path: ["subscriptions", i, "details"],
+            message:
+              s.feed === "stage"
+                ? `"${detail}" is a detail of draft items — a staged page carries ${PAGE_FEED_DETAILS.join(", ")}`
+                : `draft ${s.items} do not carry "${detail}"${DRAFT_DETAIL_OF[s.items] ? ` — they carry "${DRAFT_DETAIL_OF[s.items]}"` : ""}`,
+          });
+      }
       if (grouped.length > 1)
         ctx.addIssue({
           code: "custom",
@@ -241,12 +343,11 @@ export const contentFeedManifest = z
           message:
             'ownRows `linked` reads the pages a page links to from its output facts — add "output" to details',
         });
-      if (s.feed === "draft" && (s.details !== undefined || s.placementSteps !== undefined))
+      if (s.feed === "draft" && s.placementSteps !== undefined)
         ctx.addIssue({
           code: "custom",
           path: ["subscriptions", i],
-          message:
-            "a draft item always carries its content as the branch shows it: drop details and placementSteps (they describe staged pages)",
+          message: "placementSteps describe staged pages: drop them from a draft subscription",
         });
     }
   });
@@ -324,6 +425,10 @@ export interface ContentFeedRunInputs {
   readonly listsByRole: Readonly<Record<string, readonly ContentFeedRoleList[]>>;
   /** Per table: every row of it. */
   readonly ownTables: Readonly<Record<string, readonly ContentFeedRow[]>>;
+  /** With `runInputs.listTypes`: every list type, as `list_types.list` gives them. */
+  readonly listTypes?: readonly Readonly<Record<string, unknown>>[];
+  /** With `runInputs.pageTypes`: every page type, as `page_types.list` gives them. */
+  readonly pageTypes?: readonly Readonly<Record<string, unknown>>[];
 }
 
 /**
@@ -400,6 +505,54 @@ export interface ContentFeedModule {
   readonly js: string;
   /** Its field declarations, with their defaults. */
   readonly fields?: unknown;
+  /**
+   * With `details: ["layoutPlacements"]`: where the module sits in the
+   * site's layouts, `index` counting the modules of its area that render.
+   */
+  readonly layoutPlacements?: readonly ContentFeedLayoutPlacement[];
+}
+
+/** One placement of a module in a layout. */
+export interface ContentFeedLayoutPlacement {
+  readonly layoutId: string;
+  readonly layoutSlug: string;
+  readonly blockName: string;
+  readonly index: number;
+}
+
+/** A module field as a placement carries it. */
+export interface ContentFeedPlacementField {
+  readonly name: string;
+  readonly kind: string;
+  readonly default?: unknown;
+  readonly listType?: string;
+  readonly bind?: string;
+}
+
+/** One placement of a draft page (`details: ["content"]`), as `page_module_content.list_for_pages` reads it. */
+export interface ContentFeedDraftPlacement {
+  readonly blockName: string;
+  readonly position: number;
+  readonly moduleSlug: string;
+  readonly contentInstanceId: string;
+  readonly fields: readonly ContentFeedPlacementField[];
+  /** The effective values, links as `caelo:page/<id>` references. */
+  readonly values: Readonly<Record<string, unknown>>;
+  readonly nested: readonly {
+    readonly path: string;
+    readonly contentInstanceId: string;
+    readonly moduleSlug: string;
+    readonly fields: readonly ContentFeedPlacementField[];
+    readonly values: Readonly<Record<string, unknown>>;
+  }[];
+}
+
+/** A page's own SEO texts; "" for each it has none of. */
+export interface ContentFeedSeoTexts {
+  readonly metaDescription: string;
+  readonly seoTitle: string;
+  readonly ogTitle: string;
+  readonly ogDescription: string;
 }
 
 /** A content instance as the draft shows it (`items: "sharedContent"`). */
@@ -410,6 +563,8 @@ export interface ContentFeedSharedContent {
   readonly displayName?: string;
   /** Its field values, links as `caelo:page/<id>` references. */
   readonly values: unknown;
+  /** With `details: ["shownOn"]`: the pages it renders on, directly or through a parent. */
+  readonly shownOn?: readonly string[];
 }
 
 /** A list as the draft shows it (`items: "lists"`). */
@@ -423,8 +578,23 @@ export interface ContentFeedDraftList {
   readonly items: readonly ContentFeedListEntry[];
 }
 
-/** A page as the draft shows it (`items: "pages"`): its row as `pages.list` gives it. */
-export type ContentFeedDraftPage = Readonly<Record<string, unknown>> & { readonly id: string };
+/**
+ * A page as the draft shows it (`items: "pages"`): its row as `pages.list`
+ * gives it, and with `details: ["content"]` its placements and SEO texts.
+ */
+export type ContentFeedDraftPage = Readonly<Record<string, unknown>> & {
+  readonly id: string;
+  readonly placements?: readonly ContentFeedDraftPlacement[];
+  readonly seo?: ContentFeedSeoTexts;
+};
+
+/** A written row of one of the plugin's own tables (`items: "ownRows"`). */
+export interface ContentFeedOwnRowChange {
+  readonly table: string;
+  readonly id: string;
+  /** The row as the call's branch shows it now; null when it is gone there. */
+  readonly row: ContentFeedRow | null;
+}
 
 /** One draft item of a call. */
 export interface ContentFeedDraftItem<T> {
@@ -445,6 +615,11 @@ export interface ContentFeedDraftItems {
   readonly sharedContent: readonly ContentFeedDraftItem<ContentFeedSharedContent>[];
   readonly lists: readonly ContentFeedDraftItem<ContentFeedDraftList>[];
   readonly pages: readonly ContentFeedDraftItem<ContentFeedDraftPage>[];
+  /**
+   * The plugin's own rows that were written (`items: "ownRows"`). A full
+   * pass does not walk them: its last call rebuilds what they decide.
+   */
+  readonly ownRowChanges: readonly ContentFeedOwnRowChange[];
 }
 
 /**

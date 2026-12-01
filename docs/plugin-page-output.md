@@ -150,6 +150,21 @@ It is built on the entity change journal, with no outbox of its own (docs/dev/st
 
 A draft answer carries rows only. Findings (the Stage audit reads the stage feed's), collection entries (an index is a Stage's) and a pass request are refused with the next step, and the batch comes again. A delete key `{ id }` names a row the handler was given: it is deleted without a read.
 
+**What a draft subscription says (wave 4c).** Each of these is declared in the manifest, read by Caelo once for the whole batch, and tested in `content-feed-draft-details.integration.test.ts`:
+
+| Field | What it does |
+|---|---|
+| `lines` (required) | The lines of the site the subscription follows, in the change journal's words. `"main"`: what is live in the editor; a chat's change arrives when its Stage lands it. `"branches"`: what chats change before that, each call on its branch. `"all"`: both. A plugin whose subscriptions all follow main does not read the branches' journal rows at all. |
+| `details: ["content"]` on pages | The page's placements (`blockName`, `position`, `moduleSlug`, `contentInstanceId`, the module's `fields`, the effective `values`, the `nested` content) and its own SEO texts (`seo`), as stored: links are `caelo:page/<id>` references. One `page_module_content.list_for_pages` read per 200 pages. |
+| `details: ["shownOn"]` on sharedContent | The pages the content instance renders on, directly or through a parent (`content_instances.rendered_on_many`, one read per 1,000). A page's own copy is a content instance too: an edit of it arrives as shared content that shows on one page. |
+| `details: ["layoutPlacements"]` on modules | Where the module sits in the site's layouts (`layoutId`, `layoutSlug`, `blockName`, `index`), one read for every module of the batch. |
+| `ownRows[].group` | The rows that share the group column's value with one of the item's own rows come with it. The item comes alone (on the stage feed a group's pages come together). |
+| `ownRows[].keepWhenGone` | The end of a full pass removes own rows keyed to an item that no longer exists. A table whose rows outlive their item on purpose (a deleted page can be restored) says so and removes its rows itself. |
+| `items: "ownRows"` with `tables` | The plugin's own written rows arrive as items (`args.ownRowChanges`: `{ table, id, row }`, `row` null when it is gone), on the line they were written: a tool's write on a chat's branch reaches a subscription to main when that chat's Stage lands it. A full pass does not walk them; its last call rebuilds what they decide. |
+| `runInputs.listTypes`, `runInputs.pageTypes` | Every list type and page type of the site, read once per run as the plugin's own read gives them (`args.run.listTypes`, `args.run.pageTypes`). Also for the stage feed. |
+
+A subscriber is given the details it asked for itself, also when another subscriber of the same batch asked for more. A full pass walks main's items of the kinds whose subscription follows main; a subscription to the branches alone has nothing on main to be given.
+
 **The full pass over the draft** ("every draft item again") is the consumer's resumable rebuild: on first sight (activation), when the plugin's digest moved (a new version, new settings), when it asked (`ctx.feed.requestFullPass()`), or when its cursor fell behind the journal's horizon. It walks main's items in kind and id order, 200 per chunk, its cursor on the consumer and its progress in `plugin_draft_feed_states` (migration 0972), at most 10 chunks per drain, so it resumes after an interruption. Changes made while it runs come after it (the rebuild moved the cursor first). At its end, own rows keyed to an item that no longer exists on main are deleted, then the handler gets its final call (`final: true`).
 
 ### Own rows with a render chunk

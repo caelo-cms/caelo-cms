@@ -312,6 +312,10 @@ export async function readRunInputs(
   const listsByRole: Record<string, ContentFeedRoleList[]> = {};
   const ownTables: Record<string, ContentFeedRow[]> = {};
   if (!declared) return { lists, listsByRole, ownTables };
+  const types: {
+    listTypes?: Readonly<Record<string, unknown>>[];
+    pageTypes?: Readonly<Record<string, unknown>>[];
+  } = {};
   const asPlugin = () => {
     const { plugin } = sub;
     return {
@@ -329,6 +333,25 @@ export async function readRunInputs(
         : null;
     return hasGrantedCapability(plugin, "cms_admin") && (!cmsOps || cmsOps.includes(op));
   };
+  // The site's list types and page types, as the plugin's own read gives
+  // them: once per run, where a handler's own read is refused.
+  for (const [input, op, key] of [
+    ["listTypes", "list_types.list", "listTypes"],
+    ["pageTypes", "page_types.list", "pageTypes"],
+  ] as const) {
+    if (!declared[input]) continue;
+    if (!mayRead(op))
+      throw new Error(
+        `plugin "${sub.plugin.slug}" names ${input} as a run input, but holds no cms_admin grant for ${op} — declare ${op} among its cms_admin operations and ship a version for the Owner to approve`,
+      );
+    const infra = hostInfra();
+    const r = await execute(infra.registry, infra.adapter, asPlugin(), op, {});
+    if (!r.ok)
+      throw new Error(
+        `plugin "${sub.plugin.slug}": its run input ${input} could not be read (${"message" in r.error ? String(r.error.message) : r.error.kind})`,
+      );
+    types[input] = (r.value as Record<string, Readonly<Record<string, unknown>>[]>)[key] ?? [];
+  }
   if ((declared.listRoles ?? []).length > 0) {
     // As the plugin, like its own ctx.cms read: links come as page references.
     if (!mayRead("lists.list"))
@@ -413,7 +436,7 @@ export async function readRunInputs(
     for (const { table } of runInputTables(sub.plugin.definition.contentFeed))
       ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
   }
-  const run = { lists, listsByRole, ownTables };
+  const run: ContentFeedRunInputs = { lists, listsByRole, ownTables, ...types };
   // A table with its own allowance is measured against it; everything
   // else shares the run's limit.
   const allowed = runInputTables(sub.plugin.definition.contentFeed).filter(

@@ -32,6 +32,7 @@ function args(part: Partial<ContentFeedDraftArgs>): ContentFeedDraftArgs {
     sharedContent: [],
     lists: [],
     pages: [],
+    ownRowChanges: [],
     ...part,
   };
 }

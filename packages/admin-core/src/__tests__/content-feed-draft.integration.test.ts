@@ -95,10 +95,18 @@ function subscriber(slug: string, withInstances: boolean) {
           name: "modules",
           feed: "draft",
           items: "modules",
+          lines: "all",
           ownRows: [{ table: "notes", key: "module_id" }],
         },
         ...(withInstances
-          ? [{ name: "instances", feed: "draft" as const, items: "sharedContent" as const }]
+          ? [
+              {
+                name: "instances",
+                feed: "draft" as const,
+                items: "sharedContent" as const,
+                lines: "all" as const,
+              },
+            ]
           : []),
       ],
     },
