@@ -29,6 +29,9 @@ import { readMailCaps } from "./mail_caps.js";
 /** Most outbox rows one claim takes. */
 export const MAIL_OUTBOX_CLAIM_MAX = 200;
 
+/** Most expired outbox rows one claim deletes; the rest go with the next ticks. */
+export const MAIL_OUTBOX_EXPIRE_MAX = 1000;
+
 /** How long a claimed row stays with the drain that took it (the task's lease is 5 minutes). */
 const MAIL_OUTBOX_LEASE_MINUTES = 10;
 
@@ -62,14 +65,17 @@ export const claimMailOutboxOp = defineOperation({
   // (parseUntrustedRows) before anything of it is used.
   output: z.object({ rows: z.array(z.unknown()), expired: z.number().int(), pending: z.boolean() }),
   handler: async (_ctx, input, tx) => {
+    // Both statements pick their rows once, in a materialized CTE: as an
+    // `IN (SELECT … LIMIT n FOR UPDATE …)` the limit does not hold
+    // (docs/dev/claim-queries.md, #1830).
     const expired = (await tx.execute(sql`
-      DELETE FROM mail_outbox
-      WHERE id IN (
+      WITH expired AS MATERIALIZED (
         SELECT id FROM mail_outbox
         WHERE created_at < now() - make_interval(mins => ${input.ttlMinutes})
-        ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+        ORDER BY created_at LIMIT ${MAIL_OUTBOX_EXPIRE_MAX} FOR UPDATE SKIP LOCKED
       )
-      RETURNING id
+      DELETE FROM mail_outbox m USING expired WHERE m.id = expired.id
+      RETURNING m.id
     `)) as unknown as unknown[];
     if (input.limit === 0) {
       // Only asking whether mail waits (no transport to send it with).
@@ -82,13 +88,16 @@ export const claimMailOutboxOp = defineOperation({
     // rows to the next tick once the lease ran out (`mail_outbox.complete`
     // deletes them when the drain is done).
     const rows = (await tx.execute(sql`
-      UPDATE mail_outbox SET claimed_until = now() + make_interval(mins => ${MAIL_OUTBOX_LEASE_MINUTES})
-      WHERE id IN (
+      WITH picked AS MATERIALIZED (
         SELECT id FROM mail_outbox
         WHERE claimed_until IS NULL OR claimed_until < now()
         ORDER BY id LIMIT ${input.limit} FOR UPDATE SKIP LOCKED
       )
-      RETURNING id::text AS id, plugin_id::text AS plugin_id, template, recipient, token, created_at
+      UPDATE mail_outbox m
+         SET claimed_until = now() + make_interval(mins => ${MAIL_OUTBOX_LEASE_MINUTES})
+        FROM picked WHERE m.id = picked.id
+      RETURNING m.id::text AS id, m.plugin_id::text AS plugin_id, m.template, m.recipient,
+                m.token, m.created_at
     `)) as unknown as unknown[];
     return ok({ rows: [...rows], expired: expired.length, pending: false });
   },

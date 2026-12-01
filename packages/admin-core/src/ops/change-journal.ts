@@ -80,7 +80,7 @@ export const collectJournalGarbageOp = defineOperation({
 async function collectRetiredFontUsageLog(tx: TransactionRunner, batch: number): Promise<number> {
   const rows = (await tx.execute(sql`
     WITH h AS (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin),
-    victims AS (
+    victims AS MATERIALIZED (
       SELECT f.kind, f.xid FROM font_usage_changes f, h
        WHERE f.kind = 'change' AND f.xid < h.xmin
        ORDER BY f.xid

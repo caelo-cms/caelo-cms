@@ -468,19 +468,23 @@ export const platformUpdatesNotificationClaimOp = defineOperation({
     recipients: z.array(z.string()),
   }),
   handler: async (_ctx, input, tx) => {
+    // The rows are picked once, in a materialized CTE: as an
+    // `IN (SELECT … LIMIT n FOR UPDATE …)` the limit does not hold
+    // (docs/dev/claim-queries.md, #1830).
     const rows = (await tx.execute(sql`
-      UPDATE platform_update_notifications
+      WITH due AS MATERIALIZED (
+        SELECT id FROM platform_update_notifications
+         WHERE delivery_status = 'pending'
+            OR (delivery_status = 'sending'
+                AND claimed_at < now() - make_interval(mins => ${SENDING_STALE_MINUTES}))
+         ORDER BY created_at
+         LIMIT ${input.limit}
+         FOR UPDATE SKIP LOCKED
+      )
+      UPDATE platform_update_notifications n
          SET delivery_status = 'sending', claimed_at = now()
-       WHERE id IN (
-         SELECT id FROM platform_update_notifications
-          WHERE delivery_status = 'pending'
-             OR (delivery_status = 'sending'
-                 AND claimed_at < now() - make_interval(mins => ${SENDING_STALE_MINUTES}))
-          ORDER BY created_at
-          LIMIT ${input.limit}
-          FOR UPDATE SKIP LOCKED
-       )
-       RETURNING id::text AS id, kind, subject, body
+        FROM due WHERE n.id = due.id
+      RETURNING n.id::text AS id, n.kind, n.subject, n.body
     `)) as unknown as z.infer<typeof claimedNotification>[];
     if (rows.length === 0) return ok({ notifications: [], recipients: [] });
     const owners = (await tx.execute(sql`
