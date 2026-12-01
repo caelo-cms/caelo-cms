@@ -149,15 +149,15 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   { op: "modules.list_usage", ctx: "chat", input: (r) => ({ moduleIds: [r.moduleId] }) },
   { op: "snapshots.module_impact", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
   { op: "content_instances.list", ctx: "chat", input: () => ({}) },
-  // The shapes plugins call in the background, after every write: the
-  // consent-manager's change consumer re-reads the instances of what a
-  // write touched (2026-11-03: these read the draft's whole pending
-  // history and passed the statement timeout on production).
+  // The shapes read in the background after every write: the content
+  // feed's draft feed reads the changed instances and modules once per
+  // batch for every subscriber (#1843; before, the consent-manager's change
+  // consumer read them itself — 2026-11-03 these read the draft's whole
+  // pending history and passed the statement timeout on production).
   {
     label: "content_instances.list {ids}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ ids: [r.instanceId] }),
   },
   {
@@ -171,7 +171,6 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     label: "content_instances.list {moduleIds}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ moduleIds: [r.write.moduleId] }),
   },
   { op: "lists.list", ctx: "chat", input: () => ({}) },

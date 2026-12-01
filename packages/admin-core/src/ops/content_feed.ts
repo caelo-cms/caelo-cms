@@ -32,6 +32,7 @@ import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonbParam } from "../sql-helpers.js";
+import { CONTENT_FEED_DRAFT_OPS } from "./content_feed_draft.js";
 import {
   contentFeedEnsurePassesOp,
   contentFeedPassStepOp,
@@ -280,19 +281,17 @@ export const contentFeedStageFinishOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const built = new Set(input.builtPageIds);
     // The store holds what this Stage builds: a page it no longer builds
-    // goes. Compared here, not in SQL: `<> ALL(...)` is a filtered scan of
-    // the whole table, the plain read of its keys is not.
+    // goes, with the Stage's counts, when the Stage commits
+    // (commitContentFeedRun); a Stage that fails changes nothing an older
+    // Stage's audit reads. Compared here, not in SQL: `<> ALL(...)` is a
+    // filtered scan of the whole table, the plain read of its keys is not.
     const stored = await storedPageIds(tx);
     const leaving = stored.filter((id) => !built.has(id));
-    if (leaving.length > 0)
-      await tx.execute(
-        sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(leaving)})`,
-      );
     await tx.execute(sql`
-      INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
-      VALUES (true, ${input.runId}::uuid, ${input.builtPageIds.length}, ${jsonbParam(Object.fromEntries(input.moduleCounts))}, now())
-      ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
-        module_counts = EXCLUDED.module_counts, updated_at = now()
+      INSERT INTO stage_page_store_pending (run_id, page_count, module_counts, leaving)
+      VALUES (${input.runId}::uuid, ${input.builtPageIds.length}, ${jsonbParam(Object.fromEntries(input.moduleCounts))}, ${jsonbParam(leaving)})
+      ON CONFLICT (run_id) DO UPDATE SET page_count = EXCLUDED.page_count,
+        module_counts = EXCLUDED.module_counts, leaving = EXCLUDED.leaving
     `);
     const after = new Map(input.moduleCounts);
     const out: {
@@ -317,18 +316,30 @@ export const contentFeedStageFinishOp = defineOperation({
 });
 
 /**
- * Commits what a Stage delivered: deliveries, removals and placement
- * counts. A plugin in `failedPluginIds` (its handler failed, or its index
- * cannot be built) records nothing of the run, so the next Stage delivers
- * those pages again. Runs inside `collections.finish_stage`, in Stage order.
+ * Commits what a Stage delivered: the store's end (the pages it no longer
+ * builds, its counts, the hashes it built), deliveries, removals, findings
+ * and placement counts. A plugin in `failed` (its handler failed, or its
+ * index cannot be built) records nothing of the run, so the next Stage
+ * delivers those pages again. Runs inside `collections.finish_stage`, in
+ * Stage order.
+ *
+ * A plugin in `waiting` was catching up when the Stage began, so the Stage
+ * delivered nothing to it: its index and audit wait for its full pass. When
+ * that pass ended during the build, a pass of the pages the Stage changed
+ * meanwhile starts here (reason `stage`), unless the plugin has them all.
+ *
+ * @returns the pages whose delivery changed, and the plugins whose pass
+ *   the Stage still waits for (a subset of `waiting`).
  */
 export async function commitContentFeedRun(
   tx: TransactionRunner,
   input: {
     readonly runId: string;
     readonly failed: readonly { readonly pluginId: string; readonly error: string }[];
+    readonly waiting?: readonly string[];
   },
-): Promise<{ pages: number }> {
+): Promise<{ pages: number; waiting: string[] }> {
+  await commitStore(tx, input.runId);
   if (input.failed.length > 0) {
     const failed = uuidArray(input.failed.map((f) => f.pluginId));
     // The audit of this Stage names why the plugin's pages never reached it.
@@ -340,6 +351,9 @@ export async function commitContentFeedRun(
     `);
     await tx.execute(sql`
       DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${input.runId}::uuid AND plugin_id = ANY(${failed})
+    `);
+    await tx.execute(sql`
+      DELETE FROM plugin_feed_findings_pending WHERE run_id = ${input.runId}::uuid AND plugin_id = ANY(${failed})
     `);
     await tx.execute(sql`
       DELETE FROM plugin_module_count_pending WHERE run_id = ${input.runId}::uuid AND plugin_id = ANY(${failed})
@@ -370,6 +384,19 @@ export async function commitContentFeedRun(
   await tx.execute(
     sql`DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${input.runId}::uuid`,
   );
+  // The findings of the pages the plugins were given replace what they had.
+  await tx.execute(sql`
+    DELETE FROM plugin_feed_findings f USING plugin_feed_findings_pending p
+    WHERE p.run_id = ${input.runId}::uuid AND f.plugin_id = p.plugin_id AND f.page_id = p.page_id
+  `);
+  await tx.execute(sql`
+    INSERT INTO plugin_feed_findings (plugin_id, page_id, findings, updated_at)
+    SELECT plugin_id, page_id, findings, now() FROM plugin_feed_findings_pending
+    WHERE run_id = ${input.runId}::uuid AND jsonb_array_length(findings) > 0
+  `);
+  await tx.execute(
+    sql`DELETE FROM plugin_feed_findings_pending WHERE run_id = ${input.runId}::uuid`,
+  );
   await tx.execute(sql`
     DELETE FROM plugin_module_counts c
     USING (SELECT DISTINCT plugin_id FROM plugin_module_count_pending WHERE run_id = ${input.runId}::uuid) d
@@ -382,13 +409,93 @@ export async function commitContentFeedRun(
   await tx.execute(
     sql`DELETE FROM plugin_module_count_pending WHERE run_id = ${input.runId}::uuid`,
   );
-  return { pages: gone.length + kept.length };
+  const waiting: string[] = [];
+  for (const pluginId of input.waiting ?? [])
+    if (await stillCatchingUp(tx, pluginId)) waiting.push(pluginId);
+  return { pages: gone.length + kept.length, waiting };
+}
+
+/**
+ * The Stage's end of the staged page store: the pages it no longer builds
+ * leave, its counts become the store's, and the facts it read count as
+ * committed (`committed_hash`, what an audit compares with).
+ */
+async function commitStore(tx: TransactionRunner, runId: string): Promise<void> {
+  const [end] = (await tx.execute(sql`
+    DELETE FROM stage_page_store_pending WHERE run_id = ${runId}::uuid
+    RETURNING page_count, module_counts, leaving
+  `)) as unknown as {
+    page_count: number;
+    module_counts: Record<string, number>;
+    leaving: string[];
+  }[];
+  if (!end) return;
+  if (end.leaving.length > 0)
+    await tx.execute(
+      sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(end.leaving)})`,
+    );
+  await tx.execute(sql`
+    UPDATE stage_page_facts SET committed_hash = source_hash
+    WHERE run_id = ${runId}::uuid AND committed_hash IS DISTINCT FROM source_hash
+  `);
+  await tx.execute(sql`
+    INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
+    VALUES (true, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
+    ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
+      module_counts = EXCLUDED.module_counts, updated_at = now()
+  `);
+}
+
+/**
+ * Whether a plugin a Stage skipped (it was catching up when the Stage
+ * began) still lacks part of what the Stage committed. A pass that runs or
+ * was asked for will deliver it. A pass that ended during the build missed
+ * the pages the Stage stored after its sweep: they start a pass of their
+ * own (reason `stage`), in its sweep phase, so the plugin gets exactly
+ * those. Compares the whole store with the plugin's deliveries, once per
+ * such plugin and Stage.
+ */
+async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise<boolean> {
+  const [s] = (await tx.execute(sql`
+    SELECT digest, pass_digest, pass_requested_at FROM plugin_feed_states
+    WHERE plugin_id = ${pluginId}::uuid FOR UPDATE
+  `)) as unknown as {
+    digest: string | null;
+    pass_digest: string | null;
+    pass_requested_at: string | null;
+  }[];
+  if (!s || s.digest === null || s.pass_digest !== null || s.pass_requested_at !== null)
+    return true;
+  const store = (await tx.execute(
+    sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+  )) as unknown as { page_id: string; source_hash: string }[];
+  const received = (await tx.execute(sql`
+    SELECT item_id::text AS item_id, source_hash, digest FROM plugin_feed_deliveries
+    WHERE plugin_id = ${pluginId}::uuid AND item_kind = 'page'
+  `)) as unknown as { item_id: string; source_hash: string; digest: string }[];
+  const got = new Map(received.map((r) => [r.item_id, r] as const));
+  const owed = store.filter((p) => {
+    const d = got.get(p.page_id);
+    return !d || d.digest !== s.digest || d.source_hash !== p.source_hash;
+  }).length;
+  const inStore = new Set(store.map((p) => p.page_id));
+  const removed = received.filter((r) => !inStore.has(r.item_id)).length;
+  if (owed === 0 && removed === 0) return false;
+  await tx.execute(sql`
+    UPDATE plugin_feed_states SET pass_digest = digest, pass_version = version, pass_reason = 'stage',
+      pass_phase = 'sweep', pass_cursor = NULL, pass_done = 0, pass_total = ${owed},
+      pass_started_at = now(), pass_updated_at = now(), pass_error = NULL
+    WHERE plugin_id = ${pluginId}::uuid
+  `);
+  return true;
 }
 
 /** Drops what a Stage delivered: it never counts (a failed or superseded Stage). */
 export async function discardContentFeedRun(tx: TransactionRunner, runId: string): Promise<void> {
   await tx.execute(sql`DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_module_count_pending WHERE run_id = ${runId}::uuid`);
+  await tx.execute(sql`DELETE FROM plugin_feed_findings_pending WHERE run_id = ${runId}::uuid`);
+  await tx.execute(sql`DELETE FROM stage_page_store_pending WHERE run_id = ${runId}::uuid`);
 }
 
 export const contentFeedDiscardRunOp = defineOperation({
@@ -426,6 +533,12 @@ export const contentFeedStoreFindingsOp = defineOperation({
   database: "cms_admin",
   input: z
     .object({
+      /**
+       * The Stage whose build delivered the chunk: its findings are pending
+       * until it commits (commitContentFeedRun). Null in a full pass: they
+       * count at once, as its deliveries do.
+       */
+      runId: uuid.nullable(),
       /** Per plugin of a chunk: the pages it was given (their findings are replaced) and its findings. */
       plugins: z
         .array(
@@ -457,6 +570,27 @@ export const contentFeedStoreFindingsOp = defineOperation({
     const given = input.plugins.flatMap((p) =>
       p.pageIds.map((pageId) => ({ plugin_id: p.pluginId, page_id: pageId })),
     );
+    if (input.runId !== null) {
+      const byPage = new Map(
+        input.plugins.flatMap((p) =>
+          p.findings.map((f) => [`${p.pluginId}:${f.pageId}`, f.findings] as const),
+        ),
+      );
+      const rows = given.map((g) => ({
+        ...g,
+        findings: byPage.get(`${g.plugin_id}:${g.page_id}`) ?? [],
+      }));
+      await tx.execute(sql`
+        INSERT INTO plugin_feed_findings_pending (run_id, plugin_id, page_id, findings)
+        SELECT ${input.runId}::uuid, x.plugin_id, x.page_id, x.findings
+        FROM jsonb_to_recordset(${jsonbParam(rows)}) AS x(plugin_id uuid, page_id uuid, findings jsonb)
+        ON CONFLICT (run_id, plugin_id, page_id) DO UPDATE SET findings = EXCLUDED.findings
+      `);
+      return ok({
+        pages: given.length,
+        findings: rows.reduce((n, r) => n + r.findings.length, 0),
+      });
+    }
     await tx.execute(sql`
       DELETE FROM plugin_feed_findings f
       USING jsonb_to_recordset(${jsonbParam(given)}) AS x(plugin_id uuid, page_id uuid)
@@ -519,10 +653,14 @@ export const contentFeedAuditFindingsOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     // Plain reads by key, compared here: a join would be a filtered scan
-    // of the store (cf. content_feed.sweep).
-    const store = (await tx.execute(
-      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
-    )) as unknown as { page_id: string; source_hash: string }[];
+    // of the store (cf. content_feed.sweep). What the last committed Stage
+    // built (`committed_hash`): a newer Stage that runs or failed meanwhile
+    // wrote facts the audited Stage never delivered, and changes nothing here.
+    const store = (
+      (await tx.execute(
+        sql`SELECT page_id::text AS page_id, committed_hash AS source_hash FROM stage_page_facts`,
+      )) as unknown as { page_id: string; source_hash: string | null }[]
+    ).filter((p): p is { page_id: string; source_hash: string } => p.source_hash !== null);
     const received = (await tx.execute(sql`
       SELECT item_id::text AS item_id, source_hash FROM plugin_feed_deliveries
       WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
@@ -557,6 +695,7 @@ export const contentFeedAuditFindingsOp = defineOperation({
 
 /** Every content-feed op, for register.ts. */
 export const CONTENT_FEED_OPS = [
+  ...CONTENT_FEED_DRAFT_OPS,
   contentFeedStageOfferOp,
   contentFeedStoreFactsOp,
   contentFeedRecordOp,

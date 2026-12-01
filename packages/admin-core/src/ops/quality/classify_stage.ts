@@ -290,7 +290,7 @@ export const classifyStageOp = defineOperation({
       .array(
         z.object({
           slug: z.string(),
-          reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+          reason: z.enum(["new", "version", "settings", "request", "stage"]).nullable(),
           done: z.number().int(),
           total: z.number().int(),
         }),

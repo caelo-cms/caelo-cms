@@ -244,6 +244,7 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     // #1654 — a declaration the gateway runs with core code, like collections.
     ...(manifest.aiChatOperations ? { aiChatOperations: manifest.aiChatOperations } : {}),
     ...(manifest.contentFeed ? { contentFeed: manifest.contentFeed } : {}),
+    ...(manifest.renderOwnRows ? { renderOwnRows: manifest.renderOwnRows } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
     // extension core validates, the private columns published to visitors

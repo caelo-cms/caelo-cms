@@ -250,6 +250,7 @@ async function statusOf(): Promise<{ state: string; done: number; total: number 
 async function stage(
   changed: Readonly<Record<string, string>>,
   built: readonly string[] = ids,
+  opts: { readonly fails?: boolean } = {},
 ): Promise<{ runId: string; failed: readonly { pluginId: string; error: string }[] }> {
   const runId = crypto.randomUUID();
   await sqlSystem(async (tx) => {
@@ -286,9 +287,12 @@ async function stage(
     }),
   );
   const finish = await localBuildPluginServices.feedStageFinish(runId, [...built], []);
-  await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-    commitContentFeedRun(tx, { runId, failed: finish.failed }),
-  );
+  // A Stage that fails after its build: nothing of it counts.
+  if (opts.fails) await op("content_feed.discard_run", { runId });
+  else
+    await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
+      commitContentFeedRun(tx, { runId, failed: finish.failed }),
+    );
   return { runId, failed: finish.failed };
 }
 
@@ -368,6 +372,29 @@ describe("findings in the content feed (#1843 wave 2)", () => {
     expect(r.failed).toEqual([]);
     expect((await stored()).has(p3)).toBe(false);
     ids = ids.filter((id) => id !== p3);
+  });
+
+  it("a newer Stage that fails changes nothing an older Stage's audit reads (#1843 wave 3)", async () => {
+    const older = await stage({});
+    expect(older.failed).toEqual([]);
+    const before = await stored();
+    const p0 = ids[0] as string;
+    const p2 = ids[2] as string;
+    // The newer Stage reads p0 again with a bad title, drops p2, and fails.
+    const newer = await stage(
+      { [p0]: "p0-newer-bad" },
+      ids.filter((id) => id !== p2),
+      { fails: true },
+    );
+    expect(newer.failed).toEqual([]);
+    // Its findings never counted, and p2 is still in the store.
+    expect(await stored()).toEqual(before);
+    const report = await feedFindingsReport(older.runId);
+    expect(report).toMatchObject({ state: "ready" });
+    // The next Stage reads p0 again (the store holds the failed build's
+    // facts of it), and everything counts as before.
+    expect((await stage({ [p0]: "p0-bad" })).failed).toEqual([]);
+    expect((await stored()).get(p0)?.rules).toEqual(before.get(p0)?.rules);
   });
 
   it("refuses a finding for a page the call did not give, stores nothing, and the audit names it", async () => {

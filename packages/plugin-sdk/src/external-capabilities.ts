@@ -82,7 +82,7 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   Record<PluginCapability, ReadonlyArray<keyof PluginManifest>>
 > = Object.freeze({
   cms_admin: [],
-  cms_admin_schema: ["adminSchema"],
+  cms_admin_schema: ["adminSchema", "renderOwnRows"],
   ai_provider: [],
   chat_runner_tools: ["tools"],
   background_workers: ["workers"],

@@ -67,6 +67,16 @@ describe("assertInvocationConsistent", () => {
         assertInvocationConsistent({ origin, actorId: "a", chatBranchId: BRANCH }, undefined),
       ).toThrow("cannot carry a chat branch");
     }
+    // #1843 — a draft-feed call is about changes on a branch; a Stage's feed call never is.
+    expect(() =>
+      assertInvocationConsistent({ origin: "feed", actorId: "a", chatBranchId: BRANCH }, undefined),
+    ).not.toThrow();
+    expect(() =>
+      assertInvocationConsistent(
+        { origin: "feed", actorId: "a", chatBranchId: BRANCH, stageRunId: BRANCH },
+        undefined,
+      ),
+    ).toThrow("cannot carry a chat branch");
     // An approved action whose approver cannot publish stays on the chat's branch.
     expect(() =>
       assertInvocationConsistent(

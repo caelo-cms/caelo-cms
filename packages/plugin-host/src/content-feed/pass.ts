@@ -103,6 +103,11 @@ export interface PassSlice {
   readonly failed: Readonly<Record<string, string>>;
   /** True when a pass is due but no Stage has filled the staged page store yet. */
   readonly waitingForStage: boolean;
+  /**
+   * Stage runs whose search index waited for a pass that ended in this
+   * slice: the caller starts their index job (collection_index).
+   */
+  readonly indexRuns: readonly string[];
 }
 
 /**
@@ -117,8 +122,9 @@ export async function runContentFeedPasses(opts: {
   const delivered: Record<string, number> = {};
   const finished: string[] = [];
   const failed: Record<string, string> = {};
+  const indexRuns: string[] = [];
   const subs = stagePageSubscribers();
-  if (subs.length === 0) return { delivered, finished, failed, waitingForStage: false };
+  if (subs.length === 0) return { delivered, finished, failed, waitingForStage: false, indexRuns };
   const prepared = [];
   for (const sub of subs) {
     const reader = feedConfigReader(sub.plugin, null);
@@ -146,13 +152,14 @@ export async function runContentFeedPasses(opts: {
     const s = states.get(p.sub.plugin.pluginId);
     return s?.passDigest === p.digest;
   });
-  if (passing.length === 0) return { delivered, finished, failed, waitingForStage: false };
+  if (passing.length === 0)
+    return { delivered, finished, failed, waitingForStage: false, indexRuns };
   const store = await op<{
     filled: boolean;
     pageCount: number;
     moduleCounts: [string, number][];
   }>("content_feed.store", {});
-  if (!store.filled) return { delivered, finished, failed, waitingForStage: true };
+  if (!store.filled) return { delivered, finished, failed, waitingForStage: true, indexRuns };
 
   const targets = new Map<string, FeedTarget>();
   const progress = new Map<string, ContentFeedPassProgress>();
@@ -349,15 +356,16 @@ export async function runContentFeedPasses(opts: {
       await failWith(target, error);
       continue;
     }
-    await op("content_feed.pass_step", {
+    const end = await op<{ indexRuns: string[] }>("content_feed.pass_step", {
       kind: "finish",
       pluginId,
       digest: target.digest,
       moduleCounts: store.moduleCounts,
       removed: owed.removed,
     });
+    indexRuns.push(...end.indexRuns);
     cursor.delete(pluginId);
     finished.push(target.sub.plugin.slug);
   }
-  return { delivered, finished, failed, waitingForStage: false };
+  return { delivered, finished, failed, waitingForStage: false, indexRuns };
 }

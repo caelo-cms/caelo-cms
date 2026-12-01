@@ -24,7 +24,7 @@
 import { schemaDigest } from "@caelo-cms/collection-index";
 import { isPluginDisabled, loadedPlugins } from "@caelo-cms/plugin-host";
 import type { PluginCollectionManifest } from "@caelo-cms/plugin-sdk";
-import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
+import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -154,6 +154,12 @@ export const collectionsFinishStageOp = defineOperation({
         .max(64)
         .default([]),
       /**
+       * #1843 — plugins that were re-reading every page (their full pass)
+       * when this Stage began: the Stage delivered them nothing, so their
+       * releases wait for the pass, which then delivers into them.
+       */
+      waiting: z.array(uuid).max(64).default([]),
+      /**
        * #1650 — per collection with a `vectorModelConfig`, the catalog model
        * its configuration names for this Stage (null: semantic search off).
        * A collection missing here has no vector model.
@@ -181,6 +187,8 @@ export const collectionsFinishStageOp = defineOperation({
     pending: z.number().int(),
     carried: z.number().int(),
     failed: z.number().int(),
+    /** Releases waiting for a plugin's full pass: the index job starts after it. */
+    waiting: z.number().int(),
   }),
   handler: async (_ctx, input, tx) => {
     // Every Stage finishes one at a time, in the order its build started.
@@ -218,8 +226,14 @@ export const collectionsFinishStageOp = defineOperation({
           `superseded: this Stage's build was given up (${run.status}) before it finished`,
         ),
       );
-    const planned = await planCollections(tx, input);
-    await commitContentFeedRun(tx, { runId: input.runId, failed: input.failed });
+    // The feed commits first: it says which skipped plugins are still
+    // catching up, and their releases wait for them.
+    const { waiting } = await commitContentFeedRun(tx, {
+      runId: input.runId,
+      failed: input.failed,
+      waiting: input.waiting,
+    });
+    const planned = await planCollections(tx, { ...input, waiting });
     await tx.execute(sql`
       INSERT INTO stage_output_commits (run_id, started_at) VALUES (${input.runId}::uuid, ${run.started_at}::timestamptz)
       ON CONFLICT (run_id) DO NOTHING
@@ -231,28 +245,34 @@ export const collectionsFinishStageOp = defineOperation({
 /**
  * Plans a Stage's collection releases (inside `collections.finish_stage`):
  * each active collection's release is carried over, pending with its
- * members, or failed (the plugin's feed handler failed, or its embedding model
- * is missing: the run's writes of that plugin are discarded).
+ * members, failed (the plugin's feed handler failed, or its embedding model
+ * is missing: the run's writes of that plugin are discarded), or waiting
+ * for the plugin's full pass (#1843). An older Stage whose releases wait
+ * is superseded by this one: only the newest Stage's index waits for a pass.
  */
 async function planCollections(
   tx: TransactionRunner,
   input: z.infer<typeof collectionsFinishStageOp.input>,
-): Promise<{ pending: number; carried: number; failed: number }> {
+): Promise<{ pending: number; carried: number; failed: number; waiting: number }> {
   const failedBy = new Map(input.failed.map((f) => [f.pluginId, f.error] as const));
+  const waitingFor = new Set(input.waiting);
   const modelOf = new Map(
     input.vectorModels.map((v) => [`${v.pluginId}:${v.collection}`, v.model] as const),
   );
   let pending = 0;
   let carried = 0;
   let failed = 0;
+  let waiting = 0;
   // One lock order for every plan: no two plans wait on each other.
   const collections = [...activeCollections()].sort((a, b) =>
     `${a.pluginId}:${a.collection}`.localeCompare(`${b.pluginId}:${b.collection}`),
   );
+  await supersedeWaitingRuns(tx, input.runId, [...new Set(collections.map((c) => c.pluginId))]);
   for (const c of collections) {
     await lockCollection(tx, c.pluginId, c.collection);
     const previous = await previousReady(tx, c.pluginId, c.collection);
     const failure = failedBy.get(c.pluginId);
+    const model = modelOf.get(`${c.pluginId}:${c.collection}`) ?? null;
     if (failure !== undefined) {
       await tx.execute(sql`
         INSERT INTO collection_releases (run_id, plugin_id, collection, state, previous_run_id, error, finished_at)
@@ -271,54 +291,164 @@ async function planCollections(
       failed++;
       continue;
     }
-    // The release's members: every change no ready release applied yet
-    // that the run wrote, that no Stage wrote, or that a Stage wrote whose
-    // plan recorded this collection (its index still building or failed;
-    // a failed plugin's writes it discarded). A change stays with the run
-    // that wrote it and with every release that has it as a member: an
-    // earlier release still being built keeps its own, this one builds
-    // them in too, on the newest ready release. A Stage not yet planned
-    // keeps its writes (still running, or finished before its plan
-    // discarded a failed handler's partial writes): its own plan or its
-    // discard decides them. The per-collection lock orders this with that
-    // plan and with every index completion.
-    const claimed = (await tx.execute(sql`
-      INSERT INTO collection_release_changes (run_id, plugin_id, collection, change_id)
-      SELECT ${input.runId}::uuid, c.plugin_id, c.collection, c.id FROM collection_changes c
-      WHERE c.plugin_id = ${c.pluginId}::uuid AND c.collection = ${c.collection}
-        AND c.applied_run_id IS NULL AND c.discarded_at IS NULL
-        AND (c.run_id IS NULL OR c.run_id = ${input.runId}::uuid
-             OR EXISTS (SELECT 1 FROM collection_releases r WHERE r.run_id = c.run_id
-                          AND r.plugin_id = c.plugin_id AND r.collection = c.collection))
-      ON CONFLICT DO NOTHING
-      RETURNING change_id
-    `)) as unknown as { change_id: string }[];
-    const digest = declarationDigest(c.decl);
-    const model = modelOf.get(`${c.pluginId}:${c.collection}`) ?? null;
-    // A model change is a rebuild: the job re-embeds every passage.
-    const unchanged =
-      previous !== null &&
-      claimed.length === 0 &&
-      previous.stats.schemaDigest === digest &&
-      previous.vector_model === model;
-    if (unchanged) {
+    if (waitingFor.has(c.pluginId)) {
+      // Nothing of this Stage reached the plugin: its full pass delivers
+      // the pages, and its end plans this release (releaseWaitingCollections).
       await tx.execute(sql`
-        INSERT INTO collection_releases (run_id, plugin_id, collection, state, release_key, previous_run_id, stats, vector_model, finished_at)
-        VALUES (${input.runId}::uuid, ${c.pluginId}::uuid, ${c.collection}, 'ready', ${previous.release_key},
-                ${previous.run_id}::uuid, ${jsonbParam({ ...previous.stats, carried: true })}, ${model}, now())
+        INSERT INTO collection_releases (run_id, plugin_id, collection, state, previous_run_id, vector_model)
+        VALUES (${input.runId}::uuid, ${c.pluginId}::uuid, ${c.collection}, 'waiting', ${previous?.run_id ?? null}, ${model})
         ON CONFLICT (run_id, plugin_id, collection) DO NOTHING
       `);
-      carried++;
-    } else {
-      await tx.execute(sql`
+      waiting++;
+      continue;
+    }
+    const state = await claimAndPlan(tx, input.runId, c, previous, model);
+    await tx.execute(
+      state === "carried"
+        ? sql`
+        INSERT INTO collection_releases (run_id, plugin_id, collection, state, release_key, previous_run_id, stats, vector_model, finished_at)
+        VALUES (${input.runId}::uuid, ${c.pluginId}::uuid, ${c.collection}, 'ready', ${previous?.release_key ?? null},
+                ${previous?.run_id ?? null}::uuid, ${jsonbParam({ ...previous?.stats, carried: true })}, ${model}, now())
+        ON CONFLICT (run_id, plugin_id, collection) DO NOTHING
+      `
+        : sql`
         INSERT INTO collection_releases (run_id, plugin_id, collection, state, previous_run_id, vector_model)
         VALUES (${input.runId}::uuid, ${c.pluginId}::uuid, ${c.collection}, 'pending', ${previous?.run_id ?? null}, ${model})
         ON CONFLICT (run_id, plugin_id, collection) DO NOTHING
-      `);
-      pending++;
-    }
+      `,
+    );
+    if (state === "carried") carried++;
+    else pending++;
   }
-  return { pending, carried, failed };
+  return { pending, carried, failed, waiting };
+}
+
+/**
+ * Claims a release's members and says whether it carries the previous
+ * ready release over (nothing changed) or needs the index job.
+ *
+ * The members: every change no ready release applied yet that the run
+ * wrote, that no Stage wrote (a full pass's, a batch's), or that a Stage
+ * wrote whose plan recorded this collection (its index still building or
+ * failed; a failed plugin's writes it discarded). A change stays with the
+ * run that wrote it and with every release that has it as a member: an
+ * earlier release still being built keeps its own, this one builds them in
+ * too, on the newest ready release. A Stage not yet planned keeps its
+ * writes (still running, or finished before its plan discarded a failed
+ * handler's partial writes): its own plan or its discard decides them. The
+ * per-collection lock (taken by the caller) orders this with that plan and
+ * with every index completion.
+ */
+async function claimAndPlan(
+  tx: TransactionRunner,
+  runId: string,
+  c: Pick<ActiveCollection, "pluginId" | "collection" | "decl">,
+  previous: ReleaseRow | null,
+  model: string | null,
+): Promise<"carried" | "pending"> {
+  const claimed = (await tx.execute(sql`
+    INSERT INTO collection_release_changes (run_id, plugin_id, collection, change_id)
+    SELECT ${runId}::uuid, c.plugin_id, c.collection, c.id FROM collection_changes c
+    WHERE c.plugin_id = ${c.pluginId}::uuid AND c.collection = ${c.collection}
+      AND c.applied_run_id IS NULL AND c.discarded_at IS NULL
+      AND (c.run_id IS NULL OR c.run_id = ${runId}::uuid
+           OR EXISTS (SELECT 1 FROM collection_releases r WHERE r.run_id = c.run_id
+                        AND r.plugin_id = c.plugin_id AND r.collection = c.collection))
+    ON CONFLICT DO NOTHING
+    RETURNING change_id
+  `)) as unknown as { change_id: string }[];
+  // A model change is a rebuild: the job re-embeds every passage.
+  const unchanged =
+    previous !== null &&
+    claimed.length === 0 &&
+    previous.stats.schemaDigest === declarationDigest(c.decl) &&
+    previous.vector_model === model;
+  return unchanged ? "carried" : "pending";
+}
+
+/**
+ * #1843 — a Stage that finishes supersedes every older Stage whose index
+ * still waits for a plugin's full pass: only the newest Stage goes live,
+ * and the pass's writes are its. Their waiting releases fail with the
+ * reason, and so do their pending ones (their index job never started: a
+ * run with a waiting release starts none).
+ */
+async function supersedeWaitingRuns(
+  tx: TransactionRunner,
+  runId: string,
+  pluginIds: readonly string[],
+): Promise<void> {
+  if (pluginIds.length === 0) return;
+  await tx.execute(sql`
+    UPDATE collection_releases SET state = 'failed', finished_at = now(),
+      error = ${`superseded: a newer Stage (run ${runId}) finished while this one waited for a plugin re-reading every page; Publish live the newer Stage`}
+    WHERE state IN ('waiting', 'pending')
+      AND run_id IN (SELECT w.run_id FROM collection_releases w
+                     WHERE w.plugin_id = ANY(${uuidArray([...pluginIds])}) AND w.state = 'waiting'
+                       AND w.run_id <> ${runId}::uuid)
+  `);
+}
+
+/**
+ * #1843 — a plugin's full pass ended: the releases that waited for it are
+ * planned now (pending, or carried when nothing changed), taking in the
+ * pass's collection writes. Runs inside the pass's last step.
+ *
+ * @returns the runs whose index job may start now: they wait for no other
+ *   plugin and have a pending release.
+ */
+export async function releaseWaitingCollections(
+  tx: TransactionRunner,
+  pluginId: string,
+): Promise<string[]> {
+  const rows = (await tx.execute(sql`
+    SELECT run_id::text AS run_id, collection, vector_model FROM collection_releases
+    WHERE plugin_id = ${pluginId}::uuid AND state = 'waiting'
+  `)) as unknown as { run_id: string; collection: string; vector_model: string | null }[];
+  if (rows.length === 0) return [];
+  const active = new Map(
+    activeCollections()
+      .filter((c) => c.pluginId === pluginId)
+      .map((c) => [c.collection, c] as const),
+  );
+  const runs = new Set<string>();
+  for (const r of [...rows].sort((a, b) => a.collection.localeCompare(b.collection))) {
+    const c = active.get(r.collection);
+    await lockCollection(tx, pluginId, r.collection);
+    if (!c) {
+      await tx.execute(sql`
+        UPDATE collection_releases SET state = 'failed', finished_at = now(),
+          error = 'the collection is no longer declared by an active plugin'
+        WHERE run_id = ${r.run_id}::uuid AND plugin_id = ${pluginId}::uuid AND collection = ${r.collection} AND state = 'waiting'
+      `);
+      continue;
+    }
+    const previous = await previousReady(tx, pluginId, r.collection);
+    const state = await claimAndPlan(tx, r.run_id, c, previous, r.vector_model);
+    await tx.execute(
+      state === "carried" && previous
+        ? sql`
+        UPDATE collection_releases SET state = 'ready', release_key = ${previous.release_key},
+          previous_run_id = ${previous.run_id}::uuid, stats = ${jsonbParam({ ...previous.stats, carried: true })},
+          finished_at = now()
+        WHERE run_id = ${r.run_id}::uuid AND plugin_id = ${pluginId}::uuid AND collection = ${r.collection} AND state = 'waiting'
+      `
+        : sql`
+        UPDATE collection_releases SET state = 'pending', previous_run_id = ${previous?.run_id ?? null}::uuid
+        WHERE run_id = ${r.run_id}::uuid AND plugin_id = ${pluginId}::uuid AND collection = ${r.collection} AND state = 'waiting'
+      `,
+    );
+    runs.add(r.run_id);
+  }
+  const startable: string[] = [];
+  for (const runId of runs) {
+    const states = (await tx.execute(sql`
+      SELECT state FROM collection_releases WHERE run_id = ${runId}::uuid
+    `)) as unknown as { state: string }[];
+    if (!states.some((x) => x.state === "waiting") && states.some((x) => x.state === "pending"))
+      startable.push(runId);
+  }
+  return startable;
 }
 
 /**
@@ -333,7 +463,7 @@ async function supersede(
   tx: TransactionRunner,
   runId: string,
   reason: string,
-): Promise<{ superseded: true; pending: 0; carried: 0; failed: number }> {
+): Promise<{ superseded: true; pending: 0; carried: 0; failed: number; waiting: 0 }> {
   await discardContentFeedRun(tx, runId);
   await tx.execute(sql`
     UPDATE collection_changes SET discarded_at = now()
@@ -349,7 +479,7 @@ async function supersede(
     `);
     failed++;
   }
-  return { superseded: true, pending: 0, carried: 0, failed };
+  return { superseded: true, pending: 0, carried: 0, failed, waiting: 0 };
 }
 
 /** One collection the index job builds. */
@@ -516,7 +646,7 @@ export const collectionIndexFailedOp = defineOperation({
 export const runCollectionSchema = z.object({
   pluginId: z.string(),
   collection: z.string(),
-  state: z.enum(["pending", "ready", "failed"]),
+  state: z.enum(["pending", "ready", "failed", "waiting"]),
   releaseKey: z.string().nullable(),
   error: z.string().nullable(),
   stats: z.record(z.string(), z.unknown()),
@@ -538,7 +668,7 @@ export const collectionRunStateOp = defineOperation({
     )) as unknown as {
       plugin_id: string;
       collection: string;
-      state: "pending" | "ready" | "failed";
+      state: "pending" | "ready" | "failed" | "waiting";
       release_key: string | null;
       error: string | null;
       stats: Record<string, unknown>;
@@ -572,6 +702,9 @@ export const collectionUnstartedRunsOp = defineOperation({
       FROM collection_releases r
       WHERE r.state = 'pending' AND r.created_at < now() - interval '2 minutes'
         AND NOT EXISTS (SELECT 1 FROM reporting_jobs j WHERE j.kind = 'collection_index' AND j.subject_id = r.run_id)
+        -- #1843 — a run whose index waits for a plugin's full pass starts
+        -- when the pass ends (releaseWaitingCollections).
+        AND NOT EXISTS (SELECT 1 FROM collection_releases w WHERE w.run_id = r.run_id AND w.state = 'waiting')
       LIMIT ${input.limit}
     `)) as unknown as { run_id: string }[];
     return ok({ runIds: rows.map((r) => r.run_id) });

@@ -80,7 +80,8 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   collections: "Search indexes it keeps",
   collectionOperations: "What visitors can search and read",
   aiChatOperations: "What visitors can ask its AI, and which searches it may use to answer",
-  contentFeed: "What it reads from your pages at each Stage",
+  contentFeed: "What it reads from your pages at each Stage and from your edits as you make them",
+  renderOwnRows: "Which of its own data comes with each page it helps render",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
 };

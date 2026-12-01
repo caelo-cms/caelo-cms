@@ -37,6 +37,7 @@ import {
 import { z } from "zod";
 import {
   isPluginDisabled,
+  loadedPlugins,
   type RenderScope,
   renderInvocation,
   runPluginOperation,
@@ -50,6 +51,7 @@ import {
   pluginMediaId,
 } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { renderOwnRowsFor } from "./render-own-rows.js";
 import { assertAnswerSize, chunkPageIds } from "./render-points.js";
 
 /** pageId → source name → entries. A missing page or name means "not offered". */
@@ -260,13 +262,26 @@ export async function sourceEntriesOf(
     chunk: string[],
   ): Promise<boolean> {
     const label = `list-sources: ${source.pluginSlug}.${source.operationName}`;
-    const r = await runPluginOperation({
-      invocation: renderInvocation(scope),
-      pluginSlug: source.pluginSlug,
-      operationName: source.operationName,
-      args: { pageIds: chunk, pageUrlStyle },
-      maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
-    });
+    const invocation = renderInvocation(scope);
+    // #1843 — the plugin's own rows for these pages, read once per chunk.
+    const plugin = loadedPlugins.bySlug(source.pluginSlug);
+    let own: Awaited<ReturnType<typeof renderOwnRowsFor>> = null;
+    let ownError: string | null = null;
+    try {
+      own = plugin ? await renderOwnRowsFor(plugin, "listSources", chunk, invocation) : null;
+    } catch (e) {
+      ownError = e instanceof Error ? e.message : String(e);
+    }
+    const r =
+      ownError !== null
+        ? ({ ok: false, error: { kind: "OwnRowsFailed", message: ownError } } as const)
+        : await runPluginOperation({
+            invocation,
+            pluginSlug: source.pluginSlug,
+            operationName: source.operationName,
+            args: { pageIds: chunk, pageUrlStyle, ...(own ?? {}) },
+            maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
+          });
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
       // #1087 — a preview renders this plugin's sources as not offered and

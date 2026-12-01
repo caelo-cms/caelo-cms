@@ -385,13 +385,15 @@ export function assertInvocationConsistent(
       "PluginInvocationInvalid: a batch invocation names its run (batchRunId) and no Stage run: its collection writes go to the next Stage",
     );
   }
-  // A branch is allowed for a chat, a branch preview render, and an
-  // approved action whose approver cannot publish (it stays in the chat).
+  // A branch is allowed for a chat, a branch preview render, an approved
+  // action whose approver cannot publish (it stays in the chat), and a
+  // draft-feed call about changes on that branch (#1843; never a Stage's).
   if (
     invocation.chatBranchId &&
     invocation.origin !== "chat" &&
     invocation.origin !== "render" &&
-    invocation.origin !== "approved"
+    invocation.origin !== "approved" &&
+    !(invocation.origin === "feed" && !invocation.stageRunId)
   ) {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}" cannot carry a chat branch`,

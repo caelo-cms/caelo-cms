@@ -10,7 +10,7 @@
 export interface FeedWaitText {
   readonly slug: string;
   /** Why its full pass runs. */
-  readonly reason: "new" | "version" | "settings" | "request" | null;
+  readonly reason: "new" | "version" | "settings" | "request" | "stage" | null;
   readonly done: number;
   readonly total: number;
 }
@@ -35,6 +35,9 @@ export function describeFeedWait(waits: readonly FeedWaitText[]): string {
               : w.reason === "request"
                 ? " as it asked"
                 : "";
+      // A pass that delivers only what a Stage changed while it caught up.
+      if (w.reason === "stage")
+        return `${w.slug} is re-checking ${w.total} page${w.total === 1 ? "" : "s"} a Stage changed while it caught up, ${w.done} done`;
       return `${w.slug} is re-checking ${w.total} page${w.total === 1 ? "" : "s"}${why}, ${w.done} done`;
     })
     .join("; ");

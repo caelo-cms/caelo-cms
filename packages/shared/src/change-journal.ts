@@ -332,6 +332,12 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived from Stage output (#1843): whether a Stage filled the staged page store, its page and placement counts",
   plugin_feed_findings:
     "derived from Stage output (#1843): each feed subscriber's audit findings per staged page, replaced when the page comes again; losing it only makes the audit wait for a full pass",
+  plugin_feed_findings_pending:
+    "a running Stage's feed findings (#1843), committed or dropped with the run",
+  stage_page_store_pending:
+    "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
+  plugin_draft_feed_states:
+    "derived (#1843): the digest a draft-feed subscriber received every draft item under and its full pass's progress; losing it only runs the pass again",
   plugin_batch_runs:
     "the run log of plugin batch operations (#1646): queued, running and how each ended; read by its list op, nothing is derived from it",
   content_instance_refs:

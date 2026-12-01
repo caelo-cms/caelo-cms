@@ -58,6 +58,7 @@ import { sweepExpiredRateLimitBuckets } from "../rate-limit-gc-worker.js";
 import { retryRedirectSync } from "../redirect-sync-worker.js";
 import { type ReleaseCheckOpts, runReleaseCheck } from "../release-check-worker.js";
 import { runReportingJobBackstop, sweepFinishedReportingJobs } from "../reporting-jobs/backstop.js";
+import { startReportingJob } from "../reporting-jobs/launcher.js";
 import { sendSearchNotifications } from "../search-feed/notify.js";
 import { DEFAULT_TASK_LEASE_SECONDS, type ScheduledTask } from "./task.js";
 
@@ -173,6 +174,14 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("content-feed", 0, async () => {
       if (!pluginHostBootstrapped()) return undefined;
       const r = await runContentFeedPasses({ deadline: Date.now() + CONTENT_FEED_SLICE_MS });
+      // A Stage's search index that waited for a pass this slice ended
+      // starts now (#1843); a start that fails is the backstop's
+      // (collections.unstarted_runs).
+      for (const runId of r.indexRuns) {
+        const started = await startReportingJob({ adapter, registry }, "collection_index", runId);
+        if (started.outcome === "launch-failed" || started.outcome === "given-up")
+          console.error(`[content-feed] run ${runId}: ${started.outcome}: ${started.message}`);
+      }
       return describePassSlice(r);
     }),
     // #1359 — restart a reporting job (the quality audit's) whose lease ran

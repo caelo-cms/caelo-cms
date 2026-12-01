@@ -72,6 +72,7 @@ import {
 import { type ExecutionContext, err, JOURNAL_CHANNEL, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { drainDraftFeed } from "./content-feed/draft.js";
 import {
   hostSystemActorId,
   isPluginDisabled,
@@ -88,26 +89,26 @@ export function changeConsumerName(pluginId: string): string {
 }
 
 /** Changes one dispatch carries at most. */
-const BATCH = 500;
+export const BATCH = 500;
 /**
  * Batches one drain of one consumer runs at most before the next consumer's
  * turn (fairness); a consumer with more left is drained again right after
  * the round (`DrainReport.more`), not at the next wake-up.
  */
-const MAX_BATCHES = 40;
+export const MAX_BATCHES = 40;
 /**
  * #1729 (decision Q11) — rebuild chunks one drain runs at most. A rebuild
  * with more to do keeps its cursor on the consumer and resumes at the
  * consumer's next drain, so a long (or never-ending) rebuild holds the
  * background pool for at most this many chunks per turn.
  */
-const MAX_REBUILD_CHUNKS = 10;
+export const MAX_REBUILD_CHUNKS = 10;
 /**
  * The single-instance claim. Renewed every third of it while a dispatch or a
  * rebuild runs, so a long one keeps it; every state update (batch commit,
  * finished rebuild) is fenced on it, so one that outlived it changes nothing.
  */
-const CLAIM_MS = 60_000;
+export const CLAIM_MS = 60_000;
 
 /** Overrides of the drain's limits (tests); production uses the defaults. */
 export interface DrainLimits {
@@ -181,7 +182,8 @@ const journalFilterSchema = z
   })
   .strict();
 
-const consumerName = z.string().regex(/^plugin:[0-9a-f-]{36}$/);
+/** A plugin's own consumer (`plugin:<id>`), or its draft-feed consumer (`feed:<id>`, #1843). */
+const consumerName = z.string().regex(/^(plugin|feed):[0-9a-f-]{36}$/);
 
 const SYSTEM_ONLY = ["system"] as const;
 
@@ -225,6 +227,12 @@ const claimOp = defineOperation({
       pluginId: z.string().uuid(),
       holder: z.string().min(1).max(200),
       leaseMs: z.number().int().min(1000).max(CLAIM_MS).optional(),
+      /**
+       * #1843 — a consumer of the same plugin that nothing drains any more
+       * (its `plugin:<id>` consumer after it moved onto the draft feed):
+       * dropped, so its cursor does not linger.
+       */
+      retire: consumerName.optional(),
     })
     .strict(),
   output: z.object({
@@ -247,7 +255,12 @@ const claimOp = defineOperation({
         inactive: true,
       });
     }
-    await registerConsumer(tx, input.name, input.pluginId);
+    if (await registerConsumer(tx, input.name, input.pluginId)) {
+      if (input.retire)
+        await tx.execute(sql`
+          DELETE FROM change_consumers WHERE name = ${input.retire} AND plugin_id = ${input.pluginId}::uuid
+        `);
+    }
     const claimed = await claimConsumer(tx, input.name, input.holder, input.leaseMs ?? CLAIM_MS);
     return ok({
       claimed,
@@ -532,6 +545,16 @@ function systemCtx(): ExecutionContext {
   return { actorId: hostSystemActorId(), actorKind: "system", requestId: "plugin-changes" };
 }
 
+/** Run a `plugin_changes.*` operation as the system; throws with its message. */
+export async function runChangeOp<T>(
+  adapter: DatabaseAdapter,
+  registry: OperationRegistry,
+  name: string,
+  input: unknown,
+): Promise<T> {
+  return run<T>(adapter, registry, name, input);
+}
+
 async function run<T>(
   adapter: DatabaseAdapter,
   registry: OperationRegistry,
@@ -660,7 +683,7 @@ export function rebuildChunkOutcome(
 }
 
 /** Record a failure of the host's own consumer step (claim, poll, commit) under the plugin. */
-async function recordHostStepError(
+export async function recordHostStepError(
   adapter: DatabaseAdapter,
   registry: OperationRegistry,
   plugin: LoadedPlugin,
@@ -924,6 +947,9 @@ export async function drainChangeConsumers(
     if (waiting?.(plugin)) continue;
     reports.push(await drainOne(infra.adapter, infra.registry, plugin, limits));
   }
+  // #1843 — the draft feed's subscribers, drained together: one read of the
+  // changed items per batch for all of them (content-feed/draft.ts).
+  reports.push(...(await drainDraftFeed(infra, limits, only, waiting)));
   return reports;
 }
 

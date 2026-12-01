@@ -1549,6 +1549,23 @@ function preflightRegistration(
       `plugin "${def.slug}" declares a content feed without the page_output capability — registration refused`,
     );
   }
+  // #1843 — the draft feed hands core content from the change journal: the
+  // grants a change consumer of those kinds needs.
+  if ((def.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft")) {
+    if (!grantedCaps.has("change_journal"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the change_journal capability — registration refused`,
+      );
+    if (!grantedCaps.has("cms_admin"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the cms_admin read grant — registration refused`,
+      );
+  }
+  if (def.renderOwnRows !== undefined && !grantedCaps.has("cms_admin_schema")) {
+    throw new Error(
+      `plugin "${def.slug}" declares renderOwnRows without the cms_admin_schema capability — registration refused`,
+    );
+  }
   // #1654 — a visitor conversation spends the Owner's visitor-AI budget.
   if ((def.aiChatOperations?.length ?? 0) > 0 && !grantedCaps.has("visitor_ai")) {
     throw new Error(

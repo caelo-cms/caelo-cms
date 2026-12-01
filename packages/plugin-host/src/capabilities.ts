@@ -1144,8 +1144,10 @@ export function hostAdminQueryFor(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
   invocation: PluginInvocation,
+  /** #1843 — a draft-feed batch or pass: its writes are derived state (#1705). */
+  kind?: "journal" | "rebuild",
 ): HostAdminQuery {
-  return makePluginAdminQuery(plugin, infra, invocation, undefined);
+  return makePluginAdminQuery(plugin, infra, invocation, kind);
 }
 
 // ---------------------------------------------------------------------------

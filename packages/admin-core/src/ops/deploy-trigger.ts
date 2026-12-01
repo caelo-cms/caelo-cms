@@ -1196,6 +1196,7 @@ async function runTrigger(
         sys,
         runId,
         built.pageOutput?.failed ?? [],
+        (built.pageOutput?.waiting ?? []).map((w) => w.pluginId),
       );
       if (note !== null) console.error("[deploy] Stage collections", { runId, note });
     }

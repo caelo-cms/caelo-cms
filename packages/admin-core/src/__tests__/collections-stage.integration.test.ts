@@ -71,7 +71,7 @@ import { setDeployBridge } from "../ops/deploy.js";
 import { drainProjectionOnce, stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
-import { setInProcessJobLauncher } from "../reporting-jobs/launcher.js";
+import { setInProcessJobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
@@ -231,6 +231,9 @@ async function catchUp(): Promise<void> {
   const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
   expect(slice.failed).toEqual({});
   expect(slice.waitingForStage).toBe(false);
+  // As the tick's content-feed task: a Stage index that waited for the pass starts.
+  for (const runId of slice.indexRuns)
+    await startReportingJob({ adapter, registry }, "collection_index", runId);
 }
 
 async function stage(): Promise<string> {
@@ -1255,15 +1258,14 @@ describe("semantic search through the Stage (#1650)", () => {
   live("a model change rebuilds the collection, here without vectors", async () => {
     await ok("plugin_config.update", { pluginSlug: PLUGIN, patch: { semantic_model: null } });
     // A configuration change leaves the plugin to its full pass (#1843): the
-    // Stage built meanwhile lacks its entries, so its index fails with the
-    // reason and Publish live would refuse it.
-    const during = await stage();
-    const failed = await indexState(during, "semantic");
-    expect(failed.state).toBe("failed");
-    expect(failed.error).toContain("was re-reading every page");
-    // Caught up, the next Stage rebuilds the collection under the new model.
-    await catchUp();
+    // Stage built meanwhile delivers it nothing, so its index waits for the
+    // pass, which delivers into it.
     const run = await stage();
+    const waiting = await indexState(run, "semantic");
+    expect(waiting.state).toBe("waiting");
+    // Caught up, the same Stage's index is built under the new model: no
+    // second Stage.
+    await catchUp();
     const semantic = await indexState(run, "semantic");
     expect(semantic.state).toBe("ready");
     expect(semantic.vectorModel).toBeNull();

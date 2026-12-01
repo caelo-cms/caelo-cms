@@ -148,7 +148,9 @@ async function fixtureManifest(): Promise<PluginManifest> {
     deferralPlaceholders: consent.deferralPlaceholders,
     linkResolveReads: international.linkResolveReads,
     aiChatOperations: assistant.aiChatOperations,
-    changeConsumer: consent.changeConsumer,
+    changeConsumer: international.changeConsumer,
+    // #1843 — the render hooks' own rows: consent-manager's.
+    renderOwnRows: consent.renderOwnRows,
     contributes: international.contributes,
     hasShareImages: international.hasShareImages,
     hasStructuredData: seo.hasStructuredData,

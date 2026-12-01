@@ -25,14 +25,22 @@ import type { PageOutputFacts, PlacementChange } from "./page-output.js";
 
 /**
  * What items are read from. `stage`: the staged build, as Publish live
- * ships it. (Wave 3 of #1843 adds `draft`.)
+ * ships it. `draft`: the content as editors and the AI change it, on the
+ * branch of each change (the shared draft, a chat's experiment branch, or
+ * main), from the entity change journal.
  */
-export const CONTENT_FEEDS = ["stage"] as const;
+export const CONTENT_FEEDS = ["stage", "draft"] as const;
 export type ContentFeedName = (typeof CONTENT_FEEDS)[number];
 
-/** What one item is. (Waves 3 and 4 of #1843 add modules, shared content and lists.) */
-export const CONTENT_FEED_ITEMS = ["pages"] as const;
+/**
+ * What one item is. The stage feed has pages; the draft feed has modules,
+ * shared content (content instances), lists and pages.
+ */
+export const CONTENT_FEED_ITEMS = ["pages", "modules", "sharedContent", "lists"] as const;
 export type ContentFeedItems = (typeof CONTENT_FEED_ITEMS)[number];
+
+/** Items one draft-feed call carries at most (per kind together). */
+export const FEED_DRAFT_CALL_ITEMS = 500;
 
 /**
  * What a page item carries. `output`: its {@link PageOutputFacts}.
@@ -155,6 +163,19 @@ export const contentFeedManifest = z
           path: ["subscriptions", i, "details"],
           message: "a detail is listed twice",
         });
+      if (s.feed === "stage" && s.items !== "pages")
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "items"],
+          message: `the stage feed has pages only — read ${s.items} from the draft feed (feed: "draft")`,
+        });
+      if (s.feed === "draft" && (s.details !== undefined || s.placementSteps !== undefined))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i],
+          message:
+            "a draft item always carries its content as the branch shows it: drop details and placementSteps (they describe staged pages)",
+        });
     }
   });
 
@@ -221,8 +242,11 @@ export interface ContentFeedRunInputs {
   readonly ownTables: Readonly<Record<string, readonly ContentFeedRow[]>>;
 }
 
-/** Why a full pass runs. */
-export type ContentFeedPassReason = "new" | "version" | "settings" | "request";
+/**
+ * Why a full pass runs. `stage`: only what a Stage changed while the plugin
+ * caught up (its pass ended during that Stage's build).
+ */
+export type ContentFeedPassReason = "new" | "version" | "settings" | "request" | "stage";
 
 /** A full pass's progress, on its calls. */
 export interface ContentFeedPassProgress {
@@ -242,9 +266,9 @@ export interface ContentFeedMore {
   readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
 }
 
-/** What a feed handler is called with. */
+/** What a stage-feed handler is called with. */
 export interface ContentFeedArgs {
-  readonly feed: ContentFeedName;
+  readonly feed: "stage";
   /** The subscription's name. */
   readonly subscription: string;
   /**
@@ -269,6 +293,98 @@ export interface ContentFeedArgs {
   /** The answer to the previous call's `needs`; null otherwise. */
   readonly more: ContentFeedMore | null;
 }
+
+/** A module as the draft shows it (`items: "modules"`). */
+export interface ContentFeedModule {
+  readonly id: string;
+  readonly slug: string;
+  readonly displayName?: string;
+  /** `chrome`, `hero`, `content`, `cta` or `utility`. */
+  readonly kind: string;
+  readonly html: string;
+  readonly css: string;
+  readonly js: string;
+  /** Its field declarations, with their defaults. */
+  readonly fields?: unknown;
+}
+
+/** A content instance as the draft shows it (`items: "sharedContent"`). */
+export interface ContentFeedSharedContent {
+  readonly id: string;
+  readonly moduleId: string;
+  readonly slug?: string;
+  readonly displayName?: string;
+  /** Its field values, links as `caelo:page/<id>` references. */
+  readonly values: unknown;
+}
+
+/** A list as the draft shows it (`items: "lists"`). */
+export interface ContentFeedDraftList {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  /** The list type's slug and role. */
+  readonly type: string;
+  readonly role: string;
+  readonly items: readonly ContentFeedListEntry[];
+}
+
+/** A page as the draft shows it (`items: "pages"`): its row as `pages.list` gives it. */
+export type ContentFeedDraftPage = Readonly<Record<string, unknown>> & { readonly id: string };
+
+/** One draft item of a call. */
+export interface ContentFeedDraftItem<T> {
+  readonly id: string;
+  /** The item as its branch shows it now; null when it is gone there (deleted). */
+  readonly content: T | null;
+  /**
+   * Per `ownRows` table of the plugin's subscription to this kind of item,
+   * its rows whose key column holds this item's id, as the branch shows
+   * them. Empty when the plugin subscribes to no own rows of the kind.
+   */
+  readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
+}
+
+/** The draft items of a call, by kind (only the kinds the plugin subscribes to are filled). */
+export interface ContentFeedDraftItems {
+  readonly modules: readonly ContentFeedDraftItem<ContentFeedModule>[];
+  readonly sharedContent: readonly ContentFeedDraftItem<ContentFeedSharedContent>[];
+  readonly lists: readonly ContentFeedDraftItem<ContentFeedDraftList>[];
+  readonly pages: readonly ContentFeedDraftItem<ContentFeedDraftPage>[];
+}
+
+/**
+ * What a handler is called with for the draft feed: the items a batch of
+ * changes touched (one call per batch and branch, every subscribed kind
+ * together), or a chunk of a full pass over the draft on main.
+ *
+ * The answer's `rows` land on `branchId`, where the change is (a chat's
+ * branch publishes them with it). A draft answer carries no findings (the
+ * Stage audit reads the stage feed's), no collection entries (an index is
+ * a Stage's) and no pass request (`ctx.feed.requestFullPass()` asks).
+ */
+export interface ContentFeedDraftArgs extends ContentFeedDraftItems {
+  readonly feed: "draft";
+  /** The branch the changes are on (null: main). */
+  readonly branchId: string | null;
+  /** Set on the calls of a full pass over the draft (always on main). */
+  readonly pass: ContentFeedPassProgress | null;
+  /**
+   * True on the last call of a full pass (no items). Rows keyed to an item
+   * that no longer exists were removed by Caelo before it.
+   */
+  readonly final: boolean;
+  readonly run: ContentFeedRunInputs;
+  /** The answer to the previous call's `needs`: the items named, and own rows by value. */
+  readonly more:
+    | (ContentFeedDraftItems & {
+        readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
+      })
+    | null;
+}
+
+/** A call of either feed: switch on `args.feed`. */
+export type ContentFeedCall = ContentFeedArgs | ContentFeedDraftArgs;
 
 const keyValue = z.union([z.string().max(2000), z.number(), z.boolean()]);
 const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
@@ -352,6 +468,10 @@ export const contentFeedAnswer = z
     needs: z
       .object({
         pages: z.array(z.string().uuid()).optional(),
+        /** The draft feed only: other items of these kinds, as the call's branch shows them. */
+        modules: z.array(z.string().uuid()).optional(),
+        sharedContent: z.array(z.string().uuid()).optional(),
+        lists: z.array(z.string().uuid()).optional(),
         ownRows: z
           .record(ident, z.object({ column: ident, values: z.array(keyValue) }).strict())
           .optional(),
@@ -372,4 +492,73 @@ export interface PluginFeed {
    * see. A new version or new settings start one without asking.
    */
   requestFullPass(): Promise<void>;
+}
+
+/** Bytes a render call's whole tables and distinct values may take: they travel with every chunk. */
+export const RENDER_OWN_ROWS_BYTES = 256 * 1024;
+
+const renderRowsSpec = z
+  .object({
+    /**
+     * The plugin's rows keyed to each item of the chunk (a module of a
+     * deferrals call, a page of a list-sources call): every row of the
+     * table whose `key` column holds one of the chunk's ids. `key` must
+     * lead a declared index.
+     */
+    byItem: z
+      .array(z.object({ table: ident, key: ident }).strict())
+      .max(4)
+      .optional(),
+    /** Small tables read whole (settings, categories), host-paged. */
+    tables: z.array(ident).max(8).optional(),
+    /**
+     * The distinct values of a column among the rows that match `where`
+     * (the categories in use): one read, whatever the number of values.
+     */
+    distinct: z
+      .array(
+        z
+          .object({
+            table: ident,
+            column: ident,
+            where: z.record(ident, keyValue).optional(),
+          })
+          .strict(),
+      )
+      .max(4)
+      .optional(),
+  })
+  .strict();
+
+/**
+ * #1843 — the plugin's own rows that come with each render chunk, per
+ * render point. Caelo reads them once per chunk, on the render's branch,
+ * and hands them to the call (`args.ownRows`, `args.distinct`), so a render
+ * hook reads none of its tables row by row.
+ */
+export const renderOwnRowsManifest = z
+  .object({
+    /** The deferrals call (`deferralsOperation`): items are the chunk's modules. */
+    deferrals: renderRowsSpec.optional(),
+    /** The list-sources call (`listSourcesOperation`): items are the chunk's pages. */
+    listSources: renderRowsSpec.optional(),
+  })
+  .strict();
+
+export type RenderOwnRowsManifest = z.infer<typeof renderOwnRowsManifest>;
+export type RenderOwnRowsSpec = z.infer<typeof renderRowsSpec>;
+
+/** The key of one declared distinct read in {@link RenderOwnRows.distinct}: `<table>.<column>`. */
+export function renderDistinctKey(d: { readonly table: string; readonly column: string }): string {
+  return `${d.table}.${d.column}`;
+}
+
+/**
+ * What a render call carries of the plugin's own rows, when its point
+ * declares `renderOwnRows`: per table, the rows keyed to the chunk's items
+ * and the whole tables; per `<table>.<column>`, the distinct values.
+ */
+export interface RenderOwnRows {
+  readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
+  readonly distinct: Readonly<Record<string, readonly (string | number | boolean | null)[]>>;
 }

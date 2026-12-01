@@ -80,7 +80,13 @@ import {
   pluginConfigSchema,
   pluginEntityConfigSchema,
 } from "./config.js";
-import { type ContentFeedManifest, contentFeedManifest, type PluginFeed } from "./content-feed.js";
+import {
+  type ContentFeedManifest,
+  contentFeedManifest,
+  type PluginFeed,
+  type RenderOwnRowsManifest,
+  renderOwnRowsManifest,
+} from "./content-feed.js";
 import {
   checkEditorToolbar,
   type PluginEditorToolbarItem,
@@ -1761,6 +1767,8 @@ export const pluginManifest = z
     aiChatOperations: z.array(aiChatOperationManifest).max(MAX_AI_CHAT_OPERATIONS).optional(),
     /** See `PluginDefinition.contentFeed` (#1843). Needs the `page_output` capability. */
     contentFeed: contentFeedManifest.optional(),
+    /** See `PluginDefinition.renderOwnRows` (#1843). Needs `cms_admin_schema`. */
+    renderOwnRows: renderOwnRowsManifest.optional(),
     /** See `PluginDefinition.batchOperations` (#1646). Needs the `batch_jobs` capability. */
     batchOperations: z.array(pluginBatchOperation).max(MAX_BATCH_OPERATIONS).optional(),
     /** See `PluginDefinition.imports` (docs/data-imports.md). Needs the `chat_runner_tools` capability. */
@@ -1830,6 +1838,50 @@ export const pluginManifest = z
           ["contentFeed", "runInputs", "ownTables"],
           `contentFeed runInputs.ownTables names "${t}", which adminSchema does not declare`,
         );
+    }
+    // A draft subscription reads core content from the change journal: the
+    // grants a change consumer of those kinds needs.
+    if ((m.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft")) {
+      const caps = new Set(m.requestedCapabilities ?? []);
+      if (!caps.has("change_journal"))
+        issueAt(
+          ["contentFeed", "subscriptions"],
+          "a draft-feed subscription needs the change_journal capability",
+        );
+      if (!caps.has("cms_admin"))
+        issueAt(
+          ["contentFeed", "subscriptions"],
+          "a draft-feed subscription needs the cms_admin read grant",
+        );
+    }
+    // #1843 — render own rows name the plugin's own tables and columns, and a
+    // point the plugin answers.
+    for (const [point, spec] of Object.entries(m.renderOwnRows ?? {})) {
+      const answers =
+        point === "deferrals" ? m.hasDeferrals === true : (m.listSources ?? []).length > 0;
+      if (!answers)
+        issueAt(
+          ["renderOwnRows", point],
+          `renderOwnRows.${point} names a render point the plugin does not answer`,
+        );
+      const column = (table: string, col: string, path: (string | number)[]) => {
+        const t = m.adminSchema?.[table];
+        if (!t) issueAt(path, `renderOwnRows names "${table}", which adminSchema does not declare`);
+        else if (col !== "id" && !(col in t))
+          issueAt(
+            path,
+            `renderOwnRows names "${table}.${col}", which adminSchema.${table} does not declare`,
+          );
+      };
+      for (const [j, b] of (spec?.byItem ?? []).entries())
+        column(b.table, b.key, ["renderOwnRows", point, "byItem", j]);
+      for (const [j, t] of (spec?.tables ?? []).entries())
+        column(t, "id", ["renderOwnRows", point, "tables", j]);
+      for (const [j, d] of (spec?.distinct ?? []).entries()) {
+        column(d.table, d.column, ["renderOwnRows", point, "distinct", j]);
+        for (const c of Object.keys(d.where ?? {}))
+          column(d.table, c, ["renderOwnRows", point, "distinct", j, "where"]);
+      }
     }
     for (const [i, b] of (m.batchOperations ?? []).entries()) {
       named(["batchOperations", i, "operation"], b.operation, "the batch operation");
@@ -3886,6 +3938,15 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * (docs/plugin-page-output.md "Content feed").
    */
   readonly contentFeed?: ContentFeedManifest;
+  /**
+   * #1843 — the plugin's own rows that come with each render chunk, per
+   * render point (`deferrals`, `listSources`): rows keyed to the chunk's
+   * items, whole small tables, distinct values. Caelo reads them once per
+   * chunk on the render's branch and passes them as `args.ownRows` and
+   * `args.distinct` ({@link RenderOwnRows}), so a render hook reads none
+   * of its tables itself. Needs the `cms_admin_schema` grant.
+   */
+  readonly renderOwnRows?: RenderOwnRowsManifest;
   /** #1646 — operations that run in a job container, in the sandbox, with the plugin's grants. Needs the `batch_jobs` grant. */
   readonly batchOperations?: ReadonlyArray<z.input<typeof pluginBatchOperation>>;
   /**
@@ -3982,6 +4043,7 @@ export function manifestFromDefinition(def: {
   readonly collectionOperations?: ReadonlyArray<CollectionOperationInput>;
   readonly aiChatOperations?: ReadonlyArray<AiChatOperationInput>;
   readonly contentFeed?: ContentFeedManifest;
+  readonly renderOwnRows?: RenderOwnRowsManifest;
   readonly batchOperations?: ReadonlyArray<z.input<typeof pluginBatchOperation>>;
   readonly imports?: ReadonlyArray<PluginImportKind>;
 }): PluginManifest {
@@ -4119,6 +4181,7 @@ export function manifestFromDefinition(def: {
       ? { aiChatOperations: [...def.aiChatOperations] }
       : {}),
     ...(def.contentFeed ? { contentFeed: def.contentFeed } : {}),
+    ...(def.renderOwnRows ? { renderOwnRows: def.renderOwnRows } : {}),
     ...(def.batchOperations && def.batchOperations.length > 0
       ? { batchOperations: [...def.batchOperations] }
       : {}),

@@ -50,14 +50,11 @@ const INTL_1255 =
 /** Every (plugin, core op) pair a shipped plugin names, classified. */
 const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classification>>>> = {
   "consent-manager": {
-    "content_instances.list": {
-      measured: ["content_instances.list {ids}", "content_instances.list {moduleIds}"],
-      pending:
-        "FIXME(#1391) the module_changes consumer re-reads the instances of each change through the whole-site reach; the 5-minute scan reads every instance",
-    },
+    // #1843 — its draft-feed handler reads no instance: the feed hands them.
     "modules.list": {
       measured: ["modules.list {moduleIds}"],
-      pending: "FIXME(#1391) the 5-minute scan reads every module",
+      pending:
+        "FIXME(#1391) the list_external_embeds and consent_status tools read every module (the Stage audit's site_audit reads only the pending verdicts' modules)",
     },
     "pages.list": {
       notBackground:

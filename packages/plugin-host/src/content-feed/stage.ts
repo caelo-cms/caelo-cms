@@ -69,13 +69,19 @@ export interface DeliveredPage {
   readonly placements: Placements;
 }
 
-/** What the end of a build reports: which plugins' handlers failed, with why. */
+/**
+ * What the end of a build reports: which plugins' handlers failed, with
+ * why, and which plugins the Stage skipped because they were catching up
+ * (their full pass ran when it began): the Stage's search index and audit
+ * wait for them.
+ */
 export interface FeedStageFinish {
   readonly failed: readonly {
     readonly pluginId: string;
     readonly slug: string;
     readonly error: string;
   }[];
+  readonly waiting: readonly { readonly pluginId: string; readonly slug: string }[];
 }
 
 interface StageTarget {
@@ -400,23 +406,19 @@ export async function feedStageFinish(
       if (error !== null) state.failed.set(t.sub.plugin.pluginId, error);
     }
     // A plugin that is catching up received none of this Stage's pages: its
-    // search index for this Stage lacks them, so Publish live must not ship
-    // it (its releases fail with this reason). Its full pass catches it up
-    // from the store this Stage filled; the next Stage is complete.
-    for (const t of state.targets) {
-      if (t.caughtUp || state.failed.has(t.sub.plugin.pluginId)) continue;
-      if (Object.keys(t.sub.plugin.definition.collections ?? {}).length === 0) continue;
-      state.failed.set(
-        t.sub.plugin.pluginId,
-        `plugin "${t.sub.plugin.slug}" was re-reading every page (its full pass after activation, a new version or new settings) when this Stage was built, so this Stage's index lacks its entries — Stage again once it has caught up (get_plugin shows its progress; the quality check waits for it)`,
-      );
-    }
+    // full pass delivers them from the store this Stage filled, and the
+    // Stage's index of it waits for that pass (collections.finish_stage
+    // records its releases as waiting; the pass's end plans them).
+    const waiting = state.targets
+      .filter((t) => !t.caughtUp && !state.failed.has(t.sub.plugin.pluginId))
+      .map((t) => ({ pluginId: t.sub.plugin.pluginId, slug: t.sub.plugin.slug }));
     return {
       failed: [...state.failed.entries()].map(([pluginId, error]) => ({
         pluginId,
         slug: loadedPlugins.byId(pluginId)?.slug ?? pluginId,
         error,
       })),
+      waiting,
     };
   } finally {
     runs.delete(runId);

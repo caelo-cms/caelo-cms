@@ -98,6 +98,8 @@ export async function afterStageBuild(
   sys: ExecutionContext,
   runId: string,
   failed: readonly FailedObserver[],
+  /** #1843 — plugins the build skipped because they were catching up. */
+  waiting: readonly string[] = [],
 ): Promise<string | null> {
   const vectors = await configuredVectorModels(deps, sys);
   const failures = [
@@ -112,6 +114,7 @@ export async function afterStageBuild(
     runId,
     failed: failures.map((f) => ({ pluginId: f.pluginId, error: f.error.slice(0, 2000) })),
     vectorModels: vectors.models,
+    waiting: waiting.filter((id) => !failures.some((f) => f.pluginId === id)),
   });
   if (!finished.ok) {
     // Nothing of the run counts: its writes never reach an index and its
@@ -122,6 +125,9 @@ export async function afterStageBuild(
   const { pending, superseded } = finished.value as { pending: number; superseded: boolean };
   if (superseded)
     return "a newer Stage finished first and indexes these pages; this Stage's search index is superseded";
+  // #1843 — a release waits for a plugin's full pass: the pass's end
+  // starts the run's index job (releaseWaitingCollections), not this Stage.
+  if ((finished.value as { waiting: number }).waiting > 0) return null;
   if (pending === 0) return null;
   // Never fails the Stage: the releases are planned, and a start that went
   // wrong is retried by the scheduler tick's backstop (collections.unstarted_runs).

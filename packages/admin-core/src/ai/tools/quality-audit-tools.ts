@@ -514,7 +514,7 @@ export function stageFeedWaitLines(waiting: readonly FeedWaitText[]): string[] {
   if (waiting.length === 0) return [];
   return [
     "",
-    `Plugin page checks: ${describeFeedWait(waiting)}. The quality check after the next Stage waits for it (it starts on its own when that is done), and so does Publish live; a plugin with a search index needs one more Stage after it is done.`,
+    `Plugin page checks: ${describeFeedWait(waiting)}. The quality check after the next Stage waits for it (it starts on its own when that is done), and so do the Stage's search index and Publish live; no second Stage is needed.`,
   ];
 }
 

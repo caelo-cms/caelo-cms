@@ -117,7 +117,7 @@ export interface GateAudit {
   readonly feedWait?:
     | readonly {
         readonly slug: string;
-        readonly reason: "new" | "version" | "settings" | "request" | null;
+        readonly reason: "new" | "version" | "settings" | "request" | "stage" | null;
         readonly done: number;
         readonly total: number;
       }[]

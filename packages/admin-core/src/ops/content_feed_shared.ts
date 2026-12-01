@@ -15,8 +15,11 @@ import { jsonbParam } from "../sql-helpers.js";
 export const uuid = z.string().uuid();
 /** A SHA-256 hex input. */
 export const hash = z.string().regex(/^[0-9a-f]{64}$/);
-/** Why a full pass runs. */
-export const passReason = z.enum(["new", "version", "settings", "request"]);
+/**
+ * Why a full pass runs. `stage`: it delivers only what a Stage changed
+ * while the plugin caught up (its pass ended during that Stage's build).
+ */
+export const passReason = z.enum(["new", "version", "settings", "request", "stage"]);
 
 /** Statement fragments of a delivery row, shared by the pending and the committed table. */
 export const deliveryRow = z

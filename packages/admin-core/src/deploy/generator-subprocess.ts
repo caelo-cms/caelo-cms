@@ -148,6 +148,8 @@ const subprocessDoneSchema = z.object({
   pageOutput: z
     .object({
       failed: z.array(z.object({ pluginId: z.string(), slug: z.string(), error: z.string() })),
+      /** Plugins the Stage skipped because they were catching up: its index waits for them. */
+      waiting: z.array(z.object({ pluginId: z.string(), slug: z.string() })),
     })
     .nullable(),
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */

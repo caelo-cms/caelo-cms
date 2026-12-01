@@ -499,7 +499,7 @@ export async function deliverChunk(input: {
     }));
   if (writes.length > 0) {
     try {
-      await storeFindings(writes);
+      await storeFindings(input.runId, writes);
       for (const w of writes)
         stored.set(w.pluginId, {
           pages: w.pageIds.length,
@@ -533,8 +533,15 @@ export interface FindingsWrite {
   }[];
 }
 
-/** Writes findings of every plugin of a chunk (`content_feed.store_findings`), in parts that stay small. */
-async function storeFindings(writes: readonly FindingsWrite[]): Promise<void> {
+/**
+ * Writes findings of every plugin of a chunk (`content_feed.store_findings`),
+ * in parts that stay small: pending for a Stage's run until it commits, at
+ * once in a full pass (`runId` null).
+ */
+async function storeFindings(
+  runId: string | null,
+  writes: readonly FindingsWrite[],
+): Promise<void> {
   const infra = hostInfra();
   let part: FindingsWrite[] = [];
   let pages = 0;
@@ -545,9 +552,7 @@ async function storeFindings(writes: readonly FindingsWrite[]): Promise<void> {
       infra.adapter,
       systemCtx(),
       "content_feed.store_findings",
-      {
-        plugins: part,
-      },
+      { runId, plugins: part },
     );
     if (!r.ok)
       throw new Error(

@@ -24,7 +24,7 @@ export const feedWaitEntrySchema = z
   .object({
     pluginId: z.string().uuid(),
     slug: z.string().max(120),
-    reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+    reason: z.enum(["new", "version", "settings", "request", "stage"]).nullable(),
     done: z.number().int().min(0),
     total: z.number().int().min(0),
   })

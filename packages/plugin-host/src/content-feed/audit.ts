@@ -55,7 +55,7 @@ export interface FeedAuditWait {
   readonly pluginId: string;
   readonly slug: string;
   /** Why its full pass runs. */
-  readonly reason: "new" | "version" | "settings" | "request" | null;
+  readonly reason: "new" | "version" | "settings" | "request" | "stage" | null;
   readonly done: number;
   readonly total: number;
 }

@@ -20,6 +20,7 @@ import { defineOperation, uuidArray } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { releaseWaitingCollections } from "../collections/ops.js";
 import { jsonbParam } from "../sql-helpers.js";
 import {
   hash,
@@ -295,7 +296,14 @@ export const contentFeedPassStepOp = defineOperation({
       })
       .strict(),
   ]),
-  output: z.object({ applied: z.boolean() }),
+  output: z.object({
+    applied: z.boolean(),
+    /**
+     * At a pass's end: the Stage runs whose index waited for it and may
+     * start now (#1843): the caller starts their index job.
+     */
+    indexRuns: z.array(z.string()),
+  }),
   handler: async (_ctx, input, tx) => {
     if (input.kind === "progress") {
       const r = (await tx.execute(sql`
@@ -308,7 +316,7 @@ export const contentFeedPassStepOp = defineOperation({
         WHERE s.plugin_id = x.plugin_id AND s.pass_digest = x.digest
         RETURNING s.plugin_id
       `)) as unknown as unknown[];
-      return ok({ applied: r.length === input.plugins.length });
+      return ok({ applied: r.length === input.plugins.length, indexRuns: [] });
     }
     if (input.kind === "failed") {
       const r = (await tx.execute(sql`
@@ -316,7 +324,7 @@ export const contentFeedPassStepOp = defineOperation({
         WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
         RETURNING plugin_id
       `)) as unknown as unknown[];
-      return ok({ applied: r.length === 1 });
+      return ok({ applied: r.length === 1, indexRuns: [] });
     }
     const r = (await tx.execute(sql`
       UPDATE plugin_feed_states SET digest = pass_digest, version = pass_version, pass_digest = NULL,
@@ -326,7 +334,7 @@ export const contentFeedPassStepOp = defineOperation({
         AND pass_requested_at IS NULL
       RETURNING plugin_id
     `)) as unknown as unknown[];
-    if (r.length === 0) return ok({ applied: false });
+    if (r.length === 0) return ok({ applied: false, indexRuns: [] });
     await planModuleCounts(tx, null, input.pluginId, new Map(input.moduleCounts));
     if (input.removed.length > 0) {
       await tx.execute(sql`
@@ -339,7 +347,8 @@ export const contentFeedPassStepOp = defineOperation({
         WHERE plugin_id = ${input.pluginId}::uuid AND page_id = ANY(${uuidArray(input.removed)})
       `);
     }
-    return ok({ applied: true });
+    // The Stage whose index waited for this pass takes in its writes now.
+    return ok({ applied: true, indexRuns: await releaseWaitingCollections(tx, input.pluginId) });
   },
 });
 
@@ -467,6 +476,11 @@ export const contentFeedRequestPassOp = defineOperation({
     await tx.execute(sql`
       INSERT INTO plugin_feed_states (plugin_id, pass_requested_at) VALUES (${ctx.pluginId}::uuid, now())
       ON CONFLICT (plugin_id) DO UPDATE SET pass_requested_at = now()
+    `);
+    // A draft-feed subscriber's pass too (wave 3): its next drain starts it.
+    // No row yet means its first pass has not run, which delivers everything.
+    await tx.execute(sql`
+      UPDATE plugin_draft_feed_states SET pass_requested_at = now() WHERE plugin_id = ${ctx.pluginId}::uuid
     `);
     return ok({});
   },
