@@ -110,10 +110,40 @@ async function livePage(slug: string, titles: string[]): Promise<string> {
 
 type Placement = { blockName: string; position: number; moduleSlug: string; values: unknown };
 
+/** A placement of either read without `exclusive`, which only the one-page read answers. */
+function comparable(placements: readonly unknown[]): unknown {
+  return JSON.parse(
+    JSON.stringify(placements, (key, value) => (key === "exclusive" ? undefined : value)),
+  );
+}
+
+/**
+ * A page's placements as `list_for_page` answers them. Every read of this
+ * file is also made through the many-pages read (#1843), which must answer
+ * the same placements: on main, on a chat's branch, after a layout change.
+ */
 async function listForPage(ctx: ExecutionContext, pageId: string): Promise<Placement[]> {
-  return (
+  const one = (
     await op<{ placements: Placement[] }>(ctx, "page_module_content.list_for_page", { pageId })
   ).placements;
+  const many = await op<{ pages: { pageId: string; placements: unknown[] }[] }>(
+    { ...ctx, actorKind: "system" },
+    "page_module_content.list_for_pages",
+    { pageIds: [pageId] },
+  );
+  expect(many.pages.map((p) => p.pageId)).toEqual([pageId]);
+  expect(comparable(many.pages[0]?.placements ?? [])).toEqual(
+    comparable(
+      (
+        await op<{ placements: Placement[] }>(
+          { ...ctx, actorKind: "system" },
+          "page_module_content.list_for_page",
+          { pageId },
+        )
+      ).placements,
+    ),
+  );
+  return one;
 }
 
 type Got = {
@@ -269,6 +299,130 @@ describe("#1045 — placement writes resolve through the chat's layout", () => {
     const old = await op<Got>(chat, "content_instances.get", { id: oldInstance });
     expect(old.instance.values).toEqual({ title: "Old" });
     expect(old.placements).toHaveLength(0);
+  });
+});
+
+describe("#1843 — the content of many pages in one read", () => {
+  it("answers each page what the one-page reads answer, on main and on a chat's branch, with nested content and SEO texts", async () => {
+    const first = await livePage("many-a", ["One", "Two"]);
+    const second = await livePage("many-b", ["Three"]);
+    const empty = (
+      await op<{ pageId: string }>(SYS, "pages.create", {
+        slug: `cibv-many-c-${TS}`,
+        shortTitle: "Empty",
+        title: "Empty",
+        templateId,
+      })
+    ).pageId;
+    // A card nested in the second page's first placement.
+    const child = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
+      moduleId: cardId,
+      displayName: "Nested card",
+      purpose: "test",
+      values: { title: "Nested card" },
+    });
+    const holder = await createModule(
+      "many-holder",
+      "<section><h2>{{title}}</h2>{{#cards}}{{>.}}{{/cards}}</section>",
+      [
+        { name: "title", kind: "text", label: "Title" },
+        { name: "cards", kind: "module-list", label: "Cards" },
+      ],
+    );
+    await op(SYS, "pages.set_modules", {
+      pageId: second,
+      blocks: [{ blockName: "content", moduleIds: [holder] }],
+    });
+    await op(SYS, "page_module_content.set", {
+      pageId: second,
+      blockName: "content",
+      position: 0,
+      contentValues: {
+        title: "Holder",
+        cards: [{ moduleId: cardId, contentInstanceId: child.contentInstanceId }],
+      },
+    });
+    await op(SYS, "pages_seo.set_many", {
+      items: [{ pageId: first, metaDescription: "About one and two.", ogTitle: "One and two" }],
+    });
+    // A chat changes the first page's copy and its SEO title.
+    const chat = await draftChat("many");
+    await op(chat, "page_module_content.set", {
+      pageId: first,
+      blockName: "content",
+      position: 1,
+      contentValues: { title: "Two, edited" },
+    });
+    await op(chat, "pages_seo.set_many", {
+      items: [{ pageId: first, seoTitle: "A title of its own" }],
+    });
+
+    for (const ctx of [SYS, { ...chat, actorKind: "system" as const }]) {
+      const many = await op<{
+        pages: {
+          pageId: string;
+          seo: Record<string, string>;
+          placements: { values: unknown; nested: { values: unknown }[] }[];
+        }[];
+      }>(ctx, "page_module_content.list_for_pages", { pageIds: [second, first, empty] });
+      // In the order asked.
+      expect(many.pages.map((p) => p.pageId)).toEqual([second, first, empty]);
+      for (const page of many.pages) {
+        const one = await op<{ placements: unknown[] }>(ctx, "page_module_content.list_for_page", {
+          pageId: page.pageId,
+        });
+        expect(comparable(page.placements)).toEqual(comparable(one.placements));
+        const seo = await op<{ seo: Record<string, string> | null }>(ctx, "pages_seo.get", {
+          pageId: page.pageId,
+        });
+        expect(page.seo).toEqual({
+          metaDescription: seo.seo?.metaDescription ?? "",
+          seoTitle: seo.seo?.seoTitle ?? "",
+          ogTitle: seo.seo?.ogTitle ?? "",
+          ogDescription: seo.seo?.ogDescription ?? "",
+        });
+      }
+      const [b, a, c] = many.pages;
+      expect(b?.placements[0]?.nested.map((n) => n.values)).toEqual([{ title: "Nested card" }]);
+      expect(c?.placements).toEqual([]);
+      const inChat = ctx !== SYS;
+      expect(a?.placements.map((p) => p.values)).toEqual([
+        { title: "One" },
+        { title: inChat ? "Two, edited" : "Two" },
+      ]);
+      expect(a?.seo).toEqual({
+        metaDescription: "About one and two.",
+        seoTitle: inChat ? "A title of its own" : "",
+        ogTitle: "One and two",
+        ogDescription: "",
+      });
+    }
+  });
+
+  it("is the plugin's and the system's read, and takes at most 200 pages", async () => {
+    const pageId = await livePage("many-scope", ["One"]);
+    const asAi = await run({ ...SYS, actorKind: "ai" }, "page_module_content.list_for_pages", {
+      pageIds: [pageId],
+    });
+    expect(asAi.ok).toBe(false);
+    const tooMany = await run(SYS, "page_module_content.list_for_pages", {
+      pageIds: Array.from({ length: 201 }, () => crypto.randomUUID()),
+    });
+    expect(tooMany.ok).toBe(false);
+    // An id that names no page answers nothing for it.
+    const unknown = crypto.randomUUID();
+    const none = await op<{ pages: { pageId: string; placements: unknown[] }[] }>(
+      SYS,
+      "page_module_content.list_for_pages",
+      { pageIds: [unknown] },
+    );
+    expect(none.pages).toEqual([
+      {
+        pageId: unknown,
+        seo: { metaDescription: "", seoTitle: "", ogTitle: "", ogDescription: "" },
+        placements: [],
+      },
+    ]);
   });
 });
 

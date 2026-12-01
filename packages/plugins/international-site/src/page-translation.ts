@@ -615,10 +615,29 @@ export async function loadPageSource(
   return (await loadPageSources(deps, [pageId], listTypes, types)).get(pageId) ?? null;
 }
 
+/** Pages one `page_module_content.list_for_pages` call reads (the op's maximum). */
+const PAGES_CONTENT_CALL = 200;
+
+/** One page of a `page_module_content.list_for_pages` answer. */
+interface PageContentRead {
+  readonly pageId: string;
+  readonly seo: {
+    readonly metaDescription: string;
+    readonly seoTitle: string;
+    readonly ogTitle: string;
+    readonly ogDescription: string;
+  };
+  readonly placements: PlacementRead[];
+}
+
 /**
  * The {@link PageSource} of each of `pageIds` that exists (a deleted page
- * has none, see {@link loadPageSource}). The pages come in one read per
- * 1000; a page's SEO texts and placements are core reads of one page each.
+ * has none, see {@link loadPageSource}).
+ *
+ * #1843 — the pages come in one read per 1000, their SEO texts and
+ * placements in one per 200 (`page_module_content.list_for_pages`), where
+ * each page took two reads of its own: a change of content that many
+ * pages show, and every rebuild, read twice per page.
  */
 export async function loadPageSources(
   deps: Pick<TranslationDeps, "cms">,
@@ -629,18 +648,34 @@ export async function loadPageSources(
   const out = new Map<string, PageSource>();
   for (const slice of chunked([...new Set(pageIds)])) {
     const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: slice });
-    for (const page of listed.pages) {
-      const seo = await loadSeoTexts(deps, page.id);
-      const { slots } = await loadPageSlots(deps, page.id, listTypes);
-      const props = translatableProperties(pageTypes.get(page.pageType ?? ""), page.properties);
-      out.set(page.id, {
-        title: page.title,
-        shortTitle: page.shortTitle,
-        metaDescription: seo.metaDescription,
-        headTexts: seo.head,
-        slots,
-        properties: props.texts,
-      });
+    for (const part of chunked(listed.pages, PAGES_CONTENT_CALL)) {
+      const read = await deps.cms.call<{ pages: PageContentRead[] }>(
+        "page_module_content.list_for_pages",
+        { pageIds: part.map((p) => p.id) },
+      );
+      const contentOf = new Map(read.pages.map((p) => [p.pageId, p]));
+      for (const page of part) {
+        const content = contentOf.get(page.id.toLowerCase());
+        if (!content) {
+          throw new Error(
+            `page_module_content.list_for_pages answered nothing for page ${page.id} — this is a fault in Caelo; report it with bug_report`,
+          );
+        }
+        const { slots } = pageSlotsOf(content.placements, listTypes);
+        const props = translatableProperties(pageTypes.get(page.pageType ?? ""), page.properties);
+        out.set(page.id, {
+          title: page.title,
+          shortTitle: page.shortTitle,
+          metaDescription: content.seo.metaDescription,
+          headTexts: {
+            seoTitle: content.seo.seoTitle,
+            ogTitle: content.seo.ogTitle,
+            ogDescription: content.seo.ogDescription,
+          },
+          slots,
+          properties: props.texts,
+        });
+      }
     }
   }
   return out;

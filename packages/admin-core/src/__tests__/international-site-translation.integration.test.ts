@@ -952,7 +952,7 @@ describe("#397 — context-aware translation", () => {
     // Loading never runs the backfill, so the timeout that broke the
     // activation cannot stop the plugin from loading.
     resetPluginHost();
-    registry.failing = "page_module_content.list_for_page";
+    registry.failing = "page_module_content.list_for_pages";
     try {
       await bootPlugin();
       expect(loadedPlugins.bySlug("international-site")).toBeDefined();
@@ -1019,7 +1019,7 @@ describe("#397 — context-aware translation", () => {
     });
     // A consumer tick flags the variant while the step reads its source.
     registry.before = {
-      op: "page_module_content.list_for_page",
+      op: "page_module_content.list_for_pages",
       run: async () => {
         await sqlAsPlugin(async (tx) => tx.unsafe(flag));
       },

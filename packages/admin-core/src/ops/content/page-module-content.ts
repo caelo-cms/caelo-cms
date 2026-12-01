@@ -10,12 +10,7 @@
  * branch-isolated per chat until publish.
  */
 
-import {
-  defineOperation,
-  OperationAbortError,
-  type TransactionRunner,
-  uuidArray,
-} from "@caelo-cms/query-api";
+import { defineOperation, OperationAbortError, type TransactionRunner } from "@caelo-cms/query-api";
 import { err, ok, pageModuleContentSetManySchema } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -23,23 +18,14 @@ import { recordAudit } from "../../audit.js";
 import { withHumanisedLinks } from "../../links/humanise.js";
 import { observeDraftReads } from "../../locks.js";
 import {
-  loadBranchedModuleStates,
   loadContentInstanceBranchStates,
   loadPageLayoutStateWithBranchOverlay,
 } from "../../snapshots/index.js";
 import { runEveryItem } from "../_bulk.js";
 import { setContentInstanceValuesOp } from "./content-instances.js";
-import { loadNestedContent, placementFieldsOf } from "./page-content-tree.js";
+import { loadLivePlacements, placementFieldSchema } from "./page-content-bulk.js";
+import { loadNestedContent } from "./page-content-tree.js";
 import { alsoChangesPagesSchema, rendersBeyond } from "./placement-fork-paths.js";
-
-/** A module field as `list_for_page` returns it (see page-content-tree.ts). */
-const placementFieldSchema = z.object({
-  name: z.string(),
-  kind: z.string(),
-  default: z.unknown().optional(),
-  listType: z.string().optional(),
-  bind: z.string().optional(),
-});
 
 const pageModuleContentRowSchema = z.object({
   id: z.string(),
@@ -459,91 +445,39 @@ export const listPageModuleContentOp = withHumanisedLinks(
       // the caller having seen the page's draft state. `now()` is this
       // transaction's start, before any of the reads below.
       await observeDraftReads(tx, ctx, "page", [input.pageId]);
-      const layout = await loadPageLayoutStateWithBranchOverlay(tx, input.pageId, branchId);
-      const placed = layout.blocks
-        .flatMap((b) => {
-          if (!b.placements) {
-            throw new Error(
-              `page_module_content.list_for_page: layout of page ${input.pageId} block ${b.blockName} has no placements — the snapshot predates v0.12; undo that chat's layout change and redo it`,
-            );
-          }
-          return b.placements.map((p, position) => ({ blockName: b.blockName, position, ...p }));
-        })
-        .sort((a, b) => a.blockName.localeCompare(b.blockName) || a.position - b.position);
-      if (placed.length === 0) return ok({ placements: [] });
-
-      const moduleIds = [...new Set(placed.map((p) => p.moduleId))];
-      const instanceIds = [...new Set(placed.map((p) => p.contentInstanceId))];
-      const moduleRows = (await tx.execute(sql`
-        SELECT id::text AS id, slug, fields, deleted_at FROM modules
-        WHERE id = ANY(${uuidArray(moduleIds)})
-      `)) as unknown as {
-        id: string;
-        slug: string;
-        fields: unknown;
-        deleted_at: string | Date | null;
-      }[];
-      const modules = new Map(
-        moduleRows.map((m) => [
-          m.id,
-          { slug: m.slug, fields: placementFieldsOf(m.fields), deleted: m.deleted_at !== null },
-        ]),
-      );
-      const instanceRows = (await tx.execute(sql`
-        SELECT id::text AS id, "values" FROM content_instances
-        WHERE id = ANY(${uuidArray(instanceIds)})
-      `)) as unknown as { id: string; values: unknown }[];
-      const values = new Map<string, Record<string, unknown>>(
-        instanceRows.map((r) => [r.id, (r.values ?? {}) as Record<string, unknown>]),
-      );
-      if (branchId) {
-        for (const [id, state] of await loadBranchedModuleStates(tx, branchId, moduleIds)) {
-          modules.set(id, {
-            slug: state.slug,
-            fields: placementFieldsOf(state.fields),
-            deleted: state.deletedAt !== null,
-          });
-        }
-        for (const [id, state] of await loadContentInstanceBranchStates(
-          tx,
-          instanceIds,
-          branchId,
-        )) {
-          values.set(id, state.values);
-        }
-      }
-      const live = placed.flatMap((p) => {
-        const m = modules.get(p.moduleId);
-        if (!m || m.deleted) return [];
-        const v = values.get(p.contentInstanceId);
-        if (v === undefined) {
-          throw new Error(
-            `page_module_content.list_for_page: placement ${p.blockName}#${p.position} of page ${input.pageId} binds content_instance ${p.contentInstanceId}, which does not exist`,
-          );
-        }
-        return [{ p, m, v, key: `${p.blockName}|${p.position}` }];
-      });
+      // The placements as the caller's branch shows them, read the way
+      // the many-pages read does (page-content-bulk.ts).
+      const live =
+        (
+          await loadLivePlacements(
+            tx,
+            branchId,
+            [input.pageId],
+            "page_module_content.list_for_page",
+          )
+        ).get(input.pageId) ?? [];
+      if (live.length === 0) return ok({ placements: [] });
       const nested = await loadNestedContent(
         tx,
         branchId,
         input.pageId,
-        live.map((l) => ({ key: l.key, contentInstanceId: l.p.contentInstanceId, values: l.v })),
+        live.map((l) => ({ key: l.key, contentInstanceId: l.contentInstanceId, values: l.values })),
       );
       // #1260 — the caller now holds this draft state of every instance on
       // the page (the page itself is recorded above, empty pages included).
       await observeDraftReads(tx, ctx, "contentInstance", [
-        ...live.map((l) => l.p.contentInstanceId),
+        ...live.map((l) => l.contentInstanceId),
         ...[...nested.values()].flat().map((n) => n.contentInstanceId),
       ]);
       return ok({
-        placements: live.map(({ p, m, v, key }) => ({
-          blockName: p.blockName,
-          position: p.position,
-          moduleSlug: m.slug,
-          values: v,
-          contentInstanceId: p.contentInstanceId,
-          fields: m.fields,
-          nested: nested.get(key) ?? [],
+        placements: live.map((l) => ({
+          blockName: l.blockName,
+          position: l.position,
+          moduleSlug: l.moduleSlug,
+          values: l.values,
+          contentInstanceId: l.contentInstanceId,
+          fields: l.fields,
+          nested: nested.get(l.key) ?? [],
         })),
       });
     },

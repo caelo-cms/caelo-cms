@@ -181,6 +181,7 @@ import {
   updateModulesManyOp,
 } from "./ops/content/modules.js";
 import { setNotFoundPageOp } from "./ops/content/not-found-page.js";
+import { listPagesModuleContentOp } from "./ops/content/page-content-bulk.js";
 import {
   getPageModuleContentOp,
   listPageModuleContentOp,
@@ -958,6 +959,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // 0284 (#802) — the page the static build ships as /404.html.
   registry.register(setNotFoundPageOp);
   registry.register(listPageModuleContentOp);
+  registry.register(listPagesModuleContentOp);
   registry.register(refreshCurrentPathOp);
   registry.register(movePagesManyOp);
   registry.register(planPageMovesOp);

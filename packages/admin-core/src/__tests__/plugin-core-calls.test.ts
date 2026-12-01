@@ -103,6 +103,9 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "lists.plugin_source_texts": { measured: ["lists.plugin_source_texts"] },
     "modules.list": { pending: LIST_RESOLVE_1270 },
     "page_module_content.list_for_page": { measured: ["page_module_content.list_for_page"] },
+    "page_module_content.list_for_pages": {
+      measured: ["page_module_content.list_for_pages"],
+    },
     "page_module_content.set": { notBackground: "translate tools write one page's content" },
     "page_types.list": { measured: ["page_types.list"] },
     "pages.duplicate": { notBackground: "the create_variant tool duplicates one page" },
@@ -113,7 +116,8 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "pages.resolve_public_urls": { pending: LIST_RESOLVE_1270 },
     "pages.update": { notBackground: "variant tools update the pages they name" },
     "pages_seo.apply_translation": { notBackground: "translate tools write one page's SEO" },
-    // The staleness consumer reads each changed source's meta description.
+    // The staleness consumer reads a version's own meta description when
+    // its source only gained one (the sources' texts come in bulk, #1843).
     "pages_seo.get": { measured: ["pages_seo.get"] },
     "pages_seo.check_share_image": {
       notBackground: "set_locale_share_image checks the image it is given",

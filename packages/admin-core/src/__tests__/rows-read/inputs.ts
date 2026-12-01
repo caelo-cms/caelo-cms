@@ -86,6 +86,15 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     plugins: ["international-site"],
     input: (r) => ({ pageId: r.pageId }),
   },
+  // #1843 — the same read for many pages at once, with their SEO texts:
+  // international-site's staleness reads the changed pages through it, one
+  // call per 200 (the plugin's and the system's read, so measured on main).
+  {
+    op: "page_module_content.list_for_pages",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ pageIds: [r.pageId] }),
+  },
   { op: "lists.get", ctx: "chat", input: (r) => ({ id: r.listId }) },
   // #1323 — international-site reads the texts other plugins offer it.
   {
