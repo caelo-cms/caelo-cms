@@ -526,7 +526,7 @@ export interface RenderScope {
    * #1843 — one id per build, handed to every plugin call of it as
    * `invocation.buildPassId` (its render points and page batches), so a
    * plugin reads what does not depend on the page batch once per build.
-   * `BuildPluginServices.forBuild` sets it.
+   * `localBuildPluginServicesFor` sets it.
    */
   readonly buildPassId?: string;
   /**

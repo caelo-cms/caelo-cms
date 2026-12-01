@@ -26,7 +26,7 @@ import { resolve } from "node:path";
 import {
   decodeBuildPayload,
   encodeBuildPayload,
-  localBuildPluginServices,
+  localBuildPluginServicesFor,
   serveBuildPluginCall,
 } from "@caelo-cms/plugin-host";
 import {
@@ -416,7 +416,7 @@ async function runGeneratorProcess(
     // #1843 — every render point of this build under one pass id (the
     // run's): plugins share what they read across the build's points and
     // page batches.
-    const services = localBuildPluginServices.forBuild?.(args.runId) ?? localBuildPluginServices;
+    const services = localBuildPluginServicesFor(args.runId);
     const answerPluginCall = async (call: SubprocessPluginCall): Promise<void> => {
       let reply: Record<string, unknown>;
       try {

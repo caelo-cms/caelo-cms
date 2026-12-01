@@ -77,6 +77,7 @@ export {
   encodeBuildPayload,
   isBuildPluginMethod,
   localBuildPluginServices,
+  localBuildPluginServicesFor,
   remoteBuildPluginServices,
   renderPluginOnLiveBuild,
   type StaticRenderContext,

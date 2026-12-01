@@ -198,16 +198,6 @@ export interface BuildPluginServices {
     builtPageIds: string[],
     moduleCounts: [string, number][],
   ): Promise<FeedStageFinish>;
-  /**
-   * #1843 — these services for one build: every render point of it then
-   * carries `passId` as `invocation.buildPassId`, so a plugin reads what
-   * does not depend on the page batch once per build and shares what
-   * several points need of the same pages. Without it each point of each
-   * batch asked alone. Only the services of the admin's own process have
-   * it: a generator subprocess calls through its plain services, and the
-   * admin answering it scopes them (generator-subprocess.ts).
-   */
-  forBuild?(passId: string): BuildPluginServices;
 }
 
 /** What one `staticRender` of a build renders for: the origin, URL style and page language. */
@@ -229,7 +219,8 @@ function buildRender(base: RenderScope, runId: string): RenderScope {
 
 /**
  * The plugin host of this process as a build's services, its render
- * points under `base`: main, and for one build its pass id (`forBuild`).
+ * points under `base`: main, and for one build its pass id
+ * ({@link localBuildPluginServicesFor}).
  */
 function localServices(base: RenderScope): BuildPluginServices {
   return {
@@ -303,12 +294,27 @@ function localServices(base: RenderScope): BuildPluginServices {
     feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
     feedStageFinish: (runId, builtPageIds, moduleCounts) =>
       feedStageFinish(runId, builtPageIds, moduleCounts),
-    forBuild: (passId) => localServices({ ...base, buildPassId: passId }),
   };
 }
 
 /** The plugin host of THIS process — the admin's, where plugins run. */
 export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_RENDER);
+
+/**
+ * #1843 — the plugin host of this process for ONE build: every render
+ * point then carries `passId` as `invocation.buildPassId`, so a plugin
+ * reads what does not depend on the page batch once per build and shares
+ * what several points need of the same pages. Without it each point of
+ * each batch asked alone. The admin answers a generator subprocess with
+ * these (generator-subprocess.ts), by the run's id.
+ *
+ * A function beside the services, not a method on them: services are
+ * passed around as copies with single methods replaced (tests, wrappers),
+ * and a method that returned fresh services would drop the replacements.
+ */
+export function localBuildPluginServicesFor(passId: string): BuildPluginServices {
+  return localServices({ ...MAIN_RENDER, buildPassId: passId });
+}
 
 /**
  * #1495 — re-render one bake region for a plugin-data build, on what the

@@ -645,13 +645,8 @@ export async function generateSite(args: {
 }): Promise<GenerateResult> {
   const start = Date.now();
   const timer = PhaseTimer.withMemory();
-  // #1843 — one pass id for every render point of this build, where the
-  // plugin host is in this process: plugins share their reads across the
-  // build's points and page batches instead of repeating them per call.
-  const passId = randomUUID();
-  const scoped = { ...args, plugins: args.plugins.forBuild?.(passId) ?? args.plugins };
   try {
-    return await buildSite(scoped, start, timer, passId);
+    return await buildSite(args, start, timer);
   } finally {
     timer.close();
   }
@@ -662,7 +657,6 @@ async function buildSite(
   args: Parameters<typeof generateSite>[0],
   start: number,
   timer: PhaseTimer,
-  passId: string,
 ): Promise<GenerateResult> {
   const { tx, target, runId } = args;
   if (!/^[a-zA-Z0-9_-]+$/.test(runId)) {
@@ -1104,7 +1098,7 @@ async function buildSite(
   const listOverlays =
     renderVariants(listData.pageVariants).length > 0 &&
     (await args.plugins.hasListResolveContributors())
-      ? new BuildListOverlays(args.plugins, listData, passId)
+      ? new BuildListOverlays(args.plugins, listData, randomUUID())
       : null;
   const renderDeps = new Map<string, ListRenderDeps>();
   const unpublishedLinkTargets: UnpublishedLinkTarget[] = [];

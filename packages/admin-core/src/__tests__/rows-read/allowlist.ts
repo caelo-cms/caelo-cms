@@ -36,4 +36,15 @@ export const EXACT_COUNTS: Readonly<Record<string, string>> = {
  * history phases of the rows-read test, #1852), each with the issue that
  * fixes it. Shrinks to empty; never grows without a tracked issue.
  */
-export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {};
+export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {
+  // The unbounded list reads the pending state of every instance the chat
+  // changed (10,000 in the fixture) in one statement. Planned for that
+  // many ids, Postgres reads the snapshot table whole while the closed
+  // history is small (2,440 buffers) and probes it once per instance when
+  // it is large (42,814): the buffers follow the history up to that cap.
+  // Before #1843 added a measured call ahead of it, this call was measured
+  // under a cached generic plan (probes in both phases: 32,792 → 42,815)
+  // and passed; with custom plans forced it reads 2,491 → 40,754.
+  "content_instances.list":
+    "FIXME(#1269) unbounded: its overlay read is a table read while the history is small and one probe per instance after",
+};
