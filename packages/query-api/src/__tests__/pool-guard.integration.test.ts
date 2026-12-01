@@ -445,6 +445,41 @@ describe("#1220 — the long-transaction allowlist lifts the timeouts, never the
   });
 });
 
+describe("#1772 — a pool is at its cap whenever it is used", () => {
+  it("one transaction after the other opens every connection of the pool", async () => {
+    // The connection budget counts every pool at its cap, and the idle
+    // time stays at 300 s, because of this (docs/dev/connection-budget.md,
+    // "A pool is always at its cap"): Bun.SQL's reserve() hands out the
+    // next connection in turn and opens a new one until the pool is full,
+    // so a pool never follows its load down. If this fails, Bun changed
+    // how it picks a connection: read that section again, the adapter's
+    // POOL_IDLE_TIMEOUT_SECONDS and what BACKEND_MEMORY_MB.adminPool
+    // assumes about the age of pooled connections.
+    const pooled = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 4,
+    });
+    try {
+      await pooled.verifyRoles();
+      const backends = new Set<number>();
+      for (let i = 0; i < 12; i++) {
+        await pooled.withAdminTransaction(ctx, async (tx) => {
+          const rows = (await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as unknown as {
+            pid: number;
+          }[];
+          backends.add(rows[0]?.pid ?? 0);
+        });
+        // Never two at once: only the order of the checkouts opens them.
+        expect(pooled.poolPressure("admin").inUse).toBe(0);
+      }
+      expect(backends.size).toBe(4);
+    } finally {
+      await pooled.close();
+    }
+  });
+});
+
 describe("pool acquire deadline", () => {
   it("an exhausted pool answers with an actionable error within the deadline", async () => {
     const small = new DatabaseAdapter({
@@ -463,16 +498,104 @@ describe("pool acquire deadline", () => {
       if (!r.ok && r.error.kind === "HandlerError") {
         expect(r.error.message).toContain("no free connection");
         expect(r.error.message).toContain("Retry in a few seconds");
+        // #1772 — it says what held the pool: connections reserved from the
+        // raw handle are counted like every other checkout.
+        expect(r.error.message).toContain(
+          "all 2 of its connections are in use (longest: raw.reserve for",
+        );
+        expect(r.error.message).toContain("the admin is overloaded or a request holds");
+        expect(r.error.busy).toEqual({ retryAfterMs: 5_000 });
       } else {
         throw new Error(`expected a HandlerError, got ${JSON.stringify(r)}`);
       }
       expect(waited).toBeLessThan(3_000);
+      expect(small.poolPressure("admin").inUse).toBe(2);
       for (const c of held) c.release();
+      expect(small.poolPressure("admin").inUse).toBe(0);
       // The timed-out waiter took no connection with it.
       const again = await execute(registry, small, ctx, "pool_guard.inner", {});
       expect(again.ok).toBe(true);
     } finally {
       await small.close();
+    }
+  });
+
+  it("#1772 — a full pool's error names the operations holding it", async () => {
+    const small = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+      poolAcquireTimeoutMs: 300,
+    });
+    try {
+      await small.verifyRoles();
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const holding = [1, 2].map((n) =>
+        small.withAdminTransaction(
+          ctx,
+          async (tx) => {
+            await tx.execute(sql`SELECT 1`);
+            await gate;
+          },
+          { holder: `pool_guard.holder_${n}` },
+        ),
+      );
+      // Both transactions hold their connection before the third caller asks.
+      while (small.poolPressure("admin").inUse < 2) await Bun.sleep(10);
+      const r = await execute(registry, small, ctx, "pool_guard.inner", {});
+      release();
+      await Promise.all(holding);
+      if (r.ok || r.error.kind !== "HandlerError") {
+        throw new Error(`expected a HandlerError, got ${JSON.stringify(r)}`);
+      }
+      expect(r.error.message).toMatch(
+        /^the admin database pool had no free connection for pool_guard\.inner within 300 ms: all 2 of its connections are in use \(longest: pool_guard\.holder_[12] for \d+\.\d s, pool_guard\.holder_[12] for \d+\.\d s\)\. Nothing was changed\./,
+      );
+      expect(r.error.message).not.toContain("every connection is busy");
+    } finally {
+      await small.close();
+    }
+  });
+
+  it("#1772 — a pool that holds nothing says the database did not open a connection, not that it is busy", async () => {
+    // Production, 2026-11-26: an instance whose connections had all idled
+    // out waited for a NEW one while the database swapped, and reported
+    // "every connection is busy". A listener that accepts and never answers
+    // is a database that does not finish the handshake.
+    const silent = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {} },
+    });
+    const unreachable = new URL(ADMIN_URL);
+    unreachable.port = String(silent.port);
+    const adapter = new DatabaseAdapter({
+      adminDatabaseUrl: unreachable.toString(),
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 4,
+      poolAcquireTimeoutMs: 300,
+      skipRoleVerification: true,
+    });
+    try {
+      const started = Date.now();
+      const r = await execute(registry, adapter, ctx, "pool_guard.inner", {});
+      expect(Date.now() - started).toBeLessThan(3_000);
+      if (r.ok || r.error.kind !== "HandlerError") {
+        throw new Error(`expected a HandlerError, got ${JSON.stringify(r)}`);
+      }
+      expect(r.error.message).toContain(
+        "the admin database pool had no free connection for pool_guard.inner within 300 ms: 0 of its 4 connections are in use, so the pool is not full: a new connection to the database did not open in time.",
+      );
+      expect(r.error.message).toContain("the database server is the limit, not the admin");
+      expect(r.error.message).not.toContain("every connection is busy");
+      // Still load, not a defect: the caller is told when to come back.
+      expect(r.error.busy).toEqual({ retryAfterMs: 5_000 });
+    } finally {
+      silent.stop(true);
+      await Promise.race([adapter.close(), Bun.sleep(2_000)]);
     }
   });
 });

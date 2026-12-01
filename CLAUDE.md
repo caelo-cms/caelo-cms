@@ -333,6 +333,7 @@ Postgres MUST live on a private network IP that the public internet cannot reach
   - Self-hosted: Postgres in Docker, only reachable on the compose network (no host port published).
 - **Public:** no, ever. A managed Postgres with a public endpoint is a documented misconfiguration; provisioner refuses.
 - **HA defaults to OFF** for new installs (`cloudSqlHa: false`). Operators flip to `true` for production traffic. Cost delta: HA roughly doubles the SQL line item.
+- **The tier's memory and `max_connections` size every pool and every service's maximum instances** (the connection budget, [`docs/dev/connection-budget.md`](./docs/dev/connection-budget.md), #1254, #1772). Every instance keeps its pools open, and a connection holds memory on the server for as long as it lives, so the default db-f1-micro (614 MB) holds one admin instance with a cms_admin pool of 4; a larger tier up to four. A stack deploys the most its tier holds, an update applies the same budget to an existing install in the revision that rolls its image, and a combination the server cannot hold is refused at preview and before an update changes anything. A new consumer of connections is a reserve in the budget, never a larger pool.
 
 ### Tier 5 — Background workers
 
@@ -365,7 +366,7 @@ Postgres MUST live on a private network IP that the public internet cannot reach
 | Key | Default | Operator-tunable to | Cost delta |
 |---|---|---|---|
 | `cloudSqlHa` | `false` | `true` | +~$20/mo (HA failover) |
-| `cloudSqlTier` | `db-f1-micro` | larger tiers | +$10-30/mo per step |
+| `cloudSqlTier` | `db-f1-micro` | larger tiers (the admin's maximum instances follow: 1 on the default, up to 4 from `db-custom-1-3840`) | +$10-30/mo per step |
 | `adminMinInstances` | `0` | `1` (or higher) | +$15/mo per instance |
 | `gatewayMinInstances` | `0` | `1` (or higher) | +$15/mo per instance |
 | `iapAllowlist` | `[<owner-email>]` | comma-list of emails / IDP groups | $0 |

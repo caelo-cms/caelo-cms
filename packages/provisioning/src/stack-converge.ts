@@ -27,8 +27,9 @@
  *     timeout, in the same `services update`.
  *   - {@link planCpuIdle}: request-based CPU where the contract wants it
  *     (`SERVICE_CPU_IDLE`), in the same `services update`.
- *   - {@link planMaxInstances} (#1463): a gateway's scale-out down to what
- *     the connection budget allows, in the same `services update`.
+ *   - {@link planMaxInstances} (#1463, #1772): the admin's and a gateway's
+ *     scale-out down to what the connection budget allows, in the same
+ *     `services update`.
  */
 
 import { isIpLiteral } from "@caelo-cms/shared";
@@ -1363,17 +1364,46 @@ export function liveMaxInstances(serviceJson: string): number | null {
 }
 
 /**
- * `--max-instances=<ceiling>` when the service may start more instances than
- * the connection budget has room for (#1463). Never raises the value: a roll
- * cannot see the stack's `gatewayMaxInstances`, and a lower live value is the
- * operator's. An unset or unreadable value counts as above the ceiling.
+ * The instances a described service keeps warm: the revision template's
+ * `autoscaling.knative.dev/minScale` annotation. Null without one, which is
+ * none (scale to zero).
  */
-export function planMaxInstances(live: number | null, ceiling: number): RollAdditionsPlan {
+export function liveMinInstances(serviceJson: string): number | null {
+  const svc = JSON.parse(serviceJson) as {
+    spec?: { template?: { metadata?: { annotations?: Record<string, string> } } };
+  };
+  const raw = svc.spec?.template?.metadata?.annotations?.["autoscaling.knative.dev/minScale"];
+  return raw === undefined ? null : Number(raw);
+}
+
+/**
+ * `--max-instances=<ceiling>` when the service may start more instances than
+ * the connection budget has room for (#1463, #1772). Never raises the value:
+ * a roll cannot see the stack's `adminMaxInstances` / `gatewayMaxInstances`,
+ * and a lower live value is the operator's. An unset or unreadable value
+ * counts as above the ceiling.
+ *
+ * @param opts.why what set the ceiling, for the line the roll prints.
+ * @param opts.liveMin the instances the service keeps warm now
+ *   ({@link liveMinInstances}). Cloud Run refuses a maximum below the
+ *   minimum, so a minimum above the ceiling comes down with it in the same
+ *   update.
+ */
+export function planMaxInstances(
+  live: number | null,
+  ceiling: number,
+  opts: { readonly why?: string; readonly liveMin?: number | null } = {},
+): RollAdditionsPlan {
   if (live !== null && live <= ceiling) return { ok: true, flags: [], changes: [] };
+  const min = opts.liveMin ?? null;
+  const lowerMin = min !== null && Number.isInteger(min) && min > ceiling;
   return {
     ok: true,
-    flags: [`--max-instances=${ceiling}`],
-    changes: [`max instances: ${live ?? "(default 100)"} → ${ceiling}`],
+    flags: [`--max-instances=${ceiling}`, ...(lowerMin ? [`--min-instances=${ceiling}`] : [])],
+    changes: [
+      `max instances: ${live ?? "(default 100)"} → ${ceiling}${opts.why ? ` (${opts.why})` : ""}`,
+      ...(lowerMin ? [`min instances: ${min} → ${ceiling} (no more than the maximum)`] : []),
+    ],
   };
 }
 

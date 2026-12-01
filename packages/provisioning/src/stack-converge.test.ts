@@ -16,6 +16,7 @@ import {
   liveDatabaseHost,
   liveDirectVpc,
   liveMaxInstances,
+  liveMinInstances,
   liveServiceAccount,
   planContractEnv,
   planEnvUpdate,
@@ -1335,5 +1336,26 @@ describe("planMaxInstances (#1463)", () => {
   it("never raises what an operator lowered", () => {
     expect(planMaxInstances(3, 10).flags).toEqual([]);
     expect(planMaxInstances(10, 10).flags).toEqual([]);
+  });
+
+  it("#1772 — says what set the ceiling", () => {
+    expect(planMaxInstances(5, 1, { why: "the most db-f1-micro holds" }).changes).toEqual([
+      "max instances: 5 → 1 (the most db-f1-micro holds)",
+    ]);
+  });
+
+  it("#1772 — brings a minimum above the ceiling down in the same update", () => {
+    // Cloud Run refuses a maximum below the minimum: the roll would fail.
+    expect(liveMinInstances(described({ "autoscaling.knative.dev/minScale": "2" }))).toBe(2);
+    expect(liveMinInstances(described({}))).toBeNull();
+    expect(planMaxInstances(5, 1, { liveMin: 2 })).toEqual({
+      ok: true,
+      flags: ["--max-instances=1", "--min-instances=1"],
+      changes: ["max instances: 5 → 1", "min instances: 2 → 1 (no more than the maximum)"],
+    });
+    // A minimum within the ceiling stays, and so does one of a service that is not lowered.
+    expect(planMaxInstances(5, 1, { liveMin: 1 }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(5, 1, { liveMin: null }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(1, 1, { liveMin: 1 }).flags).toEqual([]);
   });
 });

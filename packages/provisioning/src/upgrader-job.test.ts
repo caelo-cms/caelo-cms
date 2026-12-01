@@ -195,6 +195,18 @@ function fakeGcloud(events: string[], overrides: [RegExp, Answer][] = []) {
         ),
     ],
     [/^sql instances list/, ok("caelo-production-pg-abc\n")],
+    // #1772 — the tier and flags the connection budget is computed from.
+    [
+      /^sql instances describe /,
+      ok(
+        JSON.stringify({
+          settings: {
+            tier: "db-f1-micro",
+            databaseFlags: [{ name: "max_connections", value: "100" }],
+          },
+        }),
+      ),
+    ],
     [/^sql backups list/, ok("1760000000000\n")],
   ];
   const run: GcloudRunner = async (args) => {
@@ -466,6 +478,58 @@ describe("runUpgraderJob", () => {
       "record",
       "finish",
     ]);
+  });
+
+  it("#1772: an update from Settings → Updates brings the admin's pools and max instances to the budget", async () => {
+    // An install from before #1254: no pool env, no maximum on the admin
+    // (the fake's services carry none), on the default db-f1-micro. The
+    // upgrader reads the instance with the rights its backup role holds.
+    const { deps, order, q } = setup();
+    const r = await runUpgraderJob(deps);
+    expect(r).toMatchObject({ exitCode: 0, status: "succeeded" });
+    // The timeline on Settings → Updates says what changed for the admin.
+    expect(q.events).toContainEqual(
+      expect.objectContaining({
+        level: "warn",
+        message:
+          "this update brings the admin to the connection budget of its database server (db-f1-micro, 614 MB, max_connections 100): at most 1 instance (Cloud Run's default of 100 before), each with a cms_admin pool of 4 and a cms_public pool of 4. A larger database tier holds more instances and larger pools.",
+      }),
+    );
+    const describe = step(
+      order,
+      /^gcloud sql instances describe caelo-production-pg-abc --project acme --format=json$/,
+    );
+    const backup = step(order, /^gcloud sql backups create/);
+    expect(describe).toBeGreaterThanOrEqual(0);
+    // Planned read-only, before the backup, the first write.
+    expect(describe).toBeLessThan(backup);
+    const roll = order.find((l) =>
+      /^gcloud run services update caelo-production-admin-aaa/.test(l),
+    );
+    expect(roll).toContain("--image ");
+    expect(roll).toContain("--max-instances=1");
+    expect(roll).toMatch(/CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4/);
+    // The upgrader changes nothing on the database server.
+    expect(order.some((l) => /^gcloud sql instances patch/.test(l))).toBe(false);
+  });
+
+  it("#1772: a database server whose settings cannot size the pools stops the run; nothing changed", async () => {
+    const { deps, order, q, written } = setup({
+      gcloud: [
+        [
+          /^sql instances describe /,
+          ok(JSON.stringify({ settings: { tier: "db-f1-micro", databaseFlags: [] } })),
+        ],
+      ],
+    });
+    const r = await runUpgraderJob(deps);
+    expect(r).toMatchObject({ exitCode: 1, status: "failed" });
+    expect(q.end()?.codes).toEqual(["plan"]);
+    expect(q.end()?.reason).toContain(
+      "Nothing was changed: the connection budget can't be applied: the Cloud SQL instance caelo-production-pg-abc sets no max_connections flag",
+    );
+    expect(order.some((l) => /backups create|services update|^migrate/.test(l))).toBe(false);
+    expect(written).toEqual([]);
   });
 
   it("#1328: a target manifest without an MCP-Auth-Proxy image stops before anything changes", async () => {

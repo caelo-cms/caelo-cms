@@ -39,7 +39,7 @@ config:
   caelo-gcp-firebase:cloudSqlTier:
     type: string
     default: db-f1-micro
-    description: Cloud SQL machine tier. Default ~$10/mo (ENTERPRISE).
+    description: Cloud SQL machine tier. Default ~$10/mo (ENTERPRISE). Its memory sizes the connection pools and the admin's max instances (docs/dev/connection-budget.md) — db-f1-micro, db-g1-small, db-custom-<vCPU>-<memory MB> or db-perf-optimized-N-<vCPU>.
   caelo-gcp-firebase:cloudSqlEdition:
     type: string
     default: ENTERPRISE
@@ -58,8 +58,8 @@ config:
     description: Admin Cloud Run memory. 2Gi leaves room for the Lighthouse quality audit next to editor requests; billed only while an instance runs.
   caelo-gcp-firebase:adminMaxInstances:
     type: string
-    default: "4"
-    description: Admin Cloud Run max instances.
+    default: ""
+    description: Admin Cloud Run max instances. Empty (the default) on purpose — unset, the stack deploys the most the database tier's connections and memory hold, up to 4 (db-f1-micro 1, db-g1-small 3, larger tiers 4; docs/dev/connection-budget.md). A set count the server cannot hold fails at preview.
   caelo-gcp-firebase:maxConnections:
     type: string
     default: "100"
@@ -70,8 +70,8 @@ config:
     description: Gateway Cloud Run min instances.
   caelo-gcp-firebase:gatewayMaxInstances:
     type: string
-    default: "10"
-    description: Gateway Cloud Run max instances; part of the connection budget (2 connections each).
+    default: ""
+    description: Gateway Cloud Run max instances; part of the connection budget (2 connections each). Empty (the default) on purpose — unset, up to 10, fewer only when the database tier could not hold one admin instance next to them.
   caelo-gcp-firebase:iapAllowlist:
     type: string
     default: ""

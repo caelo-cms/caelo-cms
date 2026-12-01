@@ -27,15 +27,17 @@ pulumi config set caelo-gcp:project my-gcp-project
 # Required (#607): no default, fixed after install.
 pulumi config set caelo-gcp:region europe-west1
 
-# Optional: scale up beyond the safe-by-default ceiling. Every service's
-# pool size is computed from max_connections and the instance counts
-# (docs/dev/connection-budget.md): at the defaults (max_connections 100,
-# 5 admin, 10 gateway instances) each admin instance gets a cms_admin
-# pool of 7. A scale-out the server cannot afford fails at preview with
-# the max_connections it needs.
-# pulumi config set caelo-gcp:adminMaxInstances 10
+# Optional: scale up. Every service's pool size and maximum instances are
+# computed from the database tier's memory and max_connections
+# (docs/dev/connection-budget.md). With nothing set, the default
+# db-f1-micro (614 MB, max_connections 100) holds 1 admin instance with a
+# cms_admin pool of 4 and 10 gateway instances; a larger tier brings up to
+# 4 admin instances by itself. Set the counts only for more than that: a
+# scale-out the server cannot hold fails at preview with the connections
+# or the memory it needs.
+# pulumi config set caelo-gcp:cloudSqlTier db-custom-2-7680
 # pulumi config set caelo-gcp:maxConnections 200
-# pulumi config set caelo-gcp:gatewayMaxInstances 20
+# pulumi config set caelo-gcp:adminMaxInstances 8
 
 # Build + push images. Operator does this once + on every release.
 gcloud auth configure-docker us-central1-docker.pkg.dev

@@ -148,6 +148,23 @@ const PROXY_JSON = serviceJson("registry/gateway@sha256:old", [
 /** gcp: the MCP-Auth-Proxy the converge deployed (no VPC, no database). */
 const GCP_PROXY_JSON = serviceJson("registry/mcp-auth-proxy@sha256:old", [], "all", false);
 
+/**
+ * #1772 — the install's Cloud SQL instance as `gcloud sql instances describe
+ * --format=json` returns it: the tier and flags both stacks deploy by default.
+ */
+const sqlInstanceJson = (tier: string, flags: Record<string, string>) =>
+  JSON.stringify({
+    name: SQL,
+    settings: {
+      tier,
+      databaseFlags: Object.entries(flags).map(([name, value]) => ({ name, value })),
+    },
+  });
+const SQL_INSTANCE_JSON = sqlInstanceJson("db-f1-micro", {
+  max_connections: "100",
+  "cloudsql.iam_authentication": "on",
+});
+
 type Answer = GcloudResult | ((line: string) => GcloudResult);
 
 /**
@@ -197,6 +214,7 @@ function fakeInstall(events: string[], overrides: [RegExp, Answer][] = []) {
       ok(`${OLD_ADMIN_IMAGE}\n`),
     ],
     [/^sql instances list/, ok(`${SQL}\n`)],
+    [/^sql instances describe /, ok(SQL_INSTANCE_JSON)],
     [/^sql backups list/, ok(`${BACKUP_ID}\n`)],
     [
       /^secrets describe caelo-production-postgres-password .*json/,
@@ -1076,9 +1094,172 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     expect(roll(STAGING)).toContain("--image registry/gateway@");
     expect(roll(STAGING)).toContain("--max-instances=1");
     expect(roll(STAGING)).toContain("CAELO_DB_PUBLIC_POOL_MAX=2");
-    // Neither reaches the services the budget does not size this way.
-    expect(roll(ADMIN)).not.toContain("--max-instances");
+    // The proxy opens no database connection: the budget does not size it.
+    expect(roll(PROXY)).not.toContain("--max-instances");
     expect(roll(PROXY)).not.toContain("CAELO_DB_PUBLIC_POOL_MAX");
+  });
+
+  describe("#1772 — an existing install's admin reaches the budget in the revision that rolls its image", () => {
+    /** The admin as an install runs it: `maxScale` and extra env set on its service. */
+    const adminWith = (maxScale: number | null, env: { name: string; value: string }[] = []) => {
+      const svc = JSON.parse(ADMIN_JSON);
+      if (maxScale !== null) {
+        svc.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] =
+          String(maxScale);
+      }
+      svc.spec.template.spec.containers[0].env.push(...env);
+      return ok(JSON.stringify(svc));
+    };
+    const describeAdmin = new RegExp(`describe ${ADMIN} .*--format=json`);
+    const rollOf = (events: string[], service: string) =>
+      events.find((e) => e.startsWith(`gcloud run services update ${service} `)) ?? "";
+    const STACK_FLAGS = { max_connections: "100", "cloudsql.iam_authentication": "on" };
+
+    it("an install from before #1254 on a db-f1-micro: one instance, pools of 4 and 4", async () => {
+      // searchVIU, 2026-12-01: no pool env (Bun's 10 per pool), maxScale 5.
+      // 32 cms_admin connections were open; the database swapped.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, { overrides: [[describeAdmin, adminWith(5)]] });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--image registry/admin@");
+      expect(admin).toContain("--max-instances=1");
+      expect(admin).toMatch(/--update-env-vars=\S*CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4/);
+      // It read the server the budget is for, and changed nothing on it.
+      expect(events).toContain(`gcloud sql instances describe ${SQL} --project acme --format=json`);
+      expect(events.some((e) => /^gcloud sql instances patch/.test(e))).toBe(false);
+      // The plan says why.
+      expect(lines).toContain(
+        "info: admin resources: max instances: 5 → 1 (the most db-f1-micro with max_connections 100 holds: each instance a cms_admin pool of 4, sized by its memory)",
+      );
+      expect(lines).toContain("info: admin env CAELO_DB_POOL_MAX: (unset) → 4");
+      expect(lines).toContain("info: admin env CAELO_DB_PUBLIC_POOL_MAX: (unset) → 4");
+      // … and as the note Settings → Updates shows.
+      expect(lines).toContain(
+        "warn: this update brings the admin to the connection budget of its database server (db-f1-micro, 614 MB, max_connections 100): at most 1 instance (5 before), each with a cms_admin pool of 4 and a cms_public pool of 4. A larger database tier holds more instances and larger pools.",
+      );
+      // A db-f1-micro still holds the gateways' ten instances.
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=10");
+    });
+
+    it("a larger tier keeps four instances with pools of 5 (five before #1329 become four)", async () => {
+      const events: string[] = [];
+      const { deps } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, adminWith(5)],
+          [/^sql instances describe /, ok(sqlInstanceJson("db-custom-2-7680", STACK_FLAGS))],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=4");
+      expect(admin).toMatch(/CAELO_DB_POOL_MAX=5,CAELO_DB_PUBLIC_POOL_MAX=4/);
+    });
+
+    it("an install already inside the budget rolls without touching either", async () => {
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            describeAdmin,
+            adminWith(1, [
+              { name: "CAELO_DB_POOL_MAX", value: "4" },
+              { name: "CAELO_DB_PUBLIC_POOL_MAX", value: "4" },
+            ]),
+          ],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--image registry/admin@");
+      expect(admin).not.toContain("--max-instances");
+      expect(admin).not.toContain("CAELO_DB_POOL_MAX");
+      expect(lines.some((l) => l.includes("admin resources: max instances"))).toBe(false);
+      expect(lines.some((l) => l.includes("connection budget"))).toBe(false);
+    });
+
+    it("lowers, never raises: a smaller count an operator set stays, its pools follow", async () => {
+      const events: string[] = [];
+      const { deps } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, adminWith(2, [{ name: "CAELO_DB_POOL_MAX", value: "10" }])],
+          [/^sql instances describe /, ok(sqlInstanceJson("db-custom-2-7680", STACK_FLAGS))],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).not.toContain("--max-instances");
+      // Two instances share what 100 slots leave: 17 each.
+      expect(admin).toMatch(/CAELO_DB_POOL_MAX=17,CAELO_DB_PUBLIC_POOL_MAX=4/);
+    });
+
+    it("lowers an always-on count above the new maximum with it, so the roll is not refused", async () => {
+      // adminMinInstances 2 on a db-f1-micro: Cloud Run takes no maximum below the minimum.
+      const svc = JSON.parse(ADMIN_JSON);
+      Object.assign(svc.spec.template.metadata.annotations, {
+        "autoscaling.knative.dev/maxScale": "5",
+        "autoscaling.knative.dev/minScale": "2",
+      });
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [[describeAdmin, ok(JSON.stringify(svc))]],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=1");
+      expect(admin).toContain("--min-instances=1");
+      expect(lines).toContain(
+        "info: admin resources: min instances: 2 → 1 (no more than the maximum)",
+      );
+    });
+
+    it("refuses before anything changes when the server's settings cannot size the pools", async () => {
+      for (const [json, message] of [
+        [
+          sqlInstanceJson("db-f1-micro", { "cloudsql.iam_authentication": "on" }),
+          `the connection budget can't be applied: the Cloud SQL instance ${SQL} sets no max_connections flag`,
+        ],
+        [
+          sqlInstanceJson("db-c4a-highmem-4", STACK_FLAGS),
+          'the connection budget can\'t be applied: the Cloud SQL tier "db-c4a-highmem-4" is not one whose memory Caelo knows',
+        ],
+      ] as const) {
+        const events: string[] = [];
+        const { deps, lines } = upgradeDeps(events, {
+          overrides: [[/^sql instances describe /, ok(json)]],
+        });
+        expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
+        expect(lines.some((l) => l.includes(message))).toBe(true);
+        expect(events.some((e) => /^gcloud (run services update|sql backups create)/.test(e))).toBe(
+          false,
+        );
+        expect(events.some((e) => e.startsWith("migrate "))).toBe(false);
+      }
+    });
+
+    it("refuses a server that cannot hold one admin instance, naming the instance and the step", async () => {
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            /^sql instances describe /,
+            ok(sqlInstanceJson("db-f1-micro", { max_connections: "30" })),
+          ],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
+      const refusal = lines.find((l) => l.includes("the connection budget can't be applied")) ?? "";
+      expect(refusal).toContain(
+        `the database server ${SQL} (db-f1-micro, max_connections 30) cannot hold this install's connection pools: max_connections 30 cannot give each of 1 admin instances the minimum of 4 cms_admin connections`,
+      );
+      expect(refusal).toContain("Raise maxConnections to at least 63");
+      expect(refusal).toContain(
+        `Change the instance in the Google Cloud console (SQL → ${SQL} → Edit) and start the update again`,
+      );
+      expect(events.some((e) => /^gcloud (run services update|sql backups create)/.test(e))).toBe(
+        false,
+      );
+    });
   });
 
   it("#1455 — names the records and keeps the old route while the staging host's DNS has not moved", async () => {

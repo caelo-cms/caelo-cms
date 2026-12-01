@@ -25,6 +25,7 @@ import * as gcp from "@pulumi/gcp";
 import * as pulumi from "@pulumi/pulumi";
 import * as random from "@pulumi/random";
 import type { CloudAdapterOutputs, DnsRecord } from "../../dist/adapter.js";
+import { cloudSqlMemory, requireDatabaseMemory } from "../../dist/database-memory.js";
 import { gatewayArmorRuleArgs } from "../../dist/gateway-edge.js";
 import {
   gatewayServiceAccountId,
@@ -39,11 +40,11 @@ import {
 } from "../../dist/gcp-names.js";
 import { createSiteUrlMap } from "../../dist/gcp-url-map.js";
 import {
-  DEFAULT_ADMIN_MAX_INSTANCES,
-  DEFAULT_GATEWAY_MAX_INSTANCES,
+  assertMinInstancesFit,
+  configuredInstanceCount,
   DEFAULT_MAX_CONNECTIONS,
   DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
-  stackPoolBudget,
+  stackScaleOut,
 } from "../../dist/pool-budget-stack.js";
 import {
   ADMIN_MEMORY_DEFAULT,
@@ -120,44 +121,38 @@ const adminMinInstances = Number.parseInt(cfg.get("adminMinInstances") ?? "0", 1
 // #553 — the admin also runs the Lighthouse quality audit; same knob and
 // default on every adapter (stack-contract.ts ADMIN_MEMORY_DEFAULT).
 const adminMemory = cfg.get("adminMemory") ?? ADMIN_MEMORY_DEFAULT;
-// adminMaxInstances default is intentionally low. Every admin instance
-// holds two pools (cms_admin + cms_public) plus a LISTEN connection, and
-// all of them share the server's max_connections with the gateway, the
-// generator and the jobs. #1254 sizes the pools from that budget
-// (src/pool-budget-stack.ts) instead of Bun's default 10 per pool; a
-// scale-out the server cannot afford fails at preview, naming the
-// connections it needs. Operators on larger SQL tiers bump maxConnections
-// AND adminMaxInstances together.
-//
-// Why 5, not 10 (Cloud Run's default)? An incident on production showed
-// admin scaling to 10 under bursty editor traffic, demanding 200 slots
-// against the original 25-slot Postgres default — connection exhaustion
-// took the admin offline. v0.2.49 bakes the post-incident shape so fresh
-// installs don't trip the same wall.
-const adminMaxInstances = Number.parseInt(
-  cfg.get("adminMaxInstances") ?? String(DEFAULT_ADMIN_MAX_INSTANCES),
-  10,
-);
 const gatewayMinInstances = Number.parseInt(cfg.get("gatewayMinInstances") ?? "0", 10);
-// #1254 — the gateway's scale-out is part of the connection budget: each
-// instance holds a cms_public pool.
-const gatewayMaxInstances = Number.parseInt(
-  cfg.get("gatewayMaxInstances") ?? String(DEFAULT_GATEWAY_MAX_INSTANCES),
-  10,
-);
 // Postgres connection slot ceiling, set as a database flag below (Cloud
 // SQL's db-f1-micro defaults to 25). The pool budget is computed from it.
 const maxConnections = Number.parseInt(
   cfg.get("maxConnections") ?? String(DEFAULT_MAX_CONNECTIONS.gcp),
   10,
 );
-const poolBudget = stackPoolBudget("gcp", {
+// The connection budget (src/pool-budget-stack.ts, docs/dev/connection-budget.md).
+// Every admin instance holds two pools (cms_admin + cms_public), the
+// staging pool and a LISTEN connection, every gateway instance a cms_public
+// pool, and all of them share the server's max_connections and its memory
+// with the generator and the jobs. #1254 sizes the pools from that budget
+// instead of Bun's default 10 per pool; #1772 counts the tier's memory too.
+//
+// The scale-out follows from it: with no `adminMaxInstances` /
+// `gatewayMaxInstances` set, the services may start the most instances the
+// tier holds (the default db-f1-micro: one admin instance). A count the
+// operator sets is kept, and one the server cannot hold fails at preview,
+// naming the connections or the memory it needs. On a larger tier, raise
+// `maxConnections` with it for more than four admin instances.
+const poolBudget = stackScaleOut("gcp", {
   maxConnections,
-  adminMaxInstances,
-  gatewayMaxInstances,
+  database: requireDatabaseMemory(cloudSqlMemory(cloudSqlTier)),
+  adminMaxInstances: configuredInstanceCount(cfg.get("adminMaxInstances")),
+  gatewayMaxInstances: configuredInstanceCount(cfg.get("gatewayMaxInstances")),
   // #1329 — the staging gateway (P3b-2) is budgeted from this release on.
   stagingGatewayMaxInstances: DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
 });
+const { adminMaxInstances, gatewayMaxInstances } = poolBudget;
+// Refused here, at preview: Cloud Run would refuse it only at deploy.
+assertMinInstancesFit("adminMinInstances", adminMinInstances, adminMaxInstances);
+assertMinInstancesFit("gatewayMinInstances", gatewayMinInstances, gatewayMaxInstances);
 const wafAdaptiveProtection = cfg.getBoolean("wafAdaptiveProtection") ?? false;
 const backupRetentionDays = Number.parseInt(cfg.get("backupRetentionDays") ?? "7", 10);
 // IAP allowlist: comma-list of "user:<email>" or "group:<group@domain>".
