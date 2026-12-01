@@ -24,7 +24,7 @@ import {
   type PageAuditRow,
   runStateOf,
 } from "./feed.js";
-import type { LocaleRow, PageVariantRow } from "./index.js";
+import plugin, { type LocaleRow, type PageVariantRow } from "./index.js";
 import { noteFindings } from "./site-audit.js";
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -324,6 +324,25 @@ describe("the content-feed handler on a language group", () => {
       ]),
     );
     expect(gone.rows?.[PAGE_AUDIT_TABLE]).toEqual({ delete: [{ page_id: PRICES_EN }] });
+  });
+
+  it("reads nothing: the operation never touches its context", async () => {
+    // A feed call's core reads are refused by the host; this handler does
+    // not even hold the handles (no storage read per page, batch or retry).
+    const untouchable = new Proxy(
+      {},
+      {
+        get: (_t, key) => {
+          throw new Error(`the feed handler read ctx.${String(key)}`);
+        },
+      },
+    );
+    const run = plugin.operations.content_feed as (ctx: unknown, args: unknown) => Promise<unknown>;
+    const answer = await run(
+      untouchable,
+      call([page({ pageId: PRICES_EN, path: "/pricing", lang: "en", variants: prices })]),
+    );
+    expect(answer).toBeDefined();
   });
 
   it("answers nothing while no language is registered", () => {

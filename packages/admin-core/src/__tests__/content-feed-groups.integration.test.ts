@@ -166,8 +166,8 @@ function factsOf(pageId: string, title: string, linksTo: readonly string[] = [])
 /** The store's pages (ids sorted) by title, and which pages each links to. */
 let ids: string[] = [];
 const idOf = (title: string) => ids[TITLES.indexOf(title)] as string;
-const TITLES = ["a1", "b1", "solo", "a2", "b2", "b3"];
-const FAMILIES: Readonly<Record<string, string>> = {
+let TITLES = ["a1", "b1", "solo", "a2", "b2", "b3"];
+let FAMILIES: Readonly<Record<string, string>> = {
   a1: "a",
   a2: "a",
   b1: "b",
@@ -175,9 +175,19 @@ const FAMILIES: Readonly<Record<string, string>> = {
   b3: "b",
 };
 
-async function seed(): Promise<void> {
+/** A fresh store of `titles` in `families`, and the plugin with nothing received. */
+async function seed(
+  titles: readonly string[] = TITLES,
+  families: Readonly<Record<string, string>> = FAMILIES,
+): Promise<void> {
+  TITLES = [...titles];
+  FAMILIES = families;
   ids = TITLES.map(() => crypto.randomUUID()).sort();
   await sqlSystem(async (tx) => {
+    await tx`DELETE FROM plugin_feed_findings`;
+    await tx`DELETE FROM plugin_feed_delivery_pending`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
     await tx`DELETE FROM stage_page_facts`;
     for (const title of TITLES) {
       const id = idOf(title);
@@ -194,6 +204,7 @@ async function seed(): Promise<void> {
       id: string;
     }[];
     await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin?.id}', true)`);
+    await tx.unsafe(`DELETE FROM ${SCHEMA}.members`);
     for (const [title, family] of Object.entries(FAMILIES))
       await tx.unsafe(
         `INSERT INTO ${SCHEMA}.members (page_id, family) VALUES ('${idOf(title)}', '${family}')`,
@@ -216,7 +227,10 @@ async function stored(): Promise<Record<string, string>> {
 }
 
 /** One Stage that rebuilt `changed` (title → new title). */
-async function stage(changed: Readonly<Record<string, string>>): Promise<void> {
+async function stage(
+  changed: Readonly<Record<string, string>>,
+  opts: { readonly whileCatchingUp?: boolean } = {},
+): Promise<void> {
   const runId = crypto.randomUUID();
   await sqlSystem(async (tx) => {
     await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
@@ -255,7 +269,8 @@ async function stage(changed: Readonly<Record<string, string>>): Promise<void> {
     }),
   );
   const finish = await localBuildPluginServices.feedStageFinish(runId, [...ids], []);
-  expect(finish.failed).toEqual([]);
+  // A plugin that is catching up gets nothing of a Stage: its pass delivers it.
+  if (!opts.whileCatchingUp) expect(finish.failed).toEqual([]);
   await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
     commitContentFeedRun(tx, { runId, failed: finish.failed }),
   );
@@ -412,5 +427,49 @@ describe("groups and linked pages on the content feed (#1843 wave 4)", () => {
     ).toEqual([
       'ownRows `group` and `linked` describe staged pages (feed: "stage"): a draft item comes alone',
     ]);
+  });
+});
+
+describe("a family across the chunks of an interrupted pass (#1843 wave 4)", () => {
+  // 130 pages, 65 families of two: page n with page n + 65. The walk's
+  // first chunk is the first hundred pages, so thirty families have their
+  // second page in the next chunk.
+  const N = 130;
+  const titles = Array.from({ length: N }, (_, n) => `p${String(n).padStart(3, "0")}`);
+  const families = Object.fromEntries(titles.map((t, n) => [t, `f${n % 65}`]));
+  const partner = (n: number) => titles[(n + 65) % N] as string;
+
+  it("gives every family whole in the first slice, resumes without a second delivery, and follows a version that changed meanwhile", async () => {
+    await seed(titles, families);
+    feedCalls.length = 0;
+    // The slice ends once the first chunk was delivered.
+    const cut = await runContentFeedPasses({
+      deadline: 1000,
+      now: () => (feedCalls.some((c) => c.pages.length > 0) ? 2000 : 0),
+    });
+    expect(cut.finished).toEqual([]);
+    const first = feedCalls.flatMap((c) => c.pages.map((p) => p.output?.title ?? ""));
+    // The first hundred pages, and the thirty partners the store held.
+    expect([...first].sort()).toEqual([...titles].sort());
+    for (const call of feedCalls.filter((c) => c.pages.length > 0)) {
+      const given = new Set(call.pages.map((p) => p.output?.title));
+      for (const t of given) expect(given.has(partner(titles.indexOf(t as string)))).toBe(true);
+    }
+    expect(Object.keys(await stored())).toHaveLength(N);
+
+    // While the pass waits for its next slice, a Stage changes a page of
+    // the second chunk whose partner was delivered in the first.
+    await stage({ p120: "p120-renamed" }, { whileCatchingUp: true });
+    feedCalls.length = 0;
+    const rest = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+    expect(rest.finished).toEqual([SLUG]);
+    // Only the changed page comes again, with its partner; nobody else twice.
+    expect(feedCalls.filter((c) => c.pages.length > 0).map(titlesOf)).toEqual([
+      ["p055", "p120-renamed"],
+    ]);
+    const found = await stored();
+    expect(found.p055).toBe("Family: p055, p120-renamed.");
+    expect(found.p120).toBe("Family: p055, p120-renamed.");
+    expect(found.p000).toBe("Family: p000, p065.");
   });
 });

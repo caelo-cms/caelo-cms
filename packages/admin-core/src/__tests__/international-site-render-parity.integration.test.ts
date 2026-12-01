@@ -211,7 +211,11 @@ describe("what international-site renders, before and after the content feed (#1
     });
     expect(pages).toHaveLength(site.pageIds.length);
     for (const p of pages) {
-      await take(docs, `stage: ${p.slug}`, await readFile(join(dir, pageOutputPath(p.path)), "utf8"));
+      await take(
+        docs,
+        `stage: ${p.slug}`,
+        await readFile(join(dir, pageOutputPath(p.path)), "utf8"),
+      );
     }
     await take(docs, "stage: sitemap.xml", await readFile(join(dir, "sitemap.xml"), "utf8"));
 

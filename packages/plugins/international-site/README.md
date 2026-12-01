@@ -167,9 +167,14 @@ may decide on such a text, so the rules are stricter than a menu label's:
   `automatic`, `own` or `untranslated`, and `sourceChanged` (#1819).
   `pagePropertyMoves` counts the page property translations still
   waiting for the move (`translate_all_stale` does it).
-- `audit_findings` (core's `auditFindingsOperation`) contributes the
-  checks below to the Stage audit, including the list warnings
-  `plugin.international-site/list-translation-missing`,
+- The checks below reach the Stage audit two ways (#1843,
+  docs/plugin-page-output.md "international-site's Stage audit on the
+  feed"): `content_feed` (the plugin's `contentFeed` handler,
+  `src/feed.ts`) answers each staged page's findings from what Caelo hands
+  it, whole language groups per call, and reads nothing; `site_audit`
+  (core's `siteAuditOperation`, `src/site-audit.ts`) answers once per
+  audit what needs the whole site: the site rules, the language links and
+  the list warnings `plugin.international-site/list-translation-missing`,
   `…/list-link-target-missing` and `…/page-property-translations-not-moved`.
 - `write_hints` (core's `writeHintsOperation`) tells the AI in the tool
   result when a module or content write hardcodes a link into another
@@ -280,37 +285,36 @@ text in its own section.
 
 ## Checks of the staged build
 
-`src/audit-rules.ts` (pure), `src/audit.ts` (I/O). The first call
-answers the rules from the plugin's data and asks for the page facts in
-batches that keep each language group together; each batch is checked
-against the facts core extracted from the rendered pages
-(`docs/quality-checks.md`, "Page facts").
+`src/audit-rules.ts` (the rules, pure), `src/feed.ts` (the content-feed
+handler, pure), `src/site-audit.ts` (the whole-site call). Since #1843 the
+checks come two ways (docs/plugin-page-output.md, "international-site's
+Stage audit on the feed"):
 
-Each call reads what its own rules need (#1632). The first call is
-site-wide by nature and reads each site-wide source once: every variant
-row, the site's shared content (`pages.list_shared_content`) and, for the
-list findings, only the instances of modules that hold a local list. A
-batch call costs what its pages name: the shared content placed on its
-pages (`onPageIds`), the variant rows of its pages and of the pages their
-links, hreflang and canonical name (the whole table once that is more
-than one read of ids), and the site's term lists. A batch model that read
-only some variant rows refuses to answer for any other page instead of
-calling it "no group".
+- **Per language group, from the content feed.** Caelo hands the handler
+  the staged pages with the facts core extracted from the rendered pages
+  (`docs/quality-checks.md`, "Page facts"), whole language groups per
+  call: each page with its variant row and its group's, and the other
+  pages of the group the build ships. Page language, hreflang, canonical,
+  untranslated text, glossary and number format are judged from the call
+  alone and stored per page; a page whose group did not change keeps its
+  findings, and a group is judged again whenever one of its pages changes.
+  The handler reads nothing: the languages, the glossary, the neutral
+  terms and the settings come with the run.
+- **Once per audit, for the whole site** (`site_audit`). It reads every
+  variant row, the site's shared content and the handler's notes per page
+  (`page_audit`: a page's links into another language, hreflang alternates
+  outside its group, findings about shared markup) once, whatever the
+  number of pages, and answers the site rules, the list findings, the
+  language-link rules and `hreflang-target-broken` for an alternate
+  outside the group.
 
-The page list crosses once per audit, with the first call (#1721): its
-answer says `batchPages: "own"`, so a batch call carries only its own
-pages and the audit run's id. It reads the other pages its rules name by
-that id (`quality_audits.staged_pages`): first the pages at the paths its
-links, hreflang and canonical name (and the site home), then the language
-versions of those pages that no path named. A batch model then knows only
-those pages and paths, and refuses a lookup of any other path or page the
-same way. Core makes up to four batch calls at once; each depends on its
-own facts only. A module is shared content on a page when it sits
-in a layout, or when the page places it synced; placed unsynced, its text
-is the page's own and is judged with the page. What core's `links` and
-`references` checks report is not repeated; these rules name the
-language cause. A finding about shared markup (a module, the page
-template) names no page and is filed once.
+A module is shared content on a page when it sits in a layout, when the
+page shows content that more than one published page shows, or when it
+ships a language's version of such content; a page's own placement is
+judged with the page. What core's `links` and `references` checks report
+is not repeated; these rules name the language cause. A finding about
+shared markup (a module, the page template) names no page and is filed
+once.
 
 `error` blocks Publish live (a visitor or a search engine gets something
 broken or wrong), `warning` and `info` are reported. A missing

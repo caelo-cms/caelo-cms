@@ -947,7 +947,7 @@ and garbage-collected after the removal is live, link target without a
 variant → entry hidden + finding, query nodes scoped by variant), its AI
 tools (`translate_chrome`, `apply_translations` with `kind: "addresses"`,
 `set_list_item_visibility`, `list_translation_status`), its
-`audit_findings` contribution and the "Languages" tab in the list editor
+`site_audit` contribution and the "Languages" tab in the list editor
 (`/content/lists/[slug]/languages`). See
 `packages/plugins/international-site/README.md`.
 
