@@ -289,7 +289,18 @@ const placementSchema = z
     moduleName: z.string(),
     contentInstanceId: z.string().nullable(),
     shared: z.boolean(),
-    fields: z.array(z.object({ name: z.string(), kind: z.string() }).passthrough()),
+    // A list field comes with its list type and binding (#1843): the
+    // entries' text fields are the type's to say.
+    fields: z.array(
+      z
+        .object({
+          name: z.string(),
+          kind: z.string(),
+          listType: z.string().optional(),
+          bind: z.enum(["local", "shared", "source"]).optional(),
+        })
+        .passthrough(),
+    ),
     values: z.record(z.string(), z.unknown()),
   })
   .strict();
@@ -323,24 +334,14 @@ export async function resolveChromeVariants(
   const variants = await loadChromeVariants(deps.q);
   const variantOf = (key: string, locale: string) =>
     variants.find((v) => v.target_key === key && v.locale_code === locale);
-  // Layout placements carry their fields without list types; the chrome
-  // targets (pages.list_shared_content) have them. Loaded only when a
-  // layout placement has a list field.
-  let targetsByKey: Map<string, ChromeTarget> | null = null;
-  const fieldsOf = async (
-    pl: (typeof pages)[number]["placements"][number],
-    key: string,
-  ): Promise<readonly ChromeField[]> => {
-    if (pl.scope !== "layout" || !pl.fields.some((f) => f.kind === "list")) return pl.fields;
-    targetsByKey ??= new Map((await loadChromeTargets(deps.cms)).map((t) => [t.key, t]));
-    const target = targetsByKey.get(key);
-    if (!target) {
-      throw new Error(
-        `international-site: layout placement ${key} is not among the site's shared content — the layout changed during this render; render again`,
-      );
-    }
-    return target.fields;
-  };
+  // #1843 — a placement carries its fields with their list types, so
+  // nothing of the site's shared content is read to render a page (a
+  // layout with a menu took one whole-site read per render before). Only
+  // a layout placement's lists are read by their type: a page placement's
+  // local lists keep showing the source's entries, which list-resolve
+  // translates by address.
+  const fieldsOf = (pl: (typeof pages)[number]["placements"][number]): readonly ChromeField[] =>
+    pl.scope === "layout" ? pl.fields : pl.fields.map((f) => ({ name: f.name, kind: f.kind }));
 
   for (const page of localized) {
     const locale = pageLocale.get(page.pageId) as LocaleRow;
@@ -374,13 +375,13 @@ export async function resolveChromeVariants(
           values: moduleId
             ? values
             : asPlacementData(pl.fields, values, {
-                fields: await fieldsOf(pl, key),
+                fields: fieldsOf(pl),
                 listTypes: deps.listTypes,
               }),
         };
       } else if (
         translatableStrings(
-          await fieldsOf(pl, key),
+          fieldsOf(pl),
           pl.values,
           chromeListContext(deps, pl.scope === "layout" ? "layout" : "instance"),
         ).length > 0
@@ -408,8 +409,7 @@ export async function resolveChromeVariants(
  * the text fields of a local list's entries, which the host checks against
  * the list type where the list renders.
  *
- * @param lists the placement's list fields with their list types (a
- *   layout placement's fields carry none: its chrome target's do).
+ * @param lists the placement's list fields with their list types.
  */
 export function asPlacementData(
   fields: ReadonlyArray<{ readonly name: string; readonly kind: string }>,
