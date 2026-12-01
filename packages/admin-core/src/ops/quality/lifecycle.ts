@@ -43,6 +43,7 @@ import { decideGate } from "../../quality/gate.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
+import { deletePluginCallsOf } from "./plugin-calls.js";
 
 type Tx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
 
@@ -498,7 +499,10 @@ async function supersedeOutdated(tx: Tx, only: string | null): Promise<string[]>
        )
     RETURNING q.id::text AS id
   `)) as unknown as { id: string }[];
-  return rows.map((r) => r.id);
+  const ids = rows.map((r) => r.id);
+  // #1839 — their plugin calls served attempts nobody records any more.
+  await deletePluginCallsOf(tx, ids);
+  return ids;
 }
 
 /** #1604 — what a run recorded of the content its build could not render. */

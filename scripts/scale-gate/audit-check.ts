@@ -27,9 +27,10 @@
  */
 
 import { writeFileSync } from "node:fs";
-import { bootstrap } from "@caelo-cms/plugin-host";
+import { auditFindingContributors, bootstrap, runPluginOperation } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
+import { inProcessBudget } from "../../packages/admin-core/src/job-capacity/budget.ts";
 import type { StagedPage } from "../../packages/admin-core/src/quality/checks/check.ts";
 import { siteHostsOf } from "../../packages/admin-core/src/quality/checks/links-analysis.ts";
 import {
@@ -49,10 +50,14 @@ import {
 } from "../../packages/admin-core/src/reporting-jobs/job-reporter.ts";
 import { startReportingJob } from "../../packages/admin-core/src/reporting-jobs/launcher.ts";
 import type { JobOrder } from "../../packages/admin-core/src/reporting-jobs/protocol.ts";
+import {
+  pluginRuntimeStats,
+  resetPluginRuntimeStats,
+} from "../../packages/plugin-host/src/plugin-runtime-stats.ts";
 import { SHIPPED_PLUGINS } from "./plugins.ts";
+import { type PageRow, readPages, renderSite, SITE } from "./staged-site.ts";
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
-const SITE = "https://scale-gate.example";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -83,72 +88,6 @@ function measured(inner: ReportTransport, sent: Sent[], rtt: { ms: number }): Re
   };
 }
 
-interface PageRow {
-  readonly id: string;
-  readonly path: string;
-  readonly locale: string | null;
-  readonly group: string | null;
-}
-
-/** The build's pages, each with its variant group (international-site's table). */
-async function readPages(admin: SQL): Promise<PageRow[]> {
-  return (await admin.begin(async (tx) => {
-    await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-    // The plugin's own table answers its own plugin id only (RLS).
-    const plugin = await tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`;
-    await tx`SELECT set_config('caelo.plugin_id', ${plugin[0]?.id as string}, true)`;
-    return tx.unsafe(`
-      SELECT p.id::text AS id, p.current_path AS path, v.locale_code AS locale, v.group_id::text AS "group"
-      FROM pages p
-      LEFT JOIN plugin_international_site.page_variants v ON v.page_id = p.id
-      WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-      ORDER BY (p.current_path = '/') DESC, p.current_path`);
-  })) as PageRow[];
-}
-
-/** A staged page as a build renders one: menu, hreflang, copy with links, footer. */
-function render(
-  page: PageRow,
-  byGroup: ReadonlyMap<string, PageRow[]>,
-  sameLanguage: readonly PageRow[],
-  n: number,
-): string {
-  const lang = page.locale ?? "en";
-  const group = page.group ? (byGroup.get(page.group) ?? []) : [];
-  const alternates = group
-    .map((m) => `<link rel="alternate" hreflang="${m.locale}" href="${SITE}${m.path}">`)
-    .join("");
-  const xDefault = group.find((m) => m.locale === "en");
-  const menu = sameLanguage
-    .slice(0, 10)
-    .map((q, i) => `<a href="${q.path}">${lang === "de" ? "Menü" : "Menu"} ${i}</a>`)
-    .join("");
-  const footer = sameLanguage
-    .slice(10, 20)
-    .map((q, i) => `<a href="${q.path}">${lang === "de" ? "Verweis" : "Link"} ${i}</a>`)
-    .join("");
-  const switcher = group
-    .filter((m) => m.id !== page.id)
-    .map((m) => `<a href="${m.path}" hreflang="${m.locale}">${m.locale}</a>`)
-    .join("");
-  const runs: string[] = [];
-  for (let i = 0; i < 40; i++) {
-    runs.push(
-      lang === "de"
-        ? `<p>Absatz ${i} der Seite ${n}: unsere Plattform hilft Teams, schneller zu liefern.</p>`
-        : `<p>Paragraph ${i} of page ${n}: our platform helps teams ship faster with fewer mistakes.</p>`,
-    );
-    if (i < 5) {
-      const q = sameLanguage[(n * 7 + i * 13) % sameLanguage.length] as PageRow;
-      runs.push(`<p><a href="${q.path}">${lang === "de" ? "Lesen" : "Read"} ${i}</a></p>`);
-    }
-  }
-  return `<html lang="${lang}"><head><title>${page.path}</title><link rel="canonical" href="${SITE}${page.path}">${alternates}${xDefault ? `<link rel="alternate" hreflang="x-default" href="${SITE}${xDefault.path}">` : ""}</head>
-<body><header data-caelo-module-id="sg-header">${menu}${switcher}</header>
-<main><section data-caelo-module-id="sg-body">${runs.join("")}</section></main>
-<footer data-caelo-module-id="sg-footer">${footer}<p>All rights reserved</p></footer></body></html>`;
-}
-
 async function main(): Promise<void> {
   if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
     throw new Error("refusing: set CAELO_SCALE_GATE_THROWAWAY_DB=1 (this writes audit rows)");
@@ -159,6 +98,9 @@ async function main(): Promise<void> {
   const rtts = arg("rtt-ms", "0").split(",").map(Number);
   const legacy = process.argv.includes("--legacy-call");
   const out = arg("out", "audit-check.json");
+  // Every plugin that contributes findings, as a full audit asks them
+  // (one after the other, the runner's order), or the ones named.
+  const slugsArg = arg("slugs", "");
 
   const adapter = new DatabaseAdapter({
     adminDatabaseUrl: adminUrl,
@@ -174,31 +116,35 @@ async function main(): Promise<void> {
   });
   if (report.failed.length > 0)
     throw new Error(`plugin bootstrap: ${JSON.stringify(report.failed)}`);
+  const slugs = slugsArg === "" ? auditFindingContributors() : slugsArg.split(",");
+  if (process.argv.includes("--seo-mapping")) {
+    // A site that maps a page type: the structured-data rules read every
+    // batch's page types (searchVIU's shape, 2026-12-01).
+    const r = await runPluginOperation({
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: "seo",
+      operationName: "set_schema_mappings_many",
+      args: { mappings: [{ pageType: "news", schemaType: "NewsArticle", roles: {} }] },
+    });
+    if (!r.ok) throw new Error(`seo mapping: ${JSON.stringify(r.error)}`);
+  }
 
   const admin = new SQL(adminUrl);
   const superuser = new SQL(superUrl);
   await superuser.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
   const rows = await readPages(admin);
-  const byGroup = new Map<string, PageRow[]>();
-  for (const r of rows) {
-    if (!r.group) continue;
-    byGroup.set(r.group, [...(byGroup.get(r.group) ?? []), r]);
-  }
-  const byLanguage = new Map<string, PageRow[]>();
-  for (const r of rows) {
-    const l = r.locale ?? "en";
-    byLanguage.set(l, [...(byLanguage.get(l) ?? []), r]);
-  }
-  const staged: StagedPage[] = rows.map((r, n) => ({
+  const html = renderSite(rows);
+  const staged: StagedPage[] = rows.map((r) => ({
     pageId: r.id,
     path: r.path,
     url: `http://s.test${r.path}`,
-    html: render(r, byGroup, byLanguage.get(r.locale ?? "en") ?? [], n),
+    html: html.get(r.id) as string,
   }));
   const hosts = siteHostsOf(["http://s.test", SITE]);
   const sitemap = parseSitemapAlternates(null, hosts);
   const factsOf = new Map(staged.map((p) => [p.pageId, p]));
-  console.log(`[audit-check] ${staged.length} pages, ${byGroup.size} language groups`);
+  const groups = new Set(rows.flatMap((r: PageRow) => (r.group ? [r.group] : [])));
+  console.log(`[audit-check] ${staged.length} pages, ${groups.size} language groups`);
 
   // A queued audit of a staging build of its own, and its job's attempt.
   const ids = (await admin.begin(async (tx) => {
@@ -217,6 +163,7 @@ async function main(): Promise<void> {
   const started = await startReportingJob({ adapter, registry }, "quality_audit", ids.auditRunId, {
     launcher: {
       label: "audit-check",
+      capacity: async () => inProcessBudget(),
       launch: async (order) => {
         orders.push(order);
         return "in-process:audit-check";
@@ -234,19 +181,28 @@ async function main(): Promise<void> {
   const start = await reporter.call<{ kind: string }>("start");
   if (start.kind !== "run") throw new Error(`the audit did not start: ${JSON.stringify(start)}`);
 
-  const statementsSoFar = async (): Promise<number> => {
+  const statementsSoFar = async (): Promise<number> => (await dbSoFar()).statements;
+  /** admin_role's statements and their execution time so far (pg_stat_statements). */
+  const dbSoFar = async (): Promise<{ statements: number; execMs: number }> => {
     const r = (await superuser.unsafe(`
-      SELECT COALESCE(sum(s.calls), 0)::bigint AS n FROM pg_stat_statements s
-      JOIN pg_roles u ON u.oid = s.userid WHERE u.rolname = 'admin_role'`)) as { n: string }[];
-    return Number(r[0]?.n ?? 0);
+      SELECT COALESCE(sum(s.calls), 0)::bigint AS n, COALESCE(sum(s.total_exec_time), 0)::float8 AS ms
+      FROM pg_stat_statements s
+      JOIN pg_roles u ON u.oid = s.userid WHERE u.rolname = 'admin_role'`)) as {
+      n: string;
+      ms: number;
+    }[];
+    return { statements: Number(r[0]?.n ?? 0), execMs: Number(r[0]?.ms ?? 0) };
   };
 
   const results: unknown[] = [];
   for (const rttMs of rtts) {
     for (const concurrency of concurrencies) {
       rtt.ms = rttMs;
-      for (const slug of ["international-site"]) {
+      for (const slug of slugs) {
         sent.length = 0;
+        resetPluginRuntimeStats();
+        await superuser.unsafe("SELECT pg_stat_statements_reset()");
+        const dbBefore = await dbSoFar();
         const perCall: { label: string; ms: number; statements: number; chars: number }[] = [];
         let factsMs = 0;
         const call: PluginAuditCall = async (args, label) => {
@@ -280,6 +236,19 @@ async function main(): Promise<void> {
           ? await collectPluginFindings(call, slug, pages, facts)
           : await collectPluginFindings(call, slug, pages, facts, { concurrency });
         const ms = performance.now() - t0;
+        const dbAfter = await dbSoFar();
+        // Every plugin's broker calls during this plugin's check: a call
+        // can run another plugin's operations (list sources, #1323).
+        const brokerOps = Object.fromEntries(
+          pluginRuntimeStats().flatMap((p) =>
+            Object.entries(p.opCost)
+              .sort(([, a], [, b]) => b.totalMs - a.totalMs)
+              .map(([op, c]) => [
+                `${p.slug} ${op}`,
+                `${c.calls} calls, ${c.totalMs} ms, max ${c.maxMs} ms`,
+              ]),
+          ),
+        );
         const plugin = sent.filter((s) => s.action === "plugin-findings");
         const parts = sent.filter((s) => s.action === "upload-part");
         const batches = perCall.filter((c) => c.label !== "pages");
@@ -298,6 +267,15 @@ async function main(): Promise<void> {
             .slice(0, 16),
           checkMs: Math.round(ms),
           factsMs: Math.round(factsMs),
+          // Every statement of the run, the reports' own included.
+          db: {
+            statements: dbAfter.statements - dbBefore.statements,
+            execMs: Math.round(dbAfter.execMs - dbBefore.execMs),
+          },
+          brokerCalls: pluginRuntimeStats()
+            .flatMap((p) => Object.values(p.opCost))
+            .reduce((n, c) => n + c.calls, 0),
+          brokerOps,
           calls: plugin.length,
           reports: sent.length,
           uploadParts: parts.length,

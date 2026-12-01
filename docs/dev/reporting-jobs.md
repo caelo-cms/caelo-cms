@@ -28,6 +28,8 @@ On another version than the admin that started it (an upgrade moved the admin fi
 
 A job also gives its attempt back (`deferAttempt`) when the admin could not answer one of its reports in time: the reporter's retries ran out on a 429, a 5xx or an unreachable admin, or a findings check stopped waiting for a read that was still running (`faultWatchingReporter` sees both, also when a check swallowed the error, and the audit lets every read end before it decides). Nothing the delay spoiled is recorded; after the last attempt the work fails with the reason.
 
+An action that finds the work ended under the job (an audit a newer Stage superseded) throws `ActionStop` (#1839): the admin finishes the job's row and answers `409`, so the job stops at that report instead of doing more nobody reads.
+
 ### Helpers: more tasks for one attempt
 
 An attempt runs one task of its own, its lead. Elastic work (a search index, a plugin batch in pieces) gets more tasks from the job capacity ledger ([job-capacity.md](./job-capacity.md), #1776): while CPU is free, the admission starts helpers, further executions of the same Cloud Run job for the attempt that runs, each with `taskCount` of its own. A helper's order names its booking (`helper`) and carries a token of its own, which `reporting_jobs.authorize` admits for its attempt while its booking holds it; its reports and heartbeats keep its booking's lease, its `defer` gives back only its own task, and it reports no result. Every task claims pieces of the work from the admin (`job_pieces.claim`), so tasks may join and leave at any time: a helper ends when no piece is left for it, or after its piece when a job of a higher class needs the CPU. A new attempt drops the helpers of the attempt before. Inside the admin (self-hosted) elastic work runs on its lead alone. No job definition carries a fixed `parallelism`: Cloud Run refuses to create one whose parallelism times its CPU exceeds the project's quota (#1764).
@@ -78,7 +80,8 @@ The audit itself is the same code as before (`quality/audit-run.ts`), now fed by
 |---|---|
 | `start` | `quality_audits.claim`: the run to audit (its pages, the staged slot), or "stop" when a newer Stage superseded it |
 | `source` | one read of a findings check: modules, layouts, the page index, redirects, the site's URLs, link issues |
-| `plugin-findings` | one call of an active plugin's `auditFindingsOperation` (the batching runs in the job, `collectPluginFindings`, up to 4 batch calls at once; on a batch call with only its own pages the admin adds the audit run as `auditRunId`, #1721) |
+| `plugin-findings` | one call of an active plugin's `auditFindingsOperation` (the batching runs in the job, `collectPluginFindings`, up to 4 batch calls at once; on a batch call with only its own pages the admin adds the audit run as `auditRunId`, #1721). Each call of an audit runs at most once at a time and its answer is recorded for the audit's later reports (`quality/plugin-call-ledger.ts`, #1839); a call another admin instance runs is answered `runningElsewhere` with the seconds to wait |
+| `plugin-findings-recorded` | what the admin knows of one plugin call (by its label and the digest of its arguments): its recorded answer, `running` with the seconds to wait, or `unknown`. A later attempt asks this first, and a job waits on it while the call runs elsewhere, so a batch's facts are not uploaded again (#1839) |
 | `result` | `quality_audits.record_result` |
 
 ## The site import's crawl as a reporting job (#1360)

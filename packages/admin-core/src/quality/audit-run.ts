@@ -283,6 +283,12 @@ export interface AuditRunDeps {
   readonly fetchPage?: typeof fetch;
   /** Override provider env (tests). */
   readonly env?: OriginEnv;
+  /**
+   * #1839 — called after the findings checks, before Lighthouse starts:
+   * throws when the attempt is spoiled already, so it does not start
+   * minutes of Lighthouse runs whose result it would throw away.
+   */
+  readonly beforeLighthouse?: () => void;
 }
 
 /** What one audit ends with: `quality_audits.record_result`'s input without the run id. */
@@ -353,6 +359,7 @@ export async function auditClaimedRun(
       deps.fetchPage,
     );
     if (run.pages.length > 0 && runLighthouse) {
+      deps.beforeLighthouse?.();
       result = await runLighthouse({
         pages: run.pages.map((p) => ({ pageId: p.pageId, url: pageUrl(p) })),
         performanceRuns: run.performanceRuns,
