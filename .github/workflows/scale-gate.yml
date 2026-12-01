@@ -56,6 +56,11 @@ on:
       stage_grace:
         description: "Seconds a Stage in flight is followed after the load ended"
         default: "180"
+      job:
+        description: "load = the scale-gate load; backend-memory = what a connection holds on Postgres 16 and 17 (#1772)"
+        type: choice
+        options: [load, backend-memory]
+        default: load
 
 permissions:
   contents: read
@@ -68,7 +73,7 @@ jobs:
   scale-gate:
     name: Scale gate (${{ inputs.shape || '50k pages, 20 agents, 5 editors' }})
     # On a pull request only with the label; the nightly and manual runs always.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf-gate')
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf-gate')) && inputs.job != 'backend-memory'
     runs-on: ubuntu-latest
     # The plugins' first rebuild on the capped database may take up to 15
     # minutes (--settle-timeout) before the 5-minute load.
@@ -285,5 +290,119 @@ jobs:
             postgres-stderr.log
             container-stats.txt
             staging-server.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # #1772 LOAD EVIDENCE (branch perf/1772-load-evidence only, never merged):
+  # what a database connection holds, measured by
+  # backend-memory.integration.test.ts on the Postgres major every adapter
+  # deploys (16) next to the one PR CI runs (17). The steps are the ones of
+  # ci.yml's test job that this file needs. A failing leg is a finding, so
+  # the other leg still runs.
+  backend-memory:
+    name: Backend memory (postgres:${{ matrix.postgres }})
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'backend-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]
+    env:
+      POSTGRES_USER: caelo
+      POSTGRES_PASSWORD: caelo_ci
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: 5432
+      ADMIN_ROLE_PASSWORD: caelo_admin_ci
+      PUBLIC_ROLE_PASSWORD: caelo_public_ci
+      PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+      ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_admin
+      PUBLIC_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public
+      PUBLIC_DATABASE_URL: postgres://public_role:caelo_public_ci@localhost:5432/cms_public
+      PUBLIC_STAGING_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public_staging
+      PUBLIC_STAGING_DATABASE_URL: postgres://public_staging_role:caelo_public_staging_ci@localhost:5432/cms_public_staging
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: caelo
+          POSTGRES_PASSWORD: caelo_ci
+          POSTGRES_DB: postgres
+          ADMIN_ROLE_PASSWORD: caelo_admin_ci
+          PUBLIC_ROLE_PASSWORD: caelo_public_ci
+          PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U caelo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Setup Deno for external plugin tests
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.6
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Bootstrap databases (roles + cms_admin + cms_public)
+        env:
+          PGHOST: localhost
+          PGPORT: 5432
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+        run: |
+          chmod +x packages/migrations/src/bootstrap.sh
+          packages/migrations/src/bootstrap.sh
+
+      - name: Sync SvelteKit types (generates .svelte-kit/types for the admin app)
+        run: bun run --filter=@caelo-cms/admin sync
+
+      - name: Run migrations
+        run: bun run db:migrate
+
+      - name: Build the workspace packages (tsc -b)
+        run: bunx tsc -b
+
+      - name: Server version
+        env:
+          PGHOST: localhost
+          PGPORT: 5432
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+        run: |
+          psql -X -At -U "$POSTGRES_USER" -d postgres -c "SELECT version()" | tee server-version.txt
+          psql -X -At -U "$POSTGRES_USER" -d cms_admin -c "SELECT 'tables in public: ' || count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname = 'public'" | tee -a server-version.txt
+          echo '```' >> "$GITHUB_STEP_SUMMARY"; cat server-version.txt >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Backend memory test
+        run: |
+          set -o pipefail
+          bun run test ./packages/admin-core/src/__tests__/backend-memory.integration.test.ts 2>&1 | tee backend-memory.log
+
+      - name: Summary
+        if: always()
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "\[backend-memory\]|\(pass\)|\(fail\)|^ *[0-9]+ (pass|fail)|error:" backend-memory.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-memory-pg${{ matrix.postgres }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            backend-memory.log
+            server-version.txt
           if-no-files-found: warn
           retention-days: 30

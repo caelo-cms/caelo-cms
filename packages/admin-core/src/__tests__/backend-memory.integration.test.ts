@@ -214,6 +214,11 @@ function expectWithin(
 ): void {
   const measured = Number(measuredMb.toFixed(2));
   const budgetMb = BACKEND_MEMORY_MB[constant];
+  // #1772 LOAD EVIDENCE (evidence branch only): print the measurement before
+  // the assertion, so a failing run still shows the number.
+  console.log(
+    `[backend-memory] ${what}: measured ${measuredMb.toFixed(2)} MB, budget ${constant} = ${budgetMb} MB`,
+  );
   expect({ what, measuredMb: measured, constant, budgetMb, within: measured <= budgetMb }).toEqual({
     what,
     measuredMb: measured,
