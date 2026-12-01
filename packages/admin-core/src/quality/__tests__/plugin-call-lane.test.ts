@@ -26,9 +26,14 @@ interface Sent {
  * A reporter whose `plugin-findings` reports wait until the test answers
  * them; on a later attempt `recorded` answers `plugin-findings-recorded`.
  */
+type Recorded =
+  | { state: "answered"; answer: PluginAuditAnswer }
+  | { state: "running"; retryAfterSeconds: number }
+  | { state: "unknown" };
+
 function heldReporter(
   attempt = 1,
-  recorded: (label: string) => PluginAuditAnswer | null = () => null,
+  recorded: (label: string) => Recorded = () => ({ state: "unknown" }),
 ): { reporter: JobReporter; sent: Sent[]; asked: string[] } {
   const sent: Sent[] = [];
   const asked: string[] = [];
@@ -42,7 +47,7 @@ function heldReporter(
         const { label, digest } = payload as { label: string; digest: string };
         expect(digest).toMatch(/^[0-9a-f]{64}$/);
         asked.push(label);
-        return Promise.resolve({ answer: recorded(label) } as T);
+        return Promise.resolve(recorded(label) as T);
       }
       if (action !== "plugin-findings") throw new Error(`unexpected report ${action}`);
       const { slug, label } = payload as { slug: string; label: string };
@@ -60,7 +65,7 @@ const tick = () => new Promise((r) => setTimeout(r, 5));
 describe("the plugin call lane of an audit attempt (#1839)", () => {
   it("a call its check gave up on keeps its place until the admin answers it", async () => {
     const { reporter, sent } = heldReporter();
-    const lane = pluginCallLane(reporter, 1);
+    const lane = pluginCallLane(reporter, { limit: 1 });
     const first = new AbortController();
     const a = lane.call("slow", "pages", { pages: PAGES }, first.signal);
     await tick();
@@ -86,7 +91,7 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
 
   it("a call whose check gave up before it got a place is never sent", async () => {
     const { reporter, sent } = heldReporter();
-    const lane = pluginCallLane(reporter, 1);
+    const lane = pluginCallLane(reporter, { limit: 1 });
     const held = lane.call("a", "pages", { pages: PAGES }, new AbortController().signal);
     const gaveUp = new AbortController();
     const queued = lane.call("b", "pages", { pages: PAGES }, gaveUp.signal);
@@ -144,7 +149,12 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
 
   it("a later attempt asks for the recorded answer first and sends the call only without one", async () => {
     const { reporter, sent, asked } = heldReporter(2, (label) =>
-      label === "pages" ? { findings: [], factBatches: [[PAGES[0]?.pageId as string]] } : null,
+      label === "pages"
+        ? {
+            state: "answered",
+            answer: { findings: [], factBatches: [[PAGES[0]?.pageId as string]] },
+          }
+        : { state: "unknown" },
     );
     const lane = pluginCallLane(reporter);
     const found = collectPluginFindings(
@@ -167,5 +177,43 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     const b = { batchPages: "own", facts: [{ texts: [], path: "/a", pageId: "p" }], pages: PAGES };
     expect(pluginCallDigest(a)).toBe(pluginCallDigest(b));
     expect(pluginCallDigest(a)).not.toBe(pluginCallDigest({ ...a, pages: [] }));
+  });
+
+  it("a call another admin instance runs is waited on through its record, never sent again (#1839 F3)", async () => {
+    // The full call hears "runs elsewhere"; the record says running once, then answered.
+    const states: Recorded[] = [
+      { state: "running", retryAfterSeconds: 2 },
+      { state: "answered", answer: { findings: [{ rule: "r", severity: "info", message: "m" }] } },
+    ];
+    const { reporter, sent, asked } = heldReporter(1, () => states.shift() ?? { state: "unknown" });
+    const waits: number[] = [];
+    const lane = pluginCallLane(reporter, {
+      wait: async (ms) => {
+        waits.push(ms);
+      },
+    });
+    const answer = lane.call("intl", "pages", { pages: PAGES }, new AbortController().signal);
+    await tick();
+    expect(sent.map((s) => s.label)).toEqual(["pages"]);
+    const first = sent[0];
+    if (!first) throw new Error("the call was not sent");
+    (first.answer as (v: unknown) => void)({ runningElsewhere: { retryAfterSeconds: 3 } });
+    expect(await answer).toEqual({ findings: [{ rule: "r", severity: "info", message: "m" }] });
+    // One send with its arguments, then only the record, waiting as told.
+    expect(sent).toHaveLength(1);
+    expect(asked).toEqual(["pages", "pages"]);
+    expect(waits).toEqual([3000, 2000]);
+  });
+
+  it("a check that gives up while the call runs elsewhere stops waiting and counts as raced", async () => {
+    const { reporter } = heldReporter(2, () => ({ state: "running", retryAfterSeconds: 30 }));
+    const lane = pluginCallLane(reporter);
+    const gaveUp = new AbortController();
+    const answer = lane.call("intl", "pages", { pages: PAGES }, gaveUp.signal);
+    await tick();
+    gaveUp.abort();
+    await expect(answer).rejects.toThrow("runs elsewhere; the check stopped waiting");
+    expect(lane.abandoned()).toEqual(["intl: pages"]);
+    expect(lane.inFlight()).toEqual([]);
   });
 });

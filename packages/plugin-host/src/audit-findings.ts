@@ -19,11 +19,17 @@
  * instead of reading as "no findings".
  */
 
-import { type PluginAuditFindingsArgs, pluginAuditFindings } from "@caelo-cms/plugin-sdk";
+import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
+import {
+  manifestFromDefinition,
+  type PluginAuditFindingsArgs,
+  pluginAuditFindings,
+} from "@caelo-cms/plugin-sdk";
 import type { z } from "zod";
 import { auditCallsThatFit } from "./audit-fact-wire.js";
 import {
   isPluginDisabled,
+  type LoadedPlugin,
   loadedPlugins,
   MAIN_RENDER,
   renderInvocation,
@@ -41,6 +47,35 @@ export function auditFindingContributors(): string[] {
     .filter((lp) => typeof lp.definition.auditFindingsOperation === "string")
     .map((lp) => lp.slug)
     .sort();
+}
+
+/** The release identity of each loaded plugin instance (a reload is a new instance). */
+const releaseOf = new WeakMap<LoadedPlugin, string>();
+
+/**
+ * #1839 — which release of plugin `slug` answers audit calls now: an
+ * installed plugin's approved artifact digest, a shipped one's version and
+ * manifest digest. The admin keys its record of an audit's plugin calls by
+ * it, so a release approved while an audit runs is asked again instead of
+ * the old release's answers standing in for it.
+ *
+ * @throws when the plugin is not active or declares no audit operation.
+ */
+export function auditFindingsRelease(slug: string): string {
+  const lp = loadedPlugins.all().find((p) => p.slug === slug && !isPluginDisabled(p.slug));
+  if (!lp || typeof lp.definition.auditFindingsOperation !== "string") {
+    throw new Error(
+      `audit findings: plugin "${slug}" is not active or declares no auditFindingsOperation`,
+    );
+  }
+  let release = releaseOf.get(lp);
+  if (release === undefined) {
+    release =
+      lp.externalApproval?.artifactDigest ??
+      `${lp.version}+${releaseManifestDigest(manifestFromDefinition(lp.definition))}`;
+    releaseOf.set(lp, release);
+  }
+  return release;
 }
 
 /**

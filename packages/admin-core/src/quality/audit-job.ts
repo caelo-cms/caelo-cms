@@ -143,11 +143,46 @@ export interface PluginCallLane {
   inFlight(): string[];
 }
 
-/** A {@link PluginCallLane} over `reporter`, `limit` reports at a time. */
+/** What the admin answers about a call another admin process runs (#1839). */
+interface RunningElsewhere {
+  readonly runningElsewhere: { readonly retryAfterSeconds: number };
+}
+
+/** What `plugin-findings-recorded` answers. */
+type Recorded =
+  | { readonly state: "answered"; readonly answer: PluginAuditAnswer }
+  | { readonly state: "running"; readonly retryAfterSeconds: number }
+  | { readonly state: "unknown" };
+
+/** How a lane waits before it asks about a running call again (tests shorten it). */
+export interface PluginCallLaneOptions {
+  /** Reports at once ({@link PLUGIN_AUDIT_BATCH_CONCURRENCY}). */
+  readonly limit?: number;
+  /** Waits `ms` or until `signal` aborts. */
+  readonly wait?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+/** `ms`, or less when `signal` aborts first. */
+function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** A {@link PluginCallLane} over `reporter`. */
 export function pluginCallLane(
   reporter: JobReporter,
-  limit: number = PLUGIN_AUDIT_BATCH_CONCURRENCY,
+  options: PluginCallLaneOptions = {},
 ): PluginCallLane {
+  const limit = options.limit ?? PLUGIN_AUDIT_BATCH_CONCURRENCY;
+  const wait = options.wait ?? abortableWait;
   const sent = new Set<string>();
   const abandoned: string[] = [];
   const queue: { grant: () => void; signal: AbortSignal }[] = [];
@@ -189,6 +224,12 @@ export function pluginCallLane(
         throw new Error("the check stopped waiting before the call was sent");
       }
       const name = `${slug}: ${label}`;
+      const waitOrGiveUp = async (seconds: number) => {
+        await wait(seconds * 1000, signal);
+        if (signal.aborted) {
+          throw new Error(`plugin "${slug}" (${label}) runs elsewhere; the check stopped waiting`);
+        }
+      };
       sent.add(name);
       signal.addEventListener("abort", () => sent.has(name) && abandoned.push(name), {
         once: true,
@@ -196,14 +237,31 @@ export function pluginCallLane(
       try {
         // An earlier attempt may have left the answer: ask for it first,
         // without the call's arguments (a batch's facts are a megabyte).
-        if (reporter.attempt > 1) {
-          const recorded = await reporter.call<{ answer: PluginAuditAnswer | null }>(
-            "plugin-findings-recorded",
-            { slug, label, digest: pluginCallDigest(args) },
+        // While another admin process runs the call, wait on its record
+        // instead of sending the arguments again. Once the check gave up,
+        // stop asking: the attempt gives itself back.
+        let ask = reporter.attempt > 1;
+        for (;;) {
+          if (ask) {
+            const recorded = await reporter.call<Recorded>("plugin-findings-recorded", {
+              slug,
+              label,
+              digest: pluginCallDigest(args),
+            });
+            if (recorded.state === "answered") return recorded.answer;
+            if (recorded.state === "running") {
+              await waitOrGiveUp(recorded.retryAfterSeconds);
+              continue;
+            }
+          }
+          const answer = await reporter.call<PluginAuditAnswer | RunningElsewhere>(
+            "plugin-findings",
+            { slug, label, args },
           );
-          if (recorded.answer !== null) return recorded.answer;
+          if (!("runningElsewhere" in answer)) return answer;
+          ask = true;
+          await waitOrGiveUp(answer.runningElsewhere.retryAfterSeconds);
         }
-        return await reporter.call<PluginAuditAnswer>("plugin-findings", { slug, label, args });
       } finally {
         sent.delete(name);
         release();
@@ -334,6 +392,9 @@ export async function runQualityAuditJob(
   ];
   let report: AuditReport | null = null;
   let failure: unknown = null;
+  // Why the attempt skipped Lighthouse: it defers for that, also when the
+  // raced read ends before the end of the attempt.
+  const spoiled: { by: string | null } = { by: null };
   try {
     const checks =
       typeof deps.checks === "function"
@@ -348,7 +409,17 @@ export async function runQualityAuditJob(
       // Lighthouse runs it would throw away.
       beforeLighthouse: () => {
         if (reporter.stopped) throw new JobStoppedError("stopped", "the admin ended this attempt");
-        if (watched.fault() !== null || racedNow().length > 0) throw new SpoiledAttempt();
+        const fault = watched.fault();
+        const raced = racedNow();
+        if (fault !== null || raced.length > 0) {
+          spoiled.by =
+            fault !== null
+              ? fault instanceof Error
+                ? fault.message
+                : String(fault)
+              : `a check stopped waiting for the admin's answer to ${[...new Set(raced)].join(", ")}`;
+          throw new SpoiledAttempt();
+        }
       },
     });
   } catch (e) {
@@ -362,7 +433,7 @@ export async function runQualityAuditJob(
   const raced = racedNow();
   if (raced.length > 0) await watched.settled();
   const fault = watched.fault() ?? (isPassingReportFault(failure) ? failure : null);
-  if (fault !== null || raced.length > 0) {
+  if (fault !== null || raced.length > 0 || spoiled.by !== null) {
     // The admin was starting, busy, unreachable or slower than a check for
     // one of the audit's reads: another attempt may get the answer in time.
     // Give this one back with the reason; the next tick starts the next
@@ -374,7 +445,9 @@ export async function runQualityAuditJob(
         ? fault instanceof Error
           ? fault.message
           : String(fault)
-        : `a check stopped waiting for the admin's answer to ${[...new Set(raced)].join(", ")}`,
+        : raced.length > 0
+          ? `a check stopped waiting for the admin's answer to ${[...new Set(raced)].join(", ")}`
+          : `${spoiled.by}`,
     );
   }
   await reporter.call(

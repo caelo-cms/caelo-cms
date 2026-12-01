@@ -15,12 +15,14 @@
  * each deferred on `plugin-findings`, while the next Stage's build waited
  * minutes for every read).
  *
- * Now a call is known by its audit run, plugin, label and a digest of its
- * arguments (`quality_audit_plugin_calls`, ops/quality/plugin-calls.ts):
+ * Now a call is known by its audit run, plugin, label, the plugin release
+ * that answers it and a digest of its arguments (`quality_audit_plugin_calls`,
+ * ops/quality/plugin-calls.ts):
  *
  * - On this process a report of a call that runs joins it.
  * - A claim in the database says which process runs it; a report on
- *   another admin instance hears "busy" (429) and the job asks again.
+ *   another admin instance hears that it runs there, and the job waits
+ *   on the recorded call instead of sending its arguments again.
  * - Its answer is recorded, so a later report — the next attempt's —
  *   gets it without running the plugin again.
  * - A call that failed leaves nothing behind: asked again, it runs again.
@@ -30,16 +32,11 @@
  * or supersede it delete them; nothing expires on a timer.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { execute } from "@caelo-cms/query-api";
 import { describeError } from "../ai/tools/_describe-error.js";
-import {
-  ActionBusy,
-  ActionStop,
-  type AdminJobDeps,
-  REPORTING_JOB_CTX,
-} from "../reporting-jobs/kind.js";
+import { ActionStop, type AdminJobDeps, REPORTING_JOB_CTX } from "../reporting-jobs/kind.js";
 import { JOB_TIMING } from "../reporting-jobs/protocol.js";
 import { pluginCallDigest } from "./audit-job-wire.js";
 
@@ -70,28 +67,56 @@ const MAX_RETRY_AFTER_SECONDS = 30;
 const running = new Map<string, Promise<unknown>>();
 
 /**
- * The call's key: its label (readable in the table) and the digest of its
- * arguments (`pluginCallDigest`, which the job computes alike), so a call
- * with other arguments under the same label is another call, never an
- * answer that belongs to someone else.
+ * The call's key: its label (readable in the table), the plugin release
+ * that answers it, and the digest of its arguments (`pluginCallDigest`,
+ * which the job computes alike). A call with other arguments under the
+ * same label is another call; so is the same call to a release approved
+ * while the audit ran, whose answers (its batch list first) the old
+ * release's must not stand in for.
+ *
+ * @param release the plugin's release identity (plugin-host `auditFindingsRelease`).
  */
-export function pluginCallKey(label: string, args: unknown): string {
-  return `${label}#${pluginCallDigest(args)}`;
+export function pluginCallKey(label: string, release: string, args: unknown): string {
+  return pluginCallKeyOf(label, release, pluginCallDigest(args));
+}
+
+/** {@link pluginCallKey} from the digest the job sent (`plugin-findings-recorded`). */
+export function pluginCallKeyOf(label: string, release: string, argsDigest: string): string {
+  const releaseKey = createHash("sha256").update(release).digest("hex").slice(0, 32);
+  return `${label}@${releaseKey}#${argsDigest}`;
+}
+
+/** The answer of a call another admin process runs now: ask for it again later. */
+export interface RunningElsewhere {
+  readonly runningElsewhere: { readonly retryAfterSeconds: number };
+}
+
+/** What a later attempt hears about one plugin call (`plugin-findings-recorded`). */
+export type RecordedPluginCall =
+  | { readonly state: "answered"; readonly answer: unknown }
+  | { readonly state: "running"; readonly retryAfterSeconds: number }
+  | { readonly state: "unknown" };
+
+/** Seconds until a claim with `leaseSeconds` left is worth asking about again. */
+function retryAfter(leaseSeconds: number): number {
+  return Math.max(1, Math.min(MAX_RETRY_AFTER_SECONDS, leaseSeconds));
 }
 
 /**
- * The answer recorded for a call of a running audit, or null when it has
- * none (never asked, running, or failed): a later attempt asks this before
- * it sends the call's arguments again.
+ * What the admin knows of a call of a running audit: its recorded answer,
+ * that a process runs it now (and when to ask again), or nothing yet. A
+ * later attempt asks this before it sends the call's arguments again, and
+ * while the call runs it waits on this instead of sending them.
  *
  * @throws ActionStop when the audit is no longer running.
  */
 export async function recordedPluginCall(
   deps: AdminJobDeps,
   ref: { readonly auditRunId: string; readonly slug: string; readonly callKey: string },
-): Promise<{ readonly answer: unknown } | null> {
+): Promise<RecordedPluginCall> {
   const r = await op<
     | { state: "answered"; answer: unknown }
+    | { state: "running"; leaseSeconds: number }
     | { state: "unknown" }
     | { state: "ended"; status: string | null }
   >(deps, "quality_audits.recorded_plugin_call", {
@@ -99,8 +124,14 @@ export async function recordedPluginCall(
     pluginSlug: ref.slug,
     callKey: ref.callKey,
   });
-  if (r.state === "ended") throw ended(r.status);
-  return r.state === "answered" ? { answer: r.answer } : null;
+  switch (r.state) {
+    case "ended":
+      throw ended(r.status);
+    case "running":
+      return { state: "running", retryAfterSeconds: retryAfter(r.leaseSeconds) };
+    default:
+      return r;
+  }
 }
 
 function ended(status: string | null): ActionStop {
@@ -126,17 +157,24 @@ export interface PluginCallRef {
   readonly auditRunId: string;
   readonly slug: string;
   readonly label: string;
+  /** The plugin's release identity (plugin-host `auditFindingsRelease`). */
+  readonly release: string;
   /** The arguments as the job sent them (before the admin adds its own). */
   readonly args: unknown;
 }
 
+/** How {@link pluginCallOnce} renews a running call's claim (tests shorten it). */
+export interface PluginCallOptions {
+  /** Time between renewals ({@link PLUGIN_CALL_RENEW_MS}). */
+  readonly renewMs?: number;
+}
+
 /**
  * Run `call` for plugin call `ref` of a running audit, unless it runs or
- * ran already: join it on this process, answer busy when another process
- * runs it, or return its recorded answer.
+ * ran already: join it on this process, answer {@link RunningElsewhere}
+ * when another process runs it, or return its recorded answer.
  *
  * @param call runs the plugin and returns its validated answer.
- * @throws ActionBusy when another admin process runs the call now.
  * @throws ActionStop when the audit is no longer running.
  * @throws whatever `call` throws (nothing is recorded then).
  */
@@ -144,18 +182,19 @@ export function pluginCallOnce<T>(
   deps: AdminJobDeps,
   ref: PluginCallRef,
   call: () => Promise<T>,
-): Promise<T> {
-  const callKey = pluginCallKey(ref.label, ref.args);
+  options: PluginCallOptions = {},
+): Promise<T | RunningElsewhere> {
+  const callKey = pluginCallKey(ref.label, ref.release, ref.args);
   const memo = `${ref.auditRunId}\u0000${ref.slug}\u0000${callKey}`;
   const joined = running.get(memo);
-  if (joined) return joined as Promise<T>;
+  if (joined) return joined as Promise<T | RunningElsewhere>;
   const target = {
     auditRunId: ref.auditRunId,
     pluginSlug: ref.slug,
     callKey,
     runner: RUNNER,
   };
-  const work = (async (): Promise<T> => {
+  const work = (async (): Promise<T | RunningElsewhere> => {
     const claim = await op<Claim>(deps, "quality_audits.claim_plugin_call", {
       ...target,
       leaseSeconds: PLUGIN_CALL_LEASE_SECONDS,
@@ -166,40 +205,52 @@ export function pluginCallOnce<T>(
       case "ended":
         throw ended(claim.status);
       case "running":
-        throw new ActionBusy(
-          `plugin "${ref.slug}" (${ref.label}) runs on another admin instance for this audit; ask again`,
-          Math.max(1, Math.min(MAX_RETRY_AFTER_SECONDS, claim.leaseSeconds)),
-        );
+        // An answer, not a refusal: the job then waits on the recorded
+        // call instead of sending the arguments again (a 429 would make
+        // its reporter re-upload a batch's facts on every retry).
+        return { runningElsewhere: { retryAfterSeconds: retryAfter(claim.leaseSeconds) } };
       case "claimed":
-        return runClaimed(deps, target, call);
+        return runClaimed(deps, target, call, options.renewMs ?? PLUGIN_CALL_RENEW_MS);
     }
   })().finally(() => running.delete(memo));
   running.set(memo, work);
   return work;
 }
 
-/** Run a claimed call, renewing its claim, and record how it ended. */
+/**
+ * Run a claimed call, renewing its claim every `renewMs` until its record
+ * is written, and record how it ended. A renewal still running skips the
+ * next beat: on a slow database renewals would otherwise pile up, each
+ * holding a connection of the pool this ledger protects.
+ */
 async function runClaimed<T>(
   deps: AdminJobDeps,
   target: { auditRunId: string; pluginSlug: string; callKey: string; runner: string },
   call: () => Promise<T>,
+  renewMs: number,
 ): Promise<T> {
   const started = Date.now();
+  let renewing: Promise<unknown> | null = null;
   const renewal = setInterval(() => {
     if (Date.now() - started > MAX_RENEW_MS) {
       clearInterval(renewal);
       return;
     }
-    op(deps, "quality_audits.renew_plugin_call", {
+    if (renewing !== null) return;
+    renewing = op(deps, "quality_audits.renew_plugin_call", {
       ...target,
       leaseSeconds: PLUGIN_CALL_LEASE_SECONDS,
-    }).catch((e: unknown) =>
-      console.error(
-        `[quality-audit] could not renew the claim of ${target.pluginSlug} (${target.callKey.split("#")[0]}):`,
-        e instanceof Error ? e.message : e,
-      ),
-    );
-  }, PLUGIN_CALL_RENEW_MS);
+    })
+      .catch((e: unknown) =>
+        console.error(
+          `[quality-audit] could not renew the claim of ${target.pluginSlug} (${target.callKey.split("@")[0]}):`,
+          e instanceof Error ? e.message : e,
+        ),
+      )
+      .finally(() => {
+        renewing = null;
+      });
+  }, renewMs);
   // The claim holds until its record is written, not only until the
   // plugin answered: a record queued behind a busy database past the lease
   // would let another process start the same call meanwhile.
@@ -230,7 +281,7 @@ async function finish(
 ): Promise<void> {
   await op(deps, "quality_audits.finish_plugin_call", { ...target, answer }).catch((e: unknown) =>
     console.error(
-      `[quality-audit] could not record the answer of ${target.pluginSlug} (${target.callKey.split("#")[0]}):`,
+      `[quality-audit] could not record the answer of ${target.pluginSlug} (${target.callKey.split("@")[0]}):`,
       e instanceof Error ? e.message : e,
     ),
   );

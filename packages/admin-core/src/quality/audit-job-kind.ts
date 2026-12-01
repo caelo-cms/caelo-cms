@@ -13,7 +13,11 @@
  * transport, not a second write path.
  */
 
-import { auditFindingContributors, pluginAuditFindingsCall } from "@caelo-cms/plugin-host";
+import {
+  auditFindingContributors,
+  auditFindingsRelease,
+  pluginAuditFindingsCall,
+} from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { z } from "zod";
 import { describeError } from "../ai/tools/_describe-error.js";
@@ -41,7 +45,7 @@ import {
   referenceSourcesOf,
 } from "./checks/links-sources.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
-import { pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
+import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
 export const AUDIT_RUNNER_JOB_ENV_VAR = "CAELO_AUDIT_RUNNER_JOB";
@@ -201,7 +205,13 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         // job stopped waiting for this one): quality/plugin-call-ledger.ts.
         const value = await pluginCallOnce(
           deps,
-          { auditRunId: subjectId, slug: input.slug, label: input.label, args: input.args },
+          {
+            auditRunId: subjectId,
+            slug: input.slug,
+            label: input.label,
+            release: auditFindingsRelease(input.slug),
+            args: input.args,
+          },
           async () => {
             try {
               // #1651 — the plugin learns which Stage it audits (a search
@@ -230,12 +240,25 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
     "plugin-findings-recorded": {
       input: auditPluginRecordedSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditPluginRecordedSchema>) {
-        const recorded = await recordedPluginCall(deps, {
-          auditRunId: subjectId,
-          slug: input.slug,
-          callKey: `${input.label}#${input.digest}`,
-        });
-        return { value: recorded ?? { answer: null } };
+        if (!auditFindingContributors().includes(input.slug)) {
+          throw new ActionRefusal(
+            `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
+          );
+        }
+        // The job sends the digest of the arguments; the admin adds the
+        // release that answers now (pluginCallKey).
+        const callKey = pluginCallKeyOf(
+          input.label,
+          auditFindingsRelease(input.slug),
+          input.digest,
+        );
+        return {
+          value: await recordedPluginCall(deps, {
+            auditRunId: subjectId,
+            slug: input.slug,
+            callKey,
+          }),
+        };
       },
     },
     result: {

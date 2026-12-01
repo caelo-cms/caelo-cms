@@ -197,28 +197,37 @@ export const recordedPluginCallOp = defineOperation({
   output: z.discriminatedUnion("state", [
     /** The call's recorded answer. */
     z.object({ state: z.literal("answered"), answer: z.unknown() }),
-    /** Not answered yet (never asked, running, or failed): send the call. */
+    /** A process runs it now; its claim holds for `leaseSeconds` more: ask again. */
+    z.object({ state: z.literal("running"), leaseSeconds: z.number().int().nonnegative() }),
+    /** Not asked yet, or it failed: send the call. */
     z.object({ state: z.literal("unknown") }),
     /** The audit is not running. */
     z.object({ state: z.literal("ended"), status: z.string().nullable() }),
   ]),
   handler: async (_ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      SELECT r.status, c.state, c.answer
+      SELECT r.status, c.state, c.answer,
+             GREATEST(0, CEIL(EXTRACT(EPOCH FROM c.lease_until - now())))::int AS lease_left
       FROM quality_audit_runs r
       LEFT JOIN quality_audit_plugin_calls c
         ON c.audit_run_id = r.id AND c.plugin_slug = ${input.pluginSlug}
            AND c.call_key = ${input.callKey}
       WHERE r.id = ${input.auditRunId}::uuid
-    `)) as unknown as { status: string; state: string | null; answer: unknown }[];
+    `)) as unknown as {
+      status: string;
+      state: string | null;
+      answer: unknown;
+      lease_left: number | null;
+    }[];
     const row = rows[0];
     if (row?.status !== "running") {
       return ok({ state: "ended" as const, status: row?.status ?? null });
     }
-    return ok(
-      row.state === "answered"
-        ? { state: "answered" as const, answer: row.answer }
-        : { state: "unknown" as const },
-    );
+    if (row.state === "answered") return ok({ state: "answered" as const, answer: row.answer });
+    // A claim whose lease ran out runs nowhere any more: the call is sent again.
+    if (row.state === "running" && (row.lease_left ?? 0) > 0) {
+      return ok({ state: "running" as const, leaseSeconds: row.lease_left ?? 0 });
+    }
+    return ok({ state: "unknown" as const });
   },
 });

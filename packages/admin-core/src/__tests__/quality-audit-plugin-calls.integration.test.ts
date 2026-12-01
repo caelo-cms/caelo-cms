@@ -26,7 +26,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
+import { auditFindingsRelease, bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
 import { definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -42,11 +42,15 @@ import { testCheckRegistry } from "../quality/checks/__tests__/fixtures/test-che
 import { withPluginAuditChecks } from "../quality/checks/plugin-findings.js";
 import type { AuditJob } from "../quality/lighthouse-protocol.js";
 import type { AuditJobResult } from "../quality/lighthouse-runner.js";
-import { pluginCallKey, runningPluginCalls } from "../quality/plugin-call-ledger.js";
+import {
+  pluginCallKey,
+  pluginCallOnce,
+  runningPluginCalls,
+} from "../quality/plugin-call-ledger.js";
 import { registerAdminOps } from "../register.js";
 import { runReportingJobBackstop } from "../reporting-jobs/backstop.js";
 import { runInProcessAttempt } from "../reporting-jobs/in-process.js";
-import { ActionBusy, ActionRefusal, ActionStop } from "../reporting-jobs/kind.js";
+import { ActionRefusal, ActionStop } from "../reporting-jobs/kind.js";
 import { startReportingJob } from "../reporting-jobs/launcher.js";
 import type { JobOrder } from "../reporting-jobs/protocol.js";
 import { jsonbParam } from "../sql-helpers.js";
@@ -74,37 +78,39 @@ const plugin = {
   during: null as (() => Promise<void>) | null,
 };
 
-const slowPlugin = definePlugin({
-  slug: SLUG,
-  version: "0.1.0",
-  tier: 1,
-  schema: {},
-  auditFindingsOperation: "audit_findings",
-  operations: {
-    audit_findings: async (_ctx: unknown, args: unknown) => {
-      plugin.ran += 1;
-      plugin.active += 1;
-      plugin.maxActive = Math.max(plugin.maxActive, plugin.active);
-      try {
-        const during = plugin.during;
-        plugin.during = null;
-        if (during) await during();
-        await new Promise((r) => setTimeout(r, plugin.delayMs));
-        if (plugin.failNext) {
-          plugin.failNext = false;
-          throw new Error("the plugin's read failed");
+/** The test plugin at `version`. */
+const slowPluginAt = (version: string) =>
+  definePlugin({
+    slug: SLUG,
+    version,
+    tier: 1,
+    schema: {},
+    auditFindingsOperation: "audit_findings",
+    operations: {
+      audit_findings: async (_ctx: unknown, args: unknown) => {
+        plugin.ran += 1;
+        plugin.active += 1;
+        plugin.maxActive = Math.max(plugin.maxActive, plugin.active);
+        try {
+          const during = plugin.during;
+          plugin.during = null;
+          if (during) await during();
+          await new Promise((r) => setTimeout(r, plugin.delayMs));
+          if (plugin.failNext) {
+            plugin.failNext = false;
+            throw new Error("the plugin's read failed");
+          }
+          const a = args as { facts?: unknown[]; pages: unknown[] };
+          if (!a.facts && plugin.factBatch) {
+            return { findings: [], factBatches: [plugin.factBatch], batchPages: "own" };
+          }
+          return { findings: [] };
+        } finally {
+          plugin.active -= 1;
         }
-        const a = args as { facts?: unknown[]; pages: unknown[] };
-        if (!a.facts && plugin.factBatch) {
-          return { findings: [], factBatches: [plugin.factBatch], batchPages: "own" };
-        }
-        return { findings: [] };
-      } finally {
-        plugin.active -= 1;
-      }
+      },
     },
-  },
-});
+  });
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -294,7 +300,7 @@ beforeAll(async () => {
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ID,
-    testPlugins: [{ definition: slowPlugin }],
+    testPlugins: [{ definition: slowPluginAt("0.1.0") }],
   });
   expect(report.failed).toEqual([]);
   templateId = (
@@ -376,18 +382,18 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
           { slug: SLUG, label, digest: pluginCallDigest(ARGS) },
           { helperId: null, attempt: 2 },
         );
-      expect((await ask("pages")).value).toEqual({ answer: a.value });
-      expect((await ask("facts batch 1")).value).toEqual({ answer: null });
+      expect((await ask("pages")).value).toEqual({ state: "answered", answer: a.value });
+      expect((await ask("facts batch 1")).value).toEqual({ state: "unknown" });
       expect(plugin.ran).toBe(1);
     } finally {
       await run.remove();
     }
   });
 
-  it("another instance's claim answers busy; a claim that ran out is taken over; a failed call leaves nothing", async () => {
+  it("another instance's running call is answered as such, without its arguments again; a claim that ran out is taken over; a failed call leaves nothing", async () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}claims`);
     try {
-      const callKey = pluginCallKey("facts batch 1", ARGS);
+      const callKey = pluginCallKey("facts batch 1", auditFindingsRelease(SLUG), ARGS);
       const claimed = await op<{ state: string }>("quality_audits.claim_plugin_call", {
         auditRunId: run.auditRunId,
         pluginSlug: SLUG,
@@ -396,9 +402,23 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
         leaseSeconds: 120,
       });
       expect(claimed.state).toBe("claimed");
-      const busy = await report(run.auditRunId, "facts batch 1").catch((e: unknown) => e);
-      expect(busy).toBeInstanceOf(ActionBusy);
-      expect((busy as ActionBusy).retryAfterSeconds).toBeLessThanOrEqual(30);
+      // F3: an answer that says where it runs (the job then waits on the
+      // record), not a 429 its reporter would re-send with the arguments.
+      const elsewhere = (await report(run.auditRunId, "facts batch 1")).value as {
+        runningElsewhere: { retryAfterSeconds: number };
+      };
+      expect(elsewhere.runningElsewhere.retryAfterSeconds).toBeGreaterThan(0);
+      expect(elsewhere.runningElsewhere.retryAfterSeconds).toBeLessThanOrEqual(30);
+      const recorded = qualityAuditJobKind.actions["plugin-findings-recorded"];
+      if (!recorded)
+        throw new Error("the quality audit answers no plugin-findings-recorded report");
+      const probe = await recorded.handle(
+        ADMIN(),
+        run.auditRunId,
+        { slug: SLUG, label: "facts batch 1", digest: pluginCallDigest(ARGS) },
+        { helperId: null, attempt: 2 },
+      );
+      expect(probe.value).toMatchObject({ state: "running" });
       expect(plugin.ran).toBe(0);
       // Its process died: the lease runs out, and the next report runs it.
       await withSql(async (tx) => {
@@ -411,7 +431,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
       // A call that fails is not recorded: asked again, it runs again.
       plugin.failNext = true;
       await expect(report(run.auditRunId, "facts batch 2")).rejects.toBeInstanceOf(ActionRefusal);
-      expect((await storedCalls(run.auditRunId)).map((c) => c.call_key.split("#")[0])).toEqual([
+      expect((await storedCalls(run.auditRunId)).map((c) => c.call_key.split("@")[0])).toEqual([
         "facts batch 1",
       ]);
       await report(run.auditRunId, "facts batch 2");
@@ -496,6 +516,118 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
       expect(await storedCalls(auditRunId)).toEqual([]);
     } finally {
       server.stop(true);
+    }
+  });
+});
+
+describe("a running call's claim and the plugin's release (#1839)", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** The admin's handles with some ops slowed and every op's start and end recorded. */
+  function observed(slow: Readonly<Record<string, number>>) {
+    const ran: { name: string; start: number; end: number }[] = [];
+    const proxied = new Proxy(adapter, {
+      get(target, prop) {
+        if (prop === "runOperation") {
+          return async (...a: Parameters<DatabaseAdapter["runOperation"]>) => {
+            const entry = { name: a[0].name, start: Date.now(), end: 0 };
+            ran.push(entry);
+            await sleep(slow[entry.name] ?? 0);
+            try {
+              return await target.runOperation(...a);
+            } finally {
+              entry.end = Date.now();
+            }
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { deps: { adapter: proxied, registry }, ran };
+  }
+  const leaseOf = async (auditRunId: string) =>
+    withSql(
+      async (tx) =>
+        (
+          (await tx`SELECT lease_until FROM quality_audit_plugin_calls
+                    WHERE audit_run_id = ${auditRunId}::uuid`) as unknown as {
+            lease_until: Date;
+          }[]
+        )[0]?.lease_until,
+    );
+
+  it("renews the claim until the answer is recorded, and skips a beat while a renewal runs (F1, F2)", async () => {
+    const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}renew`);
+    try {
+      // Renewals take 60 ms, a beat comes every 10 ms; the record takes 150 ms.
+      const { deps, ran } = observed({
+        "quality_audits.renew_plugin_call": 60,
+        "quality_audits.finish_plugin_call": 150,
+      });
+      let firstLease: Date | undefined;
+      let answeredAt = 0;
+      const answer = await pluginCallOnce(
+        deps,
+        {
+          auditRunId: run.auditRunId,
+          slug: SLUG,
+          label: "pages",
+          release: "r1",
+          args: { pages: [] },
+        },
+        async () => {
+          firstLease = await leaseOf(run.auditRunId);
+          await sleep(250);
+          answeredAt = Date.now();
+          return { findings: [] };
+        },
+        { renewMs: 10 },
+      );
+      expect(answer).toEqual({ findings: [] });
+      const renewals = ran.filter((r) => r.name === "quality_audits.renew_plugin_call");
+      const finish = ran.find((r) => r.name === "quality_audits.finish_plugin_call");
+      expect(renewals.length).toBeGreaterThanOrEqual(2);
+      // Never two renewals at once (F1).
+      for (const r of renewals) {
+        const overlapping = renewals.filter((o) => o !== r && o.start < r.end && r.start < o.end);
+        expect(overlapping).toEqual([]);
+      }
+      // Still renewed while the answer was being recorded (F2, the review fix).
+      expect(renewals.some((r) => r.start >= answeredAt && finish && r.start < finish.end)).toBe(
+        true,
+      );
+      // And the renewals moved the lease on.
+      expect((await storedCalls(run.auditRunId))[0]?.state).toBe("answered");
+      expect(firstLease).toBeDefined();
+    } finally {
+      await run.remove();
+    }
+  });
+
+  it("a release approved while the audit runs is asked again, not answered by the old release's record (F5)", async () => {
+    const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}release`);
+    try {
+      // The release identity of a shipped plugin carries its version.
+      expect(auditFindingsRelease(SLUG)).toStartWith("0.1.0+");
+      let ran = 0;
+      const ask = (release: string) =>
+        pluginCallOnce(
+          ADMIN(),
+          { auditRunId: run.auditRunId, slug: SLUG, label: "pages", release, args: { pages: [] } },
+          async () => {
+            ran += 1;
+            return { findings: [], factBatches: [[`batch of ${release}`]] };
+          },
+        );
+      expect(await ask("0.1.0+a")).toEqual({ findings: [], factBatches: [["batch of 0.1.0+a"]] });
+      await ask("0.1.0+a");
+      expect(ran).toBe(1);
+      // The next release's first call plans its own batches.
+      expect(await ask("0.2.0+b")).toEqual({ findings: [], factBatches: [["batch of 0.2.0+b"]] });
+      expect(ran).toBe(2);
+      expect(await storedCalls(run.auditRunId)).toHaveLength(2);
+    } finally {
+      await run.remove();
     }
   });
 });

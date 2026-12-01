@@ -28,7 +28,7 @@ On another version than the admin that started it (an upgrade moved the admin fi
 
 A job also gives its attempt back (`deferAttempt`) when the admin could not answer one of its reports in time: the reporter's retries ran out on a 429, a 5xx or an unreachable admin, or a findings check stopped waiting for a read that was still running (`faultWatchingReporter` sees both, also when a check swallowed the error, and the audit lets every read end before it decides). Nothing the delay spoiled is recorded; after the last attempt the work fails with the reason.
 
-Two answers of an action tell the job about work the admin already has (#1839): `ActionBusy` is a `429` with `Retry-After` (another admin instance does what the report asks right now; the job sends it again within its retry budget), and `ActionStop` finishes the job's row and answers `409` (the work ended under the job, an audit a newer Stage superseded; the job stops at that report instead of doing more nobody reads).
+An action that finds the work ended under the job (an audit a newer Stage superseded) throws `ActionStop` (#1839): the admin finishes the job's row and answers `409`, so the job stops at that report instead of doing more nobody reads.
 
 ### Helpers: more tasks for one attempt
 
@@ -80,8 +80,8 @@ The audit itself is the same code as before (`quality/audit-run.ts`), now fed by
 |---|---|
 | `start` | `quality_audits.claim`: the run to audit (its pages, the staged slot), or "stop" when a newer Stage superseded it |
 | `source` | one read of a findings check: modules, layouts, the page index, redirects, the site's URLs, link issues |
-| `plugin-findings` | one call of an active plugin's `auditFindingsOperation` (the batching runs in the job, `collectPluginFindings`, up to 4 batch calls at once; on a batch call with only its own pages the admin adds the audit run as `auditRunId`, #1721). Each call of an audit runs at most once at a time and its answer is recorded for the audit's later reports (`quality/plugin-call-ledger.ts`, #1839) |
-| `plugin-findings-recorded` | the answer an earlier attempt left for one plugin call (by its label and the digest of its arguments), so a later attempt does not upload a batch's facts again for an answer the admin has (#1839) |
+| `plugin-findings` | one call of an active plugin's `auditFindingsOperation` (the batching runs in the job, `collectPluginFindings`, up to 4 batch calls at once; on a batch call with only its own pages the admin adds the audit run as `auditRunId`, #1721). Each call of an audit runs at most once at a time and its answer is recorded for the audit's later reports (`quality/plugin-call-ledger.ts`, #1839); a call another admin instance runs is answered `runningElsewhere` with the seconds to wait |
+| `plugin-findings-recorded` | what the admin knows of one plugin call (by its label and the digest of its arguments): its recorded answer, `running` with the seconds to wait, or `unknown`. A later attempt asks this first, and a job waits on it while the call runs elsewhere, so a batch's facts are not uploaded again (#1839) |
 | `result` | `quality_audits.record_result` |
 
 ## The site import's crawl as a reporting job (#1360)

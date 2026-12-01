@@ -61,21 +61,6 @@ export class ActionRefusal extends Error {
 }
 
 /**
- * #1839 — the admin is doing what the report asks already, elsewhere (the
- * same plugin call on another admin instance): the job gets a 429 and
- * sends the report again after `retryAfterSeconds`, within its retry budget.
- */
-export class ActionBusy extends Error {
-  constructor(
-    message: string,
-    readonly retryAfterSeconds: number,
-  ) {
-    super(message);
-    this.name = "ActionBusy";
-  }
-}
-
-/**
  * #1839 — the work the report belongs to has ended (a newer Stage
  * superseded the audit): the admin finishes the job's row and answers 409,
  * so the job stops at this report instead of doing more work nobody reads.

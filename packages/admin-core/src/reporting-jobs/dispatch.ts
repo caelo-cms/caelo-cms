@@ -25,7 +25,6 @@
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import { describeError } from "../ai/tools/_describe-error.js";
 import {
-  ActionBusy,
   ActionRefusal,
   ActionStop,
   type AdminJobDeps,
@@ -203,22 +202,9 @@ export async function handleJobReport(
   return admission.admitted.run(signal);
 }
 
-/**
- * The answer to an action that threw: a refusal is a 422, the admin busy
- * with the same work elsewhere a 429 (#1839), anything else a 500.
- */
+/** The answer to an action that threw: a refusal is a 422, anything else a 500. */
 function failure(def: ReportingJobKindDef, envelope: ReportEnvelope, e: unknown): ReportResponse {
   if (e instanceof ActionRefusal) return refused(422, "refused", e.message.slice(0, 2000));
-  if (e instanceof ActionBusy) {
-    return {
-      status: 429,
-      answer: {
-        ok: false,
-        error: { code: "busy", message: e.message.slice(0, 2000) },
-        retryAfterSeconds: e.retryAfterSeconds,
-      },
-    };
-  }
   const message = e instanceof Error ? e.message : String(e);
   console.error(`[reporting-jobs] ${def.kind} ${envelope.subjectId} ${envelope.action}:`, message);
   return refused(500, "failed", message.slice(0, 2000));
