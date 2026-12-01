@@ -429,8 +429,10 @@ export interface PluginSchemaProvisionOutcome {
  */
 function countedReservation<T extends object>(reserved: T, endHold: () => void): T {
   return new Proxy(reserved, {
-    get(target, property, receiver) {
-      const value = Reflect.get(target, property, receiver);
+    get(target, property) {
+      // Read on the connection itself, never on the proxy: an accessor of
+      // the driver's object must see its own state.
+      const value = Reflect.get(target, property, target);
       if (typeof value !== "function") return value;
       if (property !== "release" && property !== "close") return value.bind(target);
       return (...args: unknown[]) => {

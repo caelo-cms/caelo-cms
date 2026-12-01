@@ -148,7 +148,7 @@ Self-hosted needs no such step: its `upgrade` rewrites the Compose file, pool en
 
 ## A pool is always at its cap
 
-Measured on Bun 1.4.4 (the adapter's minimum): a pool does not grow with its load. Every transaction the adapter opens reserves a connection, and `reserve()` hands out the next connection of the pool in turn, opening a new one each time until the pool is at its cap. Twelve transactions one after the other on a pool of 4 open four connections; plain statements outside a transaction would reuse one.
+Measured on Bun 1.4.4 (the adapter's minimum): a pool does not grow with its load. Every transaction the adapter opens reserves a connection, and `reserve()` hands out the next connection of the pool in turn, opening a new one each time until the pool is at its cap. Twelve transactions one after the other on a pool of 4 open four connections; plain statements outside a transaction would reuse one. `pool-guard.integration.test.ts` pins this and the cap of 1,024 prepared statements, so a Bun release that changes either fails a test instead of silently changing what the budget stands on.
 
 Three consequences:
 

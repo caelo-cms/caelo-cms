@@ -478,6 +478,29 @@ describe("#1772 — a pool is at its cap whenever it is used", () => {
       await pooled.close();
     }
   });
+
+  it("the driver keeps at most 1,024 prepared statements on a connection", async () => {
+    // What a pooled connection can hold has a ceiling because of this cap:
+    // each prepared statement stays in the backend until the connection
+    // closes (about 21 kB for the admin's statements, measured), and
+    // BACKEND_MEMORY_MB.adminPool counts a connection well below the 56 MB
+    // a full cache brings it to. If this fails, Bun changed its cap:
+    // measure again (docs/dev/connection-budget.md, "What a connection
+    // holds").
+    const one = new SQL(ADMIN_URL, { max: 1 });
+    try {
+      for (let i = 0; i < 1_100; i++) {
+        // Distinct text, one parameter: the driver prepares each by name.
+        await one.unsafe(`SELECT $1::int AS n, ${i} AS statement`, [i]);
+      }
+      const [row] = (await one.unsafe(
+        "SELECT count(*)::int AS prepared FROM pg_prepared_statements",
+      )) as { prepared: number }[];
+      expect(row?.prepared).toBe(1_024);
+    } finally {
+      await one.end();
+    }
+  }, 60_000);
 });
 
 describe("pool acquire deadline", () => {
@@ -510,6 +533,12 @@ describe("pool acquire deadline", () => {
       }
       expect(waited).toBeLessThan(3_000);
       expect(small.poolPressure("admin").inUse).toBe(2);
+      // A counted reservation is still the connection: it runs statements.
+      const first = held[0] as SQL;
+      const [row] = (await first.unsafe("SELECT 1 AS n")) as { n: number }[];
+      expect(row?.n).toBe(1);
+      const [tagged] = (await first`SELECT 2 AS n`) as { n: number }[];
+      expect(tagged?.n).toBe(2);
       for (const c of held) c.release();
       expect(small.poolPressure("admin").inUse).toBe(0);
       // The timed-out waiter took no connection with it.
