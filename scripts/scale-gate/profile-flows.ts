@@ -430,11 +430,18 @@ async function main(): Promise<void> {
     return `${ran.length} tasks${failed.length ? `, not ok: ${failed.map((f) => `${f.key} ${f.outcome}`).join(", ")}` : ""}`;
   };
   await flow("scheduler tick", tick);
-  // Right after a tick: only the tasks that run on every tick are due. An
-  // unmeasured tick goes first, because the measured one above takes
-  // longer on a larger site (the plugins' backfills), and what comes due
-  // meanwhile would count as growth with the site.
-  await tick();
+  // Right after a tick: only the tasks that run on every tick are due.
+  // Unmeasured ticks go first, until two in a row ran the same number of
+  // tasks: the measured tick above takes longer on a larger site and on a
+  // slower machine (the plugins' backfills, tasks the tick's time budget
+  // put off), and what is left over or comes due meanwhile would count as
+  // growth with the site.
+  let settled = await tick();
+  for (let i = 0; i < 20; i += 1) {
+    const next = await tick();
+    if (next === settled) break;
+    settled = next;
+  }
   await flow("scheduler tick with nothing due", tick);
   const stage = async (): Promise<string> => {
     const answer = await tool("stage_changes", {});

@@ -241,7 +241,7 @@ Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_worke
 PR CI job `flow-budget` ("Database work per flow"). It builds the admin, seeds the site above at 362 and at 3,620 pages (`--history searchviu --history-factor 1`), runs `profile-flows.ts` against each, and compares the two profiles with the recorded budgets (`scripts/scale-gate/flow-budget.ts`, `scripts/scale-gate/flow-budgets.json`). It fails when
 
 1. a flow sends more statements or touches more buffers at 362 pages than its budget, beyond the flow's recorded noise (buffers get twice the noise and two per statement);
-2. a flow that must not follow the site (`growth: "flat"`: an editor's page load, a preview, an agent's reads and writes, the idle tick, a Stage that changed one page) costs more at 3,620 pages than at 362; or a flow that rebuilds pages (`growth: "pages"`: the first Stage, a Stage after a shared module changed) adds more statements or buffers per added page than its budget;
+2. a flow that must not follow the site (`growth: "flat"`: an editor's page load, a preview, an agent's reads and writes, the idle tick, an undo) costs more at 3,620 pages than at 362; or a flow that rebuilds pages (`growth: "pages"`: the first Stage, a Stage after a shared module changed, the first tick's backfills) costs more at 3,620 pages than at 362 plus its recorded growth per added page;
 3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) adds more per page than recorded or is flat now, or a flow is well below its budget: both must be recorded, so the list and the budgets only shrink.
 
 **Determinism.** Each flow runs alone. Before and after it the profiler waits until the admin has sent no statement for three seconds, so the plugins' change consumers a write wakes are counted in that write's flow and nowhere else; changes a later Stage ships are written outside the measured flow. The scheduler clock is off and the tick is a flow of its own; the idle tick is measured right after an unmeasured one, so the same tasks are due at every size. Both sizes hold the same pending changes (`--pending-pages 362`): the larger site has ten times the pages and the closed history, not ten times the open work, which is the editor's and not the site's. Statement counts of the read flows repeat exactly; write flows vary by a few percent with the number of drain rounds, which is each flow's `noise`.
@@ -251,6 +251,8 @@ PR CI job `flow-budget` ("Database work per flow"). It builds the admin, seeds t
 ```sh
 bun scripts/scale-gate/flow-budget.ts --small flows-362.json --large flows-3620.json --pages 362,3620 --record
 ```
+
+The job configures no store for plugin collections, so a Stage in it builds no search index (the plugin's step fails loudly in the admin's log and the Stage goes on); what the budget holds is the Stage without that work, at both sizes alike.
 
 The job uploads both profiles as an artifact (`flow-budget-<run>`); each holds, per flow, the breakdown of its statements (transactions, per-transaction settings, access checks, audit, journal checks, repeats of a statement text, distinct texts, and the statements nested in triggers and functions), the thirty statement texts sent most often and the eight with the most buffers. That is where to look when a flow is over budget.
 

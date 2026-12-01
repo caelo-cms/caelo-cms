@@ -26,7 +26,7 @@ const budgets: FlowBudgets = {
       noise: 0.05,
       notFlat: "FIXME(#1853) the unbounded instance list",
       // (720 - 700) / 900 pages and (36,000 - 4,000) / 900 pages, rounded up.
-      perPage: { statements: 0.03, buffers: 36 },
+      perPage: { statements: 0.03, buffers: 35.6 },
     },
   },
 };
@@ -74,7 +74,7 @@ describe("flow budget (#1853)", () => {
       ...large,
       stage: { statements: 11_000, buffers: 120_000 },
     }).failures;
-    expect(f).toEqual(["stage: 10.00 statements per added page, budget 2"]);
+    expect(f).toEqual(["stage: 11000 statements at 1000 pages, budget 2000 + 2 per added page"]);
   });
 
   it("only shrinks: a notFlat flow that is flat now, and a flow well below its budget, must be recorded", () => {
@@ -96,7 +96,9 @@ describe("flow budget (#1853)", () => {
       ...large,
       "agent reads": { statements: 720, buffers: 90_000 },
     }).failures;
-    expect(f).toEqual(["agent reads: 95.6 buffers per added page, budget 36"]);
+    expect(f).toEqual([
+      "agent reads: 90000 buffers at 1000 pages, budget 4000 + 35.6 per added page",
+    ]);
     const { perPage: _none, ...unrecorded } = budgets.flows["agent reads"] ?? budgets.flows.stage;
     expect(
       checkFlowBudgets(
@@ -135,7 +137,7 @@ describe("flow budget (#1853)", () => {
       noise: 0.05,
     });
     expect(recorded.flows["agent reads"]?.notFlat).toContain("FIXME(#1853)");
-    expect(recorded.flows["agent reads"]?.perPage).toEqual({ statements: 0.03, buffers: 36 });
+    expect(recorded.flows["agent reads"]?.perPage).toEqual({ statements: 0.03, buffers: 35.6 });
     expect(recordFlowBudgets(null, [100, 1000], small, large).flows["editor load"]).toEqual({
       statements: 300,
       buffers: 2000,

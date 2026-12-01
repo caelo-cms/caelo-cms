@@ -481,24 +481,37 @@ jobs:
             SCALE_GATE_PAGES=$pages bun scripts/scale-gate/fixture.ts \
               --out flow-budget/fixture-$pages.json --history searchviu --history-factor 1 \
               --pending-pages 362
-            (cd apps/admin && PORT=4391 NODE_ENV=development \
-              CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
-              CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
-              CAELO_SEARCH_NOTIFY=off \
-              bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
-              echo $! > "$GITHUB_WORKSPACE/flow-budget/admin.pid")
+            # The admin in the background, with its own PID on file: a
+            # simple command, so `$!` is the server and not a shell around
+            # it (a killed shell would leave the server running, and the
+            # next size would be measured against the first size's admin).
+            (
+              cd apps/admin
+              PORT=4391 NODE_ENV=development \
+                CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+                CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
+                CAELO_SEARCH_NOTIFY=off \
+                bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
+              echo $! > "$GITHUB_WORKSPACE/flow-budget/admin.pid"
+            )
             for i in $(seq 1 120); do
               curl -sf -o /dev/null "$ORIGIN/login" && break
               sleep 1
             done
             curl -sf -o /dev/null "$ORIGIN/login"
+            # The process that answers is the one just started.
+            kill -0 "$(cat flow-budget/admin.pid)"
             bun scripts/scale-gate/profile-flows.ts --fixture flow-budget/fixture-$pages.json \
               --base-url "$ORIGIN" --out flow-budget/flows-$pages.json
             kill "$(cat flow-budget/admin.pid)"
-            for i in $(seq 1 30); do
-              curl -sf -o /dev/null "$ORIGIN/login" || break
+            for i in $(seq 1 60); do
+              kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null || break
               sleep 1
             done
+            if kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null; then
+              echo "::error::the admin did not stop within 60 s of SIGTERM"
+              exit 1
+            fi
           done
 
       - name: Hold every flow to its budget

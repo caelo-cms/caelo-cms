@@ -146,17 +146,19 @@ export function checkFlowBudgets(
       );
     }
     // 2. Growth with the site.
+    // The larger site may cost what the small one does plus the recorded
+    // growth per added page, with the flow's noise on the whole.
     const holdPerPage = (per: NonNullable<FlowBudget["perPage"]>) => {
-      const statementsPerPage = (l.statements - s.statements) / added;
-      const buffersPerPage = (l.buffers - s.buffers) / added;
-      if (over(statementsPerPage, per.statements, budget.noise)) {
+      const statements = s.statements + per.statements * added;
+      const buffers = s.buffers + per.buffers * added;
+      if (over(l.statements, statements, budget.noise)) {
         failures.push(
-          `${name}: ${statementsPerPage.toFixed(2)} statements per added page, budget ${per.statements}`,
+          `${name}: ${l.statements} statements at ${pagesLarge} pages, budget ${s.statements} + ${per.statements} per added page`,
         );
       }
-      if (over(buffersPerPage, per.buffers, bufferNoise)) {
+      if (over(l.buffers, buffers, bufferNoise, slack)) {
         failures.push(
-          `${name}: ${buffersPerPage.toFixed(1)} buffers per added page, budget ${per.buffers}`,
+          `${name}: ${l.buffers} buffers at ${pagesLarge} pages, budget ${s.buffers} + ${per.buffers} per added page`,
         );
       }
     };
@@ -215,7 +217,7 @@ export function recordFlowBudgets(
         ? {
             statements:
               Math.ceil(((l.statements - s.statements) / (pages[1] - pages[0])) * 100) / 100,
-            buffers: Math.ceil((l.buffers - s.buffers) / (pages[1] - pages[0])),
+            buffers: Math.ceil(((l.buffers - s.buffers) / (pages[1] - pages[0])) * 10) / 10,
           }
         : undefined;
     flows[name] = {
@@ -254,7 +256,12 @@ async function main(): Promise<void> {
         : previous?.pages;
     if (!pages) throw new Error("--record needs --pages <small>,<large> the first time");
     const recorded = recordFlowBudgets(previous, pages, small, large);
-    await Bun.write(budgetsPath, `${JSON.stringify(recorded, null, 2)}\n`);
+    // The page pair on one line, as the formatter keeps it.
+    const json = JSON.stringify(recorded, null, 2).replace(
+      /"pages": \[\s+(\d+),\s+(\d+)\s+\]/,
+      '"pages": [$1, $2]',
+    );
+    await Bun.write(budgetsPath, `${json}\n`);
     console.log(
       `[flow-budget] recorded ${Object.keys(recorded.flows).length} flows in ${budgetsPath}`,
     );
