@@ -52,7 +52,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { getPluginTool } from "../ai/tools/operator-dashboard-tools.js";
-import { commitContentFeedRun } from "../ops/content_feed.js";
+import { commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
 

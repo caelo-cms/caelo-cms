@@ -28,7 +28,7 @@ import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/q
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { commitContentFeedRun, discardContentFeedRun } from "../ops/content_feed.js";
+import { commitContentFeedRun, discardContentFeedRun } from "../ops/content_feed_commit.js";
 import { jsonbParam } from "../sql-helpers.js";
 import { collectionIndexProgressOp, collectionIndexResetProgressOp } from "./progress.js";
 

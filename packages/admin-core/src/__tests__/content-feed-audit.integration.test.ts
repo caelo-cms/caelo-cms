@@ -49,7 +49,7 @@ import {
 } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { commitContentFeedRun } from "../ops/content_feed.js";
+import { commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import {
   createFeedAuditCheck,

@@ -83,8 +83,8 @@ export function judgeDraft(args: ContentFeedDraftArgs): ContentFeedAnswer {
     const wantedKeys = new Set(wanted.map(hostKey));
     for (const r of stored) {
       affected.add(r.module_id);
-      if (!wantedKeys.has(hostKey(r)))
-        hostDeletes.push({ instance_id: r.instance_id, key: r.key, host: r.host });
+      // A row it was given names itself by id: Caelo deletes it without a read.
+      if (!wantedKeys.has(hostKey(r))) hostDeletes.push({ id: String(r.id) });
     }
     for (const r of wanted) {
       const was = storedBy.get(hostKey(r));
@@ -108,7 +108,7 @@ export function judgeDraft(args: ContentFeedDraftArgs): ContentFeedAnswer {
     const guards = asGuards(item.ownRows.module_guards);
     const [guard] = guards;
     if (!item.content) {
-      if (guards.length > 0) guardDeletes.push({ module_id: item.id });
+      for (const g of guards) guardDeletes.push({ id: g.id });
       return;
     }
     const source = moduleSourceHosts(item.content);
@@ -130,7 +130,7 @@ export function judgeDraft(args: ContentFeedDraftArgs): ContentFeedAnswer {
       guard,
     });
     if (verdict === null) {
-      if (guards.length > 0) guardDeletes.push({ module_id: item.id });
+      for (const g of guards) guardDeletes.push({ id: g.id });
       return;
     }
     // Unchanged, and one row: nothing to write. Two rows fold into one.

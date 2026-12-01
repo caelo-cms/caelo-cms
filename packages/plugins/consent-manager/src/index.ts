@@ -534,7 +534,7 @@ export default definePlugin<PluginContextTier1>({
 
   /**
    * Which modules core must withhold (#450). A module whose third-party
-   * host has no verdict yet is withheld too — see `scan_modules`.
+   * host has no verdict yet is withheld too — see feed.ts and `consent_deferrals`.
    */
   deferralsOperation: "consent_deferrals",
   /** What a verdict names (#1729): reviewed markup, filled with escaped text. */
@@ -808,7 +808,7 @@ export default definePlugin<PluginContextTier1>({
      * exists to hold back. But the visitor cannot answer that question,
      * so a pending module is omitted from the built page altogether; the
      * editor preview shows a notice in its place, and the Stage audit
-     * blocks Publish live until it is resolved (`audit_findings`).
+     * blocks Publish live until it is resolved (`site_audit`).
      */
     consent_deferrals: async (_ctx, args) => {
       // The chunk's verdicts, settings and categories come with the call

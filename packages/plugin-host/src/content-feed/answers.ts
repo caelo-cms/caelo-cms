@@ -90,7 +90,13 @@ export async function storeAnswer(
   for (const [table, write] of rows) {
     const q = query as HostAdminQuery;
     const deletes = write.delete ?? [];
-    if (deletes.length > 0) {
+    const byId = deletes.length > 0 && deletes.every((k) => Object.keys(k).join() === "id");
+    if (byId) {
+      // Rows the handler was given name themselves by id: no read.
+      const ids = [...new Set(deletes.map((k) => String(k.id)))];
+      for (let i = 0; i < ids.length; i += BULK_WRITE_MAX)
+        await q.deleteMany(table, ids.slice(i, i + BULK_WRITE_MAX));
+    } else if (deletes.length > 0) {
       // A key names its rows: read them by the key's first column, once.
       const columns = Object.keys(deletes[0] ?? {});
       const first = columns[0];

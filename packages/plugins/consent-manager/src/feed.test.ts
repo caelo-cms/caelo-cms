@@ -98,7 +98,7 @@ describe("the consent-manager's draft feed (#1843)", () => {
         },
       },
     ]);
-    expect(answer.rows?.module_guards?.delete).toEqual([{ module_id: M2 }]);
+    expect(answer.rows?.module_guards?.delete).toEqual([{ id: "g2" }]);
     expect(answer.needs).toBeUndefined();
   });
 
@@ -174,14 +174,12 @@ describe("the consent-manager's draft feed (#1843)", () => {
         ],
         sharedContent: [
           inst(I1, { moduleId: M1, values: { video_url: "https://www.youtube.com/embed/y" } }, [
-            { module_id: M1, instance_id: I1, key: "video_url", host: "old.example" },
+            { id: "v1", module_id: M1, instance_id: I1, key: "video_url", host: "old.example" },
           ]),
         ],
       }),
     );
-    expect(answer.rows?.value_hosts?.delete).toEqual([
-      { instance_id: I1, key: "video_url", host: "old.example" },
-    ]);
+    expect(answer.rows?.value_hosts?.delete).toEqual([{ id: "v1" }]);
     expect(answer.rows?.module_guards?.upsert?.[0]?.values).toMatchObject({
       status: "gated",
       detected_hosts: ["www.youtube.com"],
@@ -207,14 +205,14 @@ describe("the consent-manager's draft feed (#1843)", () => {
           }),
         ],
         sharedContent: [
-          inst(I1, null, [{ module_id: M1, instance_id: I1, key: "src", host: "cdn.example" }]),
+          inst(I1, null, [
+            { id: "v2", module_id: M1, instance_id: I1, key: "src", host: "cdn.example" },
+          ]),
         ],
       }),
     );
-    expect(answer.rows?.value_hosts?.delete).toEqual([
-      { instance_id: I1, key: "src", host: "cdn.example" },
-    ]);
-    expect(answer.rows?.module_guards?.delete).toEqual([{ module_id: M2 }]);
+    expect(answer.rows?.value_hosts?.delete).toEqual([{ id: "v2" }]);
+    expect(answer.rows?.module_guards?.delete).toEqual([{ id: "g" }]);
     // The deleted instance's module is judged again without its hosts.
     expect(answer.needs).toEqual({ modules: [M1] });
   });

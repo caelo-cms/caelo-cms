@@ -48,9 +48,9 @@ On 2026-12-01 a full Stage audit on a 331-page site in two languages gave up thr
 | Field | Values | Meaning |
 |---|---|---|
 | `name` | `[a-z][a-z0-9_]{0,39}`, unique | The subscription a call is for (`args.subscription`). |
-| `feed` | `stage` | What the items are read from. `stage`: the staged build, exactly as Publish live ships it. Wave 3 adds `draft`: the shared draft, from the change journal. |
-| `items` | `pages` | What one item is. Waves 3 and 4 add `modules`, `sharedContent` and `lists`. One subscription per `feed` and `items`. |
-| `details` | `output`, `settings`, `audit` | What each item carries. `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). `audit`: the facts the Stage audit reads from the page's HTML (`PluginAuditPageFacts`: head signals, headings, images, JSON-LD, social meta, alternates and the sitemap's, links, texts; docs/quality-checks.md "Page facts"). Wave 4 adds `languages` (the page's other language versions). |
+| `feed` | `stage`, `draft` | What the items are read from. `stage`: the staged build, exactly as Publish live ships it. `draft`: the content as editors and the AI change it, on each change's branch, from the change journal ("The draft feed" below). |
+| `items` | `pages`; `modules`, `sharedContent`, `lists`, `pages` | What one item is. The stage feed has pages; the draft feed has modules, shared content (content instances), lists and pages. One subscription per `feed` and `items`. |
+| `details` | `output`, `settings`, `audit` (stage only) | What each item carries (a draft item always carries its content, so a draft subscription declares no details). `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). `audit`: the facts the Stage audit reads from the page's HTML (`PluginAuditPageFacts`: head signals, headings, images, JSON-LD, social meta, alternates and the sitemap's, links, texts; docs/quality-checks.md "Page facts"). Wave 4 adds `languages` (the page's other language versions). |
 | `ownRows` | up to 4 `{ table, key }` | The plugin's own rows that belong with each item: every row of the `adminSchema` table whose `key` column holds the item's id. One read per table per chunk; `key` must lead a declared index. |
 | `placementSteps` | thresholds, `halfFrom` | A module whose placement count crosses a step makes every page it is on come again. |
 
@@ -116,6 +116,38 @@ It runs on the scheduler tick (`core:content-feed`, every tick, a slice of 90 se
 
 A pass waits while no Stage has filled the page store. Its collection writes go to the next Stage's index. `content_feed.status` reports each plugin's state: caught up, catching up (pages done of total), waiting for a Stage, or failed with the error.
 
+### The draft feed
+
+A subscription with `feed: "draft"` hands the plugin modules, shared content, lists or pages as editors and the AI change them, each with its content as the change's branch shows it and the plugin's own rows for it (`ownRows`, keyed to the item's id). It needs the `change_journal` and `cms_admin` grants beside `page_output`: it delivers what a change consumer of those kinds would read, and a runtime-installed plugin's receipt must name the read of each kind (`modules.list`, `content_instances.list`, `lists.list`, `pages.list`).
+
+It is built on the entity change journal, with no outbox of its own (docs/dev/state-and-changes.md): every subscriber is a journal consumer (`feed:<plugin id>`) with its own cursor and claim, drained by the change-consumer drain on every journal wake-up, request start and scheduler tick (`packages/plugin-host/src/content-feed/draft.ts`). A drain round polls every subscriber's next batch, then per branch:
+
+1. reads the changed items **once for every subscriber** (one read per kind and 1,000 ids, after the polls, so the content is at least as new as every change it answers; every list in one read);
+2. reads each plugin's own rows for its items, one read per `ownRows` table;
+3. calls the handler once per batch with every subscribed kind (`ContentFeedDraftArgs`: `feed: "draft"`, `branchId`, `modules`, `sharedContent`, `lists`, `pages`, each item `{ id, content, ownRows }`; `content` is null when the item is gone on that branch), at most `FEED_DRAFT_CALL_ITEMS` (500) items and 768 KB a call;
+4. stores the answer's `rows` on the change's branch (a chat's rows publish with it), then calls once more with `more` for the plugins that named `needs` (`modules`, `sharedContent`, `lists`, `pages` ids, or own rows by value), read together after the first answers were stored;
+5. commits each plugin's cursor. A plugin whose handler failed keeps its batch (at least once) and waits out its backoff; the others commit.
+
+A draft answer carries rows only. Findings (the Stage audit reads the stage feed's), collection entries (an index is a Stage's) and a pass request are refused with the next step, and the batch comes again. A delete key `{ id }` names a row the handler was given: it is deleted without a read.
+
+**The full pass over the draft** ("every draft item again") is the consumer's resumable rebuild: on first sight (activation), when the plugin's digest moved (a new version, new settings), when it asked (`ctx.feed.requestFullPass()`), or when its cursor fell behind the journal's horizon. It walks main's items in kind and id order, 200 per chunk, its cursor on the consumer and its progress in `plugin_draft_feed_states` (migration 0972), at most 10 chunks per drain, so it resumes after an interruption. Changes made while it runs come after it (the rebuild moved the cursor first). At its end, own rows keyed to an item that no longer exists on main are deleted, then the handler gets its final call (`final: true`).
+
+### Own rows with a render chunk
+
+A render point asks a plugin about a chunk of items: a deferrals call about the modules of a render, a list-sources call about pages. A plugin declares `renderOwnRows` per point and gets its rows with each chunk instead of reading them in its render hook:
+
+```ts
+renderOwnRows: {
+  deferrals: { byItem: [{ table: "module_guards", key: "module_id" }], tables: ["settings", "categories"] },
+  listSources: {
+    tables: ["categories", "settings", "tags"],
+    distinct: [{ table: "module_guards", column: "category_key", where: { status: "gated" } }],
+  },
+},
+```
+
+Caelo reads them once per chunk, as the plugin, on the render's branch (`packages/plugin-host/src/render-own-rows.ts`): `byItem` the rows keyed to the chunk's ids (one read per table), `tables` whole (host-paged), `distinct` the values of a column (one read each). The call carries `args.ownRows` (per table) and `args.distinct` (per `<table>.<column>`, `renderDistinctKey`). Whole tables and distinct values take at most 256 KB a call (`RENDER_OWN_ROWS_BYTES`); past that the render fails with the next step (key the rows to the chunk's items). It needs the `cms_admin_schema` grant.
+
 ### Cost
 
 Per chunk, the core reads (the staged page store, the delivery state, the run's inputs once per run) do not grow with the number of subscribed plugins; each plugin adds one read per own-row table and one for its settings, whatever the number of its pages, batches or retries. `content-feed.integration.test.ts` measures it.
@@ -140,13 +172,18 @@ Page checks in the Stage audit come only from the feed's findings; checks across
 
 A pass that failed, or one that waits for a Stage to fill the store, does not hold the audit: the audit runs, and the plugin's check fails with the reason and the next step (fix the plugin and run the check again; Stage again for a plugin activated after the Stage). A pass that starts while the audit runs (its plugin's settings changed meanwhile) fails the plugin's check the same way: its findings are not complete.
 
-**A search index the Stage lacks.** A plugin that is catching up receives none of a Stage's pages, so that Stage's collections of the plugin lack them: the Stage records the plugin as failed for its collections (`feedStageFinish`), their releases fail with the reason, and Publish live refuses that Stage. Its full pass catches up from the store this Stage filled, its collection writes go to the next Stage's index, and the next Stage is complete. Together with the audit's wait, Publish live never ships a Stage whose audit lacks a catching-up plugin's findings, or whose search index lacks its entries.
+**The search index waits too (wave 3).** A plugin that is catching up receives none of a Stage's pages, so the Stage's index of it waits for its full pass: its releases are recorded `waiting` (`collection_releases.state`, migration 0972), and while a run has one its index job does not start. Publish live refuses the Stage with `site-search's pages index waits for site-search is re-checking 331 pages for its new settings, 120 done: it is built when that is done, then Publish live opens`; `get_stage_status` says the same (`waitsFor`). The pass's end plans the waiting releases with its collection writes (`releaseWaitingCollections`, inside `content_feed.pass_step`), and the tick's content-feed task starts the run's index job: no second Stage is needed. A newer Stage that finishes meanwhile supersedes an older one that waits: the older one's waiting and pending releases fail with `superseded: a newer Stage (run …) finished while this one waited`, and only the newest Stage's index takes the pass's writes. A plugin whose pass ended during the build (it was not caught up when the build began, and is now) gets a pass of what the Stage changed meanwhile (reason `stage`, in the sweep phase) when anything is owed; otherwise its releases are planned at once. Together with the audit's wait, Publish live never ships a Stage whose audit lacks a catching-up plugin's findings, or whose search index lacks its entries.
+
+**A Stage counts only what it committed (wave 3).** A Stage writes facts into the staged page store while it builds, so a newer Stage that fails could change what an older Stage's audit reads. Everything a Stage writes that an audit reads now counts only at its commit: its findings are pending (`plugin_feed_findings_pending`; an empty list means the page has none now), the pages it no longer builds and its counts are applied at the commit (`stage_page_store_pending`), and each page records the source hash the last committed Stage built (`stage_page_facts.committed_hash`), which the audit's coverage check compares deliveries with. A failed Stage drops all of it (`content_feed.discard_run`).
 
 **Cost.** Per chunk the findings add one statement pair for every plugin together. Per audit and plugin one read of its findings and one comparison of its deliveries with the store (`readScope: "site"`, once per audit), and one whole-site call. Before, a plugin's page checks were a call per batch of at most 200 pages, each reading what its pages needed, again on every attempt.
 
+### consent-manager on the feed (wave 3)
+
+Its embed verdicts and value hosts come from the draft feed (`feed.ts`, a pure function of the call: a changed instance's hosts replace its stored ones, and its module, when it did not change itself, comes in the `more` call with its rows read after they were stored). Its render hooks read nothing (`renderOwnRows`). Its audit is one `siteAuditOperation`: the verdicts still pending (one read) and their modules. There are no page findings: a module nobody ruled on is left out of the built page, so the page carries nothing a finding could point at, and one decision resolves it everywhere. Measured at searchVIU's shape (331 pages, 65 modules, an instance per placement; `consent-feed-measure.integration.test.ts`, the same file on main before the move), its storage operations: catch-up after activation 57 → 21, one change batch 8 → 8 (reads 5 → 5, bounded whatever the site's size), one editor preview 19 → 12, one Stage 27 → 16, the audit call 2 → 1 (and one read of the pending modules instead of every module).
+
 ### Later waves (#1843)
 
-- **Wave 3, the draft feed.** `feed: "draft"` reads the entity change journal (no new outbox) and hands each change with its content and the plugin's rows; answers land on the change's branch. Render points get the plugin's own rows with each chunk. Entry points: the `feed` enum, `readOwnRows` (`content-feed/reader.ts`). consent-manager moves its audit checks onto the feed: page findings in its answers, checks across pages as its `siteAuditOperation`.
 - **Wave 4, international-site.** `details: ["languages"]`, the glossary as a run input, and its set questions through `needs`; its page checks as feed findings (they need `audit`, whose facts carry the sitemap's alternates), its checks across pages as its `siteAuditOperation`.
 - **Wave 5, measurement before activation.** Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site. The older `auditFindingsOperation` (`factBatches`, `batchPages`) goes once forms, consent-manager and international-site have moved.
 

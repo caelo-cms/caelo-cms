@@ -87,15 +87,17 @@ export { makePluginContext } from "./capabilities.js";
 // #1267 — plugins react to the change journal (replaces #1214's module push).
 export {
   type ChangeConsumersHandle,
-  changeConsumerName,
-  type DrainLimits,
-  type DrainReport,
   drainChangeConsumers,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
-  pluginChangeFilter,
   resumeDueChangeConsumers,
   startChangeConsumers,
+} from "./change-consumer-loop.js";
+export {
+  changeConsumerName,
+  type DrainLimits,
+  type DrainReport,
+  pluginChangeFilter,
 } from "./change-consumers.js";
 export {
   collectBuildAssets,
