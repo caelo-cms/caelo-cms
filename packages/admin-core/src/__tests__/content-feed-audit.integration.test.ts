@@ -76,7 +76,7 @@ let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 const ADMIN = () => ({ adapter, registry });
 
-type Mode = "normal" | "foreign" | "flood" | "final";
+type Mode = "normal" | "foreign" | "flood" | "final" | "ask-final" | "ask-early";
 let mode: Mode = "normal";
 const feedCalls: ContentFeedArgs[] = [];
 let siteCalls = 0;
@@ -101,6 +101,8 @@ const auditPlugin = definePlugin<PluginContextTier1>({
     feed: async (_ctx, args) => {
       const a = args as ContentFeedArgs;
       feedCalls.push(a);
+      if (mode === "ask-early" && a.pages.length > 0) return { requestFullPass: true };
+      if (a.final && mode === "ask-final") return { requestFullPass: true };
       if (a.final)
         return mode === "final"
           ? {
@@ -411,6 +413,28 @@ describe("findings in the content feed (#1843 wave 2)", () => {
       mode = "normal";
     }
     expect((await stage({ [p4]: "p4-done" })).failed).toEqual([]);
+  });
+
+  it("a Stage's last answer may ask for every page again; a call with pages may not", async () => {
+    const p4 = ids[ids.length - 1] as string;
+    mode = "ask-early";
+    try {
+      const r = await stage({ [p4]: "p4-early" });
+      expect(r.failed[0]?.error).toContain("asked for a full pass on a call with pages");
+    } finally {
+      mode = "normal";
+    }
+    expect((await statusOf()).state).toBe("caught_up");
+    mode = "ask-final";
+    try {
+      expect((await stage({ [p4]: "p4-asks" })).failed).toEqual([]);
+    } finally {
+      mode = "normal";
+    }
+    expect(await statusOf()).toMatchObject({ state: "catching_up", done: 0, total: ids.length });
+    const slice = await pass();
+    expect(slice.finished).toEqual([SLUG]);
+    expect((await statusOf()).state).toBe("caught_up");
   });
 });
 

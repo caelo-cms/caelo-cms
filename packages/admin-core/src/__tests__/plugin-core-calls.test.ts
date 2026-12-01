@@ -138,7 +138,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
   seo: {
     "lists.list": {
       notBackground:
-        "the topic tools, the write hint after an AI write and the Stage audit read the site's vocabularies (role vocabulary), never in a consumer or cron",
+        "the topic tools and the write hint after an AI write read the site's vocabularies (role vocabulary), never in a consumer or cron; the content feed hands them to its handler as a run input",
     },
     "lists.merge_terms": { notBackground: "the merge_terms tool merges the terms it names" },
     "page_types.list": {
@@ -161,21 +161,17 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
     "pages_seo.overview": {
       notBackground:
-        "the Stage audit reads the staged pages' heads and page types by id (duplicates, structured data), the Owner's overview panel one page of 50",
+        "the Stage audit's one whole-site call reads the staged pages' heads by id (duplicates), the Owner's overview panel one page of 50",
     },
     "pages_seo.share_images": {
       notBackground: "the editor toolbar place reads the shown page's share image",
-    },
-    "quality_audits.staged_pages": {
-      notBackground:
-        "the Stage audit's batch calls read the pages each batch names, by the audit run",
     },
     "site_defaults.get": {
       notBackground: "suggest_internal_links reads the home page the click depth starts at",
     },
     "site_defaults.get_seo": {
       notBackground:
-        "plan_crawler_policy (an AI tool) and the Stage audit read the robots rules, one row; the editor toolbar place reads the base URL for a site-relative canonical",
+        "plan_crawler_policy (an AI tool) and the Stage audit's whole-site call read the robots rules, one row; the editor toolbar place reads the base URL for a site-relative canonical",
     },
   },
   "site-assistant": {
