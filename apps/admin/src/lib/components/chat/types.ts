@@ -46,6 +46,18 @@ export interface ChatSession {
   agentClient?: string | null;
 }
 
+/**
+ * A quick reply a new chat offers until its first user turn; a click sends
+ * `message` as the operator's. `start`: the three entry points of a site
+ * without pages. `workflow`: a newly activated plugin's workflow
+ * (`lib/server/plugin-workflows.ts`).
+ */
+export interface ChatSuggestion {
+  label: string;
+  message: string;
+  kind: "start" | "workflow";
+}
+
 export interface ChatModule {
   id: string;
   slug: string;
