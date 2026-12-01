@@ -18,7 +18,8 @@
  * - a handler that fails marks the Stage's index failed, and Publish live
  *   refuses it with the reason;
  * - a handler cannot write a public table (visitors would see staged work);
- * - a configuration change runs the full pass again, not the Stage;
+ * - a configuration change runs the full pass again, not the Stage; a
+ *   Stage built while it runs fails its index (Publish live refuses it);
  * - #1650: a collection whose configuration names a catalog model is
  *   embedded by the index job (only changed passages in a delta), finds a
  *   page by meaning, and a model change rebuilds it (here: semantic search
@@ -1253,13 +1254,20 @@ describe("semantic search through the Stage (#1650)", () => {
 
   live("a model change rebuilds the collection, here without vectors", async () => {
     await ok("plugin_config.update", { pluginSlug: PLUGIN, patch: { semantic_model: null } });
+    // A configuration change leaves the plugin to its full pass (#1843): the
+    // Stage built meanwhile lacks its entries, so its index fails with the
+    // reason and Publish live would refuse it.
+    const during = await stage();
+    const failed = await indexState(during, "semantic");
+    expect(failed.state).toBe("failed");
+    expect(failed.error).toContain("was re-reading every page");
+    // Caught up, the next Stage rebuilds the collection under the new model.
+    await catchUp();
     const run = await stage();
     const semantic = await indexState(run, "semantic");
     expect(semantic.state).toBe("ready");
     expect(semantic.vectorModel).toBeNull();
     expect(semantic.stats).toMatchObject({ rebuilt: true, vectorModel: null, passagesEmbedded: 0 });
-    // A configuration change leaves the plugin to its full pass (#1843):
-    // this Stage carries the word collection over, the same documents.
     const pages = await indexState(run, "pages");
     expect(pages.state).toBe("ready");
     expect(pages.stats.docCount).toBe(3);
