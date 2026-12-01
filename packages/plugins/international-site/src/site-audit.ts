@@ -7,8 +7,9 @@
  * call; this answers what no single language group can.
  *
  * It reads each site-wide source once, whatever the number of pages:
- * every variant row, the shared content and the plugin's notes per page
- * (`page_audit`, written by the feed handler). From them:
+ * every variant row, the shared content and the plugin's notes of the
+ * pages that have any (`page_audit` rows with `noted`, written by the feed
+ * handler). From them:
  *
  * - the site rules (stale translations, empty languages, broken groups,
  *   coverage) and the list-translation findings, as before the feed;
@@ -253,7 +254,9 @@ export async function siteAudit(
       defaults: { rootPageId: string | null; notFoundPageId: string | null } | null;
     }>("site_defaults.get", {}),
     loadChromeVariants(deps.q),
-    deps.q.readAll(PAGE_AUDIT_TABLE) as Promise<unknown> as Promise<PageAuditRow[]>,
+    deps.q.readAll(PAGE_AUDIT_TABLE, { noted: true }) as Promise<unknown> as Promise<
+      PageAuditRow[]
+    >,
     pluginTextsKeptAsIs(deps, parsed.pages[0]?.pageId),
   ]);
   await keepPluginTexts(deps, kept);

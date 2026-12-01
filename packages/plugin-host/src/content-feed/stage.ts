@@ -37,6 +37,7 @@ import {
   type FeedTarget,
   itemHashOf,
   type Placements,
+  requestPassAs,
   settingsHashOf,
   stepsKeyOf,
   storePages,
@@ -110,6 +111,8 @@ interface RunState {
   readonly sources: Map<string, string>;
   /** Plugins whose handler failed in this run, with the first error. */
   readonly failed: Map<string, string>;
+  /** Plugins whose answer to a call with pages asked for a full pass: asked at the Stage's end. */
+  readonly passWanted: Set<string>;
 }
 
 const runs = new Map<string, Promise<RunState>>();
@@ -178,6 +181,7 @@ async function openRun(runId: string): Promise<RunState> {
     settings: new Map(),
     sources: new Map(),
     failed: new Map(),
+    passWanted: new Set(),
   };
 }
 
@@ -356,6 +360,7 @@ export async function feedStageDeliver(
   });
   for (const [pluginId, error] of result.failed)
     if (!state.failed.has(pluginId)) state.failed.set(pluginId, error);
+  for (const pluginId of result.passRequested) state.passWanted.add(pluginId);
   await recordDeliveries(runId, result.records);
 }
 
@@ -412,6 +417,13 @@ export async function feedStageFinish(
         p.placementChanges,
       );
       if (error !== null) state.failed.set(t.sub.plugin.pluginId, error);
+      else if (state.passWanted.has(t.sub.plugin.pluginId)) {
+        try {
+          await requestPassAs(target);
+        } catch (e) {
+          state.failed.set(t.sub.plugin.pluginId, e instanceof Error ? e.message : String(e));
+        }
+      }
     }
     // A plugin that is catching up received none of this Stage's pages: its
     // full pass delivers them from the store this Stage filled, and the

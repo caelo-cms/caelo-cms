@@ -162,6 +162,8 @@ export interface ChunkResult {
   readonly failed: Map<string, string>;
   /** Handler calls made (for tests and the cost measurement). */
   readonly calls: number;
+  /** Plugins whose answer asked for a full pass (a Stage's calls only). */
+  readonly passRequested: ReadonlySet<string>;
 }
 
 /** The answer bytes a feed call may return: collection documents of 200 pages. */
@@ -331,6 +333,7 @@ export async function deliverChunk(input: {
   readonly shipped?: (pageId: string) => boolean;
 }): Promise<ChunkResult> {
   const failed = new Map<string, string>();
+  const passRequested = new Set<string>();
   const records: DeliveryRecord[] = [];
   const asked = new Map<
     string,
@@ -397,13 +400,10 @@ export async function deliverChunk(input: {
       );
       return false;
     }
-    if (answer.requestFullPass) {
-      fail(
-        t,
-        `plugin "${t.sub.plugin.slug}": its content-feed handler asked for a full pass on a call with pages — ask on the final call of a Stage (args.final), once`,
-      );
-      return false;
-    }
+    // A Stage's call may ask for every page again (what the plugin judges
+    // every page by changed, and it saw so on this page): Caelo asks once,
+    // at the Stage's end. A pass delivers every page anyway.
+    if (answer.requestFullPass && input.pass === null) passRequested.add(t.sub.plugin.pluginId);
     const refused = takeFindings(t, answer);
     if (refused !== null) {
       fail(t, refused);
@@ -614,6 +614,7 @@ export async function deliverChunk(input: {
     findings: stored,
     failed,
     calls,
+    passRequested: new Set([...passRequested].filter((id) => !failed.has(id))),
   };
 }
 
@@ -702,7 +703,7 @@ export async function callFinal(
 }
 
 /** Asks for the plugin's full pass as the plugin (`content_feed.request_pass`). */
-async function requestPassAs(target: FeedTarget): Promise<void> {
+export async function requestPassAs(target: FeedTarget): Promise<void> {
   const { plugin } = target.sub;
   const infra = hostInfra();
   const r = await execute(

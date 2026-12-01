@@ -255,9 +255,14 @@ describe("the content-feed handler on a language group", () => {
     expect(found.every((f) => f.pageId !== undefined)).toBe(true);
     // The header's source-language text names no page: it goes to the note.
     expect(found.some((f) => f.rule === "chrome-untranslated")).toBe(false);
+    // Every page gets its row, with the language it was judged in; only
+    // the German page's carries a note.
     const upserts = answer.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
-    expect(upserts.map((u) => u.key)).toEqual([{ page_id: PRICES_DE }]);
-    const shared = noteOf(upserts[0]).shared;
+    expect(upserts.map((u) => [u.key.page_id, noteOf(u).locale, noteOf(u).noted])).toEqual([
+      [PRICES_EN, "en", false],
+      [PRICES_DE, "de", true],
+    ]);
+    const shared = noteOf(upserts[1]).shared;
     expect(shared.map((f) => [f.rule, f.pageId])).toEqual([["chrome-untranslated", undefined]]);
   });
 
@@ -293,7 +298,7 @@ describe("the content-feed handler on a language group", () => {
     ]);
   });
 
-  it("writes a note only when it changed, and removes one that is empty now", () => {
+  it("writes a page's row only when it changed, and clears a note that is empty now", () => {
     const linking = (note?: PageAuditRow) =>
       page({
         pageId: PRICES_EN,
@@ -323,7 +328,14 @@ describe("the content-feed handler on a language group", () => {
         }),
       ]),
     );
-    expect(gone.rows?.[PAGE_AUDIT_TABLE]).toEqual({ delete: [{ page_id: PRICES_EN }] });
+    expect(gone.rows?.[PAGE_AUDIT_TABLE]).toEqual({
+      upsert: [
+        {
+          key: { page_id: PRICES_EN },
+          values: { locale: "en", noted: false, links: [], alternates: [], shared: [] },
+        },
+      ],
+    });
   });
 
   it("reads nothing: the operation never touches its context", async () => {
@@ -343,6 +355,90 @@ describe("the content-feed handler on a language group", () => {
       call([page({ pageId: PRICES_EN, path: "/pricing", lang: "en", variants: prices })]),
     );
     expect(answer).toBeDefined();
+  });
+
+  it("notes a link whose address may get a page of another language later", () => {
+    // A German page links an address without a locale prefix where no page
+    // answers yet: a page published there will be the default language's.
+    const german = judgeStagedPages(
+      call([
+        page({
+          pageId: PRICES_DE,
+          path: "/de/preise",
+          lang: "de",
+          variants: [prices[1] as PageVariantRow],
+          links: [
+            { path: "/coming-soon", text: "Soon" },
+            { path: "/de/bald", text: "Bald" },
+          ],
+        }),
+      ]),
+    );
+    const [write] = german.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
+    expect(noteOf(write).links.map((l) => l.path)).toEqual(["/coming-soon"]);
+  });
+
+  it("a page that comes with another language than it was judged in asks for every page again", () => {
+    // /about was English. It is the German version of a page now, at the
+    // address it had (a published page moves only with the Owner's
+    // approval). Pages that link it were judged by "English".
+    const judged = (locale: string): PageAuditRow => ({
+      id: "n-1",
+      page_id: ABOUT_EN,
+      locale,
+      noted: false,
+      links: [],
+      alternates: [],
+      shared: [],
+    });
+    const nowGerman = page({
+      pageId: ABOUT_EN,
+      path: "/about",
+      lang: "de",
+      variants: [variant(ABOUT_EN, "g-about", "de", "up_to_date")],
+      note: judged("en"),
+    });
+    const staged = judgeStagedPages(call([nowGerman]));
+    expect(staged.requestFullPass).toBe(true);
+    const [row] = staged.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
+    expect(noteOf(row).locale).toBe("de");
+    // A pass delivers every page anyway; the same language asks nothing;
+    // a page seen for the first time has no language to compare with.
+    const pass = { id: "p", reason: "request" as const, done: 0, total: 9 };
+    expect(
+      judgeStagedPages(call([nowGerman], { runId: null, pass })).requestFullPass,
+    ).toBeUndefined();
+    const same = page({ pageId: ABOUT_EN, path: "/about", lang: "en", note: judged("en") });
+    expect(judgeStagedPages(call([same])).requestFullPass).toBeUndefined();
+    const first = page({
+      pageId: ABOUT_EN,
+      path: "/about",
+      lang: "de",
+      variants: [variant(ABOUT_EN, "g-about", "de", "up_to_date")],
+    });
+    expect(judgeStagedPages(call([first])).requestFullPass).toBeUndefined();
+  });
+
+  it("where a language has a host of its own, every link to an address no page answers is noted", () => {
+    const onHost = { ...de, url_strategy: "domain" as const, url_host: "beispiel.de" };
+    const args = call([
+      page({
+        pageId: ABOUT_EN,
+        path: "/about",
+        lang: "en",
+        links: [{ path: "/coming-soon", text: "Soon" }],
+      }),
+    ]);
+    const answer = judgeStagedPages({
+      ...args,
+      run: {
+        ...args.run,
+        ownTables: { ...args.run.ownTables, locales: [en, onHost] as unknown as ContentFeedRow[] },
+      },
+    });
+    const [write] = answer.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
+    // The address says nothing about the language of a page published there.
+    expect(noteOf(write).links.map((l) => l.path)).toEqual(["/coming-soon"]);
   });
 
   it("answers nothing while no language is registered", () => {
@@ -424,6 +520,8 @@ describe("the whole-site rules over the pages' notes", () => {
   };
   const note = (pageId: string, over: Partial<PageAuditRow> = {}): PageAuditRow => ({
     page_id: pageId,
+    locale: "en",
+    noted: true,
     links: [],
     alternates: [],
     shared: [],
@@ -450,6 +548,30 @@ describe("the whole-site rules over the pages' notes", () => {
     expect(rules.filter((r) => r === "chrome-untranslated")).toHaveLength(1);
     // Pages with versions and no link to them, with or without a note.
     expect(rules.filter((r) => r === "switcher-missing")).toHaveLength(1);
+  });
+
+  it("judges a noted link by the build as it is: no page there yet, then a page of another language", () => {
+    const soon = {
+      href: "/coming-soon",
+      path: "/coming-soon",
+      text: "English",
+      hreflang: null,
+      moduleId: HEADER,
+      pluginSlug: null,
+    };
+    // /de/preise links an address without a page: nothing to report.
+    const before = noteFindings(new BuildModel(state), [note(PRICES_DE, { links: [soon] })]);
+    expect(before.filter((f) => f.message.includes("/coming-soon"))).toEqual([]);
+    // An English page is published there: the German page was not built
+    // again, and its noted link is one into another language now.
+    const after = noteFindings(
+      new BuildModel({
+        ...state,
+        stagedPages: [...stagedPages, { pageId: id(77), path: "/coming-soon" }],
+      }),
+      [note(PRICES_DE, { links: [soon] })],
+    );
+    expect(after.map((f) => f.rule)).toContain("hardcoded-language-link");
   });
 
   it("reports an alternate outside the group only when no page of the build answers it", () => {

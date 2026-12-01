@@ -35,9 +35,11 @@ import {
   resetPluginHost,
   resetPluginHostSync,
   runContentFeedPasses,
+  runPluginOperation,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
+import type { ContentFeedArgs } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { pageOutputPath } from "@caelo-cms/static-generator";
@@ -75,6 +77,21 @@ const PFX = "tip";
 const BASE = "https://example.com";
 const GOLDEN = join(import.meta.dir, "international-site-audit-parity.golden.json");
 
+/** The pages each content-feed call gave the plugin. */
+const given: string[][] = [];
+/** international-site with the pages of its feed calls kept. */
+const watched = {
+  ...intlPlugin,
+  operations: {
+    ...intlPlugin.operations,
+    content_feed: async (ctx: unknown, args: unknown) => {
+      const pages = (args as ContentFeedArgs).pages.map((p) => p.pageId);
+      if (pages.length > 0) given.push(pages);
+      return (intlPlugin.operations.content_feed as (c: unknown, a: unknown) => unknown)(ctx, args);
+    },
+  },
+} as typeof intlPlugin;
+
 let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -111,7 +128,7 @@ async function start(): Promise<void> {
     infra: { adapter, registry, stagingAdapter, lockPluginRow, aiProvider: scriptedTranslator },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: intlPlugin }],
+    testPlugins: [{ definition: watched }],
   } as Parameters<typeof bootstrap>[0]);
   expect(r.failed).toEqual([]);
 }
@@ -340,5 +357,54 @@ describe("international-site's audit findings on the content feed (#1843)", () =
       "hardcoded-language-link",
     ])
       expect(rules).toContain(`plugin.international-site/${rule}`);
+  }, 600_000);
+
+  it("a linked page changes its language after the linking page was built: the Stage asks for every page again, and the audit names the link", async () => {
+    // Three pages in one language: A links B by its address, in copy (a
+    // plain link and one named like a language switch).
+    const [a, b, c] = site.loners as [
+      (typeof site.loners)[number],
+      (typeof site.loners)[number],
+      (typeof site.loners)[number],
+    ];
+    await sqlSystem(async (tx) => {
+      await tx.unsafe(
+        `UPDATE content_instances SET "values" = jsonb_set("values", '{body}',
+           to_jsonb(("values"->>'body') || '<p><a href="${b.path}">More notes</a> and <a href="${b.path}">Deutsch</a></p>'))
+         WHERE id = (SELECT pm.content_instance_id FROM page_modules pm
+                     WHERE pm.page_id = '${a.id}' AND pm.module_id = '${site.modules.body}')`,
+      );
+    });
+    const before = await named(await auditCheck(await stage()));
+    // Both links lead to a page of A's own language: nothing about them.
+    expect(before.some((f) => f.includes(b.path))).toBe(false);
+
+    // B becomes the German version of C. A published page keeps its
+    // address until the Owner approves the move, so A's links still reach
+    // it, and A, whose HTML did not change, is not built again.
+    const linked = await runPluginOperation({
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: "international-site",
+      operationName: "link_page_variants",
+      args: { groupPageId: c.id, pageId: b.id, localeCode: "de" },
+    });
+    expect(linked.ok && (linked.value as { pathMoved: boolean }).pathMoved).toBe(false);
+    await drain();
+    given.length = 0;
+    const runId = await stage();
+    const delivered = new Set(given.flat());
+    expect(delivered.has(b.id)).toBe(true);
+    expect(delivered.has(a.id)).toBe(false);
+
+    // B came with another language than it was judged in: the Stage asked
+    // for every page again, and the audit waits for that pass.
+    given.length = 0;
+    const slice = await runContentFeedPasses({ deadline: Date.now() + 300_000 });
+    expect(slice.finished).toContain("international-site");
+    expect(new Set(given.flat()).has(a.id)).toBe(true);
+    const after = await named(await auditCheck(runId));
+    const aboutA = after.filter((f) => f.includes(b.path) && !before.includes(f));
+    expect(aboutA.some((f) => f.includes("cross-locale-content-link"))).toBe(true);
+    expect(aboutA.some((f) => f.includes("hardcoded-language-link"))).toBe(true);
   }, 600_000);
 });

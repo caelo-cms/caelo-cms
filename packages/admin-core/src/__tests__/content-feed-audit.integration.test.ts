@@ -442,15 +442,18 @@ describe("findings in the content feed (#1843 wave 2)", () => {
     expect((await stage({ [p4]: "p4-done" })).failed).toEqual([]);
   });
 
-  it("a Stage's last answer may ask for every page again; a call with pages may not", async () => {
+  it("a Stage's answer may ask for every page again: on a call with pages or on the last one, asked once at its end", async () => {
     const p4 = ids[ids.length - 1] as string;
+    // On a call with pages (the plugin saw on a page that what it judges
+    // every page by changed): kept, and asked when the Stage ends.
     mode = "ask-early";
     try {
-      const r = await stage({ [p4]: "p4-early" });
-      expect(r.failed[0]?.error).toContain("asked for a full pass on a call with pages");
+      expect((await stage({ [p4]: "p4-early" })).failed).toEqual([]);
     } finally {
       mode = "normal";
     }
+    expect(await statusOf()).toMatchObject({ state: "catching_up", done: 0, total: ids.length });
+    expect((await pass()).finished).toEqual([SLUG]);
     expect((await statusOf()).state).toBe("caught_up");
     mode = "ask-final";
     try {

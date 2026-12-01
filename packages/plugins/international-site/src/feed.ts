@@ -15,7 +15,8 @@
  * What a page's group cannot answer is left to the whole-site check
  * (./site-audit.ts), which runs once per Stage audit with every page and
  * every variant row. This handler hands it what it needs of each page, in
- * the page's `page_audit` row:
+ * the page's `page_audit` row (every page has one, with the language it
+ * was judged in; `noted` marks the rows that carry any of these):
  *
  * - `links`: the page's links into another language (by the link's
  *   `hreflang`, or by the language of the page it leads to, which comes as
@@ -81,13 +82,35 @@ export interface LinkNote {
   readonly pluginSlug: string | null;
 }
 
-/** A page's `page_audit` row. */
+/** A page's `page_audit` row: every staged page has one. */
 export interface PageAuditRow {
   readonly id?: string;
   readonly page_id: string;
+  /**
+   * The language the page was judged in. A page that comes with another
+   * one makes every page come again: links on other pages that name it
+   * were judged by the language it had, and a page keeps its address
+   * through a change of language until the Owner approves the move.
+   */
+  readonly locale: string;
+  /** Whether the row carries anything the whole-site check reads. */
+  readonly noted: boolean;
   readonly links: readonly LinkNote[];
   readonly alternates: readonly AlternateRef[];
   readonly shared: readonly PluginAuditFinding[];
+}
+
+/**
+ * Does the address of a NEW page tell its language? It does while every
+ * language but the default is on the `subdirectory` strategy: a page
+ * published at `/de/…` is German, one at an address without a prefix the
+ * default language's. On a host of its own, or with no marker at all, an
+ * address says nothing. (An existing page may keep its address through a
+ * change of language: that is followed by the language kept with each
+ * page, {@link PageAuditRow.locale}.)
+ */
+export function pathTellsLanguage(locales: ReadonlyMap<string, LocaleRow>): boolean {
+  return [...locales.values()].every((l) => l.is_default || l.url_strategy === "subdirectory");
 }
 
 /** A short digest of a text (FNV-1a, two seeds): a change of the inputs, not a secret. */
@@ -151,7 +174,7 @@ export function runStateOf(run: ContentFeedArgs["run"]): RunState {
     digest(
       stable({
         locales: [...locales.values()]
-          .map((l) => [l.code, l.display_name, l.is_default])
+          .map((l) => [l.code, l.display_name, l.is_default, l.url_strategy])
           .sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1)),
         glossary: glossary.map((g) => [g.locale_code, g.term, g.translation]).sort(),
         neutral: neutralTerms.map((n) => [n.locale_code, n.term]).sort(),
@@ -208,23 +231,39 @@ function ruleStateOf(run: RunState, pages: readonly ContentFeedPage[]): PageRule
 }
 
 /**
- * The page's links into another language. The language of a link is its
- * `hreflang`, else the language of the page it leads to: a page of this
- * call, a page whose variant row came as `linkedRows`, a page in no group
- * (the default language), or — where no page answers — a locale prefix.
+ * The page's links the whole-site check has to judge: those into another
+ * language, and those whose language can still turn out another one. The
+ * language of a link is its `hreflang`, else the language of the page it
+ * leads to: a page of this call, a page whose variant row came as
+ * `linkedRows`, or a page in no group (the default language).
+ *
+ * The whole-site check judges every noted link against the build as it is
+ * then, so what must not happen is a link that is NOT noted and becomes one
+ * into another language later, while its page does not come again:
+ *
+ * - where no page answers at the link's address, one may be published
+ *   there later. Where an address tells its language
+ *   ({@link pathTellsLanguage}) the link counts by its locale prefix, and
+ *   without one as the default language's; elsewhere it is noted always;
+ * - the page it leads to may change its language (and keep its address
+ *   until the Owner approves the move): that page then comes with another
+ *   language than it was judged in, and asks for every page again
+ *   (`judgeStagedPages`).
  */
 function linkNotesOf(
   model: BuildModel<PageRuleState>,
   page: ContentFeedPage,
   audit: PluginAuditPageFacts,
   linked: ReadonlyMap<string, PageVariantRow>,
+  byPath: boolean,
 ): LinkNote[] {
   const locale = model.localeOf(page.pageId);
   const targetOf = new Map<string, string>();
   for (const l of page.output?.links ?? []) {
     if (l.path !== null && l.targetPageId !== null) targetOf.set(l.path, l.targetPageId);
   }
-  const localeOfPath = (path: string): string | null => {
+  /** The link's language, or `"unknown"` for an address that may get any. */
+  const localeOfPath = (path: string): string | "unknown" => {
     const here = model.pageAt.get(path);
     if (here) return model.localeOf(here);
     const target = targetOf.get(canonicalSitePath(path));
@@ -234,7 +273,8 @@ function linkNotesOf(
         ? row.locale_code
         : model.defaultLocale.code;
     }
-    return model.localeOfPath(path);
+    if (!byPath) return "unknown";
+    return model.localeOfPath(path) ?? model.defaultLocale.code;
   };
   const out: LinkNote[] = [];
   const seen = new Set<string>();
@@ -242,7 +282,7 @@ function linkNotesOf(
     const path = l.path;
     if (path === null) continue;
     const linkLocale = linkLocaleOf(model.state.locales, l, () => localeOfPath(path));
-    if (linkLocale === null || linkLocale === locale) continue;
+    if (linkLocale === locale) continue;
     const note: LinkNote = {
       href: l.href,
       path,
@@ -284,26 +324,43 @@ export function judgeStagedPages(args: ContentFeedArgs): ContentFeedAnswer {
       model,
       pages.map((p) => p.audit as PluginAuditPageFacts),
     );
+    const byPath = pathTellsLanguage(run.locales);
     for (const p of pages) {
       for (const f of found.byPage.get(p.pageId) ?? []) findings.push({ ...f, pageId: p.pageId });
+      const locale = model.localeOf(p.pageId);
+      const links = linkNotesOf(model, p, p.audit as PluginAuditPageFacts, linked, byPath);
+      const alternates = found.alternates.get(p.pageId) ?? [];
+      const shared = found.shared.get(p.pageId) ?? [];
       const note = {
-        links: linkNotesOf(model, p, p.audit as PluginAuditPageFacts, linked),
-        alternates: found.alternates.get(p.pageId) ?? [],
-        shared: found.shared.get(p.pageId) ?? [],
+        locale,
+        noted: links.length > 0 || alternates.length > 0 || shared.length > 0,
+        links,
+        alternates,
+        shared,
       };
       const stored = (p.ownRows[PAGE_AUDIT_TABLE] ?? []) as readonly ContentFeedRow[];
-      const empty =
-        note.links.length === 0 && note.alternates.length === 0 && note.shared.length === 0;
-      if (empty) {
-        if (stored.length > 0) remove.push({ page_id: p.pageId });
-        continue;
-      }
       const [row] = stored;
+      // A page that changed its language: links on other pages that name
+      // it were judged by the language it had, and those pages do not come
+      // again by themselves. A pass delivers every page anyway.
+      if (
+        typeof row?.locale === "string" &&
+        row.locale !== locale &&
+        args.pass === null &&
+        args.runId !== null
+      ) {
+        requestFullPass = true;
+      }
       const same =
         stored.length === 1 &&
         row !== undefined &&
-        stable({ links: row.links, alternates: row.alternates, shared: row.shared }) ===
-          stable(note);
+        stable({
+          locale: row.locale,
+          noted: row.noted,
+          links: row.links,
+          alternates: row.alternates,
+          shared: row.shared,
+        }) === stable(note);
       if (!same) upsert.push({ key: { page_id: p.pageId }, values: note });
     }
   }

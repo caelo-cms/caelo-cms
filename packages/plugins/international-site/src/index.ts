@@ -1508,13 +1508,16 @@ export default definePlugin<PluginContextTier1>({
       orphaned_at: "timestamp_nullable",
       created_at: "timestamp",
     },
-    // #1843 — what the Stage audit's whole-site check needs of each staged
-    // page: its links into another language, hreflang alternates outside
-    // its group, findings about shared markup (./feed.ts writes it from
-    // the content feed, ./site-audit.ts reads it once per audit). Only
-    // pages with something to note have a row.
+    // #1843 — one row per staged page: the language it was judged in, and
+    // what the Stage audit's whole-site check needs of it (its links into
+    // another language, hreflang alternates outside its group, findings
+    // about shared markup; `noted` marks the rows that carry any).
+    // ./feed.ts writes it from the content feed, ./site-audit.ts reads the
+    // noted rows once per audit.
     page_audit: {
       page_id: "ref:pages:cascade",
+      locale: "string",
+      noted: "bool",
       links: "jsonb",
       alternates: "jsonb",
       shared: "jsonb",
@@ -1545,6 +1548,8 @@ export default definePlugin<PluginContextTier1>({
       term_translations: [["locale_code", "list_id", "item_id"], ["list_id"], ["status"]],
       page_prop_translations: [["locale_code", "page_id", "field"], ["page_id"], ["status"]],
       translated_fields: [["page_id", "field"]],
+      // The whole-site check reads the rows that carry notes.
+      page_audit: [["noted"]],
     },
   },
   requestedCapabilities: [

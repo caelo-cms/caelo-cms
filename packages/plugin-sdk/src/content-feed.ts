@@ -501,11 +501,12 @@ const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
  *   under `plugin.<slug>/<rule>` without calling the plugin.
  * - `needs`: what the handler lacks. Core fetches it for the whole chunk
  *   and calls once more with `more`; once per chunk.
- * - `requestFullPass` (the final call of a Stage only): every page again,
- *   in the background, because what the plugin judges every page by
- *   changed in a way core cannot see (a run input such as the
- *   vocabularies). The Stage's audit waits for it. Ignored in a full pass,
- *   which delivers every page anyway.
+ * - `requestFullPass` (any call of a Stage): every page again, in the
+ *   background, because what the plugin judges every page by changed in a
+ *   way core cannot see (a run input such as the vocabularies, or
+ *   something the plugin saw on one of the call's pages). Caelo asks once,
+ *   at the Stage's end, and the Stage's audit waits for the pass. Ignored
+ *   in a full pass, which delivers every page anyway.
  */
 export const contentFeedAnswer = z
   .object({
