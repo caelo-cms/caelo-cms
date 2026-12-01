@@ -38,6 +38,7 @@ function baseline(): ScannedPackage[] {
     { name: "spdx-exceptions", version: "2.5.0", license: "CC-BY-3.0" },
     { name: "spdx-ranges", version: "2.1.1", license: "(MIT AND CC-BY-3.0)" },
     { name: "pako", version: "1.0.11", license: "(MIT AND Zlib)" },
+    { name: "nodemailer", version: "10.6.2", license: "MIT-0" },
     { name: "@logdna/tail-file", version: "2.2.0", license: "Custom: LICENSE" },
     { name: "left-pad", version: "1.3.0", license: "MIT" },
   ];
@@ -66,6 +67,8 @@ describe("satisfiesAllowList", () => {
     "OFL-1.1",
     "(MIT AND CC-BY-3.0)",
     "(MIT AND Zlib)",
+    // Per package only (nodemailer): never for any package.
+    "MIT-0",
     "GPL-2.0-only WITH Classpath-exception-2.0",
     "Custom: LICENSE",
     "UNKNOWN",
@@ -171,6 +174,7 @@ describe("pinned exception list", () => {
       { name: "spdx-exceptions", license: "CC-BY-3.0", versions: null },
       { name: "spdx-ranges", license: "(MIT AND CC-BY-3.0)", versions: null },
       { name: "pako", license: "(MIT AND Zlib)", versions: null },
+      { name: "nodemailer", license: "MIT-0", versions: null },
       { name: "@logdna/tail-file", license: "Custom: LICENSE", versions: ["2.2.0"] },
     ]);
   });

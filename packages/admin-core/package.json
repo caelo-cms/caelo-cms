@@ -45,6 +45,7 @@
     "google-auth-library": "^11.3.4",
     "htmlparser2": "^12.0.0",
     "lighthouse": "13.5.0",
+    "nodemailer": "10.6.2",
     "oxc-parser": "0.160.0",
     "sharp": "^0.35",
     "zod": "4.6.7"

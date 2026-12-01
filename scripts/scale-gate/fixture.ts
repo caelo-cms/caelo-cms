@@ -177,7 +177,7 @@ async function main(): Promise<void> {
     await op(SYS, "email_config.set", {
       transport: "smtp",
       fromAddress: "news@scale-gate.example",
-      config: { host: "127.0.0.1", port: 2525 },
+      config: { host: "127.0.0.1", port: 2525, secure: false },
     });
     const report = await bootstrap({
       infra: { adapter, registry },

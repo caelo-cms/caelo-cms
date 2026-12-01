@@ -2,18 +2,26 @@
 
 /**
  * #769 — `/forgot` only promises a mail when the transport can actually send
- * one; SMTP/SES build a transport that throws on every send.
+ * one. #1836 — SMTP delivers when its settings are complete; SES is not
+ * implemented, and a stored config that cannot send says why on every send.
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { buildEmailTransport, emailDeliveryProblem } from "./transport.js";
+
+const SMTP = {
+  host: "smtp.artfiles.de",
+  port: 465,
+  secure: true,
+  auth: { user: "web@example.de", pass: "pw" },
+};
 
 describe("emailDeliveryProblem", () => {
   it("names why no mail can go out", () => {
     expect(emailDeliveryProblem({ transport: "none", fromAddress: "", config: {} })).toContain(
       "no email transport",
     );
-    expect(emailDeliveryProblem({ transport: "smtp", fromAddress: "a@b.c", config: {} })).toContain(
+    expect(emailDeliveryProblem({ transport: "ses", fromAddress: "a@b.c", config: {} })).toContain(
       "not implemented",
     );
     expect(
@@ -29,6 +37,43 @@ describe("emailDeliveryProblem", () => {
         config: { apiKey: "re_x" },
       }),
     ).toBeNull();
+  });
+
+  it("accepts complete SMTP settings and names what incomplete ones lack", () => {
+    expect(
+      emailDeliveryProblem({ transport: "smtp", fromAddress: "a@b.c", config: SMTP }),
+    ).toBeNull();
+    expect(
+      emailDeliveryProblem({
+        transport: "smtp",
+        fromAddress: "a@b.c",
+        config: { ...SMTP, auth: { user: "web@example.de" } },
+      }),
+    ).toContain("auth.pass");
+    expect(emailDeliveryProblem({ transport: "smtp", fromAddress: "a@b.c", config: {} })).toContain(
+      "SMTP settings are incomplete",
+    );
+  });
+});
+
+describe("buildEmailTransport", () => {
+  it("builds no transport for none", () => {
+    expect(buildEmailTransport({ transport: "none", fromAddress: "", config: {} })).toBeUndefined();
+  });
+
+  it("refuses every send of incomplete SMTP settings or SES with the step to take", async () => {
+    const smtp = buildEmailTransport({
+      transport: "smtp",
+      fromAddress: "a@b.c",
+      config: { ...SMTP, auth: { user: "web@example.de" } },
+    });
+    await expect(smtp?.send({ to: "r@b.c", subject: "s", html: "h" })).rejects.toThrow(
+      /auth\.pass: the password is missing.*Settings → Email/,
+    );
+    const ses = buildEmailTransport({ transport: "ses", fromAddress: "a@b.c", config: {} });
+    await expect(ses?.send({ to: "r@b.c", subject: "s", html: "h" })).rejects.toThrow(
+      /SES's SMTP interface/,
+    );
   });
 });
 

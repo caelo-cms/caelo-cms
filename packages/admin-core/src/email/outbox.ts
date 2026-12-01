@@ -299,9 +299,11 @@ export async function drainOutboxOnce(opts: {
         });
       } catch (e) {
         failed += 1;
-        // Only the provider's status code: its error text may echo the
-        // request, recipient included (#763 M7: no address in a log).
-        const status = /\((\d{3})\)/.exec((e as Error).message)?.[1] ?? "no status";
+        // Only the provider's status code (an SMTP send without a reply
+        // carries the transport's error code instead, `ECONNECTION`): its
+        // error text may echo the request, recipient included (#763 M7: no
+        // address in a log).
+        const status = /\((\d{3}|E[A-Z]+)\)/.exec((e as Error).message)?.[1] ?? "no status";
         console.error(
           `[mail-outbox] ${environment}: ${c.slug}.${c.row.template} not sent (transport answered ${status})`,
         );

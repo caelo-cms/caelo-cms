@@ -2,9 +2,10 @@
 
 /**
  * P12 review pass — Owner-only email transport config.
- * Edits the singleton `email_config` row consumed by hooks.server at
- * boot to build the plugin host's `ctx.email.send` transport. SMTP +
- * SES are placeholders today; resend + none are fully wired.
+ * Edits the singleton `email_config` row every mail is sent with (the
+ * plugin host's `ctx.email.send`, the mail outbox, reset links): SMTP,
+ * Resend or none. `email_config.set` checks the settings and names what is
+ * missing, so this action only shapes the form into the stored config.
  */
 
 import { describeError } from "@caelo-cms/admin-core";
@@ -56,6 +57,28 @@ export const load: PageServerLoad = async ({ locals }) => {
   };
 };
 
+/**
+ * The form's SMTP fields as the stored shape, `{ host, port, secure,
+ * auth?: { user, pass } }` (#1836). Not validated here: the op names every
+ * missing or contradictory field.
+ */
+function smtpConfigFromForm(form: FormData): Record<string, unknown> {
+  const text = (key: string) => {
+    const v = form.get(key);
+    return typeof v === "string" ? v.trim() : "";
+  };
+  const user = text("smtpUser");
+  // A password is taken as typed: spaces can be part of it.
+  const passValue = form.get("smtpPass");
+  const pass = typeof passValue === "string" ? passValue : "";
+  return {
+    host: text("smtpHost"),
+    port: Number(text("smtpPort")),
+    secure: text("smtpEncryption") === "tls",
+    ...(user || pass ? { auth: { user, pass } } : {}),
+  };
+}
+
 export const actions: Actions = {
   save: async ({ request, locals }) => {
     requirePermission(locals, "settings.write");
@@ -63,13 +86,10 @@ export const actions: Actions = {
     const transport = form.get("transport");
     const fromAddress = form.get("fromAddress");
     const apiKey = form.get("apiKey");
-    const smtpHost = form.get("smtpHost");
-    const smtpPort = form.get("smtpPort");
-    const smtpUser = form.get("smtpUser");
-    const smtpPass = form.get("smtpPass");
-    const smtpSecure = form.get("smtpSecure") === "on";
+    // `ses` passes through so email_config.set refuses it with the way to
+    // reach SES over SMTP instead.
     if (typeof transport !== "string" || !["none", "smtp", "resend", "ses"].includes(transport)) {
-      return fail(400, { error: "transport must be one of none/smtp/resend/ses" });
+      return fail(400, { error: "transport must be one of none / smtp / resend" });
     }
     let cfg: Record<string, unknown> = {};
     if (transport === "resend") {
@@ -78,17 +98,7 @@ export const actions: Actions = {
       }
       cfg = { apiKey };
     } else if (transport === "smtp") {
-      const portNum = Number.parseInt(typeof smtpPort === "string" ? smtpPort : "0", 10);
-      if (typeof smtpHost !== "string" || smtpHost.length === 0 || Number.isNaN(portNum)) {
-        return fail(400, { error: "SMTP host + port required" });
-      }
-      cfg = {
-        host: smtpHost,
-        port: portNum,
-        secure: smtpSecure,
-        ...(typeof smtpUser === "string" && smtpUser ? { user: smtpUser } : {}),
-        ...(typeof smtpPass === "string" && smtpPass ? { pass: smtpPass } : {}),
-      };
+      cfg = smtpConfigFromForm(form);
     }
     const { adapter, registry } = getQueryContext();
     const r = await execute(registry, adapter, locals.ctx, "email_config.set", {
