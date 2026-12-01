@@ -195,8 +195,11 @@ export function describeAcquireTimeout(pressure: PoolPressure): {
   }
   return {
     state: `${pressure.inUse} of its ${pressure.max} connections ${pressure.inUse === 1 ? "is" : "are"} in use, so the pool is not full: a new connection to the database did not open in time${waiting}`,
+    // Either end can be the cause, so neither is ruled out: an admin
+    // instance without CPU cannot finish the handshake any more than a
+    // database server without it can answer.
     ifItPersists:
-      "the database server is the limit, not the admin (out of CPU or memory, or at its connection limit) — check the database server's load",
+      "the limit is not the pool's size: the database server is slow to accept connections (out of CPU or memory, or at its connection limit) or this admin instance has no CPU left for opening one — check the database server's load first, then the admin's",
   };
 }
 
