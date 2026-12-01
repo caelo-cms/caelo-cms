@@ -131,10 +131,14 @@ const before = await asSystem(ADMIN_URL, async (tx) => {
   if (!site?.site_base_url) {
     await tx`UPDATE site_defaults SET site_base_url = 'http://localhost' WHERE id = 1`;
   }
+  const [settings] = (await tx`SELECT captcha_pow_target_prefix AS p FROM site_settings`) as {
+    p: string;
+  }[];
   return {
     plugin: plugin ?? null,
     siteLanguage: site?.site_language ?? null,
     siteBaseUrl: site?.site_base_url ?? null,
+    powPrefix: settings?.p ?? "000fff",
   };
 });
 
@@ -169,6 +173,7 @@ async function restore(): Promise<void> {
       approved_manifest_digest = ${before.plugin?.approved_manifest_digest ?? null}
       WHERE slug = ${SLUG}`;
     await tx`UPDATE site_defaults SET site_language = ${before.siteLanguage}, site_base_url = ${before.siteBaseUrl} WHERE id = 1`;
+    await tx`UPDATE site_settings SET captcha_pow_target_prefix = ${before.powPrefix}`;
   });
 }
 
@@ -366,6 +371,10 @@ const server = Bun.serve({
 try {
   await asSystem(ADMIN_URL, async (tx) => {
     await tx`UPDATE site_defaults SET site_base_url = ${`http://127.0.0.1:${server.port}`} WHERE id = 1`;
+    // A cheap proof of work, as the other browser fixtures use: at the
+    // production difficulty (24 bits) a CI browser took 3 to over 30 s to
+    // solve it, and the test's 30 s wait for the thanks timed out.
+    await tx`UPDATE site_settings SET captcha_pow_target_prefix = '00'`;
   });
   const publisher = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,

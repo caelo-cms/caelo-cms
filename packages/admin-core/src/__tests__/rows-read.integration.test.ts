@@ -28,6 +28,19 @@
  * bar, so the list only shrinks. It is empty once #1268, #1269 and #1270
  * are closed.
  *
+ * The closed history (#1852): after the two sizes, the large fixture gets
+ * a real install's history (rows-read/history-shape.ts: main-line plugin
+ * writes, Stage merges, content-instance edits a Stage has merged, an
+ * isolated branch with pending plugin rows) and every op is measured
+ * again; then that history grows tenfold with the site and what is
+ * pending unchanged, and every op must stay within the same bar. Here an
+ * op whose purpose is the whole site is measured too
+ * (`HISTORY_ONLY_INPUTS`: the Stage's classification): it may grow with
+ * the site, never with what earlier Stages merged. On 2026-12-01 a
+ * 362-page site with 52,000 snapshot headers stalled a db-f1-micro twice;
+ * the two sizes above grow page snapshots only, which is not what a real
+ * history is made of.
+ *
  * Opt-in (`CAELO_ROWS_READ=1`): it needs a dedicated database with
  * `pg_stat_statements` loaded, the extension created and its reset granted
  * to admin_role, and nothing else running against it — the PR CI job
@@ -43,9 +56,21 @@ import { clearSiteFontUsageCache } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { clearSiteViewCache } from "../site-view.js";
-import { ALLOWLIST, EXACT_COUNTS } from "./rows-read/allowlist.js";
-import { type FixtureRefs, growFixture, LARGE, SMALL } from "./rows-read/fixture.js";
-import { inputKey, ROWS_READ_INPUTS } from "./rows-read/inputs.js";
+import { ALLOWLIST, EXACT_COUNTS, HISTORY_ALLOWLIST } from "./rows-read/allowlist.js";
+import {
+  type FixtureRefs,
+  growFixture,
+  growHistory,
+  HISTORY_PHASES,
+  LARGE,
+  SMALL,
+} from "./rows-read/fixture.js";
+import {
+  HISTORY_ONLY_INPUTS,
+  inputKey,
+  ROWS_READ_INPUTS,
+  type RowsReadInput,
+} from "./rows-read/inputs.js";
 
 const ENABLED = process.env.CAELO_ROWS_READ === "1";
 /** A call shape (`inputKey`) whose statements to print, heaviest first — to find what grows. */
@@ -69,6 +94,10 @@ let registry: OperationRegistry;
 let stats: SQL;
 const small = new Map<string, Cost>();
 const large = new Map<string, Cost>();
+/** The large fixture with a real install's closed history, and with ten times that. */
+const history = new Map<string, Cost>();
+const historyTenfold = new Map<string, Cost>();
+const HISTORY_INPUTS: readonly RowsReadInput[] = [...ROWS_READ_INPUTS, ...HISTORY_ONLY_INPUTS];
 
 async function measure(
   ctx: ExecutionContext,
@@ -114,13 +143,18 @@ async function measure(
   };
 }
 
-async function measureAll(refs: FixtureRefs, size: "small" | "large", into: Map<string, Cost>) {
+async function measureAll(
+  refs: FixtureRefs,
+  size: string,
+  into: Map<string, Cost>,
+  inputs: readonly RowsReadInput[] = ROWS_READ_INPUTS,
+) {
   const system: ExecutionContext = {
     actorId: "00000000-0000-0000-0000-00000000ffff",
     actorKind: "system",
     requestId: "rows-read",
   };
-  for (const entry of ROWS_READ_INPUTS) {
+  for (const entry of inputs) {
     const ctx = entry.ctx === "chat" ? refs.chat : system;
     // Warm-up call first: a chat's first write takes its locks and the
     // process's first call verifies the database roles — one-time costs
@@ -170,7 +204,11 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
     await measureAll(refsSmall, "small", small);
     const refsLarge = await growFixture(deps, LARGE);
     await measureAll(refsLarge, "large", large);
-  }, 900_000);
+    const refsHistory = await growHistory(deps, HISTORY_PHASES[0]);
+    await measureAll(refsHistory, "history", history, HISTORY_INPUTS);
+    const refsTenfold = await growHistory(deps, HISTORY_PHASES[1]);
+    await measureAll(refsTenfold, "history-tenfold", historyTenfold, HISTORY_INPUTS);
+  }, 1_500_000);
 
   afterAll(async () => {
     await stats?.end();
@@ -187,6 +225,17 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
   });
 
   it("every measured op is a request-scoped op, and every allowlisted op is measured", () => {
+    for (const entry of HISTORY_ONLY_INPUTS) {
+      expect({ op: entry.op, ok: registry.lookup(entry.op).ok }).toEqual({
+        op: entry.op,
+        ok: true,
+      });
+    }
+    const historyKeys = new Set(HISTORY_INPUTS.map(inputKey));
+    expect(historyKeys.size).toBe(HISTORY_INPUTS.length);
+    expect(Object.keys(HISTORY_ALLOWLIST).filter((op) => !historyKeys.has(op))).toEqual([]);
+    for (const reason of Object.values(HISTORY_ALLOWLIST))
+      expect(reason).toMatch(/^FIXME\(#\d+\) /);
     for (const entry of ROWS_READ_INPUTS) {
       const op = registry.lookup(entry.op);
       expect({ op: entry.op, ok: op.ok }).toEqual({ op: entry.op, ok: true });
@@ -222,6 +271,26 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
     console.log(`[rows-read] small/large per op:\n${report.join("\n")}`);
     expect(failures).toEqual([]);
     // Remove these from ALLOWLIST: they meet the bar now.
+    expect(nowCompliant).toEqual([]);
+  });
+
+  it("reads no more when only the closed history grows tenfold (#1852)", () => {
+    const report: string[] = [];
+    const failures: string[] = [];
+    const nowCompliant: string[] = [];
+    for (const entry of HISTORY_INPUTS) {
+      const key = inputKey(entry);
+      const base = history.get(key);
+      const big = historyTenfold.get(key);
+      if (!base || !big) throw new Error(`${key}: not measured in the history phases`);
+      const why = key in EXACT_COUNTS ? exceedsCountBar(base, big) : exceedsBar(base, big);
+      report.push(`${key}: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
+      if (why && !(key in HISTORY_ALLOWLIST)) failures.push(`${key}: ${why}`);
+      if (!why && key in HISTORY_ALLOWLIST) nowCompliant.push(key);
+    }
+    console.log(`[rows-read] history/tenfold history per op:\n${report.join("\n")}`);
+    expect(failures).toEqual([]);
+    // Remove these from HISTORY_ALLOWLIST: they meet the bar now.
     expect(nowCompliant).toEqual([]);
   });
 });

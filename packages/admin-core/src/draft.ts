@@ -33,7 +33,12 @@
  *     reported so the AI warns and asks before confirming.
  */
 
-import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
+import {
+  executeWithCustomPlan,
+  type TransactionRunner,
+  textArray,
+  uuidArray,
+} from "@caelo-cms/query-api";
 import { type SQL, sql } from "drizzle-orm";
 import { lockedEntityLabel } from "./entity-labels.js";
 import { createdOnBranch, referencedEntities } from "./entity-refs.js";
@@ -421,29 +426,76 @@ interface PendingHeader {
   readonly keys: readonly string[];
 }
 
+/**
+ * The pending headers of a branch, oldest first, each with the entities it
+ * records.
+ *
+ * Three reads, each sized by what is pending: the headers (the partial
+ * pending index), the owner of each distinct chat task, and the entity rows
+ * under exactly those headers, joined to every snapshot table by ids the
+ * planner can count. One statement that joined the snapshot tables to a
+ * `pending` CTE left the count to the planner's estimate, which takes the shared
+ * draft for thousands of pending headers (it multiplies "the draft's" by
+ * "`staged_at IS NULL`", and every main-line header is that too). On
+ * searchVIU (2026-12-01: 52 pending headers, 12,087 expected) the plan
+ * hashed the CTE against sequential scans of four snapshot tables at a
+ * cost of 506,001, above every JIT threshold; at ten times that history
+ * it read all of them whole, 613,000 content-instance states included, at
+ * every classify, merge and undo of a Stage (#1852).
+ */
 async function pendingHeaders(tx: TransactionRunner, branchId: string): Promise<PendingHeader[]> {
+  const headers = (await tx.execute(sql`
+    SELECT ss.id::text AS id, ss.chat_task_id::text AS task,
+           to_char(ss.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
+      FROM site_snapshots ss
+     WHERE ss.chat_branch_id = ${branchId}::uuid AND ${pendingSnapshotSql()}
+     ORDER BY ss.created_at, ss.id
+  `)) as unknown as { id: string; task: string | null; created_at: string }[];
+  if (headers.length === 0) return [];
+  // The owner is resolved once per chat task, not once per header: a chat
+  // writes hundreds of headers under one task.
+  const tasks = [...new Set(headers.map((h) => h.task).filter((t): t is string => t !== null))];
+  const owners = new Map<string, string | null>();
+  if (tasks.length > 0) {
+    const rows = (await tx.execute(sql`
+      SELECT t.task::text AS task, caelo_chat_owner(t.task)::text AS owner
+        FROM unnest(${uuidArray(tasks)}) AS t(task)
+    `)) as unknown as { task: string; owner: string | null }[];
+    for (const r of rows) owners.set(r.task, r.owner);
+  }
+  // The header ids go in once, as an array the planner can count
+  // (`executeWithCustomPlan`: a cached generic plan would assume ten):
+  // for the few headers of a normal Stage it probes each table's
+  // `site_snapshot_id` index, for the thousands a migration branch holds
+  // it may join whole tables, and either way it plans for the real number.
   const entityUnion = sql.join(
     ENTITY_TABLES.map(
       (t) =>
-        sql`SELECT site_snapshot_id AS h, ${t.key} || ':' || (${sql.raw(t.idExpr ?? `${t.column}::text`)}) AS k FROM ${sql.raw(t.table)} WHERE site_snapshot_id IN (SELECT id FROM pending)`,
+        sql`SELECT t.site_snapshot_id::text AS h, ${t.key} || ':' || (${sql.raw(t.idExpr ?? `${t.column}::text`)}) AS k FROM ${sql.raw(t.table)} t JOIN p ON p.id = t.site_snapshot_id`,
     ),
     sql` UNION ALL `,
   );
-  const rows = (await tx.execute(sql`
-    WITH pending AS (
-      SELECT ss.id, ss.chat_task_id, ss.created_at FROM site_snapshots ss
-      WHERE ss.chat_branch_id = ${branchId}::uuid AND ${pendingSnapshotSql()}
-    ),
-    ents AS (${entityUnion})
-    SELECT p.id::text AS id,
-           caelo_chat_owner(p.chat_task_id)::text AS owner,
-           to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
-           COALESCE(array_agg(e.k) FILTER (WHERE e.k IS NOT NULL), '{}') AS keys
-    FROM pending p LEFT JOIN ents e ON e.h = p.id
-    GROUP BY p.id, p.chat_task_id, p.created_at
-    ORDER BY p.created_at, p.id
-  `)) as unknown as { id: string; owner: string | null; created_at: string; keys: string[] }[];
-  return rows.map((r) => ({ id: r.id, owner: r.owner, createdAt: r.created_at, keys: r.keys }));
+  const entities = (await executeWithCustomPlan(
+    tx,
+    sql`
+    WITH p AS MATERIALIZED (
+      SELECT u.id FROM unnest(${uuidArray(headers.map((h) => h.id))}) AS u(id)
+    )
+    ${entityUnion}
+  `,
+  )) as unknown as { h: string; k: string }[];
+  const keys = new Map<string, string[]>();
+  for (const e of entities) {
+    const list = keys.get(e.h);
+    if (list) list.push(e.k);
+    else keys.set(e.h, [e.k]);
+  }
+  return headers.map((h) => ({
+    id: h.id,
+    owner: h.task === null ? null : (owners.get(h.task) ?? null),
+    createdAt: h.created_at,
+    keys: keys.get(h.id) ?? [],
+  }));
 }
 
 /** Another chat a draft selection reaches into, with what it touches there. */

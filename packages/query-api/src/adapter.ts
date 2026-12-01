@@ -25,6 +25,8 @@ interface PoolOptions {
   readonly idleTimeout?: number /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */;
   readonly onclose?: (cause: Error | null) => void;
   readonly tls?: DatabaseTlsOptions;
+  /** Run-time parameters Bun sends in the connection's startup message ({@link CONNECTION_SETTINGS}). */
+  readonly connection?: Readonly<Record<string, string | number>>;
 }
 const SQL = (globalThis as { Bun?: { SQL: new (url: string, options?: PoolOptions) => SQLType } })
   .Bun?.SQL as unknown as new (
@@ -248,6 +250,37 @@ export interface TransactionOptions {
  * docs/dev/connection-budget.md).
  */
 export const POOL_IDLE_TIMEOUT_SECONDS = 300;
+
+/**
+ * Issue #1852 — planner settings every pooled connection of an adapter
+ * starts with, whatever the server's own defaults are. Bun sends them as
+ * run-time parameters in the connection's startup message (`connection`
+ * of `SQL`'s options), so they need no privilege (both are user-settable),
+ * leave no state in the database, and hold for every statement of the
+ * connection: an operation's transaction and a raw-pool query alike.
+ *
+ * - `jit = off`: Caelo's statements are short. Postgres compiles a plan
+ *   whose estimated cost passes `jit_above_cost` (100,000), and what
+ *   passes it here is a misestimate or a site-wide read of a Stage: on
+ *   searchVIU (2026-12-01) the planner took the shared draft for 12,087
+ *   pending snapshot headers where 52 were pending, priced the read at
+ *   506,001 and compiled it with inlining at every Stage, on a fifth of a
+ *   core.
+ * - `max_parallel_workers_per_gather = 0`: the smallest database tier has
+ *   a fifth of one core. A parallel worker is a second process with its
+ *   own memory and no CPU to gain; production planned the unbounded
+ *   content-instance list with one.
+ *
+ * A connection through a pooler that refuses startup parameters it does
+ * not know (PgBouncer without `ignore_startup_parameters`) fails loudly
+ * with that parameter's name. Caelo connects to Postgres directly on
+ * every provider it provisions, and needs to for LISTEN
+ * (docs/dev/state-and-changes.md, section 5).
+ */
+export const CONNECTION_SETTINGS: Readonly<Record<string, string | number>> = Object.freeze({
+  jit: "off",
+  max_parallel_workers_per_gather: 0,
+});
 
 /** Bun.SQL's error code when Postgres answered COMMIT on an aborted transaction with a rollback. */
 const COMMIT_ROLLED_BACK = "ERR_POSTGRES_COMMIT_ROLLED_BACK";
@@ -505,8 +538,14 @@ export class DatabaseAdapter {
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
+    const connection = { ...CONNECTION_SETTINGS };
     const open = (url: string, max: number | undefined): SQL =>
-      new SQL(url, max === undefined ? { idleTimeout, ...tls } : { max, idleTimeout, ...tls });
+      new SQL(
+        url,
+        max === undefined
+          ? { idleTimeout, connection, ...tls }
+          : { max, idleTimeout, connection, ...tls },
+      );
     this.#adminRaw =
       config.adminDatabaseUrl === null ? null : open(config.adminDatabaseUrl, poolMax);
     this.#publicRaw = open(config.publicDatabaseUrl, publicPoolMax);
@@ -1165,6 +1204,8 @@ export class DatabaseAdapter {
     const lostSet = lost;
     let conn = this.#listeners.get(pool);
     if (!conn) {
+      // No CONNECTION_SETTINGS here: this connection only LISTENs, it
+      // plans no query.
       conn = new SQL(url, {
         max: LISTEN_CONNECTIONS_PER_INSTANCE,
         ...(this.#tls ? { tls: this.#tls } : {}),

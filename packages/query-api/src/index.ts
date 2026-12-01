@@ -23,6 +23,7 @@ export {
 export {
   type AdapterConfig,
   AdminDatabaseUnavailableError,
+  CONNECTION_SETTINGS,
   DatabaseAdapter,
   type DatabaseTlsOptions,
   DatabaseUnresponsiveError,
@@ -52,6 +53,7 @@ export {
   consumerRebuildPending,
   currentJournalCursor,
   dropConsumers,
+  executeWithCustomPlan,
   finishConsumerRebuild,
   finishConsumerRebuildIfHeld,
   JOURNAL_RETENTION_MS,
