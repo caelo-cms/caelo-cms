@@ -242,6 +242,30 @@ export async function feedStageNeeds(
 
 /** Facts per store write: a page's facts can take a few hundred KB. */
 const STORE_WRITE_PAGES = 100;
+/** Bytes of facts per store write: one statement's parameter stays small. */
+const STORE_WRITE_BYTES = 8 * 1024 * 1024;
+
+/** The fresh pages in writes of at most {@link STORE_WRITE_PAGES} and {@link STORE_WRITE_BYTES}. */
+function storeWrites(pages: readonly DeliveredPage[]): DeliveredPage[][] {
+  const out: DeliveredPage[][] = [];
+  let batch: DeliveredPage[] = [];
+  let bytes = 0;
+  for (const p of pages) {
+    const size = Buffer.byteLength(JSON.stringify(p.facts));
+    if (
+      batch.length > 0 &&
+      (batch.length === STORE_WRITE_PAGES || bytes + size > STORE_WRITE_BYTES)
+    ) {
+      out.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(p);
+    bytes += size;
+  }
+  if (batch.length > 0) out.push(batch);
+  return out;
+}
 
 /** Keeps the facts the store lacks and delivers them to every caught-up plugin that needs them. */
 export async function feedStageDeliver(
@@ -250,10 +274,10 @@ export async function feedStageDeliver(
 ): Promise<void> {
   const state = await stateOf(runId);
   const fresh = delivered.filter((d) => state.storeStale.has(d.facts.pageId));
-  for (let i = 0; i < fresh.length; i += STORE_WRITE_PAGES) {
+  for (const write of storeWrites(fresh)) {
     await op("content_feed.store_facts", {
       runId,
-      pages: fresh.slice(i, i + STORE_WRITE_PAGES).map((d) => ({
+      pages: write.map((d) => ({
         pageId: d.facts.pageId,
         sourceHash: d.htmlHash,
         factsHash: d.facts.outputHash,
