@@ -19,6 +19,10 @@
  * `pg_stat_xact_user_tables` counts the scans of the transaction that
  * asked. (A small table may still be read whole: for 120 headers that is
  * the cheaper plan, and the planner now knows it is 120.)
+ *
+ * The margin is wide on purpose: 120 index probes against a table of
+ * 150,000 states (about 10,000 pages), a cost ratio of about four, so the
+ * assertion does not hang on the planner's arithmetic.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -65,11 +69,11 @@ beforeAll(async () => {
   registerAdminOps(registry);
   const deps = { adapter, registry, adminUrl: ADMIN_URL };
   await growFixture(deps, SIZE);
-  // searchVIU's closed history per page: 16,000 main-line headers (most
-  // of them plugin writes), 24,000 staged ones on the draft, 50,000
-  // content-instance states.
-  refs = await growHistory(deps, { name: "closed", factor: 1, pending: false }, SIZE);
-}, 300_000);
+  // Three times searchVIU's closed history per page: 48,000 main-line
+  // headers (most of them plugin writes), 73,000 staged ones on the
+  // draft, 150,000 content-instance states.
+  refs = await growHistory(deps, { name: "closed", factor: 3, pending: false }, SIZE);
+}, 600_000);
 
 afterAll(async () => {
   await removeFixtureDeployTarget(ADMIN_URL);
@@ -92,7 +96,7 @@ describe("#1852 — a Stage's selection reads what is pending", () => {
       return { selection, scans, instances: sizes[0]?.instances ?? 0 };
     });
     // The fixture holds a history worth scanning, and the chat a selection.
-    expect(result.instances).toBeGreaterThan(40_000);
+    expect(result.instances).toBeGreaterThan(140_000);
     expect(result.selection.headerIds.length).toBeGreaterThanOrEqual(20);
     expect(result.scans).toEqual([{ relname: "content_instance_snapshots", scans: 0, rows: 0 }]);
   });

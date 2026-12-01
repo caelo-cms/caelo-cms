@@ -32,8 +32,9 @@
  * a real install's history (rows-read/history-shape.ts: main-line plugin
  * writes, Stage merges, content-instance edits a Stage has merged, an
  * isolated branch with pending plugin rows) and every op is measured
- * again; then that history grows tenfold with the site and what is
- * pending unchanged, and every op must stay within the same bar. Here an
+ * again; then nine more times that shape are added with the site and what
+ * is pending unchanged, and every op must stay within a tighter bar
+ * (`HISTORY_GROWTH_BAR`, with its arithmetic). Here an
  * op whose purpose is the whole site is measured too
  * (`HISTORY_ONLY_INPUTS`: the Stage's classification): it may grow with
  * the site, never with what earlier Stages merged. On 2026-12-01 a
@@ -88,6 +89,26 @@ interface Cost {
 
 /** Buffers one statement may touch on top of 1.5x: one more B-tree level per lookup. */
 const BLOCKS_PER_STATEMENT_SLACK = 4;
+
+/**
+ * The bar between the two history phases: rows and buffers may grow by
+ * this factor (plus the per-statement slack). Lower than the 1.5x of the
+ * two sizes, because the phases sit on top of the large fixture's own
+ * 200,000 staged page snapshots: the seeded shape grows tenfold (the main
+ * line about 10x, plugin row states 7.9x, content-instance states 5.1x),
+ * but all snapshot headers together 1.53x, the shared draft's 1.32x and
+ * page-layout states 1.23x. An operation that reads one of those whole
+ * must still fail, so the bar is below the smallest of them; measured
+ * growth of the flat operations is under 1.14x.
+ */
+const HISTORY_GROWTH_BAR = 1.15;
+
+/**
+ * Rows an answer may gain between the history phases on top of the bar:
+ * each phase gets fresh write targets (a module, a page, an instance), so
+ * a list of nine modules is a list of eleven in the second phase.
+ */
+const HISTORY_ROWS_SLACK = 4;
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -170,14 +191,14 @@ function costLine(a: Cost, b: Cost): string {
 }
 
 /** Why `big` is not within the bar of `base`, or null when it is. */
-export function exceedsBar(base: Cost, big: Cost): string | null {
+export function exceedsBar(base: Cost, big: Cost, growth = 1.5, rowsSlack = 0): string | null {
   if (base.error) return `fails on the small fixture: ${base.error}`;
   if (big.error) return `fails on the large fixture: ${big.error}`;
   if (big.statements !== base.statements) {
     return `statements ${base.statements} → ${big.statements}`;
   }
-  if (big.rows > base.rows * 1.5) return `rows ${base.rows} → ${big.rows}`;
-  if (big.blocks > base.blocks * 1.5 + BLOCKS_PER_STATEMENT_SLACK * base.statements) {
+  if (big.rows > base.rows * growth + rowsSlack) return `rows ${base.rows} → ${big.rows}`;
+  if (big.blocks > base.blocks * growth + BLOCKS_PER_STATEMENT_SLACK * base.statements) {
     return `buffers ${base.blocks} → ${big.blocks}`;
   }
   return null;
@@ -187,8 +208,8 @@ export function exceedsBar(base: Cost, big: Cost): string | null {
  * The bar of an {@link EXACT_COUNTS} shape: statements and rows as for any
  * request op; the buffers counting reads may grow.
  */
-export function exceedsCountBar(base: Cost, big: Cost): string | null {
-  const why = exceedsBar(base, big);
+export function exceedsCountBar(base: Cost, big: Cost, growth = 1.5, rowsSlack = 0): string | null {
+  const why = exceedsBar(base, big, growth, rowsSlack);
   return why?.startsWith("buffers ") ? null : why;
 }
 
@@ -283,7 +304,10 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
       const base = history.get(key);
       const big = historyTenfold.get(key);
       if (!base || !big) throw new Error(`${key}: not measured in the history phases`);
-      const why = key in EXACT_COUNTS ? exceedsCountBar(base, big) : exceedsBar(base, big);
+      const why =
+        key in EXACT_COUNTS
+          ? exceedsCountBar(base, big, HISTORY_GROWTH_BAR, HISTORY_ROWS_SLACK)
+          : exceedsBar(base, big, HISTORY_GROWTH_BAR, HISTORY_ROWS_SLACK);
       report.push(`${key}: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
       if (why && !(key in HISTORY_ALLOWLIST)) failures.push(`${key}: ${why}`);
       if (!why && key in HISTORY_ALLOWLIST) nowCompliant.push(key);

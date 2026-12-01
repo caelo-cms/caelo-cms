@@ -106,6 +106,8 @@ function arg(flag: string, fallback?: string): string {
 }
 
 const BLOCK_BYTES = 8192;
+/** What starts a flow's marker statement in the server log (plan-scans.ts). */
+export const FLOW_MARKER = "caelo-flow: ";
 /** Postgres's default `jit_above_cost`. */
 const JIT_ABOVE_COST = 100_000;
 
@@ -115,6 +117,11 @@ async function main(): Promise<void> {
   const out = arg("--out", "");
   const baselinePath = arg("--baseline", "");
   const quietMs = Number(arg("--quiet-ms", "3000"));
+  if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
+    throw new Error(
+      "profile-flows.ts resets the server's statistics as a superuser, writes through MCP and runs real Stages: point it at the seeded throwaway install and set CAELO_SCALE_GATE_THROWAWAY_DB=1",
+    );
+  }
   const superUrl = process.env.PG_SUPERUSER_URL;
   const secret = process.env.CAELO_INTERNAL_SECRET;
   if (!superUrl || !secret)
@@ -175,6 +182,9 @@ async function main(): Promise<void> {
     await quiet();
     await pg`SELECT pg_stat_statements_reset()`;
     await pg`SELECT pg_stat_reset()`;
+    // A marker in the server log: with auto_explain on, plan-scans.ts
+    // reads which flow each logged plan belongs to from it.
+    await pg.unsafe(`SELECT '${FLOW_MARKER}${name.replace(/'/g, "")}' AS flow`);
     const t0 = performance.now();
     let note: string | undefined;
     try {
@@ -487,5 +497,7 @@ async function main(): Promise<void> {
   await pg.end();
 }
 
-await main();
-process.exit(0);
+if (import.meta.main) {
+  await main();
+  process.exit(0);
+}

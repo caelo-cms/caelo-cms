@@ -464,10 +464,16 @@ async function pendingHeaders(tx: TransactionRunner, branchId: string): Promise<
     for (const r of rows) owners.set(r.task, r.owner);
   }
   // The header ids go in once, as an array the planner can count
-  // (`executeWithCustomPlan`: a cached generic plan would assume ten):
-  // for the few headers of a normal Stage it probes each table's
-  // `site_snapshot_id` index, for the thousands a migration branch holds
-  // it may join whole tables, and either way it plans for the real number.
+  // (`executeWithCustomPlan`: a cached generic plan would assume ten).
+  // For the few pending headers of a normal Stage it probes each table's
+  // `site_snapshot_id` index. Past a crossover it joins a table whole
+  // instead: about one pending header per 18 pages of that table at
+  // `random_page_cost` 4 (an index probe is priced at about 18 page
+  // reads), so 120 headers against a 2,200-page table. That is the
+  // cheaper read for that many headers and bounded by the table, where
+  // probing would be bounded by the headers; what it means for a draft
+  // with thousands of pending headers is tracked in #1853 (the selection
+  // should not load every pending header of the branch in the first place).
   const entityUnion = sql.join(
     ENTITY_TABLES.map(
       (t) =>

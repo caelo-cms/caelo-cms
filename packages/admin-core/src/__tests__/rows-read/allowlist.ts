@@ -36,4 +36,9 @@ export const EXACT_COUNTS: Readonly<Record<string, string>> = {
  * history phases of the rows-read test, #1852), each with the issue that
  * fixes it. Shrinks to empty; never grows without a tracked issue.
  */
-export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {};
+export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {
+  "content_instances.list":
+    "FIXME(#1269) unbounded: with every instance listed, the overlay joins the 20,000 pending states to the whole content-instance history",
+  "quality_audits.classify_stage {draft chat}":
+    "FIXME(#1853) a Stage's selection loads every pending header of the branch; for the fixture's 20,000 the planner joins the history tables whole",
+};

@@ -236,6 +236,32 @@ What the tables say:
 
 Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_workers_per_gather = 0` whatever the server's defaults are (`CONNECTION_SETTINGS`, the Query API's adapter), so a plan above `jit_above_cost` (100,000) is no longer compiled. What the count in the flow profile says is which statements a server default of `jit = on` compiled before: at 362 pages no statement of these flows is planned above the threshold after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
 
+## The per-flow budget (#1853)
+
+PR CI job `flow-budget` ("Database work per flow"). It builds the admin, seeds the site above at 362 and at 3,620 pages (`--history searchviu --history-factor 1`), runs `profile-flows.ts` against each, and compares the two profiles with the recorded budgets (`scripts/scale-gate/flow-budget.ts`, `scripts/scale-gate/flow-budgets.json`). It fails when
+
+1. a flow sends more statements or touches more buffers at 362 pages than its budget, beyond the flow's recorded noise (buffers get twice the noise and two per statement);
+2. a flow that must not follow the site (`growth: "flat"`: an editor's page load, a preview, an agent's reads and writes, the idle tick, a Stage that changed one page) costs more at 3,620 pages than at 362; or a flow that rebuilds pages (`growth: "pages"`: the first Stage, a Stage after a shared module changed) adds more statements or buffers per added page than its budget;
+3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is flat now, or a flow is well below its budget: both must be recorded, so the list and the budgets only shrink.
+
+**Determinism.** Each flow runs alone. Before and after it the profiler waits until the admin has sent no statement for three seconds, so the plugins' change consumers a write wakes are counted in that write's flow and nowhere else; changes a later Stage ships are written outside the measured flow. The scheduler clock is off and the tick is a flow of its own. Statement counts of the read flows repeat exactly; write flows vary by a few percent with the number of drain rounds, which is each flow's `noise`.
+
+**After a deliberate change** record the new numbers and review the diff like code:
+
+```sh
+bun scripts/scale-gate/flow-budget.ts --small flows-362.json --large flows-3620.json --pages 362,3620 --record
+```
+
+The job uploads both profiles as an artifact (`flow-budget-<run>`); each holds, per flow, the breakdown of its statements (transactions, per-transaction settings, access checks, audit, journal checks, repeats of a statement text, distinct texts, and the statements nested in triggers and functions), the thirty statement texts sent most often and the eight with the most buffers. That is where to look when a flow is over budget.
+
+**Which statements read a table whole.** `pg_stat_user_tables` counts whole scans but cannot say who made them. Run Postgres with `auto_explain` logging every plan (`auto_explain.log_min_duration = 0`, `log_nested_statements = on`, text format, `log_line_prefix = '@@%a@@ '`), run `profile-flows.ts`, then
+
+```sh
+bun scripts/scale-gate/plan-scans.ts --log postgres.log --tables content_instance_snapshots,plugin_row_snapshots,content_instances
+```
+
+lists each statement whose plan scans one of the tables sequentially: per flow, how often, under which operation tags, and whether a nested loop or a subplan repeats the scan per row. Another install's planner may choose differently for the same statement; take the statement text there and ask for `EXPLAIN`.
+
 ## The audit's plugin check at 50,000 pages (#1721)
 
 A Stage audit's plugin check (`docs/quality-checks.md`, "Plugin contributions") makes one call plus one per fact batch, each a report from the audit's job to the admin, under the check's 5-minute ceiling. `scripts/scale-gate/audit-check.ts` measures it on the seeded fixture without the admin server: it starts a real job attempt for an audit of its own, sends every call through the reporting-job path (the token, the schemas, upload parts over 1 MB) to the admin's handler in the same process, and can add a round trip per report (`--rtt-ms`, the job → IAP → admin leg on Google Cloud). It renders the staged pages itself (header menu, hreflang of the page's language group, 40 paragraphs with 5 links, footer), since the fixture builds no Stage. Per run it prints the check's time, the calls and reports, the payload per call and, at concurrency 1, the statements per call.
