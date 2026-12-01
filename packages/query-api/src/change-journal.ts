@@ -1025,7 +1025,7 @@ export async function collectJournalGarbage(
           WHERE oldest.created_at < now() - make_interval(secs => ${stalledSecs}))
        ORDER BY 1 LIMIT 1
     ),
-    victims AS (
+    victims AS MATERIALIZED (
       SELECT ec.xid, ec.table_name, ec.row_id FROM entity_changes ec
        WHERE ec.created_at < now() - make_interval(secs => ${retentionSecs})
          AND ec.xid < pg_snapshot_xmin(pg_current_snapshot())

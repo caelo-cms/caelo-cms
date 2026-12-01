@@ -274,18 +274,23 @@ export const claimDueBugReportsOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     // SKIP LOCKED + the lease keep two admin instances off the same row.
+    // The rows are picked once, in a materialized CTE: as an
+    // `IN (SELECT … LIMIT n FOR UPDATE …)` the limit does not hold
+    // (docs/dev/claim-queries.md, #1830).
     const rows = (await tx.execute(sql`
+      WITH due AS MATERIALIZED (
+        -- Its own column name: the report columns below are unqualified.
+        SELECT id AS due_id FROM ai_bug_reports
+         WHERE forwarding_state = 'queued'
+           AND (next_forward_at IS NULL OR next_forward_at <= now())
+         ORDER BY next_forward_at NULLS FIRST, created_at
+         LIMIT ${input.limit}
+         FOR UPDATE SKIP LOCKED
+      )
       UPDATE ai_bug_reports r
          SET next_forward_at = now() + make_interval(secs => ${CLAIM_LEASE_SECONDS}),
              forward_attempts = r.forward_attempts + 1
-       WHERE r.id IN (
-         SELECT id FROM ai_bug_reports
-          WHERE forwarding_state = 'queued'
-            AND (next_forward_at IS NULL OR next_forward_at <= now())
-          ORDER BY next_forward_at NULLS FIRST, created_at
-          LIMIT ${input.limit}
-          FOR UPDATE SKIP LOCKED
-       )
+        FROM due WHERE r.id = due.due_id
       RETURNING ${reportColumns}, forward_attempts AS attempt
     `)) as unknown as Array<ForwardableBugReport & { attempt: number }>;
     const reports = [];

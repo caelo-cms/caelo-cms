@@ -38,6 +38,7 @@ Start with [`ARCHITECTURE.md`](../ARCHITECTURE.md) (system overview) and [`CLAUD
 - [live-edit-references.md](./live-edit-references.md) — right-click / selection references and Ask AI in the Live Edit preview, and what the AI receives.
 - [inspect-tooling-redesign.md](./inspect-tooling-redesign.md) — gist-first inspection of external pages and on-demand HTML queries.
 - [dev/rls-and-the-planner.md](./dev/rls-and-the-planner.md) — how row-level security changes plans: write setting tests as `caelo_setting_is` / `caelo_setting_in` (a plain `current_setting(...) = 'x'` policy is estimated at 0.5 % of the rows), and why `ILIKE '%q%'` can never use an index under RLS (#1297).
+- [dev/claim-queries.md](./dev/claim-queries.md) — how to write a query that takes up to n waiting rows for one worker: pick the rows once in a `MATERIALIZED` CTE, why `IN (SELECT … LIMIT n FOR UPDATE …)` can take every row, which forms are safe, and the test that runs each claim under the plan that breaks it (#1830).
 - [dev/public-admin-boundary.md](./dev/public-admin-boundary.md) — the public/admin boundary: the public side is assumed compromised.
 - [dev/database-tls.md](./dev/database-tls.md) — verify-full TLS to the database on every provider: hosts, CA bundles, the self-hosted CA, the upgrade path (#1338).
 - [dev/shared-postgres.md](./dev/shared-postgres.md) — several installs on one Postgres server (#1689): the role and database name map, who reads it, the isolation the role audit proves between installs, and fast creation from a template.
