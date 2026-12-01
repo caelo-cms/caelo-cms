@@ -11,6 +11,7 @@ contentFeed: {
       feed: "stage",
       items: "pages",
       details: ["output", "settings", "audit"],
+      // `group`: the pages of one group come together; `linked`: the rows of linked pages too.
       ownRows: [{ table: "page_index", key: "page_id" }],
       // Optional: treat modules by how many pages show the same content.
       placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
@@ -50,15 +51,15 @@ On 2026-12-01 a full Stage audit on a 331-page site in two languages gave up thr
 | `name` | `[a-z][a-z0-9_]{0,39}`, unique | The subscription a call is for (`args.subscription`). |
 | `feed` | `stage`, `draft` | What the items are read from. `stage`: the staged build, exactly as Publish live ships it. `draft`: the content as editors and the AI change it, on each change's branch, from the change journal ("The draft feed" below). |
 | `items` | `pages`; `modules`, `sharedContent`, `lists`, `pages` | What one item is. The stage feed has pages; the draft feed has modules, shared content (content instances), lists and pages. One subscription per `feed` and `items`. |
-| `details` | `output`, `settings`, `audit` (stage only) | What each item carries (a draft item always carries its content, so a draft subscription declares no details). `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). `audit`: the facts the Stage audit reads from the page's HTML (`PluginAuditPageFacts`: head signals, headings, images, JSON-LD, social meta, alternates and the sitemap's, links, texts; docs/quality-checks.md "Page facts"). Wave 4 adds `languages` (the page's other language versions). |
-| `ownRows` | up to 4 `{ table, key }` | The plugin's own rows that belong with each item: every row of the `adminSchema` table whose `key` column holds the item's id. One read per table per chunk; `key` must lead a declared index. |
+| `details` | `output`, `settings`, `audit` (stage only) | What each item carries (a draft item always carries its content, so a draft subscription declares no details). `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). `audit`: the facts the Stage audit reads from the page's HTML (`PluginAuditPageFacts`: head signals, headings, images, JSON-LD, social meta, alternates and the sitemap's, links, texts; docs/quality-checks.md "Page facts"). |
+| `ownRows` | up to 4 `{ table, key, group?, linked? }` | The plugin's own rows that belong with each item: every row of the `adminSchema` table whose `key` column holds the item's id. One read per table per chunk; `key` must lead a declared index. `group` and `linked` (staged pages only): "Groups" and "Linked pages" below. |
 | `placementSteps` | thresholds, `halfFrom` | A module whose placement count crosses a step makes every page it is on come again. |
 
 `runInputs` is read once per run and handed to every call of it (`args.run`): `lists` names configuration paths whose values are list ids (the plugin's synonyms, say), read through the lists core; `listRoles` names list roles (`vocabulary`) whose every list comes with its entries (`args.run.listsByRole`, each entry with its id, so a page's `terms` find it); `ownTables` names `adminSchema` tables read whole, host-paged. The lists are read as the plugin, with its `cms_admin` grant for `lists.get` or `lists.list`. Together they take at most 256 KB; past that the run fails with the next step (key the rows to items with `ownRows`).
 
 ### A call and its answer
 
-`ContentFeedArgs`: `feed`, `subscription`, `runId` (the Stage whose build delivers the call, or null in a full pass), `pass` (the full pass's progress, or null), `pages` (the items, in calls of at most 200 pages and 768 KB), `run` (the run inputs), `more` (the answer to `needs`, below), `publishedPageCount`, and on the last call `final: true` with `removed` (pages the plugin saw before that are gone) and `placementChanges`.
+`ContentFeedArgs`: `feed`, `subscription`, `runId` (the Stage whose build delivers the call, or null in a full pass), `pass` (the full pass's progress, or null), `pages` (the items, in calls of at most 200 pages and 768 KB), `linkedRows` (the plugin's rows of the pages these pages link to, "Linked pages" below), `run` (the run inputs), `more` (the answer to `needs`, below), `publishedPageCount`, and on the last call `final: true` with `removed` (pages the plugin saw before that are gone) and `placementChanges`.
 
 Each `ContentFeedPage` carries `pageId`, its `output`, `settings` and `audit` when subscribed, and `ownRows` per table.
 
@@ -73,6 +74,22 @@ The handler answers with a `ContentFeedAnswer`, and Caelo stores it in bulk:
 | `requestFullPass: true` (the final call of a Stage) | A full pass, as `ctx.feed.requestFullPass()` asks for it: what the plugin judges every page by changed in a way core cannot see (its vocabularies' topic pages, say). Ignored in a pass; refused on a call with pages. |
 
 A handler may still write through its handles (`ctx.adminQuery`, `ctx.collections`): the answer is the cheap way, not the only one.
+
+### Groups
+
+Some checks compare a page with the pages that belong to it: its other language versions, the parts of a series. A subscription names what ties them together on one `ownRows` table: `{ table: "page_variants", key: "page_id", group: "group_id" }`. Then:
+
+- each page carries, in `ownRows[table]`, its own rows and the rows that share the group column's value with one of them (its group's rows): two reads of the table per chunk, by page and by group, whatever the number of pages. A row names its page in the key column, so the plugin sees every member of the group, also one the build does not ship (a draft);
+- **the pages of one group come together.** When a page is given to the plugin (it changed, or a full pass reached it), the other pages of its group that the build ships are given in the same call: those of the chunk, and the rest from the staged page store. A group is never split between two calls (a call may pass 200 pages or 768 KB by that one group);
+- every page of the call counts as given: its findings are replaced and its delivery is recorded. So a finding about the group ("this page names a version that does not name it back") is replaced for all its pages whenever one of them changes, and a full pass delivers each group once, at its first page.
+
+Without a group, a finding of page A that depends on page B would stay as it was when B changes and A does not. A handler judges only from what the call carries; `needs.pages` fetches other pages, but answers no finding for them.
+
+The group column must lead a declared index, like the key. One table per subscription may declare a group. A page belongs with the pages of the groups its own rows are in.
+
+### Linked pages
+
+`linked: true` on an `ownRows` table (the subscription needs `output`) hands the plugin its rows keyed to the pages a call's pages link to (`output.links[].targetPageId`): `args.linkedRows[table]`, one read per chunk and 10,000 pages linked, each call with the rows of its own pages' links. For a plugin that keeps something per page and judges a link by what it leads to (the language of the linked page, whether it is indexed). A page's facts name the page a link led to when they were taken: a plugin whose check must follow a page published at that address later keeps the link and decides in its whole-site call, as international-site does.
 
 ### "Needs more"
 
@@ -182,10 +199,23 @@ A pass that failed, or one that waits for a Stage to fill the store, does not ho
 
 Its embed verdicts and value hosts come from the draft feed (`feed.ts`, a pure function of the call: a changed instance's hosts replace its stored ones, and its module, when it did not change itself, comes in the `more` call with its rows read after they were stored). Its render hooks read nothing (`renderOwnRows`). Its audit is one `siteAuditOperation`: the verdicts still pending (one read) and their modules. There are no page findings: a module nobody ruled on is left out of the built page, so the page carries nothing a finding could point at, and one decision resolves it everywhere. Measured at searchVIU's shape (331 pages, 65 modules, an instance per placement; `consent-feed-measure.integration.test.ts`, the same file on main before the move), its storage operations: catch-up after activation 57 → 21, one change batch 8 → 8 (reads 5 → 5, bounded whatever the site's size), one editor preview 19 → 12, one Stage 27 → 16, the audit call 2 → 1 (and one read of the pending modules instead of every module).
 
+### international-site's Stage audit on the feed (wave 4)
+
+Before, core called the plugin once with every staged page and once per batch of a hundred pages with their facts, and every batch call read what its rules needed again: the glossary, the neutral terms, the site's home, the shared content of its pages, the variant rows of the pages its facts named and other plugins' texts (#1632, #1721 had already cut that to what a batch names). Now:
+
+- **The page checks are feed findings** (`packages/plugins/international-site/src/feed.ts`, a pure function of the call). It subscribes to the staged pages with `audit` and `output`, its `page_variants` rows with `group: "group_id"` and `linked: true`, and its `page_audit` row; the languages, the glossary, the neutral terms and its settings are run inputs. A call carries whole language groups, so page language, hreflang, canonical, untranslated text, glossary and number format are judged from the call alone and replaced for the whole group when one version changes. Which text of a page is shared content comes from the page's output facts (a layout module; a page placement whose content more than one page shows, or that ships a language's version of shared content).
+- **What a group cannot answer is the whole-site call's** (`site-audit.ts`, `siteAuditOperation`): where a link into another language should lead (the page it reaches, that page's versions, every language's home), whether an alternate outside the group is a page at all, and findings about shared markup, which name no page and are filed once. The handler keeps what that needs of each page in its `page_audit` row: the page's links into another language (the language of a linked page comes from `linkedRows`), alternates outside its group, shared-markup findings. The call reads the variant rows, the notes and the shared content once per audit, and answers the site rules and the list-translation findings as before.
+- **Run inputs that change every page's findings** (the glossary, the neutral terms, the languages, the texts of other plugins a translation keeps as they are) are digested into a mark in the plugin's `settings`; a Stage's last call that finds another mark asks for a full pass. The kept texts are another plugin's data, which a feed handler may not read: the whole-site call derives them once per audit and stores them for the handler (`kept_plugin_texts`).
+
+The findings are the same, rule for rule and page for page, as the older path's on a staged site with bent pages (`international-site-audit-parity.integration.test.ts`; its golden file was written by the older path). Three edges differ:
+
+- a hreflang alternate that names a page outside the page's own language group was compared with that page's facts (noindex, its canonical, whether it names the page back) only when both happened to fall into one batch of a hundred. It is now judged for "is it a page of the build" alone, on every Stage alike;
+- content counts as shared by the published pages that show it, where the older path counted placements: a block synced to one published page and one draft was shared before, and is the page's own text now;
+- a link is noted as leading into another language by the page it led to when the linking page was last built. A page published later at an address that a link already named without a locale prefix is seen when the linking page changes; the whole-site call judges every noted link against the build as it is.
+
 ### Later waves (#1843)
 
-- **Wave 4, international-site.** `details: ["languages"]`, the glossary as a run input, and its set questions through `needs`; its page checks as feed findings (they need `audit`, whose facts carry the sitemap's alternates), its checks across pages as its `siteAuditOperation`.
-- **Wave 5, measurement before activation.** Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site. The older `auditFindingsOperation` (`factBatches`, `batchPages`) goes once forms, consent-manager and international-site have moved.
+- **Wave 5, measurement before activation.** Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site. The older `auditFindingsOperation` (`factBatches`, `batchPages`) is declared by no shipped plugin any more and goes from core.
 
 ## What a handler may write
 

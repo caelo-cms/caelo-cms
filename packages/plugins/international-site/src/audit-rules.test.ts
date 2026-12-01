@@ -13,13 +13,32 @@ import type { PluginAuditFinding, PluginAuditPageFacts } from "@caelo-cms/plugin
 import {
   type AuditState,
   BuildModel,
-  FACT_BATCH_PAGES,
-  factBatchesOf,
+  groupFindings,
   hreflangProblem,
-  pageFindings,
+  hreflangTargetBroken,
+  languageLinks,
   siteFindings,
 } from "./audit-rules.js";
 import type { LocaleRow, PageVariantRow } from "./index.js";
+
+/**
+ * Every page rule over `facts`, on a model that knows the whole build:
+ * what the content-feed handler answers per language group
+ * (`groupFindings`) and what the whole-site check adds from each page's
+ * links and alternates (#1843).
+ */
+function pageFindings(
+  model: BuildModel,
+  facts: readonly PluginAuditPageFacts[],
+): PluginAuditFinding[] {
+  const group = groupFindings(model, facts);
+  return facts.flatMap((f) => [
+    ...(group.byPage.get(f.pageId) ?? []),
+    ...(group.shared.get(f.pageId) ?? []),
+    ...hreflangTargetBroken(model, f.pageId, group.alternates.get(f.pageId) ?? []),
+    ...languageLinks(model, f),
+  ]);
+}
 
 const FOOTER = "11111111-1111-4111-8111-111111111111";
 const HERO = "22222222-2222-4222-8222-222222222222";
@@ -203,7 +222,7 @@ describe("language links", () => {
 
   it("a content link into the other language is a warning when this language has the page", () => {
     const model = new BuildModel(state());
-    // A fact batch holds whole language groups (factBatchesOf).
+    // A content-feed call holds whole language groups.
     const found = pageFindings(model, [
       facts(HOME_DE, "/", "de"),
       facts(HOME_EN, "/en", "en", {
@@ -682,17 +701,5 @@ describe("site rules and fact batches", () => {
         .filter((f) => f.rule === "coverage" || f.rule === "locale-empty")
         .every((f) => f.severity !== "error"),
     ).toBe(true);
-  });
-
-  it("keeps each language group in one batch and fills batches up", () => {
-    const many = Array.from({ length: FACT_BATCH_PAGES + 20 }, (_, i) => ({
-      pageId: id(100 + i),
-      path: `/p${i}`,
-    }));
-    const model = new BuildModel(state({ stagedPages: [...state().stagedPages, ...many] }));
-    const batches = factBatchesOf(model);
-    expect(batches[0]?.slice(0, 4)).toEqual([HOME_DE, HOME_EN, PRICES_DE, PRICES_EN]);
-    expect(batches.every((b) => b.length <= FACT_BATCH_PAGES)).toBe(true);
-    expect(batches.flat()).toHaveLength(model.state.stagedPages.length);
   });
 });

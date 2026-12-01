@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1843 (wave 4) — own rows of a group, and of linked pages, on the
+ * content feed (docs/plugin-page-output.md "Groups" and "Linked pages").
+ *
+ * A subscription whose `ownRows` table names a `group` column gets the
+ * pages of one group together: a page that comes again brings the others
+ * the build ships, from the same chunk or from the staged page store, each
+ * with the group's rows, in one call, and the findings of all of them are
+ * replaced. `linked` hands the plugin's rows of the pages a call's pages
+ * link to with the call. Here, on real Postgres:
+ *
+ * - a full pass delivers every group once and whole, however its pages
+ *   fall into the walk's chunks, and reads the grouped table twice per
+ *   chunk (by page, by group), never per page;
+ * - a Stage that changes one page of a group gives the plugin the whole
+ *   group again and replaces the findings of both pages;
+ * - a call carries the rows keyed to the pages its pages link to;
+ * - a manifest that declares a group or linked rows where they mean
+ *   nothing is refused.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  bootstrap,
+  localBuildPluginServices,
+  resetPluginHost,
+  resetPluginHostSync,
+  runContentFeedPasses,
+  syncPluginHost,
+} from "@caelo-cms/plugin-host";
+import {
+  type ContentFeedArgs,
+  contentFeedManifest,
+  definePlugin,
+  type PageOutputFacts,
+  type PluginAuditFinding,
+  type PluginContextTier1,
+} from "@caelo-cms/plugin-sdk";
+import { DatabaseAdapter, OperationRegistry, type TransactionRunner } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import { SQL } from "bun";
+import { commitContentFeedRun } from "../ops/content_feed_commit.js";
+import { registerAdminOps } from "../register.js";
+import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+
+const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
+const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+
+const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
+const SYS: ExecutionContext = {
+  actorId: SYSTEM_ACTOR_ID,
+  actorKind: "system",
+  requestId: "t1843-feed-groups",
+};
+const SLUG = "t1843g-groups";
+const SCHEMA = "plugin_t1843g_groups";
+
+let adapter: DatabaseAdapter;
+let registry: OperationRegistry;
+const feedCalls: ContentFeedArgs[] = [];
+/** Storage operations the host ran for the plugin, by name and table. */
+let storageReads: string[] = [];
+
+/**
+ * A plugin whose pages belong to families (`members.family`): its one
+ * finding per page names the titles of the page's family, so a finding is
+ * right only when the whole family was judged together.
+ */
+const groupsPlugin = definePlugin<PluginContextTier1>({
+  slug: SLUG,
+  version: "1.0.0",
+  tier: 1,
+  schema: {},
+  adminSchema: {
+    members: { page_id: "uuid", family: "string", created_at: "timestamp" },
+  },
+  indexes: { adminSchema: { members: [["page_id"], ["family"]] } },
+  requestedCapabilities: ["page_output", "cms_admin_schema"],
+  contentFeed: {
+    operation: "feed",
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        details: ["output", "audit"],
+        ownRows: [{ table: "members", key: "page_id", group: "family", linked: true }],
+      },
+    ],
+  },
+  operations: {
+    feed: async (_ctx, args) => {
+      const a = args as ContentFeedArgs;
+      feedCalls.push(a);
+      const title = new Map(a.pages.map((p) => [p.pageId, p.output?.title ?? ""] as const));
+      const findings: (PluginAuditFinding & { pageId: string })[] = [];
+      for (const p of a.pages) {
+        const family = (p.ownRows.members ?? []).map((r) => String(r.page_id));
+        if (family.length < 2) continue;
+        findings.push({
+          pageId: p.pageId,
+          rule: "family",
+          severity: "info",
+          message: `Family: ${family
+            .map((id) => title.get(id) ?? "(not given)")
+            .sort()
+            .join(", ")}.`,
+        });
+      }
+      return findings.length > 0 ? { findings } : undefined;
+    },
+  },
+});
+
+async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
+  const sql = new SQL(ADMIN_URL as string);
+  try {
+    return await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      return fn(tx as unknown as Bun.SQL);
+    });
+  } finally {
+    await sql.end();
+  }
+}
+
+const hex = (s: string) => createHash("sha256").update(s).digest("hex");
+
+function factsOf(pageId: string, title: string, linksTo: readonly string[] = []): PageOutputFacts {
+  const body = {
+    pageId,
+    url: `https://example.com/${title}/`,
+    path: `/${title}`,
+    lang: "en",
+    title,
+    shortTitle: null,
+    metaDescription: null,
+    pageType: null,
+    properties: {},
+    terms: {},
+    breadcrumb: [],
+    noindex: false,
+    notFoundPage: false,
+    hasDeferredContent: false,
+    truncated: false,
+    modules: [],
+    texts: [],
+    links: linksTo.map((targetPageId) => ({
+      href: `/to/${targetPageId}`,
+      path: `/to/${targetPageId}`,
+      targetPageId,
+      text: "more",
+      moduleId: null,
+      contentInstanceId: null,
+      zone: null,
+      pluginSlug: null,
+    })),
+  };
+  return { ...body, outputHash: hex(JSON.stringify(body)) } as unknown as PageOutputFacts;
+}
+
+/** The store's pages (ids sorted) by title, and which pages each links to. */
+let ids: string[] = [];
+const idOf = (title: string) => ids[TITLES.indexOf(title)] as string;
+const TITLES = ["a1", "b1", "solo", "a2", "b2", "b3"];
+const FAMILIES: Readonly<Record<string, string>> = {
+  a1: "a",
+  a2: "a",
+  b1: "b",
+  b2: "b",
+  b3: "b",
+};
+
+async function seed(): Promise<void> {
+  ids = TITLES.map(() => crypto.randomUUID()).sort();
+  await sqlSystem(async (tx) => {
+    await tx`DELETE FROM stage_page_facts`;
+    for (const title of TITLES) {
+      const id = idOf(title);
+      // `solo` links to a page of each family.
+      const f = factsOf(id, title, title === "solo" ? [idOf("a2"), idOf("b3")] : []);
+      const audit = emptyAuditFacts(id, `/${title}`, { title });
+      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, committed_hash)
+               VALUES (${id}::uuid, ${hex(`source ${id}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
+                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb, ${hex(`source ${id}`)})`;
+    }
+    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
+             ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
+    const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
+      id: string;
+    }[];
+    await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin?.id}', true)`);
+    for (const [title, family] of Object.entries(FAMILIES))
+      await tx.unsafe(
+        `INSERT INTO ${SCHEMA}.members (page_id, family) VALUES ('${idOf(title)}', '${family}')`,
+      );
+  });
+}
+
+/** The plugin's stored findings: page title → message. */
+async function stored(): Promise<Record<string, string>> {
+  const rows = (await sqlSystem(
+    async (tx) => tx`
+      SELECT f.page_id::text AS page_id, f.findings
+      FROM plugin_feed_findings f JOIN plugins p ON p.id = f.plugin_id WHERE p.slug = ${SLUG}`,
+  )) as { page_id: string; findings: { message: string }[] }[];
+  return Object.fromEntries(
+    rows
+      .map((r) => [TITLES[ids.indexOf(r.page_id)] as string, r.findings[0]?.message ?? ""] as const)
+      .sort(),
+  );
+}
+
+/** One Stage that rebuilt `changed` (title → new title). */
+async function stage(changed: Readonly<Record<string, string>>): Promise<void> {
+  const runId = crypto.randomUUID();
+  await sqlSystem(async (tx) => {
+    await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+             SELECT ${runId}::uuid, t.id, ${SYSTEM_ACTOR_ID}::uuid, 'running', now()
+             FROM deploy_targets t WHERE t.name = 'staging'`;
+  });
+  const store = await sqlSystem(
+    async (tx) =>
+      (await tx`SELECT page_id::text AS id, source_hash FROM stage_page_facts`) as {
+        id: string;
+        source_hash: string;
+      }[],
+  );
+  const hashOf = new Map(store.map((p) => [p.id, p.source_hash] as const));
+  const newTitle = new Map(Object.entries(changed).map(([t, n]) => [idOf(t), n] as const));
+  const offered = ids.map((pageId) => ({
+    pageId,
+    htmlHash: newTitle.has(pageId)
+      ? hex(`html ${newTitle.get(pageId)}`)
+      : (hashOf.get(pageId) as string),
+    modules: [] as [string, number][],
+  }));
+  const needed = await localBuildPluginServices.feedStageNeeds(runId, offered, offered.length);
+  await localBuildPluginServices.feedStageDeliver(
+    runId,
+    needed.map((pageId) => {
+      const title = newTitle.get(pageId) as string;
+      const audit = emptyAuditFacts(pageId, `/${title}`, { title });
+      return {
+        htmlHash: hex(`html ${title}`),
+        facts: factsOf(pageId, title),
+        audit,
+        auditHash: hex(JSON.stringify(audit)),
+        placements: [],
+      };
+    }),
+  );
+  const finish = await localBuildPluginServices.feedStageFinish(runId, [...ids], []);
+  expect(finish.failed).toEqual([]);
+  await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
+    commitContentFeedRun(tx, { runId, failed: finish.failed }),
+  );
+}
+
+async function wipe(): Promise<void> {
+  resetPluginHost();
+  resetPluginHostSync();
+  await sqlSystem(async (tx) => {
+    await tx`DELETE FROM plugin_feed_findings`;
+    await tx`DELETE FROM plugin_feed_delivery_pending`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
+    await tx`DELETE FROM stage_page_facts`;
+    await tx`DELETE FROM stage_page_store`;
+    await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
+    await tx`DELETE FROM site_snapshots WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
+    await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
+    await tx`DELETE FROM plugins WHERE slug = ${SLUG}`;
+  });
+}
+
+beforeAll(async () => {
+  adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
+  const runOperation = adapter.runOperation.bind(adapter);
+  adapter.runOperation = ((o, ctx, input) => {
+    if (o.name.startsWith("plugin_storage."))
+      storageReads.push(`${o.name} ${(input as { table?: string }).table ?? ""}`);
+    return runOperation(o, ctx, input);
+  }) as typeof adapter.runOperation;
+  registry = new OperationRegistry();
+  registerAdminOps(registry);
+  await wipe();
+  const report = await bootstrap({
+    infra: { adapter, registry },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM_ACTOR_ID,
+    testPlugins: [{ definition: groupsPlugin }],
+  });
+  expect(report.failed).toEqual([]);
+  await syncPluginHost(true);
+  await seed();
+});
+
+afterAll(async () => {
+  await wipe();
+  await adapter.close();
+});
+
+const titlesOf = (call: ContentFeedArgs) => call.pages.map((p) => p.output?.title ?? "").sort();
+
+describe("groups and linked pages on the content feed (#1843 wave 4)", () => {
+  it("a full pass gives every family whole and once, with the family's rows on each page", async () => {
+    storageReads = [];
+    const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+    expect(slice.finished).toEqual([SLUG]);
+    const calls = feedCalls.filter((c) => c.pages.length > 0);
+    // Every page was given exactly once: a family's later pages came with its first.
+    expect(calls.flatMap(titlesOf).sort()).toEqual([...TITLES].sort());
+    for (const call of calls) {
+      for (const p of call.pages) {
+        const family = FAMILIES[p.output?.title ?? ""];
+        const expected = Object.entries(FAMILIES)
+          .filter(([, f]) => f === family)
+          .map(([t]) => idOf(t))
+          .sort();
+        expect((p.ownRows.members ?? []).map((r) => String(r.page_id)).sort()).toEqual(
+          family ? expected : [],
+        );
+        // No family is split between two calls.
+        for (const id of expected) expect(call.pages.map((x) => x.pageId)).toContain(id);
+      }
+    }
+    expect(await stored()).toEqual({
+      a1: "Family: a1, a2.",
+      a2: "Family: a1, a2.",
+      b1: "Family: b1, b2, b3.",
+      b2: "Family: b1, b2, b3.",
+      b3: "Family: b1, b2, b3.",
+    });
+    // Two reads of the grouped table per chunk (by page, by family) and one
+    // of the linked pages' rows: six pages, one chunk.
+    expect(storageReads.filter((r) => r === "plugin_storage.read_by_keys members")).toHaveLength(3);
+  });
+
+  it("a call carries the rows of the pages its pages link to", () => {
+    const call = feedCalls.find((c) => c.pages.some((p) => p.output?.title === "solo"));
+    expect((call?.linkedRows.members ?? []).map((r) => String(r.page_id)).sort()).toEqual(
+      [idOf("a2"), idOf("b3")].sort(),
+    );
+    // A call of pages that link nowhere carries none.
+    const other = feedCalls.find(
+      (c) => c.pages.length > 0 && c.pages.every((p) => p.output?.title !== "solo"),
+    );
+    expect(other === undefined || (other.linkedRows.members ?? []).length === 0).toBe(true);
+  });
+
+  it("a Stage that changes one page of a family gives the family again and replaces every finding of it", async () => {
+    feedCalls.length = 0;
+    await stage({ b2: "b2-renamed" });
+    const calls = feedCalls.filter((c) => c.pages.length > 0);
+    expect(calls).toHaveLength(1);
+    // The changed page, and its family from the staged page store.
+    expect(titlesOf(calls[0] as ContentFeedArgs)).toEqual(["b1", "b2-renamed", "b3"]);
+    expect(await stored()).toEqual({
+      a1: "Family: a1, a2.",
+      a2: "Family: a1, a2.",
+      b1: "Family: b1, b2-renamed, b3.",
+      b2: "Family: b1, b2-renamed, b3.",
+      b3: "Family: b1, b2-renamed, b3.",
+    });
+  });
+
+  it("a page in no family, and a Stage that changes nothing, bring nobody along", async () => {
+    feedCalls.length = 0;
+    await stage({ solo: "solo-renamed" });
+    expect(feedCalls.filter((c) => c.pages.length > 0).map(titlesOf)).toEqual([["solo-renamed"]]);
+    feedCalls.length = 0;
+    await stage({});
+    expect(feedCalls.filter((c) => c.pages.length > 0)).toEqual([]);
+  });
+
+  it("refuses a group or linked rows where they mean nothing", () => {
+    const sub = (over: Record<string, unknown>) => ({
+      operation: "feed",
+      subscriptions: [{ name: "pages", feed: "stage", items: "pages", ...over }],
+    });
+    const messages = (m: unknown) =>
+      contentFeedManifest.safeParse(m).error?.issues.map((i) => i.message) ?? [];
+    expect(
+      messages(
+        sub({ details: ["audit"], ownRows: [{ table: "t", key: "page_id", linked: true }] }),
+      ),
+    ).toEqual([
+      'ownRows `linked` reads the pages a page links to from its output facts — add "output" to details',
+    ]);
+    expect(
+      messages(
+        sub({
+          ownRows: [
+            { table: "t", key: "page_id", group: "g" },
+            { table: "u", key: "page_id", group: "g" },
+          ],
+        }),
+      ),
+    ).toEqual([
+      "two ownRows tables declare a `group` — one table says which pages belong together",
+    ]);
+    expect(
+      messages(
+        sub({ feed: "draft", items: "modules", ownRows: [{ table: "t", key: "id", group: "g" }] }),
+      ),
+    ).toEqual([
+      'ownRows `group` and `linked` describe staged pages (feed: "stage"): a draft item comes alone',
+    ]);
+  });
+});

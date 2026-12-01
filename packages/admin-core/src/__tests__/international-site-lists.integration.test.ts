@@ -418,8 +418,11 @@ describe("international-site lists — change handling", () => {
         address: `list/${ids.list}/item/${E(2)}`,
       }),
     );
-    const audit = await op<{ findings: { rule: string; message: string }[] }>("audit_findings", {
+    // The Stage audit's whole-site call files the same finding.
+    const audit = await op<{ findings: { rule: string; message: string }[] }>("site_audit", {
       pages: [{ pageId: ids.de, path: "/de/x" }],
+      runId: crypto.randomUUID(),
+      pageUrlStyle: "directory",
     });
     expect(audit.findings.map((f) => f.rule)).toContain("list-link-target-missing");
     // The SKU note is not translated (translate: false): nothing stored for it.

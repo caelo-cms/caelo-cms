@@ -2,10 +2,10 @@
 
 import { describe, expect, it } from "bun:test";
 import { indexCheckedQuery } from "@caelo-cms/plugin-sdk";
-import { pluginTextsKeptAsIs } from "./audit.js";
 import type { ChromeDeps } from "./chrome-ops.js";
 import plugin, { type LocaleRow } from "./index.js";
 import { textHash } from "./list-translation.js";
+import { pluginTextsKeptAsIs } from "./site-audit.js";
 
 const address = (id: string) => `source/consent_categories/item/${id}/label`;
 

@@ -50,6 +50,7 @@ import {
   segmentStrings,
 } from "./segment-strings.js";
 import { basisOf, stableJson } from "./stable-json.js";
+import { chunked } from "./store-reads.js";
 import {
   alignSlots,
   buildFullTranslationPrompt,
@@ -610,21 +611,39 @@ export async function loadPageSource(
   listTypes: ReadonlyMap<string, ListTypeDef>,
   pageTypes?: ReadonlyMap<string, PageTypeDef>,
 ): Promise<PageSource | null> {
-  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: [pageId] });
-  const page = listed.pages.find((p) => p.id === pageId);
-  if (!page) return null;
-  const seo = await loadSeoTexts(deps, pageId);
-  const { slots } = await loadPageSlots(deps, pageId, listTypes);
   const types = pageTypes ?? (await loadPageTypes(deps));
-  const props = translatableProperties(types.get(page.pageType ?? ""), page.properties);
-  return {
-    title: page.title,
-    shortTitle: page.shortTitle,
-    metaDescription: seo.metaDescription,
-    headTexts: seo.head,
-    slots,
-    properties: props.texts,
-  };
+  return (await loadPageSources(deps, [pageId], listTypes, types)).get(pageId) ?? null;
+}
+
+/**
+ * The {@link PageSource} of each of `pageIds` that exists (a deleted page
+ * has none, see {@link loadPageSource}). The pages come in one read per
+ * 1000; a page's SEO texts and placements are core reads of one page each.
+ */
+export async function loadPageSources(
+  deps: Pick<TranslationDeps, "cms">,
+  pageIds: readonly string[],
+  listTypes: ReadonlyMap<string, ListTypeDef>,
+  pageTypes: ReadonlyMap<string, PageTypeDef>,
+): Promise<Map<string, PageSource>> {
+  const out = new Map<string, PageSource>();
+  for (const slice of chunked([...new Set(pageIds)])) {
+    const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", { pageIds: slice });
+    for (const page of listed.pages) {
+      const seo = await loadSeoTexts(deps, page.id);
+      const { slots } = await loadPageSlots(deps, page.id, listTypes);
+      const props = translatableProperties(pageTypes.get(page.pageType ?? ""), page.properties);
+      out.set(page.id, {
+        title: page.title,
+        shortTitle: page.shortTitle,
+        metaDescription: seo.metaDescription,
+        headTexts: seo.head,
+        slots,
+        properties: props.texts,
+      });
+    }
+  }
+  return out;
 }
 
 /**

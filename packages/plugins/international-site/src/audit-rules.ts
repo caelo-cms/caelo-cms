@@ -10,20 +10,25 @@
  * each page, whether hreflang, canonical and sitemap agree, and whether a
  * page labelled English actually shows English — only this plugin knows.
  *
- * Two kinds of rules:
+ * Three kinds of rules, by what they need to know (#1843):
+ *  - group rules, from the facts core extracted from the rendered pages
+ *    (`PluginAuditPageFacts`) of one language group: page language,
+ *    hreflang and canonical, untranslated text, glossary, number format.
+ *    The content-feed handler answers them per call, which carries whole
+ *    groups ({@link groupFindings});
  *  - site rules from the plugin's data alone (stale translations, empty
- *    languages, broken variant groups, coverage), answered on the first
- *    call;
- *  - page rules from the facts core extracted from the rendered pages
- *    (`PluginAuditPageFacts`), answered per fact batch. A batch holds
- *    whole variant groups, so a page is always checked next to its
- *    language versions.
+ *    languages, broken variant groups, coverage), answered by the
+ *    whole-site check ({@link siteFindings});
+ *  - the language-link rules and alternates outside a page's group, which
+ *    ask about pages anywhere on the site: the whole-site check answers
+ *    them from the notes the handler kept per page
+ *    ({@link languageLinks}, {@link hreflangTargetBroken}).
  *
  * One defect, one finding: what core's `links` / `references` checks
  * report (a 404, a stored link to a missing version) is not repeated
  * here; these rules name the language cause. A finding about shared
  * markup (a module, the page template) names no page and reads the same
- * on every page, so core files it once however many batches see it.
+ * on every page, so it is filed once however many pages show it.
  *
  * Severity (concept 2026-10-26): `error` when a visitor or a search
  * engine gets something broken or wrong, `warning` when the page works
@@ -61,33 +66,15 @@ export interface StaleChrome {
 export interface BuildState {
   readonly locales: ReadonlyMap<string, LocaleRow>;
   /**
-   * The variant rows the model knows. The first call loads every row; a
-   * fact batch only those of its pages, of the pages their links, hreflang
-   * and canonical name, of the site home, and the rest of those pages'
-   * groups (#1632) — with `knownPages` naming the pages that covers.
+   * The variant rows the model knows: every row (the whole-site check), or
+   * those of the language groups of one content-feed call.
    */
   readonly variants: readonly PageVariantRow[];
   /**
-   * #1632 — the pages whose language the model can answer for, when it
-   * loaded only some variant rows (a fact batch). Absent: every page (the
-   * first call read the whole table). A rule asking about any other page
-   * fails the check: a variant row that was not read is not "no group".
-   */
-  readonly knownPages?: ReadonlySet<string>;
-  /**
-   * The pages of the build the model knows: every page, or on a batch
-   * call with only its own pages (#1721) those and the pages its rules
-   * name, read by `knownPaths`.
+   * The pages of the build the model knows: every page (the whole-site
+   * check), or the pages of one content-feed call.
    */
   readonly stagedPages: readonly StagedPageRef[];
-  /**
-   * #1721 — the paths the model can answer for when it knows only some
-   * pages of the build (a batch call with `batchPages: "own"`): every path
-   * its facts name, found or not. Absent: `stagedPages` is the whole
-   * build. A rule asking about any other path fails the check: a path
-   * that was not looked up is not "not a page of the build".
-   */
-  readonly knownPaths?: ReadonlySet<string>;
   /** The page core serves at `/` (its group holds every language's home). */
   readonly siteHomePageId: string | null;
   /**
@@ -98,12 +85,12 @@ export interface BuildState {
   readonly notFoundPageId: string | null;
 }
 
-/** What the site rules read besides the model (the first call). */
+/** What the site rules read besides the model (the whole-site check). */
 export interface SiteRuleState extends BuildState {
   readonly staleChrome: readonly StaleChrome[];
 }
 
-/** What the page rules read besides the model and the facts (a fact batch). */
+/** What the group rules read besides the model and the facts (a content-feed call). */
 export interface PageRuleState extends BuildState {
   readonly glossary: readonly GlossaryRow[];
   /** #1449 — terms that read the same in a language, or in every language. */
@@ -113,7 +100,7 @@ export interface PageRuleState extends BuildState {
   /** Modules placed in a layout: their text is the site's chrome on every page. */
   readonly chromeModuleIds: ReadonlySet<string>;
   /**
-   * #1632 — per page of the batch, the modules of the shared (synced)
+   * #1632 — per page of the call, the modules of the shared (synced)
    * instances placed on it: chrome there, the page's own content where
    * the module is placed unsynced. Before, one synced placement anywhere
    * made a module chrome on every page.
@@ -133,9 +120,6 @@ function isChrome(state: PageRuleState, pageId: string, moduleId: string | null)
 /** Everything any rule reads besides the page facts. */
 export type AuditState = SiteRuleState & PageRuleState;
 
-/** Pages per fact batch (whole groups are never split). */
-export const FACT_BATCH_PAGES = 100;
-
 /** Most examples quoted in one message. */
 const MAX_EXAMPLES = 4;
 
@@ -152,41 +136,6 @@ const WRONG_REGIONS: Readonly<Record<string, string>> = { UK: "GB" };
 // The derived view: locale, group and language versions of every page.
 // ---------------------------------------------------------------------------
 
-/**
- * A map that refuses to answer for a key outside `known` (#1632, #1721):
- * the model of a batch call reads only the pages its rules name, and a
- * lookup of any other would read "absent" for "not read".
- */
-class KnownOnlyMap<K, V> extends Map<K, V> {
-  private known: ReadonlySet<K> | undefined;
-
-  constructor(
-    known: ReadonlySet<K> | undefined,
-    private readonly what: string,
-  ) {
-    super();
-    this.known = known;
-  }
-
-  override get(key: K): V | undefined {
-    this.check(key);
-    return super.get(key);
-  }
-
-  override has(key: K): boolean {
-    this.check(key);
-    return super.has(key);
-  }
-
-  private check(key: K): void {
-    if (this.known && !this.known.has(key)) {
-      throw new Error(
-        `international-site audit: a rule asked about the ${this.what} ${String(key)}, which this fact batch did not load (it reads the pages its facts name and their language versions). Report it with bug_report.`,
-      );
-    }
-  }
-}
-
 /** The plugin's model of the staged build. */
 export class BuildModel<S extends BuildState = AuditState> {
   readonly defaultLocale: LocaleRow;
@@ -202,8 +151,8 @@ export class BuildModel<S extends BuildState = AuditState> {
   readonly neutralCache = new Map<string, RegExp | null>();
 
   constructor(readonly state: S) {
-    this.pathOf = new KnownOnlyMap(state.knownPaths ? state.knownPages : undefined, "page");
-    this.pageAt = new KnownOnlyMap(state.knownPaths, "path");
+    this.pathOf = new Map();
+    this.pageAt = new Map();
     const def = [...state.locales.values()].find((l) => l.is_default);
     if (!def) {
       throw new Error(
@@ -229,18 +178,8 @@ export class BuildModel<S extends BuildState = AuditState> {
     return this.variantRow(pageId)?.locale_code ?? this.defaultLocale.code;
   }
 
-  /**
-   * The page's variant row (undefined: the page is in no group). Throws
-   * for a page outside {@link BuildState.knownPages}: its row was not
-   * read, so "no row" would silently put it in the default language.
-   */
+  /** The page's variant row (undefined: the page is in no group). */
   private variantRow(pageId: string): PageVariantRow | undefined {
-    const known = this.state.knownPages;
-    if (known && !known.has(pageId)) {
-      throw new Error(
-        `international-site audit: a rule asked about page ${pageId}, which this fact batch did not load (it reads the variants of its pages and of the pages they name). Report it with bug_report.`,
-      );
-    }
     return this.variantOf.get(pageId);
   }
 
@@ -348,7 +287,7 @@ function whereOf(moduleId: string | null, pluginSlug: string | null): string {
 }
 
 // ---------------------------------------------------------------------------
-// Site rules (first call).
+// Site rules (the whole-site check).
 // ---------------------------------------------------------------------------
 
 /** Findings from the plugin's data alone. */
@@ -471,84 +410,9 @@ export function siteFindings(model: BuildModel<SiteRuleState>): PluginAuditFindi
   return out;
 }
 
-/**
- * Fact batches for the page rules: whole variant groups first (a page is
- * checked next to its versions), then every other page.
- */
-export function factBatchesOf(model: BuildModel<BuildState>): string[][] {
-  const batches: string[][] = [];
-  let current: string[] = [];
-  const flush = () => {
-    if (current.length > 0) batches.push(current);
-    current = [];
-  };
-  const seen = new Set<string>();
-  for (const members of model.membersOf.values()) {
-    const staged = members.map((m) => m.page_id).filter((id) => model.pathOf.has(id));
-    if (staged.length === 0) continue;
-    if (current.length + staged.length > FACT_BATCH_PAGES) flush();
-    current.push(...staged);
-    for (const id of staged) seen.add(id);
-  }
-  for (const p of model.state.stagedPages) {
-    if (seen.has(p.pageId)) continue;
-    if (current.length >= FACT_BATCH_PAGES) flush();
-    current.push(p.pageId);
-  }
-  flush();
-  return batches;
-}
-
-/**
- * #1632 — the pages a fact batch's rules ask the model about: the
- * batch's own, the staged pages their links, hreflang alternates and
- * canonical name, and the site home (every language's home is in its
- * group). A batch reads the variant rows of these pages and of the rest
- * of their groups, nothing of the site beyond.
- */
-export function pagesNamedBy(
-  facts: readonly PluginAuditPageFacts[],
-  stagedPages: readonly StagedPageRef[],
-  siteHomePageId: string | null,
-): string[] {
-  const pageAt = new Map(stagedPages.map((p) => [p.path, p.pageId]));
-  const out = new Set<string>(siteHomePageId ? [siteHomePageId] : []);
-  const add = (path: string | null | undefined) => {
-    const id = path ? pageAt.get(path) : undefined;
-    if (id) out.add(id);
-  };
-  for (const f of facts) {
-    out.add(f.pageId);
-    add(f.canonical?.path);
-    for (const a of f.alternates) add(a.path);
-    for (const l of f.links) add(l.path);
-  }
-  return [...out];
-}
-
 // ---------------------------------------------------------------------------
-// Page rules (fact batches).
+// Group rules (a content-feed call) and the rules of the whole build.
 // ---------------------------------------------------------------------------
-
-/** Findings about the pages of one fact batch. */
-export function pageFindings(
-  model: BuildModel<PageRuleState>,
-  facts: readonly PluginAuditPageFacts[],
-): PluginAuditFinding[] {
-  const byId = new Map(facts.map((f) => [f.pageId, f]));
-  const out: PluginAuditFinding[] = [];
-  for (const f of facts) {
-    out.push(...documentLanguage(model, f));
-    out.push(...hreflang(model, f, byId));
-    out.push(...languageLinks(model, f));
-    const sourceId = model.sourceOf(f.pageId);
-    const source = sourceId && sourceId !== f.pageId ? byId.get(sourceId) : undefined;
-    if (source) out.push(...contentLanguage(model, f, source));
-    out.push(...glossary(model, f));
-    out.push(...numberFormat(model, f));
-  }
-  return out;
-}
 
 function documentLanguage(
   model: BuildModel<BuildState>,
@@ -646,15 +510,15 @@ function hreflang(
 
 /**
  * Is a language version noindex, by the robots meta its rendered page
- * carries? A fact batch holds whole language groups (`factBatchesOf`), so
- * every version of a batch page has its facts there; a missing one is a
- * bug, never "indexable".
+ * carries? A content-feed call holds whole language groups, so every
+ * version of one of its pages has its facts there; a missing one is a bug,
+ * never "indexable".
  */
 function versionNoindex(byId: ReadonlyMap<string, PluginAuditPageFacts>, pageId: string): boolean {
   const facts = byId.get(pageId);
   if (!facts) {
     throw new Error(
-      `international-site audit: the hreflang rules need the facts of every language version, and this fact batch carries none for page ${pageId} (a batch holds whole language groups). Report it with bug_report.`,
+      `international-site audit: the hreflang rules need the facts of every language version, and this content-feed call carries none for page ${pageId} (a call holds whole language groups). Report it with bug_report.`,
     );
   }
   return robotsNoindex(facts.robots);

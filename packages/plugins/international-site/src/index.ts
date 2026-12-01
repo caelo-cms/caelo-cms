@@ -38,12 +38,12 @@
 import { escapeHtml } from "@caelo-cms/plugin-component-kit";
 import {
   type AiWorkItem,
+  BULK_KEYS_MAX,
   type ContentFeedArgs,
   definePlugin,
   type HeadEntry,
   isAiDelegated,
   type ListTypeDef,
-  type PageTypeDef,
   type PageUrlStyle,
   type PluginAdminQuery,
   type PluginAi,
@@ -61,7 +61,6 @@ import {
   pageWorkItem,
   WORK_ITEM_NEXT_STEP,
 } from "./apply-translations.js";
-import { auditFindings } from "./audit.js";
 import {
   type ChromeDeps,
   chromeStatus,
@@ -97,7 +96,7 @@ import {
 import {
   adoptedAfterSourceMetaFill,
   currentSourceFingerprint,
-  loadPageSource,
+  loadPageSources,
   loadPageTypes,
   outcomeNextStep,
   type PageSource,
@@ -289,36 +288,48 @@ function storedFingerprint(hash: string | null): string | null {
 }
 
 /**
- * Group id → its source page's fingerprint now, memoised for one pass; null
- * when the group has no source, or its source page is deleted. Either way
- * there is nothing to compare a translation with, so callers leave the
- * group's variants as they are: a deleted source's translations are not
- * "out of date", and an undo of the delete makes them comparable again.
+ * Per group, its source page's content and fingerprint now; null when the
+ * group has no source, or its source page is deleted. Either way there is
+ * nothing to compare a translation with, so callers leave the group's
+ * variants as they are: a deleted source's translations are not "out of
+ * date", and an undo of the delete makes them comparable again.
+ *
+ * #1843 — read for all the groups at once: the groups' source rows in one
+ * read per 10,000 groups and their pages in one per 1000, where each group
+ * took a read of its own (plus one of its page). A page's SEO texts and
+ * placements are still core reads of one page each.
  */
-function sourceHashesOf(
+async function sourcesOfGroups(
   deps: Pick<ChromeDeps, "q" | "cms" | "listTypes">,
-): (groupId: string) => Promise<SourceNow | null> {
-  const known = new Map<string, SourceNow | null>();
-  // #1819 — the page types decide which properties are translated: read once per pass.
-  let pageTypes: Promise<Map<string, PageTypeDef>> | undefined;
-  return async (groupId) => {
-    const hit = known.get(groupId);
-    if (hit !== undefined) return hit;
-    const source = (
-      (await deps.q.list("page_variants", {
-        group_id: groupId,
-        translation_status: "source",
-        limit: 1,
-      })) as unknown as PageVariantRow[]
-    )[0];
-    pageTypes ??= loadPageTypes(deps);
-    const content = source
-      ? await loadPageSource(deps, source.page_id, deps.listTypes, await pageTypes)
-      : null;
-    const now = content ? { hash: await pageSourceFingerprint(content), content } : null;
-    known.set(groupId, now);
-    return now;
-  };
+  groupIds: readonly string[],
+): Promise<Map<string, SourceNow | null>> {
+  const out = new Map<string, SourceNow | null>();
+  const groups = [...new Set(groupIds)];
+  for (const g of groups) out.set(g, null);
+  if (groups.length === 0) return out;
+  const sourcePage = new Map<string, string>();
+  for (let i = 0; i < groups.length; i += BULK_KEYS_MAX) {
+    const rows = (await deps.q.readByKeys(
+      "page_variants",
+      "group_id",
+      groups.slice(i, i + BULK_KEYS_MAX),
+    )) as unknown as PageVariantRow[];
+    for (const r of rows)
+      if (r.translation_status === "source") sourcePage.set(r.group_id, r.page_id);
+  }
+  if (sourcePage.size === 0) return out;
+  // #1819 — the page types decide which properties are translated.
+  const contents = await loadPageSources(
+    deps,
+    [...sourcePage.values()],
+    deps.listTypes,
+    await loadPageTypes(deps),
+  );
+  for (const [groupId, pageId] of sourcePage) {
+    const content = contents.get(pageId);
+    if (content) out.set(groupId, { hash: await pageSourceFingerprint(content), content });
+  }
+  return out;
 }
 
 /** A group source's content now and its fingerprint. */
@@ -414,10 +425,13 @@ async function backfillSourceHashesStep(
     ...(progress.afterId ? { afterId: progress.afterId } : {}),
   })) as unknown as PageVariantRow[];
   const deps = await chromeDepsOf(ctx);
-  const sourceHashOf = sourceHashesOf(deps);
+  const sources = await sourcesOfGroups(
+    deps,
+    rows.map((r) => r.group_id),
+  );
   let filled = 0;
   for (const row of rows) {
-    const current = await sourceHashOf(row.group_id);
+    const current = sources.get(row.group_id) ?? null;
     // No source to compare with (none, or deleted): left as it is.
     if (current === null) continue;
     // A change-consumer tick or a rebuild runs beside this worker and may
@@ -482,43 +496,70 @@ async function supersedeSourceHashBackfill(q: PluginAdminQuery): Promise<void> {
  * the delivery, so a change delivered after the translation it preceded
  * flags nothing, and the rebuild decides exactly the same way. A sibling
  * without a hash, or with a backfilled one, is flagged by any change.
+ *
+ * #1843 — the variant rows of every changed page and of their groups are
+ * two reads for the whole batch, and the flags one write per 1000
+ * variants: a change of content that every page shows (a shared block)
+ * names every page of the site, and took two reads and a write per page.
+ * Only a source page with an up-to-date version has its content read.
  */
 async function markSiblingsStale(
   deps: Pick<ChromeDeps, "q" | "cms" | "listTypes">,
   sourcePageIds: Iterable<string>,
 ): Promise<number> {
   const { q } = deps;
-  let marked = 0;
-  let pageTypes: Map<string, PageTypeDef> | undefined;
-  for (const pageId of sourcePageIds) {
-    const rows = (await q.list("page_variants", {
-      page_id: pageId,
-      limit: 1,
-    })) as unknown as PageVariantRow[];
-    const row = rows[0];
-    if (row?.translation_status !== "source") continue;
-    const siblings = (
-      (await q.list("page_variants", {
-        group_id: row.group_id,
-        limit: 100,
-      })) as unknown as PageVariantRow[]
-    ).filter((sib) => sib.id !== row.id && sib.translation_status === "up_to_date");
-    if (siblings.length === 0) continue;
-    // A deleted source (a soft delete keeps the linkage) is no basis: its
-    // variants stay as they are, and the rest of the batch goes on.
-    pageTypes ??= await loadPageTypes(deps);
-    const content = await loadPageSource(deps, pageId, deps.listTypes, pageTypes);
+  const pageIds = [...new Set(sourcePageIds)];
+  const sources: PageVariantRow[] = [];
+  for (let i = 0; i < pageIds.length; i += BULK_KEYS_MAX) {
+    const rows = (await q.readByKeys(
+      "page_variants",
+      "page_id",
+      pageIds.slice(i, i + BULK_KEYS_MAX),
+    )) as unknown as PageVariantRow[];
+    sources.push(...rows.filter((r) => r.translation_status === "source"));
+  }
+  if (sources.length === 0) return 0;
+  const siblingsOf = new Map<string, PageVariantRow[]>();
+  const groupIds = sources.map((r) => r.group_id);
+  for (let i = 0; i < groupIds.length; i += BULK_KEYS_MAX) {
+    const rows = (await q.readByKeys(
+      "page_variants",
+      "group_id",
+      groupIds.slice(i, i + BULK_KEYS_MAX),
+    )) as unknown as PageVariantRow[];
+    for (const r of rows) {
+      if (r.translation_status !== "up_to_date") continue;
+      siblingsOf.set(r.group_id, [...(siblingsOf.get(r.group_id) ?? []), r]);
+    }
+  }
+  const translated = sources.filter((r) => (siblingsOf.get(r.group_id) ?? []).length > 0);
+  if (translated.length === 0) return 0;
+  // A deleted source (a soft delete keeps the linkage) is no basis: its
+  // variants stay as they are, and the rest of the batch goes on.
+  const contents = await loadPageSources(
+    deps,
+    translated.map((r) => r.page_id),
+    deps.listTypes,
+    await loadPageTypes(deps),
+  );
+  const stale: string[] = [];
+  for (const source of translated) {
+    const content = contents.get(source.page_id);
     if (!content) continue;
     const now = { hash: await pageSourceFingerprint(content), content };
-    for (const sib of siblings) {
+    for (const sib of siblingsOf.get(source.group_id) ?? []) {
       // A backfilled hash (BACKFILLED_HASH) is no basis for a delivered
       // change: the change may predate the backfill's read.
       if (await staysUpToDate(deps, sib, now, (stored, hash) => stored === hash)) continue;
-      await q.update("page_variants", sib.id, { translation_status: "needs_update" });
-      marked += 1;
+      stale.push(sib.id);
     }
   }
-  return marked;
+  for (let i = 0; i < stale.length; i += REBUILD_WRITE_BATCH) {
+    await q.updateMany("page_variants", stale.slice(i, i + REBUILD_WRITE_BATCH), {
+      translation_status: "needs_update",
+    });
+  }
+  return stale.length;
 }
 
 /** #1729 — the plugin's own change consumer (`change_journal` grant). */
@@ -1665,9 +1706,6 @@ export default definePlugin<PluginContextTier1>({
      */
     site_audit: async (ctx, args) => siteAudit(await chromeDepsOf(ctx), args),
 
-    /** The Stage audit before the content feed: kept for the parity test only. */
-    audit_findings: async (ctx, args) => auditFindings(await chromeDepsOf(ctx), args),
-
     /**
      * Core's `writeHintsOperation` hook: a module or content write by the
      * AI that hardcodes a link into another language gets a hint in the
@@ -2632,16 +2670,19 @@ export default definePlugin<PluginContextTier1>({
       const deps = await chromeDepsOf(ctx);
       const { q } = deps;
       let marked = 0;
-      const sourceHashOf = sourceHashesOf(deps);
       // listAll pages by ascending id; the hand-rolled loop here asked for
       // its second page in the store's default (descending) order, which
       // the store refuses, so a site past 1000 variants failed its rebuild.
       const rows = (await listAll(q, "page_variants", {
         translation_status: "up_to_date",
       })) as unknown as PageVariantRow[];
+      const sources = await sourcesOfGroups(
+        deps,
+        rows.map((r) => r.group_id),
+      );
       const stale: string[] = [];
       for (const row of rows) {
-        const current = await sourceHashOf(row.group_id);
+        const current = sources.get(row.group_id) ?? null;
         // No source to compare with (none, or deleted): left as it is.
         if (current === null) continue;
         const same = (stored: string | null, hash: string) => storedFingerprint(stored) === hash;

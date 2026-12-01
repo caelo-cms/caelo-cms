@@ -51,6 +51,7 @@ import {
   type ValueTranslationRow,
 } from "./list-translation-ops.js";
 import { pendingPropertyMoves } from "./page-prop-move.js";
+import { listWhereAnyOf } from "./store-reads.js";
 import { onePerValueAddress } from "./translation-rows.js";
 
 /** Most findings one answer may carry (the SDK contract). */
@@ -96,9 +97,11 @@ export function capFindings(found: readonly PluginAuditFinding[]): PluginAuditFi
  * as the source ("Marketing" is that in German and English). A translator
  * decided that; comparing the page with its source cannot tell (#1323).
  *
- * One read of the stored translations of every plugin source (by their
- * `target`, the column the table's index leads with), whatever the number
- * of languages.
+ * Read per language: the table's index leads with `locale_code`
+ * (`["locale_code", "address"]`), so a read by address alone is one no
+ * index can drive, and the host refuses it (#1292, #1536). A language
+ * version only ever holds translations of its non-default languages.
+ * Once per Stage audit (it ran once per fact batch before #1843).
  *
  * @param pageId any page of the site.
  */
@@ -113,13 +116,18 @@ export async function pluginTextsKeptAsIs(
     instances: [],
     pluginSources,
   });
-  const out = new Map<string, Set<string>>();
-  if (units.length === 0) return out;
-  const targets = [...new Set(pluginSources.map((s) => `source:${s.name}`))];
-  const rows = (await deps.q.readByKeys("list_value_translations", "target", targets)).filter(
-    (r) => deps.locales.get(String(r.locale_code))?.is_default === false,
-  ) as unknown as ValueTranslationRow[];
+  const addresses = units.map((u) => u.address);
+  const translated = [...deps.locales.values()].filter((l) => !l.is_default);
+  const rows: ValueTranslationRow[] = [];
+  for (const l of translated) {
+    rows.push(
+      ...((await listWhereAnyOf(deps.q, "list_value_translations", "address", addresses, {
+        locale_code: l.code,
+      })) as unknown as ValueTranslationRow[]),
+    );
+  }
   const unitByAddress = new Map(units.map((u) => [u.address, u]));
+  const out = new Map<string, Set<string>>();
   // #1659 — rows that share a key read as the one every reader takes.
   for (const r of onePerValueAddress(rows).rows) {
     const u = unitByAddress.get(r.address);

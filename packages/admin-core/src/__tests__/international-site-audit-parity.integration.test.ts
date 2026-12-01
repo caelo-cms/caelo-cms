@@ -18,8 +18,10 @@
  * audit's job runs it. Its findings are compared with
  * `international-site-audit-parity.golden.json`: the findings of the check
  * as it was before the feed, taken on this same site with ids replaced by
- * names. While the plugin still carried the older operation this test ran
- * both and compared them directly; the golden file is that run's output.
+ * names. It was written by this test at commit 74295f25c, where the plugin
+ * still carried the older `audit_findings` operation and the test ran the
+ * check through it (`collectPluginFindings`, one call per fact batch); the
+ * feed path gave the same list there, finding for finding.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -46,7 +48,6 @@ import { stagingPublicAdapter } from "../public-projection.js";
 import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import type { Finding, StagedPage } from "../quality/checks/check.js";
 import {
-  collectPluginFindings,
   type FeedFindingsAnswer,
   type PluginAuditAnswer,
   withPluginAuditChecks,
@@ -73,19 +74,6 @@ const HUMAN: ExecutionContext = { actorId: SYSTEM_ACTOR_ID, actorKind: "human", 
 const PFX = "tip";
 const BASE = "https://example.com";
 const GOLDEN = join(import.meta.dir, "international-site-audit-parity.golden.json");
-
-/**
- * `CAELO_PARITY_BEFORE_FEED=1` runs the check as it was before the feed
- * (the plugin's older `audit_findings` operation, called per fact batch)
- * and writes its findings as the golden file.
- */
-const OLD = process.env.CAELO_PARITY_BEFORE_FEED === "1";
-const beforeFeed = {
-  ...intlPlugin,
-  contentFeed: undefined,
-  siteAuditOperation: undefined,
-  auditFindingsOperation: "audit_findings",
-} as unknown as typeof intlPlugin;
 
 let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
@@ -123,7 +111,7 @@ async function start(): Promise<void> {
     infra: { adapter, registry, stagingAdapter, lockPluginRow, aiProvider: scriptedTranslator },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: OLD ? beforeFeed : intlPlugin }],
+    testPlugins: [{ definition: intlPlugin }],
   } as Parameters<typeof bootstrap>[0]);
   expect(r.failed).toEqual([]);
 }
@@ -191,27 +179,14 @@ async function auditCheck(runId: string): Promise<Finding[]> {
   };
   const checks = withPluginAuditChecks(
     new CheckRegistry(),
+    { contributors: () => [], findings: async () => [], siteUrls: async () => [BASE] },
     {
-      contributors: () => (OLD ? ["international-site"] : []),
-      findings: (slug, list, facts) =>
-        collectPluginFindings(
-          (args, label) => send<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
-          slug,
-          list,
-          facts,
-          { concurrency: 1 },
-        ),
-      siteUrls: async () => [BASE],
+      contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
+      storedFindings: (slug) => send<FeedFindingsAnswer>("feed-findings", { slug }),
+      call: (slug) => (args, label) =>
+        send<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
+      pageUrlStyle: "directory",
     },
-    OLD
-      ? null
-      : {
-          contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
-          storedFindings: (slug) => send<FeedFindingsAnswer>("feed-findings", { slug }),
-          call: (slug) => (args, label) =>
-            send<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
-          pageUrlStyle: "directory",
-        },
   );
   const out = await runFindingChecks(checks.findingChecks(), pages, {
     baseUrl: "http://s.test",
@@ -352,9 +327,6 @@ describe("international-site's audit findings on the content feed (#1843)", () =
     const slice = await runContentFeedPasses({ deadline: Date.now() + 300_000 });
     expect(slice.failed).toEqual({});
     const found = await named(await auditCheck(runId));
-    if (OLD) {
-      await Bun.write(GOLDEN, `${JSON.stringify(found, null, 2)}\n`);
-    }
     const golden = JSON.parse(await readFile(GOLDEN, "utf8")) as string[];
     expect(found).toEqual(golden);
     // The site is bent so that these rules, of every kind, have a finding.
