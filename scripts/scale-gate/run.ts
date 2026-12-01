@@ -181,6 +181,8 @@ export interface LoadEvidence {
     /** 429 answers that came within a second (the gate) and later (after waiting for a connection). */
     readonly answered429AtOnce: number;
     readonly answered429AfterWaiting: number;
+    /** What the 429 answers said the pool looked like, per kind. */
+    readonly answered429Said: Record<string, number>;
     /** Calls that ran (a sample each): reads + writes. */
     readonly callsRun: number;
     /** Calls that finally failed: an error answer, a timeout, or refused until the run ended. */
@@ -676,7 +678,7 @@ export function evidenceTable(e: LoadEvidence): string {
     "| MCP (agents) | value |",
     "|---|---|",
     `| requests sent | ${e.mcp.requestsSent} |`,
-    `| answered 429 | ${e.mcp.answered429} (${e.mcp.answered429AtOnce} within 1 s, ${e.mcp.answered429AfterWaiting} later) |`,
+    `| answered 429 | ${e.mcp.answered429} (${e.mcp.answered429AtOnce} within 1 s, ${e.mcp.answered429AfterWaiting} later; said: ${JSON.stringify(e.mcp.answered429Said)}) |`,
     `| calls that ran | ${e.mcp.callsRun} |`,
     `| calls that finally failed | ${e.mcp.callsFailed} (error ${e.mcp.failedByError}, timeout ${e.mcp.failedByTimeout}, refused until the end ${e.mcp.refusedUntilTheEnd}) |`,
     `| all calls p50 / p95 / max ms (n) | ${e.mcp.all.p50} / ${e.mcp.all.p95} / ${e.mcp.all.max} (${e.mcp.all.n}) |`,
@@ -832,6 +834,7 @@ async function main(): Promise<void> {
     editRounds: 0,
     sessionOpens: 0,
     sessionOpens429: 0,
+    at429Said: {} as Record<string, number>,
   };
   const noteError = (m: Measurement, message: string) => {
     errors[m] += 1;
@@ -959,6 +962,14 @@ async function main(): Promise<void> {
             const text = await res.text();
             if (res.status === 429) {
               refusedFor = retryAfterSeconds(text);
+              // What the refusal says the pool looked like (the text of
+              // PR #1854's 463665b3a; older builds name neither).
+              const said = /a new database connection did not open in time/.test(text)
+                ? "a connection did not open in time"
+                : /all \d+ database connections of this admin instance are in use/.test(text)
+                  ? "every connection in use"
+                  : "not said";
+              mcp.at429Said[said] = (mcp.at429Said[said] ?? 0) + 1;
               throw new BackPressure();
             }
             if (!res.ok) throw new Error(`${toolName}: HTTP ${res.status} ${text}`);
@@ -1204,6 +1215,7 @@ async function main(): Promise<void> {
       answered429: mcp.at429,
       answered429AtOnce: mcp.at429AtOnce,
       answered429AfterWaiting: mcp.at429 - mcp.at429AtOnce,
+      answered429Said: mcp.at429Said,
       callsRun:
         samples.mcp_read.length + samples.mcp_write.length - failedByError - failedByTimeout,
       callsFailed: failedByError + failedByTimeout + mcp.notRun,
