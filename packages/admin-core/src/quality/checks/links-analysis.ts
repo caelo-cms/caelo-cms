@@ -223,13 +223,10 @@ export function srcsetUrls(srcset: string): string[] {
 // #1843 — the site URL helpers live in the plugin host, beside the page
 // facts the content feed extracts during the build (audit-facts/).
 export {
-  GATEWAY_PATH_PREFIX,
-  isRuntimePath,
   pathKey,
   resolveLink,
   type SameSiteUrl,
   type SiteHosts,
-  type SkipReason,
   siteHostsOf,
 } from "@caelo-cms/plugin-host";
 

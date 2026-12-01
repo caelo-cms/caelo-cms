@@ -89,21 +89,6 @@ function same(row: Readonly<Record<string, unknown>>, values: PageIndexValues): 
   );
 }
 
-/** The stored rows of these pages (pages the last Stage did not publish are absent). */
-export async function rowsOf(ctx: Ctx, pageIds: readonly string[]): Promise<PageIndexRow[]> {
-  const q = adminQueryOf(ctx);
-  const out: PageIndexRow[] = [];
-  for (let at = 0; at < pageIds.length; at += STORE_CHUNK) {
-    out.push(
-      ...(await q.list<typeof PAGE_INDEX_TABLE, PageIndexRow>(PAGE_INDEX_TABLE, {
-        anyOf: { page_id: pageIds.slice(at, at + STORE_CHUNK) },
-        limit: STORE_CHUNK,
-      })),
-    );
-  }
-  return out;
-}
-
 /**
  * The content-feed handler: the delivered pages' rows that changed (each
  * page comes with its stored row, `ownRows`), and on the last call of a

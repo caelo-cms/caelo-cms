@@ -423,6 +423,3 @@ export function structuredDataAuditRule(read: {
     },
   };
 }
-
-/** The path key of a site path (exported for the readers that match author paths). */
-export const authorPathKey = bare;

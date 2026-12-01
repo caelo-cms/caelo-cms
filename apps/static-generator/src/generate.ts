@@ -2,7 +2,7 @@
 
 import { fontReader } from "@caelo-cms/font-service";
 import { type ComposedModuleRef, type FeedStageFinish, placementKey } from "@caelo-cms/plugin-host";
-import { PageOutputCollector } from "./page-output.js";
+import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
 
 /**
  * Static generator entry point. Takes a transaction handle on `cms_admin`
@@ -745,7 +745,7 @@ async function buildSite(
   //
   // `dev` keeps the no-filter shape because dev is a debugging
   // surface; it's never reachable from the editor's promote flow.
-  const statusFilter = target.env === "dev" ? sql.raw("") : sql.raw(" AND p.status = 'published'");
+  const statusFilter = target.env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   // #1271 — one lean row per page; each template's and layout's HTML is
   // loaded once (below), not repeated in every page's row.
   const pageRows = (await tx.execute(sql`

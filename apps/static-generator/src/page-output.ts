@@ -56,6 +56,9 @@ export interface OutputPage {
   readonly followUp: boolean;
 }
 
+/** The build's filter of the pages it ships outside dev: the published ones. */
+export const PUBLISHED_PAGES_FILTER: SQL = sql.raw(" AND p.status = 'published'");
+
 interface ModuleInfo {
   readonly name: string;
   readonly kind: string | null;

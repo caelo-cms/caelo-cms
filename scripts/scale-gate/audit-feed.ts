@@ -41,8 +41,10 @@ import {
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { sql } from "drizzle-orm";
-import { PageOutputCollector } from "../../apps/static-generator/src/page-output.ts";
+import {
+  PageOutputCollector,
+  PUBLISHED_PAGES_FILTER,
+} from "../../apps/static-generator/src/page-output.ts";
 import { inProcessBudget } from "../../packages/admin-core/src/job-capacity/budget.ts";
 import { buildReferenceGate } from "../../packages/admin-core/src/ops/content/link-integrity.ts";
 import { commitContentFeedRun } from "../../packages/admin-core/src/ops/content_feed.ts";
@@ -210,7 +212,7 @@ async function main(): Promise<void> {
           siteBaseUrl: SITE,
           siteOrigins: [SITE],
           notFoundPageId: null,
-          statusFilter: sql`AND p.status = 'published'`,
+          statusFilter: PUBLISHED_PAGES_FILTER,
           pages: rows.map((r) => ({ pageId: r.id, path: r.path })),
           sitemapAlternates: () => "no-sitemap",
         });
