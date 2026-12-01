@@ -85,5 +85,10 @@ describe("isLoopbackHost", () => {
     expect(isLoopbackHost("localhost")).toBe(false);
     expect(isLoopbackHost("127.0.0.1.example.com")).toBe(false);
     expect(isLoopbackHost("10.0.0.1")).toBe(false);
+    // Numeric-looking names that are no address: a resolver could send them anywhere.
+    expect(isLoopbackHost("127.999.999.999")).toBe(false);
+    expect(isLoopbackHost("127.0.0.256")).toBe(false);
+    expect(isLoopbackHost("127.00.0.1")).toBe(false);
+    expect(isLoopbackHost("127.0.0.255")).toBe(true);
   });
 });

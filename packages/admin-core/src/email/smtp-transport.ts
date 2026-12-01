@@ -164,7 +164,9 @@ function scrubSecret(s: string, cfg: SmtpConfig): string {
     Buffer.from(auth.pass).toString("base64"),
     Buffer.from(`\u0000${auth.user}\u0000${auth.pass}`).toString("base64"),
   ];
+  // Every non-empty form, however short: a server that echoes a two-letter
+  // password must not put it into an error (the save check requires one).
   let out = s;
-  for (const f of forms) if (f.length >= 4) out = out.split(f).join("[redacted]");
+  for (const f of forms) if (f.length > 0) out = out.split(f).join("[redacted]");
   return out;
 }

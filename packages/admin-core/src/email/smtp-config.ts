@@ -157,5 +157,12 @@ export function checkSmtpConfig(
  * machine, so it is the one place STARTTLS is not required.
  */
 export function isLoopbackHost(hostname: string): boolean {
-  return /^127(?:\.\d{1,3}){3}$/.test(hostname);
+  // Every octet a real one: `127.999.999.999` is no address but a name a
+  // resolver could send anywhere, and the mail would leave in plain text.
+  const octets = hostname.split(".");
+  return (
+    octets.length === 4 &&
+    octets[0] === "127" &&
+    octets.every((o) => /^(?:0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255)
+  );
 }

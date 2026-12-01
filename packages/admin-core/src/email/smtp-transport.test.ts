@@ -236,4 +236,14 @@ describe("describeSmtpFailure", () => {
     expect(text).not.toContain(LOGIN.pass);
     expect(text).toContain("[redacted]");
   });
+
+  it("removes a password however short", () => {
+    const short = { ...cfg, auth: { user: LOGIN.user, pass: "q9" } };
+    const text = describeSmtpFailure(
+      failure({ message: "x", code: "EPROTOCOL", response: "500 rejected q9" }),
+      short,
+    );
+    expect(text).not.toContain("q9");
+    expect(text).toContain("[redacted]");
+  });
 });
