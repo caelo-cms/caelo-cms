@@ -50,7 +50,6 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@caelo-cms/api-gateway": "workspace:*",
     "@caelo-cms/plugin-auth": "workspace:*",
     "@caelo-cms/plugin-comments": "workspace:*",
     "@caelo-cms/plugin-forms": "workspace:*",

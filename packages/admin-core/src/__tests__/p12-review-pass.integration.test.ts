@@ -4,7 +4,7 @@
  * P12 review-pass coverage:
  *  - email_config.get / .set ops round-trip + reject AI writes.
  *  - auth plugin's new get_auth_config + apply_auth_config ops.
- *  - forms plugin honeypot path lands as status='spam', not 'new'.
+ *  - forms plugin: a filled spam trap stores nothing, an empty one stores the message.
  */
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
@@ -46,10 +46,14 @@ async function wipePlugins(): Promise<void> {
         await tx`DELETE FROM audit_events WHERE actor_id IN (
           SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})
         )`;
+        await tx`DELETE FROM site_snapshots WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s}))`;
         await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugins WHERE slug = ${s}`;
       }
+      // #1829 — the forms test's module and the registered forms (private schema).
+      await tx`DELETE FROM modules WHERE slug LIKE ${"rev-forms-%"}`;
+      await tx.unsafe("DROP SCHEMA IF EXISTS plugin_forms CASCADE");
       // Reset email_config to its seeded default so test ordering
       // doesn't depend on previous-suite state.
       await tx`UPDATE email_config SET transport='none', from_address='', config_json='{}'::jsonb WHERE id=1`;
@@ -323,65 +327,56 @@ describe("auth plugin: propose/execute split (§11.A)", () => {
   });
 });
 
-describe("forms plugin: honeypot lands as spam", () => {
-  it("non-empty honeypot field marks the submission as spam", async () => {
-    // First, create a form so submit() finds a target.
-    const c = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "create_form",
-      args: {
-        slug: "contact",
-        displayName: "Contact us",
-        schemaJson: { fields: [{ name: "email", label: "Email", type: "email" }] },
-      },
+describe("forms plugin: the spam trap", () => {
+  /** The trap field the forms runtime adds (plugin-component-kit's HONEYPOT_FIELD_NAME). */
+  const HONEYPOT_FIELD_NAME = "hp_address";
+  const SYS = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
+
+  it("a filled trap is answered like success and stores nothing; an empty one stores the message", async () => {
+    // #1829 — the form is a module whose fields save_forms registers.
+    const created = await execute(registry, adapter, SYSTEM_CTX, "modules.create", {
+      slug: `rev-forms-${crypto.randomUUID().slice(0, 8)}`,
+      displayName: "Contact form",
+      html: '<form data-caelo-form="contact" hidden><input type="email" name="email"><button type="submit"></button></form>',
     });
-    expect(c.ok).toBe(true);
-    const submit = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
+    if (!created.ok) throw new Error(JSON.stringify(created.error));
+    const saved = await runPluginOperation({
+      invocation: SYS,
+      pluginSlug: "forms",
+      operationName: "save_forms",
+      args: { moduleIds: [(created.value as { moduleId: string }).moduleId] },
+    });
+    expect(saved.ok).toBe(true);
+
+    const trapped = await runPluginOperation({
+      invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: {
-        formSlug: "contact",
-        data: { email: "a@b.c" },
-        honeypot: "bot-fill",
-        captchaToken: "dev",
-      },
+      args: { formSlug: "contact", data: { email: "a@b.c" }, [HONEYPOT_FIELD_NAME]: "bot-fill" },
     });
-    expect(submit.ok).toBe(true);
-    if (!submit.ok) return;
-    const v = submit.value as { honeypot?: boolean };
-    expect(v.honeypot).toBe(true);
-    // The status should be 'spam', not 'new'. List filtered by status='spam'
-    // should include the row.
+    expect(trapped.ok).toBe(true);
+    if (!trapped.ok) return;
+    expect(trapped.value).toEqual({ submissionId: "00000000-0000-0000-0000-000000000000" });
+
+    const real = await runPluginOperation({
+      invocation: SYS,
+      pluginSlug: "forms",
+      operationName: "submit",
+      args: { formSlug: "contact", data: { email: "real@user.com" }, [HONEYPOT_FIELD_NAME]: "" },
+    });
+    expect(real.ok).toBe(true);
+
     const list = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
+      invocation: SYS,
       pluginSlug: "forms",
       operationName: "list_submissions",
-      args: { status: "spam" },
+      args: { formSlug: "contact" },
     });
-    expect(list.ok).toBe(true);
-    if (!list.ok) return;
-    const rows = (list.value as { submissions: Array<{ status: string }> }).submissions;
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows[0]?.status).toBe("spam");
-  });
-
-  it("empty honeypot lands as new", async () => {
-    const submit = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: "contact",
-        data: { email: "real@user.com" },
-        honeypot: "",
-        captchaToken: "dev",
-      },
-    });
-    expect(submit.ok).toBe(true);
-    if (!submit.ok) return;
-    const v = submit.value as { honeypot?: boolean };
-    expect(v.honeypot).toBeUndefined();
+    if (!list.ok) throw new Error(list.error.message);
+    const rows = (list.value as { submissions: Array<{ status: string; data: object }> })
+      .submissions;
+    expect(rows).toEqual([
+      expect.objectContaining({ status: "new", data: { email: "real@user.com" } }),
+    ]);
   });
 });

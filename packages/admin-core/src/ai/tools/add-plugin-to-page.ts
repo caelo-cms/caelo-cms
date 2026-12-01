@@ -5,7 +5,7 @@
  * `<div data-caelo-plugin>` placeholder on a specific page in one
  * tool call, instead of asking the operator to hand-edit template
  * HTML. The placeholder is the contract the static-generator's
- * plugin-pass + the plugin's Web Component both consume.
+ * plugin-pass bakes into (`staticRender`).
  *
  * Implementation: the placeholder lives inside a synthetic module
  * (one per page x plugin instance), which slots into the page's
@@ -19,7 +19,10 @@
  *      registry — covers Tier-1 directly + Tier-2 stubs from v0.2.16's
  *      DB load, with an explicit error for Tier-2 since execution
  *      isn't wired yet).
- *   2. block exists on the page.
+ *   2. the plugin bakes something into the placeholder (`staticRender`);
+ *      a plugin that binds to a module the AI writes (forms, comments)
+ *      is refused with its skill named (#1829).
+ *   3. block exists on the page.
  */
 
 import { loadedPlugins } from "@caelo-cms/plugin-host";
@@ -47,8 +50,8 @@ export const addPluginToPageTool: ToolDefinitionWithHandler<
 > = {
   name: "add_plugin_to_page",
   description:
-    "Place an active plugin's output (contact form, ratings, newsletter signup …) on ONE page at a block + position, e.g. 'add the contact form to /about'. Active slugs: `list_plugins`. " +
-    "Comments: follow the comments skill instead (this places only the list, without a form). " +
+    "Place an active plugin's baked output (e.g. a language switcher) on ONE page at a block + position. Active slugs: `list_plugins`. " +
+    "Only for plugins that render into the placeholder; a plugin whose visitors see a module you write (forms, comments) refuses and names its skill — follow that instead. " +
     'Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin="<slug>" data-page-id="{{page.id}}"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.',
   schema: addPluginToPageToolInput,
   inputSchema: {
@@ -75,6 +78,12 @@ export const addPluginToPageTool: ToolDefinitionWithHandler<
         ok: false,
         content: `plugin "${input.pluginSlug}" is not loaded. Check /settings/plugins for installed plugins; the slug must match exactly.`,
       };
+    }
+    // #1829 — a placeholder is filled only by a plugin's staticRender. For
+    // any other plugin it stays an empty box on the built page while the
+    // tool reports success, which is how a placed form showed nothing.
+    if (loaded.definition.staticRender === undefined) {
+      return { ok: false, content: nothingToRender(loaded.slug, loaded.definition.skills) };
     }
 
     // 2. Confirm the page exists before splicing.
@@ -164,6 +173,22 @@ export const addPluginToPageTool: ToolDefinitionWithHandler<
     };
   },
 };
+
+/**
+ * The refusal for a plugin with nothing to bake: what visitors would see,
+ * and where the AI learns the plugin's own way onto a page.
+ */
+export function nothingToRender(
+  slug: string,
+  skills: ReadonlyArray<{ readonly slug: string }> | undefined,
+): string {
+  const named = (skills ?? []).map((s) => `"${s.slug}"`);
+  const next =
+    named.length > 0
+      ? `Load its skill ${named.join(" / ")} with load_skill and follow it: visitors see a module you write, which the plugin's runtime binds to.`
+      : "It has no way onto a page through a placeholder; tell the operator what it does instead (get_plugin).";
+  return `plugin "${slug}" renders nothing into a placeholder, so add_plugin_to_page would place an empty box. Nothing was placed. ${next}`;
+}
 
 function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
