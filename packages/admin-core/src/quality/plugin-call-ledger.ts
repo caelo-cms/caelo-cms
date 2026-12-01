@@ -200,17 +200,22 @@ async function runClaimed<T>(
       ),
     );
   }, PLUGIN_CALL_RENEW_MS);
-  let answer: T;
+  // The claim holds until its record is written, not only until the
+  // plugin answered: a record queued behind a busy database past the lease
+  // would let another process start the same call meanwhile.
   try {
-    answer = await call();
-  } catch (e) {
+    let answer: T;
+    try {
+      answer = await call();
+    } catch (e) {
+      await finish(deps, target, null);
+      throw e;
+    }
+    await finish(deps, target, answer);
+    return answer;
+  } finally {
     clearInterval(renewal);
-    await finish(deps, target, null);
-    throw e;
   }
-  clearInterval(renewal);
-  await finish(deps, target, answer);
-  return answer;
 }
 
 /**
