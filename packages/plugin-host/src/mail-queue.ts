@@ -25,7 +25,7 @@
  *   from a call someone decided on: a worker or system call (the Owner's
  *   grant working unattended), the Owner panel, an approved tool call, or a
  *   visitor's own request on the gateway. A render (it runs on every
- *   preview), a page-output observer or a batch job (staged work, before
+ *   preview), a content-feed call or a batch job (staged work, before
  *   Publish live) and a chat (its work waits on its branch) never queue or
  *   send. A render never mints an unsubscribe link either: the token is the
  *   whole proof of a one-click unsubscribe.
@@ -146,7 +146,7 @@ async function unsubscribeHeaders(
 /** Origins that never queue or send a mail (see the file comment). */
 const NO_MAIL_ORIGINS: ReadonlySet<PluginInvocation["origin"]> = new Set([
   "render",
-  "observer",
+  "feed",
   "batch",
   "chat",
 ]);

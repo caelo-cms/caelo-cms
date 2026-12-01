@@ -238,6 +238,7 @@ import {
   proposeUrlMigrationOp,
   rejectUrlMigrationOp,
 } from "./ops/content/url_migrations.js";
+import { CONTENT_FEED_OPS } from "./ops/content_feed.js";
 import { issueCredentialOp, listCredentialHandoffsOp } from "./ops/credential_handoffs.js";
 import { DATA_IMPORT_OPS } from "./ops/data-import-ops.js";
 import {
@@ -461,7 +462,6 @@ import {
 } from "./ops/owner_settings_staging.js";
 import { anyBootstrapTokenIssuedOp, insertBootstrapTokenOp } from "./ops/owner-bootstrap-tokens.js";
 import { appendPageLogOp, listPageLogOp } from "./ops/page_log.js";
-import { PAGE_OUTPUT_OPS } from "./ops/page_output.js";
 import { listPendingProposalsAcrossDomainsOp } from "./ops/pending_proposals.js";
 import { appliedAdminMigrationsOp, appliedPublicMigrationsOp } from "./ops/platform_health.js";
 import { platformUpdatesAgentStatusOp } from "./ops/platform-update-agent.js";
@@ -1440,8 +1440,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(executePluginConfigProposalOp);
   registry.register(rejectPluginConfigProposalOp);
   registry.register(listPendingPluginConfigProposalsOp);
-  // Epic #1644 (#1647) — page output delivered to plugin observers at a Stage.
-  for (const op of PAGE_OUTPUT_OPS) registry.register(op as never);
+  // #1843 — the content feed's bookkeeping (Stage deliveries, full passes, status).
+  for (const op of CONTENT_FEED_OPS) registry.register(op as never);
   for (const op of AI_LEDGER_OPS) registry.register(op as never);
   for (const op of PLUGIN_BATCH_OPS) registry.register(op as never);
   for (const op of COLLECTION_GC_OPS) registry.register(op as never);

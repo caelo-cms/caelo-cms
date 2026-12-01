@@ -12,6 +12,7 @@ import {
   type PluginManifest,
 } from "@caelo-cms/plugin-sdk";
 import { z } from "zod";
+import type { HostAdminQuery } from "./host-admin-query.js";
 import { sandboxEntrySource, sandboxPreludeSource } from "./sandbox-entry.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import {
@@ -427,9 +428,17 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
     if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
     return purposes.list();
   }
+  if (method === "feed.requestFullPass") {
+    const feed = ctx.feed;
+    if (!feed) throw new Error("SandboxCapabilityDenied: page_output");
+    if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
+    return feed.requestFullPass();
+  }
   if (method.startsWith("adminQuery.")) {
     const adminQuery = (ctx as PluginContextTier1).adminQuery;
     if (!adminQuery) throw new Error("SandboxCapabilityDenied: cms_admin_schema");
+    const bulk = await brokerBulkStorage(adminQuery as HostAdminQuery, method, args);
+    if (bulk !== NOT_BULK) return bulk;
     if (method === "adminQuery.upsert") {
       // #1659 — private storage only, so it never reaches the `query.` switch.
       const [t, key, values, options] = z
@@ -483,6 +492,76 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
       return ctx.captcha.requireProof(z.tuple([z.string().nullable()]).parse(args)[0]);
     default:
       throw new Error("SandboxMethodDenied");
+  }
+}
+
+const NOT_BULK: unique symbol = Symbol("not a bulk call");
+const scalar = z.union([z.string().max(2000), z.number(), z.boolean()]);
+/** What one bulk-read page may take: its answer crosses the child's line with its envelope. */
+const BULK_PAGE_BYTES = SANDBOX_MESSAGE_BYTES - 64 * 1024;
+
+/** #1843 — the bulk storage calls (bulk-storage.ts); the host handle checks tables and columns. */
+async function brokerBulkStorage(
+  adminQuery: HostAdminQuery,
+  method: string,
+  args: unknown[],
+): Promise<unknown> {
+  switch (method) {
+    case "adminQuery.readAllPage": {
+      const [t, filter, after] = z
+        .tuple([table, record, z.string().uuid().nullable()])
+        .parse([args[0], args[1] ?? {}, args[2] ?? null]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.readAllPage(t, filter, after, BULK_PAGE_BYTES);
+    }
+    case "adminQuery.readByKeysPage": {
+      const [t, column, values, cursor] = z
+        .tuple([
+          table,
+          table,
+          z.array(scalar).max(10_000),
+          z
+            .object({ chunk: z.number().int().min(0), afterId: z.string().uuid().nullable() })
+            .strict()
+            .nullable(),
+        ])
+        .parse([args[0], args[1], args[2], args[3] ?? null]);
+      if (args.length > 4) throw new Error("InvalidArguments");
+      return adminQuery.readByKeysPage(t, column, values, cursor, BULK_PAGE_BYTES);
+    }
+    case "adminQuery.distinct": {
+      const [t, column, filter] = z
+        .tuple([table, table, record])
+        .parse([args[0], args[1], args[2] ?? {}]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.distinct(t, column, filter);
+    }
+    case "adminQuery.insertMany": {
+      const [t, rows] = z.tuple([table, z.array(record).max(1000)]).parse(args);
+      return adminQuery.insertMany(t, rows);
+    }
+    case "adminQuery.upsertMany": {
+      const [t, rows, options] = z
+        .tuple([
+          table,
+          z
+            .array(z.object({ key: z.record(z.string(), scalar), values: record }).strict())
+            .max(1000),
+          z
+            .object({ ifExists: z.enum(["update", "keep"]).optional() })
+            .strict()
+            .optional(),
+        ])
+        .parse([args[0], args[1], args[2]]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.upsertMany(t, rows, options);
+    }
+    case "adminQuery.deleteMany": {
+      const [t, ids] = z.tuple([table, z.array(id).max(1000)]).parse(args);
+      return adminQuery.deleteMany(t, ids);
+    }
+    default:
+      return NOT_BULK;
   }
 }
 
@@ -772,6 +851,7 @@ export async function runSandboxWithBundler(
       collections: Object.keys(context.collections ?? {}),
       hasChatTools: Boolean(context.chatTools),
       hasChanges: Boolean(context.changes),
+      hasFeed: Boolean(context.feed),
       hasCms: Boolean((context as PluginContextTier1).cms),
       hasAi: Boolean((context as PluginContextTier1).ai),
       hasEmail: Boolean((context as PluginContextTier1).email),

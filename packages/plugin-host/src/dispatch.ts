@@ -373,8 +373,12 @@ export function assertInvocationConsistent(
   if (invocation.origin === "chat" && !invocation.chatBranchId) {
     throw new Error("PluginInvocationInvalid: a chat invocation needs the chat's branch");
   }
-  if (invocation.origin === "observer" && !invocation.stageRunId) {
-    throw new Error("PluginInvocationInvalid: an observer invocation needs its Stage's run id");
+  // #1843 — a Stage's run binds collection writes to that Stage's index;
+  // only a content-feed call a Stage's build makes may name one.
+  if (invocation.stageRunId && invocation.origin !== "feed") {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}" names a Stage run; only a content-feed call of a Stage's build does`,
+    );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
     throw new Error(

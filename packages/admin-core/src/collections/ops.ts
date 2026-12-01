@@ -28,7 +28,7 @@ import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { commitPageOutputRun, discardPageOutputRun } from "../ops/page_output.js";
+import { commitContentFeedRun, discardContentFeedRun } from "../ops/content_feed.js";
 import { jsonbParam } from "../sql-helpers.js";
 import { collectionIndexProgressOp, collectionIndexResetProgressOp } from "./progress.js";
 
@@ -148,7 +148,7 @@ export const collectionsFinishStageOp = defineOperation({
   input: z
     .object({
       runId: uuid,
-      /** Plugins whose page-output observer failed in this Stage. */
+      /** Plugins whose content-feed handler failed in this Stage. */
       failed: z
         .array(z.object({ pluginId: uuid, error: z.string().max(2000) }).strict())
         .max(64)
@@ -219,7 +219,7 @@ export const collectionsFinishStageOp = defineOperation({
         ),
       );
     const planned = await planCollections(tx, input);
-    await commitPageOutputRun(tx, {
+    await commitContentFeedRun(tx, {
       runId: input.runId,
       failedPluginIds: input.failed.map((f) => f.pluginId),
     });
@@ -234,7 +234,7 @@ export const collectionsFinishStageOp = defineOperation({
 /**
  * Plans a Stage's collection releases (inside `collections.finish_stage`):
  * each active collection's release is carried over, pending with its
- * members, or failed (the plugin's observer failed, or its embedding model
+ * members, or failed (the plugin's feed handler failed, or its embedding model
  * is missing: the run's writes of that plugin are discarded).
  */
 async function planCollections(
@@ -260,10 +260,10 @@ async function planCollections(
       await tx.execute(sql`
         INSERT INTO collection_releases (run_id, plugin_id, collection, state, previous_run_id, error, finished_at)
         VALUES (${input.runId}::uuid, ${c.pluginId}::uuid, ${c.collection}, 'failed', ${previous?.run_id ?? null},
-                ${`the plugin's page-output observer failed: ${failure}`}, now())
+                ${`the plugin's content-feed handler failed: ${failure}`}, now())
         ON CONFLICT (run_id, plugin_id, collection) DO NOTHING
       `);
-      // What the observer wrote before it failed is not its delivery: its
+      // What the handler wrote before it failed is not its delivery: its
       // pages are delivered again by the next Stage, so these partial
       // writes are discarded, never claimed by a later index.
       await tx.execute(sql`
@@ -282,7 +282,7 @@ async function planCollections(
     // earlier release still being built keeps its own, this one builds
     // them in too, on the newest ready release. A Stage not yet planned
     // keeps its writes (still running, or finished before its plan
-    // discarded a failed observer's partial writes): its own plan or its
+    // discarded a failed handler's partial writes): its own plan or its
     // discard decides them. The per-collection lock orders this with that
     // plan and with every index completion.
     const claimed = (await tx.execute(sql`
@@ -337,7 +337,7 @@ async function supersede(
   runId: string,
   reason: string,
 ): Promise<{ superseded: true; pending: 0; carried: 0; failed: number }> {
-  await discardPageOutputRun(tx, runId);
+  await discardContentFeedRun(tx, runId);
   await tx.execute(sql`
     UPDATE collection_changes SET discarded_at = now()
     WHERE run_id = ${runId}::uuid AND applied_run_id IS NULL AND discarded_at IS NULL
@@ -582,9 +582,9 @@ export const collectionUnstartedRunsOp = defineOperation({
 });
 
 /**
- * A failed Stage: what its observers wrote is discarded, never claimed by a
- * later index. Its page output never happened (page_output.discard_run), so
- * the next Stage delivers those pages again and the observers write what
+ * A failed Stage: what its feed handlers wrote is discarded, never claimed by a
+ * later index. Its page output never happened (content_feed.discard_run), so
+ * the next Stage delivers those pages again and the handlers write what
  * still holds; a page unpublished in between must not live on in the index
  * through an abandoned write.
  */

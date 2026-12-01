@@ -84,7 +84,20 @@ export default definePlugin<PluginContextTier1>({
   config: SEO_CONFIG,
   structuredDataOperation: STRUCTURED_DATA_OPERATION,
   sitemapEntriesOperation: SITEMAP_ENTRIES_OPERATION,
-  pageOutputObserver: { operation: OBSERVE_OPERATION },
+  // #1843 — every staged page with its stored index row; the handler
+  // answers the rows that changed, and core stores them in bulk.
+  contentFeed: {
+    operation: OBSERVE_OPERATION,
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        details: ["output"],
+        ownRows: [{ table: PAGE_INDEX_TABLE, key: "page_id" }],
+      },
+    ],
+  },
   auditFindingsOperation: AUDIT_OPERATION,
   writeHintsOperation: WRITE_HINTS_OPERATION,
   // #1757, #1758 — the SEO texts, alt texts and robots.txt proposals the AI writes too.

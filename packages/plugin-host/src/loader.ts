@@ -1538,15 +1538,15 @@ function preflightRegistration(
   // Epic #1107 — list sources, list types and list-resolve overlays each
   // change what pages render, so each needs its own grant; refused here,
   // before any side effect, like tools and workers above.
-  // Epic #1644 — collections, page output and batch jobs each need their grant.
+  // Epic #1644 — collections, the content feed and batch jobs each need their grant.
   if (Object.keys(def.collections ?? {}).length > 0 && !grantedCaps.has("collections")) {
     throw new Error(
       `plugin "${def.slug}" declares collections without the collections capability — registration refused`,
     );
   }
-  if (def.pageOutputObserver !== undefined && !grantedCaps.has("page_output")) {
+  if (def.contentFeed !== undefined && !grantedCaps.has("page_output")) {
     throw new Error(
-      `plugin "${def.slug}" declares a page-output observer without the page_output capability — registration refused`,
+      `plugin "${def.slug}" declares a content feed without the page_output capability — registration refused`,
     );
   }
   // #1654 — a visitor conversation spends the Owner's visitor-AI budget.

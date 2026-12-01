@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * The content feed (#1843, docs/plugin-page-output.md "Content feed"):
+ * Caelo reads once and hands every plugin what it subscribed to.
+ *
+ * A plugin declares one handler operation and its subscriptions. Core
+ * walks the items of each chunk once, with a few bulk reads that cover
+ * every subscription of every plugin, and calls each plugin with its part.
+ * The handler answers with own rows to write and collection entries, which
+ * core stores in bulk, and may name in `needs` what it lacks: core fetches
+ * that for the whole chunk and calls once more. A feed handler reads no
+ * core content itself (`ctx.cms` refuses it with the next step).
+ *
+ * Needs the `page_output` grant. In a feed call the plugin may write only
+ * its collections and its private storage, never a public table.
+ */
+
+import { z } from "zod";
+import type { PageOutputFacts, PlacementChange } from "./page-output.js";
+
+/**
+ * What items are read from. `stage`: the staged build, as Publish live
+ * ships it. (Wave 3 of #1843 adds `draft`.)
+ */
+export const CONTENT_FEEDS = ["stage"] as const;
+export type ContentFeedName = (typeof CONTENT_FEEDS)[number];
+
+/** What one item is. (Waves 3 and 4 of #1843 add modules, shared content and lists.) */
+export const CONTENT_FEED_ITEMS = ["pages"] as const;
+export type ContentFeedItems = (typeof CONTENT_FEED_ITEMS)[number];
+
+/**
+ * What a page item carries. `output`: its {@link PageOutputFacts}.
+ * `settings`: the plugin's own settings for the page, its modules and its
+ * content instances (`entityConfig`).
+ */
+export const PAGE_FEED_DETAILS = ["output", "settings"] as const;
+export type PageFeedDetail = (typeof PAGE_FEED_DETAILS)[number];
+
+/** Pages per feed call. */
+export const FEED_CALL_PAGES = 200;
+/** The bytes one call's pages may take: an installed plugin's call crosses the sandbox's 1 MB line. */
+export const FEED_CALL_BYTES = 768 * 1024;
+/** Other pages one answer's `needs` may name. */
+export const FEED_NEEDS_PAGES_MAX = 200;
+/** Values per own table one answer's `needs` may name. */
+export const FEED_NEEDS_KEYS_MAX = 1000;
+/** What a run's inputs (`args.run`) may take, serialized: they travel with every call. */
+export const FEED_RUN_INPUT_BYTES = 256 * 1024;
+
+const ident = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
+
+const subscription = z
+  .object({
+    /** The subscription a call is for (`ContentFeedArgs.subscription`). */
+    name: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/),
+    feed: z.enum(CONTENT_FEEDS),
+    items: z.enum(CONTENT_FEED_ITEMS),
+    /** What each item carries; see {@link PAGE_FEED_DETAILS}. */
+    details: z.array(z.enum(PAGE_FEED_DETAILS)).max(PAGE_FEED_DETAILS.length).optional(),
+    /**
+     * The plugin's own rows that come with each item: every row of the
+     * `adminSchema` table whose `key` column holds the item's id. The key
+     * must lead a declared index (docs/plugin-indexes.md).
+     */
+    ownRows: z
+      .array(z.object({ table: ident, key: ident }).strict())
+      .max(4)
+      .optional(),
+    /**
+     * Placement steps: the plugin treats a module by how many pages it is
+     * on (a footer on every page counts differently from a block on
+     * three). The thresholds are int fields of the plugin's configuration,
+     * by path; a module whose placement count crosses one (or, with
+     * `halfFrom`, comes to be on more than half of all pages while on at
+     * least `halfFrom`) makes every page it is on come again.
+     */
+    placementSteps: z
+      .object({
+        thresholds: z.array(z.string().min(1).max(200)).min(1).max(4),
+        halfFrom: z.number().int().min(2).max(100_000).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+/** Manifest form of `contentFeed`. */
+export const contentFeedManifest = z
+  .object({
+    /** The handler operation; it must be in `operations`. */
+    operation: z.string().min(1).max(120),
+    subscriptions: z.array(subscription).min(1).max(8),
+    /**
+     * Read once per run and handed to every call of it (`args.run`).
+     * `lists`: configuration paths whose values are list ids. `ownTables`:
+     * `adminSchema` tables read whole. At most {@link FEED_RUN_INPUT_BYTES}.
+     */
+    runInputs: z
+      .object({
+        lists: z.array(z.string().min(1).max(200)).max(16).optional(),
+        ownTables: z.array(ident).max(8).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .superRefine((m, ctx) => {
+    const names = new Set<string>();
+    const pairs = new Set<string>();
+    for (const [i, s] of m.subscriptions.entries()) {
+      if (names.has(s.name))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "name"],
+          message: `a subscription named "${s.name}" is declared twice`,
+        });
+      names.add(s.name);
+      const pair = `${s.feed}/${s.items}`;
+      if (pairs.has(pair))
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i],
+          message: `two subscriptions read ${s.items} from the ${s.feed} feed — declare one and list every detail it needs`,
+        });
+      pairs.add(pair);
+      if (new Set(s.details ?? []).size !== (s.details ?? []).length)
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "details"],
+          message: "a detail is listed twice",
+        });
+    }
+  });
+
+export type ContentFeedManifest = z.infer<typeof contentFeedManifest>;
+export type ContentFeedSubscription = ContentFeedManifest["subscriptions"][number];
+
+/** A row of the plugin's own storage, as `ctx.adminQuery.list` returns it. */
+export type ContentFeedRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The plugin's own settings that reach a page (`details: ["settings"]`),
+ * each kind only when the plugin keeps settings of it (`entityConfig`).
+ */
+export interface ContentFeedSettings {
+  /** The page's own settings; null when the plugin keeps no page settings. */
+  readonly page: Readonly<Record<string, unknown>> | null;
+  /** Per module on the page. */
+  readonly modules: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  /** Per content instance on the page. */
+  readonly contentInstances: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+}
+
+/** One page of a feed call. */
+export interface ContentFeedPage {
+  readonly pageId: string;
+  /** With `details: ["output"]`. */
+  readonly output?: PageOutputFacts;
+  /** With `details: ["settings"]`. */
+  readonly settings?: ContentFeedSettings;
+  /** Per `ownRows` table, the plugin's rows whose key column holds this page's id. */
+  readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
+}
+
+/** One entry of a list a run input names, with its children. */
+export interface ContentFeedListEntry {
+  readonly node: string;
+  readonly values: Readonly<Record<string, unknown>>;
+  readonly children: readonly ContentFeedListEntry[];
+}
+
+/** A list a run input names. */
+export interface ContentFeedList {
+  readonly id: string;
+  readonly items: readonly ContentFeedListEntry[];
+}
+
+/** What a run reads once and hands to every call (`runInputs`). */
+export interface ContentFeedRunInputs {
+  /** Per configuration path: the list its value names, or null when it names none. */
+  readonly lists: Readonly<Record<string, ContentFeedList | null>>;
+  /** Per table: every row of it. */
+  readonly ownTables: Readonly<Record<string, readonly ContentFeedRow[]>>;
+}
+
+/** Why a full pass runs. */
+export type ContentFeedPassReason = "new" | "version" | "settings" | "request";
+
+/** A full pass's progress, on its calls. */
+export interface ContentFeedPassProgress {
+  /** The same on every call of one pass, new for the next. */
+  readonly id: string;
+  readonly reason: ContentFeedPassReason;
+  /** Pages delivered so far, and the pages of the store when the pass began. */
+  readonly done: number;
+  readonly total: number;
+}
+
+/** What a previous answer's `needs` asked for. */
+export interface ContentFeedMore {
+  /** The pages named, with the details of the subscription. */
+  readonly pages: readonly ContentFeedPage[];
+  /** Per table, the rows whose named column holds one of the named values. */
+  readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
+}
+
+/** What a feed handler is called with. */
+export interface ContentFeedArgs {
+  readonly feed: ContentFeedName;
+  /** The subscription's name. */
+  readonly subscription: string;
+  /**
+   * The Stage whose build delivers this call (its deploy run): collection
+   * writes belong to its index. Null in a full pass: they go to the next
+   * Stage's index, as a batch's do.
+   */
+  readonly runId: string | null;
+  /** Set on the calls of a full pass. */
+  readonly pass: ContentFeedPassProgress | null;
+  /** Changed or new pages (empty on the final call). */
+  readonly pages: readonly ContentFeedPage[];
+  /** Pages the plugin saw before that are gone (final call only). */
+  readonly removed: readonly string[];
+  /** Placement counts that changed (final call only). */
+  readonly placementChanges: readonly PlacementChange[];
+  /** True on the last call of a Stage or of a full pass. */
+  readonly final: boolean;
+  /** Published pages in this build, for "more than half of all pages" rules. */
+  readonly publishedPageCount: number;
+  readonly run: ContentFeedRunInputs;
+  /** The answer to the previous call's `needs`; null otherwise. */
+  readonly more: ContentFeedMore | null;
+}
+
+const keyValue = z.union([z.string().max(2000), z.number(), z.boolean()]);
+const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
+
+/**
+ * What a feed handler answers. Core stores it in bulk; an answer of
+ * `undefined` or `null` stores nothing.
+ *
+ * - `rows`: per own table, rows to write by key (`upsert`, the key's one
+ *   row) and keys whose rows to delete.
+ * - `collections`: per collection, documents to upsert and delete,
+ *   replacements by field, and the search profile.
+ * - `needs`: what the handler lacks. Core fetches it for the whole chunk
+ *   and calls once more with `more`; once per chunk.
+ */
+export const contentFeedAnswer = z
+  .object({
+    rows: z
+      .record(
+        ident,
+        z
+          .object({
+            upsert: z
+              .array(
+                z
+                  .object({
+                    key: z.record(ident, keyValue),
+                    values: z.record(ident, z.unknown()),
+                  })
+                  .strict(),
+              )
+              .max(10_000)
+              .optional(),
+            delete: z.array(z.record(ident, keyValue)).max(10_000).optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    collections: z
+      .record(
+        collectionName,
+        z
+          .object({
+            upsert: z.array(z.record(z.string(), z.unknown())).max(10_000).optional(),
+            delete: z.array(z.string().min(1).max(500)).max(10_000).optional(),
+            replace: z
+              .array(
+                z
+                  .object({
+                    field: z.string().max(40),
+                    values: z.array(z.string().max(500)).max(10_000),
+                    docs: z.array(z.record(z.string(), z.unknown())).max(10_000),
+                  })
+                  .strict(),
+              )
+              .max(16)
+              .optional(),
+            profile: z.record(z.string(), z.unknown()).optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    needs: z
+      .object({
+        pages: z.array(z.string().uuid()).optional(),
+        ownRows: z
+          .record(ident, z.object({ column: ident, values: z.array(keyValue) }).strict())
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export type ContentFeedAnswer = z.input<typeof contentFeedAnswer>;
+
+/** `ctx.feed`: the plugin's own place in the content feed. */
+export interface PluginFeed {
+  /**
+   * Ask for a full pass: every page of the staged page store again, in the
+   * background, in chunks, with progress (`content_feed.status`). For a
+   * plugin whose derived state needs rebuilding for a reason core cannot
+   * see. A new version or new settings start one without asking.
+   */
+  requestFullPass(): Promise<void>;
+}

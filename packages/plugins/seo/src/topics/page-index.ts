@@ -3,22 +3,23 @@
 /**
  * The seo plugin's index of the published site (#1759): per page its path,
  * title, page type, terms and the pages its content links to, kept from
- * core's page output at every Stage (the `page_output` observer, #1647).
+ * core's page output (the content feed, #1843).
  *
  * It is what the topic and link tools read: how many published articles
  * carry a term, which pages link to a page, how many clicks a page is from
  * the home page. It describes what the site publishes, not drafts, which
  * is what those numbers are about. Derived state, rebuilt from the source:
- * a new plugin version or settings digest makes core deliver every page
- * again, and the observer writes only rows that changed.
+ * a new plugin version or settings digest makes core's full pass deliver
+ * every page again, and the feed handler answers only rows that changed.
  *
  * Links in the layout (menus, footers) are left out: they link every page
  * from every page and would drown what the content says about a page.
  */
 
 import type {
+  ContentFeedAnswer,
+  ContentFeedArgs,
   PageOutputFacts,
-  PageOutputObserverArgs,
   PluginContextTier1,
 } from "@caelo-cms/plugin-sdk";
 
@@ -77,7 +78,7 @@ export function rowOfFacts(f: PageOutputFacts): PageIndexValues {
 }
 
 /** Whether a stored row already says what `values` says. */
-function same(row: PageIndexRow, values: PageIndexValues): boolean {
+function same(row: Readonly<Record<string, unknown>>, values: PageIndexValues): boolean {
   return (
     row.path === values.path &&
     row.title === values.title &&
@@ -104,29 +105,34 @@ export async function rowsOf(ctx: Ctx, pageIds: readonly string[]): Promise<Page
 }
 
 /**
- * The page-output observer: write the delivered pages' rows (only those
- * that changed) and, on the Stage's last call, drop the pages it no
- * longer ships.
+ * The content-feed handler: the delivered pages' rows that changed (each
+ * page comes with its stored row, `ownRows`), and on the last call of a
+ * Stage or a full pass the pages the site no longer ships. Pure: core
+ * stores the answer in bulk.
  */
-export async function observePageOutput(ctx: Ctx, args: PageOutputObserverArgs): Promise<void> {
-  const q = adminQueryOf(ctx);
-  const stored = new Map(
-    (
-      await rowsOf(
-        ctx,
-        args.pages.map((p) => p.pageId),
-      )
-    ).map((r) => [r.page_id, r]),
-  );
-  for (const f of args.pages) {
-    const values = rowOfFacts(f);
-    const row = stored.get(f.pageId);
-    if (!row) await q.insert(PAGE_INDEX_TABLE, values);
-    else if (!same(row, values)) await q.update(PAGE_INDEX_TABLE, row.id, values);
+export function feedPageIndex(args: ContentFeedArgs): ContentFeedAnswer {
+  const upsert: { key: { page_id: string }; values: Record<string, unknown> }[] = [];
+  for (const page of args.pages) {
+    if (!page.output) continue;
+    const { page_id, ...values } = rowOfFacts(page.output);
+    const stored = page.ownRows[PAGE_INDEX_TABLE] ?? [];
+    if (
+      stored.length === 1 &&
+      same(stored[0] as Readonly<Record<string, unknown>>, { page_id, ...values })
+    )
+      continue;
+    upsert.push({ key: { page_id }, values });
   }
-  if (args.final && args.removed.length > 0) {
-    for (const row of await rowsOf(ctx, args.removed)) await q.delete(PAGE_INDEX_TABLE, row.id);
-  }
+  const remove = args.final ? args.removed.map((page_id) => ({ page_id })) : [];
+  if (upsert.length === 0 && remove.length === 0) return {};
+  return {
+    rows: {
+      [PAGE_INDEX_TABLE]: {
+        ...(upsert.length > 0 ? { upsert } : {}),
+        ...(remove.length > 0 ? { delete: remove } : {}),
+      },
+    },
+  };
 }
 
 /** Most rows the tools read: past it they say so instead of answering on part of the site. */

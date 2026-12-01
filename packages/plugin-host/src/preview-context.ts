@@ -38,7 +38,18 @@ export function previewContext(ctx: PluginContext | PluginContextTier1): PluginC
         }
       : {}),
     ...(author.adminQuery
-      ? { adminQuery: Object.freeze({ ...query(author.adminQuery), upsert: forbidden }) }
+      ? {
+          adminQuery: Object.freeze({
+            ...query(author.adminQuery),
+            readAll: author.adminQuery.readAll.bind(author.adminQuery),
+            readByKeys: author.adminQuery.readByKeys.bind(author.adminQuery),
+            distinct: author.adminQuery.distinct.bind(author.adminQuery),
+            upsert: forbidden,
+            insertMany: forbidden,
+            upsertMany: forbidden,
+            deleteMany: forbidden,
+          }),
+        }
       : {}),
   });
 }

@@ -130,7 +130,7 @@ async function fixtureManifest(): Promise<PluginManifest> {
     mailUnsubscribe: newsletter.mailUnsubscribe,
     collections: search.collections,
     collectionOperations: search.collectionOperations,
-    pageOutputObserver: search.pageOutputObserver,
+    contentFeed: search.contentFeed,
     batchOperations: search.batchOperations,
     tools: search.tools,
     skills: search.skills,

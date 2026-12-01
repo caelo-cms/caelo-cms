@@ -31,6 +31,15 @@ import type { ListOverlayIssue, LiveBuildUrls, PageUrlStyle } from "@caelo-cms/s
 import { resolveAgentFiles, type SiteAgentFiles } from "./agent-files.js";
 import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
 import {
+  type DeliveredPage,
+  type FeedStageFinish,
+  feedStageDeliver,
+  feedStageFinish,
+  feedStageNeeds,
+  hasStageFeedSubscribers,
+  type OfferedPage,
+} from "./content-feed/stage.js";
+import {
   hasContentVariantContributors,
   type ResolvedContentVariants,
   resolveContentVariants,
@@ -70,15 +79,6 @@ import {
   resolveListSources,
 } from "./list-source-resolution.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
-import {
-  type DeliveredPage,
-  finishPageOutput,
-  type OfferedPage,
-  observePageOutputs,
-  type PageOutputFinish,
-  pageOutputNeeds,
-  pageOutputObservers,
-} from "./page-output-host.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import { recordPluginError } from "./runtime-health.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
@@ -182,22 +182,22 @@ export interface BuildPluginServices {
   staticRender(pluginSlug: string, pageId: string, context: StaticRenderContext): Promise<string>;
   /** #1763 — the files for agents the build writes (`/llms.txt`), as plugins switch them. */
   resolveAgentFiles(): Promise<SiteAgentFiles>;
-  /** #1647 — whether any active plugin observes page output (else the build sends none). */
-  hasPageOutputObservers(): Promise<boolean>;
-  /** #1647 — which offered pages some observer has not seen in this form. */
-  pageOutputNeeds(
+  /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
+  hasFeedSubscribers(): Promise<boolean>;
+  /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
+  feedStageNeeds(
     runId: string,
     pages: OfferedPage[],
     publishedPageCount: number,
   ): Promise<string[]>;
-  /** #1647 — the facts of pages an observer needs. */
-  observePageOutputs(runId: string, pages: DeliveredPage[]): Promise<void>;
-  /** #1647 — the end of the build: every built page and the placement counts. */
-  finishPageOutput(
+  /** #1843 — the facts of those pages: kept in the store and delivered to the plugins. */
+  feedStageDeliver(runId: string, pages: DeliveredPage[]): Promise<void>;
+  /** #1843 — the end of the build: every built page and the placement counts. */
+  feedStageFinish(
     runId: string,
     builtPageIds: string[],
     moduleCounts: [string, number][],
-  ): Promise<PageOutputFinish>;
+  ): Promise<FeedStageFinish>;
 }
 
 /** What one `staticRender` of a build renders for: the origin, URL style and page language. */
@@ -281,12 +281,12 @@ export const localBuildPluginServices: BuildPluginServices = {
       lang: context.lang,
     })) ?? "",
   resolveAgentFiles: () => resolveAgentFiles(),
-  hasPageOutputObservers: async () => pageOutputObservers().length > 0,
-  pageOutputNeeds: (runId, pages, publishedPageCount) =>
-    pageOutputNeeds(runId, pages, publishedPageCount),
-  observePageOutputs: (runId, pages) => observePageOutputs(runId, pages),
-  finishPageOutput: (runId, builtPageIds, moduleCounts) =>
-    finishPageOutput(runId, builtPageIds, moduleCounts),
+  hasFeedSubscribers: async () => hasStageFeedSubscribers(),
+  feedStageNeeds: (runId, pages, publishedPageCount) =>
+    feedStageNeeds(runId, pages, publishedPageCount),
+  feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
+  feedStageFinish: (runId, builtPageIds, moduleCounts) =>
+    feedStageFinish(runId, builtPageIds, moduleCounts),
 };
 
 /**
@@ -369,10 +369,10 @@ export const BUILD_PLUGIN_METHODS = [
   "metaSignature",
   "staticRender",
   "resolveAgentFiles",
-  "hasPageOutputObservers",
-  "pageOutputNeeds",
-  "observePageOutputs",
-  "finishPageOutput",
+  "hasFeedSubscribers",
+  "feedStageNeeds",
+  "feedStageDeliver",
+  "feedStageFinish",
 ] as const satisfies ReadonlyArray<keyof BuildPluginServices>;
 
 export type BuildPluginMethod = (typeof BUILD_PLUGIN_METHODS)[number];

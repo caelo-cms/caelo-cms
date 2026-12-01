@@ -130,6 +130,9 @@ export function sandboxKindOf(context: PluginContext): SandboxKind {
       return "batch";
     case "render":
       return context.invocation.renderId ? "preview" : "build";
+    // #1843 — a Stage's build delivers inline; a full pass is background work.
+    case "feed":
+      return context.invocation.stageRunId ? "build" : "worker";
     default:
       return "interactive";
   }
@@ -226,8 +229,8 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.agentFilesOperation ? { agentFilesOperation: manifest.agentFilesOperation } : {}),
     ...(manifest.changeConsumer ? { changeConsumer: manifest.changeConsumer } : {}),
     // Epic #1644 — reviewed manifest data: an installed plugin keeps
-    // configuration, collections, page output and batch jobs like a shipped
-    // one (one plugin model); its observer and batch code run in the sandbox.
+    // configuration, collections, the content feed and batch jobs like a
+    // shipped one (one plugin model); its feed and batch code run in the sandbox.
     ...(manifest.config ? { config: manifest.config } : {}),
     ...(manifest.entityConfig ? { entityConfig: manifest.entityConfig } : {}),
     ...(manifest.configPreviewOperation
@@ -239,7 +242,7 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
       : {}),
     // #1654 — a declaration the gateway runs with core code, like collections.
     ...(manifest.aiChatOperations ? { aiChatOperations: manifest.aiChatOperations } : {}),
-    ...(manifest.pageOutputObserver ? { pageOutputObserver: manifest.pageOutputObserver } : {}),
+    ...(manifest.contentFeed ? { contentFeed: manifest.contentFeed } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
     // extension core validates, the private columns published to visitors

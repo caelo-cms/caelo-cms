@@ -12,6 +12,7 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 | Core tasks and their cadences | `coreScheduledTasks` (`packages/admin-core/src/scheduler/core-tasks.ts`) |
 | Plugin workers | `pluginWorkerTasks` (`packages/admin-core/src/scheduler/plugin-workers.ts`), over the registry in `packages/plugin-host/src/scheduler.ts` |
 | Plugin change consumers | `pluginChangeConsumersTask` (same file): `core:plugin-change-consumers`, every tick |
+| Content-feed full passes | `core:content-feed` (core-tasks.ts), every tick, a slice of 90 seconds (`runContentFeedPasses`, `packages/plugin-host/src/content-feed/pass.ts`; docs/plugin-page-output.md) |
 | Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.claim` / `scheduled_tasks.finish` |
 | Interval | install knob `schedulerIntervalMinutes`, 1–15, default 5 |
 

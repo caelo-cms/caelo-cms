@@ -5,17 +5,20 @@
  * real Stage and Publish live (self-hosted publisher, the generator, the
  * plugin host, the in-process collection_index job, real Postgres):
  *
- * - the first Stage delivers every page's facts to the observer, which
- *   writes documents; the index job builds the release in the staging
- *   store, and Publish live copies its files to the live store and
- *   publishes the release key into cms_public;
+ * - a newly active plugin is caught up by its full pass (#1843): the first
+ *   Stage fills the staged page store, the pass delivers every page's facts
+ *   to the content-feed handler, which writes documents; the next Stage's
+ *   index job builds the release in the staging store, and Publish live
+ *   copies its files to the live store and publishes the release key into
+ *   cms_public;
  * - a second Stage after one page changed delivers that page only, and the
  *   job writes a delta release that finds the new text;
- * - a page taken offline reaches the observer as removed, and the index
+ * - a page taken offline reaches the handler as removed, and the index
  *   drops it;
- * - an observer that fails marks the Stage's index failed, and Publish live
+ * - a handler that fails marks the Stage's index failed, and Publish live
  *   refuses it with the reason;
- * - an observer cannot write a public table (visitors would see staged work);
+ * - a handler cannot write a public table (visitors would see staged work);
+ * - a configuration change runs the full pass again, not the Stage;
  * - #1650: a collection whose configuration names a catalog model is
  *   embedded by the index job (only changed passages in a delta), finds a
  *   page by meaning, and a model change rebuilds it (here: semantic search
@@ -43,11 +46,13 @@ import {
   resetCollectionStores,
   resetPluginHost,
   resetPluginHostSync,
+  runContentFeedPasses,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
 import {
+  type ContentFeedArgs,
   definePlugin,
-  type PageOutputObserverArgs,
+  type PageOutputFacts,
   type PluginCollections,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
@@ -96,13 +101,17 @@ let registry: OperationRegistry;
 let root = "";
 
 let writePublic = false;
-/** The observer fails after it wrote its documents (a partial delivery). */
+/** The handler fails after it wrote its documents (a partial delivery). */
 let failAfterWrite = false;
-/** Only the observer's final call fails, after it applied the removals. */
+/** Only the handler's final call fails, after it applied the removals. */
 let failOnFinal = false;
 /** The plugin sets its profile when it changes: here, once. */
 let profileSet = false;
-const calls: PageOutputObserverArgs[] = [];
+const calls: ContentFeedArgs[] = [];
+/** The facts of every page the handler was called with since the last Stage or pass. */
+const delivered = (): PageOutputFacts[] =>
+  calls.flatMap((c) => c.pages.map((p) => p.output as PageOutputFacts));
+const paths = (): string[] => delivered().map((p) => p.path);
 const pageIds = new Map<string, string>();
 const instances = new Map<string, string>();
 const restore: (() => Promise<void>)[] = [];
@@ -135,7 +144,10 @@ async function wipe(): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM collection_changes`;
     await tx`DELETE FROM collection_releases`;
-    await tx`DELETE FROM plugin_page_observations`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
+    await tx`DELETE FROM stage_page_facts`;
+    await tx`DELETE FROM stage_page_store`;
     await tx`DELETE FROM plugin_module_counts`;
     await tx`DELETE FROM quality_audit_runs`;
     await tx`DELETE FROM reporting_jobs WHERE kind = 'collection_index'`;
@@ -207,6 +219,17 @@ async function seed(): Promise<void> {
   await setText(PAGES[0] as string, "Pakete für Agenturen, monatlich kündbar.");
   await setText(PAGES[1] as string, "Ein Artikel über Rabatte im Handel.");
   await setText(HOME, "Willkommen.");
+}
+
+/**
+ * The full passes, as the scheduler tick runs them, to the end: a plugin
+ * whose digest moved is caught up here, never by a Stage (#1843).
+ */
+async function catchUp(): Promise<void> {
+  calls.length = 0;
+  const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(slice.failed).toEqual({});
+  expect(slice.waitingForStage).toBe(false);
 }
 
 async function stage(): Promise<string> {
@@ -375,23 +398,28 @@ beforeAll(async () => {
               },
             },
           },
-          pageOutputObserver: {
+          contentFeed: {
             operation: "observe",
-            placementSteps: { thresholds: ["full_max"] },
+            subscriptions: [
+              {
+                name: "pages",
+                feed: "stage",
+                items: "pages",
+                details: ["output", "settings"],
+                placementSteps: { thresholds: ["full_max"] },
+              },
+            ],
           },
           operations: {
             observe: async (ctx, args) => {
-              const a = args as PageOutputObserverArgs;
+              const a = args as ContentFeedArgs;
               calls.push(a);
               const config = ctx.config;
               if (!config) throw new Error("ctx.config missing");
               const titleOnly = (await config.get()).title_only === true;
-              const settings = await config.entities(
-                "page",
-                a.pages.map((p) => p.pageId),
-              );
+              // The page settings come with each page (details: settings).
               const excluded = a.pages
-                .filter((p) => settings.get(p.pageId)?.excluded === true)
+                .filter((p) => p.settings?.page?.excluded === true)
                 .map((p) => p.pageId);
 
               if (writePublic) await ctx.query.insert("hits", { query: "staged" });
@@ -401,6 +429,7 @@ beforeAll(async () => {
               if (!pages || !semantic) throw new Error("ctx.collections.pages/semantic missing");
               const docs = a.pages
                 .filter((p) => !excluded.includes(p.pageId))
+                .map((x) => x.output as PageOutputFacts)
                 .map((p) => ({
                   id: p.pageId,
                   lang: p.lang || "de",
@@ -422,7 +451,7 @@ beforeAll(async () => {
                   await c.delete([...a.removed, ...excluded]);
               }
               if (failAfterWrite || (failOnFinal && a.final))
-                throw new Error("t1644: the observer fails after writing");
+                throw new Error("t1644: the handler fails after writing");
               if (a.final && !profileSet) {
                 profileSet = true;
                 const profile = {
@@ -478,14 +507,19 @@ async function published(url: string): Promise<string[]> {
 describe("page output and collections through Stage and Publish live", () => {
   let first = "";
 
-  it("delivers every page to the observer and indexes them", async () => {
-    first = await stage();
-    const delivered = calls.flatMap((c) => c.pages.map((p) => p.path)).sort();
-    expect(delivered).toEqual(["/", ...PAGES.map((s) => `/${s}`)].sort());
-    const page = calls.flatMap((c) => c.pages).find((p) => p.title === "Preise");
+  it("catches a new plugin up in its full pass and indexes every page", async () => {
+    // The first Stage reads every page into the store; the plugin is not
+    // caught up yet, so the Stage leaves it to its pass.
+    await stage();
+    expect(calls).toEqual([]);
+    await catchUp();
+    expect(paths().sort()).toEqual(["/", ...PAGES.map((s) => `/${s}`)].sort());
+    expect(calls.every((c) => c.runId === null && c.pass?.reason === "new")).toBe(true);
+    expect(calls.at(-1)?.final).toBe(true);
+    const page = delivered().find((p) => p.title === "Preise");
     expect(page?.modules.find((m) => m.zone === "page")?.placementCount).toBe(3);
     expect(page?.texts.find((t) => t.text === "Abschnitt")?.heading).toBe(2);
-    // The observer tells placements apart by their content instance ...
+    // The handler tells placements apart by their content instance ...
     expect(page?.texts.find((t) => t.text === "Abschnitt")?.contentInstanceId).toBe(
       instances.get(PAGES[0] as string),
     );
@@ -498,6 +532,10 @@ describe("page output and collections through Stage and Publish live", () => {
         f,
         false,
       ]);
+    // The pass's writes go to the next Stage's index; that Stage delivers
+    // nothing again (the plugin received every page), only its final call.
+    first = await stage();
+    expect(paths()).toEqual([]);
     expect(calls.at(-1)?.final).toBe(true);
     const index = await indexState(first);
     expect(index.state).toBe("ready");
@@ -550,7 +588,8 @@ describe("page output and collections through Stage and Publish live", () => {
   it("a second Stage delivers only the changed page and applies only that change", async () => {
     await setText(PAGES[1] as string, "Neu: Versand in die Schweiz.");
     const run = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toEqual([`/${PAGES[1]}`]);
+    expect(paths()).toEqual([`/${PAGES[1]}`]);
+    expect(calls.every((c) => c.runId === run && c.pass === null)).toBe(true);
     const index = await indexState(run);
     expect(index.state).toBe("ready");
     expect(index.stats.rebuilt).toBe(false);
@@ -568,25 +607,30 @@ describe("page output and collections through Stage and Publish live", () => {
 
   it("an unchanged Stage carries the release over without a job", async () => {
     const run = await stage();
-    expect(calls.flatMap((c) => c.pages)).toEqual([]);
+    expect(paths()).toEqual([]);
     const index = await indexState(run);
     expect(index.stats.carried).toBe(true);
   });
 
-  it("a configuration change delivers every page again, once", async () => {
+  it("a configuration change delivers every page again, once, in the full pass", async () => {
     await ok("plugin_config.update", { pluginSlug: PLUGIN, patch: { title_only: true } });
+    // The Stage leaves the plugin to its pass, which runs in the background.
+    await stage();
+    expect(paths()).toEqual([]);
+    await catchUp();
+    expect(paths().sort()).toEqual(["/", ...PAGES.map((s) => `/${s}`)].sort());
+    expect(calls.every((c) => c.pass?.reason === "settings")).toBe(true);
     const run = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path)).sort()).toEqual(
-      ["/", ...PAGES.map((s) => `/${s}`)].sort(),
-    );
+    expect(paths()).toEqual([]);
     const index = await indexState(run);
     expect(index.state).toBe("ready");
     expect(
       await searchStore(join(root, "collections-staging"), index.releaseKey as string, "Versand"),
     ).toEqual([]);
-    await stage();
-    expect(calls.flatMap((c) => c.pages)).toEqual([]);
+    await catchUp();
+    expect(paths()).toEqual([]);
     await ok("plugin_config.update", { pluginSlug: PLUGIN, patch: { title_only: false } });
+    await catchUp();
     await stage();
   });
 
@@ -597,7 +641,7 @@ describe("page output and collections through Stage and Publish live", () => {
       items: [{ kind: "page", id: pageId, values: { excluded: true } }],
     });
     const run = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toEqual([`/${PAGES[0]}`]);
+    expect(paths()).toEqual([`/${PAGES[0]}`]);
     const index = await indexState(run);
     expect(index.stats.docCount).toBe(2);
     await ok("plugin_config.set_entities", {
@@ -605,7 +649,7 @@ describe("page output and collections through Stage and Publish live", () => {
       items: [{ kind: "page", id: pageId, values: { excluded: null } }],
     });
     const back = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toEqual([`/${PAGES[0]}`]);
+    expect(paths()).toEqual([`/${PAGES[0]}`]);
     expect((await indexState(back)).stats.docCount).toBe(3);
   });
 
@@ -613,45 +657,49 @@ describe("page output and collections through Stage and Publish live", () => {
     const pageId = pageIds.get(PAGES[0] as string) as string;
     await ok("pages.update", { pageId, shortTitle: "Preise kurz" });
     await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toEqual([`/${PAGES[0]}`]);
-    expect(calls.flatMap((c) => c.pages.map((p) => p.shortTitle))).toEqual(["Preise kurz"]);
+    expect(paths()).toEqual([`/${PAGES[0]}`]);
+    expect(delivered().map((p) => p.shortTitle)).toEqual(["Preise kurz"]);
     await stage();
-    expect(calls.flatMap((c) => c.pages)).toEqual([]);
+    expect(paths()).toEqual([]);
   });
 
-  it("a content block's setting delivers every page again, once", async () => {
+  it("a content block's setting delivers every page again, once, in the full pass", async () => {
     const id = instances.get(PAGES[0] as string) as string;
     await ok("plugin_config.set_entities", {
       pluginSlug: PLUGIN,
       items: [{ kind: "contentInstance", id, values: { mode: "never" } }],
     });
+    await catchUp();
+    expect(paths().sort()).toEqual(["/", ...PAGES.map((s) => `/${s}`)].sort());
+    // The block's setting comes with the pages it is on (details: settings).
+    expect(
+      calls.flatMap((c) => c.pages).find((p) => p.pageId === pageIds.get(PAGES[0] as string))
+        ?.settings?.contentInstances[id],
+    ).toEqual({ mode: "never" });
     await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path)).sort()).toEqual(
-      ["/", ...PAGES.map((s) => `/${s}`)].sort(),
-    );
-    await stage();
-    expect(calls.flatMap((c) => c.pages)).toEqual([]);
+    expect(paths()).toEqual([]);
     await ok("plugin_config.set_entities", {
       pluginSlug: PLUGIN,
       items: [{ kind: "contentInstance", id, values: { mode: null } }],
     });
+    await catchUp();
     await stage();
   });
 
-  it("a page taken offline reaches the observer as removed and leaves the index", async () => {
+  it("a page taken offline reaches the handler as removed and leaves the index", async () => {
     await ok("pages.update", { pageId: pageIds.get(PAGES[1] as string), status: "draft" });
     const run = await stage();
     expect(calls.at(-1)?.removed).toEqual([pageIds.get(PAGES[1] as string)]);
     // The text module shows each page's own content (one instance per
     // page), so no placement step moves and no other page comes again; a
     // shared block crossing a step is the site search test's (#1651).
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toEqual([]);
+    expect(paths()).toEqual([]);
     const index = await indexState(run);
     expect(index.stats.docCount).toBe(2);
     await ok("pages.update", { pageId: pageIds.get(PAGES[1] as string), status: "published" });
   });
 
-  it("an observer that writes a public table is refused, and a failing observer blocks Publish live", async () => {
+  it("a handler that writes a public table is refused, and a failing handler blocks Publish live", async () => {
     writePublic = true;
     await setText(PAGES[0] as string, "Neue Preise ab Januar.");
     const run = await stage();
@@ -670,9 +718,9 @@ describe("page output and collections through Stage and Publish live", () => {
     );
   });
 
-  it("the pages of a failed observer are delivered again by the next Stage", async () => {
+  it("the pages of a failed handler are delivered again by the next Stage", async () => {
     const run = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toContain(`/${PAGES[0]}`);
+    expect(paths()).toContain(`/${PAGES[0]}`);
     const index = await indexState(run);
     expect(index.state).toBe("ready");
     expect(
@@ -680,7 +728,7 @@ describe("page output and collections through Stage and Publish live", () => {
     ).toEqual([`/${PAGES[0]}`]);
   });
 
-  it("what an observer wrote before it failed is discarded, its pages delivered again", async () => {
+  it("what a handler wrote before it failed is discarded, its pages delivered again", async () => {
     failAfterWrite = true;
     await setText(PAGES[0] as string, "Neue Preise ab März.");
     let run: string;
@@ -700,7 +748,7 @@ describe("page output and collections through Stage and Publish live", () => {
     // Nothing of that delivery was recorded: the next Stage delivers the
     // page again, and its index finds the new text.
     const next = await stage();
-    expect(calls.flatMap((c) => c.pages.map((p) => p.path))).toContain(`/${PAGES[0]}`);
+    expect(paths()).toContain(`/${PAGES[0]}`);
     const index = await indexState(next);
     expect(index.state).toBe("ready");
     expect(
@@ -764,7 +812,7 @@ describe("page output and collections through Stage and Publish live", () => {
     expect((await indexState(await staging)).state).toBe("ready");
   });
 
-  it("a page taken offline while the observer's last call fails is removed by the next Stage", async () => {
+  it("a page taken offline while the handler's last call fails is removed by the next Stage", async () => {
     const page = pageIds.get(PAGES[1] as string) as string;
     const before = await indexState(await stage());
     expect(before.state).toBe("ready");
@@ -787,7 +835,7 @@ describe("page output and collections through Stage and Publish live", () => {
     await ok("pages.update", { pageId: page, status: "published" });
   });
 
-  it("what an observer wrote in a failed Stage never reaches a later index", async () => {
+  it("what a handler wrote in a failed Stage never reaches a later index", async () => {
     const run = await stage();
     // That Stage's own index must be complete first: it marks every change
     // of its run applied, and the row below stands for a failed Stage's
@@ -796,7 +844,7 @@ describe("page output and collections through Stage and Publish live", () => {
     const [plugin] = (await sqlSystem(
       async (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = ${PLUGIN}`,
     )) as { id: string }[];
-    // A write of that Stage's observer, as if the Stage then failed. Its
+    // A write of that Stage's handler, as if the Stage then failed. Its
     // file is not even in the store: a claim of it would fail the index job.
     const [abandoned] = (await sqlSystem(
       async (tx) =>
@@ -823,7 +871,7 @@ describe("page output and collections through Stage and Publish live", () => {
   it("a Stage does not take the writes of a Stage its plan has not decided yet", async () => {
     // Stage B wrote before A's plan: still running, or finished (its status
     // succeeded, its lease released) but before its own plan discarded a
-    // failed observer's partial writes. B's plan or discard decides them.
+    // failed handler's partial writes. B's plan or discard decides them.
     const [plugin] = (await sqlSystem(
       async (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = ${PLUGIN}`,
     )) as { id: string }[];
@@ -929,9 +977,9 @@ describe("page output and collections through Stage and Publish live", () => {
 
   it("a Stage that finishes after a newer one records nothing of its own", async () => {
     // Stage A's build started first, but its finish was delayed past Stage
-    // B's: B compared against observations A never committed, so it
+    // B's: B compared against deliveries A never committed, so it
     // delivered A's pages too. A's older writes over B's index, or its older
-    // observations over B's, would bring old text back.
+    // deliveries over B's, would bring old text back.
     const b = await stage();
     expect((await indexState(b)).state).toBe("ready");
     const [plugin] = (await sqlSystem(
@@ -944,8 +992,8 @@ describe("page output and collections through Stage and Publish live", () => {
                SELECT ${a}::uuid, t.id, ${SYSTEM_ACTOR_ID}::uuid, 'succeeded',
                       r.started_at - interval '1 minute', now()
                FROM deploy_targets t, deploy_runs r WHERE t.name = 'staging' AND r.id = ${b}::uuid`;
-      await tx`INSERT INTO plugin_page_observation_pending (run_id, plugin_id, page_id, html_hash, facts_hash)
-               VALUES (${a}::uuid, ${plugin?.id}::uuid, ${page}::uuid, 't-older', 't-older')`;
+      await tx`INSERT INTO plugin_feed_delivery_pending (run_id, plugin_id, item_kind, item_id, source_hash, item_hash, received_hash, digest)
+               VALUES (${a}::uuid, ${plugin?.id}::uuid, 'page', ${page}::uuid, 't-older', 't-older', 't-older', 't-older')`;
       return tx`INSERT INTO collection_changes (plugin_id, collection, run_id, store_key, upserts, deletes, bytes)
                 VALUES (${plugin?.id}::uuid, 'pages', ${a}::uuid, ${`${PLUGIN}/pages/changes/t-older.json`}, 1, 0, 10)
                 RETURNING id::text AS id`;
@@ -954,9 +1002,9 @@ describe("page output and collections through Stage and Publish live", () => {
       (
         (await sqlSystem(
           async (tx) =>
-            tx`SELECT html_hash FROM plugin_page_observations WHERE plugin_id = ${plugin?.id}::uuid AND page_id = ${page}::uuid`,
-        )) as { html_hash: string }[]
-      )[0]?.html_hash;
+            tx`SELECT item_hash FROM plugin_feed_deliveries WHERE plugin_id = ${plugin?.id}::uuid AND item_id = ${page}::uuid`,
+        )) as { item_hash: string }[]
+      )[0]?.item_hash;
     const before = await observed();
     try {
       const r = await execute(
@@ -968,7 +1016,7 @@ describe("page output and collections through Stage and Publish live", () => {
       );
       if (!r.ok) throw new Error(JSON.stringify(r.error));
       expect((r.value as { superseded: boolean }).superseded).toBe(true);
-      // B's observation stands; A's write never reaches an index.
+      // B's delivery stands; A's write never reaches an index.
       expect(await observed()).toBe(before as string);
       const [row] = (await sqlSystem(
         async (tx) =>
@@ -991,8 +1039,8 @@ describe("page output and collections through Stage and Publish live", () => {
   });
 
   it("a Stage finishes inside its build lease, so the next build compares against what it recorded", async () => {
-    // The next Stage's build reads the committed observations: if this one
-    // released its lease first, the next could read the observations from
+    // The next Stage's build reads the committed deliveries: if this one
+    // released its lease first, the next could read the deliveries from
     // before it and skip a page this one changed and the next one reverts.
     const seen: { status: string; finished: boolean }[] = [];
     setInProcessJobLauncher((kind) => {
@@ -1210,8 +1258,8 @@ describe("semantic search through the Stage (#1650)", () => {
     expect(semantic.state).toBe("ready");
     expect(semantic.vectorModel).toBeNull();
     expect(semantic.stats).toMatchObject({ rebuilt: true, vectorModel: null, passagesEmbedded: 0 });
-    // A configuration change delivers every page again (the observer's
-    // digest), so the word collection is written again, the same documents.
+    // A configuration change leaves the plugin to its full pass (#1843):
+    // this Stage carries the word collection over, the same documents.
     const pages = await indexState(run, "pages");
     expect(pages.state).toBe("ready");
     expect(pages.stats.docCount).toBe(3);

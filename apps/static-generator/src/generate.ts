@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { fontReader } from "@caelo-cms/font-service";
-import {
-  type ComposedModuleRef,
-  type PageOutputFinish,
-  placementKey,
-} from "@caelo-cms/plugin-host";
+import { type ComposedModuleRef, type FeedStageFinish, placementKey } from "@caelo-cms/plugin-host";
 import { PageOutputCollector } from "./page-output.js";
 
 /**
@@ -288,10 +284,10 @@ export interface GenerateResult {
   /** How many render failures the build had in all (`renderFailures` lists the first). */
   readonly renderFailureCount: number;
   /**
-   * #1647 — page output delivered to plugin observers: null when no plugin
-   * observes it or the build is no Stage; else whose observer failed.
+   * #1843 — the content feed of this Stage: null when no plugin subscribes
+   * to the staged pages or the build is no Stage; else whose handler failed.
    */
-  readonly pageOutput: PageOutputFinish | null;
+  readonly pageOutput: FeedStageFinish | null;
   /**
    * What the build changes live per page, its feed and its IndexNow key
    * (docs/dev/search-engine-feed.md). A Stage records it with the run; the
@@ -1222,7 +1218,7 @@ async function buildSite(
           deferredModules,
           nestedModules: loaded.nestedModules,
           linkResolver,
-          // Epic #1644 — observers tell two placements of one design apart by
+          // Epic #1644 — the feed tells two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
         });
@@ -1442,7 +1438,7 @@ async function buildSite(
       // #1271 — on an uploading publisher each file goes to the provider
       // as it is written (the stream output); WRITE_PARALLELISM files at once.
       await runBatched(pages, WRITE_PARALLELISM, (p) =>
-        // The observers' placement stamps never reach a published file.
+        // The feed's placement stamps never reach a published file.
         writeBuildFile(
           p.relPath,
           pageOutput ? stripContentInstances(p.html) : p.html,
@@ -2010,7 +2006,7 @@ function composedRefs(
   }[],
 ): ComposedModuleRef[] {
   // One entry per placement (module and content instance): one design
-  // placed with two instances is two blocks to an observer.
+  // placed with two instances is two blocks to a feed subscriber.
   const out = new Map<string, ComposedModuleRef>();
   const add = (
     m: { readonly moduleId: string; readonly contentInstanceId?: string },

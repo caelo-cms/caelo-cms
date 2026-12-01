@@ -8,7 +8,7 @@
  */
 
 import {
-  type PageOutputObserverArgs,
+  type ContentFeedArgs,
   type PluginContextTier1,
   type PluginToolSpec,
   z,
@@ -21,11 +21,11 @@ import {
   termCounts,
   termUse,
 } from "./analysis.js";
-import { allIndexedPages, observePageOutput } from "./page-index.js";
+import { allIndexedPages, feedPageIndex } from "./page-index.js";
 
 type Ctx = PluginContextTier1;
 
-/** The page-output observer's operation. */
+/** The content-feed handler's operation. */
 export const OBSERVE_OPERATION = "observe_pages";
 
 function cmsOf(ctx: Ctx) {
@@ -130,10 +130,9 @@ async function threshold(ctx: Ctx): Promise<number> {
   return v;
 }
 
-/** The observer (core's `pageOutputObserver`). */
-export async function observePages(ctx: Ctx, raw: unknown): Promise<{ ok: true }> {
-  await observePageOutput(ctx, raw as PageOutputObserverArgs);
-  return { ok: true };
+/** The content-feed handler (core's `contentFeed`): its answer, which core stores. */
+export function observePages(_ctx: Ctx, raw: unknown) {
+  return feedPageIndex(raw as ContentFeedArgs);
 }
 
 const termsInput = z.object({ vocabulary: z.string().min(1).max(64).optional() }).strict();

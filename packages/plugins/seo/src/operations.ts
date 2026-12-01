@@ -59,7 +59,7 @@ export const SEO_OPERATIONS: Readonly<Record<string, PluginOperation<PluginConte
   get_schema_mapping: (ctx, args) => getSchemaMapping(ctx, args),
   set_schema_mappings_many: (ctx, args) => setSchemaMappings(ctx, args),
   // #1759 — topic pages and internal links.
-  [OBSERVE_OPERATION]: (ctx, args) => observePages(ctx, args),
+  [OBSERVE_OPERATION]: async (ctx, args) => observePages(ctx, args),
   list_topic_terms: (ctx, args) => listTopicTerms(ctx, args),
   merge_terms: (ctx, args) => mergeTerms(ctx, args),
   suggest_internal_links: (ctx, args) => suggestInternalLinks(ctx, args),

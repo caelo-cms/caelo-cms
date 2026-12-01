@@ -12,7 +12,7 @@
  * fact batch would double the audit's parse cost for nothing.
  *
  * What counts as a heading is the plugin SDK's `headingLevel`, the rule the
- * build observer's facts use too (plugin-host page-output-facts.ts).
+ * content feed's facts use too (plugin-host page-output-facts.ts).
  *
  * Each fact has a cap (`AUDIT_FACT_LIMITS`); past it the rest is left out
  * and the fact is named in `truncatedFacts`. A JSON-LD block that is not

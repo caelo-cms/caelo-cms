@@ -13,6 +13,7 @@
  * | public mail outboxes (#1337) | every tick  |
  * | reporting jobs (#1359)       | every tick  |
  * | search engine notify retry   | every tick  |
+ * | content-feed full passes     | every tick  |
  * | plugin-data build (#1155)    | 5 minutes   |
  * | update scheduler             | 15 minutes  |
  * | release check                | hourly      |
@@ -32,7 +33,11 @@
  * regions only (#1155).
  */
 
-import { pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import {
+  type PassSlice,
+  pluginHostBootstrapped,
+  runContentFeedPasses,
+} from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { BugIntakeClient } from "../bug-forwarding/client.js";
 import {
@@ -82,6 +87,24 @@ export interface CoreTaskDeps {
    * has one); a test passes its own.
    */
   readonly stagingAdapter?: () => DatabaseAdapter | null;
+}
+
+/** #1843 — how long one tick works on the content feed's full passes. */
+export const CONTENT_FEED_SLICE_MS = 90_000;
+
+/** One line for the tick's answer; throws when a handler failed (the task row says so). */
+function describePassSlice(r: PassSlice): string | undefined {
+  const parts = [
+    ...Object.entries(r.delivered).map(([slug, n]) => `${slug}: ${n} page(s)`),
+    ...r.finished.map((slug) => `${slug}: caught up`),
+  ];
+  if (r.waitingForStage) parts.push("waiting for the next Stage to read the pages");
+  const failed = Object.entries(r.failed);
+  if (failed.length > 0)
+    throw new Error(
+      `${failed.map(([slug, e]) => `${slug}: ${e}`).join("; ")}${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`,
+    );
+  return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 /** Build a task, defaulting its lease. */
@@ -155,6 +178,13 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       return total > 0
         ? `${r.sent} sent, ${r.retrying} waiting for a retry, ${r.failed} failed`
         : undefined;
+    }),
+    // #1843 — the content feed's full passes ("all pages again"), a slice
+    // per tick; a pass interrupted goes on from its cursor next tick.
+    task("content-feed", 0, async () => {
+      if (!pluginHostBootstrapped()) return undefined;
+      const r = await runContentFeedPasses({ deadline: Date.now() + CONTENT_FEED_SLICE_MS });
+      return describePassSlice(r);
     }),
     task("plugin-data-build", 5 * MINUTE, async () => {
       // The due-table spaces the runs; the op's own spacing would only

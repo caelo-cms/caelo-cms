@@ -144,7 +144,7 @@ const subprocessDoneSchema = z.object({
   securityHeaders: siteHeaderSetSchema,
   /** #1706 — the Owner's robots.txt rules the build was made with. */
   robotsRules: robotsRulesSchema,
-  /** #1647 — page output delivered to observers; null when none observe or the build is no Stage. */
+  /** #1843 — the content feed of a Stage; null when no plugin subscribes or the build is no Stage. */
   pageOutput: z
     .object({
       failed: z.array(z.object({ pluginId: z.string(), slug: z.string(), error: z.string() })),

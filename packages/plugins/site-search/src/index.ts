@@ -18,8 +18,8 @@
  */
 
 import {
+  type ContentFeedArgs,
   definePlugin,
-  type PageOutputObserverArgs,
   type PluginAuditFinding,
   type PluginAuditFindingsArgs,
   type PluginBatchArgs,
@@ -41,7 +41,7 @@ import {
   queryKey,
   type SearchEvent,
 } from "./learn.js";
-import { type ModuleReportRow, observe } from "./observe.js";
+import { type ModuleReportRow, observe, PROFILE_LISTS } from "./observe.js";
 import { linkedPageId } from "./profile.js";
 import { moduleReportWrites, type StoredModuleRow } from "./report.js";
 import { RUNTIME_CSS, RUNTIME_JS } from "./runtime.js";
@@ -431,9 +431,21 @@ export default definePlugin({
       passages: "sections",
     },
   ],
-  pageOutputObserver: {
+  // #1843 — every staged page with the plugin's settings for it and its
+  // modules; the profile's lists are read once per run. The handler answers
+  // the collection entries, and core stores them.
+  contentFeed: {
     operation: "observe",
-    placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        details: ["output", "settings"],
+        placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
+      },
+    ],
+    runInputs: { lists: Object.values(PROFILE_LISTS) },
   },
   batchOperations: [
     {
@@ -462,17 +474,21 @@ export default definePlugin({
   clientFiles: { "runtime.js": RUNTIME_JS, "runtime.css": RUNTIME_CSS },
   operations: {
     observe: async (ctx, args) => {
-      const a = args as PageOutputObserverArgs;
+      const a = args as ContentFeedArgs;
+      // A full pass belongs to no Stage: its report rows name the pass.
+      const reportRun = a.runId ?? a.pass?.id;
+      if (!reportRun)
+        throw new Error("site-search: a feed call names neither its Stage nor its pass");
       const r = await observe(ctx as Ctx, a);
       const values = a.final ? await ctx.config?.get() : undefined;
       await writeReport(
         ctx as Ctx,
-        a.runId,
+        reportRun,
         r.modules,
         a.final ? r.notes : null,
         a.final ? values?.popular_suggestions === true : null,
       );
-      return { indexed: r.indexed, excluded: r.excluded, anchors: r.anchors };
+      return r.answer;
     },
 
     learn: async (ctx, args) => {

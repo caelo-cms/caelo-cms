@@ -79,6 +79,7 @@ import {
   pluginConfigSchema,
   pluginEntityConfigSchema,
 } from "./config.js";
+import { type ContentFeedManifest, contentFeedManifest, type PluginFeed } from "./content-feed.js";
 import {
   checkEditorToolbar,
   type PluginEditorToolbarItem,
@@ -98,11 +99,7 @@ import {
   type PluginMailUnsubscribe,
   pluginMailTemplates,
 } from "./mail-templates.js";
-import {
-  type HeadingLevel,
-  type PageOutputObserverManifest,
-  pageOutputObserverManifest,
-} from "./page-output.js";
+import type { HeadingLevel } from "./page-output.js";
 import {
   checkPublicSurface,
   type PluginRequirement,
@@ -1779,8 +1776,8 @@ export const pluginManifest = z
       .optional(),
     /** See `PluginDefinition.aiChatOperations` (#1654). Needs the `visitor_ai` capability. */
     aiChatOperations: z.array(aiChatOperationManifest).max(MAX_AI_CHAT_OPERATIONS).optional(),
-    /** See `PluginDefinition.pageOutputObserver` (#1647). Needs the `page_output` capability. */
-    pageOutputObserver: pageOutputObserverManifest.optional(),
+    /** See `PluginDefinition.contentFeed` (#1843). Needs the `page_output` capability. */
+    contentFeed: contentFeedManifest.optional(),
     /** See `PluginDefinition.batchOperations` (#1646). Needs the `batch_jobs` capability. */
     batchOperations: z.array(pluginBatchOperation).max(MAX_BATCH_OPERATIONS).optional(),
     /** See `PluginDefinition.imports` (docs/data-imports.md). Needs the `chat_runner_tools` capability. */
@@ -1826,11 +1823,31 @@ export const pluginManifest = z
     named(["configPreviewOperation"], m.configPreviewOperation, "configPreviewOperation");
     if (m.configPreviewOperation !== undefined && !m.config)
       issueAt(["configPreviewOperation"], "a config preview needs a `config` to preview");
-    named(
-      ["pageOutputObserver", "operation"],
-      m.pageOutputObserver?.operation,
-      "the page-output observer",
-    );
+    named(["contentFeed", "operation"], m.contentFeed?.operation, "the content-feed handler");
+    // #1843 — own rows and run inputs name the plugin's own tables, and an
+    // own-row key a declared column of it.
+    for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
+      for (const [j, own] of (sub.ownRows ?? []).entries()) {
+        const table = m.adminSchema?.[own.table];
+        if (!table)
+          issueAt(
+            ["contentFeed", "subscriptions", i, "ownRows", j, "table"],
+            `contentFeed ownRows names "${own.table}", which adminSchema does not declare`,
+          );
+        else if (!(own.key in table))
+          issueAt(
+            ["contentFeed", "subscriptions", i, "ownRows", j, "key"],
+            `contentFeed ownRows keys "${own.table}" by "${own.key}", which adminSchema.${own.table} does not declare`,
+          );
+      }
+    }
+    for (const t of m.contentFeed?.runInputs?.ownTables ?? []) {
+      if (!m.adminSchema?.[t])
+        issueAt(
+          ["contentFeed", "runInputs", "ownTables"],
+          `contentFeed runInputs.ownTables names "${t}", which adminSchema does not declare`,
+        );
+    }
     for (const [i, b] of (m.batchOperations ?? []).entries()) {
       named(["batchOperations", i, "operation"], b.operation, "the batch operation");
       named(["batchOperations", i, "pieces", "plan"], b.pieces?.plan, "the batch's piece plan");
@@ -2268,6 +2285,99 @@ export interface PluginAdminQuery extends PluginQuery {
     values: Record<string, unknown>,
     options?: PluginUpsertOptions,
   ): Promise<PluginUpsertResult>;
+  /**
+   * #1843 — every row of `table` that matches `filter`, read by the host in
+   * pages inside one call: no paging loop in plugin code. At most
+   * {@link BULK_READ_MAX_ROWS} rows; past that the call fails and names
+   * the next step (read by keys, or narrow the filter). A filter column
+   * needs an index that leads with it, as for `list`.
+   *
+   * @example
+   * ```ts
+   * const glossary = await ctx.adminQuery.readAll("glossary");
+   * const approved = await ctx.adminQuery.readAll("terms", { status: "approved" });
+   * ```
+   */
+  readAll<TableName extends string, T = Record<string, unknown>>(
+    table: TableName,
+    filter?: PluginBulkFilter,
+  ): Promise<T[]>;
+  /**
+   * #1843 — every row whose `column` holds one of `values` (up to
+   * {@link BULK_KEYS_MAX}), in one call. The column needs an index that
+   * leads with it.
+   *
+   * @example
+   * ```ts
+   * const rows = await ctx.adminQuery.readByKeys("page_index", "page_id", pageIds);
+   * ```
+   */
+  readByKeys<TableName extends string, T = Record<string, unknown>>(
+    table: TableName,
+    column: string,
+    values: readonly (string | number | boolean)[],
+  ): Promise<T[]>;
+  /**
+   * #1843 — the distinct values of `column` among the rows that match
+   * `filter` (up to {@link BULK_READ_MAX_ROWS} values), in one call: the
+   * categories in use, without reading every row.
+   */
+  distinct<TableName extends string>(
+    table: TableName,
+    column: string,
+    filter?: PluginBulkFilter,
+  ): Promise<Array<string | number | boolean | null>>;
+  /**
+   * #1843 — insert up to {@link BULK_WRITE_MAX} rows in one call. On main
+   * it is one statement and one change (one snapshot header, one undo
+   * step); from a chat each row lands on the chat's branch as `insert`
+   * does. Returns the new ids in the order of `rows`.
+   */
+  insertMany<TableName extends string>(
+    table: TableName,
+    rows: readonly Record<string, unknown>[],
+  ): Promise<{ ids: string[] }>;
+  /**
+   * #1843 — {@link upsert} for up to {@link BULK_WRITE_MAX} keys of one
+   * table in one call. Every entry names the same key columns. On main the
+   * keys are read, updated and inserted in a few statements however many
+   * there are; from a chat each key is upserted as `upsert` does. Returns
+   * the key rows in the order of `rows` (a key named twice: its last
+   * values win).
+   */
+  upsertMany<TableName extends string>(
+    table: TableName,
+    rows: readonly {
+      readonly key: Record<string, string | number | boolean>;
+      readonly values: Record<string, unknown>;
+    }[],
+    options?: PluginUpsertOptions,
+  ): Promise<PluginUpsertResult[]>;
+  /**
+   * #1843 — delete up to {@link BULK_WRITE_MAX} rows by id in one call:
+   * every row or none (a missing id refuses the call and names it). On
+   * main one statement and one change; from a chat each row as `delete`.
+   */
+  deleteMany<TableName extends string>(table: TableName, ids: readonly string[]): Promise<void>;
+}
+
+/** #1843 — most rows (or distinct values) one bulk read returns. */
+export const BULK_READ_MAX_ROWS = 100_000;
+/** #1843 — most values one `readByKeys` takes. */
+export const BULK_KEYS_MAX = 10_000;
+/** #1843 — most rows one bulk write takes. */
+export const BULK_WRITE_MAX = 1000;
+
+/**
+ * #1843 — the filter of a bulk read: equality on declared columns (`null`
+ * matches NULL), `anyOf` per column, and `since` / `before` on
+ * `created_at`. No limit, order or cursor: the host pages.
+ */
+export interface PluginBulkFilter {
+  readonly since?: string;
+  readonly before?: string;
+  readonly anyOf?: Readonly<Record<string, ReadonlyArray<string | number | boolean>>>;
+  readonly [column: string]: unknown;
 }
 
 /** #1659 — how {@link PluginAdminQuery.upsert} treats a key that has a row. */
@@ -2451,7 +2561,7 @@ export interface PluginCaptcha {
  *
  * #1729 — a mail goes out only from a call someone decided on: a worker or
  * system call, the Owner panel, an approved tool call, or a visitor's own
- * request. `queue` and `send` throw on a render, a page-output observer, a
+ * request. `queue` and `send` throw on a render, a content-feed call, a
  * batch job and a chat call. A runtime-installed plugin's handle has `queue`
  * and `unsubscribeLink` only: in its sandbox `ctx.email.send` is undefined.
  */
@@ -2580,11 +2690,12 @@ export type PluginInvocationOrigin =
   | "render"
   | "visitor"
   | "system"
-  /** #1647 — core delivers a Stage's page output to the plugin's observer:
-   *  it may write its collections and private storage (main), never a
-   *  public table, which visitors would see before Publish live. */
-  | "observer"
-  /** #1646 — a batch operation in a job container; the same write rules as `observer`. */
+  /** #1843 — core calls the plugin's content-feed handler (at a Stage or
+   *  in a full pass): it may write its collections and private storage
+   *  (main), never a public table, which visitors would see before Publish
+   *  live, and it reads no core content itself. */
+  | "feed"
+  /** #1646 — a batch operation in a job container; the same write rules as `feed`. */
   | "batch";
 
 /**
@@ -2642,10 +2753,11 @@ export interface PluginInvocation {
    */
   readonly importView?: RenderImportView;
   /**
-   * #1647 / #1648 — set for origin `observer`: the Stage's deploy run whose
-   * output the call reads. Collection writes of the call belong to that
-   * run's index. (A batch's writes go to the next Stage's index; a `stage`
-   * batch finds its Stage in `PluginBatchArgs.stageRunId`.)
+   * #1647 / #1648 — set for origin `feed` when a Stage's build delivers
+   * the call: the Stage's deploy run whose output the call reads.
+   * Collection writes of the call belong to that run's index. A full pass
+   * has none: its writes go to the next Stage's index, as a batch's do (a
+   * `stage` batch finds its Stage in `PluginBatchArgs.stageRunId`).
    */
   readonly stageRunId?: string;
   /** #1646 — set for origin `batch`: the run the call belongs to. */
@@ -2724,6 +2836,12 @@ export interface PluginContext {
    * `changeConsumer`; it needs no `cms_admin` grant.
    */
   readonly changes?: PluginChanges;
+  /**
+   * #1843 — the plugin's own place in the content feed (ask for a full
+   * pass). Present on the admin side for a plugin with the `page_output`
+   * grant that declares `contentFeed`, outside renders and feed calls.
+   */
+  readonly feed?: PluginFeed;
   /**
    * The rows of the plugin's import kinds that keep their rows in core (no
    * `apply`), as this call's environment shows them (docs/data-imports.md).
@@ -3739,12 +3857,14 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly aiChatOperations?: ReadonlyArray<AiChatOperationInput>;
   /**
-   * #1647 — the operation core calls at every Stage with the facts of the
-   * pages whose output changed (`PageOutputObserverArgs`). Needs the
-   * `page_output` grant. In this call the plugin may write only its
-   * collections and its private storage.
+   * #1843 — the content feed: the plugin's subscriptions and the handler
+   * core calls with what they name (`ContentFeedArgs`), at every Stage for
+   * the pages that changed and in a full pass for every page. Needs the
+   * `page_output` grant. In a feed call the plugin may write only its
+   * collections and its private storage, and reads no core content itself
+   * (docs/plugin-page-output.md "Content feed").
    */
-  readonly pageOutputObserver?: PageOutputObserverManifest;
+  readonly contentFeed?: ContentFeedManifest;
   /** #1646 — operations that run in a job container, in the sandbox, with the plugin's grants. Needs the `batch_jobs` grant. */
   readonly batchOperations?: ReadonlyArray<z.input<typeof pluginBatchOperation>>;
   /**
@@ -3839,7 +3959,7 @@ export function manifestFromDefinition(def: {
   readonly collections?: Readonly<Record<string, PluginCollectionManifest>>;
   readonly collectionOperations?: ReadonlyArray<CollectionOperationInput>;
   readonly aiChatOperations?: ReadonlyArray<AiChatOperationInput>;
-  readonly pageOutputObserver?: PageOutputObserverManifest;
+  readonly contentFeed?: ContentFeedManifest;
   readonly batchOperations?: ReadonlyArray<z.input<typeof pluginBatchOperation>>;
   readonly imports?: ReadonlyArray<PluginImportKind>;
 }): PluginManifest {
@@ -3975,7 +4095,7 @@ export function manifestFromDefinition(def: {
     ...(def.aiChatOperations && def.aiChatOperations.length > 0
       ? { aiChatOperations: [...def.aiChatOperations] }
       : {}),
-    ...(def.pageOutputObserver ? { pageOutputObserver: { ...def.pageOutputObserver } } : {}),
+    ...(def.contentFeed ? { contentFeed: def.contentFeed } : {}),
     ...(def.batchOperations && def.batchOperations.length > 0
       ? { batchOperations: [...def.batchOperations] }
       : {}),
@@ -4009,5 +4129,6 @@ export * from "./batch.js";
 export * from "./collection-operations.js";
 export * from "./collections.js";
 export * from "./config.js";
+export * from "./content-feed.js";
 export * from "./imports.js";
 export * from "./page-output.js";

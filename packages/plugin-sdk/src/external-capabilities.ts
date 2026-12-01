@@ -102,7 +102,7 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   content_variants: ["hasContentVariants"],
   link_resolve: ["hasLinkResolve", "linkResolveReads"],
   consent_provider: [],
-  page_output: ["pageOutputObserver"],
+  page_output: ["contentFeed"],
   collections: ["collections", "collectionOperations"],
   batch_jobs: ["batchOperations"],
   visitor_ai: ["aiChatOperations"],

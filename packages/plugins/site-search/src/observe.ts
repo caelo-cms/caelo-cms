@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The site search's page-output observer (issue #1651): every Stage, the
- * pages whose output changed come in batches; the plugin turns each into
- * its page document and its anchor documents, by the counting rules, and
- * at the end sets the search profile and writes the index report.
+ * The site search's content-feed handler (issue #1651, the feed #1843):
+ * the pages whose output changed come in batches, each with the plugin's
+ * settings for it and its modules; the plugin turns each into its page
+ * document and its anchor documents, by the counting rules, and on the
+ * last call sets the search profile. It answers the collection entries;
+ * core stores them. Its synonyms, best bets, suggestions and protected
+ * terms are run inputs, read once per run.
  */
 
 import type {
-  ConfigEntityKind,
+  CollectionDocInput,
+  ContentFeedAnswer,
+  ContentFeedArgs,
+  ContentFeedListEntry,
+  ContentFeedRunInputs,
   PageOutputFacts,
-  PageOutputObserverArgs,
   PluginCollections,
   PluginContext,
   PluginContextTier1,
@@ -77,19 +83,6 @@ function countingOf(values: Readonly<Record<string, unknown>>): CountingSettings
   };
 }
 
-async function entities(
-  ctx: Ctx,
-  kind: ConfigEntityKind,
-  ids: readonly string[],
-): Promise<ReadonlyMap<string, Readonly<Record<string, unknown>>>> {
-  if (ids.length === 0 || !ctx.config) return new Map();
-  const out = new Map<string, Readonly<Record<string, unknown>>>();
-  for (let i = 0; i < ids.length; i += 1000) {
-    for (const [id, v] of await ctx.config.entities(kind, ids.slice(i, i + 1000))) out.set(id, v);
-  }
-  return out;
-}
-
 /**
  * The digests of navigation blocks as the newest index holds them (their
  * state documents), read in getMany's chunks. `pending`: changes no index
@@ -133,13 +126,14 @@ export function digestOf(value: unknown): string {
   return h.toString(16).padStart(16, "0");
 }
 
-/** What one observer call did, for the tests and the report. */
+/** What one feed call did, for the tests and the report, and the answer core stores. */
 export interface ObserveResult {
   readonly indexed: number;
   readonly excluded: number;
   readonly anchors: number;
   readonly modules: readonly ModuleReportRow[];
   readonly notes: readonly string[];
+  readonly answer: ContentFeedAnswer;
 }
 
 /** Turns one page's facts into its verdicts per placement ({@link placementKey}). */
@@ -170,27 +164,27 @@ export function verdictsOf(
   return out;
 }
 
-async function listEntries(ctx: Ctx, listId: unknown): Promise<ListEntry[]> {
-  if (typeof listId !== "string") return [];
-  if (!ctx.cms)
-    throw new Error(
-      "site-search: reading its lists needs the cms_admin grant (Settings → Plugins approves it)",
-    );
-  const r = await ctx.cms.call<{ id: string }, { list: { items: ListEntry[] } }>("lists.get", {
-    id: listId,
-  });
+/** The configuration paths of the lists the profile reads (`runInputs.lists`). */
+export const PROFILE_LISTS = {
+  synonyms: "lists.synonyms",
+  bestBets: "lists.best_bets",
+  suggestions: "lists.suggestions",
+  protectedTerms: "lists.protected_terms",
+} as const;
+
+/** A run input list's entries, flat (none when the configuration names no list). */
+function listEntries(run: ContentFeedRunInputs, path: string): ListEntry[] {
   const flat: ListEntry[] = [];
-  const walk = (items: readonly (ListEntry & { children?: ListEntry[] })[]) => {
+  const walk = (items: readonly ContentFeedListEntry[]) => {
     for (const it of items) {
       flat.push({ node: it.node, values: it.values });
-      if (it.children) walk(it.children);
+      walk(it.children);
     }
   };
-  walk(r.list.items as never);
+  walk(run.lists[path]?.items ?? []);
   return flat;
 }
 
-/** The observer operation. */
 /** Most known queries per language the profile carries. */
 const KNOWN_QUERIES_PER_LANGUAGE = 200;
 
@@ -211,45 +205,43 @@ async function knownQueries(ctx: Ctx): Promise<Record<string, string[]>> {
   return out;
 }
 
-export async function observe(ctx: Ctx, args: PageOutputObserverArgs): Promise<ObserveResult> {
+/** The feed handler. */
+export async function observe(ctx: Ctx, args: ContentFeedArgs): Promise<ObserveResult> {
   if (!ctx.config) throw new Error("site-search: its configuration is not readable");
   const { pages, anchors } = collectionsOf(ctx);
   const values = await ctx.config.get();
   const counting = countingOf(values);
   const resultsPage = (values.results_page as string | null) ?? null;
-  const moduleIds = [...new Set(args.pages.flatMap((p) => p.modules.map((m) => m.moduleId)))];
-  const instanceIds = [
-    ...new Set(
-      args.pages.flatMap((p) =>
-        p.modules.map((m) => m.contentInstanceId).filter((x): x is string => x !== null),
-      ),
-    ),
-  ];
-  const moduleSettings = await entities(ctx, "module", moduleIds);
-  const instanceSettings = await entities(ctx, "contentInstance", instanceIds);
-  const pageSettings = await entities(
-    ctx,
-    "page",
-    args.pages.map((p) => p.pageId),
-  );
+  const delivered: PageOutputFacts[] = [];
+  const moduleSettings = new Map<string, Readonly<Record<string, unknown>>>();
+  const instanceSettings = new Map<string, Readonly<Record<string, unknown>>>();
+  const pageSettings = new Map<string, Readonly<Record<string, unknown>>>();
+  for (const p of args.pages) {
+    if (!p.output)
+      throw new Error("site-search: a page came without its output (subscribe to details: output)");
+    delivered.push(p.output);
+    for (const [id, v] of Object.entries(p.settings?.modules ?? {})) moduleSettings.set(id, v);
+    for (const [id, v] of Object.entries(p.settings?.contentInstances ?? {}))
+      instanceSettings.set(id, v);
+    if (p.settings?.page) pageSettings.set(p.pageId, p.settings.page);
+  }
   const placement = new Map<string, number>();
-  for (const p of args.pages)
-    for (const m of p.modules) placement.set(m.moduleId, m.placementCount);
+  for (const p of delivered) for (const m of p.modules) placement.set(m.moduleId, m.placementCount);
 
   // What the index holds for these pages: a page whose document and
   // anchor texts come out the same is not written again (an edit of the
   // footer, which changes every page's HTML, writes nothing). Changes no
   // index holds yet make the comparison unsafe: then everything is written.
-  const before = await pages.getMany(args.pages.map((p) => p.pageId));
+  const before = await pages.getMany(delivered.map((p) => p.pageId));
   const trust = !before.pending;
 
-  const upserts = [];
+  const upserts: CollectionDocInput[] = [];
   const excluded: string[] = [];
   const anchorDocs = new Map<string, AnchorDoc | BlockDoc>();
   const anchorSources = new Set<string>();
   const chrome = new Map<string, AnchorDoc[]>();
   const report = new Map<string, ModuleReportRow>();
-  for (const facts of args.pages) {
+  for (const facts of delivered) {
     const all = anchorDocuments(facts, {
       chromeLinks: counting.chromeLinks,
       placementOf: (id) => placement.get(id) ?? 1,
@@ -320,40 +312,45 @@ export async function observe(ctx: Ctx, args: PageOutputObserverArgs): Promise<O
   }
   // The links of these pages and blocks replace what they said before, as
   // one change (the index removes, then adds).
+  const anchorReplaces: { field: string; values: string[]; docs: CollectionDocInput[] }[] = [];
   if (anchorSources.size > 0)
-    await anchors.replace("source", [...anchorSources], [...anchorDocs.values()]);
-  if (excluded.length > 0) await pages.delete(excluded);
-  if (upserts.length > 0) await pages.upsert(upserts);
+    anchorReplaces.push({
+      field: "source",
+      values: [...anchorSources],
+      docs: [...anchorDocs.values()],
+    });
+  const pageDeletes = [...excluded];
 
   const notes: string[] = [];
+  let pageProfile: Record<string, unknown> | undefined;
+  let anchorProfile: Record<string, unknown> | undefined;
   if (args.final) {
     if (args.removed.length > 0) {
-      await pages.delete(args.removed);
+      pageDeletes.push(...args.removed);
       // What the page said goes. What other pages and blocks say about it
       // stays with them (their digests describe it): the search ignores a
       // link to a page the index does not hold, and when the page comes
       // back, the links to it count again without anyone rewriting them.
-      await anchors.replace(
-        "source",
-        args.removed.map((id) => `p:${id}`),
-        [],
-      );
+      anchorReplaces.push({
+        field: "source",
+        values: args.removed.map((id) => `p:${id}`),
+        docs: [],
+      });
     }
     const goneModules = args.placementChanges.filter((c) => c.after === 0);
     if (goneModules.length > 0)
-      await anchors.replace(
-        "source",
-        goneModules.map((c) => `m:${c.moduleId}`),
-        [],
-      );
-    const lists = (values.lists ?? {}) as Record<string, unknown>;
+      anchorReplaces.push({
+        field: "source",
+        values: goneModules.map((c) => `m:${c.moduleId}`),
+        docs: [],
+      });
     const built = buildProfile(
       profileConfigOf(values),
       {
-        synonyms: await listEntries(ctx, lists.synonyms),
-        bestBets: await listEntries(ctx, lists.best_bets),
-        suggestions: await listEntries(ctx, lists.suggestions),
-        protectedTerms: await listEntries(ctx, lists.protected_terms),
+        synonyms: listEntries(args.run, PROFILE_LISTS.synonyms),
+        bestBets: listEntries(args.run, PROFILE_LISTS.bestBets),
+        suggestions: listEntries(args.run, PROFILE_LISTS.suggestions),
+        protectedTerms: listEntries(args.run, PROFILE_LISTS.protectedTerms),
       },
       ALL_LANGUAGES,
       // The pinned pages are checked by the Stage audit's test queries.
@@ -363,21 +360,38 @@ export async function observe(ctx: Ctx, args: PageOutputObserverArgs): Promise<O
     // #1785 — the approved popular queries travel in the profile: with
     // semantic search the index embeds them, and the gateway answers them
     // without loading its query model.
-    await pages.setProfile({ ...built.profile, knownQueries: await knownQueries(ctx) });
+    pageProfile = { ...built.profile, knownQueries: await knownQueries(ctx) };
     const anchorWeight = profileConfigOf(values).anchorWeight;
-    await anchors.setProfile({
+    anchorProfile = {
       ...built.profile,
       weights: { text: anchorWeight },
       boosts: [],
       bestBets: {},
       suggestions: {},
-    });
+    };
   }
+  const docs = (d: readonly CollectionDocInput[]) => d as unknown as Record<string, unknown>[];
+  const pagesWrite = {
+    ...(pageDeletes.length > 0 ? { delete: pageDeletes } : {}),
+    ...(upserts.length > 0 ? { upsert: docs(upserts) } : {}),
+    ...(pageProfile ? { profile: pageProfile } : {}),
+  };
+  const anchorsWrite = {
+    ...(anchorReplaces.length > 0
+      ? { replace: anchorReplaces.map((r) => ({ ...r, docs: docs(r.docs) })) }
+      : {}),
+    ...(anchorProfile ? { profile: anchorProfile } : {}),
+  };
+  const collections = {
+    ...(Object.keys(anchorsWrite).length > 0 ? { anchors: anchorsWrite } : {}),
+    ...(Object.keys(pagesWrite).length > 0 ? { pages: pagesWrite } : {}),
+  };
   return {
     indexed: upserts.length,
     excluded: excluded.length,
     anchors: anchorDocs.size,
     modules: [...report.values()],
     notes,
+    answer: Object.keys(collections).length > 0 ? { collections } : {},
   };
 }

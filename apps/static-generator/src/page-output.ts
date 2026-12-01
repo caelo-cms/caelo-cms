@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Page output for build observers, the generator's side (epic #1644, R1,
- * issue #1647).
+ * Page output for the content feed, the generator's side (epic #1644, R1,
+ * issue #1647; the feed, #1843).
  *
- * Only a full staging build (a Stage) delivers page output, and only while
- * some active plugin observes it. Per chunk the generator hashes each
- * page's final HTML (cheap), asks the plugin host which pages an observer
- * has not seen in that form, and extracts the facts of those pages only
- * (htmlparser2, a few milliseconds a page). It adds what the HTML does not
- * say: short title, page type, properties, terms, breadcrumb, the 404 flag,
- * and for every module its kind and on how many published pages it sits.
+ * Only a full staging build (a Stage) reads page output, and only while
+ * some active plugin subscribes to the staged pages. Per chunk the
+ * generator hashes each page's final HTML (cheap), asks the plugin host
+ * which pages it must read (the staged page store lacks them in that form,
+ * or a caught-up plugin has not received them), and extracts the facts of
+ * those pages only (htmlparser2, a few milliseconds a page). It adds what
+ * the HTML does not say: short title, page type, properties, terms,
+ * breadcrumb, the 404 flag, and for every module its kind and on how many
+ * published pages it sits.
  *
  * Placement counts are counted once, before the first page: top-level
  * placements and layout chrome over the published pages the build ships.
@@ -23,7 +25,7 @@ import {
   type ComposedModuleRef,
   canonicalSitePath,
   extractPageHtmlFacts,
-  type PageOutputFinish,
+  type FeedStageFinish,
   pageHtmlHash,
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputModule } from "@caelo-cms/plugin-sdk";
@@ -115,7 +117,7 @@ function stableJson(value: unknown): string {
 }
 
 /**
- * What an observer receives of a page, hashed: its HTML and the page data
+ * What a subscriber receives of a page, hashed: its HTML and the page data
  * the facts carry beside it (type, short title, properties, terms). A term
  * or type change that leaves the HTML alone still changes what the page
  * means to an index, so it must deliver the page again.
@@ -171,7 +173,7 @@ async function loadPageMeta(
   );
 }
 
-/** Collects one Stage's page output for the observers. */
+/** Collects one Stage's page output for the content feed. */
 export class PageOutputCollector {
   private readonly built: string[] = [];
 
@@ -188,7 +190,7 @@ export class PageOutputCollector {
     private readonly pageIdByPath: ReadonlyMap<string, string>,
   ) {}
 
-  /** A collector when some plugin observes page output, else null. */
+  /** A collector when some plugin subscribes to the staged pages, else null. */
   static async open(args: {
     readonly plugins: BuildPluginServices;
     readonly tx: TransactionRunner;
@@ -200,7 +202,7 @@ export class PageOutputCollector {
     /** Every page the build ships, by id and public path. */
     readonly pages: readonly { readonly pageId: string; readonly path: string }[];
   }): Promise<PageOutputCollector | null> {
-    if (!(await args.plugins.hasPageOutputObservers())) return null;
+    if (!(await args.plugins.hasFeedSubscribers())) return null;
     const modules = await loadModuleIndex(args.tx, args.statusFilter);
     const instances = await loadInstanceCounts(args.tx, args.statusFilter);
     const byPath = new Map(args.pages.map((p) => [canonicalSitePath(p.path), p.pageId] as const));
@@ -218,7 +220,7 @@ export class PageOutputCollector {
     );
   }
 
-  /** Offers one chunk's pages and delivers the facts the observers need. */
+  /** Offers one chunk's pages and hands over the facts the feed needs. */
   async chunk(pages: readonly OutputPage[]): Promise<void> {
     const firsts = pages.filter((p) => !p.followUp);
     for (const p of firsts) this.built.push(p.pageId);
@@ -230,23 +232,22 @@ export class PageOutputCollector {
     const hashes = new Map(
       firsts.map((p) => [p.pageId, pageOutputHash(p.html, meta.get(p.pageId))] as const),
     );
+    // Keyed by what repeats: the content instance, or the module without one.
+    const placementsOf = (p: OutputPage): [string, number][] => [
+      ...new Map(
+        p.composed.map((m) => {
+          const key = m.contentInstanceId ? `${m.moduleId}/${m.contentInstanceId}` : m.moduleId;
+          return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
+        }),
+      ),
+    ];
     const needed = new Set(
-      await this.plugins.pageOutputNeeds(
+      await this.plugins.feedStageNeeds(
         this.runId,
         firsts.map((p) => ({
           pageId: p.pageId,
           htmlHash: hashes.get(p.pageId) as string,
-          // Keyed by what repeats: the content instance, or the module without one.
-          modules: [
-            ...new Map(
-              p.composed.map((m) => {
-                const key = m.contentInstanceId
-                  ? `${m.moduleId}/${m.contentInstanceId}`
-                  : m.moduleId;
-                return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
-              }),
-            ),
-          ],
+          modules: placementsOf(p),
         })),
         this.publishedPageCount,
       ),
@@ -256,9 +257,10 @@ export class PageOutputCollector {
     const delivered = wanted.map((p) => ({
       htmlHash: hashes.get(p.pageId) as string,
       facts: this.factsOf(p, meta.get(p.pageId)),
+      placements: placementsOf(p),
     }));
     for (let i = 0; i < delivered.length; i += 200)
-      await this.plugins.observePageOutputs(this.runId, delivered.slice(i, i + 200));
+      await this.plugins.feedStageDeliver(this.runId, delivered.slice(i, i + 200));
   }
 
   /** On how many pages a placement shows the same content (its instance's, else its module's). */
@@ -289,7 +291,7 @@ export class PageOutputCollector {
         contentPlacementCount: this.contentCount(m.moduleId, m.contentInstanceId),
       };
     });
-    // The digest covers everything an observer reads, so a changed short
+    // The digest covers everything a subscriber reads, so a changed short
     // title or placement count re-delivers the page.
     const body = {
       pageId: page.pageId,
@@ -317,11 +319,11 @@ export class PageOutputCollector {
     return { ...body, outputHash: pageHtmlHash(JSON.stringify(body)) };
   }
 
-  /** The end of the build: what the observers learn about the whole site. */
-  async finish(): Promise<PageOutputFinish> {
+  /** The end of the build: what the subscribers learn about the whole site. */
+  async finish(): Promise<FeedStageFinish> {
     const counts = [...this.modules.entries()]
       .filter(([, m]) => m.count > 0)
       .map(([id, m]) => [id, m.count] as [string, number]);
-    return this.plugins.finishPageOutput(this.runId, this.built, counts);
+    return this.plugins.feedStageFinish(this.runId, this.built, counts);
   }
 }

@@ -121,6 +121,12 @@ const ADMIN_TABLES = [
   "plugin_module_count_pending",
   "plugin_page_observers",
   "plugin_page_observer_pending",
+  // #1843 — the content feed's bookkeeping and the staged page store.
+  "plugin_feed_states",
+  "plugin_feed_deliveries",
+  "plugin_feed_delivery_pending",
+  "stage_page_facts",
+  "stage_page_store",
   "plugin_batch_runs",
   "redirect_pending_actions",
   "static_files",

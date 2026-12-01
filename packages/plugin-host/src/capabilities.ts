@@ -15,18 +15,20 @@
  */
 
 import type {
-  PluginAdminQuery,
+  PluginBulkFilter,
   PluginCapability,
   PluginCaptcha,
   PluginChanges,
   PluginCms,
   PluginContext,
   PluginContextTier1,
+  PluginFeed,
   PluginImports,
   PluginInvocation,
   PluginQuery,
   PluginQueryFilter,
   PluginTheme,
+  PluginUpsertOptions,
   PluginUpsertResult,
   PluginVisitor,
   PublicOperationDef,
@@ -39,6 +41,7 @@ import {
   pluginAccessOf,
 } from "@caelo-cms/query-api";
 import { LIVE_BUILD_REFUSAL, type LiveBuildUrls } from "@caelo-cms/shared";
+import { BULK_KEYS_MAX, BULK_STORAGE_OPS, BULK_WRITE_MAX } from "./bulk-storage.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { makePluginChatTools, makePluginCollections } from "./collections-host.js";
 import { hasConfig, makePluginConfigReader } from "./config-handle.js";
@@ -51,6 +54,7 @@ import {
 } from "./dispatch.js";
 import { operatorCanAuthor } from "./external-authorization.js";
 import { makePluginFonts } from "./fonts.js";
+import type { HostAdminQuery } from "./host-admin-query.js";
 import { makePluginImages } from "./images.js";
 import { type ImportView, importViewOf, makePluginImports } from "./import-rows.js";
 import { makePluginEmail } from "./mail-queue.js";
@@ -192,6 +196,22 @@ export async function makePluginContext(
     invocation.origin !== "visitor"
       ? { changes: makePluginChanges(plugin, infra) }
       : {};
+  // #1843 — the plugin's own place in the content feed. Not on a render (it
+  // only reads) and not in a feed call (a pass asking for a pass would
+  // never end).
+  const pageOutputGranted =
+    plugin.provenance === "runtime-authored"
+      ? (plugin.externalApproval?.capabilities.includes("page_output") ?? false)
+      : requested.has("page_output");
+  const feedHandle =
+    pageOutputGranted &&
+    plugin.definition.contentFeed &&
+    !isPublicSideHost(infra) &&
+    invocation.origin !== "visitor" &&
+    invocation.origin !== "render" &&
+    invocation.origin !== "feed"
+      ? { feed: makePluginFeed(plugin, infra) }
+      : {};
   const baseCtx: PluginContext = {
     query: makePluginQuery(
       plugin,
@@ -210,6 +230,7 @@ export async function makePluginContext(
     ...collectionsHandle,
     ...chatToolsHandle,
     ...changesHandle,
+    ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
       ? importsHandle(plugin, infra, importViewOf(invocation, opts.publicTarget))
       : {}),
@@ -455,7 +476,7 @@ async function authorMayWrite(
 const AUTHORING_ORIGINS: ReadonlySet<string> = new Set(["chat", "owner-panel", "approved"]);
 
 /** Invocations the host starts on nobody's behalf (#1729 Q1). */
-const UNATTENDED_ORIGINS: ReadonlySet<string> = new Set(["worker", "system", "observer", "batch"]);
+const UNATTENDED_ORIGINS: ReadonlySet<string> = new Set(["worker", "system", "feed", "batch"]);
 
 // ---------------------------------------------------------------------------
 // PluginQuery (P12 PR1.1) — real cms_public dispatch.
@@ -529,7 +550,7 @@ function makeScopedQuery(
   infra: PluginHostInfra,
   invocation: PluginInvocation,
   scope: QueryScope,
-): PluginQuery & Partial<Pick<PluginAdminQuery, "upsert">> {
+): PluginQuery & Partial<Omit<HostAdminQuery, keyof PluginQuery>> {
   const schemaName = pluginSchemaName(plugin.slug);
   validateIdent(schemaName, "schema");
   // Validated at construction so a bad id fails the moment the handle is
@@ -592,12 +613,9 @@ function makeScopedQuery(
         `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${scope.kind === "journal" ? "a change-journal batch" : "a change-journal rebuild"} — it can see staged work, and visitors would see it before Publish live; keep derived state in private storage, or write public rows from a worker`,
       );
     }
-    if (
-      scope.pool !== "admin" &&
-      (invocation.origin === "observer" || invocation.origin === "batch")
-    ) {
+    if (scope.pool !== "admin" && (invocation.origin === "feed" || invocation.origin === "batch")) {
       throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${invocation.origin === "observer" ? "a page-output observer" : "a batch job"} — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
+        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${invocation.origin === "feed" ? "a content-feed call" : "a batch job"} — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
       );
     }
     if (scope.pool !== "admin") {
@@ -718,7 +736,61 @@ function makeScopedQuery(
     );
   }
 
-  const handle: PluginQuery & Partial<Pick<PluginAdminQuery, "upsert">> = {
+  /** #1843 — bulk writes to a URL table would skip its per-row address checks. */
+  function assertNotUrlTable(method: string, table: string): void {
+    const tables = plugin.definition.urlTables;
+    if (tables && urlTableRole(tables, table) !== null)
+      throw new Error(
+        `${scope.label}.${method}: "${table}" is one of plugin "${plugin.slug}"'s URL tables, whose every write is checked against the site's addresses — write it one row at a time (insert, update, upsert)`,
+      );
+  }
+
+  const bulk = {
+    readAllPage: async <T>(
+      table: string,
+      filter: PluginBulkFilter | undefined,
+      afterId: string | null,
+      maxBytes: number | undefined,
+    ) => {
+      const columns = tableColumns("readAll", table);
+      return run<{ rows: T[]; next: string | null }>(BULK_STORAGE_OPS.readAll, {
+        schema: schemaName,
+        table,
+        columns,
+        ...(filter ? { filter } : {}),
+        ...(afterId ? { afterId } : {}),
+        ...(maxBytes ? { maxBytes } : {}),
+      });
+    },
+    readByKeysPage: async <T>(
+      table: string,
+      column: string,
+      values: readonly (string | number | boolean)[],
+      cursor: { chunk: number; afterId: string | null } | null,
+      maxBytes: number | undefined,
+    ) => {
+      const columns = tableColumns("readByKeys", table);
+      if (column !== "id") assertDeclared("readByKeys", table, columns, [column]);
+      if (values.length > BULK_KEYS_MAX)
+        throw new Error(
+          `${scope.label}.readByKeys: at most ${BULK_KEYS_MAX} values per call — split the list into several calls`,
+        );
+      return run<{ rows: T[]; next: { chunk: number; afterId: string | null } | null }>(
+        BULK_STORAGE_OPS.readByKeys,
+        {
+          schema: schemaName,
+          table,
+          columns,
+          column,
+          values: [...values],
+          ...(cursor ? { cursor } : {}),
+          ...(maxBytes ? { maxBytes } : {}),
+        },
+      );
+    },
+  };
+
+  const handle: PluginQuery & Partial<Omit<HostAdminQuery, keyof PluginQuery>> = {
     insert: async (table, data) => {
       const tableStr = table as string;
       assertAuthoring("insert");
@@ -894,6 +966,92 @@ function makeScopedQuery(
                 }),
             );
           },
+          // #1843 — bulk reads and writes (bulk-storage.ts). A shipped
+          // plugin's read is one call; the sandbox's handle pages through
+          // the byte-bounded forms below, so each answer fits its line.
+          readAll: async <T>(table: string, filter?: PluginBulkFilter) =>
+            (await bulk.readAllPage<T>(table, filter, null, undefined)).rows,
+          readByKeys: async <T>(
+            table: string,
+            column: string,
+            values: readonly (string | number | boolean)[],
+          ) => (await bulk.readByKeysPage<T>(table, column, values, null, undefined)).rows,
+          readAllPage: bulk.readAllPage,
+          readByKeysPage: bulk.readByKeysPage,
+          distinct: async (table: string, column: string, filter?: PluginBulkFilter) => {
+            const columns = tableColumns("distinct", table);
+            assertDeclared("distinct", table, columns, [column]);
+            return (
+              await run<{ values: Array<string | number | boolean | null> }>(
+                BULK_STORAGE_OPS.distinct,
+                { schema: schemaName, table, columns, column, ...(filter ? { filter } : {}) },
+              )
+            ).values;
+          },
+          insertMany: async (table: string, rows: readonly Record<string, unknown>[]) => {
+            assertAuthoring("insertMany");
+            assertNotUrlTable("insertMany", table);
+            const columns = tableColumns("insertMany", table);
+            for (const row of rows) assertDeclared("insertMany", table, columns, Object.keys(row));
+            if (rows.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.insertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
+              );
+            if (rows.length === 0) return { ids: [] };
+            return run<{ ids: string[] }>(BULK_STORAGE_OPS.insertMany, {
+              schema: schemaName,
+              table,
+              columns,
+              rows: [...rows],
+            });
+          },
+          upsertMany: async (
+            table: string,
+            rows: readonly {
+              readonly key: Record<string, string | number | boolean>;
+              readonly values: Record<string, unknown>;
+            }[],
+            options?: PluginUpsertOptions,
+          ) => {
+            assertAuthoring("upsertMany");
+            assertNotUrlTable("upsertMany", table);
+            const columns = tableColumns("upsertMany", table);
+            for (const r of rows)
+              assertDeclared("upsertMany", table, columns, [
+                ...Object.keys(r.key),
+                ...Object.keys(r.values),
+              ]);
+            if (rows.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.upsertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
+              );
+            if (rows.length === 0) return [];
+            return (
+              await run<{ rows: PluginUpsertResult[] }>(BULK_STORAGE_OPS.upsertMany, {
+                schema: schemaName,
+                table,
+                columns,
+                rows: rows.map((r) => ({ key: r.key, values: r.values })),
+                ifExists: options?.ifExists ?? "update",
+              })
+            ).rows;
+          },
+          deleteMany: async (table: string, ids: readonly string[]) => {
+            assertAuthoring("deleteMany");
+            assertNotUrlTable("deleteMany", table);
+            const columns = tableColumns("deleteMany", table);
+            if (ids.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.deleteMany: at most ${BULK_WRITE_MAX} ids per call — split the list into several calls`,
+              );
+            if (ids.length === 0) return;
+            await run(BULK_STORAGE_OPS.deleteMany, {
+              schema: schemaName,
+              table,
+              columns,
+              ids: [...ids],
+            });
+          },
         }
       : {}),
   };
@@ -932,7 +1090,7 @@ function makePluginAdminQuery(
   invocation: PluginInvocation,
   /** #1705 — the call's kind: a change-journal batch's writes are the system's. */
   kind: SandboxKind | undefined,
-): PluginAdminQuery {
+): HostAdminQuery {
   const handle = makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.adminQuery",
     schemaLabel: "adminSchema",
@@ -940,9 +1098,54 @@ function makePluginAdminQuery(
     pool: "admin",
     ...(kind ? { kind } : {}),
   });
-  const { upsert } = handle;
-  if (!upsert) throw new Error("ctx.adminQuery: the admin pool's handle has no upsert");
-  return { ...handle, upsert };
+  const {
+    upsert,
+    readAll,
+    readByKeys,
+    readAllPage,
+    readByKeysPage,
+    distinct,
+    insertMany,
+    upsertMany,
+    deleteMany,
+  } = handle;
+  if (
+    !upsert ||
+    !readAll ||
+    !readByKeys ||
+    !readAllPage ||
+    !readByKeysPage ||
+    !distinct ||
+    !insertMany ||
+    !upsertMany ||
+    !deleteMany
+  )
+    throw new Error("ctx.adminQuery: the admin pool's handle lacks its private-zone methods");
+  return {
+    ...handle,
+    upsert,
+    readAll,
+    readByKeys,
+    readAllPage,
+    readByKeysPage,
+    distinct,
+    insertMany,
+    upsertMany,
+    deleteMany,
+  };
+}
+
+/**
+ * #1843 — a plugin's private-storage handle for a call the host makes on
+ * its behalf (the content feed reads its own rows and stores its answers),
+ * held to the same checks as the plugin's own `ctx.adminQuery`.
+ */
+export function hostAdminQueryFor(
+  plugin: LoadedPlugin,
+  infra: PluginHostInfra,
+  invocation: PluginInvocation,
+): HostAdminQuery {
+  return makePluginAdminQuery(plugin, infra, invocation, undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,6 +1287,30 @@ function makePluginChanges(plugin: LoadedPlugin, infra: PluginHostInfra): Plugin
   });
 }
 
+/** #1843 — `ctx.feed`: the plugin asks for its own full pass (`content_feed.request_pass`). */
+function makePluginFeed(plugin: LoadedPlugin, infra: PluginHostInfra): PluginFeed {
+  return Object.freeze({
+    requestFullPass: async () => {
+      const r = await execute(
+        infra.registry,
+        infra.adapter,
+        {
+          actorId: plugin.pluginActorId,
+          actorKind: "plugin",
+          pluginId: plugin.pluginId,
+          requestId: `plugin-${plugin.slug}-feed`,
+        },
+        "content_feed.request_pass",
+        {},
+      );
+      if (!r.ok) {
+        const reason = "message" in r.error ? String(r.error.message) : r.error.kind;
+        throw new Error(`ctx.feed.requestFullPass() failed: ${reason}`);
+      }
+    },
+  });
+}
+
 /** How a plugin's `ctx.cms` is bound beyond its invocation. */
 export interface PluginCmsOptions {
   readonly liveUrls?: LiveBuildUrls;
@@ -1134,6 +1361,12 @@ export function pluginCmsRefusal(
   }
   if (access === "handle") {
     return `${call}: this operation backs one of the plugin's own handles (ctx.adminQuery, ctx.privateFiles, ctx.config, ctx.changes, ctx.email, …); call it through that handle`;
+  }
+  // #1843 — a feed handler receives what it subscribed to; Caelo reads it
+  // once for every plugin of the chunk. A read of its own would make the
+  // plugin's cost grow with every batch and retry again.
+  if (invocation.origin === "feed") {
+    return `${call}: a content-feed handler reads no core content itself — it receives what plugin "${slug}" subscribed to. Add what it needs to the subscription (contentFeed.subscriptions[].details, or runInputs), or name it in the answer's needs: Caelo fetches it for the whole chunk and calls the handler again with it`;
   }
   if (options.allowed && !options.allowed.has(opName)) {
     return `${call}: not among the operations the Owner approved for plugin "${slug}" (capabilityConstraints.cms_admin.operations) — add it there and ship a new version for the Owner to approve`;

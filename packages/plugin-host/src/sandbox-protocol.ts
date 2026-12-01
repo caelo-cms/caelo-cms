@@ -54,6 +54,15 @@ export const sandboxMethod = z.enum([
   "adminQuery.delete",
   // #1659 — private storage only: `query.upsert` does not exist.
   "adminQuery.upsert",
+  // #1843 — bulk reads (byte-bounded pages the child pages through) and writes.
+  "adminQuery.readAllPage",
+  "adminQuery.readByKeysPage",
+  "adminQuery.distinct",
+  "adminQuery.insertMany",
+  "adminQuery.upsertMany",
+  "adminQuery.deleteMany",
+  // #1843 — the plugin asks for its own content-feed full pass.
+  "feed.requestFullPass",
   // #1729 — the plugin's own change consumer (change_journal grant).
   "changes.cursorState",
   // #1729 — core operations through the cms_admin broker (§7.1).

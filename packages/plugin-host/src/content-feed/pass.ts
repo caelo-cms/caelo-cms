@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1843 — the content feed's full pass ("all pages again"), run on the
+ * scheduler tick inside the admin's request (CLAUDE.md §11.B Tier 5: no
+ * timer of its own, no execution to book).
+ *
+ * A pass is due when a subscriber's digest moved (activation, a new
+ * version or settings) or the plugin asked; `content_feed.ensure_passes`
+ * starts it. It walks the staged page store in page-id order, a chunk at a
+ * time, for every plugin at the same place together, then sweeps what a
+ * Stage changed after the walk passed it, then makes the final call and
+ * commits the new digest. Its cursor and counts live in
+ * `plugin_feed_states`: a tick cut off, or an admin restarted, goes on from
+ * the last chunk. A handler that fails keeps its cursor; the error is
+ * recorded for the plugin's health and shown by `content_feed.status`, and
+ * the next tick retries.
+ *
+ * Collection writes of a pass belong to no Stage: the next Stage's index
+ * takes them, as it takes a batch's.
+ */
+
+import type {
+  ContentFeedPassProgress,
+  PageOutputFacts,
+  PlacementChange,
+} from "@caelo-cms/plugin-sdk";
+import { execute } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import { hostInfra, hostSystemActorId } from "../dispatch.js";
+import { recordPluginError } from "../runtime-health.js";
+import {
+  type ChunkPage,
+  callFinal,
+  deliverChunk,
+  type FeedTarget,
+  type Placements,
+  type TargetChunk,
+} from "./deliver.js";
+import { feedAdminQuery, readRunInputs, readSettings } from "./reader.js";
+import { recordDeliveries } from "./stage.js";
+import {
+  feedConfigReader,
+  feedDigestOf,
+  hasGrantedCapability,
+  placementThresholdsOf,
+  stagePageSubscribers,
+  versionOf,
+} from "./subscribers.js";
+
+/** Pages a pass reads from the store per chunk. */
+export const PASS_CHUNK_PAGES = 100;
+
+interface PassState {
+  readonly pluginId: string;
+  readonly passDigest: string | null;
+  readonly passReason: ContentFeedPassProgress["reason"] | null;
+  readonly passPhase: "walk" | "sweep" | null;
+  readonly passCursor: string | null;
+  readonly passDone: number;
+  readonly passTotal: number;
+}
+
+interface StoreRow {
+  readonly pageId: string;
+  readonly sourceHash: string;
+  readonly facts: PageOutputFacts;
+  readonly placements: Placements;
+}
+
+interface Delivery {
+  readonly pluginId: string;
+  readonly pageId: string;
+  readonly sourceHash: string;
+  readonly receivedHash: string;
+  readonly digest: string;
+}
+
+const systemCtx = (): ExecutionContext => ({
+  actorId: hostSystemActorId(),
+  actorKind: "system",
+  requestId: "content-feed-pass",
+});
+
+async function op<T>(name: string, input: unknown): Promise<T> {
+  const infra = hostInfra();
+  const r = await execute(infra.registry, infra.adapter, systemCtx(), name, input);
+  if (!r.ok)
+    throw new Error(`${name}: ${"message" in r.error ? String(r.error.message) : r.error.kind}`);
+  return r.value as T;
+}
+
+/** What one tick's slice of the passes did. */
+export interface PassSlice {
+  /** Pages delivered per plugin slug in this slice. */
+  readonly delivered: Readonly<Record<string, number>>;
+  /** Plugins whose pass finished in this slice. */
+  readonly finished: readonly string[];
+  /** Plugins whose handler failed, with why. */
+  readonly failed: Readonly<Record<string, string>>;
+  /** True when a pass is due but no Stage has filled the staged page store yet. */
+  readonly waitingForStage: boolean;
+}
+
+/**
+ * Runs the due full passes until `deadline` (epoch ms) or until none is
+ * left. Starts the passes whose digest moved first.
+ */
+export async function runContentFeedPasses(opts: {
+  readonly deadline: number;
+  readonly now?: () => number;
+}): Promise<PassSlice> {
+  const now = opts.now ?? Date.now;
+  const delivered: Record<string, number> = {};
+  const finished: string[] = [];
+  const failed: Record<string, string> = {};
+  const subs = stagePageSubscribers();
+  if (subs.length === 0) return { delivered, finished, failed, waitingForStage: false };
+  const prepared = [];
+  for (const sub of subs) {
+    const reader = feedConfigReader(sub.plugin, null);
+    prepared.push({
+      sub,
+      reader,
+      digest: await feedDigestOf(sub.plugin, reader),
+      steps: await placementThresholdsOf(sub, reader),
+      query: hasGrantedCapability(sub.plugin, "cms_admin_schema")
+        ? feedAdminQuery(sub.plugin, null)
+        : null,
+    });
+  }
+  const ensured = await op<{ states: PassState[] }>("content_feed.ensure_passes", {
+    plugins: prepared.map((p) => ({
+      pluginId: p.sub.plugin.pluginId,
+      digest: p.digest,
+      version: versionOf(p.sub.plugin),
+    })),
+  });
+  const states = new Map(ensured.states.map((s) => [s.pluginId, s] as const));
+  // A pass runs under the digest it started with; one whose digest moved
+  // again was restarted by ensure_passes above.
+  const passing = prepared.filter((p) => {
+    const s = states.get(p.sub.plugin.pluginId);
+    return s?.passDigest === p.digest;
+  });
+  if (passing.length === 0) return { delivered, finished, failed, waitingForStage: false };
+  const store = await op<{
+    filled: boolean;
+    pageCount: number;
+    moduleCounts: [string, number][];
+  }>("content_feed.store", {});
+  if (!store.filled) return { delivered, finished, failed, waitingForStage: true };
+
+  const targets = new Map<string, FeedTarget>();
+  const progress = new Map<string, ContentFeedPassProgress>();
+  const cursor = new Map<string, { phase: "walk" | "sweep"; at: string | null }>();
+  for (const p of passing) {
+    const s = states.get(p.sub.plugin.pluginId) as PassState;
+    progress.set(p.sub.plugin.pluginId, {
+      id: `pass:${p.digest.slice(0, 16)}`,
+      reason: s.passReason ?? "new",
+      done: s.passDone,
+      total: s.passTotal,
+    });
+    cursor.set(p.sub.plugin.pluginId, { phase: s.passPhase ?? "walk", at: s.passCursor });
+  }
+  const skip = new Set<string>();
+  const failWith = async (target: FeedTarget, error: string): Promise<void> => {
+    const { plugin } = target.sub;
+    skip.add(plugin.pluginId);
+    failed[plugin.slug] = error;
+    await op("content_feed.pass_step", {
+      kind: "failed",
+      pluginId: plugin.pluginId,
+      digest: target.digest,
+      error: error.slice(0, 2000),
+    });
+    const infra = hostInfra();
+    await recordPluginError({
+      infra,
+      systemActorId: hostSystemActorId(),
+      slug: plugin.slug,
+      pluginId: plugin.pluginId,
+      phase: "operation",
+      error: new Error(`content-feed full pass: ${error}`),
+    });
+  };
+  /** The run inputs, once per plugin and tick; null after a failure. */
+  const targetOf = async (pluginId: string): Promise<FeedTarget | null> => {
+    const known = targets.get(pluginId);
+    if (known) return known;
+    const p = passing.find((x) => x.sub.plugin.pluginId === pluginId);
+    if (!p) return null;
+    const base = { ...p, run: { lists: {}, ownTables: {} } } as FeedTarget;
+    try {
+      const target = { ...base, run: await readRunInputs(p.sub, p.reader, p.query) };
+      targets.set(pluginId, target);
+      return target;
+    } catch (e) {
+      await failWith(base, e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  };
+  /** Delivers `pages` to `pluginIds`, recording what each received. */
+  const deliver = async (
+    pluginIds: readonly string[],
+    pages: readonly StoreRow[],
+    deliveries: readonly Delivery[],
+  ): Promise<Set<string>> => {
+    const chunkPages = new Map<string, ChunkPage>(
+      pages.map((p) => [
+        p.pageId,
+        { pageId: p.pageId, sourceHash: p.sourceHash, facts: p.facts, placements: p.placements },
+      ]),
+    );
+    const got = new Map(deliveries.map((d) => [`${d.pluginId}:${d.pageId}`, d] as const));
+    const chunks: TargetChunk[] = [];
+    for (const pluginId of pluginIds) {
+      const target = await targetOf(pluginId);
+      if (!target) continue;
+      const settings = await readSettings(
+        target.sub.plugin,
+        target.reader,
+        pages.map((p) => p.facts),
+      );
+      chunks.push({
+        target,
+        settings,
+        pages: pages.map((p) => {
+          const d = got.get(`${pluginId}:${p.pageId}`);
+          // Under the pass's digest a page is owed again only when a Stage
+          // changed it; under any other it is owed in full.
+          return {
+            pageId: p.pageId,
+            receivedBefore: d && d.digest === target.digest ? d.receivedHash : null,
+          };
+        }),
+      });
+    }
+    const result = await deliverChunk({
+      runId: null,
+      pass: progress,
+      publishedPageCount: store.pageCount,
+      pages: chunkPages,
+      targets: chunks,
+    });
+    await recordDeliveries(null, result.records);
+    for (const [pluginId, error] of result.failed) {
+      const target = targets.get(pluginId);
+      if (target) await failWith(target, error);
+    }
+    return new Set(
+      chunks.map((c) => c.target.sub.plugin.pluginId).filter((id) => !result.failed.has(id)),
+    );
+  };
+  const step = async (pluginId: string, phase: "walk" | "sweep", at: string | null, n: number) => {
+    const target = targets.get(pluginId) as FeedTarget;
+    await op("content_feed.pass_step", {
+      kind: "progress",
+      pluginId,
+      digest: target.digest,
+      phase,
+      cursor: at,
+      delivered: n,
+    });
+    cursor.set(pluginId, { phase, at });
+    const before = progress.get(pluginId) as ContentFeedPassProgress;
+    progress.set(pluginId, { ...before, done: before.done + n });
+    delivered[target.sub.plugin.slug] = (delivered[target.sub.plugin.slug] ?? 0) + n;
+  };
+
+  while (now() < opts.deadline) {
+    const live = [...cursor.entries()].filter(([id]) => !skip.has(id));
+    if (live.length === 0) break;
+    const walking = live.filter(([, c]) => c.phase === "walk");
+    if (walking.length > 0) {
+      // The plugins furthest behind share this chunk's reads.
+      const at =
+        walking
+          .map(([, c]) => c.at)
+          .sort((a, b) => (a === b ? 0 : a === null ? -1 : b === null ? 1 : a < b ? -1 : 1))[0] ??
+        null;
+      const group = walking.filter(([, c]) => c.at === at).map(([id]) => id);
+      const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+        after: { cursor: at, limit: PASS_CHUNK_PAGES },
+        pluginIds: group,
+      });
+      if (read.pages.length === 0) {
+        for (const id of group) if (await targetOf(id)) await step(id, "sweep", null, 0);
+        continue;
+      }
+      const ok = await deliver(group, read.pages, read.deliveries);
+      const last = (read.pages[read.pages.length - 1] as StoreRow).pageId;
+      for (const id of ok) await step(id, "walk", last, read.pages.length);
+      continue;
+    }
+    // Sweeping: what a Stage changed after the walk passed it, then the end.
+    const [pluginId] = live[0] as [string, unknown];
+    const target = await targetOf(pluginId);
+    if (!target) continue;
+    const owed = await op<{
+      owed: string[];
+      removed: string[];
+      placementChanges: PlacementChange[];
+    }>("content_feed.sweep", { pluginId, digest: target.digest, limit: PASS_CHUNK_PAGES });
+    if (owed.owed.length > 0) {
+      const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+        pageIds: owed.owed,
+        pluginIds: [pluginId],
+      });
+      const ok = await deliver([pluginId], read.pages, read.deliveries);
+      if (ok.has(pluginId)) await step(pluginId, "sweep", null, read.pages.length);
+      continue;
+    }
+    const error = await callFinal(
+      target,
+      {
+        runId: null,
+        pass: progress.get(pluginId) ?? null,
+        publishedPageCount: store.pageCount,
+      },
+      owed.removed,
+      owed.placementChanges,
+    );
+    if (error !== null) {
+      await failWith(target, error);
+      continue;
+    }
+    await op("content_feed.pass_step", {
+      kind: "finish",
+      pluginId,
+      digest: target.digest,
+      moduleCounts: store.moduleCounts,
+      removed: owed.removed,
+    });
+    cursor.delete(pluginId);
+    finished.push(target.sub.plugin.slug);
+  }
+  return { delivered, finished, failed, waitingForStage: false };
+}

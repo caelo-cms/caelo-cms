@@ -34,6 +34,7 @@ import {
   resetCollectionStores,
   resetPluginHost,
   resetPluginHostSync,
+  runContentFeedPasses,
   runPluginOperation,
   runPluginStaticRender,
   syncPluginHost,
@@ -118,8 +119,10 @@ async function wipe(): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM collection_changes`;
     await tx`DELETE FROM collection_releases`;
-    await tx`DELETE FROM plugin_page_observations`;
-    await tx`DELETE FROM plugin_page_observers`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
+    await tx`DELETE FROM stage_page_facts`;
+    await tx`DELETE FROM stage_page_store`;
     await tx`DELETE FROM plugin_module_counts`;
     await tx`DELETE FROM plugin_batch_runs`;
     await tx`DELETE FROM quality_audit_runs`;
@@ -265,7 +268,23 @@ async function seed(): Promise<void> {
     });
 }
 
+/**
+ * A Stage as an operator sees it after the scheduler tick ran: a plugin
+ * whose settings moved is caught up by its full pass first (#1843), and
+ * the Stage indexes what the pass wrote. Before the first Stage the pass
+ * waits for one to read the pages.
+ */
 async function stage(): Promise<string> {
+  const pass = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(pass.failed).toEqual({});
+  if (pass.waitingForStage) {
+    await build();
+    expect((await runContentFeedPasses({ deadline: Date.now() + 120_000 })).failed).toEqual({});
+  }
+  return build();
+}
+
+async function build(): Promise<string> {
   const staged = await ok<{ runId: string }>("deploy.trigger", {
     targetName: "staging",
     repoRoot: root,

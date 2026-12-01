@@ -1184,7 +1184,7 @@ async function runTrigger(
         console.error("[deploy] production build", { runId, redirectNote });
     }
 
-    // #1647 / #1648 — the observers' deliveries count now, and the run's
+    // #1843 / #1648 — the content feed's deliveries count now, and the run's
     // collections get their releases (the index job builds the changed ones).
     // Inside the build lease, before finish_trigger releases it: the next
     // Stage's build compares against the observations this one commits, so

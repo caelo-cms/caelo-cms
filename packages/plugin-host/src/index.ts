@@ -126,6 +126,18 @@ export {
   declaredConsentPurposes,
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
+export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
+export {
+  type DeliveredPage,
+  type FeedStageFinish,
+  type OfferedPage,
+  resetFeedStageRuns,
+} from "./content-feed/stage.js";
+export {
+  feedDigestOf,
+  hasGrantedCapability,
+  stagePageSubscribers,
+} from "./content-feed/subscribers.js";
 export {
   type ContentVariantField,
   checkContentVariantValues,
@@ -299,17 +311,6 @@ export {
   pageHtmlHash,
   sitePathOf,
 } from "./page-output-facts.js";
-export {
-  type DeliveredPage,
-  finishPageOutput,
-  hasGrantedCapability,
-  type OfferedPage,
-  observePageOutputs,
-  type PageOutputFinish,
-  pageOutputNeeds,
-  pageOutputObservers,
-  resetPageOutputRuns,
-} from "./page-output-host.js";
 export {
   applyApprovedConfig,
   CONFIG_OPS,

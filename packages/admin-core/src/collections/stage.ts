@@ -2,7 +2,7 @@
 
 /**
  * Epic #1644 (R1 #1647, R2 #1648) — what a Stage does for page output and
- * collections once its build is recorded: commit the observers' deliveries,
+ * collections once its build is recorded: commit the content feed's deliveries,
  * plan the run's collection releases and start the index job; and what it
  * undoes when the build fails.
  *
@@ -106,7 +106,7 @@ export async function afterStageBuild(
   ];
   // One transaction, one Stage at a time in build order: the plan (a failed
   // plugin's writes discarded, so it records nothing of the run) and the
-  // commit of what the observers were delivered. A Stage a newer one
+  // commit of what the feed delivered. A Stage a newer one
   // finished before is superseded and records nothing.
   const finished = await execute(deps.registry, deps.adapter, sys, "collections.finish_stage", {
     runId,
@@ -138,13 +138,13 @@ export async function afterStageBuild(
   return null;
 }
 
-/** After a failed Stage: its page output never happened, nor what observers wrote from it. */
+/** After a failed Stage: its page output never happened, nor what feed handlers wrote from it. */
 export async function afterFailedStage(
   deps: AdminJobDeps,
   sys: ExecutionContext,
   runId: string,
 ): Promise<void> {
-  for (const op of ["page_output.discard_run", "collections.discard_run_changes"] as const) {
+  for (const op of ["content_feed.discard_run", "collections.discard_run_changes"] as const) {
     const r = await execute(deps.registry, deps.adapter, sys, op, { runId });
     if (!r.ok)
       console.error(`[deploy] could not discard the failed Stage's page output (${op})`, {

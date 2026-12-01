@@ -7,10 +7,11 @@
  * A write is not visible at once. It becomes a change file in the staging
  * collection store and a `collection_changes` row; the next Stage's index
  * job applies every change of the plugin's collection in order and writes
- * the new release. A write from a page-output observer belongs to that
- * observer's Stage; every other write waits for the next Stage.
+ * the new release. A write from a content-feed call a Stage's build makes
+ * belongs to that Stage; every other write (a full pass, a batch, a
+ * worker) waits for the next Stage.
  *
- * Who may write: the observer, batch jobs, workers, the Owner panel, an
+ * Who may write: the content feed, batch jobs, workers, the Owner panel, an
  * approved action and the system (all on main). A chat may not: a
  * collection is derived from what the site publishes, so a chat changes
  * the pages or the plugin's settings, and the next Stage re-derives it.
@@ -540,7 +541,7 @@ export function registerCollectionOps(
 }
 
 const WRITING_ORIGINS: ReadonlySet<string> = new Set([
-  "observer",
+  "feed",
   "batch",
   "worker",
   "owner-panel",
