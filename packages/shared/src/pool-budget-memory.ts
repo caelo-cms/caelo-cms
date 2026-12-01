@@ -41,11 +41,19 @@ export const BACKEND_MEMORY_MB = {
    * core schema with every shipped plugin's tables (30.3 MB; the core
    * schema alone 25.7 MB). Not its ceiling: the driver's cache of prepared
    * statements (Bun.SQL keeps up to 1,024 per connection) adds up to
-   * 28.6 MB for a connection that has run everything. Production puts the
-   * average of a pooled connection at 30–33 MB (searchVIU, 2026-12-01:
-   * swap against backend count), so a connection holds part of each. The
-   * headroom covers the difference for a small pool;
-   * docs/dev/connection-budget.md has the arithmetic.
+   * 28.6 MB for a connection that has run everything, about 59 MB in all.
+   * A connection holds part of each. Production puts the average of a
+   * pooled connection at 30–33 MB (searchVIU, 2026-12-01: swap against
+   * backend count). A load run measured more: 37.5–39.7 MB in each of the
+   * four pooled connections after ten minutes of 15 MCP agents, an editor
+   * and Stages in a row (docs/dev/connection-budget.md, "What the default
+   * install's pools carry").
+   *
+   * The estimate stays at 32 (maintainer decision, 2026-12-01). The
+   * headroom (`SERVER_MEMORY_HEADROOM_SHARE`) is what carries the
+   * difference: on the default db-f1-micro's pool of 4 that is 31 MB at
+   * the load run's 39.7 MB and 108 MB at the ceiling, of 154 MB. In that
+   * run the database never reached its memory limit and never swapped.
    */
   adminPool: 32,
   /**
