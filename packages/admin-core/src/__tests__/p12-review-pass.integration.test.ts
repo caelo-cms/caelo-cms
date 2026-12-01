@@ -337,7 +337,7 @@ describe("forms plugin: the spam trap", () => {
     const created = await execute(registry, adapter, SYSTEM_CTX, "modules.create", {
       slug: `rev-forms-${crypto.randomUUID().slice(0, 8)}`,
       displayName: "Contact form",
-      html: '<form data-caelo-form="contact" hidden><input type="email" name="email"><button type="submit"></button></form>',
+      html: '<form data-caelo-form="contact" data-page-id="{{page.id}}" hidden><input type="email" name="email"><button type="submit"></button></form>',
     });
     if (!created.ok) throw new Error(JSON.stringify(created.error));
     const saved = await runPluginOperation({
@@ -352,7 +352,12 @@ describe("forms plugin: the spam trap", () => {
       invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: "contact", data: { email: "a@b.c" }, [HONEYPOT_FIELD_NAME]: "bot-fill" },
+      args: {
+        formSlug: "contact",
+        pageId: "00000000-0000-4000-8000-000000000001",
+        data: { email: "a@b.c" },
+        [HONEYPOT_FIELD_NAME]: "bot-fill",
+      },
     });
     expect(trapped.ok).toBe(true);
     if (!trapped.ok) return;
@@ -362,7 +367,12 @@ describe("forms plugin: the spam trap", () => {
       invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: "contact", data: { email: "real@user.com" }, [HONEYPOT_FIELD_NAME]: "" },
+      args: {
+        formSlug: "contact",
+        pageId: "00000000-0000-4000-8000-000000000001",
+        data: { email: "real@user.com" },
+        [HONEYPOT_FIELD_NAME]: "",
+      },
     });
     expect(real.ok).toBe(true);
 

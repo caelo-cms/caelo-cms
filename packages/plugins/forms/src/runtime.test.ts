@@ -244,6 +244,12 @@ describe("forms runtime", () => {
     expect(v.submits).toEqual([]);
   });
 
+  it("keeps a form hidden that names no page, rather than send unattributed messages", async () => {
+    const v = await visit({ markup: skillMarkup().replace(' data-page-id="{{page.id}}"', "") });
+    expect(v.form().hidden).toBe(true);
+    expect(String(v.warnings[0]?.[0])).toContain('data-page-id="{{page.id}}"');
+  });
+
   it("stops at once on a page without a form", () => {
     const root = parseInto(new El("html"), "<body><p>Hi</p></body>");
     const assets = plugin.clientFiles as Record<string, string>;

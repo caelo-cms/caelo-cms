@@ -160,6 +160,8 @@ ${LOGIC}
     if (!status) missing.push("[${C.status}]");
     if (!sent) missing.push("[${C.sent}] inside [${C.status}]");
     if (!failed) missing.push("[${C.error}] inside [${C.status}]");
+    // The inbox names the page a message came from: {{page.id}} renders it.
+    if (!UUID.test(pageId)) missing.push('${C.pageId}="{{page.id}}" on the form');
     // Never let the browser send the form itself: it would put the message
     // into the page's address and reach no one.
     form.addEventListener("submit", function (ev) {
@@ -172,7 +174,6 @@ ${LOGIC}
       warn("the form '" + slug + "' lacks " + missing.join(", ") + "; it stays hidden");
       return;
     }
-    if (!UUID.test(pageId)) pageId = "";
     if (!form.querySelector('[name="' + HONEYPOT + '"]')) {
       var trap = document.createElement("input");
       trap.setAttribute("name", HONEYPOT);
@@ -209,8 +210,7 @@ ${LOGIC}
         };
       });
       var trapField = form.querySelector('[name="' + HONEYPOT + '"]');
-      var body = { formSlug: slug, data: formDataOf(controls) };
-      if (pageId) body.pageId = pageId;
+      var body = { formSlug: slug, pageId: pageId, data: formDataOf(controls) };
       body[HONEYPOT] = trapField ? trapField.value : "";
       proof()
         .then(function (p) {

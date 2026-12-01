@@ -51,7 +51,8 @@ export const addPluginToPageTool: ToolDefinitionWithHandler<
   name: "add_plugin_to_page",
   description:
     "Place an active plugin's baked output (e.g. a language switcher) on ONE page at a block + position. Active slugs: `list_plugins`. " +
-    "Only for plugins that render into the placeholder; a plugin whose visitors see a module you write (forms, comments) refuses and names its skill — follow that instead. " +
+    "Only for plugins that render into the placeholder; any other (forms: visitors see a module you write) refuses and names its skill — follow that instead. " +
+    "Comments: follow the comments skill instead (this places only the list, without a form). " +
     'Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin="<slug>" data-page-id="{{page.id}}"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.',
   schema: addPluginToPageToolInput,
   inputSchema: {

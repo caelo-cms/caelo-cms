@@ -42,6 +42,7 @@ const SYSTEM_CTX = { actorId: SYSTEM_ACTOR_ID, actorKind: "system" as const, req
 const SYS = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
 const FORM_SLUG = "test-p12-contact";
 const MODULE_PREFIX = "test-p12-forms";
+const PAGE_ID = "00000000-0000-4000-8000-000000000001";
 /** #1332 / #1829 — a form module the submissions below fit (each field optional). */
 const FORM_HTML =
   `<form data-caelo-form="${FORM_SLUG}" data-page-id="{{page.id}}" hidden>` +
@@ -200,7 +201,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       operationName: "submit",
       args: {
         formSlug: FORM_SLUG,
-        pageId: "00000000-0000-4000-8000-000000000001",
+        pageId: PAGE_ID,
         data: { email: "alice@example.com", message: "hello!", topic: "sales" },
       },
     });
@@ -210,7 +211,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: FORM_SLUG, data: { topic: "press" } },
+      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { topic: "press" } },
     });
     expect(offMenu.ok).toBe(false);
 
@@ -230,7 +231,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
     expect(submissions[0]).toMatchObject({
       form_slug: FORM_SLUG,
       status: "new",
-      page_id: "00000000-0000-4000-8000-000000000001",
+      page_id: PAGE_ID,
       data: { email: "alice@example.com", message: "hello!", topic: "sales" },
     });
     // Nothing identifies the visitor on a submission (no column, no value).
@@ -257,7 +258,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: FORM_SLUG, data: { secret: "x" } },
+      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { secret: "x" } },
     });
     expect(refused.ok).toBe(false);
   });
@@ -268,7 +269,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       invocation: SYS,
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: "no-such-form", data: { x: "1" } },
+      args: { formSlug: "no-such-form", pageId: PAGE_ID, data: { x: "1" } },
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -283,7 +284,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: FORM_SLUG, data: { x: 1 } },
+      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { x: 1 } },
     });
     if (!sub.ok) throw new Error("submit failed");
     const id = (sub.value as { submissionId: string }).submissionId;
@@ -335,7 +336,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
         invocation: sys,
         pluginSlug: "forms",
         operationName: "submit",
-        args: { formSlug: FORM_SLUG, data: { n } },
+        args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { n } },
       });
       if (!sub.ok) throw new Error("submit failed");
       ids.push((sub.value as { submissionId: string }).submissionId);
@@ -419,7 +420,7 @@ describe("Forms plugin (P12 PR2, #1829)", () => {
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
       pluginSlug: "forms",
       operationName: "submit",
-      args: { formSlug: FORM_SLUG, data: { secret: "value" } },
+      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { secret: "value" } },
     });
 
     // Other plugin reading its own form_submissions table sees nothing.

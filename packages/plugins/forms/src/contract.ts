@@ -65,6 +65,8 @@ export const MAX_OPTION_LENGTH = 200;
 export const FORM_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 /** Longest slug. */
 export const MAX_SLUG_LENGTH = 64;
+/** A page id written literally (one page) instead of `{{page.id}}`. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A field name: what the submission calls the value (`enquiry_type`). */
 export const FIELD_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
@@ -254,6 +256,14 @@ function readForm(open: Tag, body: Tag[], inner: string, closeTag: Tag | undefin
   if (!FORM_SLUG_RE.test(slug) || slug.length > MAX_SLUG_LENGTH) {
     problems.push(
       `Give the form a slug of lower-case words joined by - (data-caelo-form="enquiry"), at most ${MAX_SLUG_LENGTH} characters; "${slug}" is not one.`,
+    );
+  }
+  // The inbox names the page each message came from; without it the
+  // runtime keeps the form hidden rather than send unattributed messages.
+  const pageId = open.attrs.get(FORMS_CONTRACT.pageId) ?? "";
+  if (pageId !== "{{page.id}}" && !UUID_RE.test(pageId)) {
+    problems.push(
+      `Set ${FORMS_CONTRACT.pageId}="{{page.id}}" on ${label}: the inbox names the page each message came from, and without it the form stays hidden.`,
     );
   }
   if (!closeTag || closeTag.closing === false) {

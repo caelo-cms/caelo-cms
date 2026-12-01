@@ -62,10 +62,11 @@ function harness(form: typeof FORM | null) {
 }
 
 const VALID = { name: "A", email: "a@x.io", privacy: true };
+const PAGE_ID = "11111111-1111-4111-8111-111111111111";
 
 async function refusal(form: typeof FORM | null, data: Record<string, unknown>): Promise<Error> {
   try {
-    await submit(harness(form).ctx, { formSlug: SLUG, data });
+    await submit(harness(form).ctx, { formSlug: SLUG, pageId: PAGE_ID, data });
   } catch (e) {
     return e as Error;
   }
@@ -80,6 +81,8 @@ describe("forms submit refusals", () => {
     ["an invalid email", FORM, { ...VALID, email: "not-an-address" }],
     ["a choice the form does not offer", FORM, { ...VALID, topic: "press" }],
     ["text in a number field", FORM, { ...VALID, seats: "many" }],
+    ["a boolean in a number field", FORM, { ...VALID, seats: true }],
+    ["a number for a choice the markup spells as text", FORM, { ...VALID, topic: 1 }],
     ["an unticked required checkbox", FORM, { ...VALID, privacy: false }],
     ["text in a checkbox", FORM, { ...VALID, privacy: "yes" }],
   ];
@@ -94,15 +97,16 @@ describe("forms submit refusals", () => {
   it("stores a submission that matches the form's fields, an empty optional choice included", async () => {
     const h = harness(FORM);
     const data = { ...VALID, topic: "", seats: "3" };
-    const r = await submit(h.ctx, { formSlug: SLUG, data });
+    const r = await submit(h.ctx, { formSlug: SLUG, pageId: PAGE_ID, data });
     expect(r).toEqual({ submissionId: "44444444-4444-4444-8444-444444444444" });
-    expect(h.inserted).toEqual([{ form_slug: SLUG, page_id: "", data, status: "new" }]);
+    expect(h.inserted).toEqual([{ form_slug: SLUG, page_id: PAGE_ID, data, status: "new" }]);
   });
 
   it("answers a filled spam trap like success and stores nothing", async () => {
     const h = harness(FORM);
     const r = await submit(h.ctx, {
       formSlug: SLUG,
+      pageId: PAGE_ID,
       data: VALID,
       [HONEYPOT_FIELD_NAME]: "bot",
     });
@@ -110,10 +114,11 @@ describe("forms submit refusals", () => {
     expect(h.inserted).toEqual([]);
   });
 
-  it("refuses a page id that is not one", () => {
+  it("refuses a page id that is not one, and a submission without one", () => {
     const op = publicOperationOf(plugin.publicOperations, "submit");
     expect(op?.input.safeParse({ formSlug: SLUG, pageId: "/about", data: VALID }).success).toBe(
       false,
     );
+    expect(op?.input.safeParse({ formSlug: SLUG, data: VALID }).success).toBe(false);
   });
 });

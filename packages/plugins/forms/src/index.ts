@@ -78,7 +78,8 @@ const MAX_FORMS = 500;
 const submitInput = z
   .object({
     formSlug: z.string().min(1).max(120),
-    pageId: z.string().uuid().optional(),
+    /** The page the form sits on (`{{page.id}}` in the module); the runtime always sends it. */
+    pageId: z.string().uuid(),
     data: z
       .record(
         z.string().min(1).max(64),
@@ -404,7 +405,7 @@ export default definePlugin<PluginContextTier1>({
         table: "form_submissions",
         values: {
           form_slug: { from: "input", field: "formSlug" },
-          page_id: { from: "input", field: "pageId", orElse: "" },
+          page_id: { from: "input", field: "pageId" },
           data: { from: "input", field: "data" },
           status: { from: "const", value: "new" },
         },

@@ -692,6 +692,7 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
         },
         "required": [
           "formSlug",
+          "pageId",
           "data",
         ],
         "type": "object",
@@ -744,7 +745,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
           "page_id": {
             "field": "pageId",
             "from": "input",
-            "orElse": "",
           },
           "status": {
             "from": "const",

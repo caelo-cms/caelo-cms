@@ -37,7 +37,7 @@ describe("extractForms", () => {
 
   it("groups radio buttons into one field with their values as choices", () => {
     const form = only(
-      '<form data-caelo-form="callback"><input type="radio" name="when" value="morning" required>' +
+      '<form data-caelo-form="callback" data-page-id="{{page.id}}"><input type="radio" name="when" value="morning" required>' +
         '<input type="radio" name="when" value="evening"><input type="checkbox" name="consent" required>' +
         '<input type="tel" name="phone"><input type="search" name="q"><button type="submit">Go</button></form>',
     );
@@ -110,6 +110,21 @@ describe("extractForms", () => {
       expect(form.problems.join(" ")).toContain(expected);
     });
   }
+
+  it("refuses a form that names no page (the inbox could not say where a message came from)", () => {
+    for (const open of [
+      '<form data-caelo-form="a">',
+      '<form data-caelo-form="a" data-page-id="/contact">',
+    ]) {
+      const form = only(`${open}<input name="x"></form>`);
+      expect(form.problems.join(" ")).toContain('data-page-id="{{page.id}}"');
+    }
+    expect(
+      only(
+        `<form data-caelo-form="a" data-page-id="${"11111111-1111-4111-8111-111111111111"}"><input name="x"></form>`,
+      ).problems,
+    ).toEqual([]);
+  });
 
   it("refuses a slug that is no lower-case word list, and a form without fields", () => {
     const form = only('<form data-caelo-form="Contact Form"></form>');

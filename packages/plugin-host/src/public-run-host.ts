@@ -163,13 +163,19 @@ function checkFormValue(f: FormField, v: unknown): void {
   if (f.type === "email" && !isEmailAddress(String(v))) {
     throw new PublicOperationError(`"${f.label}" must be an email address`);
   }
-  if (f.type === "number" && !Number.isFinite(Number(v))) {
+  // A number as JSON, or the numeric text a browser field submits; never a
+  // boolean, which Number() would read as 1 or 0.
+  const numeric =
+    (typeof v === "number" && Number.isFinite(v)) ||
+    (typeof v === "string" && Number.isFinite(Number(v)));
+  if (f.type === "number" && !numeric) {
     throw new PublicOperationError(`"${f.label}" must be a number`);
   }
   if (f.type === "checkbox" && typeof v !== "boolean") {
     throw new PublicOperationError(`"${f.label}" must be true or false`);
   }
-  if (f.options && !f.options.includes(String(v))) {
+  // Choices are strings in the markup; a number or boolean is none of them.
+  if (f.options && (typeof v !== "string" || !f.options.includes(v))) {
     throw new PublicOperationError(`"${f.label}" must be one of the offered choices`);
   }
 }

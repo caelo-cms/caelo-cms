@@ -91,12 +91,9 @@ export function formModuleHints(
         `Add hidden to <form ${C.form}="${slug}">: the plugin shows the form once it can send it, so a visitor without JavaScript sees no form that does nothing.`,
       );
     }
-    const pageId = attrs.get(C.pageId);
-    if (pageId === undefined || (pageId !== "{{page.id}}" && !UUID_RE.test(pageId))) {
-      out.push(
-        `Set ${C.pageId}="{{page.id}}" on <form ${C.form}="${slug}">, so the inbox shows which page a message came from.`,
-      );
-    } else if (UUID_RE.test(pageId)) {
+    // A missing or broken page id is one of the form's problems (contract.ts).
+    const pageId = attrs.get(C.pageId) ?? "";
+    if (UUID_RE.test(pageId)) {
       out.push(
         `Write ${C.pageId}="{{page.id}}" instead of one page's id on <form ${C.form}="${slug}">: then one module serves every page it is placed on.`,
       );
