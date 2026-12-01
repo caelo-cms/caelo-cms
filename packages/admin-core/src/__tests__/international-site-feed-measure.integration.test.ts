@@ -448,6 +448,19 @@ describe("international-site's operations at searchVIU's shape (#1843)", () => {
       await drain();
     });
     report("one change batch", batch);
+    // What the batch did to the translations: the page whose copy changed,
+    // and every page that shows the shared call to action (#1862).
+    const flagged = await sqlSystem(async (tx) => {
+      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
+      return (await tx.unsafe(
+        `SELECT count(*) FILTER (WHERE translation_status = 'needs_update')::int AS stale,
+                  count(*) FILTER (WHERE translation_status <> 'source')::int AS versions
+           FROM plugin_international_site.page_variants`,
+      )) as { stale: number; versions: number }[];
+    });
+    console.log(
+      `[intl measurement]   one change batch | flagged ${flagged[0]?.stale} of ${flagged[0]?.versions} language versions as out of date`,
+    );
 
     const preview = await measure(async () => {
       await ok("pages.render_preview", { pageId: pair.de });
