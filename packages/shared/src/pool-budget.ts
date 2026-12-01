@@ -486,11 +486,18 @@ function memoryRefusal(
         )
       : null;
   const tier = `a database tier with at least ${serverMemoryFor(neededMb)} MB of memory`;
+  // The gateway's count may not be the operator's: a stack lowers one that
+  // is not set by itself. So the step names the count the server holds, not
+  // a knob to lower.
+  const gateways = (n: number) =>
+    `at most ${n} gateway instance${n === 1 ? "" : "s"} (gatewayMaxInstances; a count that is not set comes down by itself)`;
   const nextStep =
     fewerAdmin !== null
       ? `Lower adminMaxInstances to ${fewerAdmin}, or choose ${tier}.`
       : fewerGateway !== null
-        ? `Lower ${input.adminMaxInstances === 1 ? "" : "adminMaxInstances to 1 and "}gatewayMaxInstances to ${fewerGateway}, or choose ${tier}.`
+        ? input.adminMaxInstances === 1
+          ? `One admin instance fits next to ${gateways(fewerGateway)}. Or choose ${tier}.`
+          : `Lower adminMaxInstances to 1; the server then holds ${gateways(fewerGateway)} next to it. Or choose ${tier}.`
         : `Choose ${tier}.`;
   const instances = `${input.adminMaxInstances} admin instance${input.adminMaxInstances === 1 ? "" : "s"}`;
   return new PoolBudgetRefusal(

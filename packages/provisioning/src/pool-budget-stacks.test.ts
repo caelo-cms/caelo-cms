@@ -46,6 +46,7 @@ import {
   stackScaleOut,
   UNSET_LIVE_SETTING,
 } from "./pool-budget-stack.js";
+import { CLOUD_RUN_IGNORE_CHANGES } from "./stack-contract.js";
 
 const stackSource = (provider: string): string =>
   readFileSync(resolve(import.meta.dir, "..", "stacks", provider, "index.ts"), "utf8");
@@ -161,7 +162,7 @@ describe("stack budgets at the default config", () => {
         stagingGatewayMaxInstances: 1,
       }),
     ).toThrow(
-      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier with at least 1950 MB of memory\.$/,
+      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier with at least 1950 MB of memory\.$/,
     );
     const set = stackScaleOut("gcp", {
       maxConnections: 100,
@@ -336,6 +337,25 @@ function runStack(provider: "gcp" | "gcp-firebase", knobs: Record<string, string
   return { exitCode: r.exitCode, stderr: r.stderr.toString(), service };
 }
 
+describe("#1772 — a roll's labels do not make the installer plan a new revision", () => {
+  it("both stacks leave the revision template's labels to gcloud", () => {
+    // A roll records the budget with `--update-labels`, and gcloud copies a
+    // service's labels onto the revision template. The stacks set none
+    // there, so a refresh would see the copies and the next `up` would plan
+    // to drop them: a new revision of the admin and the gateway. Pulumi's
+    // mocks do not carry resource options, so this reads the sources.
+    expect(CLOUD_RUN_IGNORE_CHANGES).toContain("template.labels");
+    // The service's own labels stay the stack's to write: they are the records.
+    expect(CLOUD_RUN_IGNORE_CHANGES).not.toContain("labels");
+    for (const provider of ["gcp", "gcp-firebase"]) {
+      const source = stackSource(provider);
+      expect(source).toContain("ignoreChanges: [...CLOUD_RUN_IGNORE_CHANGES]");
+      // … and no stack sets template labels a refresh could then disagree with.
+      expect(source).not.toMatch(/template:\s*\{[^}]*\blabels:/);
+    }
+  });
+});
+
 describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mocks)", () => {
   for (const provider of ["gcp", "gcp-firebase"] as const) {
     // The gateway's logical name differs: `data-gateway` on gcp-firebase.
@@ -401,9 +421,12 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
       expect(stack.stderr).toContain(
         "pool budget: a database server with 614 MB of memory cannot hold 4 admin instances",
       );
+      // Only adminMaxInstances was set: the step does not tell the operator
+      // to lower a gateway count they never touched.
       expect(stack.stderr).toContain(
-        "Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier with at least 1950 MB of memory.",
+        "Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances (gatewayMaxInstances; a count that is not set comes down by itself) next to it. Or choose a database tier with at least 1950 MB of memory.",
       );
+      expect(stack.stderr).not.toContain("and gatewayMaxInstances to");
       // Two instances kept warm where the tier holds one: Cloud Run would
       // refuse that only when the service is deployed.
       const warm = runStack(provider, { adminMinInstances: "2" });

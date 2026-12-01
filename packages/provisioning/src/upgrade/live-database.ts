@@ -36,6 +36,17 @@ export interface LiveDatabase {
   readonly memoryWithoutFlag: DatabaseMemory | null;
 }
 
+/**
+ * What an Owner must know before changing the machine type in the console,
+ * the only place it can be changed today: updates keep the change (they
+ * read the live server), but the installer writes its default tier into
+ * the stack config on every run and would plan the move back (#1859).
+ * Every text that suggests a larger machine type carries this until that
+ * issue is fixed.
+ */
+export const TIER_CHANGE_CAVEAT =
+  "A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).";
+
 /** Where an Owner changes a database flag, and what saving does. */
 export function flagsStep(instance: string): string {
   return `Google Cloud console → SQL → ${instance} → Edit → Flags. Saving restarts the database, so the admin and the site's forms do not answer until it is back`;
@@ -52,6 +63,55 @@ const InstanceJsonSchema = z.object({
     databaseFlags: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
   }),
 });
+
+/**
+ * What tells one described instance from another with the same name
+ * prefix: whether it is a read replica, and the addresses it answers on.
+ */
+const InstanceIdentitySchema = z.object({
+  instanceType: z.string().optional(),
+  masterInstanceName: z.string().optional(),
+  ipAddresses: z.array(z.object({ ipAddress: z.string().optional() })).optional(),
+  dnsName: z.string().optional(),
+  dnsNames: z.array(z.object({ name: z.string().optional() })).optional(),
+});
+
+/** A candidate for the install's instance ({@link describeLiveDatabase}). */
+interface Candidate {
+  readonly name: string;
+  readonly json: string;
+  readonly replica: boolean;
+  /** Its IP addresses and DNS names, lower case, without a trailing dot. */
+  readonly addresses: readonly string[];
+}
+
+/** A host name or address as the comparison takes it. */
+function address(host: string): string {
+  return host.trim().toLowerCase().replace(/\.$/, "");
+}
+
+function candidate(name: string, json: string): Candidate {
+  let raw: unknown = {};
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    // An unreadable description names no address; parseLiveDatabase says so
+    // when this candidate is the one that is read.
+  }
+  const parsed = InstanceIdentitySchema.safeParse(raw);
+  const d = parsed.success ? parsed.data : {};
+  const names = [
+    ...(d.ipAddresses ?? []).map((a) => a.ipAddress),
+    d.dnsName,
+    ...(d.dnsNames ?? []).map((n) => n.name),
+  ].filter((a): a is string => typeof a === "string" && a.length > 0);
+  return {
+    name,
+    json,
+    replica: d.instanceType === "READ_REPLICA_INSTANCE" || Boolean(d.masterInstanceName),
+    addresses: names.map(address),
+  };
+}
 
 /**
  * Parse a described instance. Fails instead of guessing: an instance
@@ -117,9 +177,22 @@ export function parseLiveDatabase(instance: string, json: string): LiveDatabaseR
 
 /**
  * Find the install's Cloud SQL instance and read what the budget needs
- * from it. More than one instance with the install's name prefix (a clone,
- * a restore test) is refused by name: the pools must be sized for the
- * server the install uses, and a guess could size them for the other one.
+ * from it.
+ *
+ * The instance is found by its name prefix. More than one can carry it: a
+ * read replica (`<primary>-replica`), a clone, a restore test. The install's
+ * own is then the one the admin connects to:
+ *
+ * 1. a read replica never is (the admin writes);
+ * 2. of what is left, the one whose IP address or DNS name is the host of
+ *    the admin's `ADMIN_DATABASE_URL`.
+ *
+ * Only when that still does not name exactly one is the update refused:
+ * the pools must be sized for the server the install uses, and a guess
+ * could size them for another one.
+ *
+ * @param connectsTo the host of the admin's `ADMIN_DATABASE_URL`
+ *   (stack-converge.ts `liveDatabaseHost`), or null when it cannot be read.
  */
 export async function describeLiveDatabase(
   install: {
@@ -128,6 +201,7 @@ export async function describeLiveDatabase(
     readonly credentials: GcloudCredentials;
   },
   run: GcloudRunner,
+  connectsTo: string | null,
 ): Promise<LiveDatabaseResult> {
   const prefix = `${gcpNamePrefix(install.env)}-pg`;
   const what = `${prefix}* Cloud SQL instance in project ${install.projectId}`;
@@ -135,33 +209,55 @@ export async function describeLiveDatabase(
   if (listed.status === "error") {
     return { ok: false, error: lookupFailure(listed, what, install.credentials) };
   }
-  const [name, ...others] = listed.names;
-  if (name === undefined) {
+  if (listed.names.length === 0) {
     return {
       ok: false,
       error: lookupFailure({ status: "not-found" }, what, install.credentials),
     };
   }
-  if (others.length > 0) {
-    return {
-      ok: false,
-      error: `project ${install.projectId} has ${listed.names.length} Cloud SQL instances named ${prefix}* (${listed.names.join(", ")}), and the update cannot tell which one this install uses, so it sized no connection pool and changed nothing. If one is a copy that is no longer needed (a clone, a restore test), delete it in the Google Cloud console and start the update again; if both are in use, report it at ${REPORT_URL}.`,
-    };
+  const described: Candidate[] = [];
+  for (const name of listed.names) {
+    const r = await run([
+      "sql",
+      "instances",
+      "describe",
+      name,
+      "--project",
+      install.projectId,
+      "--format=json",
+    ]);
+    if (!r.ok) {
+      return {
+        ok: false,
+        error: `Could not read the Cloud SQL instance ${name}: ${r.stderr.trim()}`,
+      };
+    }
+    described.push(candidate(name, r.stdout));
   }
-  const described = await run([
-    "sql",
-    "instances",
-    "describe",
-    name,
-    "--project",
-    install.projectId,
-    "--format=json",
-  ]);
-  if (!described.ok) {
-    return {
-      ok: false,
-      error: `Could not read the Cloud SQL instance ${name}: ${described.stderr.trim()}`,
-    };
-  }
-  return parseLiveDatabase(name, described.stdout);
+  const only = described.length === 1 ? described[0] : undefined;
+  if (only) return parseLiveDatabase(only.name, only.json);
+
+  const primaries = described.filter((c) => !c.replica);
+  const host = connectsTo === null ? null : address(connectsTo);
+  const connected = host === null ? [] : primaries.filter((c) => c.addresses.includes(host));
+  const chosen =
+    primaries.length === 1 ? primaries[0] : connected.length === 1 ? connected[0] : undefined;
+  if (chosen) return parseLiveDatabase(chosen.name, chosen.json);
+
+  const listing = described
+    .map(
+      (c) =>
+        `${c.name}${c.replica ? " (a read replica)" : ""}${c.addresses.length > 0 ? ` at ${c.addresses.join(" / ")}` : ""}`,
+    )
+    .join("; ");
+  const admin =
+    host === null
+      ? "the admin's ADMIN_DATABASE_URL could not be read to tell which"
+      : connected.length === 0
+        ? `the admin connects to ${host}, which is none of their addresses`
+        : `the admin connects to ${host}, which ${connected.length} of them answer on`;
+  return {
+    ok: false,
+    error: `project ${install.projectId} has ${described.length} Cloud SQL instances named ${prefix}* (${listing}), and ${admin}. The update sized no connection pool and changed nothing. The live one is the instance whose address the admin service's ADMIN_DATABASE_URL names (Google Cloud console → Cloud Run → the admin service → Variables). If the other is a copy that is no longer needed (a clone, a restore test), delete it and start the update again; otherwise report this at ${REPORT_URL}.`,
+  };
 }

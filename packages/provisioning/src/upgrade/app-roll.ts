@@ -68,11 +68,11 @@ import {
   liveContainerEnv,
   liveContainerMemory,
   liveCpuIdle,
+  liveDatabaseHost,
   liveDirectVpc,
   liveLabels,
   liveMaxInstances,
   liveMinInstances,
-  liveServiceMinInstances,
   liveTimeoutSeconds,
   liveVolumes,
   planContractEnv,
@@ -100,7 +100,7 @@ import {
   resolveGcpResourceName,
 } from "./gcp-lookup.js";
 import type { HealthProbe } from "./health.js";
-import { describeLiveDatabase, type LiveDatabase } from "./live-database.js";
+import { describeLiveDatabase, type LiveDatabase, TIER_CHANGE_CAVEAT } from "./live-database.js";
 import type { UpgradeReporter } from "./reporter.js";
 
 export type RollSlug = CloudRunSlug;
@@ -169,8 +169,6 @@ export interface ServicePlan {
   readonly liveMaxInstances: number | null;
   /** Instances the revision keeps warm now (null = none). */
   readonly liveMinInstances: number | null;
-  /** Instances the service keeps warm across its revisions (null = none). */
-  readonly liveServiceMinInstances: number | null;
   /** The service's labels, among them the budget's records (#1772). */
   readonly liveLabels: ReadonlyMap<string, string>;
 }
@@ -293,12 +291,19 @@ export type BudgetServerResult =
  * that cannot be budgeted stops the run with nothing changed. Whether
  * anything fits does not depend on how far the services scale now, so the
  * answer is the plan's.
+ *
+ * @param admin the admin service as it runs: its `ADMIN_DATABASE_URL`
+ *   names the instance when several carry the install's name prefix.
  */
 export async function readBudgetServer(
   install: Pick<AppRollInstall, "provider" | "projectId" | "env" | "credentials">,
   run: GcloudRunner,
+  admin: { readonly liveEnv: ReadonlyMap<string, LiveEnvValue> },
 ): Promise<BudgetServerResult> {
-  const live = await describeLiveDatabase(install, run);
+  // Which instance is the install's when several carry its name (a read
+  // replica, a clone): the one the admin connects to.
+  const host = liveDatabaseHost(admin.liveEnv);
+  const live = await describeLiveDatabase(install, run, host.ok ? host.host : null);
   if (!live.ok) return live;
   const { database } = live;
   try {
@@ -429,13 +434,12 @@ export async function planAppRoll(
       liveDirectVpc: liveDirectVpc(json),
       liveMaxInstances: liveMaxInstances(json),
       liveMinInstances: liveMinInstances(json),
-      liveServiceMinInstances: liveServiceMinInstances(json),
       liveLabels: liveLabels(json),
     });
   }
   const server: BudgetServerResult = checks.database
     ? { ok: true, database: checks.database }
-    : await readBudgetServer(install, run);
+    : await readBudgetServer(install, run, services.find((s) => s.slug === "admin") as ServicePlan);
   const budgeted = server.ok ? planBudget(install, services, server.database) : server;
   if (!budgeted.ok) {
     return { ok: false, error: `${BUDGET_REFUSED}: ${budgeted.error}` };
@@ -520,7 +524,6 @@ export async function planAppRoll(
         : planMaxInstances(s.liveMaxInstances, most.count, {
             why: most.why,
             liveMin: s.liveMinInstances,
-            liveServiceMin: s.liveServiceMinInstances,
             exact: most.exact,
           });
     const records =
@@ -677,7 +680,7 @@ function budgetNote(budget: AppRollBudget): string | null {
   // and only for the values Caelo sets.
   const grows =
     scaleOut.tier?.limitedBy === "memory" && all.some((s) => s.owner === "caelo")
-      ? " Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one."
+      ? ` Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. ${TIER_CHANGE_CAVEAT}`
       : "";
   const yours = all.some((s) => s.owner === "operator")
     ? " A value set outside Caelo that the server holds stays as it is."

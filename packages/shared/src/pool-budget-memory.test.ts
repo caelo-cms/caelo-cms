@@ -168,17 +168,20 @@ describe("computePoolBudget — the memory half", () => {
 
   it("names fewer gateway instances when not even one admin instance fits", () => {
     // The default tier next to all ten gateway instances: 350 MB of its 332.
+    // The step names the count the server holds, not a knob to lower: a
+    // stack lowers a gateway count that is not set by itself, so telling
+    // its operator to lower it would name a knob they never touched.
     expect(() => computePoolBudget(onF1Micro(1, 10))).toThrow(
-      /: 350 MB in all\. Lower gatewayMaxInstances to 8, or choose a database tier with at least 840 MB of memory\.$/,
+      /: 350 MB in all\. One admin instance fits next to at most 8 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\)\. Or choose a database tier with at least 840 MB of memory\.$/,
     );
     expect(() => computePoolBudget(onF1Micro(4, 10))).toThrow(
-      /Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose a database tier/,
+      /Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier/,
     );
     // 520 MB leave 262 MB for connections: one admin instance next to one
     // gateway instance (260 MB), not next to two.
     const small = { memoryMb: 520, sharedBuffersMb: 128 } as const;
     expect(() => computePoolBudget({ ...onF1Micro(1), database: small })).toThrow(
-      /: 330 MB in all\. Lower gatewayMaxInstances to 1, or choose a database tier/,
+      /: 330 MB in all\. One admin instance fits next to at most 1 gateway instance \(gatewayMaxInstances; .*\)\. Or choose a database tier/,
     );
   });
 
@@ -303,7 +306,7 @@ describe("fitPoolBudget", () => {
     ).toThrow(
       // Counted next to the ten gateway instances of the default: the tier
       // it names holds what was asked for, not four admin instances alone.
-      /cannot hold 4 admin instances .*gateway 80.* Lower adminMaxInstances to 1 and gatewayMaxInstances to 8, or choose/,
+      /cannot hold 4 admin instances .*gateway 80.* Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances .* next to it\. Or choose/,
     );
     // A set gateway count is kept; the admin instances fit around it.
     const fitted = fit(
@@ -468,7 +471,7 @@ describe("fitPoolBudget", () => {
     // The refusal's own search for a count that fits is bounded too.
     expect(() =>
       computePoolBudget({ ...onF1Micro(1_000_000_000, 10), maxConnections: 2_000_000_000_000 }),
-    ).toThrow(/Lower adminMaxInstances to 1 and gatewayMaxInstances to 8/);
+    ).toThrow(/Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances/);
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 

@@ -95,7 +95,7 @@ describe("budgetRefusal", () => {
     };
     const refusal = refusalFor(tiny) ?? "";
     expect(refusal).toBe(
-      `the Cloud SQL instance ${INSTANCE} (db-custom-1-512) has 512 MB of memory. After shared_buffers (171 MB) and the headroom for the server itself (128 MB), 213 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 260 MB (32 MB for each of the admin's 4 pooled connections). Move the instance to a machine type with at least 624 MB of memory: Google Cloud console → SQL → ${INSTANCE} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. Then start the update again.`,
+      `the Cloud SQL instance ${INSTANCE} (db-custom-1-512) has 512 MB of memory. After shared_buffers (171 MB) and the headroom for the server itself (128 MB), 213 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 260 MB (32 MB for each of the admin's 4 pooled connections). Move the instance to a machine type with at least 624 MB of memory: Google Cloud console → SQL → ${INSTANCE} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859). Then start the update again.`,
     );
     expect(refusal).not.toMatch(STACK_KNOBS);
     // The same tier with a flag that is not the cause still names the machine type.

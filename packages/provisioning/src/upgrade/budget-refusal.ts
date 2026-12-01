@@ -26,7 +26,7 @@ import {
   serverMemoryFor,
 } from "@caelo-cms/shared";
 import { DEFAULT_MAX_CONNECTIONS } from "../pool-budget-stack.js";
-import { flagsStep, type LiveDatabase } from "./live-database.js";
+import { flagsStep, type LiveDatabase, TIER_CHANGE_CAVEAT } from "./live-database.js";
 
 const AGAIN = "Then start the update again.";
 
@@ -70,7 +70,7 @@ function memoryRefusal(database: LiveDatabase, refusal: PoolBudgetRefusal): stri
   }
   return (
     `the Cloud SQL instance ${instance} (${database.tier}) has ${memory.serverMb} MB of memory. ${left} ` +
-    `Move the instance to a machine type with at least ${serverMemoryFor(refusal.neededBackendsMb)} MB of memory: Google Cloud console → SQL → ${instance} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. ${AGAIN}`
+    `Move the instance to a machine type with at least ${serverMemoryFor(refusal.neededBackendsMb)} MB of memory: Google Cloud console → SQL → ${instance} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. ${TIER_CHANGE_CAVEAT} ${AGAIN}`
   );
 }
 

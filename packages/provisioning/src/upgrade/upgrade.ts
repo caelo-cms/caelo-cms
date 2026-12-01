@@ -241,7 +241,9 @@ export async function upgradeGcpInstallOutcome(
   // #1772 — the database server, before the first write below: one whose
   // settings cannot size the pools, or that holds not even one admin
   // instance, stops the update with nothing set up.
-  const server = await readBudgetServer(install, run);
+  const server = await readBudgetServer(install, run, {
+    liveEnv: liveContainerEnv(admin.json),
+  });
   if (!server.ok) {
     sPre.failed("Pre-flight failed. Nothing was changed.");
     r.error(`${BUDGET_REFUSED}: ${server.error}`);

@@ -1377,20 +1377,6 @@ export function liveMinInstances(serviceJson: string): number | null {
 }
 
 /**
- * The instances a described service keeps warm across all its revisions:
- * the service's own `run.googleapis.com/minScale` annotation, which the
- * console's service scaling and `gcloud run services update --min` set.
- * Null without one.
- */
-export function liveServiceMinInstances(serviceJson: string): number | null {
-  const svc = JSON.parse(serviceJson) as {
-    metadata?: { annotations?: Record<string, string> };
-  };
-  const raw = svc.metadata?.annotations?.["run.googleapis.com/minScale"];
-  return raw === undefined ? null : Number(raw);
-}
-
-/**
  * The labels of a described service (`metadata.labels`). gcloud copies a
  * service's labels onto each new revision, so the service's are the ones
  * to read.
@@ -1423,14 +1409,24 @@ export function planLabels(
  * `opts.exact` the service gets exactly `most`, up or down: the caller
  * decided whose value it is (pool-budget-stack.ts `liveScaleOut`).
  *
+ * Both are the REVISION's maximum, the one the stacks set. A service-level
+ * maximum (`--max`, the console's service scaling) is neither read nor
+ * written: Cloud Run applies the smaller of the two, so one set there only
+ * lowers what runs, and the budget, sized for the revision's count, is
+ * never exceeded.
+ *
  * @param opts.why what set the number, for the line the roll prints.
  * @param opts.liveMin the instances the revision keeps warm now
- *   ({@link liveMinInstances}). Cloud Run refuses a maximum below the
- *   minimum, so a minimum above the new maximum comes down with it in the
- *   same update.
- * @param opts.liveServiceMin the service-level minimum
- *   ({@link liveServiceMinInstances}); it comes down the same way, because
- *   instances kept warm beyond what may start are never what was meant.
+ *   ({@link liveMinInstances}). A revision's minimum above its maximum is
+ *   refused by the API (`max_instance_count` must be greater than or equal
+ *   to `min_instance_count`, an Error 400 reported in
+ *   hashicorp/terraform-provider-google#18969; Google's documentation has
+ *   no line for it), so a minimum above the new maximum comes down with it
+ *   in the same update. The service-level minimum (`--min`) is left alone:
+ *   "If service min is 10 but revision max is 5, the revision is strictly
+ *   capped at 5 instances" (Cloud Run, "Set minimum instances for
+ *   services"), so it needs no change, and lowering it would outlast a
+ *   database that grows again.
  */
 export function planMaxInstances(
   live: number | null,
@@ -1438,29 +1434,19 @@ export function planMaxInstances(
   opts: {
     readonly why?: string;
     readonly liveMin?: number | null;
-    readonly liveServiceMin?: number | null;
     readonly exact?: boolean;
   } = {},
 ): RollAdditionsPlan {
   const asIs = opts.exact ? live === most : live !== null && live <= most;
   if (asIs) return { ok: true, flags: [], changes: [] };
-  const above = (min: number | null | undefined): min is number =>
-    min !== null && min !== undefined && Number.isInteger(min) && min > most;
-  const lowerMin = above(opts.liveMin);
-  const lowerServiceMin = above(opts.liveServiceMin);
+  const min = opts.liveMin ?? null;
+  const lowerMin = min !== null && Number.isInteger(min) && min > most;
   return {
     ok: true,
-    flags: [
-      `--max-instances=${most}`,
-      ...(lowerMin ? [`--min-instances=${most}`] : []),
-      ...(lowerServiceMin ? [`--min=${most}`] : []),
-    ],
+    flags: [`--max-instances=${most}`, ...(lowerMin ? [`--min-instances=${most}`] : [])],
     changes: [
       `max instances: ${live ?? "(default 100)"} → ${most}${opts.why ? ` (${opts.why})` : ""}`,
-      ...(lowerMin ? [`min instances: ${opts.liveMin} → ${most} (no more than the maximum)`] : []),
-      ...(lowerServiceMin
-        ? [`service min instances: ${opts.liveServiceMin} → ${most} (no more than the maximum)`]
-        : []),
+      ...(lowerMin ? [`min instances: ${min} → ${most} (no more than the maximum)`] : []),
     ],
   };
 }

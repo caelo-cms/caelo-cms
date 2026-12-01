@@ -111,7 +111,7 @@ describe("describeLiveDatabase", () => {
         ? ok("caelo-production-pg-abc\n")
         : ok(instanceJson("db-g1-small", STACK_FLAGS));
     };
-    const live = await describeLiveDatabase(install, run);
+    const live = await describeLiveDatabase(install, run, null);
     expect(live.ok && live.database).toEqual({
       instance: "caelo-production-pg-abc",
       tier: "db-g1-small",
@@ -133,30 +133,97 @@ describe("describeLiveDatabase", () => {
     expect(UPGRADER_SQL_BACKUP_ROLE.permissions).toContain("cloudsql.instances.get");
   });
 
-  it("refuses several instances with the install's prefix by name, and describes none", async () => {
-    // A clone or a restore test next to the install's own: a guess could
-    // size the pools for the wrong server.
-    const calls: string[] = [];
-    const run: GcloudRunner = async (args) => {
-      calls.push(args.join(" "));
-      return ok("caelo-production-pg-abc\ncaelo-production-pg-clone\n");
-    };
-    const live = await describeLiveDatabase(install, run);
-    expect(live).toEqual({
-      ok: false,
-      error:
-        "project acme has 2 Cloud SQL instances named caelo-production-pg* (caelo-production-pg-abc, caelo-production-pg-clone), and the update cannot tell which one this install uses, so it sized no connection pool and changed nothing. If one is a copy that is no longer needed (a clone, a restore test), delete it in the Google Cloud console and start the update again; if both are in use, report it at https://github.com/caelo-cms/caelo-cms/issues.",
+  describe("several instances carry the install's name prefix", () => {
+    const PRIMARY = "caelo-production-pg-abc";
+    const HOST = "db1.p-label.europe-west1.sql-psa.goog";
+    /** A described instance: the stacks' flags plus what tells instances apart. */
+    const instance = (identity: Record<string, unknown>, tier = "db-g1-small") =>
+      JSON.stringify({ ...JSON.parse(instanceJson(tier, STACK_FLAGS)), ...identity });
+    const primary = instance({
+      instanceType: "CLOUD_SQL_INSTANCE",
+      ipAddresses: [{ type: "PRIVATE", ipAddress: "10.20.0.3" }],
+      dnsNames: [{ name: `${HOST}.`, connectionType: "PRIVATE_SERVICES_ACCESS" }],
     });
-    expect(calls).toHaveLength(1);
+    /** gcloud answering the listing with `names` and each describe from `described`. */
+    const gcloud = (described: Record<string, string>) => {
+      const calls: string[] = [];
+      const run: GcloudRunner = async (args) => {
+        calls.push(args.join(" "));
+        if (args[2] === "list") return ok(`${Object.keys(described).join("\n")}\n`);
+        return ok(described[args[3] as string] ?? "{}");
+      };
+      return { run, calls };
+    };
+
+    it("a read replica never counts: the update reads the primary", async () => {
+      // `<primary>-replica` keeps the prefix. Before, any second match
+      // refused every update, the automatic ones included.
+      const { run, calls } = gcloud({
+        [PRIMARY]: primary,
+        [`${PRIMARY}-replica`]: instance(
+          { instanceType: "READ_REPLICA_INSTANCE", masterInstanceName: `acme:${PRIMARY}` },
+          "db-custom-2-7680",
+        ),
+      });
+      const live = await describeLiveDatabase(install, run, null);
+      expect(live.ok && live.database).toMatchObject({ instance: PRIMARY, tier: "db-g1-small" });
+      // Read-only: one listing, one describe per instance.
+      expect(calls).toHaveLength(3);
+      expect(calls.every((c) => /^sql instances (list|describe) /.test(c))).toBe(true);
+    });
+
+    it("of two primaries, the one the admin connects to is the install's", async () => {
+      // A clone or a restore test next to the live instance.
+      const clone = instance(
+        {
+          instanceType: "CLOUD_SQL_INSTANCE",
+          ipAddresses: [{ type: "PRIVATE", ipAddress: "10.20.0.9" }],
+          dnsNames: [{ name: "db9.p-label.europe-west1.sql-psa.goog." }],
+        },
+        "db-f1-micro",
+      );
+      const both = { "caelo-production-pg-clone": clone, [PRIMARY]: primary };
+      // By its DNS name (the verify-full host, with or without the dot) …
+      const byName = await describeLiveDatabase(install, gcloud(both).run, HOST.toUpperCase());
+      expect(byName.ok && byName.database).toMatchObject({
+        instance: PRIMARY,
+        tier: "db-g1-small",
+      });
+      // … or by its IP address (an install that still dials the address).
+      const byIp = await describeLiveDatabase(install, gcloud(both).run, "10.20.0.9");
+      expect(byIp.ok && byIp.database).toMatchObject({
+        instance: "caelo-production-pg-clone",
+        tier: "db-f1-micro",
+      });
+    });
+
+    it("refuses only when that still names no single instance, and says how to tell which is live", async () => {
+      const twin = instance({
+        instanceType: "CLOUD_SQL_INSTANCE",
+        ipAddresses: [{ ipAddress: "10.20.0.9" }],
+      });
+      const both = { [PRIMARY]: primary, "caelo-production-pg-clone": twin };
+      const elsewhere = await describeLiveDatabase(install, gcloud(both).run, "10.99.0.1");
+      expect(elsewhere).toEqual({
+        ok: false,
+        error: `project acme has 2 Cloud SQL instances named caelo-production-pg* (${PRIMARY} at 10.20.0.3 / ${HOST}; caelo-production-pg-clone at 10.20.0.9), and the admin connects to 10.99.0.1, which is none of their addresses. The update sized no connection pool and changed nothing. The live one is the instance whose address the admin service's ADMIN_DATABASE_URL names (Google Cloud console → Cloud Run → the admin service → Variables). If the other is a copy that is no longer needed (a clone, a restore test), delete it and start the update again; otherwise report this at https://github.com/caelo-cms/caelo-cms/issues.`,
+      });
+      const unread = await describeLiveDatabase(install, gcloud(both).run, null);
+      expect(!unread.ok && unread.error).toContain(
+        "and the admin's ADMIN_DATABASE_URL could not be read to tell which.",
+      );
+    });
   });
 
   it("says what failed when the instance cannot be found or read", async () => {
-    const none = await describeLiveDatabase(install, async () => ok(""));
+    const none = await describeLiveDatabase(install, async () => ok(""), null);
     expect(!none.ok && none.error).toBe(
       "Could not find the caelo-production-pg* Cloud SQL instance in project acme",
     );
-    const denied = await describeLiveDatabase(install, async (args) =>
-      args[2] === "list" ? ok("pg-1\n") : fail("ERROR: PERMISSION_DENIED\n"),
+    const denied = await describeLiveDatabase(
+      install,
+      async (args) => (args[2] === "list" ? ok("pg-1\n") : fail("ERROR: PERMISSION_DENIED\n")),
+      null,
     );
     expect(!denied.ok && denied.error).toBe(
       "Could not read the Cloud SQL instance pg-1: ERROR: PERMISSION_DENIED",

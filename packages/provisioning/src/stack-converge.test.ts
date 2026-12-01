@@ -19,7 +19,6 @@ import {
   liveMaxInstances,
   liveMinInstances,
   liveServiceAccount,
-  liveServiceMinInstances,
   planContractEnv,
   planEnvUpdate,
   planLabels,
@@ -1362,27 +1361,24 @@ describe("planMaxInstances (#1463)", () => {
     expect(planMaxInstances(1, 1, { liveMin: 1 }).flags).toEqual([]);
   });
 
-  it("#1772 — brings a service-level minimum above the ceiling down too", () => {
+  it("#1772 — leaves a service-level minimum alone", () => {
     // The console's service scaling and `--min` write the service's own
-    // annotation, not the revision template's.
+    // annotation. Cloud Run caps it at the revision's maximum by itself
+    // ("If service min is 10 but revision max is 5, the revision is strictly
+    // capped at 5 instances"), so the roll neither reads nor lowers it: a
+    // lowered one would stay lowered after the database grew again.
     const service = JSON.stringify({
       metadata: { annotations: { "run.googleapis.com/minScale": "3" } },
       spec: { template: { metadata: { annotations: {} } } },
     });
-    expect(liveServiceMinInstances(service)).toBe(3);
     expect(liveMinInstances(service)).toBeNull();
-    expect(liveServiceMinInstances(described({}))).toBeNull();
-    expect(planMaxInstances(5, 1, { liveServiceMin: 3 })).toEqual({
+    const plan = planMaxInstances(5, 1, { liveMin: liveMinInstances(service) });
+    expect(plan).toEqual({
       ok: true,
-      flags: ["--max-instances=1", "--min=1"],
-      changes: ["max instances: 5 → 1", "service min instances: 3 → 1 (no more than the maximum)"],
+      flags: ["--max-instances=1"],
+      changes: ["max instances: 5 → 1"],
     });
-    expect(planMaxInstances(5, 2, { liveMin: 4, liveServiceMin: 3 }).flags).toEqual([
-      "--max-instances=2",
-      "--min-instances=2",
-      "--min=2",
-    ]);
-    expect(planMaxInstances(5, 4, { liveServiceMin: 3 }).flags).toEqual(["--max-instances=4"]);
+    expect(JSON.stringify(plan)).not.toContain("--min");
   });
 
   it("#1772 — sets exactly the count when the caller decided whose value it is", () => {

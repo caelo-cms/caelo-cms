@@ -1184,7 +1184,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(lines).toContain("info: admin env CAELO_DB_PUBLIC_POOL_MAX: (unset) → 4");
       // … and as the note Settings → Updates shows.
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (5 before); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 8 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one.",
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (5 before); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 8 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
       );
       // … and eight of the gateways' ten instances next to that one.
       const gateway = rollOf(events, GATEWAY);
@@ -1298,7 +1298,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
       expect(rollOf(events, GATEWAY)).toContain("--max-instances=8");
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 8 instances (10 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one.",
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 8 instances (10 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
       );
     });
 
@@ -1380,9 +1380,11 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       );
     });
 
-    it("lowers a service-level minimum set in the console the same way", async () => {
+    it("leaves a service-level minimum set in the console alone", async () => {
       // `gcloud run services update --min` and the console's service scaling
-      // write the service's own annotation, not the revision's.
+      // write the service's own annotation. Cloud Run caps it at the
+      // revision's maximum by itself, so the roll does not lower it: it
+      // would stay lowered after the database grew again, and after a rollback.
       const events: string[] = [];
       const { deps, lines } = upgradeDeps(events, {
         overrides: [[describeAdmin, serviceWith(ADMIN_JSON, { maxScale: 5, serviceMinScale: 3 })]],
@@ -1390,11 +1392,50 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
       const admin = rollOf(events, ADMIN);
       expect(admin).toContain("--max-instances=1");
-      expect(admin).toContain("--min=1");
-      expect(admin).not.toContain("--min-instances");
-      expect(lines).toContain(
-        "info: admin resources: service min instances: 3 → 1 (no more than the maximum)",
+      expect(admin).not.toMatch(/--min(-instances)?=/);
+      expect(lines.some((l) => l.includes("min instances"))).toBe(false);
+    });
+
+    it("after a rollback, the retry finds its settings in place and only moves traffic", async () => {
+      // A roll that fails its health check pins traffic back to the old
+      // revisions. The service's template and labels stay at the new
+      // values; the old revision serves with its old env and maximum.
+      const failedRun: string[] = [];
+      const first = upgradeDeps(failedRun, {
+        overrides: [[describeAdmin, adminWith(5)]],
+        deep: { ok: false, error: "unhealthy" },
+      });
+      expect(await upgradeGcpInstall(TARGET, first.deps)).toBe(false);
+      const rolled = rollOf(failedRun, ADMIN);
+      expect(rolled).toContain("--max-instances=1");
+      expect(rolled).toContain("--update-labels=caelo-budget-max-instances=1");
+      expect(
+        failedRun.some(
+          (e) => e.includes(`update-traffic ${ADMIN} `) && e.includes("--to-revisions"),
+        ),
+      ).toBe(true);
+
+      // The retry reads the services as that run left them.
+      const retry: string[] = [];
+      const second = upgradeDeps(retry, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [describeGateway, serviceWith(GATEWAY_JSON, F1_MICRO_GATEWAY)],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, second.deps)).toBe(true);
+      const again = rollOf(retry, ADMIN);
+      // Nothing of the budget is set twice …
+      expect(again).toContain("--image registry/admin@");
+      expect(again).not.toContain("--max-instances");
+      expect(again).not.toContain("CAELO_DB_POOL_MAX");
+      expect(again).not.toContain("--update-labels");
+      expect(second.lines.some((l) => l.includes("connection budget"))).toBe(false);
+      // … and traffic leaves the pinned old revision for the latest one.
+      expect(retry).toContain(
+        `gcloud run services update-traffic ${ADMIN} --region europe-west1 --project acme --to-latest --quiet`,
       );
+      expect(retry.some((e) => e.includes("--to-revisions"))).toBe(false);
     });
 
     it("refuses before anything is set up when the server's settings cannot size the pools", async () => {
@@ -1456,7 +1497,28 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(buffers).not.toContain("machine type with at least");
     });
 
-    it("refuses when several instances carry the install's name, and picks none", async () => {
+    it("a read replica next to the instance does not stop the update", async () => {
+      // `<primary>-replica` keeps the name prefix. The replica is on a
+      // larger machine type; the pools follow the primary.
+      const replica = JSON.stringify({
+        ...JSON.parse(sqlInstanceJson("db-custom-2-7680", STACK_FLAGS)),
+        instanceType: "READ_REPLICA_INSTANCE",
+        masterInstanceName: `acme:${SQL}`,
+      });
+      const events: string[] = [];
+      const { deps } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, adminWith(5)],
+          [/^sql instances list /, ok(`${SQL}\n${SQL}-replica\n`)],
+          [new RegExp(`^sql instances describe ${SQL}-replica `), ok(replica)],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      // db-f1-micro's budget, not the replica's.
+      expect(rollOf(events, ADMIN)).toContain("--max-instances=1");
+    });
+
+    it("refuses when two instances carry the install's name and the admin's address tells neither", async () => {
       const events: string[] = [];
       const { deps, lines, calls } = upgradeDeps(events, {
         overrides: [
@@ -1468,7 +1530,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(
         lines.some((l) =>
           l.includes(
-            `the connection budget can't be applied: project acme has 2 Cloud SQL instances named caelo-production-pg* (${SQL}, caelo-production-pg-clone), and the update cannot tell which one this install uses`,
+            `the connection budget can't be applied: project acme has 2 Cloud SQL instances named caelo-production-pg* (${SQL}; caelo-production-pg-clone), and the admin connects to db1.p-label.europe-west1.sql-psa.goog, which is none of their addresses. The update sized no connection pool and changed nothing. The live one is the instance whose address the admin service's ADMIN_DATABASE_URL names`,
           ),
         ),
       ).toBe(true);
