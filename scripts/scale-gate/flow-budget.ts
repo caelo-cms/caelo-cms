@@ -83,6 +83,17 @@ export interface FlowBudgetVerdict {
 /** Buffers one statement may touch on top of the noise (a deeper B-tree). */
 const BUFFERS_PER_STATEMENT_SLACK = 2;
 
+/**
+ * What the plugin host's timed work may add to any flow. Every admin
+ * request starts with it (`pluginHostRequestStart`): the throttled sync of
+ * the plugin rows, the runtime heartbeat once it is 30 s old (7 statements
+ * measured) and a change-consumer retry that came due (a plugin storage
+ * call, 13). It lands in whichever flow is running when it is due, so it
+ * is an absolute allowance, not a share of the flow: the largest
+ * difference between six runs of the same code was 22 statements.
+ */
+const HOST_TIMED = { statements: 30, buffers: 150 } as const;
+
 /** A flow well below its budget must be recorded: this many noise margins. */
 const RATCHET_MARGINS = 3;
 
@@ -124,13 +135,13 @@ export function checkFlowBudgets(
       }
     }
     const bufferNoise = budget.noise * 2;
-    const slack = BUFFERS_PER_STATEMENT_SLACK * budget.statements;
+    const slack = BUFFERS_PER_STATEMENT_SLACK * budget.statements + HOST_TIMED.buffers;
     report.push(
       `${name}: statements ${s.statements} / ${l.statements} (budget ${budget.statements}), ` +
         `buffers ${s.buffers} / ${l.buffers} (budget ${budget.buffers})`,
     );
     // 1. The budget, at the small size.
-    if (over(s.statements, budget.statements, budget.noise)) {
+    if (over(s.statements, budget.statements, budget.noise, HOST_TIMED.statements)) {
       failures.push(
         `${name}: ${s.statements} statements at ${pagesSmall} pages, budget ${budget.statements}`,
       );
@@ -151,7 +162,7 @@ export function checkFlowBudgets(
     const holdPerPage = (per: NonNullable<FlowBudget["perPage"]>) => {
       const statements = s.statements + per.statements * added;
       const buffers = s.buffers + per.buffers * added;
-      if (over(l.statements, statements, budget.noise)) {
+      if (over(l.statements, statements, budget.noise, HOST_TIMED.statements)) {
         failures.push(
           `${name}: ${l.statements} statements at ${pagesLarge} pages, budget ${s.statements} + ${per.statements} per added page`,
         );
@@ -171,7 +182,7 @@ export function checkFlowBudgets(
       continue;
     }
     const grows =
-      over(l.statements, s.statements, budget.noise) ||
+      over(l.statements, s.statements, budget.noise, HOST_TIMED.statements) ||
       over(l.buffers, s.buffers, bufferNoise, slack);
     if (budget.notFlat) {
       // 3. The list only shrinks, and what is on it does not grow.

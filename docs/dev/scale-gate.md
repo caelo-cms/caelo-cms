@@ -240,7 +240,7 @@ Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_worke
 
 PR CI job `flow-budget` ("Database work per flow"). It builds the admin, seeds the site above at 362 and at 3,620 pages (`--history searchviu --history-factor 1`), runs `profile-flows.ts` against each, and compares the two profiles with the recorded budgets (`scripts/scale-gate/flow-budget.ts`, `scripts/scale-gate/flow-budgets.json`). It fails when
 
-1. a flow sends more statements or touches more buffers at 362 pages than its budget, beyond the flow's recorded noise (buffers get twice the noise and two per statement);
+1. a flow sends more statements or touches more buffers at 362 pages than its budget, beyond the flow's recorded noise (buffers get twice the noise and two per statement) and an absolute allowance of 30 statements and 150 buffers for the plugin host's timed work, which starts with whichever request is running when it is due (the runtime heartbeat every 30 s, the throttled plugin-row sync, a change-consumer retry);
 2. a flow that must not follow the site (`growth: "flat"`: an editor's page load, a preview, an agent's reads and writes, the idle tick, an undo) costs more at 3,620 pages than at 362; or a flow that rebuilds pages (`growth: "pages"`: the first Stage, a Stage after a shared module changed, the first tick's backfills) costs more at 3,620 pages than at 362 plus its recorded growth per added page;
 3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) adds more per page than recorded or is flat now, or a flow is well below its budget: both must be recorded, so the list and the budgets only shrink.
 

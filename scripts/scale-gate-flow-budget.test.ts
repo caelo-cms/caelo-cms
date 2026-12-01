@@ -49,17 +49,17 @@ describe("flow budget (#1853)", () => {
   it("fails a flow over its budget at the small size", () => {
     const f = checkFlowBudgets(
       budgets,
-      { ...small, "editor load": { statements: 330, buffers: 2000 } },
-      large,
+      { ...small, "editor load": { statements: 350, buffers: 2000 } },
+      { ...large, "editor load": { statements: 350, buffers: 2100 } },
     ).failures;
     expect(f).toHaveLength(1);
-    expect(f[0]).toContain("editor load: 330 statements at 100 pages, budget 300");
+    expect(f[0]).toContain("editor load: 350 statements at 100 pages, budget 300");
   });
 
   it("fails a flat flow that grows with the site, by statements or by buffers", () => {
     const bySt = checkFlowBudgets(budgets, small, {
       ...large,
-      "editor load": { statements: 340, buffers: 2000 },
+      "editor load": { statements: 360, buffers: 2000 },
     }).failures;
     expect(bySt[0]).toContain("editor load: grows with the site");
     const byBuf = checkFlowBudgets(budgets, small, {
@@ -107,6 +107,18 @@ describe("flow budget (#1853)", () => {
         large,
       ).failures,
     ).toEqual(["agent reads: a notFlat flow needs perPage in its budget (--record)"]);
+  });
+
+  it("allows the plugin host's timed work on top of the noise, and no more", () => {
+    // A heartbeat and a consumer retry in the same flow: 22 statements.
+    const within = { ...small, "editor load": { statements: 322, buffers: 2100 } };
+    expect(checkFlowBudgets(budgets, within, large).failures).toEqual([]);
+    expect(
+      checkFlowBudgets(budgets, small, {
+        ...large,
+        "editor load": { statements: 344, buffers: 2100 },
+      }).failures,
+    ).toEqual([]);
   });
 
   it("fails a flow that was not measured, has no budget, or failed", () => {

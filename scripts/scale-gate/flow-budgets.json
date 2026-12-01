@@ -3,36 +3,36 @@
   "flows": {
     "editor page load (3 pages)": {
       "statements": 1087,
-      "buffers": 7172,
+      "buffers": 7084,
       "growth": "flat",
       "noise": 0.03
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 44,
-      "buffers": 105,
+      "buffers": 103,
       "growth": "flat",
       "noise": 0.03
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1366,
-      "buffers": 2390,
+      "statements": 1359,
+      "buffers": 1804,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
-        "buffers": 1
+        "buffers": 1.1
       },
       "noise": 0.03,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site"
     },
     "preview on the draft (the same 3 pages again)": {
       "statements": 1312,
-      "buffers": 1662,
+      "buffers": 1609,
       "growth": "flat",
       "noise": 0.03
     },
     "agent reads (context, page list, one page)": {
-      "statements": 701,
-      "buffers": 3744,
+      "statements": 723,
+      "buffers": 3986,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
@@ -43,19 +43,19 @@
     },
     "agent edit turn (3 content writes, 1 page write)": {
       "statements": 851,
-      "buffers": 5433,
+      "buffers": 6104,
       "growth": "flat",
       "noise": 0.08
     },
     "agent translation step (create_variant + content)": {
-      "statements": 4533,
-      "buffers": 47619,
+      "statements": 4334,
+      "buffers": 46876,
       "growth": "flat",
       "noise": 0.12
     },
     "scheduler tick": {
       "statements": 788,
-      "buffers": 1581,
+      "buffers": 1530,
       "growth": "pages",
       "perPage": {
         "statements": 0.28,
@@ -70,39 +70,39 @@
       "noise": 0.08
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 7178,
-      "buffers": 105139,
+      "statements": 7162,
+      "buffers": 104074,
       "growth": "pages",
       "perPage": {
-        "statements": 12.27,
-        "buffers": 250.3
+        "statements": 12.3,
+        "buffers": 250.5
       },
       "noise": 0.08
     },
     "Stage (one page changed)": {
-      "statements": 2517,
-      "buffers": 23372,
+      "statements": 2534,
+      "buffers": 22767,
       "growth": "flat",
       "perPage": {
-        "statements": 2.61,
-        "buffers": 84.7
+        "statements": 2.62,
+        "buffers": 85.9
       },
       "noise": 0.08,
       "notFlat": "FIXME(#1003) the staging build renders every page, whatever the Stage changed"
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 2493,
-      "buffers": 33545,
+      "statements": 2491,
+      "buffers": 33528,
       "growth": "pages",
       "perPage": {
-        "statements": 2.63,
-        "buffers": 115.2
+        "statements": 2.66,
+        "buffers": 116.7
       },
       "noise": 0.08
     },
     "undo (this chat's one unstaged change)": {
       "statements": 130,
-      "buffers": 1375,
+      "buffers": 1340,
       "growth": "flat",
       "noise": 0.08
     }
