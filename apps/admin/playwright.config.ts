@@ -46,6 +46,7 @@ export default defineConfig({
         "**/no-ai-key.browser.ts",
         "**/site-search-visitor.browser.ts",
         "**/site-assistant-visitor.browser.ts",
+        "**/forms-visitor.browser.ts",
       ],
     },
     // #1729 — these specs each write a staging build (a `deploy_runs` row)
@@ -75,12 +76,19 @@ export default defineConfig({
       testMatch: "**/site-assistant-visitor.browser.ts",
       dependencies: ["site-search-visitor"],
     },
+    // #1829 — the forms site releases the plugin registry its gateway
+    // attaches from, like the visitor sites above: after them, alone.
+    {
+      name: "forms-visitor",
+      testMatch: "**/forms-visitor.browser.ts",
+      dependencies: ["site-assistant-visitor"],
+    },
     // #1460 — takes the AI providers away from the whole install, so it
     // runs alone, after everything else.
     {
       name: "no-ai-key",
       testMatch: "**/no-ai-key.browser.ts",
-      dependencies: ["site-assistant-visitor"],
+      dependencies: ["forms-visitor"],
       fullyParallel: false,
     },
   ],
