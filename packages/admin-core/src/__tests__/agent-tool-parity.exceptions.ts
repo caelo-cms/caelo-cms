@@ -314,6 +314,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason: "tool-call idempotency cache (chat-runner + mcp.execute_tool)",
   },
+  "skills.loaded_in_chats": {
+    kind: "internal",
+    reason:
+      "backing read of Live Edit's workflow chips: a new plugin's workflow is offered until a chat loaded it; the agent loads skills with load_skill and has nothing to ask here",
+  },
   "chat.lookup_tool_result": {
     kind: "internal",
     reason: "tool-call idempotency cache (chat-runner + mcp.execute_tool)",
