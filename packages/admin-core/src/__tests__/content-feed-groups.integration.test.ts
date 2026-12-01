@@ -229,8 +229,11 @@ async function stored(): Promise<Record<string, string>> {
 /** One Stage that rebuilt `changed` (title → new title). */
 async function stage(
   changed: Readonly<Record<string, string>>,
-  opts: { readonly whileCatchingUp?: boolean } = {},
+  opts: { readonly whileCatchingUp?: boolean; readonly without?: readonly string[] } = {},
 ): Promise<void> {
+  // The pages the build ships: every page of the store but `without` (titles).
+  const gone = new Set((opts.without ?? []).map(idOf));
+  const built = ids.filter((id) => !gone.has(id));
   const runId = crypto.randomUUID();
   await sqlSystem(async (tx) => {
     await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
@@ -246,7 +249,7 @@ async function stage(
   );
   const hashOf = new Map(store.map((p) => [p.id, p.source_hash] as const));
   const newTitle = new Map(Object.entries(changed).map(([t, n]) => [idOf(t), n] as const));
-  const offered = ids.map((pageId) => ({
+  const offered = built.map((pageId) => ({
     pageId,
     htmlHash: newTitle.has(pageId)
       ? hex(`html ${newTitle.get(pageId)}`)
@@ -268,7 +271,7 @@ async function stage(
       };
     }),
   );
-  const finish = await localBuildPluginServices.feedStageFinish(runId, [...ids], []);
+  const finish = await localBuildPluginServices.feedStageFinish(runId, built, []);
   // A plugin that is catching up gets nothing of a Stage: its pass delivers it.
   if (!opts.whileCatchingUp) expect(finish.failed).toEqual([]);
   await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
@@ -471,5 +474,22 @@ describe("a family across the chunks of an interrupted pass (#1843 wave 4)", () 
     expect(found.p055).toBe("Family: p055, p120-renamed.");
     expect(found.p120).toBe("Family: p055, p120-renamed.");
     expect(found.p000).toBe("Family: p000, p065.");
+  });
+
+  it("a page that leaves the build: its family is judged again without it", async () => {
+    feedCalls.length = 0;
+    // p055 is unpublished. Nothing else changed, so no page would come
+    // again by itself, and the staged page store holds p055 until the
+    // Stage commits.
+    await stage({}, { without: ["p055"] });
+    const calls = feedCalls.filter((c) => c.pages.length > 0);
+    expect(calls.map(titlesOf)).toEqual([["p120-renamed"]]);
+    const last = feedCalls.at(-1) as ContentFeedArgs;
+    expect(last.final).toBe(true);
+    expect(last.removed).toEqual([idOf("p055")]);
+    const found = await stored();
+    // Its row still names the page that left; the page itself was not given.
+    expect(found.p120).toBe("Family: (not given), p120-renamed.");
+    expect(found.p055).toBeUndefined();
   });
 });

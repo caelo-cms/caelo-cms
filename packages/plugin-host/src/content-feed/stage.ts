@@ -19,11 +19,12 @@
  * Stage discards them (`content_feed.discard_run`).
  */
 
-import type {
-  ContentFeedSettings,
-  PageOutputFacts,
-  PlacementChange,
-  PluginAuditPageFacts,
+import {
+  type ContentFeedSettings,
+  FEED_CALL_PAGES,
+  type PageOutputFacts,
+  type PlacementChange,
+  type PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -38,8 +39,9 @@ import {
   type Placements,
   settingsHashOf,
   stepsKeyOf,
+  storePages,
 } from "./deliver.js";
-import { feedAdminQuery, readRunInputs, readSettings } from "./reader.js";
+import { feedAdminQuery, readOwnRowsWithGroups, readRunInputs, readSettings } from "./reader.js";
 import {
   feedConfigReader,
   feedDigestOf,
@@ -397,8 +399,14 @@ export async function feedStageFinish(
           continue;
         }
       }
+      const target = { ...t, run: t.run } as FeedTarget;
+      const regrouped = await regroupAfterRemoval(runId, target, p.removed, builtPageIds);
+      if (regrouped !== null) {
+        state.failed.set(t.sub.plugin.pluginId, regrouped);
+        continue;
+      }
       const error = await callFinal(
-        { ...t, run: t.run } as FeedTarget,
+        target,
         { runId, pass: null, publishedPageCount: builtPageIds.length },
         p.removed,
         p.placementChanges,
@@ -422,6 +430,60 @@ export async function feedStageFinish(
     };
   } finally {
     runs.delete(runId);
+  }
+}
+
+/**
+ * A subscription with an `ownRows` group: the pages that share a group
+ * with a page the build no longer ships come again, without it. A page
+ * given to the plugin earlier in this build may have brought the leaving
+ * page along from the staged page store, which holds it until the commit;
+ * what the plugin judged about the group then is judged again here, from
+ * the pages the build does ship. Returns the plugin's error, or null.
+ */
+async function regroupAfterRemoval(
+  runId: string,
+  target: FeedTarget,
+  removed: readonly string[],
+  builtPageIds: readonly string[],
+): Promise<string | null> {
+  const grouped = (target.sub.subscription.ownRows ?? []).some((o) => o.group !== undefined);
+  if (!grouped || removed.length === 0) return null;
+  try {
+    const built = new Set(builtPageIds);
+    const again: string[] = [];
+    for (let i = 0; i < removed.length; i += 1000) {
+      const own = await readOwnRowsWithGroups(target.sub, target.query, removed.slice(i, i + 1000));
+      for (const id of own.siblings) if (built.has(id) && !again.includes(id)) again.push(id);
+    }
+    for (let i = 0; i < again.length; i += FEED_CALL_PAGES) {
+      const slice = again.slice(i, i + FEED_CALL_PAGES);
+      const pages = new Map((await storePages(slice)).map((p) => [p.pageId, p] as const));
+      const result = await deliverChunk({
+        runId,
+        pass: null,
+        publishedPageCount: builtPageIds.length,
+        pages,
+        targets: [
+          {
+            target,
+            pages: [...pages.keys()].map((pageId) => ({ pageId, receivedBefore: null })),
+            settings: await readSettings(
+              target.sub.plugin,
+              target.reader,
+              [...pages.values()].map((p) => p.facts),
+            ),
+          },
+        ],
+        shipped: (pageId) => built.has(pageId),
+      });
+      const error = result.failed.get(target.sub.plugin.pluginId);
+      if (error !== undefined) return error;
+      await recordDeliveries(runId, result.records);
+    }
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
   }
 }
 

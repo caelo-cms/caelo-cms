@@ -89,6 +89,42 @@ async function ok<T>(op: string, input: unknown): Promise<T> {
 }
 
 /**
+ * The site settings that render into every page, set to a known state for
+ * this file and put back after it: the shared test database keeps whatever
+ * another file left in `site_defaults`, and a site name or an organization
+ * there would change every document compared here.
+ */
+async function pinRenderedSettings(): Promise<() => Promise<void>> {
+  const columns = "site_name, organization_json, seo_title_template, feed_enabled, sitemap_enabled";
+  const [before] = await sqlSystem(async (tx) => {
+    const rows = (await tx.unsafe(
+      `SELECT site_name, organization_json::text AS organization_json, seo_title_template,
+              feed_enabled, sitemap_enabled FROM site_defaults WHERE id = 1`,
+    )) as Record<string, unknown>[];
+    await tx.unsafe(
+      `UPDATE site_defaults SET site_name = NULL, organization_json = '{}'::jsonb,
+              seo_title_template = '{page_title}', feed_enabled = false, sitemap_enabled = true
+       WHERE id = 1`,
+    );
+    return rows;
+  });
+  return () =>
+    sqlSystem(async (tx) => {
+      await tx.unsafe(
+        `UPDATE site_defaults SET (${columns}) =
+           ($1, $2::text::jsonb, $3, $4, $5) WHERE id = 1`,
+        [
+          before?.site_name ?? null,
+          before?.organization_json ?? "{}",
+          before?.seo_title_template ?? "{page_title}",
+          before?.feed_enabled ?? false,
+          before?.sitemap_enabled ?? true,
+        ],
+      );
+    });
+}
+
+/**
  * A document with what differs between two runs of the same site taken
  * out: every id numbered in order of its first appearance, and the time
  * of the build. Everything else stays byte for byte.
@@ -123,6 +159,7 @@ beforeAll(async () => {
   await wipeBilingualSite(ADMIN_URL as string, PFX);
   restore.push(await pinSiteBaseUrl(ADMIN_URL as string, "https://example.com"));
   restore.push(await pinSiteLanguage(ADMIN_URL as string, "en"));
+  restore.push(await pinRenderedSettings());
   root = await mkdtemp(join(tmpdir(), "caelo-tir-"));
   for (const [k, v] of Object.entries({
     CAELO_SKIP_STAGING_SERVE_CHECK: "1",

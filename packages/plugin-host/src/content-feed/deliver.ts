@@ -256,8 +256,8 @@ const systemCtx = (): ExecutionContext => ({
   requestId: "content-feed",
 });
 
-/** Reads pages of the staged page store by id (a handler's `needs`). */
-async function storePages(pageIds: readonly string[]): Promise<ChunkPage[]> {
+/** Reads pages of the staged page store by id (a handler's `needs`, a group's other pages). */
+export async function storePages(pageIds: readonly string[]): Promise<ChunkPage[]> {
   if (pageIds.length === 0) return [];
   const infra = hostInfra();
   const r = await execute(infra.registry, infra.adapter, systemCtx(), "content_feed.read", {
@@ -320,6 +320,12 @@ export async function deliverChunk(input: {
   readonly publishedPageCount: number;
   readonly pages: ReadonlyMap<string, ChunkPage>;
   readonly targets: readonly TargetChunk[];
+  /**
+   * Whether the build ships a page, where that is known (the end of a
+   * Stage): a group's page that it no longer ships is not brought along
+   * from the staged page store, which still holds it until the commit.
+   */
+  readonly shipped?: (pageId: string) => boolean;
 }): Promise<ChunkResult> {
   const failed = new Map<string, string>();
   const records: DeliveryRecord[] = [];
@@ -456,7 +462,7 @@ export async function deliverChunk(input: {
       // store, and count as given like the page that brought them.
       const settings = new Map(chunk.settings);
       const due = new Set(toCall.map((p) => p.pageId));
-      const siblingIds = own.siblings.filter((id) => !due.has(id));
+      const siblingIds = own.siblings.filter((id) => !due.has(id) && (input.shipped?.(id) ?? true));
       if (siblingIds.length > 0) {
         const missing = siblingIds.filter((id) => !known.has(id));
         for (let i = 0; i < missing.length; i += 1000)
