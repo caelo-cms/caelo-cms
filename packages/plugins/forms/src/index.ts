@@ -59,7 +59,12 @@ import {
   sameFields,
 } from "./contract.js";
 import { MAX_NOTIFY_RECIPIENTS } from "./notify.js";
-import { notificationsBySlug, runNotifications, setNotifications } from "./notify-ops.js";
+import {
+  clearNotifications,
+  notificationsBySlug,
+  runNotifications,
+  setNotifications,
+} from "./notify-ops.js";
 import { FORMS_RUNTIME_JS, RUNTIME_CSS } from "./runtime.js";
 import { FORMS_SKILLS } from "./skills.js";
 import { formSlugsOf, writeHints } from "./write-hints.js";
@@ -386,13 +391,19 @@ export default definePlugin<PluginContextTier1>({
     notify_settings: {
       form_slug: "string",
       recipients: "jsonb",
+      /** The inbox position this form's mail starts after (set with its first address). */
+      baseline: "jsonb",
       updated_at: "timestamp",
       created_at: "timestamp",
     },
-    /** #1525 — how far the notification worker read the inbox (one row, `name` "cursor"). */
+    /** #1525 — the notification worker's progress (one row, `name` "cursor"; notify-ops.ts). */
     notify_state: {
       name: "string",
-      cursor_at: "timestamp",
+      cursor: "jsonb",
+      partial: "jsonb",
+      pending: "jsonb",
+      hour_start: "timestamp",
+      hour_count: "int",
       created_at: "timestamp",
     },
   },
@@ -474,7 +485,7 @@ export default definePlugin<PluginContextTier1>({
           moduleId: r.module_id,
           updatedAt: r.updated_at,
           fields: (r.schema_json?.fields ?? []).map(fieldSummary),
-          notifyTo: notify.get(r.slug) ?? [],
+          notifyTo: notify.get(r.slug)?.to ?? [],
         })),
       };
     },
@@ -496,6 +507,8 @@ export default definePlugin<PluginContextTier1>({
         );
       }
       for (const slug of slugs) await q.delete("forms", (bySlug.get(slug) as FormRow).id);
+      // A slug used again later must not mail the old addresses unasked.
+      await clearNotifications(q, slugs);
       return { deleted: slugs };
     },
 

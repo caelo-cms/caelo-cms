@@ -30,21 +30,27 @@
  * cms_public is assumed compromised (docs/dev/public-admin-boundary.md),
  * so a submission row chooses nothing but the text it carries: each row
  * is parsed here (a malformed one is skipped and counted), every value is
- * HTML-escaped into the mail, the subject holds no visitor text, the
- * recipients come from cms_admin, and Reply-To is set only from a value of
- * a field the registered form declares as `email` that is one address. A
- * flood is bounded: at most {@link MAX_MAILS_PER_FORM_PER_RUN} mails per
- * form and run, the rest summed up in one mail that points to the inbox.
+ * HTML-escaped into the mail, the subject holds no visitor text (the form
+ * slug follows the slug grammar), the recipients come from cms_admin, and
+ * Reply-To is set only from a value of a field the registered form declares
+ * as `email` that is one address. A flood is bounded: at most
+ * {@link MAX_MESSAGES_PER_HOUR} messages an hour are mailed one by one, the
+ * rest are summed up per form in one mail that points to the inbox.
  */
 
 import { escapeHtml } from "@caelo-cms/plugin-component-kit";
 import { isEmailAddress, z } from "@caelo-cms/plugin-sdk";
-import type { FormFieldDef } from "./contract.js";
+import { FORM_SLUG_RE, type FormFieldDef, MAX_SLUG_LENGTH } from "./contract.js";
 
 /** Most addresses one form mails. */
 export const MAX_NOTIFY_RECIPIENTS = 5;
-/** Most single mails one form sends per run; the rest are summed up in one mail. */
-export const MAX_MAILS_PER_FORM_PER_RUN = 20;
+/**
+ * Most messages mailed one by one per hour, site-wide; the rest are summed
+ * up per form. Each goes to at most {@link MAX_NOTIFY_RECIPIENTS} addresses,
+ * so a flood costs the provider's quota at most 150 mails an hour plus the
+ * summaries, and password resets and confirmations keep going out.
+ */
+export const MAX_MESSAGES_PER_HOUR = 30;
 /** Most submissions one run reads (newest first). */
 export const NOTIFY_READ_LIMIT = 200;
 /** Longest value shown in a mail; the inbox keeps all of it. */
@@ -72,7 +78,8 @@ export const notifyRecipients = z
 /** A submission as the inbox holds it: untrusted, parsed before use. */
 export const untrustedSubmission = z.object({
   id: z.string().uuid(),
-  form_slug: z.string().min(1).max(120),
+  // Only a slug can match a form with addresses, and it goes into a subject.
+  form_slug: z.string().max(MAX_SLUG_LENGTH).regex(FORM_SLUG_RE),
   page_id: z.string().max(200).nullable().optional(),
   data: z.record(
     z.string().min(1).max(64),
@@ -169,18 +176,23 @@ export function submissionMail(args: {
   };
 }
 
-/** The one mail that stands for the submissions past {@link MAX_MAILS_PER_FORM_PER_RUN}. */
+/**
+ * The one mail that stands for the messages past {@link MAX_MESSAGES_PER_HOUR}.
+ * `atLeast`: more arrived than one run reads, so the count is a floor.
+ */
 export function overflowMail(args: {
   siteName: string | null;
   formSlug: string;
   count: number;
+  atLeast?: boolean;
 }): NotificationMail {
   const site = siteLabel(args.siteName);
+  const n = `${args.atLeast ? "At least " : ""}${args.count}`;
   return {
-    subject: `${args.count} more messages from the form "${args.formSlug}" on ${site}`,
+    subject: `${n} more messages from the form "${args.formSlug}" on ${site}`,
     html:
-      `<p>${args.count} more visitors sent the form <strong>${escapeHtml(args.formSlug)}</strong> on ${escapeHtml(site)} since the last mail. ` +
-      `They are not mailed one by one, so a flood of messages cannot fill your mailbox.</p>` +
+      `<p>${escapeHtml(n)} more visitors sent the form <strong>${escapeHtml(args.formSlug)}</strong> on ${escapeHtml(site)} since the last mail. ` +
+      `They are not mailed one by one, so a flood of messages cannot fill your mailbox or use up the site's mail quota.</p>` +
       "<p>Read them in Caelo under Plugins → Form submissions.</p>",
   };
 }
@@ -199,25 +211,60 @@ export function confirmationMail(args: {
   };
 }
 
-/** The submissions after `cursor`, in the order they arrived (spam left out). */
+/**
+ * How far the inbox was read: every message before `at` (milliseconds) and
+ * the ones at `at` whose ids are listed. Two messages can share a
+ * millisecond, so a time alone would skip the second.
+ */
+export interface InboxPosition {
+  readonly at: number;
+  readonly ids: readonly string[];
+}
+
+export const inboxPosition = z
+  .object({ at: z.number().finite(), ids: z.array(z.string().max(64)).max(1000).readonly() })
+  .strict();
+
+/** The start of the inbox: everything is after it. */
+export const INBOX_START: InboxPosition = { at: 0, ids: [] };
+
+/** Whether `s` comes after `pos`. */
+export function isAfter(s: UntrustedSubmission, pos: InboxPosition): boolean {
+  const t = s.submitted_at.getTime();
+  return t > pos.at || (t === pos.at && !pos.ids.includes(s.id));
+}
+
+/** `pos` moved past `s` (which must come after it). */
+export function advance(pos: InboxPosition, s: UntrustedSubmission): InboxPosition {
+  const t = s.submitted_at.getTime();
+  return t > pos.at ? { at: t, ids: [s.id] } : { at: pos.at, ids: [...pos.ids, s.id] };
+}
+
+/**
+ * The messages after `pos`, in the order they arrived (spam included: the
+ * caller moves past it without mailing). `cut` when the rows read may not
+ * reach back to `pos`: a full read whose oldest message is still after it.
+ */
 export function newSubmissions(
   rows: readonly unknown[],
-  cursor: Date,
-): { ordered: UntrustedSubmission[]; newest: Date | null; malformed: number } {
-  let newest: Date | null = null;
+  pos: InboxPosition,
+  readLimit: number,
+): { ordered: UntrustedSubmission[]; malformed: number; cut: boolean } {
   let malformed = 0;
   const parsed: UntrustedSubmission[] = [];
+  let oldest: UntrustedSubmission | null = null;
   for (const raw of rows) {
     const r = untrustedSubmission.safeParse(raw);
     if (!r.success || Number.isNaN(r.data.submitted_at.getTime())) {
       malformed += 1;
       continue;
     }
-    if (r.data.submitted_at.getTime() <= cursor.getTime()) continue;
-    if (!newest || r.data.submitted_at > newest) newest = r.data.submitted_at;
-    if (r.data.status === "spam") continue;
-    parsed.push(r.data);
+    if (!oldest || r.data.submitted_at < oldest.submitted_at) oldest = r.data;
+    if (isAfter(r.data, pos)) parsed.push(r.data);
   }
-  parsed.sort((a, b) => a.submitted_at.getTime() - b.submitted_at.getTime());
-  return { ordered: parsed, newest, malformed };
+  parsed.sort(
+    (a, b) => a.submitted_at.getTime() - b.submitted_at.getTime() || a.id.localeCompare(b.id),
+  );
+  const cut = rows.length >= readLimit && oldest !== null && isAfter(oldest, pos);
+  return { ordered: parsed, malformed, cut };
 }
