@@ -162,12 +162,16 @@ export async function readOwnRowsWithGroups(
   if (grouped?.group) {
     const { table, key, group } = grouped;
     const own = await rowsByKeys(query, table, key, [...pageIds]);
-    const groups = [...new Set(own.map((r) => r[group]).filter((g) => g !== null))].map(String);
+    // A row without a group value ties its page to nothing.
+    const groups = [
+      ...new Set(own.map((r) => r[group]).filter((g) => g !== null && g !== undefined)),
+    ].map(String);
     const all = groups.length > 0 ? await rowsByKeys(query, table, group, groups) : own;
     // The pages of each group, and the sets of pages tied by any group.
     const byGroup = new Map<string, ContentFeedRow[]>();
     const groupsOfPage = new Map<string, Set<string>>();
     for (const r of all) {
+      if (r[group] === null || r[group] === undefined) continue;
       const g = String(r[group]);
       byGroup.set(g, [...(byGroup.get(g) ?? []), r]);
       const page = lower(r[key]);
@@ -187,18 +191,28 @@ export async function readOwnRowsWithGroups(
       for (const g of rest) root.set(find(g), find(first));
     }
     for (const id of siblings) rows.set(id, {});
-    for (const [page, gs] of groupsOfPage) {
-      const mine = rows.get(page);
-      if (!mine) continue;
-      const seen = new Set<unknown>();
-      mine[table] = [...gs]
-        .flatMap((g) => byGroup.get(g) ?? [])
-        .filter((r) => {
-          if (seen.has(r.id)) return false;
+    // Each page: the rows keyed to it (also one that names no group), then
+    // the other rows of its groups, each row once.
+    const ownOf = new Map<string, ContentFeedRow[]>();
+    for (const r of [...own, ...all]) {
+      const page = lower(r[key]);
+      const list = ownOf.get(page) ?? [];
+      if (!list.some((x) => x.id === r.id)) list.push(r);
+      ownOf.set(page, list);
+    }
+    for (const [page, mine] of rows) {
+      const gs = groupsOfPage.get(page) ?? new Set<string>();
+      const list = [...(ownOf.get(page) ?? [])];
+      const seen = new Set<unknown>(list.map((r) => r.id));
+      for (const g of gs)
+        for (const r of byGroup.get(g) ?? []) {
+          if (seen.has(r.id)) continue;
           seen.add(r.id);
-          return true;
-        });
-      together.set(page, find([...gs].sort()[0] as string));
+          list.push(r);
+        }
+      mine[table] = list;
+      const first = [...gs].sort()[0];
+      if (first !== undefined) together.set(page, find(first));
     }
     for (const mine of rows.values()) mine[table] ??= [];
   }
