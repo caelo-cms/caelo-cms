@@ -119,6 +119,26 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   },
   // One page of the overview (the Changes page asks for its pages the same way).
   { op: "chat.list_open_changes", ctx: "system", input: () => ({ limit: 20 }) },
+  // What every admin page asks for besides its own content: the bell, the
+  // approvals inbox, the chat list, the last builds, a chat's audit state.
+  // Each timed out on searchVIU's saturated database (2026-12-01); none
+  // may read the history.
+  { op: "notifications.aggregate", ctx: "system", input: () => ({}) },
+  { op: "pending_proposals.list", ctx: "system", input: () => ({}) },
+  // The chats of the page being edited (the list without a page is capped, not flat).
+  { op: "chat.list_sessions", ctx: "system", input: (r) => ({ pageId: r.pageId }) },
+  { op: "chat.list_active_pages", ctx: "system", input: () => ({}) },
+  {
+    op: "chat.branch_edited_entities",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
+  },
+  { op: "deploy.list_runs", ctx: "system", input: () => ({ limit: 50 }) },
+  {
+    op: "quality_audits.chat_status",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
+  },
   // Unbounded list ops (#1269 makes them keyset-paginated).
   { op: "pages.list", ctx: "chat", input: () => ({}) },
   // #1269 — one page of the site, and the pages a plugin names
@@ -236,5 +256,24 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     op: "content_instances.list_module_peers",
     ctx: "chat",
     input: (r) => ({ moduleIds: [r.moduleId], matches: [{ field: "heading", value: "Page 1" }] }),
+  },
+];
+
+/**
+ * Calls measured in the history phases only (rows-read.integration.test.ts,
+ * "closed history"): operations of a Stage whose purpose is the whole site
+ * (`readScope: "site"`), so they may grow with the site, but never with
+ * what earlier Stages merged. They run after {@link ROWS_READ_INPUTS} in
+ * each phase.
+ */
+export const HISTORY_ONLY_INPUTS: readonly RowsReadInput[] = [
+  // Step 1 of every Stage, for the isolated branch that holds a change
+  // consumer's pending plugin rows (searchVIU had 2,362 on one): which
+  // pending headers the Stage takes and what they change. Reads what is
+  // pending on the branch, not what earlier Stages merged.
+  {
+    op: "quality_audits.classify_stage",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.isolatedChatSessionId }),
   },
 ];

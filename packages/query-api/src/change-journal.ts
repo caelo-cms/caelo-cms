@@ -328,13 +328,17 @@ function unseenRows(bounds: SnapshotBounds, ownXid: string | null = null) {
  * result on every freshness check: three sequential scans, 16,947 buffers
  * per call over 315,000 rows, on a database already at its CPU share.
  *
+ * The same holds for any statement whose right plan depends on how many
+ * values an array parameter carries (the Stage's read of the entities
+ * under its pending headers, `draft.ts`): the generic plan assumes ten.
+ *
  * `SET LOCAL` keeps the switch inside the caller's transaction. It goes
  * back to the server's setting after the statement, so the caller's later
  * statements keep their cached plans. If the statement fails, the
  * transaction is aborted and the setting ends with it, so it is not
  * restored then (a restore would fail too and hide the error).
  */
-async function executeWithCustomPlan(
+export async function executeWithCustomPlan(
   tx: TransactionRunner,
   statement: SQL,
 ): Promise<Awaited<ReturnType<TransactionRunner["execute"]>>> {
