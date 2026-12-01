@@ -166,6 +166,15 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       });
       return describeDrain(reports);
     }),
+    // #1843 — the content feed's full passes ("all pages again"), a slice
+    // per tick; a pass interrupted goes on from its cursor next tick. Before
+    // the backstop below: an audit that waited for a pass this slice ended
+    // starts in the same tick.
+    task("content-feed", 0, async () => {
+      if (!pluginHostBootstrapped()) return undefined;
+      const r = await runContentFeedPasses({ deadline: Date.now() + CONTENT_FEED_SLICE_MS });
+      return describePassSlice(r);
+    }),
     // #1359 — restart a reporting job (the quality audit's) whose lease ran
     // out, start one for work that has none. Every tick: an audit waits.
     task("reporting-jobs", 0, () => runReportingJobBackstop({ adapter, registry })),
@@ -178,13 +187,6 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       return total > 0
         ? `${r.sent} sent, ${r.retrying} waiting for a retry, ${r.failed} failed`
         : undefined;
-    }),
-    // #1843 — the content feed's full passes ("all pages again"), a slice
-    // per tick; a pass interrupted goes on from its cursor next tick.
-    task("content-feed", 0, async () => {
-      if (!pluginHostBootstrapped()) return undefined;
-      const r = await runContentFeedPasses({ deadline: Date.now() + CONTENT_FEED_SLICE_MS });
-      return describePassSlice(r);
     }),
     task("plugin-data-build", 5 * MINUTE, async () => {
       // The due-table spaces the runs; the op's own spacing would only

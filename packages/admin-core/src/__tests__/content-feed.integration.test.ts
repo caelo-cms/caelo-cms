@@ -38,6 +38,7 @@ import {
   type ContentFeedArgs,
   definePlugin,
   type PageOutputFacts,
+  type PluginAuditPageFacts,
   type PluginContextTier1,
   type PluginDefinition,
 } from "@caelo-cms/plugin-sdk";
@@ -53,6 +54,7 @@ import type { ToolContext } from "../ai/tools/dispatch.js";
 import { getPluginTool } from "../ai/tools/operator-dashboard-tools.js";
 import { commitContentFeedRun } from "../ops/content_feed.js";
 import { registerAdminOps } from "../register.js";
+import { emptyAuditFacts } from "./fixtures/audit-facts.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -242,6 +244,11 @@ function factsOf(pageId: string, title: string): PageOutputFacts {
   return { ...body, outputHash: hex(JSON.stringify(body)) } as unknown as PageOutputFacts;
 }
 
+/** A page's audit facts (#1843 wave 2: the store keeps them beside the output facts). */
+function auditOf(pageId: string, title: string): PluginAuditPageFacts {
+  return emptyAuditFacts(pageId, `/${title}`);
+}
+
 /** Fills the staged page store with `n` pages, as a Stage would (fixture SQL). Ids sorted. */
 async function seedStore(n: number): Promise<string[]> {
   const ids = Array.from({ length: n }, () => crypto.randomUUID()).sort();
@@ -249,8 +256,10 @@ async function seedStore(n: number): Promise<string[]> {
     await tx`DELETE FROM stage_page_facts`;
     for (const [i, id] of ids.entries()) {
       const f = factsOf(id, `p${i}`);
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts)
-               VALUES (${id}::uuid, ${hex(`source ${id}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb)`;
+      const audit = auditOf(id, `p${i}`);
+      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
+               VALUES (${id}::uuid, ${hex(`source ${id}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
+                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb)`;
     }
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${n}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
@@ -516,7 +525,13 @@ describe("the content feed at a Stage (#1843)", () => {
       const needed = await services.feedStageNeeds(runId, offered, offered.length);
       expect(needed).toEqual([changed]);
       await services.feedStageDeliver(runId, [
-        { htmlHash: hex("edited"), facts: factsOf(changed, "p3-edited"), placements: [] },
+        {
+          htmlHash: hex("edited"),
+          facts: factsOf(changed, "p3-edited"),
+          audit: auditOf(changed, "p3-edited"),
+          auditHash: hex("p3-edited audit"),
+          placements: [],
+        },
       ]);
       expect(pagesOf(ownCalls).map((p) => p.pageId)).toEqual([changed]);
       expect(ownCalls.every((c) => c.runId === runId && c.pass === null)).toBe(true);
@@ -536,7 +551,7 @@ describe("the content feed at a Stage (#1843)", () => {
       );
       expect(pending[0]?.n).toBe(1);
       await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-        commitContentFeedRun(tx, { runId, failedPluginIds: [] }),
+        commitContentFeedRun(tx, { runId, failed: [] }),
       );
       // Committed: the same offer needs nothing.
       const again = await services.feedStageNeeds(

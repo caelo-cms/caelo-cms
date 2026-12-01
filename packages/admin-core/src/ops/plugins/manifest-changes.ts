@@ -50,6 +50,7 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   hasStructuredData: "Structured data of your pages",
   hasSitemapEntries: "Entries of the news and video sitemaps",
   auditFindingsOperation: "Stage audit findings",
+  siteAuditOperation: "Stage audit, whole-site checks",
   writeHintsOperation: "Hints to the AI",
   writeHintsKinds: "Writes it gives hints on",
   agentFilesOperation: "Files for AI agents (llms.txt)",

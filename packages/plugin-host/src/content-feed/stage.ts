@@ -19,7 +19,12 @@
  * Stage discards them (`content_feed.discard_run`).
  */
 
-import type { ContentFeedSettings, PageOutputFacts, PlacementChange } from "@caelo-cms/plugin-sdk";
+import type {
+  ContentFeedSettings,
+  PageOutputFacts,
+  PlacementChange,
+  PluginAuditPageFacts,
+} from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, loadedPlugins } from "../dispatch.js";
@@ -58,6 +63,9 @@ export interface OfferedPage {
 export interface DeliveredPage {
   readonly htmlHash: string;
   readonly facts: PageOutputFacts;
+  /** Its audit facts (the content feed's `audit` detail) and their hash. */
+  readonly audit: PluginAuditPageFacts;
+  readonly auditHash: string;
   readonly placements: Placements;
 }
 
@@ -251,7 +259,8 @@ function storeWrites(pages: readonly DeliveredPage[]): DeliveredPage[][] {
   let batch: DeliveredPage[] = [];
   let bytes = 0;
   for (const p of pages) {
-    const size = Buffer.byteLength(JSON.stringify(p.facts));
+    const size =
+      Buffer.byteLength(JSON.stringify(p.facts)) + Buffer.byteLength(JSON.stringify(p.audit));
     if (
       batch.length > 0 &&
       (batch.length === STORE_WRITE_PAGES || bytes + size > STORE_WRITE_BYTES)
@@ -282,6 +291,8 @@ export async function feedStageDeliver(
         sourceHash: d.htmlHash,
         factsHash: d.facts.outputHash,
         facts: d.facts,
+        auditHash: d.auditHash,
+        audit: d.audit,
         placements: d.placements,
       })),
     });
@@ -290,7 +301,14 @@ export async function feedStageDeliver(
   const pages = new Map<string, ChunkPage>(
     delivered.map((d) => [
       d.facts.pageId,
-      { pageId: d.facts.pageId, sourceHash: d.htmlHash, facts: d.facts, placements: d.placements },
+      {
+        pageId: d.facts.pageId,
+        sourceHash: d.htmlHash,
+        facts: d.facts,
+        audit: d.audit,
+        auditHash: d.auditHash,
+        placements: d.placements,
+      },
     ]),
   );
   const chunks = [];
@@ -380,6 +398,18 @@ export async function feedStageFinish(
         p.placementChanges,
       );
       if (error !== null) state.failed.set(t.sub.plugin.pluginId, error);
+    }
+    // A plugin that is catching up received none of this Stage's pages: its
+    // search index for this Stage lacks them, so Publish live must not ship
+    // it (its releases fail with this reason). Its full pass catches it up
+    // from the store this Stage filled; the next Stage is complete.
+    for (const t of state.targets) {
+      if (t.caughtUp || state.failed.has(t.sub.plugin.pluginId)) continue;
+      if (Object.keys(t.sub.plugin.definition.collections ?? {}).length === 0) continue;
+      state.failed.set(
+        t.sub.plugin.pluginId,
+        `plugin "${t.sub.plugin.slug}" was re-reading every page (its full pass after activation, a new version or new settings) when this Stage was built, so this Stage's index lacks its entries — Stage again once it has caught up (get_plugin shows its progress; the quality check waits for it)`,
+      );
     }
     return {
       failed: [...state.failed.entries()].map(([pluginId, error]) => ({

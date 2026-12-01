@@ -11,6 +11,13 @@
  * `more` when it named needs: Caelo fetches every plugin's needs of the
  * chunk together (one read of the staged page store). A page whose facts,
  * settings and steps the plugin received before is recorded without a call.
+ *
+ * Findings (#1843, wave 2): each plugin's audit findings of the pages it
+ * was given in this chunk replace what those pages had, in one statement
+ * for every plugin of the chunk (`content_feed.store_findings`). A page
+ * recorded without a call keeps its findings. A finding that names a page
+ * the plugin was not given here fails the plugin's call: it would be
+ * replaced by nothing when that page comes again.
  */
 
 import {
@@ -23,8 +30,11 @@ import {
   type ContentFeedSettings,
   FEED_CALL_BYTES,
   FEED_CALL_PAGES,
+  FEED_FINDINGS_PER_PAGE,
   type PageOutputFacts,
   type PlacementChange,
+  type PluginAuditFinding,
+  type PluginAuditPageFacts,
   type PluginConfigReader,
   placementStep,
 } from "@caelo-cms/plugin-sdk";
@@ -58,6 +68,9 @@ export interface ChunkPage {
   readonly pageId: string;
   readonly sourceHash: string;
   readonly facts: PageOutputFacts;
+  /** Its audit facts (`details: ["audit"]`) and their hash. */
+  readonly audit: PluginAuditPageFacts;
+  readonly auditHash: string;
   readonly placements: Placements;
 }
 
@@ -105,9 +118,19 @@ export function itemHashOf(sourceHash: string, settingsHash: string, stepsKey: s
   return h;
 }
 
-/** The hash of what the plugin received: the facts with its page settings and steps. */
-export function receivedHashOf(factsHash: string, settingsHash: string, stepsKey: string): string {
+/**
+ * The hash of what the plugin received: the facts with its page settings
+ * and steps, and the audit facts when it subscribes to them (`auditHash`,
+ * else ""): a JSON-LD block the output facts do not carry changes them.
+ */
+export function receivedHashOf(
+  factsHash: string,
+  settingsHash: string,
+  stepsKey: string,
+  auditHash = "",
+): string {
   let h = settingsHash ? feedHash(`${factsHash}\n${settingsHash}`) : factsHash;
+  if (auditHash) h = feedHash(`${h}\naudit:${auditHash}`);
   // The modules' steps: a block whose step moved with the site's size comes
   // again although the page's facts are the same.
   if (stepsKey) h = feedHash(`${h}\nsteps:${stepsKey}`);
@@ -126,6 +149,8 @@ export interface TargetChunk {
 /** What delivering a chunk did. */
 export interface ChunkResult {
   readonly records: DeliveryRecord[];
+  /** Findings stored, per plugin id (pages whose findings were replaced, findings). */
+  readonly findings: ReadonlyMap<string, { readonly pages: number; readonly findings: number }>;
   /** Plugins whose handler failed, with the first error: nothing of theirs is recorded. */
   readonly failed: Map<string, string>;
   /** Handler calls made (for tests and the cost measurement). */
@@ -190,6 +215,7 @@ function feedPage(
     pageId: page.pageId,
     ...(details.has("output") ? { output: page.facts } : {}),
     ...(details.has("settings") && settings ? { settings } : {}),
+    ...(details.has("audit") ? { audit: page.audit } : {}),
     ownRows,
   };
 }
@@ -216,6 +242,8 @@ async function storePages(pageIds: readonly string[]): Promise<ChunkPage[]> {
     pageId: p.pageId,
     sourceHash: p.sourceHash,
     facts: p.facts,
+    audit: p.audit,
+    auditHash: p.auditHash,
     placements: p.placements,
   }));
 }
@@ -264,6 +292,35 @@ export async function deliverChunk(input: {
     { chunk: TargetChunk; needs: Exclude<ReturnType<typeof needsOf>, null | string> }
   >();
   let calls = 0;
+  /** Per plugin: the pages it was given in this chunk, and their findings so far. */
+  const found = new Map<
+    string,
+    { readonly given: Set<string>; readonly byPage: Map<string, PluginAuditFinding[]> }
+  >();
+  const findingsOf = (t: FeedTarget) => {
+    let f = found.get(t.sub.plugin.pluginId);
+    if (!f) {
+      f = { given: new Set(), byPage: new Map() };
+      found.set(t.sub.plugin.pluginId, f);
+    }
+    return f;
+  };
+  /** Takes an answer's findings in; the reason when one names a page it may not. */
+  const takeFindings = (t: FeedTarget, answer: FeedAnswer): string | null => {
+    const list = answer.findings ?? [];
+    if (list.length === 0) return null;
+    const mine = findingsOf(t);
+    for (const f of list) {
+      if (!mine.given.has(f.pageId))
+        return `plugin "${t.sub.plugin.slug}": its content-feed handler answered a finding for page ${f.pageId}, which this call did not give it — a finding names one of the call's pages (args.pages, or on the call with \`more\` the pages of the call that asked); a check that spans pages belongs in its siteAuditOperation`;
+      const page = mine.byPage.get(f.pageId) ?? [];
+      if (page.length >= FEED_FINDINGS_PER_PAGE)
+        return `plugin "${t.sub.plugin.slug}": its content-feed handler answered more than ${FEED_FINDINGS_PER_PAGE} findings for page ${f.pageId} — answer one finding per rule and page, naming what repeats in its message`;
+      page.push(f);
+      mine.byPage.set(f.pageId, page);
+    }
+    return null;
+  };
   const base = (t: FeedTarget) => ({
     runId: input.runId,
     pass: input.pass?.get(t.sub.plugin.pluginId) ?? null,
@@ -293,6 +350,18 @@ export async function deliverChunk(input: {
         t,
         `plugin "${t.sub.plugin.slug}": its content-feed handler asked for more twice in one chunk — name everything it needs in its first answer`,
       );
+      return false;
+    }
+    if (answer.requestFullPass) {
+      fail(
+        t,
+        `plugin "${t.sub.plugin.slug}": its content-feed handler asked for a full pass on a call with pages — ask on the final call of a Stage (args.final), once`,
+      );
+      return false;
+    }
+    const refused = takeFindings(t, answer);
+    if (refused !== null) {
+      fail(t, refused);
       return false;
     }
     try {
@@ -326,13 +395,20 @@ export async function deliverChunk(input: {
       if (!page) continue;
       const settingsHash = settingsHashOf(chunk.settings.get(pageId));
       const steps = stepsOf(page);
-      const receivedHash = receivedHashOf(page.facts.outputHash, settingsHash, steps);
+      const receivedHash = receivedHashOf(
+        page.facts.outputHash,
+        settingsHash,
+        steps,
+        auditHashFor(t, page),
+      );
       hashes.set(pageId, {
         itemHash: itemHashOf(page.sourceHash, settingsHash, steps),
         receivedHash,
       });
       if (receivedBefore !== receivedHash) toCall.push(page);
     }
+    // The pages given to the plugin in this chunk: their findings are replaced.
+    if (toCall.length > 0) for (const p of toCall) findingsOf(t).given.add(p.pageId);
     try {
       const ownRows = await readOwnRows(
         t.sub,
@@ -409,11 +485,83 @@ export async function deliverChunk(input: {
       }
     }
   }
+  // Every plugin's findings of the chunk, in one statement pair.
+  const stored = new Map<string, { pages: number; findings: number }>();
+  const writes = [...found.entries()]
+    .filter(([pluginId, f]) => !failed.has(pluginId) && f.given.size > 0)
+    .map(([pluginId, f]) => ({
+      pluginId,
+      pageIds: [...f.given],
+      findings: [...f.byPage.entries()].map(([pageId, list]) => ({
+        pageId,
+        findings: list.map(({ pageId: _page, ...rest }) => rest),
+      })),
+    }));
+  if (writes.length > 0) {
+    try {
+      await storeFindings(writes);
+      for (const w of writes)
+        stored.set(w.pluginId, {
+          pages: w.pageIds.length,
+          findings: w.findings.reduce((n, p) => n + p.findings.length, 0),
+        });
+    } catch (e) {
+      // The findings could not be kept: nothing of these plugins counts as received.
+      for (const w of writes) if (!failed.has(w.pluginId)) failed.set(w.pluginId, String(e));
+    }
+  }
   return {
     records: records.filter((r) => !failed.has(r.pluginId)),
+    findings: stored,
     failed,
     calls,
   };
+}
+
+/** The audit facts' hash when the subscriber reads them, else "". */
+export function auditHashFor(t: FeedTarget, page: Pick<ChunkPage, "auditHash">): string {
+  return (t.sub.subscription.details ?? []).includes("audit") ? page.auditHash : "";
+}
+
+/** A plugin's findings of one chunk: the pages they replace, and per page its findings. */
+export interface FindingsWrite {
+  readonly pluginId: string;
+  readonly pageIds: readonly string[];
+  readonly findings: readonly {
+    readonly pageId: string;
+    readonly findings: readonly Omit<PluginAuditFinding, "pageId">[];
+  }[];
+}
+
+/** Writes findings of every plugin of a chunk (`content_feed.store_findings`), in parts that stay small. */
+async function storeFindings(writes: readonly FindingsWrite[]): Promise<void> {
+  const infra = hostInfra();
+  let part: FindingsWrite[] = [];
+  let pages = 0;
+  const flush = async () => {
+    if (part.length === 0) return;
+    const r = await execute(
+      infra.registry,
+      infra.adapter,
+      systemCtx(),
+      "content_feed.store_findings",
+      {
+        plugins: part,
+      },
+    );
+    if (!r.ok)
+      throw new Error(
+        `content_feed.store_findings: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
+      );
+    part = [];
+    pages = 0;
+  };
+  for (const w of writes) {
+    if (pages + w.pageIds.length > 2000) await flush();
+    part.push(w);
+    pages += w.pageIds.length;
+  }
+  await flush();
 }
 
 /** The last call of a Stage or a full pass: pages gone and placement counts changed. */
@@ -437,10 +585,36 @@ export async function callFinal(
   if (typeof needs === "string") return needs;
   if (needs)
     return `plugin "${target.sub.plugin.slug}": its content-feed handler named needs on its final call, which has no pages to fetch them for — ask on the call of the page that needs them`;
+  if ((answer.findings ?? []).length > 0)
+    return `plugin "${target.sub.plugin.slug}": its content-feed handler answered findings on its final call, which gives it no page — answer a page's findings on the call that gives the page; a check that spans pages belongs in its siteAuditOperation`;
   try {
     await storeAnswer(target.sub.plugin, target.query, base.runId, answer);
+    // A Stage's last call may ask for every page again; a pass delivers them all anyway.
+    if (answer.requestFullPass && base.pass === null) await requestPassAs(target);
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
   return null;
+}
+
+/** Asks for the plugin's full pass as the plugin (`content_feed.request_pass`). */
+async function requestPassAs(target: FeedTarget): Promise<void> {
+  const { plugin } = target.sub;
+  const infra = hostInfra();
+  const r = await execute(
+    infra.registry,
+    infra.adapter,
+    {
+      actorId: plugin.pluginActorId,
+      actorKind: "plugin",
+      pluginId: plugin.pluginId,
+      requestId: `plugin-${plugin.slug}-feed`,
+    },
+    "content_feed.request_pass",
+    {},
+  );
+  if (!r.ok)
+    throw new Error(
+      `content_feed.request_pass: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
+    );
 }

@@ -50,6 +50,7 @@ import {
   MAX_AI_CHAT_OPERATIONS,
   type PluginChatTools,
 } from "./ai-chat-operations.js";
+import { pluginAuditFinding } from "./audit-finding.js";
 import { MAX_BATCH_OPERATIONS, pluginBatchOperation } from "./batch.js";
 import {
   clientOrigins,
@@ -152,6 +153,7 @@ export {
   translationOnSource,
 } from "@caelo-cms/shared/markup-segments";
 export * from "./admin-panels.js";
+export * from "./audit-finding.js";
 export * from "./client-assets.js";
 export * from "./editor-toolbar.js";
 export * from "./head-contributions.js";
@@ -869,44 +871,6 @@ export const pluginLinkLocations = z
   .object({ locations: z.array(pluginLinkLocation).max(10_000) })
   .strict();
 
-/**
- * Epic #1107 — one Stage-audit finding a plugin contributes through its
- * `auditFindingsOperation` (see {@link PluginDefinition.auditFindingsOperation}).
- * Core files it under the rule `plugin.<slug>/<rule>` in the same audit
- * report as its own checks: an `error` blocks Publish live until fixed or
- * accepted by the Owner, `warning` / `info` are reported.
- */
-export const pluginAuditFinding = z
-  .object({
-    /** Lower-case kebab words (`translation-missing`). */
-    rule: z.string().regex(/^[a-z][a-z0-9-]{0,59}$/),
-    severity: z.enum(["error", "warning", "info"]),
-    /** A page of the staged build (one of the `pages` passed in); absent = site-wide. */
-    pageId: z.string().uuid().optional(),
-    /**
-     * AI-actionable: lead with a short label before the first colon
-     * ("Translation missing: …"), then what is wrong and why it matters.
-     */
-    message: z.string().min(1).max(1000),
-    /**
-     * The AI tool that fixes it (the plugin's own or a core tool) and one
-     * sentence of how. `tool` is a tool name as a model calls it (letters,
-     * digits, `_` and `-`, the names AI providers accept), never free text.
-     */
-    fix: z
-      .object({
-        tool: z
-          .string()
-          .regex(/^[A-Za-z0-9_-]{1,80}$/, "a tool name: letters, digits, _ and -, at most 80"),
-        hint: z.string().min(1).max(500),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
-export type PluginAuditFinding = z.infer<typeof pluginAuditFinding>;
-
 /** Most page ids in one requested fact batch (see {@link pluginAuditFindings}). */
 export const MAX_AUDIT_FACT_BATCH_PAGES = 200;
 
@@ -1177,6 +1141,21 @@ export interface PluginAuditFindingsArgs {
    */
   readonly auditRunId?: string;
 }
+
+/** #1843 — what a `siteAuditOperation` is called with, once per Stage audit. */
+export interface PluginSiteAuditArgs {
+  /** The staged build's published pages. */
+  readonly pages: readonly { readonly pageId: string; readonly path: string }[];
+  /** The Stage's deploy run the audit checks (its collection releases, say). */
+  readonly runId: string;
+  /** How the build serves page URLs: `/preise/` (directory) or `/preise` (no-extension). */
+  readonly pageUrlStyle: "directory" | "no-extension";
+}
+
+/** #1843 — what a `siteAuditOperation` returns. */
+export const pluginSiteAuditAnswer = z
+  .object({ findings: z.array(pluginAuditFinding).max(499) })
+  .strict();
 
 /**
  * The kinds of write a `writeHintsOperation` can be shown
@@ -1665,6 +1644,10 @@ export const pluginManifest = z
      *  name one of `operations`. Needs no capability: it reads like a
      *  render and only adds findings to the Stage audit. */
     auditFindingsOperation: z.string().min(1).max(120).optional(),
+    /** See `PluginDefinition.siteAuditOperation` (#1843). Must name one of
+     *  `operations`; not with `auditFindingsOperation`. Needs no
+     *  capability: it reads like a render and only adds findings. */
+    siteAuditOperation: z.string().min(1).max(120).optional(),
     /** See `PluginDefinition.writeHintsOperation`. Must name one of
      *  `operations`. Needs no capability: it reads like a render and only
      *  adds sentences to the AI's tool result. */
@@ -1973,6 +1956,21 @@ export const pluginManifest = z
         code: "custom",
         path: ["auditFindingsOperation"],
         message: `auditFindingsOperation "${m.auditFindingsOperation}" is not one of the plugin's operations`,
+      });
+    }
+    if (m.siteAuditOperation !== undefined && !m.operations.includes(m.siteAuditOperation)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["siteAuditOperation"],
+        message: `siteAuditOperation "${m.siteAuditOperation}" is not one of the plugin's operations`,
+      });
+    }
+    if (m.siteAuditOperation !== undefined && m.auditFindingsOperation !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["siteAuditOperation"],
+        message:
+          "declare siteAuditOperation or auditFindingsOperation, not both: page findings come from the content feed (contentFeed answers' findings), and siteAuditOperation is the one whole-site call per Stage audit",
       });
     }
     // #1155 — a plugin-data build refreshes `staticRender` output, so a
@@ -3667,6 +3665,29 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly auditFindingsOperation?: string;
   /**
+   * #1843 — the plugin's whole-site Stage-audit call: an operation in
+   * `operations` taking {@link PluginSiteAuditArgs} (`{runId, pages}`, the
+   * Stage's deploy run and its published pages) and returning
+   * `{findings: PluginAuditFinding[]}` (no `factBatches`). Core calls it
+   * ONCE per Stage audit, as a render (read-only) invocation, after every
+   * plugin of the content feed has caught up: for checks that span pages
+   * or read the Stage's own index (test queries against a search index,
+   * titles shared by two pages, robots.txt against noindex pages). Checks
+   * of one page belong in the content feed's answers (`findings`), which
+   * the audit reads without calling the plugin. A finding may name any
+   * page of the build, or none (site-wide). A failing call or a malformed
+   * answer fails the plugin's check loudly.
+   *
+   * @example
+   *   site_audit: async (ctx, { runId }) => ({
+   *     findings: (await testQueriesMissed(ctx, runId)).map((q) => ({
+   *       rule: "test-query-missed", severity: "warning", pageId: q.expect,
+   *       message: `Test query missed: "${q.query}" does not find its page.`,
+   *     })),
+   *   }),
+   */
+  readonly siteAuditOperation?: string;
+  /**
    * Hints on the AI's writes: an operation in `operations` taking
    * {@link PluginWriteHintsArgs} (the module markup or content values
    * the AI just wrote) and returning `{hints: string[]}` (see
@@ -3930,6 +3951,7 @@ export function manifestFromDefinition(def: {
   readonly structuredDataOperation?: string;
   readonly sitemapEntriesOperation?: string;
   readonly auditFindingsOperation?: string;
+  readonly siteAuditOperation?: string;
   readonly writeHintsOperation?: string;
   readonly writeHintsKinds?: ReadonlyArray<PluginWriteKind>;
   readonly agentFilesOperation?: string;
@@ -4024,6 +4046,7 @@ export function manifestFromDefinition(def: {
     ...(def.sitemapEntriesOperation ? { hasSitemapEntries: true as const } : {}),
     hasListResolve: Boolean(def.listResolveOperation),
     ...(def.auditFindingsOperation ? { auditFindingsOperation: def.auditFindingsOperation } : {}),
+    ...(def.siteAuditOperation ? { siteAuditOperation: def.siteAuditOperation } : {}),
     ...(def.writeHintsOperation ? { writeHintsOperation: def.writeHintsOperation } : {}),
     ...(def.writeHintsKinds ? { writeHintsKinds: [...def.writeHintsKinds] } : {}),
     ...(def.agentFilesOperation ? { agentFilesOperation: def.agentFilesOperation } : {}),

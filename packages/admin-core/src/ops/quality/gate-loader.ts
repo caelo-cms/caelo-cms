@@ -41,7 +41,7 @@ async function loadGateAuditWhere(tx: Tx, where: SQL): Promise<GateAudit | null>
   const runs = (await tx.execute(sql`
     SELECT id::text AS id, status, gate_rules, error_code, error_message,
            publish_override_by::text AS publish_override_by, publish_override_reason,
-           COALESCE(checks->'siteProblems', '[]'::jsonb) AS site_problems
+           COALESCE(checks->'siteProblems', '[]'::jsonb) AS site_problems, feed_wait
     FROM quality_audit_runs
     WHERE ${where}
     ORDER BY created_at DESC LIMIT 1
@@ -54,6 +54,7 @@ async function loadGateAuditWhere(tx: Tx, where: SQL): Promise<GateAudit | null>
     publish_override_by: string | null;
     publish_override_reason: string | null;
     site_problems: unknown;
+    feed_wait: GateAudit["feedWait"];
   }[];
   const run = runs[0];
   if (!run) return null;
@@ -72,6 +73,7 @@ async function loadGateAuditWhere(tx: Tx, where: SQL): Promise<GateAudit | null>
     gateRules: Number(run.gate_rules),
     errorCode: run.error_code,
     errorMessage: run.error_message,
+    feedWait: run.status === "queued" ? (run.feed_wait ?? null) : null,
     publishOverride:
       run.publish_override_by !== null
         ? { by: run.publish_override_by, reason: run.publish_override_reason ?? "" }

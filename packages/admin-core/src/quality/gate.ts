@@ -61,6 +61,7 @@
  * Page scores are not part of this: a category below 100 stays per page.
  */
 
+import { describeFeedWait } from "@caelo-cms/shared";
 import { publishBlockedByRender, type RenderReport } from "../deploy/render-failures.js";
 import type { LinkNotice } from "../links/link-notice.js";
 import type { CheckRuleProblem } from "./checks/evaluate.js";
@@ -108,6 +109,19 @@ export interface GateAudit {
   }[];
   /** #727 — site-wide findings-check problems (no page). */
   readonly siteProblems: readonly CheckRuleProblem[];
+  /**
+   * #1843 — a queued audit waits for these content-feed plugins, which
+   * re-check every page (their full pass); null or absent when it waits for
+   * none.
+   */
+  readonly feedWait?:
+    | readonly {
+        readonly slug: string;
+        readonly reason: "new" | "version" | "settings" | "request" | null;
+        readonly done: number;
+        readonly total: number;
+      }[]
+    | null;
 }
 
 /** Live (unrevoked) acceptances of the audited pages. */
@@ -322,7 +336,9 @@ export function decideGate(
         openProblems: [],
         canPublishAnyway: false,
         message:
-          "Publish live is blocked until the quality check of the staged build finishes (usually 2–4 minutes). Try again when it is done.",
+          audit.status === "queued" && audit.feedWait && audit.feedWait.length > 0
+            ? `Publish live is blocked until the quality check of the staged build finishes. It waits for ${describeFeedWait(audit.feedWait)}; it starts on its own when that is done, and Publish live follows its result.`
+            : "Publish live is blocked until the quality check of the staged build finishes (usually 2–4 minutes). Try again when it is done.",
       };
     case "passed":
     case "skipped":

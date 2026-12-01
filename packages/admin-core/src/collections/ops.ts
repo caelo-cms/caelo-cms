@@ -219,10 +219,7 @@ export const collectionsFinishStageOp = defineOperation({
         ),
       );
     const planned = await planCollections(tx, input);
-    await commitContentFeedRun(tx, {
-      runId: input.runId,
-      failedPluginIds: input.failed.map((f) => f.pluginId),
-    });
+    await commitContentFeedRun(tx, { runId: input.runId, failed: input.failed });
     await tx.execute(sql`
       INSERT INTO stage_output_commits (run_id, started_at) VALUES (${input.runId}::uuid, ${run.started_at}::timestamptz)
       ON CONFLICT (run_id) DO NOTHING

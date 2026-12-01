@@ -10,14 +10,17 @@ contentFeed: {
       name: "pages",
       feed: "stage",
       items: "pages",
-      details: ["output", "settings"],
+      details: ["output", "settings", "audit"],
       ownRows: [{ table: "page_index", key: "page_id" }],
       // Optional: treat modules by how many pages show the same content.
       placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
     },
   ],
-  runInputs: { lists: ["lists.synonyms"], ownTables: ["glossary"] },
+  runInputs: { lists: ["lists.synonyms"], listRoles: ["vocabulary"], ownTables: ["glossary"] },
 },
+// Checks that span pages (titles two pages share, test queries against
+// the Stage's index): one call per Stage audit.
+siteAuditOperation: "site_audit",
 ```
 
 ## What a page carries (`output`)
@@ -47,17 +50,17 @@ On 2026-12-01 a full Stage audit on a 331-page site in two languages gave up thr
 | `name` | `[a-z][a-z0-9_]{0,39}`, unique | The subscription a call is for (`args.subscription`). |
 | `feed` | `stage` | What the items are read from. `stage`: the staged build, exactly as Publish live ships it. Wave 3 adds `draft`: the shared draft, from the change journal. |
 | `items` | `pages` | What one item is. Waves 3 and 4 add `modules`, `sharedContent` and `lists`. One subscription per `feed` and `items`. |
-| `details` | `output`, `settings` | What each item carries. `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). Wave 2 adds `audit` (the audit facts: headings, images, JSON-LD, social meta, alternates); wave 4 adds `languages` (the page's other language versions). |
+| `details` | `output`, `settings`, `audit` | What each item carries. `output`: the page's facts (above). `settings`: the plugin's own settings for the page, its modules and its content instances (`entityConfig`). `audit`: the facts the Stage audit reads from the page's HTML (`PluginAuditPageFacts`: head signals, headings, images, JSON-LD, social meta, alternates and the sitemap's, links, texts; docs/quality-checks.md "Page facts"). Wave 4 adds `languages` (the page's other language versions). |
 | `ownRows` | up to 4 `{ table, key }` | The plugin's own rows that belong with each item: every row of the `adminSchema` table whose `key` column holds the item's id. One read per table per chunk; `key` must lead a declared index. |
 | `placementSteps` | thresholds, `halfFrom` | A module whose placement count crosses a step makes every page it is on come again. |
 
-`runInputs` is read once per run and handed to every call of it (`args.run`): `lists` names configuration paths whose values are list ids (the plugin's synonyms, say), read through the lists core; `ownTables` names `adminSchema` tables read whole, host-paged. Together they take at most 256 KB; past that the run fails with the next step (key the rows to items with `ownRows`).
+`runInputs` is read once per run and handed to every call of it (`args.run`): `lists` names configuration paths whose values are list ids (the plugin's synonyms, say), read through the lists core; `listRoles` names list roles (`vocabulary`) whose every list comes with its entries (`args.run.listsByRole`, each entry with its id, so a page's `terms` find it); `ownTables` names `adminSchema` tables read whole, host-paged. The lists are read as the plugin, with its `cms_admin` grant for `lists.get` or `lists.list`. Together they take at most 256 KB; past that the run fails with the next step (key the rows to items with `ownRows`).
 
 ### A call and its answer
 
 `ContentFeedArgs`: `feed`, `subscription`, `runId` (the Stage whose build delivers the call, or null in a full pass), `pass` (the full pass's progress, or null), `pages` (the items, in calls of at most 200 pages and 768 KB), `run` (the run inputs), `more` (the answer to `needs`, below), `publishedPageCount`, and on the last call `final: true` with `removed` (pages the plugin saw before that are gone) and `placementChanges`.
 
-Each `ContentFeedPage` carries `pageId`, its `output` and `settings` when subscribed, and `ownRows` per table.
+Each `ContentFeedPage` carries `pageId`, its `output`, `settings` and `audit` when subscribed, and `ownRows` per table.
 
 The handler answers with a `ContentFeedAnswer`, and Caelo stores it in bulk:
 
@@ -65,9 +68,9 @@ The handler answers with a `ContentFeedAnswer`, and Caelo stores it in bulk:
 |---|---|
 | `rows: { <table>: { upsert: [{ key, values }], delete: [key] } }` | `plugin_storage.upsert_many` and `plugin_storage.delete_many`, a few statements per table however many rows, on main, snapshotted like every private write. |
 | `collections: { <name>: { upsert, delete, replace, profile } }` | The plugin's collections. In a Stage call they belong to that Stage's index; in a full pass to the next Stage's, as a batch's do. |
+| `findings: [{ pageId, rule, severity, message, fix? }]` | `plugin_feed_findings`, per plugin and page, one statement pair for every plugin of the chunk (`content_feed.store_findings`). The findings of the pages given to the plugin in a chunk replace what those pages had; a page given without a finding has none. See "The Stage audit" below. |
 | `needs: { pages, ownRows }` | Not stored: the round trip below. |
-
-Wave 2 adds `findings` (the plugin's audit findings for the call's pages, stored per plugin and page, replaced when the page comes again; the Stage audit reads them).
+| `requestFullPass: true` (the final call of a Stage) | A full pass, as `ctx.feed.requestFullPass()` asks for it: what the plugin judges every page by changed in a way core cannot see (its vocabularies' topic pages, say). Ignored in a pass; refused on a call with pages. |
 
 A handler may still write through its handles (`ctx.adminQuery`, `ctx.collections`): the answer is the cheap way, not the only one.
 
@@ -117,12 +120,35 @@ A pass waits while no Stage has filled the page store. Its collection writes go 
 
 Per chunk, the core reads (the staged page store, the delivery state, the run's inputs once per run) do not grow with the number of subscribed plugins; each plugin adds one read per own-row table and one for its settings, whatever the number of its pages, batches or retries. `content-feed.integration.test.ts` measures it.
 
+### The Stage audit (wave 2)
+
+Page checks in the Stage audit come only from the feed's findings; checks across pages are one call per audit.
+
+**Findings.** A handler answers its findings of the pages it was given (`findings`, each naming its page): the pages of the call, or on the call with `more` the pages of the call that asked. The host keeps them per page while the chunk runs and stores them at its end (`deliver.ts`): the findings of every page given to the plugin replace what the page had, a page given without findings has none, and a page recorded without a call (its facts, settings and steps did not change) keeps its findings. A page the Stage no longer builds loses its findings with its delivery, at the Stage's commit (`commitContentFeedRun`) or at a pass's end. Refused, so the plugin's part of the chunk fails and nothing of it is stored (its deliveries are not recorded, and the next Stage sends the pages again): a finding for a page the call did not give (it would never be replaced), more than `FEED_FINDINGS_PER_PAGE` (50) for one page (one finding per rule and page), more than `FEED_FINDINGS_PER_ANSWER` (10,000) in one answer, and findings on the final call. The page's `audit` facts are part of what the plugin received: a JSON-LD block that changes comes again although the output facts are the same.
+
+**The audit facts.** The generator extracts them for every page a Stage reads, beside the output facts, with the extractor the audit's own checks use (`packages/plugin-host/src/audit-facts/`, re-exported by admin-core `quality/checks/page-facts.ts`): the HTML as it ships, the site's hosts (its origins and public domains) and the sitemap's alternates of the page (the seo pass's, before sitemap.xml is written). The staged page store keeps them (`stage_page_facts.audit_facts`), so a full pass and a plugin activated later read them too.
+
+**What the audit reads.** For each active plugin on the feed's terms (`feedAuditContributors`: a subscriber to the staged pages, or a plugin with a `siteAuditOperation`; one that still declares `auditFindingsOperation` keeps the older path below), the audit's job adds one check `plugin.<slug>`:
+
+- the stored findings (`feed-findings` report → `content_feed.audit_findings`, no plugin call): the most severe `MAX_FINDINGS_PER_CALL` of the staged pages, with the count, so the report says what it left out. The op also compares the plugin's deliveries with the staged page store: a staged page the plugin did not receive in its staged form fails the check with the pages and, when its handler failed on this Stage, the error (`plugin_feed_states.stage_error`). A partial set never reads as clean;
+- its whole-site call (`siteAuditOperation`, report `plugin-findings`, label `site`), once per audit: `{ pages, runId, pageUrlStyle }` → `{ findings }` (no `factBatches`). It goes through the audit's call ledger (`quality_audit_plugin_calls`, #1842), so a later attempt of the audit gets its recorded answer instead of running it again.
+
+**The audit waits for a plugin that is catching up.** While a subscriber's full pass runs or is asked for (`content_feed.status` `catching_up`), its findings of the staged pages are not all there. The audit's job is then not started: the audit stays `queued`, and the admin records for whom it waits and how far (`quality_audit_runs.feed_wait`, `quality_audits.set_feed_wait`): at the Stage's end (`startQualityAuditJob`) and on every tick (the reporting-job backstop's `listUnstarted`, which runs after the tick's `core:content-feed` slice, so the audit starts in the tick that ends the last pass). There is no time limit: the passes progress on the tick and the audit follows them. While it waits:
+
+- Publish live refuses the Stage with `Publish live is blocked until the quality check of the staged build finishes. It waits for seo is re-checking 331 pages for its new settings, 120 done; it starts on its own when that is done, and Publish live follows its result.` (`decideGate`, the editor's toolbar and the Owner's quality settings show the gate's message);
+- `get_quality_audit` and `list_quality_audits` say `Audit queued — it waits for …`, and `check_stage_audit` names the plugins re-checking every page before a Stage is suggested.
+
+A pass that failed, or one that waits for a Stage to fill the store, does not hold the audit: the audit runs, and the plugin's check fails with the reason and the next step (fix the plugin and run the check again; Stage again for a plugin activated after the Stage). A pass that starts while the audit runs (its plugin's settings changed meanwhile) fails the plugin's check the same way: its findings are not complete.
+
+**A search index the Stage lacks.** A plugin that is catching up receives none of a Stage's pages, so that Stage's collections of the plugin lack them: the Stage records the plugin as failed for its collections (`feedStageFinish`), their releases fail with the reason, and Publish live refuses that Stage. Its full pass catches up from the store this Stage filled, its collection writes go to the next Stage's index, and the next Stage is complete. Together with the audit's wait, Publish live never ships a Stage whose audit lacks a catching-up plugin's findings, or whose search index lacks its entries.
+
+**Cost.** Per chunk the findings add one statement pair for every plugin together. Per audit and plugin one read of its findings and one comparison of its deliveries with the store (`readScope: "site"`, once per audit), and one whole-site call. Before, a plugin's page checks were a call per batch of at most 200 pages, each reading what its pages needed, again on every attempt.
+
 ### Later waves (#1843)
 
-- **Wave 2, the audit on the feed.** `details: ["audit"]` carries `PluginAuditPageFacts`; answers carry `findings`, stored per plugin and page; the Stage audit reads them and waits for a running full pass with its progress from `content_feed.status`. Whole-site checks keep one call per Stage. Entry points: `ContentFeedAnswer`, `storeAnswers` (`packages/plugin-host/src/content-feed/answers.ts`), `content_feed.status`.
-- **Wave 3, the draft feed.** `feed: "draft"` reads the entity change journal (no new outbox) and hands each change with its content and the plugin's rows; answers land on the change's branch. Render points get the plugin's own rows with each chunk. Entry points: the `feed` enum, `readOwnRows` (`content-feed/reader.ts`).
-- **Wave 4, international-site.** `details: ["languages"]`, the glossary as a run input, and its set questions through `needs`.
-- **Wave 5, measurement before activation.** Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site.
+- **Wave 3, the draft feed.** `feed: "draft"` reads the entity change journal (no new outbox) and hands each change with its content and the plugin's rows; answers land on the change's branch. Render points get the plugin's own rows with each chunk. Entry points: the `feed` enum, `readOwnRows` (`content-feed/reader.ts`). consent-manager moves its audit checks onto the feed: page findings in its answers, checks across pages as its `siteAuditOperation`.
+- **Wave 4, international-site.** `details: ["languages"]`, the glossary as a run input, and its set questions through `needs`; its page checks as feed findings (they need `audit`, whose facts carry the sitemap's alternates), its checks across pages as its `siteAuditOperation`.
+- **Wave 5, measurement before activation.** Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site. The older `auditFindingsOperation` (`factBatches`, `batchPages`) goes once forms, consent-manager and international-site have moved.
 
 ## What a handler may write
 

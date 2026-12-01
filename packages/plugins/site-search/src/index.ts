@@ -21,9 +21,9 @@ import {
   type ContentFeedArgs,
   definePlugin,
   type PluginAuditFinding,
-  type PluginAuditFindingsArgs,
   type PluginBatchArgs,
   type PluginContextTier1,
+  type PluginSiteAuditArgs,
   z,
 } from "@caelo-cms/plugin-sdk";
 import {
@@ -469,7 +469,9 @@ export default definePlugin({
       { operation: "decide_popular", pageIds: { from: "result", key: "pageIds" } },
     ],
   },
-  auditFindingsOperation: "audit",
+  // #1843 — its Stage-audit checks span the whole site (test queries
+  // against the Stage's index): one call per audit.
+  siteAuditOperation: "audit",
   skills: SITE_SEARCH_SKILLS,
   clientFiles: { "runtime.js": RUNTIME_JS, "runtime.css": RUNTIME_CSS },
   operations: {
@@ -703,7 +705,7 @@ export default definePlugin({
     },
 
     audit: async (ctx, args) => {
-      const a = args as PluginAuditFindingsArgs;
+      const a = args as PluginSiteAuditArgs;
       const c = ctx as Ctx;
       const tests = await testQueries(c);
       if (tests.length === 0 || !a.runId) return { findings: [] };

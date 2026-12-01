@@ -17,6 +17,7 @@ import {
   type ConfigEntityKind,
   type ContentFeedList,
   type ContentFeedListEntry,
+  type ContentFeedRoleList,
   type ContentFeedRow,
   type ContentFeedRunInputs,
   type ContentFeedSettings,
@@ -151,6 +152,7 @@ export async function readOwnRowsByValues(
 }
 
 interface ListItem {
+  readonly id?: string;
   readonly node: string;
   readonly values?: Readonly<Record<string, unknown>>;
   readonly children?: readonly ListItem[];
@@ -158,6 +160,7 @@ interface ListItem {
 
 function listEntries(items: readonly ListItem[]): ContentFeedListEntry[] {
   return items.map((i) => ({
+    id: i.id ?? null,
     node: i.node,
     values: i.values ?? {},
     children: listEntries(i.children ?? []),
@@ -176,8 +179,52 @@ export async function readRunInputs(
 ): Promise<ContentFeedRunInputs> {
   const declared = sub.plugin.definition.contentFeed?.runInputs;
   const lists: Record<string, ContentFeedList | null> = {};
+  const listsByRole: Record<string, ContentFeedRoleList[]> = {};
   const ownTables: Record<string, ContentFeedRow[]> = {};
-  if (!declared) return { lists, ownTables };
+  if (!declared) return { lists, listsByRole, ownTables };
+  const asPlugin = () => {
+    const { plugin } = sub;
+    return {
+      actorId: plugin.pluginActorId,
+      actorKind: "plugin" as const,
+      pluginId: plugin.pluginId,
+      requestId: `plugin-${plugin.slug}-feed`,
+    };
+  };
+  const mayRead = (op: string): boolean => {
+    const { plugin } = sub;
+    const cmsOps =
+      plugin.provenance === "runtime-authored"
+        ? (plugin.externalApproval?.cmsOperations ?? [])
+        : null;
+    return hasGrantedCapability(plugin, "cms_admin") && (!cmsOps || cmsOps.includes(op));
+  };
+  if ((declared.listRoles ?? []).length > 0) {
+    // As the plugin, like its own ctx.cms read: links come as page references.
+    if (!mayRead("lists.list"))
+      throw new Error(
+        `plugin "${sub.plugin.slug}" names list roles as run inputs, but holds no cms_admin grant for lists.list — declare lists.list among its cms_admin operations and ship a version for the Owner to approve`,
+      );
+    const infra = hostInfra();
+    for (const role of declared.listRoles ?? []) {
+      const r = await execute(infra.registry, infra.adapter, asPlugin(), "lists.list", {
+        role,
+        includeItems: true,
+      });
+      if (!r.ok)
+        throw new Error(
+          `plugin "${sub.plugin.slug}": its run input lists of role "${role}" could not be read (${"message" in r.error ? String(r.error.message) : r.error.kind})`,
+        );
+      listsByRole[role] = (
+        r.value as { lists: { id: string; slug: string; name: string; items?: ListItem[] }[] }
+      ).lists.map((l) => ({
+        id: l.id,
+        slug: l.slug,
+        name: l.name,
+        items: listEntries(l.items ?? []),
+      }));
+    }
+  }
   if ((declared.lists ?? []).length > 0) {
     if (!reader)
       throw new Error(
@@ -236,7 +283,7 @@ export async function readRunInputs(
     for (const table of declared.ownTables ?? [])
       ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
   }
-  const run = { lists, ownTables };
+  const run = { lists, listsByRole, ownTables };
   const bytes = Buffer.byteLength(JSON.stringify(run));
   if (bytes > FEED_RUN_INPUT_BYTES)
     throw new Error(

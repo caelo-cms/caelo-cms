@@ -137,6 +137,8 @@ export const contentFeedReadOp = defineOperation({
         sourceHash: z.string(),
         factsHash: z.string(),
         facts: z.record(z.string(), z.unknown()),
+        auditHash: z.string(),
+        audit: z.record(z.string(), z.unknown()),
         placements: z.array(z.tuple([z.string(), z.number().int()])),
       }),
     ),
@@ -152,7 +154,7 @@ export const contentFeedReadOp = defineOperation({
     ),
   }),
   handler: async (_ctx, input, tx) => {
-    const columns = sql`page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts, placements`;
+    const columns = sql`page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts, audit_hash AS "auditHash", audit_facts AS audit, placements`;
     const after = input.after;
     // One statement per form, so each reads the primary key in order.
     const pages = (input.pageIds !== undefined
@@ -170,6 +172,8 @@ export const contentFeedReadOp = defineOperation({
       sourceHash: string;
       factsHash: string;
       facts: Record<string, unknown>;
+      auditHash: string;
+      audit: Record<string, unknown>;
       placements: [string, number][];
     }[];
     if (pages.length === 0 || input.pluginIds.length === 0) return ok({ pages, deliveries: [] });
@@ -324,11 +328,17 @@ export const contentFeedPassStepOp = defineOperation({
     `)) as unknown as unknown[];
     if (r.length === 0) return ok({ applied: false });
     await planModuleCounts(tx, null, input.pluginId, new Map(input.moduleCounts));
-    if (input.removed.length > 0)
+    if (input.removed.length > 0) {
       await tx.execute(sql`
         DELETE FROM plugin_feed_deliveries
         WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page' AND item_id = ANY(${uuidArray(input.removed)})
       `);
+      // A page gone from the store loses the plugin's findings with its delivery.
+      await tx.execute(sql`
+        DELETE FROM plugin_feed_findings
+        WHERE plugin_id = ${input.pluginId}::uuid AND page_id = ANY(${uuidArray(input.removed)})
+      `);
+    }
     return ok({ applied: true });
   },
 });
@@ -395,12 +405,18 @@ export const contentFeedStatusOp = defineOperation({
       ).map((s) => [s.pluginId, s] as const),
     );
     const [store] = (await tx.execute(
-      sql`SELECT filled_run_id FROM stage_page_store WHERE id = true`,
-    )) as unknown as { filled_run_id: string | null }[];
+      sql`SELECT filled_run_id, page_count FROM stage_page_store WHERE id = true`,
+    )) as unknown as { filled_run_id: string | null; page_count: number }[];
     return ok({
       plugins: input.plugins.map((p) => {
         const s = states.get(p.pluginId);
-        const passing = s === undefined || s.passDigest !== null || s.digest === null;
+        // A pass the plugin asked for counts from the ask: the next tick
+        // starts it, and the audit waits for it already.
+        const passing =
+          s === undefined ||
+          s.passDigest !== null ||
+          s.digest === null ||
+          s.passRequestedAt !== null;
         return {
           pluginId: p.pluginId,
           slug: p.slug,
@@ -411,9 +427,16 @@ export const contentFeedStatusOp = defineOperation({
               : store === undefined
                 ? ("waiting_for_stage" as const)
                 : ("catching_up" as const),
-          reason: s?.passReason ?? (s === undefined ? "new" : null),
-          done: s?.passDone ?? 0,
-          total: s?.passTotal ?? 0,
+          reason:
+            s?.passReason ??
+            (s === undefined ? "new" : s.passRequestedAt !== null ? "request" : null),
+          // Asked for and not started yet: none of the next pass is done.
+          done: s && s.passDigest === null && s.passRequestedAt !== null ? 0 : (s?.passDone ?? 0),
+          // Asked for and not started yet: it will walk the store as it is.
+          total:
+            s && s.passDigest === null && s.passRequestedAt !== null
+              ? Number(store?.page_count ?? 0)
+              : (s?.passTotal ?? 0),
           error: s?.passError ?? null,
           passedAt: s?.passedAt ?? null,
         };

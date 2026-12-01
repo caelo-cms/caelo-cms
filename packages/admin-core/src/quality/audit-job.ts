@@ -44,6 +44,9 @@ import {
 import type { LinkSources } from "./checks/links.js";
 import {
   collectPluginFindings,
+  type FeedAuditContributor,
+  type FeedAuditSource,
+  type FeedFindingsAnswer,
   PLUGIN_AUDIT_BATCH_CONCURRENCY,
   type PluginAuditAnswer,
   type PluginAuditCallOptions,
@@ -297,6 +300,25 @@ export function reportedPluginAudit(
 }
 
 /**
+ * #1843 — the content-feed plugins' checks: each one's stored page
+ * findings asked from the admin (`feed-findings`, no plugin call), and its
+ * one whole-site call through `lane` (label `site`, the call ledger's).
+ */
+export function reportedFeedAudit(
+  reporter: JobReporter,
+  lane: PluginCallLane,
+  contributors: readonly FeedAuditContributor[],
+  pageUrlStyle: "directory" | "no-extension",
+): FeedAuditSource {
+  return {
+    contributors,
+    storedFindings: (slug) => reporter.call<FeedFindingsAnswer>("feed-findings", { slug }),
+    call: (slug) => (args, label, signal) => lane.call(slug, label, args, signal),
+    pageUrlStyle,
+  };
+}
+
+/**
  * #1604 — the content the audited run's build could not render, as the
  * claim handed it over. A claim from a release before #1604 carries none
  * (its builds stopped on such a spot instead), so there is nothing to report.
@@ -335,6 +357,7 @@ function auditChecks(
   lane: PluginCallLane,
   run: ClaimedAuditRun,
   contributors: readonly string[],
+  feedContributors: readonly FeedAuditContributor[],
 ): CheckRegistry {
   const sources = reportedCheckSources(reporter);
   const core = createCoreCheckRegistry({
@@ -347,6 +370,7 @@ function auditChecks(
   return withPluginAuditChecks(
     core,
     reportedPluginAudit(lane, contributors, sources.links.siteUrls),
+    reportedFeedAudit(reporter, lane, feedContributors, run.pageUrlStyle),
   );
 }
 
@@ -399,7 +423,15 @@ export async function runQualityAuditJob(
     const checks =
       typeof deps.checks === "function"
         ? deps.checks(watched.reporter, lane)
-        : (deps.checks ?? auditChecks(watched.reporter, lane, start.run, start.pluginContributors));
+        : (deps.checks ??
+          auditChecks(
+            watched.reporter,
+            lane,
+            start.run,
+            start.pluginContributors,
+            // A start from an admin before #1843 names none.
+            start.feedContributors ?? [],
+          ));
     report = await auditClaimedRun(start.run, {
       checks,
       ...(deps.runJob ? { runJob: deps.runJob } : {}),

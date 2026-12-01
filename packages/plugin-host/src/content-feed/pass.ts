@@ -24,6 +24,7 @@ import type {
   ContentFeedPassProgress,
   PageOutputFacts,
   PlacementChange,
+  PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -65,6 +66,8 @@ interface StoreRow {
   readonly pageId: string;
   readonly sourceHash: string;
   readonly facts: PageOutputFacts;
+  readonly audit: PluginAuditPageFacts;
+  readonly auditHash: string;
   readonly placements: Placements;
 }
 
@@ -191,7 +194,7 @@ export async function runContentFeedPasses(opts: {
     if (known) return known;
     const p = passing.find((x) => x.sub.plugin.pluginId === pluginId);
     if (!p) return null;
-    const base = { ...p, run: { lists: {}, ownTables: {} } } as FeedTarget;
+    const base = { ...p, run: { lists: {}, listsByRole: {}, ownTables: {} } } as FeedTarget;
     try {
       const target = { ...base, run: await readRunInputs(p.sub, p.reader, p.query) };
       targets.set(pluginId, target);
@@ -210,7 +213,14 @@ export async function runContentFeedPasses(opts: {
     const chunkPages = new Map<string, ChunkPage>(
       pages.map((p) => [
         p.pageId,
-        { pageId: p.pageId, sourceHash: p.sourceHash, facts: p.facts, placements: p.placements },
+        {
+          pageId: p.pageId,
+          sourceHash: p.sourceHash,
+          facts: p.facts,
+          audit: p.audit,
+          auditHash: p.auditHash,
+          placements: p.placements,
+        },
       ]),
     );
     const got = new Map(deliveries.map((d) => [`${d.pluginId}:${d.pageId}`, d] as const));

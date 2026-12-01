@@ -34,11 +34,32 @@ export {
   settleAiSpend,
 } from "./ai-ledger.js";
 export { failureProvedUnbilled } from "./ai-unbilled.js";
+// #1843 — the page facts the Stage audit reads, extracted during the build
+// for the content feed's `audit` detail and by the audit's own checks.
+export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
+export {
+  type AuditFactsPage,
+  extractPageFacts,
+  parseSitemapAlternates,
+  type SitemapAlternates,
+} from "./audit-facts/page-facts.js";
+export {
+  GATEWAY_PATH_PREFIX,
+  isRuntimePath,
+  pathKey,
+  resolveLink,
+  type SameSiteUrl,
+  type SiteHosts,
+  type SkipReason,
+  siteHostsOf,
+} from "./audit-facts/site-urls.js";
 export {
   auditFindingContributors,
   auditFindingsRelease,
   type PluginAuditFindings,
+  type PluginSiteAuditFindings,
   pluginAuditFindingsCall,
+  pluginSiteAuditCall,
 } from "./audit-findings.js";
 export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
 export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
@@ -127,6 +148,16 @@ export {
   declaredConsentPurposes,
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
+export {
+  type FeedAuditContributor,
+  type FeedAuditFindings,
+  type FeedAuditWait,
+  type FeedStatus,
+  feedAuditContributors,
+  feedAuditWait,
+  feedFindingsForAudit,
+  feedStatuses,
+} from "./content-feed/audit.js";
 export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
 export {
   type DeliveredPage,

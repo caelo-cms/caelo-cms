@@ -330,6 +330,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived from Stage output (#1843): each page's facts as the last Stage read them; a Stage refills what is missing",
   stage_page_store:
     "derived from Stage output (#1843): whether a Stage filled the staged page store, its page and placement counts",
+  plugin_feed_findings:
+    "derived from Stage output (#1843): each feed subscriber's audit findings per staged page, replaced when the page comes again; losing it only makes the audit wait for a full pass",
   plugin_batch_runs:
     "the run log of plugin batch operations (#1646): queued, running and how each ended; read by its list op, nothing is derived from it",
   content_instance_refs:

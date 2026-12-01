@@ -12,7 +12,9 @@ import type { PluginAuditFinding, PluginAuditFindingsArgs } from "@caelo-cms/plu
 import type { StagedPage } from "../check.js";
 import {
   collectPluginFindings,
+  createFeedAuditCheck,
   createPluginAuditCheck,
+  type FeedAuditSource,
   fileOnce,
   PLUGIN_AUDIT_BATCH_CONCURRENCY,
   type PluginAuditAnswer,
@@ -372,6 +374,91 @@ describe("plugin audit contributions (epic #1107)", () => {
     // The error survives the cut; the note says what was left out.
     expect(filed[0]?.severity).toBe("error");
     expect(filed.at(-1)?.ruleId).toBe("plugin.international-site/limit-reached");
+  });
+});
+
+describe("plugin checks on the content feed (#1843)", () => {
+  const feedSource = (
+    stored: Awaited<ReturnType<FeedAuditSource["storedFindings"]>>,
+    site: PluginAuditAnswer,
+  ): FeedAuditSource & { calls: { label: string; args: unknown }[] } => {
+    const calls: { label: string; args: unknown }[] = [];
+    return {
+      calls,
+      contributors: [{ slug: "seo", feed: true, siteAudit: true }],
+      storedFindings: async () => stored,
+      call: () => async (args, label) => {
+        calls.push({ label, args });
+        return site;
+      },
+      pageUrlStyle: "no-extension",
+    };
+  };
+  const run = async (check: ReturnType<typeof createFeedAuditCheck>) => {
+    const registry = new CheckRegistry();
+    registry.register(check, { kind: "plugin", slug: "seo" });
+    const out = await runFindingChecks(registry.findingChecks(), pages, NO_PROBE_BUILD);
+    return { findings: out.findings, failed: out.errors.map((e) => ({ error: e.message })) };
+  };
+
+  it("files the stored page findings and the one whole-site call, with no page call", async () => {
+    const src = feedSource(
+      { state: "ready", findings: [{ ...MISSING, pageId: PAGE }], total: 1 },
+      { findings: [{ rule: "site-wide", severity: "warning", message: "Site: one." }] },
+    );
+    const outcome = await run(
+      createFeedAuditCheck({ slug: "seo", feed: true, siteAudit: true }, src),
+    );
+    expect(outcome.failed).toEqual([]);
+    expect(outcome.findings.map((f) => f.ruleId).sort()).toEqual([
+      "plugin.seo/site-wide",
+      "plugin.seo/translation-missing",
+    ]);
+    // One call, labelled `site`, with the pages and the URL style: never facts.
+    expect(src.calls).toEqual([
+      {
+        label: "site",
+        args: { pages: [{ pageId: PAGE, path: "/docs" }], pageUrlStyle: "no-extension" },
+      },
+    ]);
+  });
+
+  it("fails loudly when the stored findings are not complete, and leaves out other builds' pages", async () => {
+    const missing = feedSource(
+      { state: "missing", message: "seo is re-checking 3 pages as it asked, 1 done: …" },
+      { findings: [] },
+    );
+    const failed = await run(
+      createFeedAuditCheck({ slug: "seo", feed: true, siteAudit: false }, missing),
+    );
+    expect(failed.failed[0]?.error).toContain("seo is re-checking 3 pages");
+    const stale = feedSource(
+      { state: "ready", findings: [{ ...MISSING, pageId: OTHER }], total: 1 },
+      { findings: [] },
+    );
+    const ok = await run(
+      createFeedAuditCheck({ slug: "seo", feed: true, siteAudit: false }, stale),
+    );
+    expect(ok.failed).toEqual([]);
+    expect(ok.findings).toEqual([]);
+    expect(stale.calls).toEqual([]);
+  });
+
+  it("refuses factBatches from a whole-site call", async () => {
+    const src = feedSource(
+      { state: "ready", findings: [], total: 0 },
+      { findings: [], factBatches: [[PAGE]] },
+    );
+    const outcome = await run(
+      createFeedAuditCheck({ slug: "seo", feed: false, siteAudit: true }, src),
+    );
+    expect(outcome.failed[0]?.error).toContain("answered factBatches to its whole-site call");
+  });
+
+  it("says what a capped set of stored findings left out", () => {
+    const filed = fileOnce("plugin.seo", [MISSING], MAX_FINDINGS_PER_CALL);
+    expect(filed.at(-1)?.ruleId).toBe("plugin.seo/limit-reached");
+    expect(filed.at(-1)?.message).toContain(`reported ${MAX_FINDINGS_PER_CALL + 1} findings`);
   });
 });
 

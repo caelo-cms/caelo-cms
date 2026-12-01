@@ -14,7 +14,8 @@
  * Layout (each feature in modules of its own; README.md):
  * - `operations.ts` — every operation by name, the hooks below name them.
  * - `checks/` — the Stage audit: objective rules only, errors block Publish
- *   live (`SEO_AUDIT_RULES`).
+ *   live (`SEO_AUDIT_RULES`); page rules run in the content feed (`feed.ts`),
+ *   rules that span pages in the one whole-site call.
  * - `hints/` — write hints after the AI writes: rules of thumb, never
  *   findings (`SEO_WRITE_HINT_RULES`).
  * - `tools.ts`, `skills.ts`, `config.ts` — the AI's tools, the companion
@@ -23,10 +24,12 @@
 
 import { definePlugin, type PluginContextTier1 } from "@caelo-cms/plugin-sdk";
 import { SEO_CONFIG } from "./config.js";
+import { FEED_MARKS_TABLE, VOCABULARY_ROLE } from "./feed.js";
 import { AUDIT_OPERATION, SEO_OPERATIONS, WRITE_HINTS_OPERATION } from "./operations.js";
 import { AGENT_FILES_OPERATION } from "./rules/agent-files.js";
 import { SEO_OVERVIEW_PANEL } from "./rules/overview.js";
 import { SEO_PREVIEW_TOOLBAR } from "./rules/previews.js";
+import { AUTHOR_REFS_TABLE } from "./schema/data-rules.js";
 import { MAPPINGS_TABLE } from "./schema/mapping.js";
 import { SITEMAP_ENTRIES_OPERATION, STRUCTURED_DATA_OPERATION } from "./schema/operations.js";
 import { SEO_SKILLS } from "./skills.js";
@@ -76,16 +79,28 @@ export default definePlugin<PluginContextTier1>({
       links: "jsonb",
       indexable: "bool",
     },
+    /** #1843 — per article page, the author pages it names (schema/data-rules.ts). */
+    [AUTHOR_REFS_TABLE]: { page_id: "string", author_path: "string" },
+    /** #1843 — what the feed handler remembers between runs (feed.ts). */
+    [FEED_MARKS_TABLE]: { key: "string", value: "string" },
   },
   indexes: {
-    adminSchema: { [MAPPINGS_TABLE]: [["page_type"]], [PAGE_INDEX_TABLE]: [["page_id"]] },
+    adminSchema: {
+      [MAPPINGS_TABLE]: [["page_type"]],
+      // By page (the feed), by path (author pages), by indexable (noindex pages).
+      [PAGE_INDEX_TABLE]: [["page_id"], ["path"], ["indexable"]],
+      [AUTHOR_REFS_TABLE]: [["page_id"], ["author_path"]],
+      [FEED_MARKS_TABLE]: [["key"]],
+    },
   },
   aiReadableTables: [MAPPINGS_TABLE],
   config: SEO_CONFIG,
   structuredDataOperation: STRUCTURED_DATA_OPERATION,
   sitemapEntriesOperation: SITEMAP_ENTRIES_OPERATION,
-  // #1843 — every staged page with its stored index row; the handler
-  // answers the rows that changed, and core stores them in bulk.
+  // #1843 — every staged page with its audit facts and stored rows; the
+  // handler answers the index rows that changed and each page's audit
+  // findings, and core stores them in bulk. The mappings and the
+  // vocabularies come once per run.
   contentFeed: {
     operation: OBSERVE_OPERATION,
     subscriptions: [
@@ -93,12 +108,18 @@ export default definePlugin<PluginContextTier1>({
         name: "pages",
         feed: "stage",
         items: "pages",
-        details: ["output"],
-        ownRows: [{ table: PAGE_INDEX_TABLE, key: "page_id" }],
+        details: ["output", "audit"],
+        ownRows: [
+          { table: PAGE_INDEX_TABLE, key: "page_id" },
+          { table: AUTHOR_REFS_TABLE, key: "page_id" },
+        ],
       },
     ],
+    runInputs: { ownTables: [MAPPINGS_TABLE, FEED_MARKS_TABLE], listRoles: [VOCABULARY_ROLE] },
   },
-  auditFindingsOperation: AUDIT_OPERATION,
+  // #1843 — the checks that span pages (titles shared, robots.txt against
+  // noindex pages, author pages): one call per Stage audit.
+  siteAuditOperation: AUDIT_OPERATION,
   writeHintsOperation: WRITE_HINTS_OPERATION,
   // #1757, #1758 — the SEO texts, alt texts and robots.txt proposals the AI writes too.
   writeHintsKinds: ["module", "values", "media_alt", "page_seo", "robots_rules"],

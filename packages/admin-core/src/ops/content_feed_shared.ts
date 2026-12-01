@@ -141,3 +141,53 @@ export async function planModuleCounts(
   }
   return changes;
 }
+
+/**
+ * #1843 — the active plugins whose full pass runs or is asked for now (the
+ * next Stage's quality check waits for them), from the state rows alone:
+ * for a read surface that has no plugin host (`check_stage_audit`). Every
+ * row is read and filtered here: the table holds a row per subscriber.
+ */
+export async function catchingUpPlugins(tx: TransactionRunner): Promise<
+  {
+    slug: string;
+    reason: z.infer<typeof passReason> | null;
+    done: number;
+    total: number;
+  }[]
+> {
+  const rows = (await tx.execute(sql`
+    SELECT p.slug, p.status, s.digest, s.pass_digest, s.pass_reason, s.pass_done, s.pass_total,
+           s.pass_error, s.pass_requested_at::text AS pass_requested_at
+    FROM plugin_feed_states s JOIN plugins p ON p.id = s.plugin_id
+  `)) as unknown as {
+    slug: string;
+    status: string;
+    digest: string | null;
+    pass_digest: string | null;
+    pass_reason: z.infer<typeof passReason> | null;
+    pass_done: number;
+    pass_total: number;
+    pass_error: string | null;
+    pass_requested_at: string | null;
+  }[];
+  const [store] = (await tx.execute(
+    sql`SELECT page_count FROM stage_page_store WHERE id = true`,
+  )) as unknown as { page_count: number }[];
+  const pages = Number(store?.page_count ?? 0);
+  return rows
+    .filter(
+      (r) =>
+        r.status === "active" &&
+        r.pass_error === null &&
+        (r.pass_digest !== null || r.pass_requested_at !== null || r.digest === null),
+    )
+    .map((r) => ({
+      slug: r.slug,
+      reason: r.pass_reason ?? (r.pass_requested_at !== null ? "request" : "new"),
+      // A pass asked for and not started yet will walk the store as it is.
+      done: r.pass_digest === null ? 0 : Number(r.pass_done),
+      total: r.pass_digest === null ? pages : Number(r.pass_total),
+    }))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}

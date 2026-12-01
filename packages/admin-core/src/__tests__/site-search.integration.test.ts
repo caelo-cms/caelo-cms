@@ -278,13 +278,16 @@ async function stage(): Promise<string> {
   const pass = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
   expect(pass.failed).toEqual({});
   if (pass.waitingForStage) {
-    await build();
+    // #1843 — the plugin was not caught up when this Stage was built: its
+    // index lacks the plugin's entries, so its releases fail and Publish
+    // live would refuse it. The pass then catches up from what it read.
+    await build({ catchingUp: true });
     expect((await runContentFeedPasses({ deadline: Date.now() + 120_000 })).failed).toEqual({});
   }
   return build();
 }
 
-async function build(): Promise<string> {
+async function build(opts: { readonly catchingUp?: boolean } = {}): Promise<string> {
   const staged = await ok<{ runId: string }>("deploy.trigger", {
     targetName: "staging",
     repoRoot: root,
@@ -294,10 +297,17 @@ async function build(): Promise<string> {
              VALUES (${staged.runId}::uuid, ${SYSTEM_ACTOR_ID}::uuid, 'passed', '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`;
   });
   for (let i = 0; i < 1200; i++) {
-    const s = await ok<{ collections: { state: string }[] }>("collections.run_state", {
-      runId: staged.runId,
-    });
+    const s = await ok<{ collections: { state: string; error?: string | null }[] }>(
+      "collections.run_state",
+      {
+        runId: staged.runId,
+      },
+    );
     if (s.collections.length > 0 && s.collections.every((c) => c.state !== "pending")) {
+      if (opts.catchingUp) {
+        expect(s.collections.every((c) => c.state === "failed")).toBe(true);
+        return staged.runId;
+      }
       if (s.collections.some((c) => c.state === "failed")) throw new Error(JSON.stringify(s));
       return staged.runId;
     }

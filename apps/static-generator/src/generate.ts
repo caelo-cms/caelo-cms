@@ -804,6 +804,8 @@ async function buildSite(
         notFoundPageId,
         statusFilter,
         pages: pageRows.map((p) => ({ pageId: p.page_id, path: p.current_path })),
+        // Read on the first page the feed reads, after the seo pass below.
+        sitemapAlternates: (hosts) => seo.sitemapAlternates(hosts),
       })
     : null;
   const outputPathOf = (p: PageRow): string =>

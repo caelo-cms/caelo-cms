@@ -10,7 +10,11 @@
  *                    the page index, redirects, link issues, the site's
  *                    own URLs): the job holds no database credential
  *   plugin-findings  one call of an active plugin's audit operation (the
- *                    plugin host lives only in the admin)
+ *                    plugin host lives only in the admin): the older
+ *                    `auditFindingsOperation`, or a plugin's one
+ *                    whole-site call (`siteAuditOperation`, label `site`)
+ *   feed-findings    a content-feed plugin's stored findings of the staged
+ *                    pages (#1843): no plugin call
  *   result           the audit's outcome, recorded by
  *                    `quality_audits.record_result`
  */
@@ -25,8 +29,18 @@ export type AuditStart =
   | {
       readonly kind: "run";
       readonly run: ClaimedAuditRun;
-      /** Slugs of the active plugins whose audit operation runs in this audit. */
+      /** Slugs of the active plugins whose older `auditFindingsOperation` runs in this audit. */
       readonly pluginContributors: readonly string[];
+      /**
+       * #1843 — the active plugins on the content feed's terms: page
+       * findings read from the feed (`feed`), and the one whole-site call
+       * (`siteAudit`).
+       */
+      readonly feedContributors: readonly {
+        readonly slug: string;
+        readonly feed: boolean;
+        readonly siteAudit: boolean;
+      }[];
     }
   | {
       readonly kind: "stop";
@@ -106,6 +120,9 @@ export const auditPluginCallSchema = z
         // `pages` are the batch's, and the admin adds the audit run the
         // plugin reads the other pages of the build by.
         batchPages: z.literal("own").optional(),
+        // #1843 — a whole-site call (label `site`): how the build serves
+        // page URLs; the admin adds the Stage's run.
+        pageUrlStyle: z.enum(["directory", "no-extension"]).optional(),
       })
       .strict()
       .refine(
@@ -145,4 +162,12 @@ export const auditPluginRecordedSchema = z
     label: auditPluginCallSchema.shape.label,
     digest: z.string().regex(/^[0-9a-f]{64}$/),
   })
+  .strict();
+
+/** #1843 — the label of a plugin's one whole-site call (`siteAuditOperation`). */
+export const SITE_CALL_LABEL = "site";
+
+/** #1843 — what `feed-findings` carries: one content-feed plugin. */
+export const auditFeedFindingsSchema = z
+  .object({ slug: z.string().regex(/^[a-z][a-z0-9-]{0,119}$/) })
   .strict();

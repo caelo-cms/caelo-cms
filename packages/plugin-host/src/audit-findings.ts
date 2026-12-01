@@ -23,7 +23,9 @@ import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
 import {
   manifestFromDefinition,
   type PluginAuditFindingsArgs,
+  type PluginSiteAuditArgs,
   pluginAuditFindings,
+  pluginSiteAuditAnswer,
 } from "@caelo-cms/plugin-sdk";
 import type { z } from "zod";
 import { auditCallsThatFit } from "./audit-fact-wire.js";
@@ -63,9 +65,13 @@ const releaseOf = new WeakMap<LoadedPlugin, string>();
  */
 export function auditFindingsRelease(slug: string): string {
   const lp = loadedPlugins.all().find((p) => p.slug === slug && !isPluginDisabled(p.slug));
-  if (!lp || typeof lp.definition.auditFindingsOperation !== "string") {
+  if (
+    !lp ||
+    (typeof lp.definition.auditFindingsOperation !== "string" &&
+      typeof lp.definition.siteAuditOperation !== "string")
+  ) {
     throw new Error(
-      `audit findings: plugin "${slug}" is not active or declares no auditFindingsOperation`,
+      `audit findings: plugin "${slug}" is not active or declares neither siteAuditOperation nor auditFindingsOperation`,
     );
   }
   let release = releaseOf.get(lp);
@@ -164,4 +170,50 @@ export async function callInParts(
     findings.push(...answer.findings);
   }
   return { findings };
+}
+
+/** A validated answer of a `siteAuditOperation`. */
+export type PluginSiteAuditFindings = z.infer<typeof pluginSiteAuditAnswer>;
+
+/**
+ * #1843 — the one whole-site call of plugin `slug`'s Stage audit
+ * (`siteAuditOperation`), as a render (read-only) invocation on the main
+ * line, its answer validated. Its page checks come from its content feed
+ * answers instead (content-feed/audit.ts). Called through the audit's call
+ * ledger (admin-core `quality/plugin-call-ledger.ts`), so it runs once per
+ * audit however many attempts the audit takes.
+ *
+ * @throws when the plugin declares no siteAuditOperation, the call fails or
+ *   its answer is malformed: its check then fails loudly.
+ */
+export async function pluginSiteAuditCall(
+  slug: string,
+  args: PluginSiteAuditArgs,
+): Promise<PluginSiteAuditFindings> {
+  const lp = loadedPlugins.all().find((p) => p.slug === slug && !isPluginDisabled(p.slug));
+  const operationName = lp?.definition.siteAuditOperation;
+  if (!lp || typeof operationName !== "string") {
+    throw new Error(`site audit: plugin "${slug}" is not active or declares no siteAuditOperation`);
+  }
+  const r = await runPluginOperation({
+    invocation: renderInvocation(MAIN_RENDER),
+    pluginSlug: slug,
+    operationName,
+    args,
+  });
+  if (!r.ok) {
+    throw new Error(
+      `site audit: ${slug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`,
+    );
+  }
+  const parsed = pluginSiteAuditAnswer.safeParse(r.value);
+  if (!parsed.success) {
+    throw new Error(
+      `site audit: plugin "${slug}" returned an invalid answer (a siteAuditOperation answers {findings}, no factBatches): ${parsed.error.issues
+        .slice(0, 5)
+        .map((i) => `${i.path.join(".")}: ${i.message}`)
+        .join("; ")}`,
+    );
+  }
+  return parsed.data;
 }

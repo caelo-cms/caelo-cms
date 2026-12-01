@@ -21,7 +21,11 @@
  *   cannot tell from the page alone.
  * - `author-page-noindex`: an article names an author whose page is
  *   noindex, so the author reference leads search engines to a page they
- *   may not show.
+ *   may not show (the whole-site part: it spans pages).
+ *
+ * #1843 — the page rules run per page in the content feed (the page's
+ * audit facts, its type and noindex from its output facts, the mappings
+ * once per run); the author-page rule once per Stage audit.
  *
  * Only pages search engines take as themselves are judged: indexable (not
  * noindex, which also covers the 404 page) and canonical to themselves,
@@ -43,27 +47,12 @@ import type {
   PluginAuditPageFacts,
   PluginContextTier1,
 } from "@caelo-cms/plugin-sdk";
-import { z } from "@caelo-cms/plugin-sdk";
 import type { SeoAuditRule } from "../checks/index.js";
 import { type SchemaMapping, sourcesOf } from "./mapping.js";
-import { readMappings } from "./operations.js";
 import { SCHEMA_TYPES, type SchemaTypeSpec } from "./types.js";
 
 type Ctx = PluginContextTier1;
 type Node = Record<string, unknown>;
-
-/** Pages one overview / staged-pages call names. */
-const IDS_PER_CALL = 1000;
-
-const head = z
-  .object({ pageId: z.string(), path: z.string(), pageType: z.string(), noindex: z.boolean() })
-  .passthrough();
-const overviewAnswer = z
-  .object({ pages: z.array(head), nextCursor: z.string().nullable() })
-  .strict();
-const stagedAnswer = z
-  .object({ pages: z.array(z.object({ pageId: z.string(), path: z.string() }).passthrough()) })
-  .passthrough();
 
 /**
  * A site path as core's page facts key it (admin-core `pathKey`): decoded,
@@ -237,48 +226,10 @@ function authorIds(article: Node): string[] {
   );
 }
 
+/** What the family reads of a page beside its graph: its type and whether it is noindex. */
 interface PageInfo {
   readonly pageType: string;
   readonly noindex: boolean;
-  readonly path: string;
-}
-
-/** Page type and noindex of `pageIds` as the build renders them. */
-async function infoOf(ctx: Ctx, pageIds: readonly string[]): Promise<Map<string, PageInfo>> {
-  if (!ctx.cms)
-    throw new Error("seo: the cms_admin grant is missing, so page types cannot be read");
-  const out = new Map<string, PageInfo>();
-  for (let at = 0; at < pageIds.length; at += IDS_PER_CALL) {
-    const r = overviewAnswer.parse(
-      await ctx.cms.call("pages_seo.overview", {
-        pageIds: pageIds.slice(at, at + IDS_PER_CALL),
-        withFindings: false,
-      }),
-    );
-    for (const p of r.pages)
-      out.set(p.pageId, { pageType: p.pageType, noindex: p.noindex, path: p.path });
-  }
-  return out;
-}
-
-/** The staged pages at `paths`, by path. */
-async function pagesAt(
-  ctx: Ctx,
-  auditRunId: string | undefined,
-  paths: readonly string[],
-): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  if (paths.length === 0 || auditRunId === undefined || !ctx.cms) return out;
-  for (let at = 0; at < paths.length; at += IDS_PER_CALL) {
-    const r = stagedAnswer.parse(
-      await ctx.cms.call("quality_audits.staged_pages", {
-        auditRunId,
-        paths: paths.slice(at, at + IDS_PER_CALL),
-      }),
-    );
-    for (const p of r.pages) out.set(bare(p.path), p.pageId);
-  }
-  return out;
 }
 
 const MAPPING_FIX = {
@@ -391,53 +342,87 @@ export function pageDataFindings(
   return out;
 }
 
-/** The structured data rule family. */
-export const STRUCTURED_DATA_AUDIT_RULE: SeoAuditRule = {
-  name: "structured-data",
-  facts: async (ctx, { facts, auditRunId }) => {
-    // A site that maps no page type has no graph of the plugin to judge:
-    // its batches read nothing more.
-    const mappings = await readMappings(ctx);
-    if (mappings.size === 0) return [];
-    const info = await infoOf(
-      ctx,
-      facts.map((f) => f.pageId),
-    );
-    const out: PluginAuditFinding[] = [];
-    const authorPaths = new Set<string>();
-    for (const f of facts) {
-      const page = info.get(f.pageId);
-      const mapping = page === undefined ? undefined : mappings.get(page.pageType);
+/** The rule's own table: per article page, the paths of the pages it names as authors. */
+export const AUTHOR_REFS_TABLE = "author_refs";
+
+/**
+ * The author pages a judged article names (`author` `@id`s on the site),
+ * as path keys: what the plugin keeps per page (`AUTHOR_REFS_TABLE`) for
+ * the whole-site rule `author-page-noindex`. Empty for a page the family
+ * does not judge or that is no article.
+ */
+export function authorPathsOf(
+  audit: PluginAuditPageFacts,
+  output: { readonly pageType: string | null; readonly noindex: boolean },
+  mappings: ReadonlyMap<string, SchemaMapping>,
+): string[] {
+  const info: PageInfo = { pageType: output.pageType ?? "", noindex: output.noindex };
+  const mapping = mappings.get(info.pageType);
+  const spec = mapping ? SCHEMA_TYPES[mapping.schemaType] : undefined;
+  if (!mapping || !spec || spec.builder !== "article" || notJudged(audit, info) !== null) return [];
+  const nodes = graphNodes(audit.jsonLd.flatMap((b) => (b.kind === "parsed" ? [b.data] : [])));
+  const main = mainNode(nodes, spec.schemaType, audit.path);
+  const out = new Set<string>();
+  for (const id of main === null ? [] : authorIds(main)) {
+    if (id.startsWith("#")) continue;
+    const path = pathOf(id.split("#")[0] ?? "");
+    if (path !== null) out.add(path);
+  }
+  return [...out].sort();
+}
+
+/** A page of the plugin's page index, as the whole-site part reads it. */
+export interface IndexedPage {
+  readonly pageId: string;
+  readonly path: string;
+  readonly indexable: boolean;
+}
+
+/**
+ * The structured data rule family. `page`: each delivered page's graph
+ * against its type's mapping (the run's mappings). `site`, once per Stage
+ * audit: the author pages articles name that are noindex — a cross-page
+ * rule, read from the plugin's own rows (the authors each article names,
+ * kept by the feed; the page index for the author pages), so an author
+ * page that turns noindex is found without the articles coming again.
+ * The root wires the readers (../rule-sets.ts).
+ */
+export function structuredDataAuditRule(read: {
+  /** Every distinct author path articles name. */
+  readonly authorPaths: (ctx: Ctx) => Promise<readonly string[]>;
+  /** The indexed pages at these path keys. */
+  readonly pagesAt: (ctx: Ctx, paths: readonly string[]) => Promise<readonly IndexedPage[]>;
+}): SeoAuditRule {
+  return {
+    name: "structured-data",
+    page: ({ audit, output }, { mappings }) => {
+      const info: PageInfo = { pageType: output.pageType ?? "", noindex: output.noindex };
+      const mapping = mappings.get(info.pageType);
       const spec = mapping ? SCHEMA_TYPES[mapping.schemaType] : undefined;
-      if (!mapping || !spec || notJudged(f, page) !== null) continue;
-      out.push(...pageDataFindings(f, mapping, spec));
-      if (spec.builder !== "article") continue;
-      const nodes = graphNodes(f.jsonLd.flatMap((b) => (b.kind === "parsed" ? [b.data] : [])));
-      const main = mainNode(nodes, spec.schemaType, f.path);
-      for (const id of main === null ? [] : authorIds(main)) {
-        if (id.startsWith("#")) continue;
-        const path = pathOf(id.split("#")[0] ?? "");
-        if (path === null) continue;
-        authorPaths.add(path);
+      if (!mapping || !spec || notJudged(audit, info) !== null) return [];
+      return pageDataFindings(audit, mapping, spec);
+    },
+    async site(ctx) {
+      const paths = await read.authorPaths(ctx);
+      if (paths.length === 0) return [];
+      const out: PluginAuditFinding[] = [];
+      for (const page of await read.pagesAt(ctx, paths)) {
+        if (page.indexable) continue;
+        out.push({
+          rule: "author-page-noindex",
+          severity: "error",
+          pageId: page.pageId,
+          message: `Author page left out of search: ${bare(page.path)} is noindex, and articles name it as their author, so the author reference leads search engines to a page they may not show.`,
+          fix: {
+            tool: "set_page_seo_many",
+            hint: "Let the author page be indexed (noindex off), or name another author.",
+          },
+        });
       }
-    }
-    // Authors' pages: noindex ones are named on the author page, once.
-    const byPath = await pagesAt(ctx, auditRunId, [...authorPaths]);
-    const authorInfo = await infoOf(ctx, [...byPath.values()]);
-    for (const [path, pageId] of byPath) {
-      if (!authorInfo.get(pageId)?.noindex) continue;
-      // The same text from every batch, so the audit files it once.
-      out.push({
-        rule: "author-page-noindex",
-        severity: "error",
-        pageId,
-        message: `Author page left out of search: ${path} is noindex, and articles name it as their author, so the author reference leads search engines to a page they may not show.`,
-        fix: {
-          tool: "set_page_seo_many",
-          hint: "Let the author page be indexed (noindex off), or name another author.",
-        },
-      });
-    }
-    return out;
-  },
-};
+      return out;
+    },
+  };
+}
+
+/** The path key of a site path (exported for the readers that match author paths). */
+export const authorPathKey = bare;

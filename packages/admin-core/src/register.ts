@@ -543,6 +543,7 @@ import {
 } from "./ops/provisioning_outputs.js";
 import { revokeAcceptancesOp } from "./ops/quality/admin.js";
 import { classifyStageOp } from "./ops/quality/classify_stage.js";
+import { setAuditFeedWaitOp } from "./ops/quality/feed-wait.js";
 import {
   ackChatNotificationOp,
   chatStatusOp,
@@ -1024,6 +1025,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(finishPluginCallOp);
   registry.register(recordedPluginCallOp);
   registry.register(sweepUnstartedAuditsOp);
+  registry.register(setAuditFeedWaitOp);
   registry.register(recordAuditResultOp);
   registry.register(listAuditsOp);
   registry.register(getAuditOp);

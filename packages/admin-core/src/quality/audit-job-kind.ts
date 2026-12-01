@@ -16,7 +16,10 @@
 import {
   auditFindingContributors,
   auditFindingsRelease,
+  feedAuditContributors,
+  feedFindingsForAudit,
   pluginAuditFindingsCall,
+  pluginSiteAuditCall,
 } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { z } from "zod";
@@ -33,10 +36,12 @@ import {
 import {
   type AuditSourceRequest,
   type AuditStart,
+  auditFeedFindingsSchema,
   auditPluginCallSchema,
   auditPluginRecordedSchema,
   auditSourceRequestSchema,
   pageIndexToWire,
+  SITE_CALL_LABEL,
 } from "./audit-job-wire.js";
 import type { ClaimedAuditRun } from "./audit-run.js";
 import {
@@ -44,7 +49,9 @@ import {
   recordedLinkCheckFromOps,
   referenceSourcesOf,
 } from "./checks/links-sources.js";
+import { MAX_FINDINGS_PER_CALL } from "./checks/runner.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
+import { holdForFeed } from "./feed-hold.js";
 import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
@@ -101,7 +108,6 @@ async function readSource(
   }
 }
 
-/** The quality audit's kind of reporting job. */
 /** The deploy run an audit run audits, remembered per audit (a plugin check calls many times). */
 const auditedRuns = new Map<string, string>();
 async function auditedDeployRun(deps: AdminJobDeps, auditRunId: string): Promise<string> {
@@ -178,6 +184,7 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             // Read per audit: activating or archiving a plugin changes what
             // the next Stage's audit runs without a restart (CLAUDE.md §2).
             pluginContributors: auditFindingContributors(),
+            feedContributors: feedAuditContributors(),
           };
           return { value };
         }
@@ -195,6 +202,39 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
     "plugin-findings": {
       input: auditPluginCallSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditPluginCallSchema>) {
+        // #1843 — a plugin's one whole-site call (`siteAuditOperation`).
+        if (input.label === SITE_CALL_LABEL) {
+          if (!feedAuditContributors().some((c) => c.slug === input.slug && c.siteAudit)) {
+            throw new ActionRefusal(
+              `plugin "${input.slug}" no longer declares a whole-site audit call (it was deactivated or replaced while the audit ran)`,
+            );
+          }
+          const value = await pluginCallOnce(
+            deps,
+            {
+              auditRunId: subjectId,
+              slug: input.slug,
+              label: input.label,
+              release: auditFindingsRelease(input.slug),
+              args: input.args,
+            },
+            async () => {
+              try {
+                const runId = await auditedDeployRun(deps, subjectId);
+                return await pluginSiteAuditCall(input.slug, {
+                  pages: input.args.pages,
+                  runId,
+                  pageUrlStyle: input.args.pageUrlStyle ?? "directory",
+                });
+              } catch (e) {
+                // The plugin's own failure or a malformed answer: asking
+                // again changes nothing, so its check fails with it.
+                throw new ActionRefusal(e instanceof Error ? e.message : String(e));
+              }
+            },
+          );
+          return { value };
+        }
         if (!auditFindingContributors().includes(input.slug)) {
           throw new ActionRefusal(
             `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
@@ -235,12 +275,23 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         return { value };
       },
     },
+    // #1843 — a content-feed plugin's page findings: read, never called.
+    "feed-findings": {
+      input: auditFeedFindingsSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFeedFindingsSchema>) {
+        const runId = await auditedDeployRun(deps, subjectId);
+        return { value: await feedFindingsForAudit(input.slug, runId, MAX_FINDINGS_PER_CALL) };
+      },
+    },
     // #1839 — a later attempt asks for a call's recorded answer before it
     // sends the call with its arguments (a batch's facts, in upload parts).
     "plugin-findings-recorded": {
       input: auditPluginRecordedSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditPluginRecordedSchema>) {
-        if (!auditFindingContributors().includes(input.slug)) {
+        if (
+          !auditFindingContributors().includes(input.slug) &&
+          !feedAuditContributors().some((c) => c.slug === input.slug && c.siteAudit)
+        ) {
           throw new ActionRefusal(
             `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
           );
@@ -300,6 +351,10 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
     const r = await op<{ auditRunIds: string[] }>(deps, "quality_audits.sweep_unstarted", {
       limit,
     });
+    // #1843 — an audit waits while a content-feed plugin re-checks every
+    // page; its progress is recorded for the editor, and the audit starts on
+    // the first tick after the last pass ends.
+    if ((await holdForFeed(deps, r.auditRunIds)).length > 0) return [];
     return r.auditRunIds;
   },
 

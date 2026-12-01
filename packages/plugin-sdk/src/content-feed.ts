@@ -7,16 +7,20 @@
  * A plugin declares one handler operation and its subscriptions. Core
  * walks the items of each chunk once, with a few bulk reads that cover
  * every subscription of every plugin, and calls each plugin with its part.
- * The handler answers with own rows to write and collection entries, which
- * core stores in bulk, and may name in `needs` what it lacks: core fetches
- * that for the whole chunk and calls once more. A feed handler reads no
- * core content itself (`ctx.cms` refuses it with the next step).
+ * The handler answers with own rows to write, collection entries and its
+ * audit findings for the pages it was given, which core stores in bulk, and
+ * may name in `needs` what it lacks: core fetches that for the whole chunk
+ * and calls once more. A feed handler reads no core content itself
+ * (`ctx.cms` refuses it with the next step).
  *
  * Needs the `page_output` grant. In a feed call the plugin may write only
  * its collections and its private storage, never a public table.
  */
 
 import { z } from "zod";
+import { pluginAuditFinding } from "./audit-finding.js";
+// A type-only import: index.ts re-exports this file, and the audit facts live there.
+import type { PluginAuditPageFacts } from "./index.js";
 import type { PageOutputFacts, PlacementChange } from "./page-output.js";
 
 /**
@@ -33,9 +37,11 @@ export type ContentFeedItems = (typeof CONTENT_FEED_ITEMS)[number];
 /**
  * What a page item carries. `output`: its {@link PageOutputFacts}.
  * `settings`: the plugin's own settings for the page, its modules and its
- * content instances (`entityConfig`).
+ * content instances (`entityConfig`). `audit`: the facts the Stage audit
+ * reads from the page's HTML ({@link PluginAuditPageFacts}: head signals,
+ * headings, images, JSON-LD, social meta, alternates, links, texts).
  */
-export const PAGE_FEED_DETAILS = ["output", "settings"] as const;
+export const PAGE_FEED_DETAILS = ["output", "settings", "audit"] as const;
 export type PageFeedDetail = (typeof PAGE_FEED_DETAILS)[number];
 
 /** Pages per feed call. */
@@ -48,6 +54,14 @@ export const FEED_NEEDS_PAGES_MAX = 200;
 export const FEED_NEEDS_KEYS_MAX = 1000;
 /** What a run's inputs (`args.run`) may take, serialized: they travel with every call. */
 export const FEED_RUN_INPUT_BYTES = 256 * 1024;
+/**
+ * Findings one page may carry in one plugin's answers. Past it the call
+ * fails: group repeats into one finding (one per rule and page), as the
+ * report would show them.
+ */
+export const FEED_FINDINGS_PER_PAGE = 50;
+/** Findings one answer may carry. */
+export const FEED_FINDINGS_PER_ANSWER = 10_000;
 
 const ident = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 
@@ -100,6 +114,16 @@ export const contentFeedManifest = z
     runInputs: z
       .object({
         lists: z.array(z.string().min(1).max(200)).max(16).optional(),
+        /**
+         * List roles (`vocabulary`, …): every list of the role, with its
+         * entries. For site data the plugin judges each page by (which
+         * terms have a topic page). Needs the cms_admin grant for
+         * `lists.list`.
+         */
+        listRoles: z
+          .array(z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/))
+          .max(4)
+          .optional(),
         ownTables: z.array(ident).max(8).optional(),
       })
       .strict()
@@ -160,12 +184,16 @@ export interface ContentFeedPage {
   readonly output?: PageOutputFacts;
   /** With `details: ["settings"]`. */
   readonly settings?: ContentFeedSettings;
+  /** With `details: ["audit"]`. */
+  readonly audit?: PluginAuditPageFacts;
   /** Per `ownRows` table, the plugin's rows whose key column holds this page's id. */
   readonly ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
 }
 
 /** One entry of a list a run input names, with its children. */
 export interface ContentFeedListEntry {
+  /** The entry's id (the id a page's `terms` name); null for an entry saved without one. */
+  readonly id: string | null;
   readonly node: string;
   readonly values: Readonly<Record<string, unknown>>;
   readonly children: readonly ContentFeedListEntry[];
@@ -177,10 +205,18 @@ export interface ContentFeedList {
   readonly items: readonly ContentFeedListEntry[];
 }
 
+/** A list of a role a run input names, with its slug and name. */
+export interface ContentFeedRoleList extends ContentFeedList {
+  readonly slug: string;
+  readonly name: string;
+}
+
 /** What a run reads once and hands to every call (`runInputs`). */
 export interface ContentFeedRunInputs {
   /** Per configuration path: the list its value names, or null when it names none. */
   readonly lists: Readonly<Record<string, ContentFeedList | null>>;
+  /** Per list role named in `runInputs.listRoles`: every list of it. */
+  readonly listsByRole: Readonly<Record<string, readonly ContentFeedRoleList[]>>;
   /** Per table: every row of it. */
   readonly ownTables: Readonly<Record<string, readonly ContentFeedRow[]>>;
 }
@@ -245,8 +281,21 @@ const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
  *   row) and keys whose rows to delete.
  * - `collections`: per collection, documents to upsert and delete,
  *   replacements by field, and the search profile.
+ * - `findings`: the plugin's Stage-audit findings for the pages of this
+ *   call (and, on the `more` call, the pages of the call that asked). Core
+ *   stores them per page: they replace what the page had, and a page
+ *   delivered without a finding has none. A page that does not come again
+ *   keeps its findings; a page the Stage no longer builds loses them. Each
+ *   names the page it is about (`pageId`, one of the call's pages); at most
+ *   {@link FEED_FINDINGS_PER_PAGE} per page. The Stage audit files them
+ *   under `plugin.<slug>/<rule>` without calling the plugin.
  * - `needs`: what the handler lacks. Core fetches it for the whole chunk
  *   and calls once more with `more`; once per chunk.
+ * - `requestFullPass` (the final call of a Stage only): every page again,
+ *   in the background, because what the plugin judges every page by
+ *   changed in a way core cannot see (a run input such as the
+ *   vocabularies). The Stage's audit waits for it. Ignored in a full pass,
+ *   which delivers every page anyway.
  */
 export const contentFeedAnswer = z
   .object({
@@ -295,6 +344,11 @@ export const contentFeedAnswer = z
           .strict(),
       )
       .optional(),
+    findings: z
+      .array(pluginAuditFinding.required({ pageId: true }))
+      .max(FEED_FINDINGS_PER_ANSWER)
+      .optional(),
+    requestFullPass: z.literal(true).optional(),
     needs: z
       .object({
         pages: z.array(z.string().uuid()).optional(),

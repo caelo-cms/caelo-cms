@@ -222,6 +222,7 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.auditFindingsOperation
       ? { auditFindingsOperation: manifest.auditFindingsOperation }
       : {}),
+    ...(manifest.siteAuditOperation ? { siteAuditOperation: manifest.siteAuditOperation } : {}),
     // #1155 — reviewed manifest data, carried like the panels.
     ...(manifest.bakedData ? { bakedData: manifest.bakedData } : {}),
     ...(manifest.writeHintsOperation ? { writeHintsOperation: manifest.writeHintsOperation } : {}),

@@ -46,7 +46,13 @@
  * HTML for this pass; the sitemap is written from the records at the end.
  */
 
-import { type BuildPluginServices, composeHeadBlock } from "@caelo-cms/plugin-host";
+import {
+  type BuildPluginServices,
+  composeHeadBlock,
+  resolveLink,
+  type SiteHosts,
+  type SitemapAlternates,
+} from "@caelo-cms/plugin-host";
 import { SITEMAP_KIND_FILES } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
@@ -168,6 +174,13 @@ export interface SeoPass {
   writeSitemap(write: (relPath: string, content: string) => Promise<void>): Promise<boolean>;
   /** The public URL this build gave a page: what its canonical carries. */
   publicUrl(pageId: string): string;
+  /**
+   * #1843 — the `<xhtml:link>` alternates sitemap.xml gives each page, keyed
+   * by the path key of its `<loc>` as the audit's sitemap parse keys them
+   * (`parseSitemapAlternates`), or "no-sitemap" when the build ships none:
+   * the content feed's audit facts read them before the sitemap is written.
+   */
+  sitemapAlternates(hosts: SiteHosts): SitemapAlternates;
   /**
    * #1763 — the pages of the build's indexing state: indexable (the sitemap's
    * pages) and canonical to themselves, in build order, with the URL, title
@@ -792,6 +805,32 @@ export async function prepareSeoPass(args: {
       // Gated with sitemap.xml: robots.txt lists them next to it.
       if (!settings.sitemapEnabled || settings.siteBaseUrl.length === 0) return [];
       return extraSitemaps.write(write);
+    },
+
+    sitemapAlternates(hosts) {
+      const sitemapEnabled =
+        seoBundles.length > 0 && settings.sitemapEnabled && settings.siteBaseUrl.length > 0;
+      if (!sitemapEnabled) return "no-sitemap";
+      const out = new Map<string, { hreflang: string; href: string; path: string | null }[]>();
+      for (const b of seoBundles.filter(isIndexable)) {
+        const loc = publicUrlOf(b);
+        const at = resolveLink(loc, loc, hosts);
+        if (at.kind !== "same-site") continue;
+        out.set(
+          at.key,
+          [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
+            .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
+            .map((a) => {
+              const r = resolveLink(a.href, a.href, hosts);
+              return {
+                hreflang: a.hreflang,
+                href: a.href,
+                path: r.kind === "same-site" ? r.key : null,
+              };
+            }),
+        );
+      }
+      return out;
     },
 
     async writeSitemap(write) {

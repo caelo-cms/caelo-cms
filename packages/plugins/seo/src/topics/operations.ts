@@ -8,7 +8,8 @@
  */
 
 import {
-  type ContentFeedArgs,
+  type ContentFeedListEntry,
+  type ContentFeedRoleList,
   type PluginContextTier1,
   type PluginToolSpec,
   z,
@@ -21,7 +22,7 @@ import {
   termCounts,
   termUse,
 } from "./analysis.js";
-import { allIndexedPages, feedPageIndex } from "./page-index.js";
+import { allIndexedPages } from "./page-index.js";
 
 type Ctx = PluginContextTier1;
 
@@ -64,6 +65,40 @@ function flatten(items: readonly ListItemRead[], out: RawTerm[] = []): RawTerm[]
     out.push({ itemId: item.id, name, href });
     flatten(item.children ?? [], out);
   }
+  return out;
+}
+
+/** A term's topic page as the vocabularies name it: a page id or a path (#1843). */
+export interface TermTopic {
+  readonly name: string;
+  readonly pageId: string | null;
+  readonly path: string | null;
+}
+
+/**
+ * #1843 — the terms with a topic page, keyed `<vocabulary slug>/<term id>`,
+ * from the vocabularies the content feed hands every call (`run.listsByRole
+ * .vocabulary`): a page reference names the page by id (the page's own
+ * output links name their targets so), a path link by its path.
+ */
+export function topicsOfVocabularies(
+  lists: readonly ContentFeedRoleList[],
+): Map<string, TermTopic> {
+  const out = new Map<string, TermTopic>();
+  const walk = (slug: string, entries: readonly ContentFeedListEntry[]) => {
+    for (const e of entries) {
+      const name = typeof e.values.name === "string" ? e.values.name : "";
+      const landing = e.values.landing_page as { href?: unknown } | undefined;
+      const href = typeof landing?.href === "string" ? landing.href : "";
+      const m = PAGE_REF_RE.exec(href);
+      if (e.id !== null && m)
+        out.set(`${slug}/${e.id}`, { name, pageId: (m[1] as string).toLowerCase(), path: null });
+      else if (e.id !== null && href.startsWith("/"))
+        out.set(`${slug}/${e.id}`, { name, pageId: null, path: href });
+      walk(slug, e.children);
+    }
+  };
+  for (const l of lists) walk(l.slug, l.items);
   return out;
 }
 
@@ -128,11 +163,6 @@ async function threshold(ctx: Ctx): Promise<number> {
   const v = (await ctx.config?.get())?.topic_page_threshold;
   if (typeof v !== "number") throw new Error("seo: its setting topic_page_threshold is missing");
   return v;
-}
-
-/** The content-feed handler (core's `contentFeed`): its answer, which core stores. */
-export function observePages(_ctx: Ctx, raw: unknown) {
-  return feedPageIndex(raw as ContentFeedArgs);
 }
 
 const termsInput = z.object({ vocabulary: z.string().min(1).max(64).optional() }).strict();

@@ -20,6 +20,12 @@
  * batches (`factBatches`); this check extracts them from the staged HTML
  * (./page-facts.ts) only for the pages asked for, and reads the staged
  * `sitemap.xml` once. Findings from several calls are filed once each.
+ *
+ * #1843 — a plugin on the content feed is checked without page calls
+ * ({@link createFeedAuditCheck}): its page findings are the ones its feed
+ * handler answered, stored per page, and its checks across pages are ONE
+ * call per audit (`siteAuditOperation`, label `site`). The older
+ * `auditFindingsOperation` path above stays for the plugins not moved yet.
  */
 
 import type {
@@ -27,6 +33,7 @@ import type {
   PluginAuditFindingsArgs,
   PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
+import { SITE_CALL_LABEL } from "../audit-job-wire.js";
 import type { SiteCheck, StagedPage } from "./check.js";
 import type { Finding } from "./findings.js";
 import { siteHostsOf } from "./links-analysis.js";
@@ -226,6 +233,118 @@ export async function collectPluginFindings(
  */
 const PLUGIN_CHECK_TIMEOUT_MS = MAX_CHECK_CALL_TIMEOUT_MS;
 
+/**
+ * #1843 — the one whole-site call of a plugin (`siteAuditOperation`):
+ * one budgeted call labelled `site` with every staged page. An answer
+ * naming `factBatches` or `batchPages` is refused (that is the older
+ * contract's): page checks come from the content feed.
+ */
+export async function collectSiteFindings(
+  call: PluginAuditCall,
+  slug: string,
+  pages: readonly { readonly pageId: string; readonly path: string }[],
+  pageUrlStyle: "directory" | "no-extension",
+  options: PluginAuditCallOptions = {},
+): Promise<PluginAuditFinding[]> {
+  const callTimeoutMs = options.callTimeoutMs ?? PLUGIN_AUDIT_CALL_TIMEOUT_MS;
+  const waiting = new AbortController();
+  try {
+    const answer = await withTimeout(
+      call(
+        // The page list and the URL style; the admin adds the Stage's run.
+        {
+          pages: pages.map((p) => ({ pageId: p.pageId, path: p.path })),
+          pageUrlStyle,
+        } as unknown as PluginAuditFindingsArgs,
+        SITE_CALL_LABEL,
+        waiting.signal,
+      ),
+      callTimeoutMs,
+      `plugin "${slug}" (${SITE_CALL_LABEL})`,
+    );
+    if (answer.factBatches || answer.batchPages) {
+      throw new Error(
+        `audit findings: plugin "${slug}" answered ${answer.factBatches ? "factBatches" : "batchPages"} to its whole-site call — its page checks belong in its content feed answers (findings)`,
+      );
+    }
+    return [...answer.findings];
+  } finally {
+    waiting.abort();
+  }
+}
+
+/** What `feed-findings` answers about one plugin (plugin-host `feedFindingsForAudit`). */
+export type FeedFindingsAnswer =
+  | {
+      readonly state: "ready";
+      readonly findings: readonly (PluginAuditFinding & { readonly pageId: string })[];
+      readonly total: number;
+    }
+  | { readonly state: "missing"; readonly message: string };
+
+/** A plugin on the content feed's terms (`AuditStart.feedContributors`). */
+export interface FeedAuditContributor {
+  readonly slug: string;
+  readonly feed: boolean;
+  readonly siteAudit: boolean;
+}
+
+/** Where a feed plugin's check reads its findings (the admin, through reports; fakes in tests). */
+export interface FeedAuditSource {
+  readonly contributors: readonly FeedAuditContributor[];
+  /** The plugin's stored findings of the staged pages (no plugin call). */
+  storedFindings(slug: string): Promise<FeedFindingsAnswer>;
+  /** One call of the plugin's whole-site audit (label `site`). */
+  readonly call: (slug: string) => PluginAuditCall;
+  /** How the staged build serves page URLs. */
+  readonly pageUrlStyle: "directory" | "no-extension";
+}
+
+/**
+ * #1843 — the check of a plugin on the content feed: its stored page
+ * findings (when it subscribes to the staged pages) and its one whole-site
+ * call (when it declares one), filed as `plugin.<slug>/<rule>`. Stored
+ * findings it does not have yet fail the check loudly with the reason
+ * (plugin-host `feedFindingsForAudit`): a partial set never reads as clean.
+ */
+export function createFeedAuditCheck(
+  contributor: FeedAuditContributor,
+  source: FeedAuditSource,
+): SiteCheck {
+  const { slug } = contributor;
+  const id = pluginCheckId(slug);
+  return {
+    id,
+    title: `Plugin ${slug}`,
+    scope: "site",
+    timeoutMs: PLUGIN_CHECK_TIMEOUT_MS,
+    async run({ pages }) {
+      const staged = new Set(pages.map((p) => p.pageId));
+      const found: PluginAuditFinding[] = [];
+      let more = 0;
+      if (contributor.feed) {
+        const stored = await source.storedFindings(slug);
+        if (stored.state !== "ready") throw new Error(stored.message);
+        // A stored finding of a page this build does not show is the
+        // feed's old data, not the plugin's fault: it is left out.
+        for (const f of stored.findings) if (staged.has(f.pageId)) found.push(f);
+        more = Math.max(0, stored.total - stored.findings.length);
+      }
+      if (contributor.siteAudit) {
+        found.push(
+          ...(await collectSiteFindings(
+            source.call(slug),
+            slug,
+            pages.map((p) => ({ pageId: p.pageId, path: p.path })),
+            source.pageUrlStyle,
+          )),
+        );
+      }
+      return fileOnce(id, found, more);
+    },
+  };
+}
+
 /** The check id of plugin `slug`'s contributions. */
 export function pluginCheckId(slug: string): string {
   return `plugin.${slug}`;
@@ -288,7 +407,12 @@ const SEVERITY_ORDER: Readonly<Record<Finding["severity"], number>> = {
  * note, so a large site's report says what it left out instead of the
  * whole check failing.
  */
-export function fileOnce(id: string, found: readonly PluginAuditFinding[]): Finding[] {
+export function fileOnce(
+  id: string,
+  found: readonly PluginAuditFinding[],
+  /** Findings the source left out already (stored findings past the cap, #1843). */
+  more = 0,
+): Finding[] {
   const seen = new Set<string>();
   const out: Finding[] = [];
   for (const f of found) {
@@ -303,14 +427,14 @@ export function fileOnce(id: string, found: readonly PluginAuditFinding[]): Find
       ...(f.fix ? { fix: f.fix } : {}),
     });
   }
-  if (out.length <= MAX_FINDINGS_PER_CALL) return out;
+  if (out.length + more <= MAX_FINDINGS_PER_CALL) return out;
   const kept = [...out]
     .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
     .slice(0, MAX_FINDINGS_PER_CALL - 1);
   kept.push({
     ruleId: `${id}/limit-reached`,
     severity: "info",
-    message: `Findings limit reached: the plugin reported ${out.length} findings, the report shows the ${MAX_FINDINGS_PER_CALL - 1} most severe. Fix those and Stage again to see the rest.`,
+    message: `Findings limit reached: the plugin reported ${out.length + more} findings, the report shows the ${MAX_FINDINGS_PER_CALL - 1} most severe. Fix those and Stage again to see the rest.`,
   });
   return kept;
 }
@@ -322,9 +446,11 @@ export function fileOnce(id: string, found: readonly PluginAuditFinding[]): Find
 export function withPluginAuditChecks(
   base: CheckRegistry,
   source: PluginAuditSource,
+  feed: FeedAuditSource | null = null,
 ): CheckRegistry {
   const slugs = source.contributors();
-  if (slugs.length === 0) return base;
+  const feedContributors = feed?.contributors ?? [];
+  if (slugs.length === 0 && feedContributors.length === 0) return base;
   const out = new CheckRegistry();
   for (const entry of base.list()) {
     if (entry.kind === "lighthouse") out.registerLighthouse(entry.run);
@@ -332,6 +458,12 @@ export function withPluginAuditChecks(
   }
   for (const slug of slugs) {
     out.register(createPluginAuditCheck(slug, source), { kind: "plugin", slug });
+  }
+  for (const c of feedContributors) {
+    out.register(createFeedAuditCheck(c, feed as FeedAuditSource), {
+      kind: "plugin",
+      slug: c.slug,
+    });
   }
   return out;
 }

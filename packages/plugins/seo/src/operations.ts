@@ -7,7 +7,8 @@
  */
 
 import type { PluginContextTier1, PluginOperation } from "@caelo-cms/plugin-sdk";
-import { seoAudit } from "./checks/index.js";
+import { seoSiteAudit } from "./checks/index.js";
+import { seoFeed } from "./feed.js";
 import { seoWriteHints } from "./hints/index.js";
 import { AUDIT_RULES, WRITE_HINT_RULES } from "./rule-sets.js";
 import { AGENT_FILES_OPERATION, agentFiles } from "./rules/agent-files.js";
@@ -34,11 +35,10 @@ import {
   listTopicTerms,
   mergeTerms,
   OBSERVE_OPERATION,
-  observePages,
   suggestInternalLinks,
 } from "./topics/operations.js";
 
-/** The operation core calls at every Stage audit (`auditFindingsOperation`). */
+/** The operation core calls once per Stage audit (`siteAuditOperation`, #1843). */
 export const AUDIT_OPERATION = "audit";
 
 /** The operation core calls after the AI wrote (`writeHintsOperation`). */
@@ -46,7 +46,7 @@ export const WRITE_HINTS_OPERATION = "write_hints";
 
 /** Every operation, by name. */
 export const SEO_OPERATIONS: Readonly<Record<string, PluginOperation<PluginContextTier1>>> = {
-  [AUDIT_OPERATION]: (ctx, args) => seoAudit(ctx, args, AUDIT_RULES),
+  [AUDIT_OPERATION]: (ctx, args) => seoSiteAudit(ctx, args, AUDIT_RULES),
   [WRITE_HINTS_OPERATION]: (ctx, args) => seoWriteHints(ctx, args, WRITE_HINT_RULES),
   [PLAN_CRAWLER_POLICY_OPERATION]: (ctx, args) => planCrawlerPolicyOperation(ctx, args),
   [AGENT_FILES_OPERATION]: (ctx) => agentFiles(ctx),
@@ -59,7 +59,7 @@ export const SEO_OPERATIONS: Readonly<Record<string, PluginOperation<PluginConte
   get_schema_mapping: (ctx, args) => getSchemaMapping(ctx, args),
   set_schema_mappings_many: (ctx, args) => setSchemaMappings(ctx, args),
   // #1759 — topic pages and internal links.
-  [OBSERVE_OPERATION]: async (ctx, args) => observePages(ctx, args),
+  [OBSERVE_OPERATION]: (ctx, args) => seoFeed(ctx, args),
   list_topic_terms: (ctx, args) => listTopicTerms(ctx, args),
   merge_terms: (ctx, args) => mergeTerms(ctx, args),
   suggest_internal_links: (ctx, args) => suggestInternalLinks(ctx, args),

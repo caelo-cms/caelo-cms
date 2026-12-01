@@ -160,3 +160,47 @@ export async function allIndexedPages(ctx: Ctx): Promise<PageIndexRow[]> {
     afterId = (page[page.length - 1] as PageIndexRow).id;
   }
 }
+
+/**
+ * #1843 — the indexed pages search engines are kept from (noindex or the
+ * 404 page): the whole-site part of the `pages` audit family reads them
+ * once per Stage audit (robots.txt against noindex pages).
+ */
+export async function noindexPages(ctx: Ctx): Promise<{ pageId: string; path: string }[]> {
+  const rows = await adminQueryOf(ctx).readByKeys<typeof PAGE_INDEX_TABLE, PageIndexRow>(
+    PAGE_INDEX_TABLE,
+    "indexable",
+    [false],
+  );
+  return rows
+    .map((r) => ({ pageId: r.page_id, path: r.path }))
+    .sort((a, b) => (a.path < b.path ? -1 : 1));
+}
+
+/** A path with and without its trailing slash: the index keeps the page's path as it is. */
+function spellings(path: string): string[] {
+  return path === "/" ? [path] : [path.replace(/\/+$/, ""), `${path.replace(/\/+$/, "")}/`];
+}
+
+/**
+ * #1843 — the indexed pages at these paths (path keys, without trailing
+ * slash): the whole-site part of the structured-data family reads the
+ * author pages articles name.
+ */
+export async function indexedPagesAt(
+  ctx: Ctx,
+  paths: readonly string[],
+): Promise<{ pageId: string; path: string; indexable: boolean }[]> {
+  const q = adminQueryOf(ctx);
+  const values = [...new Set(paths.flatMap(spellings))];
+  const out: { pageId: string; path: string; indexable: boolean }[] = [];
+  for (let at = 0; at < values.length; at += STORE_CHUNK) {
+    const rows = await q.readByKeys<typeof PAGE_INDEX_TABLE, PageIndexRow>(
+      PAGE_INDEX_TABLE,
+      "path",
+      values.slice(at, at + STORE_CHUNK),
+    );
+    out.push(...rows.map((r) => ({ pageId: r.page_id, path: r.path, indexable: r.indexable })));
+  }
+  return out;
+}

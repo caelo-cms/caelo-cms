@@ -38,6 +38,7 @@ import { buildRobotsTxtWithSitemap } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
+import { emptyAuditFacts } from "./fixtures/audit-facts.js";
 import { TEST_MEDIA_DIGEST } from "./fixtures/media-digest.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { wipeSeoPluginRows } from "./fixtures/seo-plugin-rows.js";
@@ -148,8 +149,10 @@ async function stagePages(pages: readonly PageOutputFacts[]): Promise<void> {
     await tx`DELETE FROM stage_page_facts`;
     for (const p of pages) {
       const hash = createHash("sha256").update(JSON.stringify(p)).digest("hex");
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts)
-               VALUES (${p.pageId}::uuid, ${hash}, ${hash}, ${JSON.stringify(p)}::text::jsonb)`;
+      const audit = emptyAuditFacts(p.pageId, p.path);
+      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
+               VALUES (${p.pageId}::uuid, ${hash}, ${hash}, ${JSON.stringify(p)}::text::jsonb,
+                       ${hash}, ${JSON.stringify(audit)}::text::jsonb)`;
     }
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${pages.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
