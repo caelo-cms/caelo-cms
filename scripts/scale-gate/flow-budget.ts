@@ -15,9 +15,10 @@
  *    the large size than at the small one, beyond the noise; or a flow
  *    that rebuilds pages (`growth: "pages"`) adds more statements or
  *    buffers per added page than its budget allows;
- * 3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is flat now,
- *    or a flow is well below its budget: the list and the budgets only
- *    shrink, so a win is recorded and cannot be lost again unnoticed.
+ * 3. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is flat now
+ *    or adds more per page than recorded, or a flow is well below its
+ *    budget: the list and the budgets only shrink, so a win is recorded
+ *    and cannot be lost again unnoticed.
  *
  *   bun scripts/scale-gate/flow-budget.ts --small flows-362.json \
  *     --large flows-3620.json [--budgets scripts/scale-gate/flow-budgets.json] [--record]
@@ -45,7 +46,11 @@ export interface FlowBudget {
    * rebuilds pages and may grow with them, by at most `perPage`.
    */
   readonly growth: "flat" | "pages";
-  /** Only with `growth: "pages"`: statements and buffers one more page may add. */
+  /**
+   * Statements and buffers one more page may add: required with `growth:
+   * "pages"`, and recorded for a `notFlat` flow, so what it still follows
+   * the site by cannot grow either.
+   */
   readonly perPage?: { readonly statements: number; readonly buffers: number };
   /**
    * How far statements may be off between two runs of the same code
@@ -54,8 +59,8 @@ export interface FlowBudget {
   readonly noise: number;
   /**
    * The flow follows the site today although it must not: the issue that
-   * fixes it. The growth bar is not applied; the check fails once the flow
-   * is flat, so the entry is removed.
+   * fixes it. It is held to `perPage` instead of to "flat"; the check
+   * fails once the flow is flat, so the entry is removed.
    */
   readonly notFlat?: string;
 }
@@ -141,12 +146,7 @@ export function checkFlowBudgets(
       );
     }
     // 2. Growth with the site.
-    if (budget.growth === "pages") {
-      const per = budget.perPage;
-      if (!per) {
-        failures.push(`${name}: growth "pages" needs perPage in its budget`);
-        continue;
-      }
+    const holdPerPage = (per: NonNullable<FlowBudget["perPage"]>) => {
       const statementsPerPage = (l.statements - s.statements) / added;
       const buffersPerPage = (l.buffers - s.buffers) / added;
       if (over(statementsPerPage, per.statements, budget.noise)) {
@@ -159,17 +159,28 @@ export function checkFlowBudgets(
           `${name}: ${buffersPerPage.toFixed(1)} buffers per added page, budget ${per.buffers}`,
         );
       }
+    };
+    if (budget.growth === "pages") {
+      if (!budget.perPage) {
+        failures.push(`${name}: growth "pages" needs perPage in its budget`);
+        continue;
+      }
+      holdPerPage(budget.perPage);
       continue;
     }
     const grows =
       over(l.statements, s.statements, budget.noise) ||
       over(l.buffers, s.buffers, bufferNoise, slack);
     if (budget.notFlat) {
-      // 3. The list only shrinks.
+      // 3. The list only shrinks, and what is on it does not grow.
       if (!grows) {
         failures.push(
           `${name}: costs the same at ${pagesLarge} pages now: remove its notFlat entry (${budget.notFlat})`,
         );
+      } else if (!budget.perPage) {
+        failures.push(`${name}: a notFlat flow needs perPage in its budget (--record)`);
+      } else {
+        holdPerPage(budget.perPage);
       }
     } else if (grows) {
       failures.push(
@@ -182,7 +193,8 @@ export function checkFlowBudgets(
 
 /**
  * The budgets a pair of profiles record: each flow's numbers at the small
- * size, and for a `pages` flow its growth per added page, rounded up. What
+ * size, and for a `pages` or `notFlat` flow its growth per added page,
+ * rounded up. What
  * a flow may grow with (`growth`), its noise and its `notFlat` reason are
  * decisions, kept from `previous`; a flow new to the file starts flat with
  * 5 % noise.
@@ -199,7 +211,7 @@ export function recordFlowBudgets(
     const was = previous?.flows[name];
     const growth = was?.growth ?? "flat";
     const perPage =
-      growth === "pages" && l
+      (growth === "pages" || was?.notFlat) && l
         ? {
             statements:
               Math.ceil(((l.statements - s.statements) / (pages[1] - pages[0])) * 100) / 100,
