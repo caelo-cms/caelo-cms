@@ -25,6 +25,8 @@ interface PoolOptions {
   readonly idleTimeout?: number /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */;
   readonly onclose?: (cause: Error | null) => void;
   readonly tls?: DatabaseTlsOptions;
+  /** Run-time parameters Bun sends in the connection's startup message ({@link CONNECTION_SETTINGS}). */
+  readonly connection?: Readonly<Record<string, string | number>>;
 }
 const SQL = (globalThis as { Bun?: { SQL: new (url: string, options?: PoolOptions) => SQLType } })
   .Bun?.SQL as unknown as new (
