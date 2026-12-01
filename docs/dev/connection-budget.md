@@ -62,8 +62,9 @@ The last two rows need explaining.
 
 - **Prepared statements.** Bun.SQL prepares every parameterised statement by name and keeps up to 1,024 per connection (measured: the 1,025th distinct statement is no longer prepared). The integration suite's first 40 files alone ran 1,237 distinct statements as `admin_role`, so a connection that lives long enough fills the cache. Preparing 977 of the 1,024 most-run ones cost 20.7 MB (21.5 kB each), and the 251 generic plans Postgres kept after six runs another 7.9 MB.
 - **The production average.** Cloud SQL's swap and backend counts on 2026-12-01 (17–26 backends with 170–200 MB of swap when idle, 44 backends with 776 MB at the peak) put a pooled `cms_admin` connection at about 30–33 MB. That is an estimate: the lighter connections are taken at the numbers above, and the server itself at 130–250 MB.
+- **Under load.** After ten minutes of the load run below ("What the default install's pools carry"), each of the admin's four pooled connections held 37.5–39.7 MB of memory contexts, and 40–50 MB as the kernel counts a process's own memory. That is above `adminPool`, after ten minutes of two kinds of calls.
 
-`adminPool` is the schema's share at its largest, not the 59 MB a connection reaches once it has also run every statement. Production agrees with it: a pooled connection there holds part of the schema's share and part of the statement cache, about 32 MB together. With the ceiling instead, the default db-f1-micro could not hold the smallest install (one admin instance with the minimum pool of 4 next to one gateway instance would need 368 MB of the 332 MB it has for connections), so the default tier would have to change. What stands against that risk on a db-f1-micro: the pool of 4 can exceed its budget by 4 × (59 − 32) = 108 MB, and the headroom is 154 MB.
+`adminPool` is the schema's share at its largest, not the 59 MB a connection reaches once it has also run every statement. A pooled connection holds part of the schema's share and part of the statement cache: about 32 MB together by production's average, 38–40 MB in the load run. With the ceiling instead, the default db-f1-micro could not hold the smallest install (one admin instance with the minimum pool of 4 next to one gateway instance would need 368 MB of the 332 MB it has for connections), so the default tier would have to change. What stands against that risk on a db-f1-micro: the pool of 4 can exceed its budget by 4 × (59 − 32) = 108 MB, and the headroom is 154 MB. In the load run the database's own memory peaked at 215–236 MB of its 614, it never reached its limit and never swapped.
 
 `packages/admin-core/src/__tests__/backend-memory.integration.test.ts` repeats the schema's rows on every run, for both shapes, and fails when one outgrows its constant. A migration or a shipped plugin that adds tables or triggers moves these numbers; the test says which constant to raise, and the pool-budget tests then show what the smallest tier still holds.
 
@@ -205,6 +206,7 @@ Three consequences:
 - **Every instance that does anything holds its whole pools**, however little it does. Without the pool env an admin instance held 10 `cms_admin` and up to 10 `cms_public` connections, a staging pool of 2 and a LISTEN connection, and an install from before #1254 could start five such instances. That is how 32 `cms_admin` backends came to be open at once. "Every pool full" is the normal state, not the worst case, which is why the budget counts every pool at its cap and why the number of instances matters as much as the pool size.
 - **All connections of a pool age alike.** Each one gets every n-th transaction, so over an instance's life each sees every table, trigger and statement. That is the route to the 59 MB above.
 - **The idle time does not shrink a pool while its instance works.** Any trickle of transactions touches every connection again, the scheduler's tick included.
+- **A roll overlaps two revisions.** A service's maximum instances are per revision, so while an update rolls the admin, the old revision's instance lives on until its open requests end (a chat stream, a build's carrier), next to the new one's. For that time the admin holds two instances' pools. On a db-f1-micro the second one's connections hold 154 MB (the pool's 128, its `cms_public` pools' 24, its LISTEN 2), which is what the headroom is; the 43 connections the budget leaves unassigned there cover its 11.
 
 ### Why the idle time stays at 300 seconds
 
@@ -223,7 +225,29 @@ A shorter idle time would not lower the memory an instance holds while it works 
 Two follow-ups remain open, both about the statement cache, and both a decision for the maintainer:
 
 - **A connection lifetime.** Bun.SQL's `maxLifetime` replaces a connection between two uses (a 4 s transaction survived a 2 s lifetime; the next statement ran on a new connection), which would keep long-lived pools from filling their statement caches. How much it saves depends on how fast a production connection grows, which only production can say.
-- **Prepared statements off.** `new SQL({ prepare: false })` exists in Bun 1.4.4 and does what it says: after 1,100 distinct statements run six times each, the connection held 1,024 prepared statements and 40 MB for them with the default, and none and 0 MB with it off. That makes the schema's share (30 MB) the hard bound of a pooled connection instead of about 59 MB. The price is a parse and a plan for every statement: 0.09–0.10 ms instead of 0.04–0.05 ms for a statement the connection had seen before, on an idle loopback server; more on a database that is short of CPU.
+- **Prepared statements off.** `new SQL({ prepare: false })` exists in Bun 1.4.4 and does what it says: after 1,100 distinct statements run six times each, the connection held 1,024 prepared statements and 40 MB for them with the default, and none and 0 MB with it off. That makes the schema's share (30 MB) the hard bound of a pooled connection instead of about 59 MB. The price is a parse and a plan for every statement: 0.09–0.10 ms instead of 0.04–0.05 ms for a statement the connection had seen before, on an idle loopback server. On a database with a fifth of a core the price is the larger part: in the load run below a pooled connection held 17–18 MB instead of 38–40, and an MCP call took 5.2–5.6 s at the median instead of 0.9–1.4 s, with half as many Stages finished and the database at its CPU share in 95 % of the samples instead of 50–69 %.
+
+## What the default install's pools carry
+
+One admin instance with pools of 4 and 4 is the whole write capacity of a default install, so #1772 measured it under the load that stalled production: the scale gate's harness (`scripts/scale-gate`) on GitHub Actions, a site of 362 pages in two languages with six plugins active, 15 MCP agents reading and writing in parallel, one editor, and Stages one after the other for ten minutes. The database was a container with 614 MB, a fifth of a core and 100 connections, the admin one process with 1 vCPU. The same code ran in each shape; only the pool env differed.
+
+| | Pools 4 / 4 (5 runs) | No pool env, 10 / 10 (2 runs) | 50 / 50 in one process, the connections five old instances could open (1 run) |
+|---|---|---|---|
+| pool-acquire errors | 0 | 0 | 0 |
+| deep health probes (every 5 s) that were not 200 | 0 of 608 | 0 of 244 | 0 of 122 |
+| MCP calls that ran | 1,110–1,210 | 828–980 | 480, 12 timed out |
+| MCP call, p50 / p95 | 0.9–1.4 s / 4.8–7.3 s | 2.5–3.9 s / 7.3–11.0 s | 11.0 s / 24.2 s |
+| editor preview, p50 | 1.7–2.3 s | 4.6–5.0 s | 15.0 s |
+| Stages finished | 31–40, all that were asked | 10–16, all | 0 of 7 |
+| a Stage after the first, median | 13.1–13.6 s | 24.7–36.7 s | none |
+| Postgres backends, peak | 15 | 27 | 97 |
+| times the database hit its memory limit / swap | 0 / 0 | 126–278 / 0 | 8,027 / 566 MB |
+
+The small pools carried more work than the large ones, because the database's fifth of a core, not the pool, is what the load waits for: with 10 connections per pool it sat at its CPU share in 89–98 % of the samples, with 4 in 50–72 %. The third column is production's failure reproduced: two more attempts at 50 / 50 did not get past boot (`remaining connection slots are reserved`).
+
+Two things this run changed. The MCP gate refused 101–162 calls per run on a pool of 4 for the length of the queue alone, with the queue's head waiting under 0.3 s every time; with the limit of "When the pool is full anyway" below it refused 1 and 2, and the 95th percentile of an MCP write fell from 5.4–6.2 s to 2.0–2.2 s. The editor's slowest preview of thirteen rose from 3.3–3.7 s to 4.8 s with it, its median did not move. And the longest holder of a pooled connection during a Stage is the build's own plugin answers (`static-generator.plugin-call`, 5.6 to 6.2 s at the longest on that database): one of the four connections, by design (#1254).
+
+What the run is not: the site is synthetic, the Stage path writes local files and its audit runs no Lighthouse, and the 50 / 50 shape has one process's CPU, not five. No number here is from production.
 
 ## Why the pool is not just raised
 
