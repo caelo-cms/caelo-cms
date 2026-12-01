@@ -265,7 +265,9 @@ Three sub-patterns for how secrets travel:
   AI proposes config WITHOUT the secret. The Owner UI's approve
   form takes a password input; the form action calls
   `execute_proposal({proposalId, secret})`. The secret never lands
-  in the proposal payload.
+  in the proposal payload. The in-chat Approve sends no secret, so
+  `email_config.execute_proposal` refuses a proposal that needs one
+  with the approve form's address and leaves the row pending (#1836).
 - **No secret**: most domains. Plain propose → execute path.
 
 The propose handler's pre-flight should reject payloads that

@@ -92,6 +92,7 @@
         "@caelo-cms/admin-core": "workspace:*",
         "@caelo-cms/plugin-comments": "workspace:*",
         "@caelo-cms/plugin-consent-manager": "workspace:*",
+        "@caelo-cms/plugin-forms": "workspace:*",
         "@caelo-cms/plugin-ratings": "workspace:*",
         "@caelo-cms/plugin-sandbox": "workspace:*",
         "@caelo-cms/plugin-sdk": "workspace:*",
@@ -172,12 +173,12 @@
         "google-auth-library": "^11.3.4",
         "htmlparser2": "^12.0.0",
         "lighthouse": "13.5.0",
+        "nodemailer": "10.6.2",
         "oxc-parser": "0.160.0",
         "sharp": "^0.35",
         "zod": "4.6.7",
       },
       "devDependencies": {
-        "@caelo-cms/api-gateway": "workspace:*",
         "@caelo-cms/plugin-auth": "workspace:*",
         "@caelo-cms/plugin-comments": "workspace:*",
         "@caelo-cms/plugin-forms": "workspace:*",
@@ -1932,6 +1933,8 @@
     "node-gyp": ["node-gyp@12.3.0", "", { "dependencies": { "env-paths": "^2.2.0", "exponential-backoff": "^3.1.1", "graceful-fs": "^4.2.6", "nopt": "^9.0.0", "proc-log": "^6.0.0", "semver": "^7.3.5", "tar": "^7.5.4", "tinyglobby": "^0.2.12", "undici": "^6.25.0", "which": "^6.0.0" }, "bin": { "node-gyp": "bin/node-gyp.js" } }, "sha512-QNcUWM+HgJplcPzBvFBZ9VXacyGZ4+VTOb80PwWR+TlVzoHbRKULNEzpRsnaoxG3Wzr7Qh7BYxGDU3CbKib2Yg=="],
 
     "node-source-walk": ["node-source-walk@7.0.2", "", { "dependencies": { "@babel/parser": "^7.29.0" } }, "sha512-71kFFjYaSshDTA8/a2HiTYPLdASWjLJxUyJxGE+ffxU+KhxSBtM9kiLUX+R2yooFdSFKMFpi4n3PFtDy6qXv8A=="],
+
+    "nodemailer": ["nodemailer@10.6.2", "", {}, "sha512-YZFYjE+wUnu1/lCmB/maoHrU2S1WEsHX+1+91CBX4YCEuvr+Gh/ZJ0GWlaaUJ0iMfzKwYEBXfOK4YO5QLEbRMw=="],
 
     "nopt": ["nopt@7.2.1", "", { "dependencies": { "abbrev": "^2.0.0" }, "bin": { "nopt": "bin/nopt.js" } }, "sha512-taM24ViiimT/XntxbPyJQzCG+p4EKOpgD3mxFwW38mGjVUrfERQOeY4EDHjdnptttfHuHQXFx+lTP08Q+mLa/w=="],
 

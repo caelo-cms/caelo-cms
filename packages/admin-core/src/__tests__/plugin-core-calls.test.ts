@@ -87,6 +87,12 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
       notBackground: "undo_data_import's remove operation removes one import's comments",
     },
   },
+  forms: {
+    "modules.list": {
+      notBackground:
+        "save_forms (an AI tool, the modules it names) and audit_findings (the Stage audit, every module: readScope site by design, #1829)",
+    },
+  },
   "international-site": {
     "content_instances.get": { measured: ["content_instances.get"] },
     "content_instances.list": { pending: LIST_RESOLVE_1270 },

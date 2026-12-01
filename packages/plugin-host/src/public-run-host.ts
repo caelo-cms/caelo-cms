@@ -120,6 +120,8 @@ interface FormField {
   readonly label: string;
   readonly type?: string;
   readonly required?: boolean;
+  /** The values a `select` / `radio` field accepts; nothing else is (#1829). */
+  readonly options?: readonly string[];
 }
 
 /** A stored field definition; a broken one is the Owner's defect, a loud failure. */
@@ -133,7 +135,10 @@ function formFieldsOf(raw: unknown): FormField[] {
         f !== null &&
         typeof f === "object" &&
         typeof (f as FormField).name === "string" &&
-        typeof (f as FormField).label === "string",
+        typeof (f as FormField).label === "string" &&
+        ((f as FormField).options === undefined ||
+          (Array.isArray((f as FormField).options) &&
+            ((f as FormField).options as unknown[]).every((o) => typeof o === "string"))),
     );
   if (!ok) {
     throw new Error(
@@ -141,6 +146,38 @@ function formFieldsOf(raw: unknown): FormField[] {
     );
   }
   return fields as FormField[];
+}
+
+/**
+ * One submitted value against its field: required, then what the field's
+ * type accepts — an address for `email`, a number for `number`, true or
+ * false for `checkbox`, one of the offered `options` for a choice (#1829:
+ * a select is no free-text field a script can fill with anything).
+ */
+function checkFormValue(f: FormField, v: unknown): void {
+  const empty = v === undefined || v === null || String(v).trim() === "";
+  if (f.required && (empty || v === false)) {
+    throw new PublicOperationError(`"${f.label}" is required`);
+  }
+  if (empty) return;
+  if (f.type === "email" && !isEmailAddress(String(v))) {
+    throw new PublicOperationError(`"${f.label}" must be an email address`);
+  }
+  // A number as JSON, or the numeric text a browser field submits; never a
+  // boolean, which Number() would read as 1 or 0.
+  const numeric =
+    (typeof v === "number" && Number.isFinite(v)) ||
+    (typeof v === "string" && Number.isFinite(Number(v)));
+  if (f.type === "number" && !numeric) {
+    throw new PublicOperationError(`"${f.label}" must be a number`);
+  }
+  if (f.type === "checkbox" && typeof v !== "boolean") {
+    throw new PublicOperationError(`"${f.label}" must be true or false`);
+  }
+  // Choices are strings in the markup; a number or boolean is none of them.
+  if (f.options && (typeof v !== "string" || !f.options.includes(v))) {
+    throw new PublicOperationError(`"${f.label}" must be one of the offered choices`);
+  }
 }
 
 async function runCheck(check: PublicCheck, args: unknown, ctx: PluginContextTier1): Promise<void> {
@@ -177,14 +214,7 @@ async function runCheck(check: PublicCheck, args: unknown, ctx: PluginContextTie
       const byName = new Map(fields.map((f) => [f.name, f]));
       for (const name of Object.keys(data))
         if (!byName.has(name)) throw new PublicOperationError(`this form has no field "${name}"`);
-      for (const f of fields) {
-        const v = data[f.name];
-        const empty = v === undefined || v === null || String(v).trim() === "";
-        if (f.required && (empty || v === false))
-          throw new PublicOperationError(`"${f.label}" is required`);
-        if (!empty && f.type === "email" && !isEmailAddress(String(v)))
-          throw new PublicOperationError(`"${f.label}" must be an email address`);
-      }
+      for (const f of fields) checkFormValue(f, data[f.name]);
       return;
     }
   }

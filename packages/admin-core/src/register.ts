@@ -563,6 +563,12 @@ import {
   proposePublishAnywayOp,
   rejectQualityProposalOp,
 } from "./ops/quality/pending.js";
+import {
+  claimPluginCallOp,
+  finishPluginCallOp,
+  recordedPluginCallOp,
+  renewPluginCallOp,
+} from "./ops/quality/plugin-calls.js";
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
@@ -1012,6 +1018,11 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(auditReferenceCheckOp);
   // #1721 — the pages a plugin's Stage-audit batch names, by the audit run.
   registry.register(stagedPagesOp);
+  // #1839 — each plugin call of a running audit at most once at a time.
+  registry.register(claimPluginCallOp);
+  registry.register(renewPluginCallOp);
+  registry.register(finishPluginCallOp);
+  registry.register(recordedPluginCallOp);
   registry.register(sweepUnstartedAuditsOp);
   registry.register(recordAuditResultOp);
   registry.register(listAuditsOp);

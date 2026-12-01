@@ -39,6 +39,8 @@ const ALLOWED: Record<string, string> = {
     "a running chat turn's lease heartbeat, cleared when the turn ends",
   "packages/admin-core/src/deploy/deploy-run-lock.ts":
     "a deploy run's lease renewal while the run works",
+  "packages/admin-core/src/quality/plugin-call-ledger.ts":
+    "a Stage audit's plugin call renews its claim while it runs (#1839), cleared when the call ends",
   "packages/admin-core/src/deploy/redirect-sync.ts":
     "the redirect sync's lease renewal while it pushes to the provider",
   "packages/admin-core/src/ops/security/mcp_power.ts":

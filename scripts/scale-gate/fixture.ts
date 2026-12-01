@@ -177,7 +177,7 @@ async function main(): Promise<void> {
     await op(SYS, "email_config.set", {
       transport: "smtp",
       fromAddress: "news@scale-gate.example",
-      config: { host: "127.0.0.1", port: 2525 },
+      config: { host: "127.0.0.1", port: 2525, secure: false },
     });
     const report = await bootstrap({
       infra: { adapter, registry },
@@ -199,22 +199,23 @@ async function main(): Promise<void> {
       },
     });
     if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    // #1829 — a form is a module; save_forms registers the fields it sends.
+    const formModule = await op<{ moduleId: string }>(SYS, "modules.create", {
+      slug: "sg-contact-form",
+      displayName: "Contact form",
+      html:
+        '<form data-caelo-form="sg-contact" data-page-id="{{page.id}}" hidden>' +
+        '<input type="email" name="email" required><textarea name="message" required></textarea>' +
+        '<button type="submit"></button><p data-form-status><span data-form-sent hidden></span>' +
+        "<span data-form-error hidden></span></p></form>",
+    });
     const form = await runPluginOperation({
       invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
       pluginSlug: "forms",
-      operationName: "create_form",
-      args: {
-        slug: "sg-contact",
-        displayName: "Contact",
-        schemaJson: {
-          fields: [
-            { name: "email", label: "Your email", type: "email", required: true },
-            { name: "message", label: "Message", type: "textarea", required: true },
-          ],
-        },
-      },
+      operationName: "save_forms",
+      args: { moduleIds: [formModule.moduleId] },
     });
-    if (!form.ok) throw new Error(`create_form: ${form.error.message}`);
+    if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
     step(`plugins (${report.loaded.map((p) => p.slug).join(", ")}) + locales + form`);
 
     // --- Structure: categories, a news page type, modules, a mega menu.

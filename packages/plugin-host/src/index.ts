@@ -36,6 +36,7 @@ export {
 export { failureProvedUnbilled } from "./ai-unbilled.js";
 export {
   auditFindingContributors,
+  auditFindingsRelease,
   type PluginAuditFindings,
   pluginAuditFindingsCall,
 } from "./audit-findings.js";

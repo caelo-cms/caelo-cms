@@ -4,10 +4,10 @@
  * P12 review pass — email transport singleton.
  *
  * The plugin host's `ctx.email.send` is dispatched to whatever transport
- * this row names. v1 supports `none` (no-op stub), `smtp`, `resend`.
- * `ses` is a placeholder for P15. Owner-only writes; reads open to
- * everyone (the system needs to read it at boot to construct the
- * transport).
+ * this row names: `none`, `smtp` or `resend`. `ses` is in the table's
+ * CHECK but not implemented, so every write refuses it (#1836). Owner-only
+ * writes; reads open to everyone (the system needs to read it at boot to
+ * construct the transport).
  */
 
 import { defineOperation } from "@caelo-cms/query-api";
@@ -16,7 +16,12 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../audit.js";
 import { resendSenderDomain, SenderDomainError, senderDomainOf } from "../email/sender-domain.js";
-import { buildEmailTransport, emailDeliveryProblem } from "../email/transport.js";
+import { checkSmtpConfig } from "../email/smtp-config.js";
+import {
+  buildEmailTransport,
+  emailDeliveryProblem,
+  SES_NOT_IMPLEMENTED,
+} from "../email/transport.js";
 
 const transportEnum = z.enum(["none", "smtp", "resend", "ses"]);
 
@@ -122,12 +127,23 @@ export const setEmailConfigOp = defineOperation({
     .strict(),
   output: z.object({}),
   handler: async (ctx, input, tx) => {
+    const refuse = (message: string) =>
+      err({ kind: "HandlerError" as const, operation: "email_config.set", message });
+    if (input.transport === "ses") return refuse(SES_NOT_IMPLEMENTED);
     if (input.transport !== "none" && input.fromAddress.trim() === "") {
-      return err({
-        kind: "HandlerError",
-        operation: "email_config.set",
-        message: "fromAddress is required for non-`none` transports",
-      });
+      return refuse("fromAddress is required for non-`none` transports");
+    }
+    // #1836 — a transport is saved only with settings it can send with, so
+    // a broken one fails here and not on the first mail.
+    if (input.transport === "smtp") {
+      const smtp = checkSmtpConfig(input.config, "stored");
+      if (!smtp.ok) return refuse(`the SMTP settings cannot be used: ${smtp.problem}`);
+    }
+    if (input.transport === "resend") {
+      const cfg = input.config as { apiKey?: unknown };
+      if (typeof cfg.apiKey !== "string" || cfg.apiKey.length < 8) {
+        return refuse("resend transport requires { apiKey: string }");
+      }
     }
     if (
       emailDeliveryProblem({
@@ -138,7 +154,7 @@ export const setEmailConfigOp = defineOperation({
     ) {
       // #1337 / #1334 — a plugin that `requires: ["email"]` cannot be
       // activated without a working transport; switching to one that cannot
-      // deliver (none, or the unimplemented smtp/ses) under a running one
+      // deliver (`none`; the checks above refuse every other) under a running one
       // would leave its confirmation and reset mails queued forever
       // (password accounts that can never be verified). §2: refuse and name
       // the step instead of degrading silently.
@@ -155,26 +171,6 @@ export const setEmailConfigOp = defineOperation({
           kind: "HandlerError",
           operation: "email_config.set",
           message: `the mail transport cannot be switched to one that does not deliver while ${slugs} ${needing.length === 1 ? "sends" : "send"} mail (sign-up confirmations, password resets): deactivate ${needing.length === 1 ? "it" : "them"} at Settings → Plugins first, or keep a transport configured`,
-        });
-      }
-    }
-    if (input.transport === "smtp") {
-      const cfg = input.config as { host?: unknown; port?: unknown };
-      if (typeof cfg.host !== "string" || typeof cfg.port !== "number") {
-        return err({
-          kind: "HandlerError",
-          operation: "email_config.set",
-          message: "smtp transport requires { host: string, port: number, ... }",
-        });
-      }
-    }
-    if (input.transport === "resend") {
-      const cfg = input.config as { apiKey?: unknown };
-      if (typeof cfg.apiKey !== "string" || cfg.apiKey.length < 8) {
-        return err({
-          kind: "HandlerError",
-          operation: "email_config.set",
-          message: "resend transport requires { apiKey: string }",
         });
       }
     }
@@ -273,7 +269,7 @@ export const sendTestEmailOp = defineOperation({
       err({ kind: "HandlerError" as const, operation: "email_config.send_test", message });
     if (!row || row.transport === "none") {
       return fail(
-        "email transport is `none` — sends are no-ops. Configure a transport first (propose_set_email_config, transport 'resend'), then test again.",
+        "email transport is `none` — sends are no-ops. Configure a transport first (propose_set_email_config, transport 'smtp' or 'resend'), then test again.",
       );
     }
     if (ctx.actorKind === "ai" && emailDomain(input.to) !== emailDomain(row.from_address)) {
@@ -288,7 +284,7 @@ export const sendTestEmailOp = defineOperation({
       config: row.config_json,
     });
     if (!transport) {
-      return fail(`transport \`${row.transport}\` is not implemented yet — use \`resend\`.`);
+      return fail(`transport \`${row.transport}\` sends nothing — configure 'smtp' or 'resend'.`);
     }
     let messageId: string;
     try {
@@ -371,7 +367,7 @@ export const senderDomainOp = defineOperation({
       err({ kind: "HandlerError" as const, operation: "email_config.sender_domain", message });
     if (!row || row.transport !== "resend") {
       return fail(
-        `the sending domain's DNS records are read from the provider, and only the Resend transport is implemented (the current one is \`${row?.transport ?? "none"}\`): set up Resend first (propose_set_email_config)`,
+        `the sending domain's DNS records are read from Resend's API, so this check needs the Resend transport (the current one is \`${row?.transport ?? "none"}\`). With SMTP, the mail provider's own panel lists the SPF and DKIM records to create.`,
       );
     }
     const apiKey = (row.config_json as { apiKey?: unknown }).apiKey;

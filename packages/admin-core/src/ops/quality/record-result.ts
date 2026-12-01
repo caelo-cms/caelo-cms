@@ -47,6 +47,7 @@ import {
   type QualityProblem,
 } from "../../quality/ratchet.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { deletePluginCallsOf } from "./plugin-calls.js";
 import {
   applyAcceptanceTightening,
   loadCheckAcceptances,
@@ -396,6 +397,8 @@ export const recordAuditResultOp = defineOperation({
              problem_count = ${settled.problemCount}
        WHERE id = ${input.auditRunId}::uuid
     `);
+    // #1839 — the audit's plugin calls served its attempts; it has ended.
+    await deletePluginCallsOf(tx, [input.auditRunId]);
     await recordAudit(tx, {
       actorId: ctx.actorId,
       requestId: ctx.requestId,
