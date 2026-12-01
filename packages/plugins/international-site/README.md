@@ -299,14 +299,22 @@ Stage audit on the feed"):
   alone and stored per page; a page whose group did not change keeps its
   findings, and a group is judged again whenever one of its pages changes.
   The handler reads nothing: the languages, the glossary, the neutral
-  terms and the settings come with the run.
+  terms and the settings come with the run. The glossary has an allowance
+  of its own there (16 MB; the 256 KB a run's inputs share hold about
+  1,360 terms), and a page's words are looked up in an index of the
+  terms, so a glossary of 20,000 terms costs a page no more than one of
+  twenty.
 - **Once per audit, for the whole site** (`site_audit`). It reads every
-  variant row, the site's shared content and the handler's notes per page
-  (`page_audit`: a page's links into another language, hreflang alternates
-  outside its group, findings about shared markup) once, whatever the
-  number of pages, and answers the site rules, the list findings, the
-  language-link rules and `hreflang-target-broken` for an alternate
-  outside the group.
+  variant row, the site's shared content and the handler's notes of the
+  pages that have any (`page_audit`: a page's links into another language
+  or to an address no page answers yet, hreflang alternates outside its
+  group, findings about shared markup) once, whatever the number of
+  pages, and answers the site rules, the list findings, the language-link
+  rules and `hreflang-target-broken` for an alternate outside the group.
+  Every staged page's row also keeps the language the page was judged in:
+  a page that comes with another language (it became another page's
+  version and kept its address) asks for every page again, because links
+  on other pages were judged by the language it had.
 
 A module is shared content on a page when it sits in a layout, when the
 page shows content that more than one published page shows, or when it
