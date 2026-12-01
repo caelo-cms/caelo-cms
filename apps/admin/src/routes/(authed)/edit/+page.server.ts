@@ -420,16 +420,18 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
           skills: { slug: string; displayName: string; activatedAt: string | null }[];
         }
       ).skills;
-      const slugs = new Set(
+      const pluginOf = new Map(
         loadedPlugins
           .all()
-          .flatMap((plugin) => (plugin.definition.skills ?? []).map((skill) => skill.slug)),
+          .flatMap((plugin) =>
+            (plugin.definition.skills ?? []).map((skill) => [skill.slug, plugin.slug] as const),
+          ),
       );
-      // Only a plugin's new workflows are offered, and only until a chat
-      // used them (plugin-workflows.ts).
+      // Only a new plugin's workflows are offered, and only until a chat
+      // used the plugin (plugin-workflows.ts).
       try {
         pluginSuggestions = await timing.time("suggestions-used", () =>
-          offeredPluginWorkflows(skills, slugs, new Date(), async (asked, since) => {
+          offeredPluginWorkflows(skills, pluginOf, new Date(), async (asked, since) => {
             const r = await execute(registry, adapter, locals.ctx, "skills.loaded_in_chats", {
               slugs: asked,
               since,

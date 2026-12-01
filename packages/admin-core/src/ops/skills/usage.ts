@@ -2,7 +2,8 @@
 
 /**
  * Which skills a chat has already used. Live Edit offers a newly activated
- * plugin's workflows as chips in a new chat until one is used; this op
+ * plugin's workflows as chips in a new chat until a chat used any of its
+ * skills (apps/admin `lib/server/plugin-workflows.ts`); this op
  * answers "used" from what every chat already records — an assistant turn's
  * `tool_calls` holding a `load_skill` call that names the skill — instead
  * of a counter of its own that every load would have to write.
@@ -24,7 +25,8 @@ const MAX_SLUGS = 50;
  * `since`: only the turns that loaded a skill since then are looked at, on
  * the partial index `chat_messages_skill_loads_idx` (migration 0990), whose
  * predicate the WHERE repeats as a literal so the planner can use it.
- * Loads through the Power-MCP are not chat turns and are not counted.
+ * Loads through the Power-MCP are not chat turns and are not counted: an
+ * external agent's work does not show the operator the plugin.
  */
 export const skillsLoadedInChatsOp = defineOperation({
   name: "skills.loaded_in_chats",

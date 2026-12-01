@@ -8,12 +8,16 @@ import type { ChatSuggestion } from "#lib/components/chat/types.js";
  * A chip is a way to discover what a plugin the Owner just switched on can
  * do, not a permanent menu: once every plugin brought its skills, a page
  * chat opened on eight chips that had nothing to do with the page. So a
- * workflow is offered only while it is new — its skill went active within
- * {@link NEW_WORKFLOW_DAYS} — and no chat has used it yet, at most
- * {@link MAX_WORKFLOW_CHIPS} of them, newest first. "Used" means a chat
- * loaded the skill (`skills.loaded_in_chats`): the AI loads it whenever it
- * works on what the skill covers, whether the operator clicked the chip or
- * asked in their own words.
+ * plugin offers its workflows only while they are new — the skill went
+ * active within {@link NEW_WORKFLOW_DAYS} — and no chat has used the plugin
+ * yet, at most {@link MAX_WORKFLOW_CHIPS} chips in all, newest first.
+ *
+ * "Used" is per plugin: once a chat loaded any skill of a plugin
+ * (`skills.loaded_in_chats`), the operator has found it and none of its
+ * workflows is offered any more. The AI loads a skill whenever it works on
+ * what the skill covers, whether the operator clicked the chip or asked in
+ * their own words. A load through the Power-MCP is not a chat turn and does
+ * not count: an external agent's work does not show the operator the plugin.
  */
 
 /** How long after its plugin went active a workflow is offered in a new chat. */
@@ -39,52 +43,60 @@ interface VisibleSkill {
 }
 
 /**
+ * Which plugin each skill belongs to, for the plugins that run here (skill
+ * slug → plugin slug). A standalone skill is not in it: it is not a plugin
+ * workflow and is never offered.
+ */
+export type SkillPlugins = ReadonlyMap<string, string>;
+
+const isActive = <S extends VisibleSkill>(skill: S): skill is S & { activatedAt: string } =>
+  typeof skill.activatedAt === "string";
+
+const newestFirst = (a: { activatedAt: string }, b: { activatedAt: string }) =>
+  Date.parse(b.activatedAt) - Date.parse(a.activatedAt);
+
+/**
  * The plugin workflows new enough to offer: skills of a plugin that runs
  * here and went active within {@link NEW_WORKFLOW_DAYS} before `now`,
- * newest first. Whether a chat used them is the next question, asked only
- * for these ({@link offeredPluginWorkflows}).
- *
- * @param pluginSkillSlugs - the skills of the plugins that run here; a
- *   standalone skill is not a plugin workflow and is never offered.
+ * newest first. Whether a chat used their plugin is the next question,
+ * asked only for these plugins ({@link offeredPluginWorkflows}).
  */
 export function newPluginWorkflows<S extends VisibleSkill>(
   skills: readonly S[],
-  pluginSkillSlugs: ReadonlySet<string>,
+  pluginOf: SkillPlugins,
   now: Date,
 ): (S & { activatedAt: string })[] {
   const oldest = now.getTime() - NEW_WORKFLOW_DAYS * DAY_MS;
-  const fresh = skills.filter(
-    (skill): skill is S & { activatedAt: string } =>
-      pluginSkillSlugs.has(skill.slug) &&
-      typeof skill.activatedAt === "string" &&
-      Date.parse(skill.activatedAt) >= oldest,
-  );
-  // Stable: the skills one activation brought share the stamp and keep the
-  // order they were listed in.
-  return fresh.sort((a, b) => Date.parse(b.activatedAt) - Date.parse(a.activatedAt));
+  // Stable sort: the skills one activation brought share the stamp and
+  // keep the order they were listed in.
+  return skills
+    .filter(isActive)
+    .filter((skill) => pluginOf.has(skill.slug) && Date.parse(skill.activatedAt) >= oldest)
+    .sort(newestFirst);
 }
 
 /**
  * The chips a new chat shows: the new workflows ({@link newPluginWorkflows})
- * that no chat has used, one per display name, at most
+ * of plugins no chat has used, one per display name, at most
  * {@link MAX_WORKFLOW_CHIPS}.
  *
  * The label is the plugin's own name for the workflow. The message speaks
  * as the operator and asks the AI to find out the goal first: a click says
  * which capability, not what the operator wants from it.
  *
- * @param used - slugs a chat has loaded since the oldest new workflow went active.
+ * @param usedPlugins - plugins a chat has loaded any skill of.
  */
 export function pluginWorkflowSuggestions(
   skills: readonly VisibleSkill[],
-  pluginSkillSlugs: ReadonlySet<string>,
-  used: ReadonlySet<string>,
+  pluginOf: SkillPlugins,
+  usedPlugins: ReadonlySet<string>,
   now: Date,
 ): ChatSuggestion[] {
   const seen = new Set<string>();
-  return newPluginWorkflows(skills, pluginSkillSlugs, now)
+  return newPluginWorkflows(skills, pluginOf, now)
     .filter((skill) => {
-      if (used.has(skill.slug) || seen.has(skill.displayName)) return false;
+      if (usedPlugins.has(pluginOf.get(skill.slug) ?? "")) return false;
+      if (seen.has(skill.displayName)) return false;
       seen.add(skill.displayName);
       return true;
     })
@@ -103,38 +115,45 @@ export function pluginWorkflowSuggestions(
 export type LoadedAmong = (slugs: string[], since: string) => Promise<readonly string[]>;
 
 /**
- * The chips a new chat shows ({@link pluginWorkflowSuggestions}), asking
- * which new workflows a chat used in batches of {@link USAGE_BATCH}, newest
- * first, until {@link MAX_WORKFLOW_CHIPS} unused ones are found. Usually
- * one call: an install rarely activates more than a handful of plugin
- * skills in two weeks, but a used newest batch must not hide an unused
- * older workflow.
+ * The chips a new chat shows ({@link pluginWorkflowSuggestions}). Asks
+ * whether a chat loaded any skill of the plugins that have a new workflow —
+ * every active skill of those plugins, an older one too, since the plugin
+ * counts as used either way — in batches of {@link USAGE_BATCH}, newest
+ * first, skipping the plugins already known to be used. Usually one call:
+ * an install activates a handful of plugins in two weeks.
  */
 export async function offeredPluginWorkflows(
   skills: readonly VisibleSkill[],
-  pluginSkillSlugs: ReadonlySet<string>,
+  pluginOf: SkillPlugins,
   now: Date,
   loadedAmong: LoadedAmong,
 ): Promise<ChatSuggestion[]> {
-  const fresh = newPluginWorkflows(skills, pluginSkillSlugs, now);
-  const used = new Set<string>();
-  let shown: ChatSuggestion[] = [];
-  for (let start = 0; start < fresh.length; start += USAGE_BATCH) {
-    const batch = fresh.slice(start, start + USAGE_BATCH);
-    const oldest = batch[batch.length - 1] as (typeof batch)[number];
+  const candidates = new Set(
+    newPluginWorkflows(skills, pluginOf, now).map((skill) => pluginOf.get(skill.slug)),
+  );
+  if (candidates.size === 0) return [];
+  const asked = skills
+    .filter(isActive)
+    .filter((skill) => candidates.has(pluginOf.get(skill.slug)))
+    .sort(newestFirst);
+  const usedPlugins = new Set<string>();
+  let next = 0;
+  while (next < asked.length) {
+    const batch: typeof asked = [];
+    for (; next < asked.length && batch.length < USAGE_BATCH; next += 1) {
+      const skill = asked[next] as (typeof asked)[number];
+      if (!usedPlugins.has(pluginOf.get(skill.slug) ?? "")) batch.push(skill);
+    }
+    const oldest = batch[batch.length - 1];
+    if (!oldest) break;
     const loaded = await loadedAmong(
       batch.map((skill) => skill.slug),
       new Date(oldest.activatedAt).toISOString(),
     );
-    for (const slug of loaded) used.add(slug);
-    // The chips of the batches asked so far come before any later one.
-    shown = pluginWorkflowSuggestions(
-      fresh.slice(0, start + USAGE_BATCH),
-      pluginSkillSlugs,
-      used,
-      now,
-    );
-    if (shown.length === MAX_WORKFLOW_CHIPS) break;
+    for (const slug of loaded) {
+      const plugin = pluginOf.get(slug);
+      if (plugin) usedPlugins.add(plugin);
+    }
   }
-  return shown;
+  return pluginWorkflowSuggestions(skills, pluginOf, usedPlugins, now);
 }
