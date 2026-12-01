@@ -719,9 +719,29 @@ export const listContentInstancesOp = withHumanisedLinks(
         ${searchFilter}
         ${pageFilter}
         ${afterFilter}
-      ORDER BY ci.created_at ASC, ci.id ASC
-      ${input.limit === undefined ? sql`` : sql`LIMIT ${input.limit + 1}`}
+      ${input.limit === undefined ? sql`` : sql`ORDER BY ci.created_at ASC, ci.id ASC LIMIT ${input.limit + 1}`}
     `)) as unknown as (ContentInstanceRowSql & { created_key: string })[];
+      // A read without a limit is put in order here, not by Postgres. A
+      // page of the list comes off the (created_at, id) index in order;
+      // every instance of the site does not: Postgres sorted the rows with
+      // their values, 7 MB on searchVIU against 4 MB of work_mem, so each
+      // call wrote the sort to a temp file and started a parallel worker
+      // (2,558 temp files, 11 GB, in eight weeks). The keys are compared as
+      // Postgres compares them: `created_key` has the column's microseconds,
+      // and a uuid's text sorts like its bytes.
+      if (input.limit === undefined) {
+        fetched.sort((a, b) =>
+          a.created_key < b.created_key
+            ? -1
+            : a.created_key > b.created_key
+              ? 1
+              : a.id < b.id
+                ? -1
+                : a.id > b.id
+                  ? 1
+                  : 0,
+        );
+      }
       const more = input.limit !== undefined && fetched.length > input.limit;
       const rows = more ? fetched.slice(0, input.limit) : fetched;
       const lastRow = rows.at(-1);

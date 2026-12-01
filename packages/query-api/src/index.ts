@@ -52,6 +52,7 @@ export {
   consumerRebuildPending,
   currentJournalCursor,
   dropConsumers,
+  executeWithCustomPlan,
   finishConsumerRebuild,
   finishConsumerRebuildIfHeld,
   JOURNAL_RETENTION_MS,

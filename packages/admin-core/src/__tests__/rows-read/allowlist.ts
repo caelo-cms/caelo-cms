@@ -30,3 +30,10 @@ export const EXACT_COUNTS: Readonly<Record<string, string>> = {
   "list_types.list {counts}":
     "shared lists per type; asked by the list-type admin page and list_list_types",
 };
+
+/**
+ * Call shapes that read more when only the closed history grows (the
+ * history phases of the rows-read test, #1852), each with the issue that
+ * fixes it. Shrinks to empty; never grows without a tracked issue.
+ */
+export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {};

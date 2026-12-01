@@ -55,6 +55,8 @@ For N pages:
 | Staged snapshots of history on the draft branch | 4·N |
 | Pending snapshots on the shared draft, spread over 20 chats | 0.4·N |
 
+`--history searchviu` seeds a real install's content and history instead of the last two rows (below, "A real install's history").
+
 It writes a JSON file with the editors' session tokens and chats, the MCP tokens, the draft branch, the English pages still without a German variant (the agents' work queue) and the pages editors open. Placement content is in `content_instances` (the legacy `page_module_content` table is not written by any operation any more, so the fixture leaves it empty).
 
 ## Load
@@ -149,6 +151,90 @@ bun scripts/scale-gate/run.ts --fixture /tmp/sg/fixture.json --base-url http://l
 ```
 
 A laptop run cannot pin the admin to one vCPU, so its numbers are better than the gate's; compare runs on the same machine only. A run leaves the variants it created, so re-seeding needs a fresh database (`docker rm -f sg-pg`, then from the top).
+
+## A real install's history (#1852)
+
+The fixture's own history is page snapshots on the shared draft. A real site's history is made of other things, and on 2026-12-01 they stalled searchVIU's db-f1-micro twice at 362 pages: every query slowed until the 60 s statement timeout hit previews and sign-in. `fixture.ts --history searchviu` seeds that site's shape instead (`packages/admin-core/src/__tests__/rows-read/history-shape.ts`), scaled by the page count and by `--history-factor` (1 = searchVIU's history per page):
+
+| Per page | searchVIU, 362 pages |
+|---|---|
+| Content instances (four sections of eight cards besides the article) | 37 |
+| Snapshot headers | 143 (51,927) |
+| of them main-line plugin writes, which no Stage ever closes | 51 (18,377) |
+| of them main-line Stage merges, each recording about 125 content-instance states | 1.2 (418) |
+| of them the shared draft's staged history, mostly content-instance edits | 82 (29,517) |
+| of them pending on the shared draft | 0.15 (52) |
+| of them pending plugin rows on an isolated branch, written outside any chat | 6.5 (2,362) |
+| Content-instance states | 167 (60,569) |
+| Plugin row states (two thirds one report of 204 rows, rewritten at every Stage) | 93 (33,809) |
+
+```sh
+CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=362 \
+  bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json --history searchviu --history-factor 1
+```
+
+Two scripts measure the database work on it, per call and per flow, from `pg_stat_statements` (reset right before): statements, rows returned, buffers touched, temp bytes written and execution time. Neither needs the CPU cap: on a laptop they compare counts, not time.
+
+- `scripts/scale-gate/profile-ops.ts` runs the call shapes of the rows-read test's registry in this process. Seed the same site with a short and a long history (`--history-factor 0.1` and `1`), keep the first run's `--out` and pass it to the second as `--baseline`: an operation whose numbers follow the factor reads the history.
+- `scripts/scale-gate/profile-flows.ts` drives a running admin one flow at a time: an editor's page load, a preview, an agent's reads, an edit turn, a translation step (`create_variant`), the scheduler tick and a Stage (merge, staging build, finish). Per flow it also lists the statements with the most buffers, the tables read sequentially and the statements planned above `jit_above_cost` (from `EXPLAIN (GENERIC_PLAN)`). Start the admin as in "Run it locally", with `CAELO_OUTPUT_ROOT` on a scratch directory and `CAELO_SKIP_STAGING_SERVE_CHECK=1` so the Stage builds locally.
+
+```sh
+bun scripts/scale-gate/profile-flows.ts --fixture /tmp/sg/fixture.json \
+  --base-url http://localhost:4391 --out /tmp/sg/flows.json [--baseline /tmp/sg/flows-before.json]
+```
+
+Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17 with shared_buffers 128 MB, work_mem 4 MB, random_page_cost 4, no CPU cap, the admin's production build). Each flow ran alone; "database ms" is execution time on a shared laptop and only says which flow is heavy. Counts repeat within about 10 % between runs: a write wakes the plugins' change consumers, and their statements are counted in the flow they fall into. The Stage is the first one after seeding, so every observer writes a row per page.
+
+362 pages, 51,900 snapshot headers (searchVIU's shape), before → after #1852:
+
+| Flow | statements | rows | buffers | database ms |
+|---|---|---|---|---|
+| editor page load (3 pages) | 1,086 → 1,080 | 2,950 → 2,659 | 10,472 → 7,716 | 244 → 125 |
+| notifications and open changes (the editor's side panels) | 43 → 43 | 50 → 50 | 106 → 106 | 4 → 4 |
+| preview on the draft (3 pages, first render) | 1,377 → 1,377 | 1,874 → 1,874 | 3,334 → 3,465 | 66 → 40 |
+| preview on the draft (the same 3 pages again) | 1,323 → 1,323 | 871 → 871 | 1,786 → 1,796 | 28 → 17 |
+| agent reads (context, page list, one page) | 719 → 704 | 17,719 → 17,629 | 16,588 → 3,623 | 210 → 180 |
+| agent edit turn (3 content writes, 1 page write) | 811 → 809 | 611 → 598 | 5,327 → 4,782 | 114 → 119 |
+| agent translation step (create_variant + content) | 4,500 → 4,020 | 5,768 → 5,466 | 48,100 → 46,642 | 574 → 531 |
+| scheduler tick | 782 → 782 | 526 → 526 | 1,529 → 1,537 | 49 → 33 |
+| Stage (merge, staging build, finish) | 7,165 → 7,195 | 64,373 → 64,743 | 124,587 → 108,377 | 1,351 → 1,243 |
+
+3,620 pages, 519,000 snapshot headers (the same history per page), before → after #1852:
+
+| Flow | statements | rows | buffers | database ms |
+|---|---|---|---|---|
+| editor page load (3 pages) | 1,086 → 1,080 | 2,932 → 2,659 | 13,367 → 10,055 | 92 → 44 |
+| notifications and open changes (the editor's side panels) | 43 → 43 | 50 → 50 | 108 → 105 | 4 → 7 |
+| preview on the draft (3 pages, first render) | 1,397 → 1,397 | 10,447 → 10,447 | 19,000 → 18,772 | 68 → 54 |
+| preview on the draft (the same 3 pages again) | 1,323 → 1,323 | 871 → 871 | 4,075 → 3,689 | 14 → 15 |
+| agent reads (context, page list, one page) | 727 → 727 | 168,503 → 168,567 | 164,548 → 35,980 | 2,517 → 2,428 |
+| agent edit turn (3 content writes, 1 page write) | 874 → 874 | 1,211 → 1,211 | 8,198 → 7,886 | 244 → 234 |
+| agent translation step (create_variant + content) | 5,037 → 4,013 | 6,443 → 5,641 | 74,119 → 68,389 | 934 → 564 |
+| scheduler tick | 1,694 → 1,694 | 1,666 → 1,666 | 2,547 → 2,517 | 102 → 50 |
+| Stage (merge, staging build, finish) | 47,241 → 47,173 | 611,848 → 613,149 | 1,177,983 → 1,002,117 | 10,524 → 7,404 |
+
+After #1852 by size, and a straight line through the two sizes to 50,000 pages (an extrapolation, not a measurement):
+
+| Flow | statements at 362 / 3,620 / 50,000 | buffers at 362 / 3,620 / 50,000 |
+|---|---|---|
+| editor page load (3 pages) | 1,080 / 1,080 / 1,080 | 7,716 / 10,055 / 43,352 |
+| notifications and open changes (the editor's side panels) | 43 / 43 / 43 | 106 / 105 / 91 |
+| preview on the draft (3 pages, first render) | 1,377 / 1,397 / 1,682 | 3,465 / 18,772 / 236,678 |
+| preview on the draft (the same 3 pages again) | 1,323 / 1,323 / 1,323 | 1,796 / 3,689 / 30,637 |
+| agent reads (context, page list, one page) | 704 / 727 / 1,054 | 3,623 / 35,980 / 496,605 |
+| agent edit turn (3 content writes, 1 page write) | 809 / 874 / 1,799 | 4,782 / 7,886 / 52,074 |
+| agent translation step (create_variant + content) | 4,020 / 4,013 / 3,913 | 46,642 / 68,389 / 377,973 |
+| scheduler tick | 782 / 1,694 / 14,677 | 1,537 / 2,517 / 16,468 |
+| Stage (merge, staging build, finish) | 7,195 / 47,173 / 616,289 | 108,377 / 1,002,117 / 13,725,156 |
+
+What the tables say:
+
+- **The history is not the largest cost.** With a tenth of the history (`--history-factor 0.1`) the same 362 pages cost 82 to 96 % of the buffers per flow, and the same statements. What a fifth of a core cannot carry is the work per flow: a Stage is 7,200 statements at 362 pages, one `create_variant` with one content write 4,000 to 5,000.
+- **A Stage grows with the site**, by design (a full rebuild): 12 statements and 270 buffers per page here. The pending changes grow with the site in this fixture too (0.15 pending headers per page, 6.5 pending plugin rows per page on the isolated branch), which is what the request flows' buffers follow.
+- **Rows returned by "agent reads"** are `content_instances.list` without a limit (the AI tool `list_content_instances`): every instance of the site in one answer (#1269, #1853).
+- 50,000 pages with this history per page are 7 million snapshot headers and about 26 GB; the largest size measured is 3,620 pages (1.5 GB).
+
+`jit_above_cost` (100,000): at 362 pages no statement of these flows is planned above it after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
 
 ## The audit's plugin check at 50,000 pages (#1721)
 

@@ -113,12 +113,15 @@ export const aggregateNotificationsOp = defineOperation({
         -- rows are skipped so an in-flight retry neither hides nor
         -- clears the failure until it actually finishes. No time window:
         -- a target whose last run failed weeks ago is still broken.
-        (SELECT count(*)::int FROM (
-           SELECT DISTINCT ON (target_id) status
-             FROM deploy_runs
-            WHERE status IN ('succeeded', 'failed')
-            ORDER BY target_id, started_at DESC
-         ) latest
+        -- Per target, the newest finished run off (target_id, started_at
+        -- DESC): the bell asks on every admin page, and DISTINCT ON over
+        -- every run read the whole deploy history each time.
+        (SELECT count(*)::int FROM deploy_targets t
+          CROSS JOIN LATERAL (
+            SELECT r.status FROM deploy_runs r
+             WHERE r.target_id = t.id AND r.status IN ('succeeded', 'failed')
+             ORDER BY r.started_at DESC LIMIT 1
+          ) latest
           WHERE latest.status = 'failed') AS failed_deploys,
         (SELECT count(*)::int FROM chat_sessions
            WHERE last_active_at < now() - interval '14 days'

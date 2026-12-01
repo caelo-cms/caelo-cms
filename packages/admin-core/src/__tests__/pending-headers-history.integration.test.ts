@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Issue #1852 — a Stage's read of what is pending costs what is pending,
+ * not what earlier Stages merged.
+ *
+ * The planner takes a branch for far more pending snapshot headers than it
+ * has: it multiplies "the headers of this branch" by "the headers with
+ * `staged_at IS NULL`", and every main-line header (a plugin writing its
+ * own rows) is that too. On searchVIU (2026-12-01) it expected 12,087
+ * pending headers on the shared draft where 52 were pending, joined the
+ * snapshot tables whole for them (cost 506,001, compiled by JIT), and did
+ * so at every classify, merge and undo of every Stage.
+ *
+ * The fixture is that shape in small (rows-read/history-shape.ts): a
+ * draft with a few pending changes and thousands of staged ones, and a
+ * main line of plugin writes. The selection of a Stage must not scan the
+ * largest snapshot table, the content-instance states:
+ * `pg_stat_xact_user_tables` counts the scans of the transaction that
+ * asked. (A small table may still be read whole: for 120 headers that is
+ * the cheaper plan, and the planner now knows it is 120.)
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import { sql } from "drizzle-orm";
+import { draftStageSelection } from "../draft.js";
+import { registerAdminOps } from "../register.js";
+import {
+  type FixtureRefs,
+  type FixtureSize,
+  growFixture,
+  growHistory,
+  removeFixtureDeployTarget,
+} from "./rows-read/fixture.js";
+
+const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
+const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+
+const SYSTEM: ExecutionContext = {
+  actorId: "00000000-0000-0000-0000-00000000ffff",
+  actorKind: "system",
+  requestId: "i1852-pending-headers",
+};
+
+/** 300 pages, 120 pending changes (20 of them the measured chat's), 3,000 staged page edits. */
+const SIZE: FixtureSize = {
+  pages: 300,
+  pending: 120,
+  chats: 4,
+  lists: 2,
+  media: 2,
+  pluginRows: 10,
+  staged: 3_000,
+};
+
+let adapter: DatabaseAdapter;
+let refs: FixtureRefs;
+
+beforeAll(async () => {
+  adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
+  const registry = new OperationRegistry();
+  registerAdminOps(registry);
+  const deps = { adapter, registry, adminUrl: ADMIN_URL };
+  await growFixture(deps, SIZE);
+  // searchVIU's closed history per page: 16,000 main-line headers (most
+  // of them plugin writes), 24,000 staged ones on the draft, 50,000
+  // content-instance states.
+  refs = await growHistory(deps, { name: "closed", factor: 1, pending: false }, SIZE);
+}, 300_000);
+
+afterAll(async () => {
+  await removeFixtureDeployTarget(ADMIN_URL);
+  await adapter.close();
+});
+
+describe("#1852 — a Stage's selection reads what is pending", () => {
+  it("selects a chat's pending headers without scanning the content-instance history", async () => {
+    const result = await adapter.withAdminTransaction(SYSTEM, async (tx) => {
+      const selection = await draftStageSelection(tx, refs.chatBranchId, [refs.chatSessionId]);
+      const scans = (await tx.execute(sql`
+        SELECT relname, seq_scan::int AS scans, seq_tup_read::int AS rows
+          FROM pg_stat_xact_user_tables
+         WHERE relname = 'content_instance_snapshots'
+      `)) as unknown as { relname: string; scans: number; rows: number }[];
+      // Counted after the scans were read: the count itself scans.
+      const sizes = (await tx.execute(sql`
+        SELECT count(*)::int AS instances FROM content_instance_snapshots
+      `)) as unknown as { instances: number }[];
+      return { selection, scans, instances: sizes[0]?.instances ?? 0 };
+    });
+    // The fixture holds a history worth scanning, and the chat a selection.
+    expect(result.instances).toBeGreaterThan(40_000);
+    expect(result.selection.headerIds.length).toBeGreaterThanOrEqual(20);
+    expect(result.scans).toEqual([{ relname: "content_instance_snapshots", scans: 0, rows: 0 }]);
+  });
+});
