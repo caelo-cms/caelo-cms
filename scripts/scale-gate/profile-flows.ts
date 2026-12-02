@@ -117,8 +117,25 @@ export const FLOW_MARKER = "caelo-flow: ";
 
 /** The plugin host renews its runtime heartbeat at a request's start once it is this old. */
 const HEARTBEAT_REFRESH_SECONDS = 30;
-/** A flow starts with a heartbeat younger than this, so 20 s of flow hold none. */
-const HEARTBEAT_SAFE_SECONDS = 10;
+/**
+ * A flow's requests are done within this many seconds of its start (all
+ * but the Stages of the larger site): it starts with a heartbeat young
+ * enough that none comes due in that time.
+ */
+const FLOW_WINDOW_SECONDS = 10;
+/**
+ * How long the admin is quiet before table statistics are reset or read.
+ * A backend sends its table counters (`pg_stat_user_tables`) at most once
+ * a second; what it counted after its last send goes out once it has been
+ * idle for 10 s (`PGSTAT_IDLE_INTERVAL`, pgstat.c). So the last whole
+ * reads of a busy flow arrived after the profiler had read that flow, and
+ * landed in the next one: in run 46751395833 the undo at 3,620 pages
+ * "read" `pages` and `page_terms` whole, which the Stage before it does
+ * and the undo does not. Measured on Postgres 17: a backend that ran
+ * reads for 1.5 s had the last third of them counted 9.6 s after it went
+ * idle. `pg_stat_statements` counts at each statement's end, without lag.
+ */
+const STATS_FLUSH_MS = 11_000;
 /** A table smaller than this is not a whole read worth a name: the planner scans it by choice. */
 const WHOLE_READ_MIN_ROWS = 1000;
 /** How long the admin is quiet before the next write of a flow that settles between its writes. */
@@ -193,19 +210,22 @@ async function main(): Promise<void> {
     }
   };
 
+  // The admin's statement count as last seen, and when it last changed:
+  // kept across waits, so a wait for a quiet the admin has already kept
+  // since an earlier one costs nothing.
+  let seenCalls = -1;
+  let seenChangeAt = Date.now();
   /** Wait until no statement of the admin has run for `ms` (default `quietMs`). */
   const quiet = async (ms = quietMs): Promise<void> => {
-    let last = -1;
-    let since = Date.now();
     for (;;) {
       const r = (await pg`
         SELECT COALESCE(sum(calls), 0)::bigint AS n FROM pg_stat_statements
          WHERE userid <> ${ownRole}`) as { n: string }[];
       const n = Number(r[0]?.n ?? 0);
-      if (n !== last) {
-        last = n;
-        since = Date.now();
-      } else if (Date.now() - since >= ms) return;
+      if (n !== seenCalls) {
+        seenCalls = n;
+        seenChangeAt = Date.now();
+      } else if (Date.now() - seenChangeAt >= ms) return;
       await Bun.sleep(250);
     }
   };
@@ -215,10 +235,12 @@ async function main(): Promise<void> {
    * starts by confirming the plugin runtime rows once they are 30 s old
    * (plugin-host `refreshRuntimeHeartbeat`, 7 statements), so the refresh
    * lands in whichever flow is running when it comes due. A flow starts
-   * with a heartbeat younger than {@link HEARTBEAT_SAFE_SECONDS}: when it
-   * is older, wait until it is due and let an unmeasured request renew it.
-   * A flow longer than the rest of the 30 s (a Stage of a large site)
-   * still holds one; that is the flow's own time, not chance.
+   * with a heartbeat that stays younger than 30 s for the next
+   * {@link FLOW_WINDOW_SECONDS}: when it would not, wait until it is due,
+   * let an unmeasured request renew it, and let that request's table
+   * statistics arrive before the flow's are reset. A flow longer than
+   * that (a Stage of the larger site) still holds one; that is the flow's
+   * own time, not chance.
    */
   const settleHeartbeat = async (): Promise<void> => {
     for (let i = 0; i < 4; i += 1) {
@@ -226,20 +248,27 @@ async function main(): Promise<void> {
         SELECT extract(epoch FROM now() - max(heartbeat_at))::float8 AS age
           FROM plugin_runtime`) as { age: number | null }[];
       const age = r[0]?.age;
-      if (age === null || age === undefined || age < HEARTBEAT_SAFE_SECONDS) return;
+      if (age === null || age === undefined) return;
+      if (age + FLOW_WINDOW_SECONDS < HEARTBEAT_REFRESH_SECONDS) return;
       if (age < HEARTBEAT_REFRESH_SECONDS + 0.5) {
         await Bun.sleep((HEARTBEAT_REFRESH_SECONDS + 0.5 - age) * 1000);
       }
       await get("/api/notifications");
+      await quiet(STATS_FLUSH_MS);
     }
     throw new Error("the plugin runtime heartbeat did not renew: is the plugin host running?");
   };
 
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
+    // Everything before the flow has sent its table statistics, so none
+    // of it is counted after the reset.
+    await quiet(STATS_FLUSH_MS);
     await settleHeartbeat();
-    await quiet();
     await pg`SELECT pg_stat_statements_reset()`;
+    // The reset is not the admin's doing: the wait after the flow starts
+    // from the admin's own last statement.
+    seenCalls = 0;
     await pg`SELECT pg_stat_reset()`;
     // A marker in the server log: with auto_explain on, plan-scans.ts
     // reads which flow each logged plan belongs to from it.
@@ -252,9 +281,9 @@ async function main(): Promise<void> {
       note = `failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500);
     }
     const wallMs = Math.round(performance.now() - t0);
-    await quiet();
-    // Table statistics reach the views about a second after the backend idles.
-    await Bun.sleep(1200);
+    // The change consumers the flow woke are done, and every backend has
+    // sent the table statistics of the flow.
+    await quiet(STATS_FLUSH_MS);
     const total = (await pg`
       SELECT COALESCE(sum(calls) FILTER (WHERE toplevel), 0)::bigint AS statements,
              COALESCE(sum(rows) FILTER (WHERE toplevel), 0)::bigint AS rows,
@@ -476,7 +505,7 @@ async function main(): Promise<void> {
   });
   await flow("agent translation step (create_variant + content)", async () => {
     const source = fixture.untranslated[0];
-    if (!source) return "no untranslated page left";
+    if (!source) throw new Error("the fixture has no untranslated page");
     const slug = `${source.path.replace(/^\//, "")}-de`;
     const created = await tool("create_variant", {
       sourcePageId: source.id,
@@ -486,7 +515,12 @@ async function main(): Promise<void> {
     const variantId = /"(?:pageId|variantPageId|newPageId)"\s*:\s*"([0-9a-f-]{36})"/.exec(
       created,
     )?.[1];
-    if (!variantId) return `create_variant answered without a page id: ${created.slice(0, 200)}`;
+    if (!variantId) {
+      throw new Error(`create_variant answered without a page id: ${created.slice(0, 200)}`);
+    }
+    // As in the edit turn: the variant's change consumers finish before
+    // the content write, so the two writes never share drain rounds.
+    await quiet(STEP_QUIET_MS);
     await tool("set_page_module_content_many", {
       items: [
         {
@@ -614,17 +648,16 @@ async function main(): Promise<void> {
     id: string;
   }[];
   const moduleId = articleModule[0]?.id;
-  if (moduleId) {
-    await tool("update_modules_many", {
-      items: [
-        {
-          moduleId,
-          html: '<article class="changed"><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
-        },
-      ],
-    });
-    await flow("Stage (one shared module changed, used on every page)", stage);
-  }
+  if (!moduleId) throw new Error("the fixture has no sg-article module");
+  await tool("update_modules_many", {
+    items: [
+      {
+        moduleId,
+        html: '<article class="changed"><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
+      },
+    ],
+  });
+  await flow("Stage (one shared module changed, used on every page)", stage);
   // Undo: one unstaged change of this chat (written outside the measured
   // flow), taken back. What it reads of the draft is this chat's pending
   // work, not the branch's history.
