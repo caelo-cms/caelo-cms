@@ -56,7 +56,12 @@ import { operatorCanAuthor } from "./external-authorization.js";
 import { makePluginFonts } from "./fonts.js";
 import type { HostAdminQuery } from "./host-admin-query.js";
 import { makePluginImages } from "./images.js";
-import { type ImportView, importViewOf, makePluginImports } from "./import-rows.js";
+import {
+  type ImportView,
+  importViewOf,
+  importViewOfTableRead,
+  makePluginImports,
+} from "./import-rows.js";
 import { makePluginEmail } from "./mail-queue.js";
 import { makePluginAi } from "./plugin-ai.js";
 import { timedPluginOpCall } from "./plugin-runtime-stats.js";
@@ -527,6 +532,31 @@ function assertUuid(value: string, label: string): void {
   }
 }
 
+/** Epic #1893 — the storage reads of a format-2 table, which filter imported rows. */
+const TABLE_READ_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.list,
+  BULK_STORAGE_OPS.readAll,
+  BULK_STORAGE_OPS.readByKeys,
+  BULK_STORAGE_OPS.distinct,
+]);
+/** Epic #1893 — the inserts an import's apply call writes its rows with. */
+const TABLE_INSERT_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.insert,
+  BULK_STORAGE_OPS.insertMany,
+]);
+/** Epic #1893 — every storage write of the private zone. */
+const TABLE_WRITE_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.insert,
+  STORAGE_OPS.private.update,
+  STORAGE_OPS.private.updateMany,
+  STORAGE_OPS.private.delete,
+  STORAGE_OPS.private.compareAndSwap,
+  STORAGE_OPS.private.upsert,
+  BULK_STORAGE_OPS.insertMany,
+  BULK_STORAGE_OPS.upsertMany,
+  BULK_STORAGE_OPS.deleteMany,
+]);
+
 interface QueryScope {
   /** Error-message prefix — "ctx.query" | "ctx.adminQuery". */
   readonly label: string;
@@ -756,10 +786,38 @@ function makeScopedQuery(
     return out;
   }
 
-  async function run<T>(opName: string, input: unknown): Promise<T> {
+  /** Epic #1893 — whether this call is a data import's apply call writing a format-2 plugin's tables. */
+  const importing = rules !== undefined && invocation.importId !== undefined;
+
+  /**
+   * Epic #1893 — data imports and a format-2 plugin's tables
+   * (tables/imports.ts): a read shows imported rows as the call's view
+   * does (`importViewOfTableRead`); in an import's apply call an insert
+   * carries the import, an insert into a table visitors see without a
+   * release is refused, and so is every other write.
+   */
+  function withImports(opName: string, input: unknown): unknown {
+    if (!rules) return input;
+    const target = input as { readonly table: string };
+    if (TABLE_READ_OPS.has(opName))
+      return { ...target, importView: importViewOfTableRead(invocation) };
+    if (!importing || !TABLE_WRITE_OPS.has(opName)) return input;
+    if (!TABLE_INSERT_OPS.has(opName))
+      throw new Error(
+        `${scope.label}: plugin "${plugin.slug}" writes an import's rows with insert or insertMany only (each row may name its id, the import's rowId; inserting it again replaces the row) — an import's apply call changes no row it did not write`,
+      );
+    if (rules.publishes(target.table))
+      throw new Error(
+        `${scope.label}: "${target.table}" of plugin "${plugin.slug}" shows its rows to visitors without a release (publish now or both), so it takes no imported row — imported rows reach visitors only with Publish live; import into a collect, publish-release or adminOnly table`,
+      );
+    return { ...target, importId: invocation.importId };
+  }
+
+  async function run<T>(opName: string, rawInput: unknown): Promise<T> {
     // Registered on first use, not at construction: building a context
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
+    const input = withImports(opName, rawInput);
     const r = await timedPluginOpCall(plugin.slug, opName, () =>
       execute(infra.registry, scope.adapter ?? infra.adapter, ctx, opName, input),
     );
@@ -868,8 +926,10 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("insert");
       const columns = tableColumns("insert", tableStr);
-      assertDeclared("insert", tableStr, columns, Object.keys(data));
-      if (Object.keys(data).length === 0) {
+      // An import's row may name its id (tables/imports.ts).
+      const keys = Object.keys(data).filter((k) => !(importing && k === "id"));
+      assertDeclared("insert", tableStr, columns, keys);
+      if (keys.length === 0) {
         throw new Error(`${scope.label}.insert: data must include at least one declared column`);
       }
       checkValues("insert", tableStr, data);
@@ -1112,7 +1172,13 @@ function makeScopedQuery(
             assertNotUrlTable("insertMany", table);
             const columns = tableColumns("insertMany", table);
             for (const row of rows) {
-              assertDeclared("insertMany", table, columns, Object.keys(row));
+              // An import's row may name its id (tables/imports.ts).
+              assertDeclared(
+                "insertMany",
+                table,
+                columns,
+                Object.keys(row).filter((k) => !(importing && k === "id")),
+              );
               checkValues("insertMany", table, row);
             }
             if (rows.length > BULK_WRITE_MAX)

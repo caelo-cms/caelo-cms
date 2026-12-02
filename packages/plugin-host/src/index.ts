@@ -275,8 +275,10 @@ export {
 export { checkPluginRuntime, type PluginRuntimeReport } from "./image-self-check.js";
 export {
   type ImportView,
+  importedRowShownSql,
   importShownSql,
   importViewOf,
+  importViewOfTableRead,
   pluginImportRowsOp,
   registerImportRowOps,
 } from "./import-rows.js";

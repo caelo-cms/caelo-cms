@@ -20,7 +20,8 @@
  *    databases (the staging copy is test data and is not copied).
  * 4. Rows core kept for the plugin (`plugin_legacy_rows`, filled by the
  *    contract migration from `comment_archive`) are inserted into the
- *    admin twin by their id and deleted there.
+ *    admin twin by their id, with the data import that wrote them
+ *    (`caelo_import_id` in the row's values), and deleted there.
  *
  * Every insert is by id with `ON CONFLICT DO NOTHING`, so a step a crash
  * interrupted is finished by the next load without duplicates.
@@ -199,7 +200,11 @@ const insertOp = defineOperation({
       schema: pluginSchemaIdent,
       table: tableIdent,
       types: columnTypes,
-      /** Validated rows: `id`, optional `created_at`, and `types`' columns. */
+      /**
+       * Validated rows: `id`, optional `created_at` and `caelo_import_id`
+       * (a row core kept from a data import, never one a public table
+       * held), and `types`' columns.
+       */
       rows: z.array(z.record(z.string(), z.unknown())).max(LEGACY_BATCH_ROWS),
       /** The table has `environment`: legacy rows are the live site's. */
       environment: z.boolean(),
@@ -213,13 +218,16 @@ const insertOp = defineOperation({
     let inserted = 0;
     if (input.rows.length > 0) {
       const names = Object.keys(input.types);
-      const defs = recordsetColumns(input.types, [["created_at", "timestamptz"]]);
+      const defs = recordsetColumns(input.types, [
+        ["created_at", "timestamptz"],
+        ["caelo_import_id", "uuid"],
+      ]);
       const host = input.environment ? `, "environment", "caelo_collected_at"` : "";
       const hostValues = input.environment ? `, 'live', now()` : "";
       const rows = (await tx.execute(sql`
         INSERT INTO ${fqTable(input.schema, input.table)}
-          ("id", "created_at"${sql.raw(host)}${sql.raw(names.map((n) => `, ${col(n)}`).join(""))})
-        SELECT r."id", COALESCE(r."created_at", now())${sql.raw(hostValues)}${sql.raw(names.map((n) => `, r.${col(n)}`).join(""))}
+          ("id", "created_at", "caelo_import_id"${sql.raw(host)}${sql.raw(names.map((n) => `, ${col(n)}`).join(""))})
+        SELECT r."id", COALESCE(r."created_at", now()), r."caelo_import_id"${sql.raw(hostValues)}${sql.raw(names.map((n) => `, r.${col(n)}`).join(""))}
           FROM jsonb_to_recordset((${JSON.stringify(input.rows)}::text)::jsonb) AS r(${defs})
         ON CONFLICT (id) DO NOTHING
         RETURNING id
@@ -424,7 +432,15 @@ export async function moveLegacyRows(
             ? row.values
             : {};
         const parsed = legacyRow(table, decl, { ...values, id: row.id });
-        if (parsed) good.push(parsed);
+        if (!parsed) continue;
+        // Core wrote these rows (comment_archive's), so its import stamp
+        // carries over: the import's release keeps deciding who sees them
+        // (docs/data-imports.md). A public table's row never brings one.
+        const imported = z
+          .string()
+          .uuid()
+          .safeParse((values as Record<string, unknown>).caelo_import_id);
+        good.push(imported.success ? { ...parsed, caelo_import_id: imported.data } : parsed);
       }
       count(dropped, table, page.rows.length - good.length);
       const r = await run<{ inserted: number }>(

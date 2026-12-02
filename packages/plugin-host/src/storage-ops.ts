@@ -39,6 +39,7 @@ import { type ExecutionContext, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { makeBulkStorageOps } from "./bulk-storage.js";
+import { importViewSchema } from "./import-rows.js";
 import {
   listAccessOf,
   listIndexRefusal,
@@ -68,6 +69,7 @@ import {
   upsertKeyOf,
   valueSql,
 } from "./storage-columns.js";
+import { withImportRule } from "./tables/imports.js";
 
 const ident = z.string().regex(IDENT_RE);
 
@@ -101,12 +103,23 @@ const insertInput = z
      * database picks the id and the insert reads it back.
      */
     returnId: z.literal(true).optional(),
+    /**
+     * Epic #1893 — private zone: the import whose apply call this insert
+     * belongs to (`PluginInvocation.importId`); the row is the import's
+     * (tables/imports.ts).
+     */
+    importId: z.string().uuid().optional(),
   })
   .strict();
 const listInput = z
   .object({
     ...base,
     filter: z.record(z.string(), z.unknown()).optional(),
+    /**
+     * Epic #1893 — private zone, a format-2 table: which imported rows the
+     * read shows (`importedRowShownSql`); rows no import wrote always.
+     */
+    importView: importViewSchema.optional(),
     /**
      * Epic #1893 — public zone: the columns to read. A format-2 outside
      * twin grants the visitor login SELECT on some columns only, so its
@@ -815,14 +828,18 @@ export function registerPluginStorageOps(
   deps: { readonly lockPluginRow?: PluginRowLocker } = {},
 ): void {
   if (registry.has(STORAGE_OPS.private.insert)) return;
+  // Epic #1893 — inside the draft rule, so a table without a draft is
+  // proven one before an import's insert runs (tables/imports.ts).
+  const privateRules = (op: OperationDefinition<unknown, unknown>) =>
+    withDraftRule(withImportRule(op));
   for (const op of [
     ...makeOps("private", deps.lockPluginRow).map((op) =>
-      withDraftRule(op as OperationDefinition<unknown, unknown>),
+      privateRules(op as OperationDefinition<unknown, unknown>),
     ),
-    withDraftRule(makeUpsertOp(deps.lockPluginRow) as OperationDefinition<unknown, unknown>),
+    privateRules(makeUpsertOp(deps.lockPluginRow) as OperationDefinition<unknown, unknown>),
     makeUrlTablesLockOp(),
     // #1843 — the private zone's bulk reads and writes (bulk-storage.ts).
-    ...makeBulkStorageOps(deps.lockPluginRow).map(withDraftRule),
+    ...makeBulkStorageOps(deps.lockPluginRow).map(privateRules),
     ...makeOps("public", deps.lockPluginRow),
   ]) {
     // The registry stores every op as OperationDefinition<unknown, unknown>.

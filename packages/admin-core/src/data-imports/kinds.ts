@@ -12,9 +12,14 @@
  * invocation, so a plugin writes with its own grants only.
  */
 
-import { isPluginDisabled, loadedPlugins, runPluginOperation } from "@caelo-cms/plugin-host";
+import {
+  isPluginDisabled,
+  loadedPlugins,
+  runPluginOperation,
+  TABLE_IMPORT_OPS,
+} from "@caelo-cms/plugin-host";
 import type { PluginImportKind, PluginInvocation } from "@caelo-cms/plugin-sdk";
-import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
+import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext, ImportKindBase, ImportValue } from "@caelo-cms/shared";
 import { redirectsImportKind } from "./kinds-redirects.js";
 
@@ -102,11 +107,13 @@ export function pluginImportKind(
       // reads them through `ctx.imports`.
       if (!apply)
         return { ok: true, written: new Map(rows.map((r) => [r.rowId, null])), refused: [] };
+      // Epic #1893 — the import rides the invocation: the plugin's writes
+      // to its format-2 tables in this call are the import's rows.
       const r = await run({
         pluginSlug: slug,
         operationName: apply,
         args: { importId, rows },
-        invocation: w.invocation,
+        invocation: { ...w.invocation, importId },
       });
       if (!r.ok) return { ok: false, message: r.error.message };
       const refused = refusedOf(r.value);
@@ -118,14 +125,25 @@ export function pluginImportKind(
       };
     },
     remove: async (w, importId) => {
-      if (!remove) return;
-      const r = await run({
+      if (remove) {
+        const r = await run({
+          pluginSlug: slug,
+          operationName: remove,
+          args: { importId },
+          invocation: w.invocation,
+        });
+        if (!r.ok) throw new Error(`${slug}.${remove} failed: ${r.error.message}`);
+      }
+      // Epic #1893 — the rows the import stamped in the plugin's format-2
+      // tables go by the stamp, whatever the plugin's own remove did.
+      const removed = await execute(w.registry, w.adapter, w.ctx, TABLE_IMPORT_OPS.removeRows, {
         pluginSlug: slug,
-        operationName: remove,
-        args: { importId },
-        invocation: w.invocation,
+        importId,
       });
-      if (!r.ok) throw new Error(`${slug}.${remove} failed: ${r.error.message}`);
+      if (!removed.ok)
+        throw new Error(
+          `removing the rows of ${slug} failed: ${"message" in removed.error ? removed.error.message : removed.error.kind}`,
+        );
     },
   };
 }

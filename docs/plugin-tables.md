@@ -9,7 +9,8 @@ inputs, the migration numbers and who owns which file.
 types and checks, the DDL emitter, the shared constants, the hook
 registries and the tool input schemas. Package A makes `tables` real: the
 loader provisions them, the collect, publish now, the door and retention
-run, visitor operations and the core blocks work over them (§2.6–§2.10).
+run, visitor operations and the core blocks work over them, and data
+imports write into them (§2.6–§2.11).
 
 ## 1. Manifest format 2
 
@@ -243,10 +244,20 @@ A one-time step in the loader moves format-1 data
 
 - Old inbox and visitor-state tables are altered in place. Their rows become pending and are collected normally.
 - Old public tables that now live in the admin are copied in once, validated as untrusted, then dropped.
-- Rows core holds for a plugin (`plugin_legacy_rows`, migration 1043) are drained into its table.
+- Rows core holds for a plugin (`plugin_legacy_rows`, migration 1043) are drained into its table. A row's `caelo_import_id` in its values carries over, so imported comments keep following their import's release (§2.11). A row from a public table never brings one.
 - **visitor-auth:** `public_users`, `visitor_sessions`, `password_reset_tokens` and `email_verification_tokens` move into `accounts`, `sessions`, `reset_tokens` and `verification_tokens` by id, in each public database. An account's `email_hash` is its #1334 `email_key`, or the hash of its normalised address for an older account, so it can still log in. A login throttle row gets its `expires_at`.
 - **double-opt-in:** format 1 kept a 64-bit address hash. Every row that still has its address gets the SHA-256 the format-2 block looks up. A pending confirmation link from format 1 stops working (format 1 stored the raw token).
 - A row the new table refuses (an address its CHECK refuses, a second spelling of one address) stays in the old table, is counted and logged. The old table is dropped only when it is empty.
+
+### 2.11 Imports
+
+A data import (docs/data-imports.md) writes into a format-2 plugin's tables through its kind's `apply` operation. Core calls it with `PluginInvocation.importId`; in that call (`tables/imports.ts`):
+
+- `insert` and `insertMany` write on the main line, stamped with `caelo_import_id`, without branch, lock or snapshot, also from a chat. A row may name its `id` (the import's `rowId`); inserting it again replaces the import's own row. Every other write is refused.
+- A `publish now` or `both` table takes no imported row: its rows reach visitors without a release. Collect, publish-release and `adminOnly` tables take them.
+- The database checks the import: the plugin's, release `stage`, neither shipped nor undone.
+
+Every read applies `importedRowShownSql` (`import-rows.ts`) to stamped rows: the handle's reads by the call's view (`importViewOfTableRead`: a build's render what the build carries, a Stage's content feed that Stage, every other call the editors' draft), the release freeze by the run it freezes, and the page-data reader by its view. A rollback therefore takes imported rows back with the release. Undo before any build removes the stamped rows from every table of the plugin (`plugin_tables.remove_import_rows`); undo after one leaves them for the reads to hide.
 
 ## 3. Page data: declared list sources
 

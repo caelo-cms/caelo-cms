@@ -363,6 +363,15 @@ export interface RunPluginOperationOpts {
   readonly signal?: AbortSignal;
 }
 
+/** Epic #1893 — the origins a data import's apply call can have. */
+const IMPORT_ORIGINS: ReadonlySet<PluginInvocation["origin"]> = new Set([
+  "chat",
+  "owner-panel",
+  "approved",
+  "system",
+]);
+const IMPORT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Reject an invocation that contradicts itself, loudly: a visitor call
  * without a visitor context (or the reverse), a chat call without the
@@ -398,6 +407,16 @@ export function assertInvocationConsistent(
   if (invocation.stageRunId && invocation.feed !== "stage") {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}"${invocation.feed ? ` (the ${invocation.feed} feed)` : ""} names a Stage run; only a stage-feed call of a Stage's build does`,
+    );
+  }
+  // Epic #1893 — a data import's apply call writes the import's rows: only
+  // an authoring call core makes for an import names one.
+  if (
+    invocation.importId !== undefined &&
+    (!IMPORT_ORIGINS.has(invocation.origin) || !IMPORT_ID_RE.test(invocation.importId))
+  ) {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}" names a data import; only the apply call of an import (a chat, the Owner's panel, an approved or a system call) names one, by the import's id`,
     );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {

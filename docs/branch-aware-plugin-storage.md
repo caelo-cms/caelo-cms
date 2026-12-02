@@ -82,6 +82,10 @@ chat. Its rows never carry `caelo_chat_branch_id` (the
 `environment`: the live or the staging site a visitor sent them to
 ([plugin-tables.md](./plugin-tables.md) §2.7). A write to a publish now or
 both table reaches the outside twin right after it commits (§2.8 there).
+A data import's apply call writes every format-2 table that way, a draft
+table included: its rows go to the main line stamped with the import,
+whose own release holds them back until the Stage that ships it, and
+whose undo removes them (§2.11 there).
 
 ### 4. Publish, stage, undo, locks
 

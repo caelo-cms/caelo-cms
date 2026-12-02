@@ -24,6 +24,7 @@ import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { loadBranchOverlay } from "./branch-overlay.js";
+import { type ImportView, importedRowShownSql } from "./import-rows.js";
 import {
   emitPluginRowSnapshot,
   emitPluginRowSnapshots,
@@ -594,7 +595,11 @@ function declaredRowJson(columns: Readonly<Record<string, string>>) {
  * can use them. Exported so the index tests EXPLAIN exactly what runs.
  */
 export function privateListSql(
-  t: Target & { readonly columns: Readonly<Record<string, string>> },
+  t: Target & {
+    readonly columns: Readonly<Record<string, string>>;
+    /** Epic #1893 — a format-2 table's read: which imported rows it shows. */
+    readonly importView?: ImportView | undefined;
+  },
   plan: ListPlan,
   excludedIds: readonly string[],
 ) {
@@ -603,6 +608,7 @@ export function privateListSql(
   if (excludedIds.length > 0) {
     wheres.push(sql`t.id <> ALL(${uuidArray([...excludedIds])})`);
   }
+  if (t.importView) wheres.push(importedRowShownSql("t", t.importView));
   if (plan.since !== null) wheres.push(sql`t."created_at" > ${plan.since}`);
   if (plan.before !== null) wheres.push(sql`t."created_at" < ${plan.before}`);
   if (plan.afterId !== null) wheres.push(sql`t.id > ${plan.afterId}::uuid`);
@@ -632,7 +638,10 @@ export function privateListSql(
 export async function privateList(
   tx: TransactionRunner,
   ctx: ExecutionContext,
-  t: Target & { readonly columns: Readonly<Record<string, string>> },
+  t: Target & {
+    readonly columns: Readonly<Record<string, string>>;
+    readonly importView?: ImportView | undefined;
+  },
   plan: ListPlan,
 ): Promise<Record<string, unknown>[]> {
   // #1669 — the branch's pending rows of the table, carried by the journal

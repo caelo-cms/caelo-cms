@@ -51,6 +51,42 @@ export function importShownSql(view: ImportView): SQL {
               AND (di.undo_staged_since IS NULL OR di.undo_staged_since > ${start}))`;
 }
 
+/** An {@link ImportView} at a boundary (an operation's input). */
+export const importViewSchema = z.union([
+  z.enum(["draft", "staging", "live"]),
+  z.object({ buildRunId: z.string().uuid() }).strict(),
+]);
+
+/**
+ * Epic #1893 — a boolean SQL expression: the row aliased `alias` of a
+ * format-2 admin twin is shown in `view`. A row no import wrote
+ * (`caelo_import_id` NULL) is always shown; an imported row while its
+ * import is ({@link importShownSql}). Every read of a format-2 table that
+ * can reach a visitor applies it: the storage handle's reads, the release
+ * freeze (`migrations/src/public-projection.ts`, which inlines the same
+ * rule for its run) and the page-data reader.
+ */
+export function importedRowShownSql(alias: string, view: ImportView): SQL {
+  const id = sql.raw(`${alias}."caelo_import_id"`);
+  return sql`(${id} IS NULL OR EXISTS (
+    SELECT 1 FROM data_imports di WHERE di.id = ${id} AND ${importShownSql(view)}))`;
+}
+
+/**
+ * Epic #1893 — the view a plugin's own read of its format-2 tables shows
+ * imported rows in, the rule core's reads of imported comments follow: a
+ * build's render what the build carries, a plugin-data build's render what
+ * the live release shows, a Stage's content feed what that Stage's build
+ * carries, and every other call (an editor preview, a chat, the Owner's
+ * panel, a worker) the editors' draft: every import not undone.
+ */
+export function importViewOfTableRead(invocation: PluginInvocation): ImportView {
+  if (invocation.origin === "render") return importViewOfRender(invocation.importView);
+  if (invocation.origin === "feed" && invocation.stageRunId)
+    return { buildRunId: invocation.stageRunId };
+  return "draft";
+}
+
 /** The view a render's import view names. */
 export function importViewOfRender(view: RenderImportView | undefined): ImportView {
   if (view === undefined) return "draft";
@@ -80,10 +116,7 @@ const MAX_ROWS = 1000;
 const pluginRowsInput = z
   .object({
     kind: z.string().min(1).max(40),
-    view: z.union([
-      z.enum(["draft", "staging", "live"]),
-      z.object({ buildRunId: z.string().uuid() }).strict(),
-    ]),
+    view: importViewSchema,
     pageIds: z.array(z.string().uuid()).min(1).max(MAX_ROWS).optional(),
     afterRowId: z.string().uuid().optional(),
     limit: z.number().int().min(1).max(MAX_ROWS).optional(),
