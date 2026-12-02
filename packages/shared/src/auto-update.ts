@@ -34,9 +34,12 @@
  *   7. the kind is not switched on (security / patch / minor) → notify;
  *   8. no upgrader on this install → blocked;
  *   9. paused by the Owner or after a failure → wait;
- *  10. soak period not over (security releases: their own, shorter one) → wait;
- *  11. outside the maintenance window → wait until it opens;
- *  12. otherwise → install.
+ *  10. a shipped plugin the release changes is not approved yet (#1894) →
+ *      wait for the Owner's approval on Settings → Updates: installed
+ *      unapproved, the plugin would stop on the live site;
+ *  11. soak period not over (security releases: their own, shorter one) → wait;
+ *  12. outside the maintenance window → wait until it opens;
+ *  13. otherwise → install.
  *
  * On top of the rules: a release the Owner skipped ("Skip this time" in
  * Settings → Updates, #868) that the rules would install or schedule is
@@ -129,6 +132,13 @@ export interface AutoUpdateInput {
    * (`platform_update_scheduler.skipped_version`, #868); null when none.
    */
   readonly skippedVersion: string | null;
+  /**
+   * #1894 — the shipped plugins this install runs whose manifest the
+   * release changes and the Owner has not approved ahead (admin-core
+   * `readOfferedPluginChanges`). Empty: none, or the release does not name
+   * its plugins (a release before #1894).
+   */
+  readonly pluginsAwaitingApproval: readonly string[];
   readonly now: Date;
 }
 
@@ -153,6 +163,8 @@ export type AutoUpdateDecision =
       readonly until: Date | null;
       /** Waiting because automatic installs are paused (not soak/window). */
       readonly paused: boolean;
+      /** #1894 — waiting for the Owner to approve the release's plugin changes. */
+      readonly pluginApproval: boolean;
     }
   | {
       readonly action: "install";
@@ -334,7 +346,19 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until,
       paused: true,
+      pluginApproval: false,
       reason: `Automatic installs are paused ${who}${until ? ` until ${until.toISOString()}` : " until the Owner resumes them"}${policy.pausedReason ? ` (${policy.pausedReason})` : ""}.`,
+    };
+  }
+  if (input.pluginsAwaitingApproval.length > 0) {
+    const names = input.pluginsAwaitingApproval.join(", ");
+    return {
+      action: "wait",
+      ...auto,
+      until: null,
+      paused: false,
+      pluginApproval: true,
+      reason: `v${v} changes what the plugin${input.pluginsAwaitingApproval.length === 1 ? "" : "s"} ${names} may do. It installs automatically once the Owner has approved those changes on Settings → Updates; installed without that approval, ${input.pluginsAwaitingApproval.length === 1 ? "the plugin" : "these plugins"} would stop on the live site until approved.`,
     };
   }
   if (release.publishedAt === null) {
@@ -353,6 +377,7 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until: opening,
       paused: false,
+      pluginApproval: false,
       reason: `v${v} (${BASIS_WORDS[basis]}) installs automatically once it has been out for ${hours(soak)}${opening && opening.getTime() !== ready.getTime() ? " and the maintenance window is open" : ""}.`,
     };
   }
@@ -362,6 +387,7 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until: nextWindowOpening(policy, now),
       paused: false,
+      pluginApproval: false,
       reason: `v${v} (${BASIS_WORDS[basis]}) installs automatically when the maintenance window opens (${policy.windowStart}–${policy.windowEnd} ${policy.windowTimezone}).`,
     };
   }

@@ -257,6 +257,32 @@ describe("ReleaseManifestSchema", () => {
     const bad = { ...MANIFEST, digests: { ...MANIFEST.digests, "mcp-auth-proxy": "sha256:nope" } };
     expect(ReleaseManifestSchema.safeParse(bad).success).toBe(false);
   });
+
+  it("#1894: plugins is optional, checked when present, and a reader without the field still parses", () => {
+    // The canonical fixture predates the field.
+    expect("plugins" in MANIFEST).toBe(false);
+    const plugins = [
+      {
+        slug: "forms",
+        version: "2.1.0",
+        manifestDigest: "a".repeat(64),
+        // A field this reader's plugin SDK may not know stays as it is.
+        manifest: { slug: "forms", version: "2.1.0", tier: 1, tables: { entries: {} } },
+      },
+    ];
+    const parsed = ReleaseManifestSchema.safeParse({ ...MANIFEST, plugins });
+    expect(parsed.success && parsed.data.plugins).toEqual(plugins);
+    const badDigest = [{ ...plugins[0], manifestDigest: `sha256:${"a".repeat(64)}` }];
+    expect(ReleaseManifestSchema.safeParse({ ...MANIFEST, plugins: badDigest }).success).toBe(
+      false,
+    );
+    // A release before #1894 reads the new manifest: it drops the key and
+    // installs as before (manifestVersion stays 1).
+    const older = ReleaseManifestSchema.omit({ plugins: true });
+    const read = older.safeParse({ ...MANIFEST, plugins });
+    expect(read.success).toBe(true);
+    expect(read.success && "plugins" in read.data).toBe(false);
+  });
 });
 
 describe("compareImageDigests", () => {

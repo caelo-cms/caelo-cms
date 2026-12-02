@@ -18,12 +18,16 @@ import { z } from "zod";
 import { INFRA_CONTRACT_VERSION } from "../packages/provisioning/src/infra-contract.ts";
 import { isInfraContractPath } from "../packages/provisioning/src/release-contract.ts";
 import { compareSemver } from "../packages/provisioning/src/release-manifest.ts";
-import { OWNER_ACTION_MAX_CHARS } from "../packages/shared/src/release-manifest.ts";
+import {
+  OWNER_ACTION_MAX_CHARS,
+  type ReleasePlugin,
+} from "../packages/shared/src/release-manifest.ts";
 import {
   formatFindings,
   lintMigrationsSince,
   outOfOrderMigrationsSince,
 } from "./migration-lint.ts";
+import { shippedReleasePlugins } from "./release-plugins.ts";
 
 /** Repo-relative path of the release-cut declaration. */
 export const RELEASE_META_PATH = "release-meta.json";
@@ -461,6 +465,8 @@ export interface ReleaseCheckResult {
   readonly contractMigrations: boolean;
   /** What `meta.lastContractVersion` must be (see {@link expectedLastContractVersion}). */
   readonly lastContractVersion: string | null;
+  /** #1894 — the shipped plugins the manifest names (empty when projecting them failed: an error). */
+  readonly plugins: readonly ReleasePlugin[];
 }
 
 /**
@@ -526,7 +532,17 @@ export async function runReleaseChecks(
     previousTag,
     previous: previousTag ? lastContractVersionAt(previousTag, opts.repoRoot) : null,
   });
-  return { errors, warnings, previousTag, contractMigrations, lastContractVersion };
+  // #1894 — every shipped plugin's manifest goes into the signed manifest,
+  // so the Owner can approve a changed one before installing.
+  let plugins: ReleasePlugin[] = [];
+  try {
+    plugins = await shippedReleasePlugins(opts.repoRoot);
+  } catch (e) {
+    errors.push(
+      `the shipped plugins cannot be described in the release manifest: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  return { errors, warnings, previousTag, contractMigrations, lastContractVersion, plugins };
 }
 
 /**

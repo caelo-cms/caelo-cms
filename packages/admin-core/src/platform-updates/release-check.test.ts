@@ -165,6 +165,7 @@ describe("predictReleaseRoute (#817)", () => {
       latestVersion: CAELO_VERSION,
       infraChange: null,
       ownerAction: null,
+      plugins: null,
     });
     expect(reads).toBe(0);
   });
@@ -174,6 +175,7 @@ describe("predictReleaseRoute (#817)", () => {
       ...found,
       infraChange: null,
       ownerAction: null,
+      plugins: null,
     });
   });
 
@@ -204,6 +206,29 @@ describe("predictReleaseRoute (#817)", () => {
             : manifest(version),
       }),
     });
-    expect(r).toEqual({ ...found, infraChange: false, ownerAction: "Re-enter the SMTP password." });
+    expect(r).toEqual({
+      ...found,
+      infraChange: false,
+      ownerAction: "Re-enter the SMTP password.",
+      plugins: null,
+    });
+
+    // #1894 — and its shipped plugins, as the manifest names them.
+    const plugins = [
+      {
+        slug: "forms",
+        version: "2.0.0",
+        manifestDigest: "f".repeat(64),
+        manifest: { slug: "forms", version: "2.0.0", tier: 1 },
+      },
+    ];
+    const withPlugins = await predictReleaseRoute(found, {
+      provider: "gcp",
+      readManifest: async (version) => ({
+        ok: true,
+        manifest: version === "99.0.0" ? manifest(version, { plugins }) : manifest(version),
+      }),
+    });
+    expect(withPlugins).toEqual({ ...found, infraChange: false, ownerAction: null, plugins });
   });
 });

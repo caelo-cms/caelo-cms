@@ -533,6 +533,10 @@ import {
   previewApproveReleaseOp,
   proposeApproveReleaseOp,
 } from "./ops/plugins/release_approval.js";
+import {
+  offeredReleaseChangesOp,
+  preapproveReleasesOp,
+} from "./ops/plugins/release_preapproval.js";
 import { reloadPluginOp } from "./ops/plugins/reload.js";
 import { executeUninstallPluginOp, proposeUninstallPluginOp } from "./ops/plugins/uninstall.js";
 import {
@@ -1749,6 +1753,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listPluginApprovalsOp);
   registry.register(previewApproveReleaseOp);
   registry.register(proposeApproveReleaseOp);
+  // #1894 — approve a release's shipped-plugin changes before installing it.
+  registry.register(offeredReleaseChangesOp);
+  registry.register(preapproveReleasesOp);
   registry.register(rejectPluginOp);
   registry.register(revalidatePluginOp);
   registry.register(reloadPluginOp);

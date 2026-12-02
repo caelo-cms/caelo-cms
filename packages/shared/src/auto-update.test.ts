@@ -59,6 +59,7 @@ function input(over: Partial<AutoUpdateInput> & { version?: string; publishedHou
     upgraderAvailable: true,
     convergeAvailable: true,
     skippedVersion: null,
+    pluginsAwaitingApproval: [],
     now: NOW,
     ...rest,
   } satisfies AutoUpdateInput;
@@ -398,6 +399,49 @@ describe("decideAutoUpdate — the Owner skipped a scheduled install (#868)", ()
       input({ skippedVersion: VERSIONS.patch, facts: { ...FACTS, contractMigrations: true } }),
     );
     expect(d.action).toBe("manual");
+  });
+});
+
+describe("decideAutoUpdate — plugin changes the Owner has not approved (#1894)", () => {
+  it("waits for the approval and names the plugins and where to approve", () => {
+    const d = decideAutoUpdate(input({ pluginsAwaitingApproval: ["forms", "seo"] }));
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.pluginApproval).toBe(true);
+    expect(d.paused).toBe(false);
+    // Waits for the Owner, not for a time.
+    expect(d.until).toBeNull();
+    expect(d.reason).toContain("forms, seo");
+    expect(d.reason).toContain("Settings → Updates");
+    expect(d.reason).toContain("would stop on the live site");
+  });
+
+  it("installs once every change is approved", () => {
+    const d = decideAutoUpdate(input({ pluginsAwaitingApproval: [] }));
+    expect(d.action).toBe("install");
+  });
+
+  it("asks for the approval during the soak too, so the Owner can give it early", () => {
+    const d = decideAutoUpdate(input({ publishedHoursAgo: 2, pluginsAwaitingApproval: ["forms"] }));
+    expect(d.action === "wait" && d.pluginApproval).toBe(true);
+  });
+
+  it("leaves the decisions that never install automatically as they are", () => {
+    const manual = decideAutoUpdate(
+      input({ pluginsAwaitingApproval: ["forms"], facts: { ...FACTS, contractMigrations: true } }),
+    );
+    expect(manual.action).toBe("manual");
+    const notify = decideAutoUpdate(
+      input({
+        pluginsAwaitingApproval: ["forms"],
+        policy: { ...POLICY, mode: "notify" as const },
+      }),
+    );
+    expect(notify.action).toBe("notify");
+    const paused = decideAutoUpdate(
+      input({ pluginsAwaitingApproval: ["forms"], policy: { ...POLICY, paused: true } }),
+    );
+    expect(paused.action === "wait" && paused.paused && !paused.pluginApproval).toBe(true);
   });
 });
 

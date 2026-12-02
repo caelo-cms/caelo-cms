@@ -265,6 +265,32 @@ const FIXTURE_SCRIPT = `
                    VALUES (\${r.id}, 'verify', 'success', 'Release information verified.'),
                           (\${r.id}, 'finish', 'warn', 'Stopped: needs one step by hand.')\`;
         });
+    } else if (op === "plugin-changes") {
+      // #1894 — what the release check stores from the newest release's
+      // manifest: the active plugin E2E_SLUG in a release that adds an
+      // operation, which exists nowhere but in this entry.
+      const { releaseManifestDigest } = await import("@caelo-cms/plugin-sandbox");
+      const [row] = await tx\`SELECT manifest_json FROM plugins
+                 WHERE slug = \${process.env.E2E_SLUG} AND status = 'active'\`;
+      if (!row) throw new Error("plugin not active: " + process.env.E2E_SLUG);
+      const manifest = {
+        ...row.manifest_json,
+        version: process.env.E2E_LATEST,
+        operations: [...(row.manifest_json.operations ?? []), "e2e_release_only"],
+      };
+      const entry = {
+        slug: process.env.E2E_SLUG,
+        version: process.env.E2E_LATEST,
+        manifestDigest: releaseManifestDigest(manifest),
+        manifest,
+      };
+      await tx\`UPDATE release_check_cache
+                 SET latest_plugins = (\${JSON.stringify([entry])}::text)::jsonb WHERE id = 1\`;
+      await tx\`DELETE FROM plugin_release_preapprovals WHERE slug = \${process.env.E2E_SLUG}
+                 AND source = 'owner' AND applied_at IS NULL\`;
+    } else if (op === "plugin-changes-wipe") {
+      await tx\`UPDATE release_check_cache SET latest_plugins = NULL WHERE id = 1\`;
+      await tx\`DELETE FROM plugin_release_preapprovals WHERE release_version = \${process.env.E2E_LATEST}\`;
     } else if (op === "checked-ago") {
       // What the hourly release check leaves behind, E2E_MINUTES ago; no
       // E2E_LATEST = that check failed (it reached no release).
@@ -285,7 +311,8 @@ const FIXTURE_SCRIPT = `
         UPDATE release_check_cache
            SET latest_version = NULL, release_url = NULL, release_notes = NULL,
                published_at = NULL, latest_infra_change = NULL, infra_change_from = NULL,
-               latest_owner_action = NULL, fetched_at = '1970-01-01T00:00:00Z'
+               latest_owner_action = NULL, latest_plugins = NULL,
+               fetched_at = '1970-01-01T00:00:00Z'
          WHERE id = 1\`;
       await tx\`UPDATE platform_update_scheduler SET skipped_version = NULL, skipped_by = NULL,
                  skipped_at = NULL\`;
@@ -393,6 +420,50 @@ test("update_available: one Install button on top; the command is under Other wa
   ).toBeVisible();
   await page.getByTestId("copy-upgrade-command").click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(COMMAND);
+});
+
+test("#1894: plugin changes of the release are approved here before installing", async ({
+  page,
+}) => {
+  const SLUG = "seo";
+  runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
+  await login(page, "dev-owner@example.com", OWNER_PASSWORD);
+  await page.goto("/settings/plugins");
+  const activate = page.getByTestId(`activate-${SLUG}`);
+  if ((await activate.count()) > 0) {
+    await activate.click();
+    await expect(page.getByTestId(`activate-${SLUG}`)).toHaveCount(0, { timeout: 30_000 });
+  }
+  runBunInline(FIXTURE_SCRIPT, { E2E_OP: "plugin-changes", E2E_SLUG: SLUG, E2E_LATEST: LATEST });
+  try {
+    await page.goto("/settings/updates");
+    await expect(card(page)).toHaveAttribute("data-state", "update_available");
+    // Before the install, the page says the plugin would stop.
+    await expect(page.getByTestId("update-plugins-stopping")).toContainText(
+      `${SLUG} stops on your live site after this update until you approve its changes.`,
+    );
+    const plugin = page.getByTestId(`update-plugin-${SLUG}`);
+    await expect(plugin).toHaveAttribute("data-state", "needs_approval");
+    // The dialog's content is the release manifest's: this operation exists nowhere else.
+    await expect(plugin.getByTestId(`update-plugin-changes-${SLUG}`)).toContainText(
+      "e2e_release_only",
+    );
+    await page.getByTestId("open-install-dialog").click();
+    await expect(
+      page.getByTestId("install-dialog").getByTestId("install-dialog-plugins-stopping"),
+    ).toContainText(SLUG);
+    await page.keyboard.press("Escape");
+
+    await plugin.getByTestId(`preapprove-${SLUG}`).click();
+    await expect(plugin).toHaveAttribute("data-state", "approved");
+    await expect(plugin).toContainText("Approved, runs after the update");
+    await expect(page.getByTestId("update-plugins-stopping")).toHaveCount(0);
+    await page.getByTestId("update-plugin-changes").screenshot({
+      path: test.info().outputPath("plugin-changes-approved.png"),
+    });
+  } finally {
+    runBunInline(FIXTURE_SCRIPT, { E2E_OP: "plugin-changes-wipe", E2E_LATEST: LATEST });
+  }
 });
 
 test("no_permission: a Reviewer is told an Owner installs, with no action", async ({ page }) => {

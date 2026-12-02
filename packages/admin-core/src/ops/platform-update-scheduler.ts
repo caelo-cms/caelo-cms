@@ -57,6 +57,10 @@ import { recordAuditFromCtx } from "../audit.js";
 import { updateNotificationText } from "../platform-updates/notification-text.js";
 import { readUpdatePolicy } from "./platform-update-policy.js";
 import { endStaleRuns, supersedeRequestsAudited } from "./platform-update-requests.js";
+import {
+  pluginsAwaitingApproval,
+  readOfferedPluginChanges,
+} from "./plugins/release_preapproval.js";
 
 const handlerError = (operation: string, message: string) =>
   err({ kind: "HandlerError" as const, operation, message });
@@ -127,7 +131,11 @@ function notificationForDecision(
     case "install":
       return { kind: "scheduled", at: null };
     case "wait":
-      return d.paused ? { kind: "available" } : { kind: "scheduled", at: d.until };
+      // Paused, or waiting for the Owner's approval of plugin changes
+      // (#1894): the Owner acts, so the email offers the release.
+      return d.paused || d.pluginApproval
+        ? { kind: "available" }
+        : { kind: "scheduled", at: d.until };
     default:
       return { kind: "available" };
   }
@@ -266,6 +274,10 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
         `)) as unknown as { skipped_version: string | null }[]
       )[0]?.skipped_version ?? null;
 
+    // #1894 — the release's plugin changes the Owner has not approved yet
+    // (read from the same cache row as the release).
+    const pluginsWaiting = pluginsAwaitingApproval(await readOfferedPluginChanges(tx));
+
     let decision = decideAutoUpdate({
       policy,
       installedVersion: CAELO_VERSION,
@@ -275,6 +287,7 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       upgraderProblem: input.upgraderProblem,
       convergeAvailable: input.convergeAvailable,
       skippedVersion,
+      pluginsAwaitingApproval: pluginsWaiting,
       now: new Date(),
     });
 
@@ -298,6 +311,7 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
                 action: "wait",
                 until: null,
                 paused: false,
+                pluginApproval: false,
                 reason: `The automatic install of v${decision.version} is under way.`,
               }
             : {
@@ -322,6 +336,7 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
           action: "wait",
           until: null,
           paused: false,
+          pluginApproval: false,
           reason: `v${decision.version} installs automatically once the update to v${active[0].target_version} in progress has finished.`,
         };
       } else {
