@@ -319,7 +319,8 @@ function gcs(): Harness {
     pathMatchers: [
       {
         name: "public",
-        defaultService: "https://www.googleapis.com/compute/v1/projects/p/global/backendBuckets/site",
+        defaultService:
+          "https://www.googleapis.com/compute/v1/projects/p/global/backendBuckets/site",
         pathRules: [],
       },
     ],

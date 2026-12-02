@@ -23,7 +23,11 @@ function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
 }
 
 function states(live: Record<string, LiveState>, base: number | null = 7) {
-  return ContentStates.fromRecord({ base, live: new Map(Object.entries(live)), publishAt: PUBLISH_AT });
+  return ContentStates.fromRecord({
+    base,
+    live: new Map(Object.entries(live)),
+    publishAt: PUBLISH_AT,
+  });
 }
 
 describe("ContentStates", () => {

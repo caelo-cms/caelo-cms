@@ -185,7 +185,10 @@ import { computeRenderFingerprint } from "./quality/render-fingerprint.js";
 import type { RedirectReleasePlan } from "./redirects_release.js";
 import { setStagingOrigin } from "./staging_access.js";
 
-const triggerInput = z.object({
+// #1812 — strict: a build always renders every page, so an input that
+// names pages or lists to build (the removed `changedPageIds`,
+// `changedListIds`, `changedListTypeIds`) is refused, never ignored.
+const triggerInput = z.strictObject({
   targetName: z.string().optional(),
   repoRoot: z.string().optional(),
   /**
@@ -213,11 +216,7 @@ const triggerInput = z.object({
    * Only for staging targets.
    */
   qualityAudit: stagingAuditRequestSchema.optional(),
-})
-  // #1812 — strict: a build always renders every page, so an input that
-  // names pages or lists to build (the removed `changedPageIds`,
-  // `changedListIds`, `changedListTypeIds`) is refused, never ignored.
-  .strict();
+});
 
 /** The audit request a staging build without an explicit one records. */
 const OUTSIDE_CHAT_AUDIT: StagingAuditRequest = {
