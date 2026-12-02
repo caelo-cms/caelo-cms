@@ -71,6 +71,10 @@ async function startFixture(opts: {
       PUBLIC_STAGING_ADMIN_DATABASE_URL: process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
       // The browser talks to the fixture directly: no proxy in front.
       CAELO_TRUSTED_PROXY_HOPS: "0",
+      // #1812 — the fixture builds the whole site, the media other specs
+      // uploaded included: the admin server's media root (`MEDIA_ROOT_DIR`,
+      // else `data/media` under apps/admin).
+      MEDIA_ROOT_DIR: resolve(REPO_ROOT, "apps/admin", process.env.MEDIA_ROOT_DIR ?? "data/media"),
       CONSENT_SITE_RATINGS: opts.withRatings ? "1" : "0",
       CONSENT_SITE_FIREBASE_REWRITE: opts.firebaseRewrite ? "1" : "0",
     },
@@ -200,6 +204,11 @@ for (const firebaseRewrite of [false, true]) {
     let pageUrl = "";
 
     test.beforeAll(async () => {
+      // #1812 — the fixture builds the whole site: the pages every earlier
+      // spec left, not only its own. In CI that took 2–3 s for 20 pages
+      // (the build itself 0.17–0.25 s); the fixture's own readiness timer
+      // allows 120 s, so the hook may run past the 30 s default up to that.
+      test.setTimeout(150_000);
       const started = await startFixture({ withRatings: true, firebaseRewrite });
       fixture = started.proc;
       pageUrl = started.url;
@@ -283,6 +292,11 @@ test.describe("without a plugin that declares the visitor-id purpose", () => {
   let pageUrl = "";
 
   test.beforeAll(async () => {
+    // #1812 — the fixture builds the whole site: the pages every earlier
+    // spec left, not only its own. In CI that took 2–3 s for 20 pages
+    // (the build itself 0.17–0.25 s); the fixture's own readiness timer
+    // allows 120 s, so the hook may run past the 30 s default up to that.
+    test.setTimeout(150_000);
     const started = await startFixture({ withRatings: false, firebaseRewrite: false });
     fixture = started.proc;
     pageUrl = started.url;

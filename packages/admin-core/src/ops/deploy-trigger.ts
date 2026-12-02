@@ -69,6 +69,7 @@ import {
   err,
   ok,
   PhaseTimer,
+  type PhaseTiming,
   phaseTimingSchema,
   type Result,
   robotsRulesSchema,
@@ -185,21 +186,12 @@ import { computeRenderFingerprint } from "./quality/render-fingerprint.js";
 import type { RedirectReleasePlan } from "./redirects_release.js";
 import { setStagingOrigin } from "./staging_access.js";
 
-const triggerInput = z.object({
+// #1812 — strict: a build always renders every page, so an input that
+// names pages or lists to build (the removed `changedPageIds`,
+// `changedListIds`, `changedListTypeIds`) is refused, never ignored.
+const triggerInput = z.strictObject({
   targetName: z.string().optional(),
   repoRoot: z.string().optional(),
-  /** P13 ideas-pass — when supplied, the static-generator
-   *  re-bakes only these pages. Other pages keep their cached HTML.
-   *  Omitted = full-site rebuild. */
-  changedPageIds: z.array(z.string().uuid()).optional(),
-  /**
-   * Epic #1107 — shared lists and list types changed since the last
-   * build. With them (or changedPageIds) the build is incremental: the
-   * generator rebuilds the changed pages plus every page whose recorded
-   * render dependencies the change reaches (`render-deps.json`).
-   */
-  changedListIds: z.array(z.string().uuid()).optional(),
-  changedListTypeIds: z.array(z.string().uuid()).optional(),
   /**
    * #553 — a human's explicit decision to build PRODUCTION although the
    * staged build's quality check failed (no result). Recorded on the
@@ -215,6 +207,13 @@ const triggerInput = z.object({
    * when the build outlasts its wait). Default: a fresh id.
    */
   runId: z.string().uuid().optional(),
+  /**
+   * #1873 — the steps of the Stage that ran before this build (selecting
+   * the chats, classifying, merging), recorded first in the run's
+   * `phase_timings` as `stage.<step>`. They ran before the run started, so
+   * they lie outside its `started_at`…`finished_at`.
+   */
+  stagePhases: z.array(phaseTimingSchema).max(20).optional(),
   /**
    * #1319 — the Stage this staging build's quality audit belongs to (the
    * chat, its pre-merge classification, who staged it, or the pages a
@@ -320,8 +319,30 @@ const startPlan = z.object({
    * the new build serves go live with it; one saved since waits.
    */
   redirectChanges: z.array(z.object({ id: z.string(), revision: z.number().int() })),
+  /**
+   * #1873 — this op's own steps after the run's started_at (the checks
+   * before the build, recording the run, freezing the release), as
+   * `start.<step>` plus their sum as `start`.
+   */
+  phases: z.array(phaseTimingSchema),
 });
 type StartPlan = z.infer<typeof startPlan>;
+
+/**
+ * #1873 — the steps of `deploy.start_trigger` as the run records them: each
+ * as `start.<step>`, then the whole as the top-level `start`, which lies
+ * inside the run's started_at…finished_at like every top-level step.
+ */
+function startPhases(timer: PhaseTimer): PhaseTiming[] {
+  const steps = timer.phases();
+  const total: PhaseTiming = { phase: "start", ms: timer.totalMs() };
+  const peaks = steps.flatMap((p) => (p.peakRssMb === undefined ? [] : [p.peakRssMb]));
+  if (peaks.length > 0) total.peakRssMb = Math.max(...peaks);
+  if (steps.some((p) => p.cpuMs !== undefined)) {
+    total.cpuMs = steps.reduce((n, p) => n + (p.cpuMs ?? 0), 0);
+  }
+  return [...steps.map((p) => ({ ...p, phase: `start.${p.phase}` })), total];
+}
 
 /** Record a run that a gate refused before it started (Ops and the bell show it). */
 async function recordBlockedRun(
@@ -355,6 +376,9 @@ export const startTriggerOp = defineOperation({
   output: startPlan,
   handler: async (ctx, input, tx) => {
     const startedAt = await runStartedAt(tx);
+    // #1873 — the checks before the build are part of every Stage's wait:
+    // timed from the run's started_at, recorded with the run.
+    const timer = new PhaseTimer(undefined, { memory: "boundaries" });
     const targetRows = (await tx.execute(
       input.targetName
         ? sql`SELECT ${TARGET_COLUMNS} FROM deploy_targets WHERE name = ${input.targetName} LIMIT 1`
@@ -418,6 +442,7 @@ export const startTriggerOp = defineOperation({
         });
       }
     }
+    timer.lap("seo");
     // #1240 — every build, whatever it merged: a page published in the panel
     // leaves a Stage nothing to merge, and a rebuild merges nothing at all, so
     // the merge's gate alone let them reach the generator's render gate.
@@ -445,11 +470,13 @@ export const startTriggerOp = defineOperation({
       linkNotice = links.notice;
       referenceCheck = links.audit;
     }
+    timer.lap("references");
     // #1008 — a site built without an active plugin lacks what it adds. A
     // Stage records and reports it; production refuses (no override: the
     // fix is to get the plugin running, not to ship without it).
     const pluginProblems =
       target.env === "staging" || target.env === "production" ? await activePluginProblems(tx) : [];
+    timer.lap("plugins");
     if (target.env === "production" && pluginProblems.length > 0) {
       const message = describePluginProblems(pluginProblems);
       await recordBlockedRun(tx, ctx, {
@@ -481,6 +508,7 @@ export const startTriggerOp = defineOperation({
       }
       override = gate.override;
     }
+    timer.lap("quality-gate");
 
     // #1330 — a staging build renders the live host like every build (one
     // build, copied live by Publish live, #1003); the staging gateway
@@ -510,6 +538,7 @@ export const startTriggerOp = defineOperation({
     // still renders what this Stage's quality check saw (taken before the
     // generator runs: a change landing mid-build counts as unchecked).
     const fingerprint = target.env === "staging" ? await computeRenderFingerprint(tx) : null;
+    timer.lap("fingerprint");
 
     // The run row commits with this transaction, as `running` with its
     // lease: the deployments page shows it and its progress lands.
@@ -542,6 +571,7 @@ export const startTriggerOp = defineOperation({
         WHERE id = ${input.runId}::uuid
       `);
     }
+    timer.lap("record-run");
     // #1329 — the projection's release sections (the plugin registry and
     // each plugin's published rows) are frozen with the build, as the
     // build reads the site: a Stage shows exactly this state on staging and
@@ -569,19 +599,23 @@ export const startTriggerOp = defineOperation({
         });
       }
     }
+    const publishAt = await deployRunStartedAt(tx, input.runId);
+    const redirectChanges =
+      target.env === "production"
+        ? (await loadStagedChanges(tx)).map((c) => ({ id: c.id, revision: c.revision }))
+        : [];
+    timer.lap("release");
     return ok({
       runId: input.runId,
       target: rowToTarget(target),
-      publishAt: await deployRunStartedAt(tx, input.runId),
+      publishAt,
       buildOrigin,
       pluginProblems,
       linkWarnings,
       linkNotice,
       override,
-      redirectChanges:
-        target.env === "production"
-          ? (await loadStagedChanges(tx)).map((c) => ({ id: c.id, revision: c.revision }))
-          : [],
+      redirectChanges,
+      phases: startPhases(timer),
     });
   },
 });
@@ -890,6 +924,13 @@ async function runTrigger(
   // #1271 — each step also records the admin's peak RSS while it ran.
   const timer = PhaseTimer.withMemory();
   const plan = started.value as StartPlan;
+  // #1873 — the whole Stage per step: what ran before the run (the merge,
+  // as `stage.*`), then deploy.start_trigger's checks (`start`, inside the
+  // run's span), then the build's own steps.
+  timer.record([
+    ...(input.stagePhases ?? []).map((p) => ({ ...p, phase: `stage.${p.phase}` })),
+    ...plan.phases,
+  ]);
   const sys = systemContextOf(ctx);
   const runKind = plan.target.env === "staging" ? "stage" : "build";
   const provider = process.env.CAELO_PROVIDER;
@@ -1010,9 +1051,6 @@ async function runTrigger(
       target,
       repoRoot,
       publishAt: plan.publishAt,
-      changedPageIds: input.changedPageIds,
-      changedListIds: input.changedListIds,
-      changedListTypeIds: input.changedListTypeIds,
       syncCurrent: publisher.servesCurrentDir,
       retainBuilds: retainedBuildsFor(publisher),
       mediaDelivery: mediaDeliveryFor(publisher),

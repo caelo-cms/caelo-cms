@@ -13,12 +13,14 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 | Plugin workers | `pluginWorkerTasks` (`packages/admin-core/src/scheduler/plugin-workers.ts`), over the registry in `packages/plugin-host/src/scheduler.ts` |
 | Plugin change consumers | `pluginChangeConsumersTask` (same file): `core:plugin-change-consumers`, every tick |
 | Content-feed full passes | `core:content-feed` (core-tasks.ts), every tick, a slice of 90 seconds (`runContentFeedPasses`, `packages/plugin-host/src/content-feed/pass.ts`; docs/content-feed.md) |
-| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.claim` / `scheduled_tasks.finish` |
+| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.due` / `scheduled_tasks.claim` / `scheduled_tasks.finish` |
 | Interval | install knob `schedulerIntervalMinutes`, 1–15, default 5 |
 
 ## How a tick runs
 
-For each task, in order:
+First `scheduled_tasks.due` says, in one statement for the whole list (one more per 2,000 tasks: no manifest limit bounds the plugin workers), which tasks can be due within the next 15 seconds; the others are skipped without a transaction each (#1853). The answer only filters: it leaves out a task that cannot be claimed for 15 seconds (due later, or leased longer), the tick asks again whenever 15 seconds have passed, and the claim below still decides what runs. So a task that turns due while a slow task ahead of it runs is claimed in the same tick. A key the due-table's rule refuses (a control or invisible character, or a `/`, in a plugin worker's name) is never asked for, never written and stops nothing: every tick reports it as a failed run, in its answer and its log. The tick checks each key with the code's rule (`SCHEDULED_TASK_KEY`) before the read, because the claim and the finish judge by that rule, while the table's `[:cntrl:]` depends on the database's locale and lets a zero-width space through under glibc; the read's own check by the table's rule stays as the backstop.
+
+Then for each listed task, in order:
 
 1. `scheduled_tasks.claim` leases it. The claim succeeds only when the task is due and no other tick holds it, so concurrent ticks on several admin instances run it once. A task the table has never seen is due at once.
 2. The tick runs the task. It stops waiting after the task's lease. Such a run keeps its lease until the lease expires, so no other tick starts it twice.
@@ -26,7 +28,7 @@ For each task, in order:
 
 The tick stops claiming once its budget (4 minutes) is spent. Tasks it did not reach stay unclaimed and run on the next tick. Every-tick tasks come first, because they are cheap.
 
-A task that throws is recorded as `failed` on its row and runs again at its next due time. It never stops the tick, and the scheduler gets a 200. A failing due-table op (the database) fails the tick, and the scheduler's next call retries.
+A task that throws is recorded as `failed` on its row and runs again at its next due time. It never stops the tick, and the scheduler gets a 200. Neither does one task's bookkeeping: a claim that fails for one task reports that task as failed (it did not run, nothing is leased, it is due again next tick), and a finish that fails (another tick took the lease over, or the database refused) reports it as failed with "its outcome was not recorded"; the tick goes on with the next task. A failing due-read (the database) fails the tick, and the scheduler's next call retries.
 
 ## Every request starts the same way (#1361)
 
@@ -44,6 +46,7 @@ The tick's `core:plugin-change-consumers` task drains every change consumer and 
 
 - **Core maintenance:** add an entry to `coreScheduledTasks`, with a `core:<name>` key and a cadence. The body resolves with an optional one-line summary, or throws with a message that names the cause. Do not add a `setInterval`: `scripts/no-background-timers.test.ts` fails on any new one.
 - **A plugin's periodic work:** declare it in `manifest.workers[]` with a cron pattern. It runs at that cadence, rounded up to the tick. A run must finish within its 5-minute lease, so the plugin chunks larger work (the `_run_pending_units` pattern). A worker that recomputes published rows from visitor data declares `publicDatabases: "each"`: it runs once against cms_public and once against cms_public_staging, each run seeing only that database (#1333). A failed run fails the task row. A runtime-installed plugin's worker runs the same way, each run a sandboxed call of the background pool with the `worker` budget (240 s, [external-plugin-brokers.md](./external-plugin-brokers.md) §4.4), and its private storage on main as the plugin actor (#1729). The validator parses the pattern with croner (`parseWorkerCron`, the scheduler's own parse) in every review and refuses one it cannot parse, naming the worker; an already-approved artifact whose pattern a newer croner refuses still loads, with only that worker off the schedule (#1720). Plugin health (`list_plugins`, `get_plugin`, Settings → Plugins) reports such a worker for as long as a live server keeps it off, from that server's `plugin_runtime` row, not only for the 7 days its `plugin_errors` entry is shown; a load with the pattern fixed clears it, and the error entry stays as history (#1728).
+- **A plugin's scheduled batch:** a batch operation with the `schedule` trigger becomes the task `plugin-batch:<slug>/<operation>`, due on its cron; the task only queues a run of the batch job ([plugin-batches.md](../plugin-batches.md)). Migration 1020 added that key form to the due-table. Before it, the table's rule knew only `core:` and `plugin:` keys, the tick skipped every batch key without a line, and no scheduled batch ever ran. A batch whose operation name cannot be a key (a `/` or a control character) is logged and left out, like a worker's.
 - **Long work** (minutes, a browser, a crawl) does not belong on the tick. It runs in a reporting job, a container job that reports back by request ([reporting-jobs.md](./reporting-jobs.md)); the tick only restarts one whose lease ran out (`core:reporting-jobs`).
 
 No task may build or publish production (CLAUDE.md §2). `scripts/no-automatic-production-deploy.test.ts` pins that, and pins the plugin-data task as the one caller of `runPluginDataBuildIfDue`.

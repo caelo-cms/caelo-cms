@@ -30,6 +30,8 @@ import {
   type ExecutionContext,
   isNewerVersion,
   OWNER_ACTION_MAX_CHARS,
+  RELEASE_PLUGINS_MAX,
+  ReleasePluginSchema,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -100,6 +102,14 @@ export const releaseCheckOutcomeSchema = z.discriminatedUnion("reached", [
        * declared, the manifest could not be read, or nothing to install.
        */
       ownerAction: z.string().min(1).max(OWNER_ACTION_MAX_CHARS).nullable(),
+      /**
+       * #1894 — the release manifest's shipped plugins (their manifests and
+       * digests), so Settings → Updates can show what the release changes
+       * of each and the Owner can approve it before installing. null = the
+       * manifest names none (a release before #1894), could not be read,
+       * or nothing to install.
+       */
+      plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).nullable(),
     })
     .strict(),
   checkFailedSchema,
@@ -218,7 +228,7 @@ export async function predictReleaseRoute(
   if (!outcome.reached) return outcome;
   // Not newer than what runs: there is no install to route.
   if (!isNewerVersion(outcome.latestVersion, CAELO_VERSION)) {
-    return { ...outcome, infraChange: null, ownerAction: null };
+    return { ...outcome, infraChange: null, ownerAction: null, plugins: null };
   }
   const facts = await readReleaseFacts(
     {
@@ -234,6 +244,7 @@ export async function predictReleaseRoute(
     ...outcome,
     infraChange: "unavailable" in facts ? null : facts.infraChange,
     ownerAction: target.ok ? (target.manifest.ownerAction ?? null) : null,
+    plugins: target.ok ? (target.manifest.plugins ?? null) : null,
   };
 }
 
@@ -260,6 +271,7 @@ export async function writeReleaseCheck(
         publishedAt: null,
         infraChange: null,
         ownerAction: null,
+        plugins: null,
       };
   const cooldown =
     onlyIfOlderThanMs === undefined
@@ -273,6 +285,7 @@ export async function writeReleaseCheck(
            published_at   = ${release.publishedAt}::timestamptz,
            latest_infra_change = ${release.infraChange}::boolean,
            latest_owner_action = ${release.ownerAction},
+           latest_plugins = (${release.plugins === null ? null : JSON.stringify(release.plugins)}::text)::jsonb,
            infra_change_from   = ${outcome.reached ? CAELO_VERSION : null},
            fetched_at     = now()
      WHERE id = 1 AND ${cooldown}

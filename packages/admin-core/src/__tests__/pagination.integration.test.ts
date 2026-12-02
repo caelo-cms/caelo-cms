@@ -105,7 +105,7 @@ async function createPage(slug: string, title: string, parentPageId?: string): P
   ).pageId;
 }
 
-async function build(runId: string, changedPageIds?: string[]) {
+async function build(runId: string) {
   return adapter.withAdminTransaction(SYS, (tx) =>
     generateSite({
       publishAt: new Date().toISOString(),
@@ -121,7 +121,6 @@ async function build(runId: string, changedPageIds?: string[]) {
       },
       runId,
       repoRoot: root,
-      ...(changedPageIds ? { changedPageIds } : {}),
     }),
   );
 }
@@ -356,7 +355,7 @@ describe("#1257 paginated overview — static build", () => {
 
   it("reports a list cut at the query cap instead of cutting it silently", async () => {
     const runId = "t1257-capped";
-    const result = await build(runId, [ids.capped]);
+    const result = await build(runId);
     expect(result.truncatedLists).toEqual([
       {
         pageSlug: "t1257-capped",
@@ -399,6 +398,6 @@ describe("#1257 paginated overview — static build", () => {
       pageId: ids.noPager,
     });
     expect(preview.missingSlots).toContain("list-pager-missing:guides");
-    await expect(build("t1257-nopager", [ids.noPager])).rejects.toThrow(/renders no pager/);
+    await expect(build("t1257-nopager")).rejects.toThrow(/renders no pager/);
   });
 });

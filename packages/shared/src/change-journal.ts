@@ -430,6 +430,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   mcp_token_pending_actions: QUEUE,
   owner_settings_pending_actions: QUEUE,
   plugin_pending_actions: QUEUE,
+  plugin_release_preapprovals:
+    "#1894: the Owner's approvals of shipped-plugin manifests given besides the current one; the plugin host applies one onto the journaled plugins row, and its projection trigger publishes them to the gateways",
   quality_pending_actions: QUEUE,
   role_pending_actions: QUEUE,
   site_defaults_pending_actions: QUEUE,

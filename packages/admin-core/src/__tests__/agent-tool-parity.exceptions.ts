@@ -232,6 +232,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "email_config.list_pending": PENDING_QUEUE,
   "domains.list_pending": PENDING_QUEUE,
   "redirects.list_pending": PENDING_QUEUE,
+  "plugins.offered_release_changes": {
+    kind: "covered",
+    by: ["get_caelo_update"],
+    note: "#1894 — Settings → Updates' read; `platform_updates.get` (get_caelo_update) carries the same offered plugin changes",
+  },
   "plugins.list_approvals": {
     kind: "covered",
     by: ["list_plugins"],
@@ -342,7 +347,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "chat.rename_session": { kind: "internal", reason: "chat sidebar UI (session title)" },
   "chat.archive_session": { kind: "internal", reason: "chat sidebar UI (session lifecycle)" },
   "chat.branch_edited_modules": { kind: "internal", reason: "/edit preview + pending-changes UI" },
-  "chat.branch_edited_entities": { kind: "internal", reason: "/edit preview + pending-changes UI" },
   "chat.branch_change_count": { kind: "internal", reason: "/edit toolbar pending-changes pill" },
   "chat.list_active_pages": {
     kind: "internal",
@@ -375,10 +379,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason:
       "pre-v0.12 placement-content read kept for plugin actors (#397); the AI reads placement content through content_instances",
-  },
-  "snapshots.publish_impact_pages": {
-    kind: "internal",
-    reason: "publish dialog read; publishing a chat is the operator's review step",
   },
   "ai_providers.get_mode": {
     kind: "internal",

@@ -124,6 +124,7 @@ import type { ListHolder, ListPageContext } from "./lists/resolve.js";
 import { parseLinkFieldValue } from "./lists/resolve-values.js";
 import { stripCdataGuards } from "./strip-cdata.js";
 import { placeholderContexts } from "./template-contexts.js";
+import { forEachKey, newRenderKeys, renderMustache, replaceKeys } from "./template-parse-cache.js";
 import { renderSections, type SectionPartialResolver } from "./template-sections.js";
 import {
   type PlacedPartial,
@@ -152,15 +153,15 @@ export {
 // {{href}} test pins this; any leak of the default escape fails.
 Mustache.escape = (s: unknown): string => (s === null || s === undefined ? "" : String(s));
 
-// No parse cache. Mustache keeps the parsed tokens of every template it
-// renders, keyed by the full template text, for the life of the process,
-// and never evicts. The text this engine hands Mustache is different on
-// every call — the sentinels carry a per-call UUID, and list entries,
-// nested modules and link references are pasted in before Mustache runs —
-// so the cache never hits and only grows: every module of every page
-// stayed in memory for good, ~30x its own size (a 280 KB page ~2-5 MB).
-// The searchVIU admin and its Stage's generator were OOM-killed on a 2 GiB
-// container by it (2026-11-01). Parsing anew is what every call did anyway.
+// Mustache's own parse cache stays off. It keeps the parsed tokens of every
+// template it renders, keyed by the full text, for the life of the process,
+// and never evicts; this engine's text carries per-render keys, so it never
+// hit and only grew: every module of every page stayed in memory for good,
+// ~30x its own size (the searchVIU admin and its Stage's generator were
+// OOM-killed on a 2 GiB container by it, 2026-11-01). The engine parses
+// each distinct module text once through its own bounded cache instead,
+// with the per-render keys taken out of the parse (#1873,
+// `template-parse-cache.ts`).
 Mustache.templateCache = undefined;
 
 /**
@@ -458,7 +459,8 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   // outside: a module author who pastes the literal `__CAELO_TPL_…__`
   // pattern into their HTML can't break loud-raw restore by
   // intercepting the sentinel for a known-key sentinel — they would
-  // have to guess the UUID minted at render time.
+  // have to guess the UUID minted at render time. (The parse does not
+  // see the UUID: `template-parse-cache.ts`, #1873.)
   //
   // The same sentinels also carry DATA through the render (#1053): every
   // value the engine pastes into the template before Mustache runs — a
@@ -468,7 +470,8 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   // tag a second time. Values Mustache substitutes itself are never
   // re-parsed, so only these pre-pasted ones need it.
   const sentinels = new Map<string, string>();
-  const sentinelPrefix = `__CAELO_TPL_${globalThis.crypto.randomUUID()}_`;
+  const keys = newRenderKeys();
+  const sentinelPrefix = keys.sentinel;
   const mkSentinel = (original: string): string => {
     const key = `${sentinelPrefix}${sentinels.size}__`;
     sentinels.set(key, original);
@@ -654,44 +657,41 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
   //    of literal text are shielded from Mustache's parser first (see
   //    shieldLiteralText) and put back right after, BEFORE the sentinels:
   //    a shielded run may hold sentinels, which step 5 then restores.
+  //    Each distinct text is parsed once (template-parse-cache.ts, #1873).
   const literals: string[] = [];
-  const literalPrefix = `__CAELO_TXT_${globalThis.crypto.randomUUID()}_`;
+  const literalPrefix = keys.literal;
   const shielded = shieldLiteralText(html, (text) => {
     literals.push(text);
     return `${literalPrefix}${literals.length - 1}__`;
   });
-  let rendered = Mustache.render(shielded, view);
+  let rendered = renderMustache(shielded, view, keys);
   if (literals.length > 0) {
-    rendered = rendered.replace(
-      new RegExp(`${literalPrefix}(\\d+)__`, "g"),
-      (key, i: string) => literals[Number(i)] ?? key,
-    );
+    rendered = replaceKeys(rendered, literalPrefix, (_key, i) => literals[i]);
   }
 
   // 5. Restore sentinels in one pass. A single replace never re-scans
   //    the text it inserts, so restored content cannot be mistaken for a
   //    sentinel (and a list of N items costs one scan, not N).
-  const sentinelRe = new RegExp(`${sentinelPrefix}\\d+__`, "g");
   const restore = (): string =>
     sentinels.size === 0
       ? rendered
-      : rendered.replace(sentinelRe, (key) => sentinels.get(key) ?? key);
+      : replaceKeys(rendered, sentinelPrefix, (key) => sentinels.get(key));
   // The same restore, saying where it pasted the text of `keys` (#1822).
-  const restoreTracked = (keys: ReadonlySet<string>): TrackedRestore => {
+  const restoreTracked = (tracked: ReadonlySet<string>): TrackedRestore => {
     let html = "";
     let at = 0;
     const ranges = new Map<string, [number, number][]>();
-    for (const m of rendered.matchAll(sentinelRe)) {
-      html += rendered.slice(at, m.index);
-      const text = sentinels.get(m[0]) ?? m[0];
-      if (keys.has(m[0])) {
-        const list = ranges.get(m[0]) ?? [];
+    forEachKey(rendered, sentinelPrefix, (key, _n, start) => {
+      html += rendered.slice(at, start);
+      const text = sentinels.get(key) ?? key;
+      if (tracked.has(key)) {
+        const list = ranges.get(key) ?? [];
         list.push([html.length, html.length + text.length]);
-        ranges.set(m[0], list);
+        ranges.set(key, list);
       }
       html += text;
-      at = m.index + m[0].length;
-    }
+      at = start + key.length;
+    });
     return { html: html + rendered.slice(at), ranges };
   };
   let final = restore();

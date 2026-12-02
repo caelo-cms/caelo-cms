@@ -43,11 +43,12 @@ const SNAPSHOT_BATCH = 100;
  * five batches where one should do, and on the main line alone the whole
  * window can pass without one. They are left out through the partial
  * indexes of migration 0995, whose predicate this is, letter for letter
- * (the planner matches it literally).
+ * (the planner matches it literally; pages-recently-edited.test.ts fails
+ * when the two drift apart).
  */
-const NOT_A_PLUGIN_WRITE = sql.raw(
-  "ss.op_kind <> ALL (ARRAY['plugin_storage.insert', 'plugin_storage.update', 'plugin_storage.delete'])",
-);
+export const NOT_A_PLUGIN_WRITE_PREDICATE =
+  "op_kind <> ALL (ARRAY['plugin_storage.insert', 'plugin_storage.update', 'plugin_storage.delete'])";
+const NOT_A_PLUGIN_WRITE = sql.raw(`ss.${NOT_A_PLUGIN_WRITE_PREDICATE}`);
 
 export const listRecentlyEditedPagesOp = defineOperation({
   name: "pages.list_recently_edited",

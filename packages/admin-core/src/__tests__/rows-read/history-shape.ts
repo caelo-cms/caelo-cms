@@ -86,6 +86,14 @@ export interface HistoryShapeInput {
   /** History per page relative to searchVIU's (1 = the same). */
   readonly factor: number;
   /**
+   * The page count what is pending is scaled by (default: `pages`). A
+   * comparison of two site sizes gives both the same number here, so the
+   * larger site has more pages and more closed history but the same open
+   * work: what an editor or a Stage reads of pending changes follows the
+   * work in progress, not the site.
+   */
+  readonly pendingPages?: number;
+  /**
    * Names this call's rows: a second call with another generation adds
    * history to the same fixture instead of colliding with the first.
    */
@@ -167,21 +175,27 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
   const per = SEARCHVIU_PER_PAGE;
   const count = (perPage: number, least = 1) => Math.max(least, Math.round(perPage * n * factor));
 
-  // --- The entities the history is about, numbered so a row picks one by index.
+  // --- The entities the history is about, numbered so a row picks one by
+  // index. Numbered by what they are (slug, module, content), not by their
+  // random ids: every run of a size then gives the same pages, instances,
+  // modules and lists the same history and the same pending edits, so a
+  // flow that opens a given page measures the same work each run (the
+  // flow budget, #1853). Rows alike in all of that are alike in content.
   await tx.unsafe(`
     DROP TABLE IF EXISTS sg_ci, sg_pg, sg_mod, sg_list;
     CREATE TEMP TABLE sg_ci ON COMMIT DROP AS
-      SELECT id, module_id, slug, display_name, version, "values",
-             row_number() OVER (ORDER BY id) AS rn FROM content_instances;
+      SELECT ci.id, ci.module_id, ci.slug, ci.display_name, ci.version, ci."values",
+             row_number() OVER (ORDER BY m.slug, ci.slug, ci."values"::text, ci.id) AS rn
+        FROM content_instances ci JOIN modules m ON m.id = ci.module_id;
     CREATE UNIQUE INDEX ON sg_ci (rn);
     CREATE TEMP TABLE sg_pg ON COMMIT DROP AS
-      SELECT p.*, row_number() OVER (ORDER BY id) AS rn FROM pages p;
+      SELECT p.*, row_number() OVER (ORDER BY p.slug, p.current_path, p.id) AS rn FROM pages p;
     CREATE UNIQUE INDEX ON sg_pg (rn);
     CREATE TEMP TABLE sg_mod ON COMMIT DROP AS
-      SELECT m.*, row_number() OVER (ORDER BY id) AS rn FROM modules m WHERE deleted_at IS NULL;
+      SELECT m.*, row_number() OVER (ORDER BY m.slug, m.id) AS rn FROM modules m WHERE deleted_at IS NULL;
     CREATE UNIQUE INDEX ON sg_mod (rn);
     CREATE TEMP TABLE sg_list ON COMMIT DROP AS
-      SELECT l.*, row_number() OVER (ORDER BY id) AS rn FROM lists l WHERE deleted_at IS NULL;
+      SELECT l.*, row_number() OVER (ORDER BY l.slug, l.id) AS rn FROM lists l WHERE deleted_at IS NULL;
     CREATE UNIQUE INDEX ON sg_list (rn);
     ANALYZE sg_ci; ANALYZE sg_pg; ANALYZE sg_mod; ANALYZE sg_list`);
   const size = async (table: string): Promise<number> =>
@@ -424,7 +438,10 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
     return { headers: headerCount, instanceSnapshots, pluginRowSnapshots };
   }
   // The shared draft: what is pending now.
-  const pending = count(per.draftPendingHeaders, 10);
+  const pendingPages = input.pendingPages ?? n;
+  const countPending = (perPage: number, least = 1) =>
+    Math.max(least, Math.round(perPage * pendingPages * factor));
+  const pending = countPending(per.draftPendingHeaders, 10);
   await group(
     "draft-pending",
     pending,
@@ -439,14 +456,14 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
   // An isolated branch: pending plugin rows written outside any chat.
   await group(
     "isolated-pending",
-    count(per.isolatedPendingHeaders),
+    countPending(per.isolatedPendingHeaders),
     {
       opKind: "plugin_storage.update",
       branch: input.isolatedBranchId,
       chats: false,
       staged: false,
     },
-    { pluginRows: count(per.isolatedPendingHeaders), distinctPluginRows: true },
+    { pluginRows: countPending(per.isolatedPendingHeaders), distinctPluginRows: true },
   );
   return { headers: headerCount, instanceSnapshots, pluginRowSnapshots };
 }

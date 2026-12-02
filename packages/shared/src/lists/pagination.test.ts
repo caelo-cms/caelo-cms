@@ -12,7 +12,7 @@ import { createSiteLinkIndex } from "../link-refs.js";
 import type { PageUrlStyle } from "../seo.js";
 import { renderTemplate, type TemplateField } from "../template-engine.js";
 import { DEFAULT_LIST_TYPES } from "./default-types.js";
-import { mergeListRenderDeps, renderEveryPage, renderFirstPage } from "./paginated-render.js";
+import { renderEveryPage, renderFirstPage } from "./paginated-render.js";
 import {
   collidesWithFollowUps,
   effectivePagination,
@@ -431,7 +431,5 @@ describe("render passes (engine)", () => {
     expect(pages[2]?.html).toContain("<b>3</b>");
     expect((pages[2]?.html.match(/<li>/g) ?? []).length).toBe(3);
     expect(pages[2]?.html).toContain("<li>Guide 063</li>");
-    const deps = mergeListRenderDeps(pages.map((p) => p.lists.deps()));
-    expect(deps.queries).toEqual([{ pageType: "guide", terms: [], parent: null, refersTo: null }]);
   });
 });

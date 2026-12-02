@@ -507,12 +507,11 @@ export async function prepareSeoPass(args: {
     if (url === undefined) throw new Error(`seo-pass: no public URL resolved for page ${b.pageId}`);
     return pagedUrl(url, n, pageUrlStyle);
   };
-  // #1142 — breadcrumb pages: every built page, plus trail pages this pass
-  // has no bundle for (an incremental build), loaded as batches name them.
-  const crumbById = new Map<string, CrumbPage>(seoBundles.map((b) => [b.pageId, b]));
-  const crumbTried = new Set<string>();
+  // #1142 — breadcrumb pages: every built page. A build renders every page
+  // (#1812), and the `breadcrumbs` source leaves a page outside the build
+  // out of the trail (#1598), so every crumb has its bundle.
   const crumbOf = (pageId: string): BreadcrumbJsonLdItem | null => {
-    const c = crumbById.get(pageId);
+    const c = bundleById.get(pageId);
     const url = c ? publicUrls.get(pageId) : undefined;
     return c && url !== undefined ? { name: c.shortTitle, url } : null;
   };
@@ -624,27 +623,6 @@ export async function prepareSeoPass(args: {
     },
 
     async apply(pages) {
-      const wantCrumbs = new Set<string>();
-      for (const p of pages) {
-        for (const id of p.breadcrumbTrail ?? []) {
-          if (!crumbById.has(id) && !crumbTried.has(id)) wantCrumbs.add(id);
-        }
-      }
-      if (wantCrumbs.size > 0) {
-        for (const id of wantCrumbs) crumbTried.add(id);
-        const crumbs = await loadCrumbPages(tx, [...wantCrumbs]);
-        for (const c of crumbs) crumbById.set(c.pageId, c);
-        const urls = await plugins.resolvePublicPageUrls(
-          crumbs.map((c) => ({
-            id: c.pageId,
-            slug: c.slug,
-            currentPath: c.currentPath,
-            canonicalOverride: c.canonicalOverride,
-          })),
-          urlArgs,
-        );
-        for (const [id, url] of urls) publicUrls.set(id, url);
-      }
       const paged = [
         ...new Set(pages.filter((p) => p.followUp && !ownUrls.has(p.pageId)).map((p) => p.pageId)),
       ]
@@ -1164,43 +1142,4 @@ export async function readRobotsRules(tx: TransactionRunner): Promise<RobotsRule
     );
   }
   return parsed.data;
-}
-
-/** What a crumb needs: its label and the inputs of the public URL builder. */
-type CrumbPage = Pick<
-  PageSeoBundle,
-  "pageId" | "slug" | "currentPath" | "shortTitle" | "canonicalOverride"
->;
-
-/**
- * The trail pages (#1142) this pass has no bundle for — an incremental
- * build re-renders a page without its unchanged ancestors. Only pages
- * published on the main line count: a draft has no public URL. The
- * `breadcrumbs` source already leaves pages outside the build out of the
- * trail (#1598), so this filter only keeps the JSON-LD honest.
- */
-async function loadCrumbPages(tx: TransactionRunner, ids: readonly string[]): Promise<CrumbPage[]> {
-  if (ids.length === 0) return [];
-  const rows = (await tx.execute(sql`
-    SELECT p.id::text AS page_id, p.slug, p.current_path, p.short_title,
-           s.canonical_url AS canonical_override
-    FROM pages p
-    LEFT JOIN pages_seo s ON s.page_id = p.id
-    WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-      AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-      AND p.status = 'published'
-  `)) as unknown as {
-    page_id: string;
-    slug: string;
-    current_path: string;
-    short_title: string;
-    canonical_override: string | null;
-  }[];
-  return rows.map((r) => ({
-    pageId: r.page_id,
-    slug: r.slug,
-    currentPath: r.current_path,
-    shortTitle: r.short_title,
-    canonicalOverride: r.canonical_override,
-  }));
 }
