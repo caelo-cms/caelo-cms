@@ -51,6 +51,7 @@ const plugin = definePlugin({
   schema: {},
   requires: ["email"],
   requestedCapabilities: ["email"],
+  capabilityConstraints: { email: { maxDailySends: 100 } },
   config: {
     notify: {
       type: "emails",

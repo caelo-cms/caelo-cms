@@ -72,6 +72,9 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     ...(m.consentProvider ? { consentProvider: m.consentProvider } : {}),
     ...(m.mailTemplates ? { mailTemplates: m.mailTemplates } : {}),
     ...(m.mailUnsubscribe ? { mailUnsubscribe: m.mailUnsubscribe } : {}),
+    // Epic #1893 part C — the mails the gateway sends on a visitor's write
+    // and for a block (a shipped and an installed plugin alike).
+    ...(m.mails ? { mails: m.mails } : {}),
     // #1155 — which visitor operations mark a page's baked output stale.
     ...(m.bakedData ? { bakedData: m.bakedData } : {}),
     ...(m.collections ? { collections: m.collections } : {}),

@@ -136,6 +136,7 @@ function problems(mails: Record<string, unknown>, extra: Record<string, unknown>
       publicOperations,
       requires: ["email"],
       requestedCapabilities: ["email"],
+      capabilityConstraints: { email: { maxDailySends: 500 } },
       ...extra,
     },
     (path, message) => out.push(`${path.join(".")}: ${message}`),
@@ -204,6 +205,14 @@ describe("checkMails", () => {
     const out = problems({ receipt }, { requires: [], requestedCapabilities: [] });
     expect(out).toHaveLength(2);
     expect(out.every((p) => p.startsWith("mails:"))).toBe(true);
+  });
+
+  it("needs a daily mail cap (#1735)", () => {
+    expect(problems({ receipt }, { capabilityConstraints: {} })).toEqual([
+      expect.stringContaining(
+        "capabilityConstraints.email.maxDailySends: a plugin that declares mails",
+      ),
+    ]);
   });
 
   it("checks the trigger", () => {

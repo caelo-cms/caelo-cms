@@ -29,10 +29,17 @@
  *   Publish live) and a chat (its work waits on its branch) never queue or
  *   send. A render never mints an unsubscribe link either: the token is the
  *   whole proof of a one-click unsubscribe.
- * - A runtime-installed plugin gets `queue` and `unsubscribeLink` only
- *   (decision Q5 A): its mail is its reviewed templates. `send` takes any
- *   HTML to any address and is not capped yet; a capped `send` for every
- *   plugin is #1735 (docs/dev/external-plugin-brokers.md §7.3).
+ * - `send({ mail, … })` sends one of the plugin's declared `mails`
+ *   (manifest format 2, epic #1893 part C, #1735): the same for a shipped
+ *   and a runtime-installed plugin, through the sandbox for the latter.
+ *   The plugin names the mail and the data; the template is the reviewed
+ *   one (or the site's version of it), the side's sender renders it under
+ *   the mail HTML rules and books it against the per-recipient, site-wide
+ *   and the plugin's own daily cap (docs/dev/mail.md). A team mail goes to
+ *   its team only: a plugin never adds an address to it.
+ * - The free-form `send` (any HTML to any address, no cap) stays for
+ *   shipped format-1 plugins until they move to `mails`; a
+ *   runtime-installed plugin never gets it (decision Q5 A).
  */
 
 import {
@@ -188,9 +195,23 @@ export function makePluginEmail(
   const sendDeclared = async (args: DeclaredMailSend): Promise<DeclaredMailSendResult> => {
     const refused = mailRefusal("send", plugin, invocation);
     if (refused) throw new Error(refused);
-    if (!Object.hasOwn(plugin.definition.mails ?? {}, args.mail)) {
+    const decl = Object.hasOwn(plugin.definition.mails ?? {}, args.mail)
+      ? plugin.definition.mails?.[args.mail]
+      : undefined;
+    if (!decl) {
       throw new Error(
         `ctx.email.send: plugin "${plugin.slug}" declares no mail "${args.mail}" (mails)`,
+      );
+    }
+    // Who a mail goes to is part of its reviewed declaration.
+    if ("team" in decl.to && args.to !== undefined) {
+      throw new Error(
+        `ctx.email.send: mail "${args.mail}" goes to the team the site set for it; it takes no \`to\` (send without it)`,
+      );
+    }
+    if ("recipient" in decl.to && args.to === undefined) {
+      throw new Error(
+        `ctx.email.send: mail "${args.mail}" goes to one recipient of a list: pass \`to\` (and unsubscribeRecipientId when the plugin declares mailUnsubscribe)`,
       );
     }
     if (!infra.mailSender) {
@@ -201,11 +222,11 @@ export function makePluginEmail(
     return infra.mailSender.send(plugin, invocation, args);
   };
   const sendFree = async (args: FreeFormMail): Promise<{ messageId: string }> => {
-    // Q5 A — never reached through the sandbox (no `email.send` method);
+    // Q5 A — the sandbox carries a declared mail only (sandbox-runtime.ts);
     // refused here too, so the handle itself holds the rule.
     if (plugin.provenance === "runtime-authored") {
       throw new Error(
-        `ctx.email.send: runtime-installed plugins cannot send free-form mail yet (#1735) — queue one of plugin "${plugin.slug}"'s mailTemplates with ctx.email.queue`,
+        `ctx.email.send: runtime-installed plugins cannot send free-form mail — declare the mail in \`mails\` and send it with ctx.email.send({ mail, … }) (plugin "${plugin.slug}")`,
       );
     }
     const refused = mailRefusal("send", plugin, invocation);

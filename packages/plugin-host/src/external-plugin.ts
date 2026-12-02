@@ -211,6 +211,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     // link its tokens are signed for.
     ...(manifest.mailTemplates ? { mailTemplates: manifest.mailTemplates } : {}),
     ...(manifest.mailUnsubscribe ? { mailUnsubscribe: manifest.mailUnsubscribe } : {}),
+    // Epic #1893 part C (#1735) — the declared mails: the host sends them
+    // on the plugin's inserts and operations and on `ctx.email.send`, the
+    // same as a shipped plugin's.
+    ...(manifest.mails ? { mails: manifest.mails } : {}),
     // Admin panels are reviewed manifest data: an installed plugin gets
     // the same admin pages a shipped one declares (one plugin model).
     ...(manifest.adminPanels ? { adminPanels: manifest.adminPanels } : {}),

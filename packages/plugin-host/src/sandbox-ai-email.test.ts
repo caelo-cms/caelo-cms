@@ -6,8 +6,9 @@
  * attached one; the broker parses the wire arguments and hands them to the
  * host handle, which holds every rule (capabilities-brokered-calls.test.ts
  * and the integration tests cover those). Adversarial: a plugin cannot add
- * arguments that would name another plugin, a model or a sender, and there
- * is no way to reach a free-form `send`.
+ * arguments that would name another plugin, a model or a sender, and
+ * `send` carries a declared mail only (#1735): nothing of a free-form mail
+ * crosses the wire.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -68,7 +69,7 @@ function hostHandles() {
     email: {
       queue: record("email.queue", undefined),
       unsubscribeLink: record("email.unsubscribeLink", "https://www.example.test/x"),
-      send: record("email.send", { messageId: "must-not-happen" }),
+      send: record("email.send", { sent: 1, skipped: {} }),
     },
   };
 }
@@ -114,26 +115,59 @@ describe("#1729 — ctx.ai and ctx.email in the sandbox", () => {
     ]);
   });
 
-  it("has no send, and the broker has no method for one", async () => {
+  it("send carries a declared mail to the host handle unchanged (#1735)", async () => {
     const host = hostHandles();
-    expect(
-      await run(
-        `try { await ctx.email.send({ to: "a@example.com", subject: "s", html: "x" }); return "sent"; }
-         catch (e) { return typeof ctx.email.send; }`,
-        { email: host.email },
-      ),
-    ).toBe("undefined");
-    // A forged wire line naming it is refused before any broker runs...
-    expect(
-      sandboxMessage.safeParse({ kind: "call", id: 0, method: "email.send", args: [{}] }).success,
-    ).toBe(false);
-    // ...and the broker itself knows no such method.
+    const out = await run(
+      `return ctx.email.send({ mail: "news", to: "a@example.com", values: { body: "<p>Hi</p>" }, unsubscribeRecipientId: "${ID}" });`,
+      { email: host.email },
+    );
+    expect(out).toEqual({ sent: 1, skipped: {} });
+    expect(host.received).toEqual([
+      {
+        method: "email.send",
+        args: [
+          {
+            mail: "news",
+            to: "a@example.com",
+            values: { body: "<p>Hi</p>" },
+            unsubscribeRecipientId: ID,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("a free-form mail never crosses: the wire and the broker refuse it (#1735)", async () => {
+    const host = hostHandles();
+    const refused = await run(
+      `const out = [];
+       const tries = [
+         () => ctx.email.send({ to: "a@example.com", subject: "s", html: "<p>x</p>", text: "x" }),
+         () => ctx.email.send({ mail: "news", to: "a@example.com", html: "<p>x</p>" }),
+         () => ctx.email.send({ mail: "news", to: "a@example.com", from: "ceo@example.com" }),
+         () => ctx.email.send({ mail: "news", to: "a@example.com" }, { plugin: "newsletter" }),
+         () => ctx.email.send({ mail: "Not A Name" }),
+         () => ctx.email.send({ mail: "news", token: "short" }),
+         () => ctx.email.send({ mail: "news", values: { body: 42 } }),
+       ];
+       for (const attempt of tries) {
+         try { await attempt(); out.push("passed"); } catch { out.push("refused"); }
+       }
+       return out;`,
+      { email: host.email },
+    );
+    expect(refused).toEqual(Array(7).fill("refused"));
+    // The broker refuses the same line when it is forged past the child.
     await expect(
       brokerSandboxCall({ ...base, email: host.email } as PluginContext, "email.send", [
         { to: "a@example.com", subject: "s", html: "x" },
       ]),
-    ).rejects.toThrow("SandboxMethodDenied");
+    ).rejects.toThrow();
     expect(host.received).toEqual([]);
+    // A wire line may name the method; only its arguments are checked.
+    expect(
+      sandboxMessage.safeParse({ kind: "call", id: 0, method: "email.send", args: [{}] }).success,
+    ).toBe(true);
   });
 
   it("refuses arguments that would name another plugin, a model or a sender", async () => {

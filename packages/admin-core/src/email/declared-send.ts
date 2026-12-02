@@ -46,6 +46,7 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import type { MAIL_REFUSALS, reserveDeclaredMailOp } from "../ops/mail/deliveries.js";
 import type { liveMailDesignOp } from "../ops/mail/live.js";
 
 const SYSTEM_CTX: ExecutionContext = {
@@ -61,6 +62,7 @@ export const ADMIN_MAIL_SEND_BOUND_MS = 15_000;
 const NO_MAIL_ORIGINS = new Set(["render", "feed", "batch", "chat"]);
 
 type LiveDesign = ReturnType<typeof liveMailDesignOp.output.parse>;
+type ReserveResult = ReturnType<typeof reserveDeclaredMailOp.output.parse>;
 
 /** What the admin sender needs. */
 export interface AdminMailSenderDeps {
@@ -86,16 +88,27 @@ async function realTransport(
   return t ?? { problem: `${problem ?? "no transport"}: set one up at Settings → Email` };
 }
 
+/** What a plugin is told when the ledger holds its mail back (CLAUDE.md §11: the next step). */
+function refusalMessage(refused: (typeof MAIL_REFUSALS)[number], cap: number | undefined): string {
+  switch (refused) {
+    case "plugin-cap":
+      return `the plugin reached its daily mail cap (${cap} in any 24 hours): later mails go out as earlier ones age out of the 24 hours; a higher cap needs a new version that declares capabilityConstraints.email.maxDailySends, approved by the Owner`;
+    case "plugin-no-cap":
+      return "the plugin's approved version has no daily mail cap, so it sends no declared mail: declare capabilityConstraints.email.maxDailySends in a new version and have the Owner approve it";
+    case "site-cap":
+      return "the site's hourly mail cap is reached: the Owner can raise it at Settings → Email (propose_set_mail_caps)";
+    case "recipient-cap":
+      return "this address already got its mails for the day: it gets more after 24 hours";
+  }
+}
+
 function ledgerOf(deps: AdminMailSenderDeps): MailLedger {
   return {
     reserve: async (entry) => {
       if (entry.kind === "summary") throw new Error("the admin sends no flood summary");
-      const r = await run<{ deliveryId: string } | { refused: "recipient-cap" | "site-cap" }>(
-        deps,
-        "public_mail_deliveries.reserve_declared",
-        entry,
-      );
-      return "deliveryId" in r ? { ok: true, id: r.deliveryId } : { ok: false, reason: r.refused };
+      const r = await run<ReserveResult>(deps, "public_mail_deliveries.reserve_declared", entry);
+      if ("deliveryId" in r) return { ok: true, id: r.deliveryId };
+      return { ok: false, reason: r.refused, message: refusalMessage(r.refused, r.cap) };
     },
     finish: async (id, outcome, detail) => {
       await run(deps, "public_mail_deliveries.finish_declared", {

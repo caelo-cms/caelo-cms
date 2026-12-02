@@ -191,7 +191,13 @@ describe("deliverPlannedMail", () => {
       plan(receipt, "receipt", ["eve@example.com"]),
       { row: null },
     );
-    expect(n).toEqual({ sent: 0, skipped: { "not-set-up": 1 } });
+    expect(n).toEqual({
+      sent: 0,
+      skipped: { "not-set-up": 1 },
+      notes: [
+        "no mail transport or key is set up for this environment: nothing was sent (Settings → Email)",
+      ],
+    });
     expect(nokey.rec.entries[0]?.outcome).toBe("not-set-up");
   });
 
@@ -218,7 +224,12 @@ describe("deliverPlannedMail", () => {
     const r = await deliverPlannedMail(deps, plugin, plan(broken, "receipt", ["eve@example.com"]), {
       row: null,
     });
-    expect(r).toEqual({ sent: 0, skipped: { render: 1 } });
+    // The plugin learns why, with the part that breaks the rule named.
+    expect(r).toEqual({
+      sent: 0,
+      skipped: { render: 1 },
+      notes: [expect.stringContaining("the mail does not render: {{row.secret}}")],
+    });
     expect(rec.entries[0]?.error).toContain("render:");
   });
 });

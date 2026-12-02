@@ -45,6 +45,7 @@ const base = {
   operations: { tidy: async () => ({}) },
   requires: ["email" as const],
   requestedCapabilities: ["email" as const, "list_sources" as const],
+  capabilityConstraints: { email: { maxDailySends: 1000 } },
   config: {
     notify: {
       type: "emails" as const,

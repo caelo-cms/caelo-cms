@@ -168,8 +168,8 @@ beforeAll(async () => {
              VALUES ('00000000-0000-0000-0000-0000000018d7', 'editor@acme.test', 'test-only')
              ON CONFLICT DO NOTHING`;
     const [plugin] = (await tx`
-      INSERT INTO plugins (slug, version, tier, status, manifest_json, source_code, submitted_by)
-      VALUES (${SLUG}, '1.0.0', 2, 'active', ${JSON.stringify({ mails })}::text::jsonb, '', ${SYSTEM_ID}::uuid)
+      INSERT INTO plugins (slug, version, tier, status, manifest_json, manifest_signature, source_code, submitted_by)
+      VALUES (${SLUG}, '1.0.0', 1, 'active', ${JSON.stringify({ mails, capabilityConstraints: { email: { maxDailySends: 100 } } })}::text::jsonb, 'test-only', NULL, ${SYSTEM_ID}::uuid)
       RETURNING id::text AS id`) as { id: string }[];
     const id = plugin?.id ?? "";
     await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);

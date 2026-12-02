@@ -11,13 +11,18 @@
  *   that address's cap per 24 hours (`mail_delivery_caps`).
  * - A team message (several addresses, no hash) and a test mail to the
  *   acting human count only against the site's hourly cap.
+ * - Every mail but a test mail counts against the plugin's own daily cap
+ *   (#1735): `capabilityConstraints.email.maxDailySends` from the `email`
+ *   receipt of a runtime-installed plugin's running version, or from a
+ *   shipped plugin's approved manifest. A plugin with mails and no cap
+ *   approved sends nothing ({@link readPluginMailCap}).
  * - A mail that could not be sent at all (no transport, unrenderable) is a
  *   row too, so Settings → Email can say mails are being missed.
  *
  * System-only: the admin's sender is the only caller.
  */
 
-import { defineOperation } from "@caelo-cms/query-api";
+import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -42,6 +47,40 @@ const entry = z
 /** Kinds whose recipient has a cap per 24 hours. */
 const CAPPED_KINDS = new Set(["field", "request", "recipient"]);
 
+/** Why the ledger refused a mail. */
+export const MAIL_REFUSALS = ["recipient-cap", "site-cap", "plugin-cap", "plugin-no-cap"] as const;
+
+/**
+ * A plugin's daily mail cap (#1735), or null when none is approved. The
+ * authority is what the Owner approved with the running artifact: for a
+ * runtime-installed plugin the unrevoked `email` receipt of its active
+ * installation version (immutable, like the AI cap's, ai-ledger.ts), for
+ * a shipped plugin its manifest, which stops the plugin until the Owner
+ * approves a changed one (#1420).
+ */
+export async function readPluginMailCap(
+  tx: TransactionRunner,
+  pluginId: string,
+): Promise<number | null> {
+  const rows = (await tx.execute(sql`
+    SELECT CASE WHEN p.tier = 2 THEN
+             (SELECT min(CASE WHEN jsonb_typeof(g.constraints -> 'maxDailySends') = 'number'
+                              THEN (g.constraints ->> 'maxDailySends')::numeric END)::int
+                FROM plugin_installation_versions v
+                JOIN plugin_capability_grants g
+                  ON g.plugin_id = v.plugin_id AND g.artifact_digest = v.artifact_digest
+               WHERE v.plugin_id = p.id AND v.status = 'active'
+                 AND g.capability = 'email' AND g.revoked_at IS NULL)
+           ELSE
+             CASE WHEN jsonb_typeof(p.manifest_json #> '{capabilityConstraints,email,maxDailySends}') = 'number'
+                  THEN (p.manifest_json #>> '{capabilityConstraints,email,maxDailySends}')::int END
+           END AS cap
+    FROM plugins p WHERE p.id = ${pluginId}::uuid
+  `)) as unknown as { cap: number | null }[];
+  const cap = rows[0]?.cap;
+  return typeof cap === "number" && cap > 0 ? cap : null;
+}
+
 export const reserveDeclaredMailOp = defineOperation({
   name: "public_mail_deliveries.reserve_declared",
   readScope: "request",
@@ -51,11 +90,28 @@ export const reserveDeclaredMailOp = defineOperation({
   input: entry,
   output: z.union([
     z.object({ deliveryId: z.string() }).strict(),
-    z.object({ refused: z.enum(["recipient-cap", "site-cap"]) }).strict(),
+    z
+      .object({
+        refused: z.enum(MAIL_REFUSALS),
+        /** For `plugin-cap`: the plugin's cap, which its count reached. */
+        cap: z.number().int().optional(),
+      })
+      .strict(),
   ]),
   handler: async (_ctx, input, tx) => {
-    // The outbox drain's lock: both roads book against one cap.
+    // The outbox drain's lock: both roads book against one cap, and
+    // parallel sends of one plugin cannot overshoot its daily cap.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('public_mail_deliveries:live'))`);
+    if (input.kind !== "test") {
+      const cap = await readPluginMailCap(tx, input.pluginId);
+      if (cap === null) return ok({ refused: "plugin-no-cap" as const });
+      const used = (await tx.execute(sql`
+        SELECT count(*)::int AS n FROM public_mail_deliveries
+        WHERE plugin_id = ${input.pluginId}::uuid AND created_at > now() - interval '24 hours'
+          AND kind IS NOT NULL AND kind <> 'test' AND outcome <> 'not-set-up'
+      `)) as unknown as { n: number }[];
+      if ((used[0]?.n ?? 0) >= cap) return ok({ refused: "plugin-cap" as const, cap });
+    }
     const caps = await readMailCaps(tx);
     const site = (await tx.execute(sql`
       SELECT count(*)::int AS n FROM public_mail_deliveries

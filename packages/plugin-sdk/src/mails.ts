@@ -78,6 +78,13 @@ export const MAIL_PLACEHOLDERS = {
 /** The placeholder that renders every visitor value of the row, marked "From a visitor — unverified". */
 export const MAIL_VISITOR_INPUT_PLACEHOLDER = "visitor_input";
 
+/**
+ * The highest daily mail cap a plugin may declare
+ * (`capabilityConstraints.email.maxDailySends`, #1735): a list larger than
+ * that is a mailing service's job, not a plugin's.
+ */
+export const MAIL_MAX_DAILY_SENDS = 100_000;
+
 /** The longest HTML body of a mail template, in bytes of UTF-8 (shared with the AI tools). */
 export { MAIL_HTML_MAX_BYTES };
 
@@ -242,6 +249,9 @@ export function checkMails(
     readonly mailUnsubscribe?: { readonly operation: string };
     readonly requires?: ReadonlyArray<string>;
     readonly requestedCapabilities?: ReadonlyArray<string>;
+    readonly capabilityConstraints?: {
+      readonly email?: { readonly maxDailySends?: number } | undefined;
+    };
   },
   issue: Issue,
 ): void {
@@ -251,6 +261,13 @@ export function checkMails(
     issue(["mails"], 'a plugin that declares mails must declare requires: ["email"]');
   if (!(m.requestedCapabilities ?? []).includes("email"))
     issue(["mails"], 'a plugin that declares mails must request the "email" capability');
+  // #1735 — every plugin's mails have a daily cap the Owner approves with
+  // the artifact; the admin's ledger holds the plugin to it.
+  if (m.capabilityConstraints?.email?.maxDailySends === undefined)
+    issue(
+      ["capabilityConstraints", "email", "maxDailySends"],
+      `a plugin that declares mails must say how many it may send a day: set capabilityConstraints.email.maxDailySends (1 to ${MAIL_MAX_DAILY_SENDS}); the Owner sees it when approving`,
+    );
   const leaves = new Map(configLeaves(m.config ?? {}).map((l) => [l.path, l.field.type]));
   const publicOp = (name: string) => (m.publicOperations ?? []).find((o) => o.name === name);
   for (const [name, mail] of mails) {
@@ -601,6 +618,13 @@ export interface DeclaredMailSend {
 /** What a declared send did: how many mails left (0 when every recipient was capped or none was set). */
 export interface DeclaredMailSendResult {
   readonly sent: number;
-  /** Why mails did not leave, by reason (`capped`, `no-recipient`, `staging-not-team`, …). */
+  /**
+   * Why mails did not leave, by reason: `recipient-cap`, `site-cap`,
+   * `plugin-cap` (the plugin's daily cap), `plugin-no-cap`, `render` (the
+   * mail breaks its declaration or the mail HTML rules), `no-recipient`,
+   * `not-set-up`, `staging-not-team`, `failed`.
+   */
   readonly skipped: Readonly<Record<string, number>>;
+  /** What held mails back, each once, worded with the next step (a render's problems name the element). */
+  readonly notes?: readonly string[];
 }

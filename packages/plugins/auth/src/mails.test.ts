@@ -31,6 +31,7 @@ describe("auth mails", () => {
         ],
         requires: ["email"],
         requestedCapabilities: ["email"],
+        capabilityConstraints: { email: { maxDailySends: 1000 } },
       },
       (path, message) => issues.push(`${path.join(".")}: ${message}`),
     );

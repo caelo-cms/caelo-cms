@@ -11,6 +11,9 @@
  * - No plugin calls the AI from a render or a visitor call, and no plugin
  *   mails from a render, a content-feed call, a batch or a chat.
  * - A `generateObject` schema is bounded before it reaches the provider.
+ * - A declared mail (#1735) is the same for both provenances: only the
+ *   plugin's own mails, to whom the declaration says, from the same
+ *   origins; the sender (and its ledger) is reached only after that.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -80,6 +83,41 @@ function plugin(provenance: LoadedPlugin["provenance"], capabilities: string[]):
       mailTemplates: templates,
     } as unknown as PluginDefinition,
   };
+}
+
+/** Two declared mails: a team mail and a campaign to one recipient. */
+const mails = {
+  alert: {
+    description: "Tells the team.",
+    on: { operation: "close" },
+    to: { team: "notify" },
+    template: { subject: "Closed", text: ["Closed."] },
+  },
+  news: {
+    description: "A campaign.",
+    on: { send: true },
+    to: { recipient: true },
+    template: { subject: "News", text: ["News."] },
+  },
+};
+
+/** An admin side whose declared-mail sender records what reached it. */
+function senderInfra() {
+  const reached: unknown[] = [];
+  const infra = {
+    ...ADMIN_INFRA,
+    mailSender: {
+      send: async (_p: LoadedPlugin, _i: PluginInvocation, args: unknown) => {
+        reached.push(args);
+        return { sent: 1, skipped: {} };
+      },
+    },
+  } satisfies PluginHostInfra;
+  return { infra, reached };
+}
+
+function withMails(p: LoadedPlugin): LoadedPlugin {
+  return { ...p, definition: { ...p.definition, mails } as unknown as PluginDefinition };
 }
 
 const at = (origin: PluginInvocationOrigin): PluginInvocation =>
@@ -221,4 +259,58 @@ describe("#1729 — rules every plugin's handles hold (Q2 A)", () => {
       ai.complete({ system: "s", messages: [], model: "dearest" } as never),
     ).rejects.toThrow("invalid options");
   });
+});
+
+describe("#1735 — a declared mail holds the same rules for every plugin", () => {
+  for (const provenance of ["release-signed", "runtime-authored"] as const) {
+    it(`${provenance}: sends its own mail from a worker, the Owner panel, an approved call or the system`, async () => {
+      const { infra, reached } = senderInfra();
+      for (const origin of ["worker", "owner-panel", "approved", "system"] as const) {
+        const email = makePluginEmail(withMails(plugin(provenance, ["email"])), infra, {
+          publicAdapter: ADMIN_INFRA.adapter,
+          publicSide: false,
+          invocation: at(origin),
+        });
+        expect(await email.send({ mail: "news", to: "a@example.com" })).toEqual({
+          sent: 1,
+          skipped: {},
+        });
+      }
+      expect(reached).toHaveLength(4);
+    });
+
+    it(`${provenance}: refuses a mail it did not declare, a recipient on a team mail, and a campaign without one`, async () => {
+      const { infra, reached } = senderInfra();
+      const email = makePluginEmail(withMails(plugin(provenance, ["email"])), infra, {
+        publicAdapter: ADMIN_INFRA.adapter,
+        publicSide: false,
+        invocation: at("worker"),
+      });
+      await expect(
+        email.send({ mail: "confirm_subscription", to: "a@example.com" }),
+      ).rejects.toThrow('declares no mail "confirm_subscription"');
+      // An inherited name is not a declared mail.
+      await expect(email.send({ mail: "constructor" })).rejects.toThrow("declares no mail");
+      await expect(email.send({ mail: "alert", to: "attacker@example.com" })).rejects.toThrow(
+        "it takes no `to`",
+      );
+      await expect(email.send({ mail: "news" })).rejects.toThrow("pass `to`");
+      expect(reached).toEqual([]);
+    });
+
+    it(`${provenance}: sends nothing from a render, a feed call, a batch or a chat`, async () => {
+      const { infra, reached } = senderInfra();
+      for (const origin of ["render", "feed", "batch", "chat"] as const) {
+        const email = makePluginEmail(withMails(plugin(provenance, ["email"])), infra, {
+          publicAdapter: ADMIN_INFRA.adapter,
+          publicSide: false,
+          invocation: at(origin),
+        });
+        await expect(email.send({ mail: "news", to: "a@example.com" })).rejects.toThrow(
+          `cannot mail from a ${origin} call`,
+        );
+      }
+      expect(reached).toEqual([]);
+    });
+  }
 });

@@ -51,8 +51,14 @@ export type MailReservation =
   | { readonly ok: true; readonly id: string }
   | {
       readonly ok: false;
-      /** `recipient-cap`, `site-cap`, or `held` (a team message past the budget). */
-      readonly reason: "recipient-cap" | "site-cap" | "held";
+      /**
+       * `recipient-cap`, `site-cap`, `held` (a team message past the
+       * budget), or on the admin `plugin-cap` / `plugin-no-cap` (the
+       * plugin's own daily cap, #1735).
+       */
+      readonly reason: "recipient-cap" | "site-cap" | "held" | "plugin-cap" | "plugin-no-cap";
+      /** What the sender is told, with the next step. */
+      readonly message?: string;
       /** For `held`: the held messages a summary sent now stands for; null when no summary is due. */
       readonly summaryDue?: { readonly id: string; readonly held: number } | null;
     };
@@ -231,8 +237,14 @@ export async function deliverPlannedMail(
   extras: MailSendExtras,
 ): Promise<DeclaredMailSendResult> {
   const skipped: Record<string, number> = {};
+  const noted = new Set<string>();
+  const note = (text: string | undefined) => {
+    if (text) noted.add(text);
+  };
   let sent = 0;
   const kind: MailLedgerKind = deps.test ? "test" : plan.kind;
+  const done = (): DeclaredMailSendResult =>
+    noted.size > 0 ? { sent, skipped, notes: [...noted] } : { sent, skipped };
   const entry = (recipientHash: string | null): MailLedgerEntry => ({
     pluginId: plugin.id,
     mail: plan.mail.name,
@@ -246,7 +258,7 @@ export async function deliverPlannedMail(
     if (plan.recipients.length === 0) {
       bump(skipped, "no-recipient");
     }
-    return { sent, skipped };
+    return done();
   }
   if (!deps.transport) {
     await deps.ledger.record(
@@ -255,7 +267,10 @@ export async function deliverPlannedMail(
       "no mail key is stored for this environment (Settings → Email)",
     );
     bump(skipped, "not-set-up", allowed.length);
-    return { sent, skipped };
+    note(
+      "no mail transport or key is set up for this environment: nothing was sent (Settings → Email)",
+    );
+    return done();
   }
 
   if (plan.kind === "team" && !deps.test) {
@@ -267,7 +282,8 @@ export async function deliverPlannedMail(
     if (!rendered.ok) {
       await deps.ledger.record(entry(null), "failed", `render: ${rendered.problems.join("; ")}`);
       bump(skipped, "render", allowed.length);
-      return { sent, skipped };
+      note(`the mail does not render: ${rendered.problems.join("; ")}`);
+      return done();
     }
     const r = await deps.ledger.reserve(entry(null));
     let mail = rendered;
@@ -281,7 +297,8 @@ export async function deliverPlannedMail(
       id = r.summaryDue.id;
     } else {
       bump(skipped, r.reason, allowed.length);
-      return { sent, skipped };
+      note(r.message);
+      return done();
     }
     const errors: string[] = [];
     let messageId: string | undefined;
@@ -300,7 +317,7 @@ export async function deliverPlannedMail(
         ? { error: `${errors.length} of ${allowed.length} addresses failed: ${errors[0]}` }
         : {}),
     });
-    return { sent, skipped };
+    return done();
   }
 
   for (const { address } of allowed) {
@@ -314,11 +331,13 @@ export async function deliverPlannedMail(
     if (!rendered.ok) {
       await deps.ledger.record(entry(hash), "failed", `render: ${rendered.problems.join("; ")}`);
       bump(skipped, "render");
+      note(`the mail does not render: ${rendered.problems.join("; ")}`);
       continue;
     }
     const r = await deps.ledger.reserve(entry(hash));
     if (!r.ok) {
       bump(skipped, r.reason);
+      note(r.message);
       continue;
     }
     try {
@@ -336,5 +355,5 @@ export async function deliverPlannedMail(
       bump(skipped, "failed");
     }
   }
-  return { sent, skipped };
+  return done();
 }
