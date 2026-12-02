@@ -20,7 +20,7 @@ export interface OfferedPluginChange extends ReleaseApproval {
 export interface OfferedPluginChanges {
   /** The release offered; null: nothing newer to install. */
   release: string | null;
-  /** The release's manifest names its plugins (false: a release before #1894, or unreadable). */
+  /** Caelo has read the release's plugins from its manifest (false: not yet, or unreadable). */
   listed: boolean;
   plugins: OfferedPluginChange[];
 }
@@ -41,10 +41,24 @@ function joinNames(names: readonly string[]): string {
  * stops.
  */
 export function stoppingSentence(offered: OfferedPluginChanges): string | null {
-  const stopping = stoppingPlugins(offered).map((p) => p.slug);
-  if (stopping.length === 0) return null;
-  const one = stopping.length === 1;
-  return `${joinNames(stopping)} ${one ? "stops" : "stop"} on your live site after this update until you approve ${one ? "its" : "their"} changes. Approve ${one ? "it" : "them"} under "Plugin changes" before you install, and ${one ? "it runs" : "they run"} right after the update.`;
+  const slugs = (state: OfferedPluginChange["state"]) =>
+    offered.plugins.filter((p) => p.state === state).map((p) => p.slug);
+  const approvable = slugs("needs_approval");
+  const broken = slugs("broken");
+  const sentences: string[] = [];
+  if (approvable.length > 0) {
+    const one = approvable.length === 1;
+    sentences.push(
+      `${joinNames(approvable)} ${one ? "stops" : "stop"} on your live site after this update until you approve ${one ? "its" : "their"} changes. Approve ${one ? "it" : "them"} under "Plugin changes" before you install, and ${one ? "it runs" : "they run"} right after the update.`,
+    );
+  }
+  if (broken.length > 0) {
+    const one = broken.length === 1;
+    sentences.push(
+      `${joinNames(broken)} ${one ? "stops" : "stop"} on your live site after this update until you approve ${one ? "it" : "them"} in Settings → Plugins: this release's description of ${one ? "it" : "them"} cannot be approved before the install.`,
+    );
+  }
+  return sentences.length > 0 ? sentences.join(" ") : null;
 }
 
 /**
@@ -55,12 +69,14 @@ export function stoppingSentence(offered: OfferedPluginChanges): string | null {
 export function pluginChangesLead(offered: OfferedPluginChanges, autoInstall: boolean): string {
   const v = offered.release ? `v${offered.release}` : "This release";
   if (!offered.listed) {
-    return `${v} does not say which plugins it changes. A plugin it changes stops after the update until you approve it in Settings → Plugins.`;
+    return `Caelo has not read yet which of your plugins ${v} changes ("Check now" reads it). A plugin it changes stops after the update until you approve it.${autoInstall ? " Automatic updates wait until it is read." : ""}`;
   }
   if (offered.plugins.length === 0) return `${v} changes none of the plugins your site runs.`;
-  const waiting = stoppingPlugins(offered).length;
-  if (waiting === 0) {
+  if (stoppingPlugins(offered).length === 0) {
     return `You approved what ${v} changes of your plugins. They run right after the update.`;
+  }
+  if (!offered.plugins.some((p) => p.state === "needs_approval")) {
+    return `${v} changes what these plugins may do, and its description of them cannot be approved before the install. Install it when it suits you and approve them afterwards in Settings → Plugins.${autoInstall ? " It does not install automatically." : ""}`;
   }
   return `${v} changes what these plugins may do. Approve the changes now and the plugins run right after the update; without your approval they stop on your live site until you approve.${autoInstall ? " Automatic updates wait for your approval." : ""}`;
 }

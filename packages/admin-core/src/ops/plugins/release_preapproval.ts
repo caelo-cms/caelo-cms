@@ -32,6 +32,7 @@
 import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
 import { defineOperation, textArray } from "@caelo-cms/query-api";
 import {
+  type AutoUpdatePluginChanges,
   CAELO_VERSION,
   err,
   isNewerVersion,
@@ -73,9 +74,10 @@ export const offeredPluginChanges = z.object({
   /** The release Settings → Updates offers; null: nothing newer to install. */
   release: z.string().nullable(),
   /**
-   * The release's manifest names its plugins. False: a release before
-   * #1894, or its manifest could not be read — a changed plugin then waits
-   * for the Owner after the update, as before.
+   * The release check has read the release's plugins from its manifest.
+   * False: not yet (the cache predates it, or the manifest could not be
+   * read). A release newer than one that runs this code always names its
+   * plugins, so false never means "changes none".
    */
   listed: z.boolean(),
   /** Each active shipped plugin whose manifest the release changes. */
@@ -203,9 +205,19 @@ export async function readOfferedPluginChanges(tx: Tx): Promise<OfferedPluginCha
   };
 }
 
-/** The slugs of the offered release's plugin changes that wait for the Owner. */
-export function pluginsAwaitingApproval(changes: OfferedPluginChanges): string[] {
-  return changes.plugins.filter((p) => p.state !== "approved").map((p) => p.slug);
+/**
+ * The offered release's plugin changes as the auto-update scheduler weighs
+ * them (`decideAutoUpdate`). With no newer release offered there is
+ * nothing to weigh, which counts as known.
+ */
+export function pluginChangesForScheduler(changes: OfferedPluginChanges): AutoUpdatePluginChanges {
+  const slugs = (state: OfferedPluginChange["state"]) =>
+    changes.plugins.filter((p) => p.state === state).map((p) => p.slug);
+  return {
+    known: changes.release === null || changes.listed,
+    awaitingApproval: slugs("needs_approval"),
+    unapprovable: slugs("broken"),
+  };
 }
 
 export const offeredReleaseChangesOp = defineOperation({

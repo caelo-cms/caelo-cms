@@ -58,7 +58,7 @@ import { updateNotificationText } from "../platform-updates/notification-text.js
 import { readUpdatePolicy } from "./platform-update-policy.js";
 import { endStaleRuns, supersedeRequestsAudited } from "./platform-update-requests.js";
 import {
-  pluginsAwaitingApproval,
+  pluginChangesForScheduler,
   readOfferedPluginChanges,
 } from "./plugins/release_preapproval.js";
 
@@ -274,9 +274,9 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
         `)) as unknown as { skipped_version: string | null }[]
       )[0]?.skipped_version ?? null;
 
-    // #1894 — the release's plugin changes the Owner has not approved yet
-    // (read from the same cache row as the release).
-    const pluginsWaiting = pluginsAwaitingApproval(await readOfferedPluginChanges(tx));
+    // #1894 — the release's plugin changes and which the Owner approved
+    // ahead (read from the same cache row as the release).
+    const pluginChanges = pluginChangesForScheduler(await readOfferedPluginChanges(tx));
 
     let decision = decideAutoUpdate({
       policy,
@@ -287,9 +287,42 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       upgraderProblem: input.upgraderProblem,
       convergeAvailable: input.convergeAvailable,
       skippedVersion,
-      pluginsAwaitingApproval: pluginsWaiting,
+      pluginChanges,
       now: new Date(),
     });
+
+    // #1894 — an automatic install queued earlier that has not started yet
+    // must not run while a plugin change of its release waits for the
+    // Owner (one they activated since it was queued, say): the upgrader
+    // cannot re-check plugin approvals at its claim, so the tick refuses it
+    // here, as the upgrader refuses one the policy no longer allows. Like
+    // every refused automatic attempt it is not retried on its own (3.),
+    // and the Owner gets the reason by email (6.).
+    const held = [...pluginChanges.awaitingApproval, ...pluginChanges.unapprovable];
+    if (release !== null && pluginChanges.known && held.length > 0) {
+      const one = held.length === 1;
+      const reason = `Not installed automatically: v${release.version} changes the plugin${one ? "" : "s"} ${held.join(", ")}, and the Owner has not approved ${one ? "that change" : "those changes"} ahead. Installed now, ${one ? "the plugin" : "they"} would stop on the live site. Approve ${one ? "it" : "them"} on Settings → Updates (or afterwards in Settings → Plugins) and install v${release.version} from there.`;
+      const refused = (await tx.execute(sql`
+        UPDATE platform_update_requests
+           SET status = 'refused', finished_at = now(), status_reason = ${reason},
+               refusal_codes = ARRAY['plugin-approval']
+         WHERE trigger = 'auto' AND target_version = ${release.version} AND status = 'pending'
+         RETURNING id::text AS id
+      `)) as unknown as { id: string }[];
+      for (const r of refused) {
+        await tx.execute(sql`
+          INSERT INTO platform_update_events (request_id, phase, level, message)
+          VALUES (${r.id}::uuid, 'finish', 'error', ${reason})
+        `);
+        await recordAuditFromCtx(tx, ctx, {
+          operation: SCHEDULER_TICK,
+          input: { event: "refused", targetVersion: release.version, plugins: held },
+          succeeded: true,
+          entityId: r.id,
+          resultSummary: `refused the queued automatic install of ${release.version}: plugin changes not approved`,
+        });
+      }
+    }
 
     // 3. One automatic attempt per release: a failed, refused or cancelled
     // one is not retried on its own, and a running one is not doubled. Its

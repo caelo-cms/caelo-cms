@@ -18,12 +18,15 @@
  * digest, matches no row and applies nothing; the plugin waits as before.
  *
  * The approval it replaces stays approved as a `replaced` row: the Owner
- * approved that manifest and never withdrew it, and an instance the update
- * has not rolled yet, or an install the update rolled back, still runs it
- * (gateway-attach.ts reads both through the published registry). Such a
- * row is ACCEPTED, never applied: a host on the release before runs it
- * without writing the plugin row back, so old and new instances running
- * side by side during a roll never take the approval from each other.
+ * approved that manifest and never withdrew it, so a gateway the update has
+ * not rolled yet, or one an update rolled back, keeps serving it
+ * (gateway-attach.ts reads both through the published registry). The admin
+ * never applies or runs a `replaced` row: its load provisions the plugin's
+ * schemas, and the older manifest's schema would drop what the newer
+ * release added (`dropUndeclaredColumns`, plugin-sandbox schema.ts). An
+ * admin instance on the release before therefore stops the plugin until
+ * the Owner approves, as on any release change; the gateways provision
+ * nothing and only serve.
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
@@ -46,26 +49,18 @@ export interface PreapprovalLoad {
   readonly systemActorId: string;
 }
 
-/**
- * What a load does with the Owner's approvals given besides the current one:
- *   - `applied`: a pre-approval of this manifest became the plugin's
- *     approval (written onto the plugin row);
- *   - `accepted`: this manifest was approved before and never withdrawn
- *     (the approval a pre-approval replaced): it runs, nothing is written.
- */
-export type PreapprovalOutcome =
-  | {
-      readonly kind: "applied";
-      readonly approvedCapabilities: string[];
-      readonly approvedDigest: string;
-    }
-  | { readonly kind: "accepted" };
+/** The approval a load runs with after applying a pre-approval. */
+export interface AppliedPreapproval {
+  readonly approvedCapabilities: string[];
+  readonly approvedDigest: string;
+}
 
 /**
- * Apply or accept the Owner's approval of this exact manifest given
- * besides the plugin's current approval. Returns null when there is none:
- * the manifest is approved already, the plugin is not a release-signed
- * one, or no approval names this digest (the plugin waits for the Owner).
+ * Make the Owner's pre-approval of this exact manifest the plugin's
+ * approval. Returns the new approval, or null when there is nothing to
+ * apply: the manifest is approved already, the plugin is not a
+ * release-signed one, or no pre-approval the host has not applied yet
+ * names this digest (the plugin waits for the Owner).
  *
  * Runs in the load's transaction as the system actor; the plugin row is
  * locked first, so two instances loading the same release apply it once.
@@ -73,7 +68,7 @@ export type PreapprovalOutcome =
 export async function applyReleasePreapproval(
   tx: TransactionRunner,
   load: PreapprovalLoad,
-): Promise<PreapprovalOutcome | null> {
+): Promise<AppliedPreapproval | null> {
   const plugin = (
     (await tx.execute(sql`
       SELECT id::text AS id, approved_manifest_digest,
@@ -96,9 +91,9 @@ export async function applyReleasePreapproval(
        FOR UPDATE
     `)) as unknown as { id: string; source: "owner" | "replaced"; applied: boolean }[]
   )[0];
-  if (!preapproval) return null;
-  // Approved earlier and replaced since: run it as it is (see the file comment).
-  if (preapproval.source === "replaced" || preapproval.applied) return { kind: "accepted" };
+  // Approved earlier and replaced since: only the gateways serve it (see
+  // the file comment).
+  if (!preapproval || preapproval.source === "replaced" || preapproval.applied) return null;
   const previous = plugin.approved_manifest_digest;
 
   // Keep the set of approved manifests small: what the plugin runs now,
@@ -155,7 +150,6 @@ export async function applyReleasePreapproval(
     resultSummary: `preapproval=${preapproval.id} replaced=${previous ?? "none"}`,
   });
   return {
-    kind: "applied",
     approvedCapabilities: [...load.requestedCapabilities],
     approvedDigest: load.manifestDigest,
   };

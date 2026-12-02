@@ -47,6 +47,8 @@ const SECURITY: ReleaseFacts = {
 };
 
 const INSTALLED = "0.10.47";
+const NO_PLUGIN_CHANGES = { known: true, awaitingApproval: [], unapprovable: [] } as const;
+const awaiting = (...slugs: string[]) => ({ ...NO_PLUGIN_CHANGES, awaitingApproval: slugs });
 const VERSIONS = { patch: "0.10.48", minor: "0.11.0", major: "1.0.0" } as const;
 
 function input(over: Partial<AutoUpdateInput> & { version?: string; publishedHoursAgo?: number }) {
@@ -59,7 +61,7 @@ function input(over: Partial<AutoUpdateInput> & { version?: string; publishedHou
     upgraderAvailable: true,
     convergeAvailable: true,
     skippedVersion: null,
-    pluginsAwaitingApproval: [],
+    pluginChanges: NO_PLUGIN_CHANGES,
     now: NOW,
     ...rest,
   } satisfies AutoUpdateInput;
@@ -404,7 +406,7 @@ describe("decideAutoUpdate — the Owner skipped a scheduled install (#868)", ()
 
 describe("decideAutoUpdate — plugin changes the Owner has not approved (#1894)", () => {
   it("waits for the approval and names the plugins and where to approve", () => {
-    const d = decideAutoUpdate(input({ pluginsAwaitingApproval: ["forms", "seo"] }));
+    const d = decideAutoUpdate(input({ pluginChanges: awaiting("forms", "seo") }));
     expect(d.action).toBe("wait");
     if (d.action !== "wait") return;
     expect(d.pluginApproval).toBe(true);
@@ -417,31 +419,49 @@ describe("decideAutoUpdate — plugin changes the Owner has not approved (#1894)
   });
 
   it("installs once every change is approved", () => {
-    const d = decideAutoUpdate(input({ pluginsAwaitingApproval: [] }));
+    const d = decideAutoUpdate(input({ pluginChanges: NO_PLUGIN_CHANGES }));
     expect(d.action).toBe("install");
   });
 
   it("asks for the approval during the soak too, so the Owner can give it early", () => {
-    const d = decideAutoUpdate(input({ publishedHoursAgo: 2, pluginsAwaitingApproval: ["forms"] }));
+    const d = decideAutoUpdate(input({ publishedHoursAgo: 2, pluginChanges: awaiting("forms") }));
     expect(d.action === "wait" && d.pluginApproval).toBe(true);
   });
 
   it("leaves the decisions that never install automatically as they are", () => {
     const manual = decideAutoUpdate(
-      input({ pluginsAwaitingApproval: ["forms"], facts: { ...FACTS, contractMigrations: true } }),
+      input({ pluginChanges: awaiting("forms"), facts: { ...FACTS, contractMigrations: true } }),
     );
     expect(manual.action).toBe("manual");
     const notify = decideAutoUpdate(
       input({
-        pluginsAwaitingApproval: ["forms"],
+        pluginChanges: awaiting("forms"),
         policy: { ...POLICY, mode: "notify" as const },
       }),
     );
     expect(notify.action).toBe("notify");
     const paused = decideAutoUpdate(
-      input({ pluginsAwaitingApproval: ["forms"], policy: { ...POLICY, paused: true } }),
+      input({ pluginChanges: awaiting("forms"), policy: { ...POLICY, paused: true } }),
     );
     expect(paused.action === "wait" && paused.paused && !paused.pluginApproval).toBe(true);
+  });
+
+  it("waits while the release's plugin changes are not read yet", () => {
+    const d = decideAutoUpdate(input({ pluginChanges: { ...NO_PLUGIN_CHANGES, known: false } }));
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.pluginApproval).toBe(false);
+    expect(d.until).toBeNull();
+    expect(d.reason).toContain("once Caelo has read which of the site's plugins it changes");
+  });
+
+  it("leaves a change that cannot be approved ahead to the Owner's install", () => {
+    const d = decideAutoUpdate(
+      input({ pluginChanges: { ...awaiting("forms"), unapprovable: ["comments"] } }),
+    );
+    expect(d.action).toBe("notify");
+    expect(d.reason).toContain("comments");
+    expect(d.reason).toContain("approves the plugin afterwards");
   });
 });
 

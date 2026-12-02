@@ -34,8 +34,10 @@
  *   7. the kind is not switched on (security / patch / minor) → notify;
  *   8. no upgrader on this install → blocked;
  *   9. paused by the Owner or after a failure → wait;
- *  10. a shipped plugin the release changes is not approved yet (#1894) →
- *      wait for the Owner's approval on Settings → Updates: installed
+ *  10. the release's shipped-plugin changes (#1894): not read yet → wait
+ *      for the release check; one that cannot be approved ahead → notify
+ *      (the Owner installs and approves afterwards); one not approved yet →
+ *      wait for the Owner's approval on Settings → Updates. Installed
  *      unapproved, the plugin would stop on the live site;
  *  11. soak period not over (security releases: their own, shorter one) → wait;
  *  12. outside the maintenance window → wait until it opens;
@@ -132,14 +134,26 @@ export interface AutoUpdateInput {
    * (`platform_update_scheduler.skipped_version`, #868); null when none.
    */
   readonly skippedVersion: string | null;
-  /**
-   * #1894 — the shipped plugins this install runs whose manifest the
-   * release changes and the Owner has not approved ahead (admin-core
-   * `readOfferedPluginChanges`). Empty: none, or the release does not name
-   * its plugins (a release before #1894).
-   */
-  readonly pluginsAwaitingApproval: readonly string[];
+  /** #1894 — what the release changes of the shipped plugins this install runs. */
+  readonly pluginChanges: AutoUpdatePluginChanges;
   readonly now: Date;
+}
+
+/**
+ * #1894 — the newest release's changes to the shipped plugins this install
+ * runs, as the scheduler weighs them (admin-core `readOfferedPluginChanges`).
+ */
+export interface AutoUpdatePluginChanges {
+  /**
+   * The release check has read them from the release's manifest. A release
+   * newer than one that runs this code always names its plugins, so false
+   * means "not read yet" (or unreadable), never "changes none".
+   */
+  readonly known: boolean;
+  /** Changed plugins the Owner has not approved ahead yet. */
+  readonly awaitingApproval: readonly string[];
+  /** Changed plugins whose release entry cannot be approved ahead (it does not match its digest). */
+  readonly unapprovable: readonly string[];
 }
 
 /** What the scheduler does with the newest release now. */
@@ -350,15 +364,34 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       reason: `Automatic installs are paused ${who}${until ? ` until ${until.toISOString()}` : " until the Owner resumes them"}${policy.pausedReason ? ` (${policy.pausedReason})` : ""}.`,
     };
   }
-  if (input.pluginsAwaitingApproval.length > 0) {
-    const names = input.pluginsAwaitingApproval.join(", ");
+  const plugins = input.pluginChanges;
+  if (!plugins.known) {
+    return {
+      action: "wait",
+      ...auto,
+      until: null,
+      paused: false,
+      pluginApproval: false,
+      reason: `v${v} installs automatically once Caelo has read which of the site's plugins it changes (the release check does that within the hour; "Check now" on Settings → Updates does it at once).`,
+    };
+  }
+  if (plugins.unapprovable.length > 0) {
+    const one = plugins.unapprovable.length === 1;
+    return {
+      action: "notify",
+      ...base,
+      reason: `v${v} changes the plugin${one ? "" : "s"} ${plugins.unapprovable.join(", ")}, and its description of ${one ? "it" : "them"} cannot be approved ahead, so it does not install automatically. The Owner installs it from Settings → Updates and approves ${one ? "the plugin" : "the plugins"} afterwards.`,
+    };
+  }
+  if (plugins.awaitingApproval.length > 0) {
+    const one = plugins.awaitingApproval.length === 1;
     return {
       action: "wait",
       ...auto,
       until: null,
       paused: false,
       pluginApproval: true,
-      reason: `v${v} changes what the plugin${input.pluginsAwaitingApproval.length === 1 ? "" : "s"} ${names} may do. It installs automatically once the Owner has approved those changes on Settings → Updates; installed without that approval, ${input.pluginsAwaitingApproval.length === 1 ? "the plugin" : "these plugins"} would stop on the live site until approved.`,
+      reason: `v${v} changes what the plugin${one ? "" : "s"} ${plugins.awaitingApproval.join(", ")} may do. It installs automatically once the Owner has approved those changes on Settings → Updates; installed without that approval, ${one ? "the plugin" : "these plugins"} would stop on the live site until approved.`,
     };
   }
   if (release.publishedAt === null) {

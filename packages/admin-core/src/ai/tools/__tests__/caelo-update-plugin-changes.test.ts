@@ -43,7 +43,7 @@ describe("#1894 — get_caelo_update tells the AI what the next update asks of t
     expect(formatOfferedPluginChanges({ release: null, listed: false, plugins: [] })).toEqual([]);
     expect(formatOfferedPluginChanges(offered([]))[0]).toContain("changes none of the shipped");
     expect(formatOfferedPluginChanges(offered([], false))[0]).toContain(
-      "does not say which shipped plugins",
+      "has not read yet which shipped plugins",
     );
   });
 

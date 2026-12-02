@@ -88,7 +88,7 @@ export function formatOfferedPluginChanges(offered: OfferedPluginChanges): strin
   const v = `v${offered.release}`;
   if (!offered.listed) {
     return [
-      `${v} does not say which shipped plugins it changes: one it changes stops after the update until the Owner approves it (Settings → Plugins).`,
+      `Caelo has not read yet which shipped plugins ${v} changes (the release check reads it from the release manifest; "Check now" on ${UPDATES_PATH}). Automatic installs wait until it is read.`,
     ];
   }
   if (offered.plugins.length === 0) {

@@ -1216,21 +1216,19 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
           let approvedCapabilities = row.approved_capabilities;
           let approvedDigest = row.approved_manifest_digest;
           // #1894 — the Owner may have approved this exact manifest on
-          // Settings → Updates before the update installed it (applied: it
-          // becomes the plugin's approval), or approved it before such an
-          // approval replaced it, as on an instance the update has not
-          // rolled yet (accepted: this load runs it, nothing is written).
+          // Settings → Updates before the update installed it: it becomes
+          // the plugin's approval now.
           if (def.tier === 1 && approvedDigest !== manifestDigest) {
-            const preapproval = await applyReleasePreapproval(tx, {
+            const applied = await applyReleasePreapproval(tx, {
               slug: def.slug,
               manifestDigest,
               manifestJson,
               requestedCapabilities: requestedCaps,
               systemActorId: opts.systemActorId,
             });
-            if (preapproval) {
-              approvedCapabilities = [...requestedCaps];
-              approvedDigest = manifestDigest;
+            if (applied) {
+              approvedCapabilities = applied.approvedCapabilities;
+              approvedDigest = applied.approvedDigest;
             }
           }
 

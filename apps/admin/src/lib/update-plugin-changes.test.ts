@@ -35,8 +35,22 @@ describe("#1894 — the Updates page's words about plugin changes", () => {
     expect(stoppingSentence(o)).toBe(
       'forms stops on your live site after this update until you approve its changes. Approve it under "Plugin changes" before you install, and it runs right after the update.',
     );
-    const two = offered([change("forms", "needs_approval"), change("comments", "broken")]);
-    expect(stoppingSentence(two)).toStartWith("forms and comments stop on your live site");
+    const three = offered([
+      change("forms", "needs_approval"),
+      change("ratings", "needs_approval"),
+      change("comments", "broken"),
+    ]);
+    expect(stoppingSentence(three)).toBe(
+      'forms and ratings stop on your live site after this update until you approve their changes. Approve them under "Plugin changes" before you install, and they run right after the update. comments stops on your live site after this update until you approve it in Settings → Plugins: this release\'s description of it cannot be approved before the install.',
+    );
+  });
+
+  it("never offers an approval ahead for a change that cannot have one", () => {
+    const o = offered([change("comments", "broken")]);
+    expect(stoppingSentence(o)).not.toContain("Plugin changes");
+    expect(pluginChangesLead(o, true)).toBe(
+      "v0.13.0 changes what these plugins may do, and its description of them cannot be approved before the install. Install it when it suits you and approve them afterwards in Settings → Plugins. It does not install automatically.",
+    );
   });
 
   it("says nothing stops once every change is approved", () => {
@@ -53,9 +67,9 @@ describe("#1894 — the Updates page's words about plugin changes", () => {
     expect(pluginChangesLead(o, false)).not.toContain("Automatic updates");
   });
 
-  it("says when a release does not name its plugins (a release before #1894)", () => {
-    expect(pluginChangesLead(offered([], false), true)).toContain(
-      "does not say which plugins it changes",
+  it("says when the release's plugins are not read yet", () => {
+    expect(pluginChangesLead(offered([], false), true)).toBe(
+      'Caelo has not read yet which of your plugins v0.13.0 changes ("Check now" reads it). A plugin it changes stops after the update until you approve it. Automatic updates wait until it is read.',
     );
     expect(pluginChangesLead(offered([]), true)).toBe(
       "v0.13.0 changes none of the plugins your site runs.",

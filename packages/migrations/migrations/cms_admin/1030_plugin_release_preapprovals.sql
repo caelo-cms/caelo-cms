@@ -14,9 +14,11 @@
 --   - source 'owner': the Owner approved it on Settings → Updates
 --     (`plugins.preapprove_releases`, human-only).
 --   - source 'replaced': the approval a pre-approval replaced when the
---     plugin host applied it. It stays approved, so a gateway the update has
---     not rolled yet, or an install the update rolled back, keeps running
---     the release before (the Owner approved it and never withdrew it).
+--     plugin host applied it. It stays approved for the gateways, so one the
+--     update has not rolled yet, or rolled back, keeps serving the release
+--     before (the Owner approved it and never withdrew it). The admin never
+--     runs it: its load provisions schemas, and the older one would drop
+--     what the newer release added.
 -- The plugin host applies a row when it loads a release whose verified
 -- manifest has exactly that digest: it writes the approval onto `plugins`
 -- (journaled there) and stamps `applied_at`. A digest that matches no row

@@ -11,8 +11,8 @@
  *   - only a human holding the plugin approver permissions approves, for
  *     the exact release and digest on screen;
  *   - the admin's plugin host runs a pre-approved release right after the
- *     update, and an instance the update has not rolled yet keeps running
- *     the release before;
+ *     update; an admin instance on the release before never reprovisions
+ *     it over the newer schema (it waits for the Owner);
  *   - without the approval the plugin stops as before, and the page said so
  *     before the install;
  *   - adversarial: an approval of another digest applies nothing;
@@ -395,7 +395,7 @@ describe("#1894 — only the Owner approves, the exact manifest on screen", () =
 });
 
 describe("#1894 — the plugin host applies the approval when the update loads that manifest", () => {
-  it("runs the pre-approved release right after the update; an unrolled instance keeps the one before", async () => {
+  it("runs the pre-approved release right after the update; an admin on the release before waits", async () => {
     await installedAndOffered();
     const r = await preapprove(owner);
     if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -436,11 +436,18 @@ describe("#1894 — the plugin host applies the approval when the update loads t
     // Nothing is left to approve for this release.
     expect((await offeredNow()).plugins).toEqual([]);
 
-    // An admin instance the update has not rolled yet still loads 1.0.0,
-    // and does not take the approval back.
+    // An admin instance on the release before (not rolled yet, or rolled
+    // back) does not run 1.0.0: its load would provision 1.0.0's schema over
+    // 1.1.0's. It waits for the Owner, and takes nothing back. (The
+    // gateways, which provision nothing, keep serving it: the gateway test.)
     resetPluginHost();
-    expect((await boot(installed)).loaded.map((l) => l.slug)).toEqual([SLUG]);
+    const before = await boot(installed);
+    expect(before.loaded).toEqual([]);
+    expect(before.inactive).toEqual([
+      { slug: SLUG, version: "1.0.0", status: AWAITING_CAPABILITY_APPROVAL },
+    ]);
     expect((await pluginRow())?.approved_manifest_digest).toBe(OFFERED_DIGEST);
+    expect((await preapprovals()).find((p) => p.source === "replaced")?.applied).toBe(false);
   });
 
   it("without the approval, stops the plugin after the update as before", async () => {
@@ -489,19 +496,21 @@ describe("#1894 — automatic installs wait for the approval and say why", () =>
 
   async function tick() {
     await admin((tx) => tx`UPDATE platform_update_scheduler SET last_run_at = NULL WHERE id = 1`);
-    return okValue<{ ran: boolean; action: string | null; reason: string | null }>(
-      SYSTEM,
-      "platform_updates.scheduler_tick",
-      {
-        holder: `${P}-instance`,
-        intervalSeconds: 900,
-        factsVersion: NEXT,
-        facts: FACTS,
-        upgraderAvailable: true,
-        upgraderProblem: null,
-        convergeAvailable: true,
-      },
-    );
+    return okValue<{
+      ran: boolean;
+      action: string | null;
+      reason: string | null;
+      requestId: string | null;
+      restartRequestId: string | null;
+    }>(SYSTEM, "platform_updates.scheduler_tick", {
+      holder: `${P}-instance`,
+      intervalSeconds: 900,
+      factsVersion: NEXT,
+      facts: FACTS,
+      upgraderAvailable: true,
+      upgraderProblem: null,
+      convergeAvailable: true,
+    });
   }
 
   it("waits, emails that the release is available, and installs once approved", async () => {
@@ -524,5 +533,53 @@ describe("#1894 — automatic installs wait for the approval and say why", () =>
     const r = await preapprove(owner);
     if (!r.ok) throw new Error(JSON.stringify(r.error));
     expect((await tick()).action).toBe("install");
+  });
+
+  it("refuses an automatic install queued before a plugin change waited for the Owner", async () => {
+    await installedAndOffered();
+    await admin(
+      (tx) => tx`UPDATE platform_update_policy SET mode = 'auto', auto_patch = true WHERE id = 1`,
+    );
+    // Queued while nothing waited (the Owner activated the plugin since,
+    // say), and not claimed by the upgrader yet.
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, route)
+                 VALUES (${NEXT}, ${CAELO_VERSION}, 'auto', 'patch', 'app_roll')`,
+    );
+    const after = await tick();
+    expect(after.action).toBe("notify");
+    expect(after.reason).toContain("was already tried (refused)");
+    const [request] = (await admin(
+      (tx) => tx`SELECT status, status_reason, refusal_codes FROM platform_update_requests`,
+    )) as unknown as { status: string; status_reason: string; refusal_codes: string[] }[];
+    expect(request?.status).toBe("refused");
+    expect(request?.refusal_codes).toEqual(["plugin-approval"]);
+    expect(request?.status_reason).toContain(`changes the plugin ${SLUG}`);
+    expect(request?.status_reason).toContain("would stop on the live site");
+    // The Owner hears why (the "failed" email of an ended automatic attempt).
+    const mails = (await admin(
+      (tx) => tx`SELECT kind FROM platform_update_notifications`,
+    )) as unknown as { kind: string }[];
+    expect(mails.map((m) => m.kind)).toEqual(["failed"]);
+    // Nothing is restarted for the upgrader to claim.
+    const restart = await tick();
+    expect(restart.ran).toBe(true);
+    expect(restart.requestId).toBeNull();
+    expect(restart.restartRequestId).toBeNull();
+  });
+
+  it("waits while the release's plugins are not read yet (a cache from before the release check read them)", async () => {
+    await installedAndOffered();
+    await offer(NEXT, null);
+    await admin(
+      (tx) => tx`UPDATE platform_update_policy SET mode = 'auto', auto_patch = true WHERE id = 1`,
+    );
+    const waiting = await tick();
+    expect(waiting.action).toBe("wait");
+    expect(waiting.reason).toContain("once Caelo has read which of the site's plugins it changes");
+    expect(
+      (await admin((tx) => tx`SELECT id FROM platform_update_requests`)) as unknown[],
+    ).toHaveLength(0);
   });
 });

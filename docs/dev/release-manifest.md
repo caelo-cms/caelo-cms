@@ -99,15 +99,26 @@ How an install uses it:
 4. When the plugin host loads a release whose digest has such a row, it
    makes it the plugin's approval in the load's transaction
    (`plugin-host/src/release-preapproval.ts`) and keeps the approval it
-   replaced as a `replaced` row, so an instance the update has not rolled
-   yet, or a rollback, keeps running the release before. A `replaced` row
-   is accepted, never written back.
+   replaced as a `replaced` row.
 5. The registry publishes the digests approved besides the current one
    (`published_plugins.preapproved_manifest_digests`, cms_public 1031); a
-   gateway attaches a release-signed plugin whose digest is among them.
-6. The automatic-update scheduler waits while a change of the offered
-   release is not approved (`decideAutoUpdate`, rule 10) and says why on
-   Settings → Updates and in its email.
+   gateway attaches a release-signed plugin whose digest is among them:
+   the pre-approved release before any admin has loaded it, and the
+   `replaced` one while the update has not rolled that gateway yet (or
+   rolled it back). An admin instance never runs a `replaced` manifest: its
+   load provisions the plugin's schemas, and the older schema would drop
+   what the newer release added. It waits for the Owner, as on any release
+   change.
+6. The automatic-update scheduler (`decideAutoUpdate`, rule 10) waits
+   while the offered release's plugins are not read yet (a release newer
+   than one with #1894 always names them, so a missing list means "not
+   read", never "none"), waits while a change is not approved, and leaves a
+   change that cannot be approved ahead to the Owner's install; it says
+   why on Settings → Updates and in its email. An automatic install it
+   queued earlier that the upgrader has not claimed yet, and that a plugin
+   change now holds (the Owner activated a plugin since, say), it refuses
+   (`refusal_codes` `plugin-approval`): the upgrader cannot check plugin
+   approvals at its claim.
 
 The admin reads release manifests without checking the signature (its
 image ships no cosign; the upgrader job verifies before it installs). So an
@@ -117,10 +128,11 @@ way approves a digest no signed image carries and applies nothing; an entry
 whose text does not match its own digest is shown as one that cannot be
 approved ahead.
 
-Rolling back to a release before #1894 keeps the approval the update
-applied, which names the newer manifest: the plugin then waits for the
-Owner as on any release change. Once every supported install runs a
-release with #1894, `RELEASE_MIN_FROM_VERSION` can move past it.
+A rollback keeps the approval the update applied, which names the newer
+manifest: in the admin the plugin then waits for the Owner as on any
+release change (the gateways keep serving the `replaced` release). Once
+every supported install runs a release with #1894,
+`RELEASE_MIN_FROM_VERSION` can move past it.
 
 ### Trust chain
 
