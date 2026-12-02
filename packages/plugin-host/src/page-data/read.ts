@@ -124,6 +124,7 @@ function whereSql(
     const parts: SQL[] = [];
     if (nonNull.length > 0) {
       parts.push(
+        // caelo:bounded-list the declared source's schema caps one where column at 32 constants (plugin-sdk page-data.ts), bound as scalars
         sql`${ident(column)} IN (${sql.join(
           nonNull.map((x) => sql`${x}`),
           sql`, `,
