@@ -440,8 +440,7 @@ describe("findings in the content feed (#1843 wave 2)", () => {
       // the previous findings from reading as this Stage's (Codex, #1845).
       const answer = await feedFindingsReport(r.runId);
       expect(answer.state).toBe("missing");
-      if (answer.state === "missing")
-        expect(answer.message).toContain("failed on this Stage");
+      if (answer.state === "missing") expect(answer.message).toContain("failed on this Stage");
     } finally {
       mode = "normal";
     }
