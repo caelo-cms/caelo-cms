@@ -3,9 +3,10 @@
 /**
  * P12 review-pass — Auth plugin Owner config surface.
  * Reads + writes the singleton auth_config row through the auth plugin's
- * `get_auth_config` / `apply_auth_config` ops. AI-proposed config still
- * lands directly today (auth plugin is locked from regen); a future
- * proposal-queue split lands when a real workflow demands it.
+ * `get_auth_config` / `apply_auth_config` ops. auth_config is a publish
+ * release table (epic #1893): a save is draft state that visitors get with
+ * the next Publish live. AI-proposed config goes through the queue at
+ * /settings/auth/pending.
  */
 
 import { runPluginOperation } from "@caelo-cms/plugin-host";
