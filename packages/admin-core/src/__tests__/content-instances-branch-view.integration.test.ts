@@ -372,6 +372,14 @@ describe("#1843 — the content of many pages in one read", () => {
           pageId: page.pageId,
         });
         expect(comparable(page.placements)).toEqual(comparable(one.placements));
+        // The input takes a uuid in any case; the page reads the same
+        // (Codex on #1845: the keyed loader answered an upper-case id empty).
+        const upper = await op<{ placements: unknown[] }>(
+          ctx,
+          "page_module_content.list_for_page",
+          { pageId: page.pageId.toUpperCase() },
+        );
+        expect(comparable(upper.placements)).toEqual(comparable(one.placements));
         const seo = await op<{ seo: Record<string, string> | null }>(ctx, "pages_seo.get", {
           pageId: page.pageId,
         });
