@@ -12,7 +12,7 @@
 -- plugin_release_preapprovals: one row per (slug, manifest digest) the Owner
 -- approved besides the plugin's current approval.
 --   - source 'owner': the Owner approved it on Settings → Updates
---     (`plugins.preapprove_release`, human-only).
+--     (`plugins.preapprove_releases`, human-only).
 --   - source 'replaced': the approval a pre-approval replaced when the
 --     plugin host applied it. It stays approved, so a gateway the update has
 --     not rolled yet, or an install the update rolled back, keeps running
@@ -76,7 +76,7 @@ CREATE POLICY plugin_release_preapprovals_write ON plugin_release_preapprovals
   USING (caelo_setting_in('caelo.actor_kind', ARRAY['human', 'system']))
   WITH CHECK (caelo_setting_in('caelo.actor_kind', ARRAY['human', 'system']));
 -- The AI reads which changes are approved, to tell the operator what an
--- update will ask (get_caelo_version); it never writes one.
+-- update will ask (get_caelo_update); it never writes one.
 DROP POLICY IF EXISTS plugin_release_preapprovals_ai_read ON plugin_release_preapprovals;
 CREATE POLICY plugin_release_preapprovals_ai_read ON plugin_release_preapprovals FOR SELECT
   USING (caelo_setting_is('caelo.actor_kind', 'ai'));

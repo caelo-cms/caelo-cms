@@ -7,7 +7,7 @@
  * A release-signed plugin runs only while its manifest's digest is the one
  * the Owner approved (#1332). The signed release manifest carries every
  * shipped plugin's manifest, so the Owner can approve a changed one before
- * the update (`plugins.preapprove_release`, a row in
+ * the update (`plugins.preapprove_releases`, a row in
  * `plugin_release_preapprovals`). When the plugin host then loads a release
  * whose manifest has exactly that digest, this makes the pre-approval the
  * plugin's approval, in the load's transaction, so the plugin runs right

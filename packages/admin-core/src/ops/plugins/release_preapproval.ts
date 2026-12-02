@@ -271,8 +271,13 @@ export const preapproveReleasesOp = requiresApproverPermission(
         );
       }
       const bySlug = new Map(offered.entries.map((e) => [e.change.slug, e]));
-      const approved: { slug: string; version: string; manifestDigest: string }[] = [];
+      // Every plugin is checked before anything is written: an error Result
+      // commits the transaction, so a refusal half way must find nothing.
+      const accepted: OfferedPluginChange[] = [];
       for (const want of input.plugins) {
+        if (accepted.some((a) => a.slug === want.slug)) {
+          return fail(`"${want.slug}" is named twice; approve each plugin once.`);
+        }
         const offeredEntry = bySlug.get(want.slug);
         if (!offeredEntry) {
           return fail(
@@ -290,10 +295,14 @@ export const preapproveReleasesOp = requiresApproverPermission(
         // before the update: the plugin would run half broken after it.
         const unmet = await unmetHostRequirement(tx, want.slug, entry.manifest);
         if (unmet) return fail(unmet);
+        accepted.push(change);
+      }
+      const approved: { slug: string; version: string; manifestDigest: string }[] = [];
+      for (const change of accepted) {
         await tx.execute(sql`
           INSERT INTO plugin_release_preapprovals
             (slug, plugin_version, manifest_digest, source, release_version, approved_by)
-          VALUES (${want.slug}, ${change.version}, ${change.manifestDigest}, 'owner',
+          VALUES (${change.slug}, ${change.version}, ${change.manifestDigest}, 'owner',
                   ${offered.release}, ${ctx.actorId}::uuid)
           ON CONFLICT (slug, manifest_digest) DO UPDATE
             SET source = 'owner',
@@ -309,14 +318,14 @@ export const preapproveReleasesOp = requiresApproverPermission(
           operation: PREAPPROVE,
           input: {
             releaseVersion: offered.release,
-            slug: want.slug,
-            manifestDigest: want.manifestDigest,
+            slug: change.slug,
+            manifestDigest: change.manifestDigest,
           },
           succeeded: true,
-          resultSummary: `preapproved ${want.slug} ${change.version} for v${offered.release}`,
+          resultSummary: `preapproved ${change.slug} ${change.version} for v${offered.release}`,
         });
         approved.push({
-          slug: want.slug,
+          slug: change.slug,
           version: change.version,
           manifestDigest: change.manifestDigest,
         });

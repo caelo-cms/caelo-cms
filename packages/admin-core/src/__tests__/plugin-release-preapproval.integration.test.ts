@@ -359,6 +359,15 @@ describe("#1894 — only the Owner approves, the exact manifest on screen", () =
       "approve them again",
     );
     expect(message(await preapprove(owner, "e".repeat(64)))).toContain("changed since you looked");
+    // A refusal of the second plugin leaves the first unapproved too.
+    const half = await run(owner, "plugins.preapprove_releases", {
+      releaseVersion: NEXT,
+      plugins: [
+        { slug: SLUG, manifestDigest: OFFERED_DIGEST },
+        { slug: `${P}-absent`, manifestDigest: OFFERED_DIGEST },
+      ],
+    });
+    expect(message(half)).toContain("there is nothing to approve");
     expect(await preapprovals()).toEqual([]);
   });
 
