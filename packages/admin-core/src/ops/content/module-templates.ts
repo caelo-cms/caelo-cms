@@ -6,10 +6,10 @@
  *
  * A running plugin may ship modules for the AI to copy. The copy is the
  * site's own module from then on: `modules.insert_from_plugin_template`
- * creates it through `modules.create` (and places it through
- * `pages.place_module`, in the same transaction), then stamps where it came
- * from (`modules.source_*`, migration 1051). A newer template is offered
- * as an update and never applied to a copy.
+ * creates it through `modules.create`'s body with where it came from
+ * (`modules.source_*`, migration 1051, carried by every module snapshot),
+ * and places it through `pages.place_module` in the same transaction. A
+ * newer template is offered as an update and never applied to a copy.
  *
  * {@link moduleTemplateValidator} holds a template to the checks
  * `modules.create` runs on markup and script, so a plugin whose template
@@ -41,7 +41,7 @@ import { analyseModuleJs } from "../../quality/checks/module-js-analysis.js";
 import { CONTRACT_CHECK_MAX_COPIES } from "../../quality/checks/plugin-module-contract.js";
 import { claimedListSourceNames } from "./list-source-names.js";
 import { moduleJsSyntaxError } from "./module-js-syntax.js";
-import { createModuleOp } from "./modules.js";
+import { createModule } from "./modules.js";
 import { placeModuleOp } from "./place-module.js";
 
 const INSERT_OP = "modules.insert_from_plugin_template";
@@ -111,7 +111,11 @@ function runningTemplate(
   };
 }
 
-/** A free module slug for a copy: `<plugin>-<template>`, then `-2`, `-3`, … */
+/**
+ * A free module slug for a copy: `<plugin>-<template>`, then `-2`, `-3`, …
+ * Free on main and in the caller's chat both: a copy made in a chat merges
+ * into main, where a slug main already uses would refuse the Stage.
+ */
 async function freeSlug(
   tx: Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2],
   ctx: ExecutionContext,
@@ -122,7 +126,8 @@ async function freeSlug(
   const rows = (await tx.execute(sql`
     SELECT slug FROM modules
     WHERE (slug = ${stem} OR slug LIKE ${`${stem}-%`}) AND deleted_at IS NULL
-      AND COALESCE(chat_branch_id, '00000000-0000-0000-0000-000000000000'::uuid) = ${namespace}::uuid
+      AND COALESCE(chat_branch_id, '00000000-0000-0000-0000-000000000000'::uuid)
+          IN ('00000000-0000-0000-0000-000000000000'::uuid, ${namespace}::uuid)
   `)) as unknown as { slug: string }[];
   const taken = new Set(rows.map((r) => r.slug));
   if (!taken.has(stem)) return stem;
@@ -203,32 +208,24 @@ export const insertFromPluginTemplateOp = defineOperation({
       js: template.js ?? "",
       fields: [...template.fields],
     };
-    let moduleId: string;
+    // The origin goes in with the row, so the create snapshot carries it and
+    // a revert or merge of the copy keeps its update offer.
+    const created = await createModule(ctx, moduleCreateSchema.parse(create), tx, {
+      pluginId: found.value.pluginId,
+      template: template.name,
+      version: found.value.pluginVersion,
+      digest: moduleTemplateDigest(template),
+    });
+    if (!created.ok) throw new OperationAbortError(created.error);
+    const moduleId = created.value.moduleId;
     let placements: { pageId: string; position: number }[] = [];
     let layoutPosition: number | null = null;
     if (input.place) {
-      const placed = await placeModuleOp.handler(
-        ctx,
-        { ...input.place, module: { create: moduleCreateSchema.parse(create) } },
-        tx,
-      );
+      const placed = await placeModuleOp.handler(ctx, { ...input.place, module: { moduleId } }, tx);
       if (!placed.ok) throw new OperationAbortError(placed.error);
-      moduleId = placed.value.moduleId;
       placements = placed.value.placements.map((p) => ({ pageId: p.pageId, position: p.position }));
       layoutPosition = placed.value.layoutPosition;
-    } else {
-      const created = await createModuleOp.handler(ctx, moduleCreateSchema.parse(create), tx);
-      if (!created.ok) throw new OperationAbortError(created.error);
-      moduleId = created.value.moduleId;
     }
-    await tx.execute(sql`
-      UPDATE modules
-         SET source_plugin_id = ${found.value.pluginId}::uuid,
-             source_template = ${template.name},
-             source_version = ${found.value.pluginVersion},
-             source_digest = ${moduleTemplateDigest(template)}
-       WHERE id = ${moduleId}::uuid
-    `);
     await recordAudit(tx, {
       actorId: ctx.actorId,
       requestId: ctx.requestId,

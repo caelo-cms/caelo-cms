@@ -140,8 +140,12 @@ part of the manifest digest.
 through `pages.place_module` in the same transaction. The copy's slug is
 `<plugin>-<template>`, then `-2`, `-3`. Its row remembers where it came
 from (`modules.source_plugin_id`, `source_template`, `source_version`,
-`source_digest`, migration 1051). A template without fields is copied
-like any module written without fields: its literal text becomes fields.
+`source_digest`, migration 1051), written with the row. Every module
+snapshot carries it (`ModuleState.origin`), and the paths that write a
+snapshot back (`revert_module`, `revert_site`, the Stage's merge) restore
+it, so a reverted or merged copy keeps its offer and its contract check
+(`snapshots/module-origin.ts`). A template without fields is copied like
+any module written without fields: its literal text becomes fields.
 
 **Updates are offered, never applied.** `list_module_templates`,
 `get_plugin` and the module library (badge "From <plugin>", "Update

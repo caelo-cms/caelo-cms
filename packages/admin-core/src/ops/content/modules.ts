@@ -18,12 +18,14 @@ import {
   type ExecutionContext,
   err,
   fieldPathProblems,
+  type ModuleCreateInput,
   type ModuleField,
   type ModuleKind,
   moduleCreateSchema,
   moduleFieldSchema,
   moduleUpdateSchema,
   ok,
+  type Result,
   stripCdataGuards,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -41,7 +43,7 @@ import {
   loadModuleState,
   loadModuleStateWithBranchOverlay,
 } from "../../snapshots/index.js";
-import type { ModuleState } from "../../snapshots/state.js";
+import type { ModuleOrigin, ModuleState } from "../../snapshots/state.js";
 import { buildPatchSet, jsonbParam } from "../../sql-helpers.js";
 import {
   extractModuleStructure,
@@ -323,220 +325,236 @@ export const createModuleOp = defineOperation({
      */
     extractedFields: z.array(moduleFieldSchema).optional(),
   }),
-  handler: async (ctx, input, tx) => {
-    const jsError = moduleJsSyntaxError(input.js);
-    if (jsError) {
-      await recordAudit(tx, {
-        actorId: ctx.actorId,
-        requestId: ctx.requestId,
-        operation: "modules.create",
-        input,
-        succeeded: false,
-        resultSummary: "js-syntax-error",
-      });
-      return err({ kind: "HandlerError", operation: "modules.create", message: jsError });
-    }
-    // v0.12.2 — auto-templatise hardcoded content ONLY when the caller
-    // didn't supply explicit fields. Callers that pass `fields` are
-    // declaring intent: their HTML may already be pre-templatised
-    // (existing {{name}} references aligned with the field list), OR
-    // they're authoring fixture HTML where literal content is part of
-    // the test (rewriter / media-usage tests need the raw <img src=…>).
-    // The extractor runs as a runtime invariant only in the AI-author
-    // path where fields are absent — that's where the operator's
-    // ergonomic ask actually applies.
-    const shouldExtract = !input.fields || input.fields.length === 0;
-    const extracted = shouldExtract ? extractModuleStructure(input.html, input.fields) : null;
-    const candidateHtml = extracted?.templatizedHtml ?? input.html;
-    const candidateFields = (
-      input.fields && input.fields.length > 0
-        ? input.fields
-        : extracted
-          ? ([...extracted.fields] as ModuleField[])
-          : []
-    ) as ModuleField[];
-    // Validator only fires on the extractor's output — its job is to
-    // catch typo'd / orphan placeholders the extractor itself can't
-    // produce. When the caller passes explicit fields with their own
-    // HTML, trust them: declared-but-not-yet-referenced fields are a
-    // legitimate intermediate state (the AI may add the placeholder in
-    // a follow-up update; tests use literal HTML for assertion).
-    if (extracted) {
-      const validation = validateTemplatizedModule(
-        candidateHtml,
-        candidateFields,
-        claimedListSourceNames(),
-      );
-      if (!validation.ok) {
-        await recordAudit(tx, {
-          actorId: ctx.actorId,
-          requestId: ctx.requestId,
-          operation: "modules.create",
-          input,
-          succeeded: false,
-          resultSummary: `validation-failed: ${validation.message}`,
-        });
-        return err({
-          kind: "HandlerError",
-          operation: "modules.create",
-          message: extractorRefusalMessage(validation.message),
-        });
-      }
-    }
-    // #1433 — a path its field cannot answer is refused here, where it is
-    // authored: it would render as literal `{{…}}` and stop the Stage.
-    const createPathProblems = fieldPathProblems(candidateHtml, candidateFields);
-    // #1822 (C) — a section over no field, inside a tag.
-    const createUndeclared = undeclaredSectionRefusal(candidateHtml, candidateFields);
-    if (createUndeclared !== null) {
-      await recordAudit(tx, {
-        actorId: ctx.actorId,
-        requestId: ctx.requestId,
-        operation: "modules.create",
-        input,
-        succeeded: false,
-        resultSummary: "undeclared-section-in-markup",
-      });
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: createUndeclared,
-        refusal: true,
-      });
-    }
-    if (createPathProblems.length > 0) {
-      await recordAudit(tx, {
-        actorId: ctx.actorId,
-        requestId: ctx.requestId,
-        operation: "modules.create",
-        input,
-        succeeded: false,
-        resultSummary: `field-paths: ${createPathProblems.length} problem(s)`,
-      });
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: describeFieldPathProblems(createPathProblems),
-        refusal: true,
-      });
-    }
-    // Unwrap any XHTML-style CDATA guards the model emitted around inline
-    // <style>/<script> — they survive the byte-preserving compose path and
-    // leak a stray `]]>` into chrome/layout slots. Runs unconditionally
-    // (the extractor is skipped on the canonical explicit-fields path).
-    const extractedMutable = extracted ? ([...extracted.fields] as ModuleField[]) : [];
-    // Epic #724 — internal links in the HTML and in field defaults are
-    // stored as references; a link to no page refuses the write.
-    const linkCanon = await canonicaliseModuleCode(
-      tx,
-      ctx,
-      { html: stripCdataGuards(candidateHtml), fields: candidateFields },
-      undefined,
-    );
-    if (!linkCanon.ok) {
-      await recordAudit(tx, {
-        actorId: ctx.actorId,
-        requestId: ctx.requestId,
-        operation: "modules.create",
-        input,
-        succeeded: false,
-        resultSummary: `link-canonicalisation: ${linkCanon.issues.length} issue(s)`,
-      });
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: linkCanon.message,
-        // A link to a page that does not exist: the guard working, not a
-        // Caelo defect — not auto-filed as a bug (#1097).
-        refusal: true,
-      });
-    }
-    const persistedHtml = linkCanon.value.html as string;
-    // Epic #1107 — `list` field defaults: entries validated, ids assigned.
-    const listDefaults = await normaliseListFieldDefaults(
-      tx,
-      ctx,
-      ctx.chatBranchId ?? null,
-      linkCanon.value.fields as ModuleField[],
-    );
-    if (!listDefaults.ok) {
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: listDefaults.message,
-        // The defaults the write sent are refused, with the fix (#1600).
-        refusal: true,
-      });
-    }
-    const persistedFields = listDefaults.value;
-    // #1748 — a default, a bound shared list's entry or a site text the
-    // HTML would place where it breaks the markup around it.
-    const breaking = await moduleWriteValueProblems(tx, ctx.chatBranchId ?? null, {
-      slug: input.slug,
-      html: persistedHtml,
-      fields: persistedFields,
+  handler: (ctx, input, tx) => createModule(ctx, input, tx, null),
+});
+
+/**
+ * `modules.create`'s body. `origin` is the plugin module template the
+ * module is a copy of (epic #1893), written with the row so the create
+ * snapshot carries it; null for a module the site writes itself. Only
+ * `modules.insert_from_plugin_template` passes one: an origin is never op
+ * input, so no caller can claim one.
+ */
+export async function createModule(
+  ctx: ExecutionContext,
+  input: ModuleCreateInput,
+  tx: TransactionRunner,
+  origin: ModuleOrigin | null,
+): Promise<Result<{ moduleId: string; extractedFields?: ModuleField[] | undefined }, QueryError>> {
+  const jsError = moduleJsSyntaxError(input.js);
+  if (jsError) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: "js-syntax-error",
     });
-    if (breaking !== null) {
+    return err({ kind: "HandlerError", operation: "modules.create", message: jsError });
+  }
+  // v0.12.2 — auto-templatise hardcoded content ONLY when the caller
+  // didn't supply explicit fields. Callers that pass `fields` are
+  // declaring intent: their HTML may already be pre-templatised
+  // (existing {{name}} references aligned with the field list), OR
+  // they're authoring fixture HTML where literal content is part of
+  // the test (rewriter / media-usage tests need the raw <img src=…>).
+  // The extractor runs as a runtime invariant only in the AI-author
+  // path where fields are absent — that's where the operator's
+  // ergonomic ask actually applies.
+  const shouldExtract = !input.fields || input.fields.length === 0;
+  const extracted = shouldExtract ? extractModuleStructure(input.html, input.fields) : null;
+  const candidateHtml = extracted?.templatizedHtml ?? input.html;
+  const candidateFields = (
+    input.fields && input.fields.length > 0
+      ? input.fields
+      : extracted
+        ? ([...extracted.fields] as ModuleField[])
+        : []
+  ) as ModuleField[];
+  // Validator only fires on the extractor's output — its job is to
+  // catch typo'd / orphan placeholders the extractor itself can't
+  // produce. When the caller passes explicit fields with their own
+  // HTML, trust them: declared-but-not-yet-referenced fields are a
+  // legitimate intermediate state (the AI may add the placeholder in
+  // a follow-up update; tests use literal HTML for assertion).
+  if (extracted) {
+    const validation = validateTemplatizedModule(
+      candidateHtml,
+      candidateFields,
+      claimedListSourceNames(),
+    );
+    if (!validation.ok) {
       await recordAudit(tx, {
         actorId: ctx.actorId,
         requestId: ctx.requestId,
         operation: "modules.create",
         input,
         succeeded: false,
-        resultSummary: "value-breaks-markup",
+        resultSummary: `validation-failed: ${validation.message}`,
       });
       return err({
         kind: "HandlerError",
         operation: "modules.create",
-        message: breaking,
-        refusal: true,
+        message: extractorRefusalMessage(validation.message),
       });
     }
-    // v0.9.0 — branch-scoped uniqueness. Same-branch slug clash
-    // surfaces as the unique-index violation at INSERT below; check
-    // here narrows it to a clean error. We only check the caller's
-    // namespace (main if no branch; the caller's branch otherwise) —
-    // the per-branch UNIQUE INDEX from migration 0089 isolates
-    // cross-branch slugs.
-    const dupNamespace = ctx.chatBranchId ?? "00000000-0000-0000-0000-000000000000";
-    const dup = (await tx.execute(sql`
+  }
+  // #1433 — a path its field cannot answer is refused here, where it is
+  // authored: it would render as literal `{{…}}` and stop the Stage.
+  const createPathProblems = fieldPathProblems(candidateHtml, candidateFields);
+  // #1822 (C) — a section over no field, inside a tag.
+  const createUndeclared = undeclaredSectionRefusal(candidateHtml, candidateFields);
+  if (createUndeclared !== null) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: "undeclared-section-in-markup",
+    });
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: createUndeclared,
+      refusal: true,
+    });
+  }
+  if (createPathProblems.length > 0) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: `field-paths: ${createPathProblems.length} problem(s)`,
+    });
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: describeFieldPathProblems(createPathProblems),
+      refusal: true,
+    });
+  }
+  // Unwrap any XHTML-style CDATA guards the model emitted around inline
+  // <style>/<script> — they survive the byte-preserving compose path and
+  // leak a stray `]]>` into chrome/layout slots. Runs unconditionally
+  // (the extractor is skipped on the canonical explicit-fields path).
+  const extractedMutable = extracted ? ([...extracted.fields] as ModuleField[]) : [];
+  // Epic #724 — internal links in the HTML and in field defaults are
+  // stored as references; a link to no page refuses the write.
+  const linkCanon = await canonicaliseModuleCode(
+    tx,
+    ctx,
+    { html: stripCdataGuards(candidateHtml), fields: candidateFields },
+    undefined,
+  );
+  if (!linkCanon.ok) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: `link-canonicalisation: ${linkCanon.issues.length} issue(s)`,
+    });
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: linkCanon.message,
+      // A link to a page that does not exist: the guard working, not a
+      // Caelo defect — not auto-filed as a bug (#1097).
+      refusal: true,
+    });
+  }
+  const persistedHtml = linkCanon.value.html as string;
+  // Epic #1107 — `list` field defaults: entries validated, ids assigned.
+  const listDefaults = await normaliseListFieldDefaults(
+    tx,
+    ctx,
+    ctx.chatBranchId ?? null,
+    linkCanon.value.fields as ModuleField[],
+  );
+  if (!listDefaults.ok) {
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: listDefaults.message,
+      // The defaults the write sent are refused, with the fix (#1600).
+      refusal: true,
+    });
+  }
+  const persistedFields = listDefaults.value;
+  // #1748 — a default, a bound shared list's entry or a site text the
+  // HTML would place where it breaks the markup around it.
+  const breaking = await moduleWriteValueProblems(tx, ctx.chatBranchId ?? null, {
+    slug: input.slug,
+    html: persistedHtml,
+    fields: persistedFields,
+  });
+  if (breaking !== null) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: "value-breaks-markup",
+    });
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: breaking,
+      refusal: true,
+    });
+  }
+  // v0.9.0 — branch-scoped uniqueness. Same-branch slug clash
+  // surfaces as the unique-index violation at INSERT below; check
+  // here narrows it to a clean error. We only check the caller's
+  // namespace (main if no branch; the caller's branch otherwise) —
+  // the per-branch UNIQUE INDEX from migration 0089 isolates
+  // cross-branch slugs.
+  const dupNamespace = ctx.chatBranchId ?? "00000000-0000-0000-0000-000000000000";
+  const dup = (await tx.execute(sql`
       SELECT 1 FROM modules
       WHERE slug = ${input.slug}
         AND deleted_at IS NULL
         AND COALESCE(chat_branch_id, '00000000-0000-0000-0000-000000000000'::uuid) = ${dupNamespace}::uuid
       LIMIT 1
     `)) as unknown as { exists: number }[];
-    if (dup.length > 0) {
-      await recordAudit(tx, {
-        actorId: ctx.actorId,
-        requestId: ctx.requestId,
-        operation: "modules.create",
-        input,
-        succeeded: false,
-        resultSummary: "slug-already-exists",
-      });
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: "slug already in use",
-      });
-    }
-    // v0.9.0 — branched-create. When ctx.chatBranchId is set, the row
-    // is invisible to other chats until chat.merge_to_main clears the
-    // tag. Same-chat reads see it via branchVisibilityFilter.
-    // v0.12.0 — description + kind persisted alongside core columns.
-    // Schema defaults ("" + "content") let the 82+ legacy callers keep
-    // working; AI tool descriptions push the AI to pass them
-    // explicitly so the `list_modules` block can render decision-support
-    // context (CLAUDE.md §1A).
-    // v0.12.3 (issue #106) — derive the stable `type` from displayName
-    // when the caller didn't author one explicitly. Every minting path
-    // (add_module_to_page/template/layout, build_page) flows
-    // through here, so this single chokepoint guarantees every module
-    // gets a type without each tool repeating the derivation.
-    const moduleType = input.type ?? deriveModuleType(input.displayName);
-    const rows = (await tx.execute(sql`
-      INSERT INTO modules (slug, display_name, description, kind, type, html, css, js, fields, chat_branch_id)
+  if (dup.length > 0) {
+    await recordAudit(tx, {
+      actorId: ctx.actorId,
+      requestId: ctx.requestId,
+      operation: "modules.create",
+      input,
+      succeeded: false,
+      resultSummary: "slug-already-exists",
+    });
+    return err({
+      kind: "HandlerError",
+      operation: "modules.create",
+      message: "slug already in use",
+    });
+  }
+  // v0.9.0 — branched-create. When ctx.chatBranchId is set, the row
+  // is invisible to other chats until chat.merge_to_main clears the
+  // tag. Same-chat reads see it via branchVisibilityFilter.
+  // v0.12.0 — description + kind persisted alongside core columns.
+  // Schema defaults ("" + "content") let the 82+ legacy callers keep
+  // working; AI tool descriptions push the AI to pass them
+  // explicitly so the `list_modules` block can render decision-support
+  // context (CLAUDE.md §1A).
+  // v0.12.3 (issue #106) — derive the stable `type` from displayName
+  // when the caller didn't author one explicitly. Every minting path
+  // (add_module_to_page/template/layout, build_page) flows
+  // through here, so this single chokepoint guarantees every module
+  // gets a type without each tool repeating the derivation.
+  const moduleType = input.type ?? deriveModuleType(input.displayName);
+  const rows = (await tx.execute(sql`
+      INSERT INTO modules (slug, display_name, description, kind, type, html, css, js, fields, chat_branch_id,
+                           source_plugin_id, source_template, source_version, source_digest)
       VALUES (
         ${input.slug},
         ${input.displayName},
@@ -547,53 +565,55 @@ export const createModuleOp = defineOperation({
         ${input.css},
         ${input.js},
         ${jsonbParam(persistedFields)},
-        ${ctx.chatBranchId ?? null}::uuid
+        ${ctx.chatBranchId ?? null}::uuid,
+        ${origin?.pluginId ?? null}::uuid,
+        ${origin?.template ?? null}::text,
+        ${origin?.version ?? null}::text,
+        ${origin?.digest ?? null}::text
       )
       RETURNING id::text AS id
     `)) as unknown as { id: string }[];
-    const moduleId = rows[0]?.id;
-    if (!moduleId) {
-      return err({
-        kind: "HandlerError",
-        operation: "modules.create",
-        message: "no id returned",
-        internal: true,
-      });
-    }
-    // P7 usage-tracker: a fresh module's HTML may already reference
-    // existing media (AI tool, paste-from-template, etc.).
-    await applyMediaUsageDelta(tx, "", persistedHtml);
-    await recordAudit(tx, {
-      actorId: ctx.actorId,
-      requestId: ctx.requestId,
+  const moduleId = rows[0]?.id;
+  if (!moduleId) {
+    return err({
+      kind: "HandlerError",
       operation: "modules.create",
-      input,
-      succeeded: true,
-      entityId: moduleId,
-      resultSummary: `slug=${input.slug} extractedFields=${extracted?.fields.length ?? 0}`,
+      message: "no id returned",
+      internal: true,
     });
-    const state = await loadModuleState(tx, moduleId);
-    if (state) {
-      await emitSnapshot(tx, {
-        actorId: ctx.actorId,
-        opKind: "modules.create",
-        description: `modules.create slug=${input.slug}`,
-        chatTaskId: ctx.chatTaskId ?? null,
-        chatBranchId: ctx.chatBranchId ?? null,
-        entities: [{ kind: "module", entityId: moduleId, state }],
-      });
-    }
-    // v0.12.2 — surface the inferred field shape so the AI's next turn
-    // sees the auto-minted names. Only when the AI didn't supply fields
-    // explicitly (explicit fields = AI knows what it wants; extracted
-    // would be redundant + confusing).
-    const extractedForCaller =
-      input.fields && input.fields.length > 0 ? undefined : extractedMutable;
-    // Epic #724 — links to pages the chat's import run will still build.
-    await recordPendingImportLinks(tx, linkCanon.pending, { kind: "module", id: moduleId });
-    return ok({ moduleId, extractedFields: extractedForCaller });
-  },
-});
+  }
+  // P7 usage-tracker: a fresh module's HTML may already reference
+  // existing media (AI tool, paste-from-template, etc.).
+  await applyMediaUsageDelta(tx, "", persistedHtml);
+  await recordAudit(tx, {
+    actorId: ctx.actorId,
+    requestId: ctx.requestId,
+    operation: "modules.create",
+    input,
+    succeeded: true,
+    entityId: moduleId,
+    resultSummary: `slug=${input.slug} extractedFields=${extracted?.fields.length ?? 0}`,
+  });
+  const state = await loadModuleState(tx, moduleId);
+  if (state) {
+    await emitSnapshot(tx, {
+      actorId: ctx.actorId,
+      opKind: "modules.create",
+      description: `modules.create slug=${input.slug}`,
+      chatTaskId: ctx.chatTaskId ?? null,
+      chatBranchId: ctx.chatBranchId ?? null,
+      entities: [{ kind: "module", entityId: moduleId, state }],
+    });
+  }
+  // v0.12.2 — surface the inferred field shape so the AI's next turn
+  // sees the auto-minted names. Only when the AI didn't supply fields
+  // explicitly (explicit fields = AI knows what it wants; extracted
+  // would be redundant + confusing).
+  const extractedForCaller = input.fields && input.fields.length > 0 ? undefined : extractedMutable;
+  // Epic #724 — links to pages the chat's import run will still build.
+  await recordPendingImportLinks(tx, linkCanon.pending, { kind: "module", id: moduleId });
+  return ok({ moduleId, extractedFields: extractedForCaller });
+}
 
 export const updateModuleOp = defineOperation({
   name: "modules.update",

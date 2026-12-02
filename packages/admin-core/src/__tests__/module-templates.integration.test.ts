@@ -13,11 +13,14 @@
  *     itself is never changed;
  *   - the Stage's contract source lists copies made from an older plugin
  *     version;
+ *   - every module snapshot of a copy carries its origin, and a revert
+ *     (`revert_module`, `revert_site`) and a chat's merge write it back,
+ *     so the copy keeps its update offer;
  *   - `add_plugin_to_page` points such a plugin at the templates.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { type LoadedPlugin, loadedPlugins } from "@caelo-cms/plugin-host";
+import { type LoadedPlugin, loadedPlugins, moduleTemplateDigest } from "@caelo-cms/plugin-host";
 import { type PluginModuleTemplate, pluginModuleTemplate } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -94,6 +97,9 @@ async function asSystem<T>(query: (tx: SQL) => Promise<T>): Promise<T> {
 
 async function wipe(): Promise<void> {
   await asSystem(async (tx) => {
+    await tx`DELETE FROM chat_messages WHERE chat_session_id IN (SELECT id FROM chat_sessions WHERE title LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM ai_calls WHERE chat_session_id IN (SELECT id FROM chat_sessions WHERE title LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM chat_sessions WHERE title LIKE ${`${PFX}%`}`;
     await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM page_modules WHERE module_id IN (SELECT id FROM modules WHERE source_plugin_id = ${PLUGIN_ID}::uuid)`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${PFX}%`}`;
@@ -175,6 +181,62 @@ async function copies(): Promise<
     source_version: string;
     source_template: string;
   }[];
+}
+
+/** The origin `insert_module_template` gives a copy of version 1.0.0. */
+const ORIGIN_V1 = () => ({
+  pluginId: PLUGIN_ID,
+  template: TEMPLATE.name,
+  version: "1.0.0",
+  digest: moduleTemplateDigest(TEMPLATE),
+});
+
+/** The module's snapshots, oldest first, with their captured origin. */
+async function moduleSnapshots(
+  moduleId: string,
+): Promise<{ snapshotId: string; origin: unknown }[]> {
+  return (await asSystem(
+    (tx) => tx`
+      SELECT ms.site_snapshot_id::text AS "snapshotId", ms.state -> 'origin' AS origin
+      FROM module_snapshots ms JOIN site_snapshots ss ON ss.id = ms.site_snapshot_id
+      WHERE ms.module_id = ${moduleId}::uuid ORDER BY ss.created_at, ss.id`,
+  )) as { snapshotId: string; origin: unknown }[];
+}
+
+/** The module row's origin columns and markup. */
+async function rowOf(moduleId: string) {
+  const rows = (await asSystem(
+    (tx) => tx`
+      SELECT source_plugin_id::text AS "pluginId", source_template AS template,
+             source_version AS version, source_digest AS digest, html, display_name
+      FROM modules WHERE id = ${moduleId}::uuid`,
+  )) as {
+    pluginId: string | null;
+    template: string | null;
+    version: string | null;
+    digest: string | null;
+    html: string;
+    display_name: string;
+  }[];
+  const row = rows[0];
+  if (!row) throw new Error(`no module ${moduleId}`);
+  return row;
+}
+
+/** A row that lost its origin: the restore paths must write it back. */
+async function clearOrigin(moduleId: string): Promise<void> {
+  await asSystem(
+    (tx) => tx`
+      UPDATE modules SET source_plugin_id = NULL, source_template = NULL,
+                         source_version = NULL, source_digest = NULL
+      WHERE id = ${moduleId}::uuid`,
+  );
+}
+
+async function okOp<T>(ctx: ExecutionContext, op: string, input: unknown): Promise<T> {
+  const r = await execute(registry, adapter, ctx, op, input);
+  if (!r.ok) throw new Error(`${op} failed: ${JSON.stringify(r.error)}`);
+  return r.value as T;
 }
 
 describe("module templates", () => {
@@ -304,6 +366,74 @@ describe("module templates", () => {
     } finally {
       load("1.0.0", TEMPLATE);
     }
+  });
+
+  it("a copy keeps its origin through revert_module and revert_site", async () => {
+    const copied = await insertModuleTemplateTool.handler(
+      AI,
+      { plugin: SLUG, template: "comment-list", displayName: `${PFX} Reverted copy` },
+      toolCtx,
+    );
+    expect(copied.ok).toBe(true);
+    const moduleId = (copied.value as { moduleId: string }).moduleId;
+    const changed = TEMPLATE.html.replace("</section>", "<p>Changed.</p></section>");
+    await okOp(SYSTEM, "modules.update", { moduleId, html: changed });
+
+    // The create snapshot and the edit's both carry the origin.
+    const snaps = await moduleSnapshots(moduleId);
+    expect(snaps).toHaveLength(2);
+    for (const snap of snaps) expect(snap.origin).toEqual(ORIGIN_V1());
+
+    await clearOrigin(moduleId);
+    await okOp(SYSTEM, "snapshots.revert_module", {
+      snapshotId: snaps[0]?.snapshotId,
+      moduleId,
+    });
+    expect(await rowOf(moduleId)).toMatchObject({ ...ORIGIN_V1(), html: TEMPLATE.html });
+
+    await clearOrigin(moduleId);
+    await okOp(SYSTEM, "snapshots.revert_site", { snapshotId: snaps[1]?.snapshotId });
+    expect(await rowOf(moduleId)).toMatchObject({ ...ORIGIN_V1(), html: changed });
+
+    // The reverted copy is still offered the newer template.
+    load("2.0.0", { ...TEMPLATE, html: TEMPLATE.html.replace("h2", "h3").replace("h2", "h3") });
+    try {
+      const listed = await listModuleTemplatesTool.handler(AI, { plugin: SLUG }, toolCtx);
+      expect(listed.content).toMatch(
+        new RegExp(`"${PFX} Reverted copy" \\([^"]*UPDATE OFFERED: copied from 1\\.0\\.0`),
+      );
+    } finally {
+      load("1.0.0", TEMPLATE);
+    }
+  });
+
+  it("a copy made in a chat keeps its origin through the merge", async () => {
+    const session = await okOp<{ chatSessionId: string; chatBranchId: string }>(
+      SYSTEM,
+      "chat.create_session",
+      { isolation: "experiment", title: `${PFX}-merge` },
+    );
+    const inChat: ExecutionContext = { ...AI, chatBranchId: session.chatBranchId };
+    const copied = await insertModuleTemplateTool.handler(
+      inChat,
+      { plugin: SLUG, template: "comment-list", displayName: `${PFX} Copy in a chat` },
+      toolCtx,
+    );
+    expect(copied.ok).toBe(true);
+    const moduleId = (copied.value as { moduleId: string }).moduleId;
+    // A branched edit builds its state from the branch's last one.
+    await okOp({ ...SYSTEM, chatBranchId: session.chatBranchId }, "modules.update", {
+      moduleId,
+      displayName: `${PFX} Copy in a chat, renamed`,
+    });
+    for (const snap of await moduleSnapshots(moduleId)) expect(snap.origin).toEqual(ORIGIN_V1());
+
+    await clearOrigin(moduleId);
+    await okOp(SYSTEM, "chat.merge_to_main", { chatSessionId: session.chatSessionId });
+    expect(await rowOf(moduleId)).toMatchObject({
+      ...ORIGIN_V1(),
+      display_name: `${PFX} Copy in a chat, renamed`,
+    });
   });
 
   it("add_plugin_to_page points a plugin with templates at insert_module_template", async () => {
