@@ -29,7 +29,6 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import {
   type DatabaseAdapter,
-  execute,
   joinHeldTransaction,
   type OperationRegistry,
   withCancellation,
@@ -40,6 +39,7 @@ import { z } from "zod";
 import { bakedDataPageIds, bakedDataTrigger } from "./baked-data-pages.js";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
+import { runOperationHooks } from "./operation-hooks.js";
 import { previewContext } from "./preview-context.js";
 import type { PluginRowLocker } from "./private-storage.js";
 import { refusePublicCall, VISITOR_MESSAGE_MAX, visitorSafeResult } from "./public-contract.js";
@@ -702,6 +702,7 @@ async function runPluginOperationNow(
             ctx as PluginContextTier1,
             args,
             plugin.pluginId,
+            { pluginId: plugin.pluginId, pluginSlug: opts.pluginSlug },
           );
         const parsed = declared.input.safeParse(args);
         if (!parsed.success)
@@ -963,7 +964,16 @@ async function runPluginOperationNow(
     } catch {
       // Audit failure shouldn't surface to the visitor / caller.
     }
-    await markBakedPagesStale(plugin, opts.operationName, opts.args, value);
+    // Epic #1893 — the admin's after-success work (re-bake marks, page data,
+    // mails) is registered, never named here (operation-hooks.ts).
+    await runOperationHooks({
+      plugin,
+      operation: opts.operationName,
+      args: opts.args,
+      result: value,
+      infra: cachedInfra,
+      systemActorId: hostSystemActorId(),
+    });
     return { ok: true, value };
   } catch (e) {
     if (
@@ -1034,56 +1044,6 @@ async function runPluginOperationNow(
       },
     };
   }
-}
-
-/** The admin op that records stale bakes (admin-core `ops/plugin-data.ts`). */
-const MARK_BAKED_PAGES_OP = "plugin_data.mark_pages";
-
-/**
- * #1155 — after a declared baked-data trigger succeeded in the admin, ask
- * the next plugin-data build to re-bake the pages it names. The operation
- * already happened, so a failure to record this is not the caller's: the
- * item is live through the delta feed either way, and only its bake waits
- * for the next Stage. It is recorded under the plugin (#1008), never
- * swallowed.
- */
-async function markBakedPagesStale(
-  plugin: LoadedPlugin,
-  operationName: string,
-  args: unknown,
-  result: unknown,
-): Promise<void> {
-  if (!cachedInfra) return;
-  const pageIds = bakedDataPageIds(plugin.definition.bakedData, operationName, {
-    args,
-    result,
-  });
-  if (pageIds.length === 0) return;
-  const infra = cachedInfra;
-  const fail = async (message: string): Promise<void> => {
-    await recordPluginError({
-      infra,
-      systemActorId: hostSystemActorId(),
-      slug: plugin.slug,
-      pluginId: plugin.pluginId,
-      phase: "operation",
-      error: new Error(
-        `"${operationName}" succeeded, but its pages were not queued for a plugin-data build: ${message}. They get the new data with the next Stage and Publish live.`,
-      ),
-    });
-  };
-  if (!infra.registry.has(MARK_BAKED_PAGES_OP)) {
-    await fail(`the admin registers no ${MARK_BAKED_PAGES_OP} operation`);
-    return;
-  }
-  const r = await execute(
-    infra.registry,
-    infra.adapter,
-    { actorId: hostSystemActorId(), actorKind: "system", requestId: `baked-data-${plugin.slug}` },
-    MARK_BAKED_PAGES_OP,
-    { pluginId: plugin.pluginId, pageIds, source: "operation" },
-  );
-  if (!r.ok) await fail(JSON.stringify(r.error));
 }
 
 /** Field names whose values are redacted before the audit digest is taken. */

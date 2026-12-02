@@ -14,6 +14,9 @@
  * A refusal the declaration words (a failed check) is a
  * `PublicOperationError` (422); anything else is a failure (500), whose
  * text the visitor never sees (public-contract.ts `visitorSafeResult`).
+ *
+ * Epic #1893 — after a visitor's write that stored a row or ran a block,
+ * the visitor-write hooks run before the answer (`visitor-write-hooks.ts`).
  */
 
 import {
@@ -32,6 +35,7 @@ import { COMMENT_THREAD_BLOCKS } from "./public-blocks/comment-thread.js";
 import { MAIL_BLOCKS } from "./public-blocks/mail-blocks.js";
 import { VISITOR_AUTH_BLOCKS } from "./public-blocks/visitor-auth.js";
 import { publishedVisitorConfig } from "./published-visitor-config.js";
+import { runVisitorWriteHooks, type VisitorInsertedRow } from "./visitor-write-hooks.js";
 
 type BlockFn = (
   ctx: PluginContextTier1,
@@ -225,44 +229,63 @@ function honeypotTripped(args: unknown, field: string): boolean {
   return typeof v === "string" && v.trim() !== "";
 }
 
+/**
+ * What a run did: its answer, and whether it wrote. `inserted` is the row
+ * an insert stored as a real submission; a honeypot row is spam and never
+ * counts as one.
+ */
+interface RunOutcome {
+  readonly answer: unknown;
+  readonly wrote: boolean;
+  readonly inserted: VisitorInsertedRow | null;
+}
+
+const NOTHING_WRITTEN = { wrote: false, inserted: null } as const;
+
 async function runInsert(
   run: Extract<PublicRun, { action: "insert" }>,
   args: unknown,
   ctx: PluginContextTier1,
   pluginId: string | undefined,
-): Promise<unknown> {
+): Promise<RunOutcome> {
   if (run.honeypot && honeypotTripped(args, run.honeypot.field)) {
     // Same answer as a real submission: the bot learns nothing.
-    if (run.honeypot.store === "nothing") return answerOf(run.honeypot.answer, null);
+    if (run.honeypot.store === "nothing")
+      return { answer: answerOf(run.honeypot.answer, null), ...NOTHING_WRITTEN };
     const row = {
       ...resolveAll(run.values, args, ctx),
       ...resolveAll(run.honeypot.values ?? {}, args, ctx),
     };
     const r = await ctx.query.insert(run.table, row);
-    return answerOf(run.honeypot.answer, r.id);
+    return { answer: answerOf(run.honeypot.answer, r.id), ...NOTHING_WRITTEN };
   }
   if (run.onlyIf && "config" in run.onlyIf) {
     // The released value; none readable here (or not released yet) stores nothing.
     const values = pluginId ? await publishedVisitorConfig(pluginId) : null;
     if ((values?.[run.onlyIf.config] ?? null) !== run.onlyIf.equals)
-      return answerOf(run.onlyIf.answer, null);
+      return { answer: answerOf(run.onlyIf.answer, null), ...NOTHING_WRITTEN };
   } else if (run.onlyIf) {
     const rows = await sourceQuery(ctx, run.onlyIf.source.of).list(run.onlyIf.source.table, {
       limit: 1,
     });
     if ((rows[0]?.[run.onlyIf.column] ?? null) !== run.onlyIf.equals)
-      return answerOf(run.onlyIf.answer, null);
+      return { answer: answerOf(run.onlyIf.answer, null), ...NOTHING_WRITTEN };
   }
   if (run.drop) {
     for (const field of run.drop.fields) {
       const v = inputAt(args, field);
       if (typeof v === "string" && matchesDropPattern(v, run.drop.patterns))
-        return answerOf(run.drop.answer, null);
+        return { answer: answerOf(run.drop.answer, null), ...NOTHING_WRITTEN };
     }
   }
   for (const check of run.checks ?? []) await runCheck(check, args, ctx);
-  const r = await ctx.query.insert(run.table, resolveAll(run.values, args, ctx));
-  return answerOf(run.answer, r.id);
+  const values = resolveAll(run.values, args, ctx);
+  const r = await ctx.query.insert(run.table, values);
+  return {
+    answer: answerOf(run.answer, r.id),
+    wrote: true,
+    inserted: { table: run.table, id: r.id, values },
+  };
 }
 
 async function runList(
@@ -282,9 +305,32 @@ async function runList(
   };
 }
 
+async function runOutcome(
+  run: PublicRun,
+  args: unknown,
+  ctx: PluginContextTier1,
+  pluginId: string | undefined,
+): Promise<RunOutcome> {
+  switch (run.action) {
+    case "insert":
+      return runInsert(run, args, ctx, pluginId);
+    case "list":
+      return { answer: await runList(run, args, ctx), ...NOTHING_WRITTEN };
+    case "block": {
+      const block = BLOCKS[run.block];
+      if (!block) throw new Error(`public run: no core block "${run.block}"`);
+      return { answer: await block(ctx, args, run.options ?? {}), wrote: true, inserted: null };
+    }
+  }
+}
+
 /**
  * Run a public operation's declaration for one visitor call. `args` is the
  * body after the host's contract checks (captcha, input schema).
+ *
+ * With `visitorWrite` (a visitor's call, never a system one), a `write`
+ * operation that stored a row or ran a block runs the visitor-write hooks
+ * before it answers; their failures never change the answer.
  */
 export async function runDeclaredPublicOperation(
   op: PublicOperationDef,
@@ -292,17 +338,20 @@ export async function runDeclaredPublicOperation(
   args: unknown,
   /** The plugin's id: an `onlyIf: { config }` switch reads its released configuration. */
   pluginId?: string,
+  /** Epic #1893 — the visitor's call: which plugin the hooks are told about. */
+  visitorWrite?: { readonly pluginId: string; readonly pluginSlug: string },
 ): Promise<unknown> {
-  const run = op.run;
-  switch (run.action) {
-    case "insert":
-      return runInsert(run, args, ctx, pluginId);
-    case "list":
-      return runList(run, args, ctx);
-    case "block": {
-      const block = BLOCKS[run.block];
-      if (!block) throw new Error(`public run: no core block "${run.block}"`);
-      return block(ctx, args, run.options ?? {});
-    }
+  const outcome = await runOutcome(op.run, args, ctx, pluginId);
+  if (visitorWrite && op.kind === "write" && outcome.wrote) {
+    await runVisitorWriteHooks({
+      pluginId: visitorWrite.pluginId,
+      pluginSlug: visitorWrite.pluginSlug,
+      operation: op.name,
+      inserted: outcome.inserted,
+      args,
+      answer: outcome.answer,
+      ctx,
+    });
   }
+  return outcome.answer;
 }

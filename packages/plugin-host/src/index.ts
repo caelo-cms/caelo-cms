@@ -354,6 +354,16 @@ export {
   unapprovedCapabilities,
   verifyDiskManifest,
 } from "./manifest-definition.js";
+// Epic #1893 — after-success work of an admin-side plugin operation.
+export {
+  type OperationHook,
+  type OperationHookFailure,
+  type OperationSuccessEvent,
+  operationHookNames,
+  registerOperationHook,
+  runOperationHooks,
+  unregisterOperationHook,
+} from "./operation-hooks.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,
@@ -535,6 +545,17 @@ export {
   type VisitorConsentRule,
   visitorConsentGranted,
 } from "./visitor-consent.js";
+// Epic #1893 — after-write work of a visitor's write (the gateway's mails).
+export {
+  registerVisitorWriteHook,
+  runVisitorWriteHooks,
+  unregisterVisitorWriteHook,
+  type VisitorInsertedRow,
+  type VisitorWriteEvent,
+  type VisitorWriteHook,
+  type VisitorWriteHookFailure,
+  visitorWriteHookNames,
+} from "./visitor-write-hooks.js";
 export {
   collectPluginWriteHints,
   type PluginWriteHintsResult,

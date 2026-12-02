@@ -61,3 +61,10 @@ export {
   type VisitorConsentRule,
   visitorConsentGranted,
 } from "./visitor-consent.js";
+// Epic #1893 — after-write work of a visitor's write (the gateway's mails).
+export {
+  registerVisitorWriteHook,
+  type VisitorWriteEvent,
+  type VisitorWriteHook,
+  visitorWriteHookNames,
+} from "./visitor-write-hooks.js";
