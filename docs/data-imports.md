@@ -71,6 +71,16 @@ Comments are core rows the projection publishes. `comment_archive.data_import_id
 
 Undo (`undoDataImport`): an import no build carried yet is removed now (the kind's `remove`, then its rows); one that shipped keeps its rows until the undo ships, its keys free for a new import at once. Kinds with release `target` always remove through their own storage (redirects: pending removals).
 
+### Manifest format 2 (epic #1893)
+
+Every admin twin of a format-2 plugin has a `caelo_import_id` column with
+an index ([plugin-tables.md](./plugin-tables.md) §2.5). It names the
+import a row came from, so the page-data reader can show an imported row
+by the same rule (`importShownSql`). When the comments plugin moves to
+format 2, its imported comments move from `comment_archive` into its own
+table through `plugin_legacy_rows` (the contract migration fills it, the
+loader drains it, keeping each row's values).
+
 ## Storage and operations
 
 Migration `0950_data_imports.sql`:

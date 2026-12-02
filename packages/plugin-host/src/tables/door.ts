@@ -15,8 +15,8 @@ export const TOO_MANY_TODAY_MESSAGE =
 
 /**
  * A visitor insert refused at the door. Named `PublicOperationError`, so
- * the host answers it like a declared refusal (a 422 with its words,
- * never logged as a plugin fault); `code` tells it apart.
+ * it is never logged as a plugin fault; `code` tells it apart, and
+ * dispatch answers it as `TooManyToday` (the gateway's 429).
  */
 export class TooManyTodayError extends Error {
   override readonly name = "PublicOperationError";

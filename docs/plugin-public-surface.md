@@ -63,9 +63,38 @@ The core building blocks (`PUBLIC_BLOCKS`, contracts in `PUBLIC_BLOCK_CONTRACTS`
 
 The manifest lint (`checkPublicRun`) refuses a run that reaches beyond the plugin: a table it does not declare (another plugin's, a core one), a column a table does not declare, a table of a kind the action may not touch, an admin table or column `visitorProjection` does not publish, a block whose tables, indexes, capability or templates are missing, reads and writes that do not cover the run, and a public operation that is also a code operation.
 
+### Manifest format 2 (epic #1893)
+
+A plugin with `tables` (docs/plugin-tables.md) runs the same actions over
+its tables. The direction decides what a run may touch:
+
+- `insert` goes into a collect or both table, only into `visitors.insert` columns. The table's `dailyCap` is the door: past it the insert writes nothing and answers `TooManyToday` (429).
+- `list`, a check and an `onlyIf` source read a publish release table (its released rows), a publish now table (its outside twin) or the checks of a both table. They see only `id` plus the published columns or the checks. A collect table is never read.
+- `source.of` and `run.list.of` are removed: the direction says where a table is read. The `form-fields` check is removed: an answers column declared `{ fields: … }` is checked against its released definition at every insert.
+- Every insert value is checked against its column kind before the database sees it.
+- `reads` lists every table a run reads, `writes` every table it writes (`runTablesOf`).
+
+The blocks have format-2 forms over both tables (`PUBLIC_BLOCK_TABLE_CONTRACTS`
+in `plugin-sdk/src/public-run-tables.ts`; the lint names what a table lacks):
+
+| Block | Tables |
+|---|---|
+| `visitor-auth.*` | `auth_config` (publish release: `signup_open`, `password_min_length`); both tables `accounts` (`email`, `email_hash`, `password_hash`, `confirmed_at`, `blocked`), `sessions`, `reset_tokens`, `verification_tokens`, `login_throttle`, found by hash only |
+| `double-opt-in.*` | `options.table`, a both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at`, `confirmed_at`; `options.mail` names the confirmation mail |
+| `mail.unsubscribe` | `options.table` (both), `options.column` (`timestamp_nullable`) |
+
+A block's mails are declared `on: { send: true }, to: { recipient: true }`.
+The block names each mail on the visitor-write hook event (`blockMails`);
+the gateway's mail hook sends it. `comment-thread.*` has no format-2 form:
+comments are page data.
+
+An account's address reaches the admin with the next collect; outside
+stay the hash, the password hash and the time it was confirmed. A
+format-2 account is never found by its address.
+
 ## Every table has a kind
 
-`tableKinds` gives each table of `schema` one kind. The visitor role's grants are generated from it (`publicTableGrants`) on every load, after revoking what the role held, so a kind that narrows takes effect at once:
+Manifest format 1. `tableKinds` gives each table of `schema` one kind. The visitor role's grants are generated from it (`publicTableGrants`) on every load, after revoking what the role held, so a kind that narrows takes effect at once:
 
 | Kind | Holds | Visitor role | Admin role |
 |---|---|---|---|

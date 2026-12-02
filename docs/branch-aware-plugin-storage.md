@@ -72,6 +72,17 @@ Writes follow the pattern `content_instances` and `modules` already use:
 - **Visitor and render calls** cannot write the private zone (the broker refuses them); visitor writes go to the public zone and stay live.
 - **Rows travel as `to_jsonb`**, so main and branch reads return the same value shapes (the overlay comes from JSON snapshots).
 
+**Tables without a draft (manifest format 2, epic #1893).** In
+`tables`, only a `publish release` table and an `adminOnly: { draft: true }`
+table are branch-aware as above. Every other table is operational data
+(collect, both, publish now, `adminOnly: { draft: false }`): a write acts
+at once on the main line, audited and without a snapshot, also from a
+chat. Its rows never carry `caelo_chat_branch_id` (the
+`caelo_never_branched` constraint). Collect and both rows also carry
+`environment`: the live or the staging site a visitor sent them to
+([plugin-tables.md](./plugin-tables.md) §2.7). A write to a publish now or
+both table reaches the outside twin right after it commits (§2.8 there).
+
 ### 4. Publish, stage, undo, locks
 
 - **Publish / Stage:** `mergeBranchSnapshotsToMain` gains a `pluginRow` kind: latest branch state per row is applied to the live row (update, or soft delete for a tombstone), and branch-created rows get `caelo_chat_branch_id = NULL`. Plugin rows referencing core rows (`ref:pages`, `ref:modules`) are applied after the core entities they point at. `list_pending_changes`, `branch_change_count` and the stage picker list plugin rows, labelled by plugin and table. (`branch_edited_entities` serves the editor's page-element highlighting and does not list plugin rows.)
