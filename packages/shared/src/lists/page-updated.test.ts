@@ -18,6 +18,9 @@ describe("{{page.updated_at}} tokens (#1900)", () => {
   it("names the pages whose date the output shows, once each", () => {
     expect(pageUpdatedTokenIds(html)).toEqual([P1, P2]);
     expect(hasPageUpdatedToken(html)).toBe(true);
+    // No state carries over from one call to the next.
+    expect(hasPageUpdatedToken(html)).toBe(true);
+    expect(pageUpdatedTokenIds(html)).toEqual([P1, P2]);
     expect(hasPageUpdatedToken("caelo-page-updated-not-a-token")).toBe(false);
   });
 

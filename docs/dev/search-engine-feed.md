@@ -49,6 +49,13 @@ record moved, a rollback), the same date stands for the same content, since
 a change would have dated the page anew. Version 1 hashed the page title and
 the whole body; version 2 the `<title>` and the body without navigation.
 
+The comparison under version 1 has the limit of version 1: a page whose live
+row is still of version 1 and whose navigation or page title changed in the
+same Publish live is dated once more. Telling that apart would need the
+version-2 fingerprint of what is live, and nothing holds it: the live files
+are not read back, and the build only knows what it renders now. After that
+Publish live every row it wrote is of version 2.
+
 ## The date in the page
 
 `{{page.updated_at}}` (and `{{page.updated_at.formatted}}`, a long date in

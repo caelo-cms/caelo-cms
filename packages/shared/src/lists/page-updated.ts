@@ -32,8 +32,12 @@ const TOKEN_PREFIX = "caelo-page-updated-";
 /** The two forms a template reads: `{{page.updated_at}}` and `{{page.updated_at.formatted}}`. */
 export type PageUpdatedForm = "iso" | "formatted";
 
-const TOKEN_RE =
-  /caelo-page-updated-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(iso|formatted)/g;
+const TOKEN_SOURCE =
+  "caelo-page-updated-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(iso|formatted)";
+/** One match, no state: a global regex keeps `lastIndex` between calls. */
+const TOKEN_TEST_RE = new RegExp(TOKEN_SOURCE);
+/** A fresh global regex per scan, so no call starts where another stopped. */
+const tokenScan = (): RegExp => new RegExp(TOKEN_SOURCE, "g");
 
 const PAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -51,15 +55,13 @@ export function pageUpdatedToken(pageId: string, form: PageUpdatedForm): string 
 
 /** Does `html` hold a `{{page.updated_at}}` token? */
 export function hasPageUpdatedToken(html: string): boolean {
-  if (!html.includes(TOKEN_PREFIX)) return false;
-  TOKEN_RE.lastIndex = 0;
-  return TOKEN_RE.test(html);
+  return html.includes(TOKEN_PREFIX) && TOKEN_TEST_RE.test(html);
 }
 
 /** The pages whose `updated_at` `html` shows, in the order they first appear. */
 export function pageUpdatedTokenIds(html: string): string[] {
   const out = new Set<string>();
-  for (const m of html.matchAll(TOKEN_RE)) out.add(m[1] as string);
+  for (const m of html.matchAll(tokenScan())) out.add(m[1] as string);
   return [...out];
 }
 
@@ -74,7 +76,7 @@ export function setPageUpdatedDates(
   formatDate: (iso: string) => string,
 ): string {
   if (!hasPageUpdatedToken(html)) return html;
-  return html.replace(TOKEN_RE, (_all, pageId: string, form: PageUpdatedForm) => {
+  return html.replace(tokenScan(), (_all, pageId: string, form: PageUpdatedForm) => {
     const iso = dateOf(pageId);
     // The token stood where the template put the value, already escaped
     // for that spot; a date holds no markup characters, but a locale's
