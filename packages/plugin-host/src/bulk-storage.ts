@@ -45,6 +45,7 @@ import {
 import { recordUpsertKey } from "./key-merge.js";
 import {
   type ListPlan,
+  overlayRowMatches,
   type PluginRowLocker,
   privateDelete,
   privateInsert,
@@ -409,10 +410,9 @@ const distinct = defineOperation({
     `)) as unknown as { v: string | number | boolean | null }[];
     const values = rows.map((r) => r.v);
     for (const state of overlay.values()) {
-      if (state.deletedAt !== null) continue;
-      if (!plan.equals.every(([k, v]) => sameValue(state.values[k], v))) continue;
-      if (!plan.anyOf.every(([k, list]) => list.some((v) => sameValue(state.values[k], v))))
-        continue;
+      // The same filter as the SQL half above, the created_at window
+      // included (Codex on #1845).
+      if (state.deletedAt !== null || !overlayRowMatches(state.values, plan)) continue;
       const v = (state.values[input.column] ?? null) as string | number | boolean | null;
       if (!values.some((x) => sameValue(x, v) || (x === null && v === null))) values.push(v);
     }
