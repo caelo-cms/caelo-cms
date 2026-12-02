@@ -15,6 +15,8 @@
 
 import { createHash } from "node:crypto";
 import {
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
   isPublicOperationBusyError,
   isPublicOperationError,
   type PageUrlStyle,
@@ -38,6 +40,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { bakedDataPageIds, bakedDataTrigger } from "./baked-data-pages.js";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
+import { refuseUnsignedMailLink } from "./mail/link.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
 import { runOperationHooks } from "./operation-hooks.js";
 import { previewContext } from "./preview-context.js";
@@ -220,7 +223,11 @@ export interface PluginHostInfra {
   readonly mailLinks?: () => Promise<{
     readonly origin: string | null;
     readonly key: string | null;
+    /** Epic #1893 part C — the public database links of this side open in (the admin's: live). */
+    readonly environment: "live" | "staging";
   }>;
+  /** Epic #1893 part C — this side's sender of declared mails; absent where none is set up. */
+  readonly mailSender?: DeclaredMailSender;
   /** Takes the chat lock for a plugin row written on a branch. Required
    *  for any chat-origin private-storage write; admin-core supplies it
    *  (it owns chat locks). A branch write without it fails loudly. */
@@ -234,10 +241,28 @@ export interface EmailTransport {
     to: string;
     subject: string;
     html: string;
+    /** The text part; every declared mail has one (epic #1893 part C). */
+    text?: string;
     replyTo?: string;
     /** Extra mail headers; only the host sets them (#1432, mail-queue.ts). */
     headers?: Readonly<Record<string, string>>;
+    /** Cuts the send off (the gateway's bound inside a visitor's request). */
+    signal?: AbortSignal;
   }): Promise<{ messageId: string }>;
+}
+
+/**
+ * Epic #1893 part C — sends a plugin's declared mails (`ctx.email.send({
+ * mail })`) on this side: the gateway for a visitor's call, the admin for
+ * everything else (docs/dev/mail.md). Rendering, caps and the ledger are
+ * the sender's; the plugin names the mail and the data.
+ */
+export interface DeclaredMailSender {
+  send(
+    plugin: LoadedPlugin,
+    invocation: PluginInvocation,
+    args: DeclaredMailSend,
+  ): Promise<DeclaredMailSendResult>;
 }
 
 /** The capability factory is injected to break a circular import between
@@ -764,6 +789,14 @@ async function runPluginOperationNow(
       ? await refuseMailUnsubscribeCall(plugin, cachedInfra, args)
       : null;
     if (unsigned) return { ok: false, error: unsigned };
+    // Epic #1893 part C — an operation a declared mail links to takes only
+    // a token the host signed for it and this environment; it gets the
+    // bare token (mail/link.ts).
+    const linked = unsubscribes
+      ? { ok: true as const, args }
+      : await refuseUnsignedMailLink(plugin, cachedInfra, opts.operationName, args);
+    if (!linked.ok) return { ok: false, error: linked.error };
+    args = linked.args as typeof args;
     // #1332 — the declared contract runs before the handler: the captcha
     // the operation requires, then the visitor's input against its schema.
     const refused = refusePublicCall(

@@ -25,6 +25,7 @@
  * policy, and the AI never reaches any of it.
  */
 
+import { buildEmailTransport, type EmailConfigRow } from "@caelo-cms/plugin-host";
 import {
   type DatabaseAdapter,
   execute,
@@ -36,7 +37,6 @@ import type {
   PlatformUpdateAgentStatus,
   PlatformUpdateRoute,
 } from "@caelo-cms/shared";
-import { buildEmailTransport, type EmailConfigRow } from "../email/transport.js";
 import { startUpgraderFor } from "../ops/platform-update-requests.js";
 import type { PlatformUpdateStatus } from "../ops/platform-updates.js";
 import { agentUnavailable } from "../security/upgrader/agent-trigger.js";

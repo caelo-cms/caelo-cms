@@ -36,6 +36,8 @@
  */
 
 import {
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
   MAIL_RECIPIENT_MAX,
   MAIL_RECIPIENT_RE,
   MAIL_TEMPLATE_NAME_RE,
@@ -55,6 +57,7 @@ import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
+import { normaliseMailAddress } from "./mail/recipients.js";
 import { signMailUnsubscribeToken, verifyMailUnsubscribeToken } from "./mail-link-token.js";
 
 /** The operation that writes one outbox row. */
@@ -103,14 +106,7 @@ export function registerMailQueueOp(registry: OperationRegistry): void {
   }
 }
 
-/**
- * Normalise an address the way the outbox and the delivery caps count it:
- * Unicode NFC, trimmed, lower case. Two spellings of one address are one
- * recipient.
- */
-export function normaliseMailAddress(address: string): string {
-  return address.normalize("NFC").trim().toLowerCase();
-}
+export { normaliseMailAddress };
 
 /**
  * The RFC 8058 headers of a mail whose unsubscribe link is `url`. The plugin
@@ -167,6 +163,9 @@ function mailRefusal(
   return `ctx.email.${method}: plugin "${plugin.slug}" cannot mail from a ${invocation.origin} call (${why}) — mail from a worker, the Owner panel or a tool call the operator approves (approvalMode "user-approval")`;
 }
 
+/** A free-form mail (`ctx.email.send` without `mail`). */
+type FreeFormMail = Exclude<Parameters<PluginEmail["send"]>[0], DeclaredMailSend>;
+
 /** What one call's `ctx.email` is built with. */
 export interface PluginEmailOpts {
   /** The adapter whose public database the outbox row goes to (the gateway's own; the admin's live one). */
@@ -184,36 +183,58 @@ export function makePluginEmail(
 ): PluginEmail {
   const { publicAdapter, publicSide, invocation } = opts;
   const templates = plugin.definition.mailTemplates ?? {};
-  return {
-    send: async (args) => {
-      // Q5 A — never reached through the sandbox (no `email.send` method);
-      // refused here too, so the handle itself holds the rule.
-      if (plugin.provenance === "runtime-authored") {
-        throw new Error(
-          `ctx.email.send: runtime-installed plugins cannot send free-form mail yet (#1735) — queue one of plugin "${plugin.slug}"'s mailTemplates with ctx.email.queue`,
-        );
-      }
-      const refused = mailRefusal("send", plugin, invocation);
-      if (refused) throw new Error(refused);
-      if (publicSide) {
-        throw new Error(
-          `ctx.email.send: plugin "${plugin.slug}" cannot send mail from a visitor call — the public side has no mail transport; queue one of its mailTemplates with ctx.email.queue`,
-        );
-      }
-      const transport = infra.emailTransport;
-      if (!transport) {
-        // #1337 — the address stays out of the log (#763 M7: PII in logs).
-        throw new Error(
-          `ctx.email.send: no mail transport is set up — configure one at Settings → Email (or propose_set_email_config), then retry`,
-        );
-      }
-      const { unsubscribeUrl, ...mail } = args;
-      return transport.send(
-        unsubscribeUrl === undefined
-          ? mail
-          : { ...mail, headers: await unsubscribeHeaders(plugin, infra, unsubscribeUrl) },
+  // Epic #1893 part C — a declared mail: the plugin names it and the data,
+  // the side's sender renders and sends it within the caps (mail/send.ts).
+  const sendDeclared = async (args: DeclaredMailSend): Promise<DeclaredMailSendResult> => {
+    const refused = mailRefusal("send", plugin, invocation);
+    if (refused) throw new Error(refused);
+    if (!Object.hasOwn(plugin.definition.mails ?? {}, args.mail)) {
+      throw new Error(
+        `ctx.email.send: plugin "${plugin.slug}" declares no mail "${args.mail}" (mails)`,
       );
-    },
+    }
+    if (!infra.mailSender) {
+      throw new Error(
+        `ctx.email.send: this side sends no declared mail (no mail sender is set up for ${publicSide ? "the gateway" : "the admin"})`,
+      );
+    }
+    return infra.mailSender.send(plugin, invocation, args);
+  };
+  const sendFree = async (args: FreeFormMail): Promise<{ messageId: string }> => {
+    // Q5 A — never reached through the sandbox (no `email.send` method);
+    // refused here too, so the handle itself holds the rule.
+    if (plugin.provenance === "runtime-authored") {
+      throw new Error(
+        `ctx.email.send: runtime-installed plugins cannot send free-form mail yet (#1735) — queue one of plugin "${plugin.slug}"'s mailTemplates with ctx.email.queue`,
+      );
+    }
+    const refused = mailRefusal("send", plugin, invocation);
+    if (refused) throw new Error(refused);
+    if (publicSide) {
+      throw new Error(
+        `ctx.email.send: plugin "${plugin.slug}" cannot send mail from a visitor call — the public side has no mail transport; queue one of its mailTemplates with ctx.email.queue`,
+      );
+    }
+    const transport = infra.emailTransport;
+    if (!transport) {
+      // #1337 — the address stays out of the log (#763 M7: PII in logs).
+      throw new Error(
+        `ctx.email.send: no mail transport is set up — configure one at Settings → Email (or propose_set_email_config), then retry`,
+      );
+    }
+    const { unsubscribeUrl, ...mail } = args;
+    return transport.send(
+      unsubscribeUrl === undefined
+        ? mail
+        : { ...mail, headers: await unsubscribeHeaders(plugin, infra, unsubscribeUrl) },
+    );
+  };
+  return {
+    // One method, two shapes: `mail` names a declared mail, anything else
+    // is a free-form mail. The overloads of PluginEmail.send cannot be
+    // implemented by one arrow function without this cast.
+    send: ((args: DeclaredMailSend | FreeFormMail) =>
+      "mail" in args ? sendDeclared(args) : sendFree(args)) as PluginEmail["send"],
     unsubscribeLink: async ({ recipientId }) => {
       if (invocation.origin === "render") {
         throw new Error(

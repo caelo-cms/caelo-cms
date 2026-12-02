@@ -228,7 +228,11 @@ async function bootPluginHost(): Promise<void> {
           {},
         );
         if (!r.ok) throw new Error(`mail link config: ${JSON.stringify(r.error)}`);
-        return r.value as { origin: string | null; key: string | null };
+        // The admin's links open on the live site.
+        return {
+          ...(r.value as { origin: string | null; key: string | null }),
+          environment: "live",
+        };
       },
       lockPluginRow,
     },

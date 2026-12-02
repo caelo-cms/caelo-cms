@@ -19,13 +19,12 @@
  * secret; the secret enters at approve time on the Owner's keyboard.
  */
 
+import { checkSmtpConfig, SES_NOT_IMPLEMENTED } from "@caelo-cms/plugin-host";
 import { defineOperation } from "@caelo-cms/query-api";
 import { err, ok, type ProposalStatus, proposalStatus } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../audit.js";
-import { checkSmtpConfig } from "../email/smtp-config.js";
-import { SES_NOT_IMPLEMENTED } from "../email/transport.js";
 import { jsonbParam } from "../sql-helpers.js";
 import { requiresApproverPermission } from "./_approver-permission.js";
 import {

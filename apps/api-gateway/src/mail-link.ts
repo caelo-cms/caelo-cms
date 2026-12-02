@@ -25,6 +25,12 @@
  * confirming a mail never reads as a withdrawn consent to the gateway. The script and style are fixed; the CSP allows exactly their
  * hashes and requests to this origin.
  *
+ * Epic #1893 part C — a declared mail's `link` (`mails[…].link`) opens the
+ * same page. Its token is signed for the plugin, the operation and this
+ * environment (plugin-host mail/link.ts); dispatch checks the signature
+ * when the button calls the operation. A link named by its operation alone
+ * shows the button "Confirm" and the text "Done.".
+ *
  * #1432 — one more route shares the path: the one-click unsubscribe of
  * RFC 8058, `POST …/<slug>/<operation>?token=…` with the form body
  * `List-Unsubscribe=One-Click`. A mail client sends it when the recipient
@@ -36,7 +42,7 @@
  */
 
 import { createHash } from "node:crypto";
-import type { PluginDefinition, PluginMailTemplates } from "@caelo-cms/plugin-sdk";
+import type { PluginDefinition, PluginMails, PluginMailTemplates } from "@caelo-cms/plugin-sdk";
 
 const MAIL_LINK_PATH_RE =
   /^\/api\/_caelo\/mail-link\/([a-z][a-z0-9-]{0,54})\/([a-z_][a-z0-9_]{0,119})$/;
@@ -58,17 +64,36 @@ export function declaredMailLink(
   return undefined;
 }
 
+/** The button and done text of a declared mail's link named by its operation alone. */
+export const PLAIN_MAIL_LINK = { label: "Confirm", done: "Done." } as const;
+
+/** The link a declared mail (`mails`, format 2) makes to `operation`, or undefined. */
+export function declaredMailsLink(
+  mails: PluginMails | undefined,
+  operation: string,
+): ReturnType<typeof declaredMailLink> {
+  for (const mail of Object.values(mails ?? {})) {
+    if (typeof mail.link === "string" && mail.link === operation)
+      return { operation, ...PLAIN_MAIL_LINK };
+    if (typeof mail.link === "object" && mail.link.operation === operation) return mail.link;
+  }
+  return undefined;
+}
+
 /**
- * The link the confirmation page serves for `operation`: a template's, or
- * the plugin's unsubscribe link.
+ * The link the confirmation page serves for `operation`: a declared
+ * mail's, a template's, or the plugin's unsubscribe link.
  */
 export function mailLinkOf(
-  definition: Pick<PluginDefinition, "mailTemplates" | "mailUnsubscribe"> | undefined,
+  definition: Pick<PluginDefinition, "mailTemplates" | "mailUnsubscribe" | "mails"> | undefined,
   operation: string,
 ): ReturnType<typeof declaredMailLink> {
   const unsubscribe = definition?.mailUnsubscribe;
   if (unsubscribe?.operation === operation) return unsubscribe;
-  return declaredMailLink(definition?.mailTemplates, operation);
+  return (
+    declaredMailsLink(definition?.mails, operation) ??
+    declaredMailLink(definition?.mailTemplates, operation)
+  );
 }
 
 /** The largest one-click body read: RFC 8058 sends one short field. */

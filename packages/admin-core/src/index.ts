@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// P12 review pass — email transport factory (consumed by hooks.server.ts).
+export {
+  buildEmailTransport,
+  type EmailConfigRow,
+  emailDeliveryProblem,
+} from "@caelo-cms/plugin-host";
 // issue #150 — theme web-font resolver. Canonical implementation lives
 // in the static-generator (admin-core already depends on that app for
 // deploy publishing; hosting it here would close a module cycle).
@@ -118,12 +124,6 @@ export {
   passwordResetEmailProblem,
   type ResetEmailContext,
 } from "./email/password-reset.js";
-// P12 review pass — email transport factory (consumed by hooks.server.ts).
-export {
-  buildEmailTransport,
-  type EmailConfigRow,
-  emailDeliveryProblem,
-} from "./email/transport.js";
 export {
   createGatewayRefresher,
   GATEWAY_REFRESH_TIMEOUT_MS,

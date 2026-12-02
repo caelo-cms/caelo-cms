@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Which declared mails a write triggers and who they go to (epic #1893
+ * part C, docs/dev/mail.md). Pure: the gateway and the admin each look up
+ * the data (team addresses, a form's switch) their own way and hand it in.
+ *
+ * - A visitor's insert into a table sends the table's `on: { insert }`
+ *   mails whose `unless` does not match the row; a plugin operation sends
+ *   its `on: { operation }` mails. The hooks send those.
+ * - A mail with a `link` is never sent by a hook: its link carries a token
+ *   only the trigger's code holds (it stored the token's hash), so the
+ *   code sends it with `ctx.email.send({ mail, to, token })`. So is every
+ *   `on: { send: true }` mail.
+ */
+
+import {
+  type MailRecipientKind,
+  mailLinkOperation,
+  mailRecipientKind,
+  type PluginMailDecl,
+  type PluginMails,
+} from "@caelo-cms/plugin-sdk";
+import { deliverableAddress } from "./recipients.js";
+
+/** A declared mail with its name. */
+export interface NamedMail {
+  readonly name: string;
+  readonly decl: PluginMailDecl;
+}
+
+function sameScalar(a: unknown, b: unknown): boolean {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  return a === b || String(a) === String(b);
+}
+
+/**
+ * The mails a hook sends for an insert into `table`: declared `on: {
+ * insert: table }`, no link, and not every `unless` column equal to the
+ * row's value.
+ */
+export function mailsOnInsert(
+  mails: PluginMails | undefined,
+  table: string,
+  row: Readonly<Record<string, unknown>>,
+): NamedMail[] {
+  const out: NamedMail[] = [];
+  for (const [name, decl] of Object.entries(mails ?? {})) {
+    if (!("insert" in decl.on) || decl.on.insert !== table || decl.link !== undefined) continue;
+    const unless = decl.on.unless;
+    if (unless && Object.entries(unless).every(([column, value]) => sameScalar(row[column], value)))
+      continue;
+    out.push({ name, decl });
+  }
+  return out;
+}
+
+/** The mails a hook sends after a successful call of `operation` (no link). */
+export function mailsOnOperation(mails: PluginMails | undefined, operation: string): NamedMail[] {
+  return Object.entries(mails ?? {})
+    .filter(([, d]) => "operation" in d.on && d.on.operation === operation && d.link === undefined)
+    .map(([name, decl]) => ({ name, decl }));
+}
+
+/** `<column>` or `<fields column>.<key>` of a row (a `fields` value is an object of answers). */
+export function rowFieldValue(row: Readonly<Record<string, unknown>>, field: string): unknown {
+  const dot = field.indexOf(".");
+  if (dot === -1) return row[field];
+  const inner = row[field.slice(0, dot)];
+  if (inner === null || typeof inner !== "object" || Array.isArray(inner)) return undefined;
+  return (inner as Record<string, unknown>)[field.slice(dot + 1)];
+}
+
+/**
+ * The key a table lookup (`{ table, match, column }`) finds its row by:
+ * each lookup column with the triggering row's value. Null when the row
+ * has no value for one of them.
+ */
+export function lookupKey(
+  match: Readonly<Record<string, string>>,
+  row: Readonly<Record<string, unknown>>,
+): Record<string, string> | null {
+  const key: Record<string, string> = {};
+  for (const [lookupColumn, rowColumn] of Object.entries(match)) {
+    const v = row[rowColumn];
+    if (v === null || v === undefined || typeof v === "object") return null;
+    key[lookupColumn] = String(v);
+  }
+  return key;
+}
+
+/** A lookup key as one stable string (sorted columns), for maps and published rows. */
+export function lookupKeyString(key: Readonly<Record<string, string>>): string {
+  return JSON.stringify(
+    Object.keys(key)
+      .sort()
+      .map((k) => [k, key[k]]),
+  );
+}
+
+/**
+ * The Reply-To of a team mail (#1848): the row's address when the field
+ * holds exactly one deliverable address, else none (a list or a broken
+ * value would let a visitor aim the team's reply at several people).
+ */
+export function replyToAddress(
+  decl: PluginMailDecl,
+  row: Readonly<Record<string, unknown>> | null,
+): string | null {
+  if (!decl.replyTo || row === null || !("team" in decl.to)) return null;
+  return deliverableAddress(rowFieldValue(row, decl.replyTo.field));
+}
+
+/**
+ * The address a `field` or `request` mail goes to: the row's field, or the
+ * request's input. Null when there is none (the mail is skipped, recorded
+ * as `no-recipient`).
+ */
+export function visitorAddress(
+  decl: PluginMailDecl,
+  row: Readonly<Record<string, unknown>> | null,
+  args: Readonly<Record<string, unknown>> | null,
+): string | null {
+  if ("field" in decl.to)
+    return row === null ? null : deliverableAddress(rowFieldValue(row, decl.to.field));
+  if ("request" in decl.to) return args === null ? null : deliverableAddress(args[decl.to.request]);
+  return null;
+}
+
+/** One recipient of one mail. */
+export interface ResolvedRecipient {
+  readonly address: string;
+  readonly kind: MailRecipientKind;
+}
+
+/** What the caller resolved for one mail: its recipients, and whether a team mail shows the row. */
+export interface DeclaredMailPlan {
+  readonly mail: NamedMail;
+  readonly kind: MailRecipientKind;
+  readonly recipients: readonly ResolvedRecipient[];
+  readonly showRow: boolean;
+  readonly replyTo: string | null;
+  /** The token the link carries; null for a mail without a link. */
+  readonly token: string | null;
+}
+
+/** The data a plan needs that only the caller can look up. */
+export interface DeclaredMailContext {
+  /** Addresses of a team recipient (a config leaf, or a looked-up row's address column). */
+  readonly teamAddresses: (
+    mail: NamedMail,
+    row: Readonly<Record<string, unknown>> | null,
+  ) => Promise<readonly string[]>;
+  /** A `rowValues: { switch }` mail: the switch of the row's definition (false when none is found). */
+  readonly rowSwitch: (mail: NamedMail, row: Readonly<Record<string, unknown>>) => Promise<boolean>;
+}
+
+/**
+ * Who `mail` goes to for this write. A `recipient` mail goes to `to`; a
+ * team mail to its addresses (deduplicated, at most 10); a `field` or
+ * `request` mail to the one address the visitor gave.
+ */
+export async function planDeclaredMail(
+  mail: NamedMail,
+  input: {
+    readonly row: Readonly<Record<string, unknown>> | null;
+    readonly args: Readonly<Record<string, unknown>> | null;
+    readonly to: string | null;
+    readonly token: string | null;
+  },
+  ctx: DeclaredMailContext,
+): Promise<DeclaredMailPlan> {
+  const kind = mailRecipientKind(mail.decl);
+  let addresses: string[] = [];
+  if (kind === "team") {
+    const seen = new Set<string>();
+    for (const a of await ctx.teamAddresses(mail, input.row)) {
+      const d = deliverableAddress(a);
+      if (d && !seen.has(d)) seen.add(d);
+    }
+    addresses = [...seen].slice(0, 10);
+  } else if (kind === "recipient") {
+    const d = deliverableAddress(input.to);
+    if (d) addresses = [d];
+  } else {
+    const d =
+      input.to !== null
+        ? deliverableAddress(input.to)
+        : visitorAddress(mail.decl, input.row, input.args);
+    if (d) addresses = [d];
+  }
+  const rv = mail.decl.rowValues;
+  const showRow =
+    kind === "team" && input.row !== null && rv !== undefined && rv !== false
+      ? rv === true
+        ? true
+        : await ctx.rowSwitch(mail, input.row)
+      : false;
+  return {
+    mail,
+    kind,
+    recipients: addresses.map((address) => ({ address, kind })),
+    showRow,
+    replyTo: replyToAddress(mail.decl, input.row),
+    token: mailLinkOperation(mail.decl) === null ? null : input.token,
+  };
+}

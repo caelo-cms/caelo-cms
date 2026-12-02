@@ -65,6 +65,7 @@ export {
   type ServiceName,
   type StructuredLogEntry,
 } from "./logger.js";
+export * from "./mail-html.js";
 export * from "./markup-segments.js";
 export * from "./markup-structure.js";
 export * from "./mcp-access.js";

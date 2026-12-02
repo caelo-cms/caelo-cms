@@ -759,9 +759,17 @@ export function setGatewayAdapter(adapter: DatabaseAdapter): void {
  * What the plugin host needs to check an unsubscribe link here: the key as
  * the admin published it. No origin, because a gateway never makes a link.
  */
-export async function gatewayMailLinks(): Promise<{ origin: null; key: string | null }> {
+export async function gatewayMailLinks(): Promise<{
+  origin: null;
+  key: string | null;
+  environment: "live" | "staging";
+}> {
   if (!cachedAdapter) throw new Error("gateway not bootstrapped");
-  return { origin: null, key: (await loadSettings(cachedAdapter)).mailLinkKey };
+  return {
+    origin: null,
+    key: (await loadSettings(cachedAdapter)).mailLinkKey,
+    environment: gatewayEnvironment(),
+  };
 }
 
 /**

@@ -52,23 +52,25 @@
  * ```
  */
 
+import { checkMailHtml } from "@caelo-cms/shared/mail-html";
 import { MAIL_HTML_MAX_BYTES } from "@caelo-cms/shared/plugin-tables";
 import { z } from "zod";
 import { configLeaves, type PluginConfigSchema } from "./config.js";
 import { keyedUnion } from "./keyed-union.js";
-import { MAIL_TEMPLATE_NAME_RE } from "./mail-templates.js";
+import { MAIL_TEMPLATE_NAME_RE, mailTemplateLink } from "./mail-templates.js";
 import { columnKind, type PluginTables, tableHasDraft } from "./tables.js";
 
 type Issue = (path: (string | number)[], message: string) => void;
 
 /**
  * Placeholders every mail may use, by namespace: `{{site.name}}`,
- * `{{site.url}}`, `{{link.url}}` (the declared `link`, signed by the host)
- * and `{{mail.unsubscribe_url}}` (a `recipient` mail of a plugin with
+ * `{{site.url}}`, `{{site.logo_url}}` (the active theme's logo, absolute),
+ * `{{link.url}}` (the declared `link`, signed by the host) and
+ * `{{mail.unsubscribe_url}}` (a `recipient` mail of a plugin with
  * `mailUnsubscribe`).
  */
 export const MAIL_PLACEHOLDERS = {
-  site: ["name", "url"],
+  site: ["name", "url", "logo_url"],
   link: ["url"],
   mail: ["unsubscribe_url"],
 } as const;
@@ -157,8 +159,12 @@ export const pluginMailDecl = z
     replyTo: z.object({ field: rowField }).strict().optional(),
     /** Team mails only: include the row, marked as visitor input; `switch` reads a bool column per row's definition. */
     rowValues: z.union([z.boolean(), z.object({ switch: tableLookup }).strict()]).optional(),
-    /** A public write operation that requires `token`; the host signs the link. */
-    link: operationName.optional(),
+    /**
+     * A public write operation that requires `token`; the host signs the
+     * link. The object form names the button and the "done" text of the
+     * confirmation page and the password fields it asks for (a reset).
+     */
+    link: z.union([operationName, mailTemplateLink]).optional(),
     template: mailTemplateDefault,
     /** Send-time slots of a `send` mail (a campaign's body). */
     values: z
@@ -402,18 +408,21 @@ export function checkMails(
     }
 
     // Link.
-    if (mail.link !== undefined) {
-      const op = publicOp(mail.link);
+    const linkOp = mailLinkOperation(mail);
+    if (linkOp !== null) {
+      const op = publicOp(linkOp);
       const required = Array.isArray(op?.inputJsonSchema.required)
         ? (op?.inputJsonSchema.required as string[])
         : [];
       if (op?.kind !== "write")
-        issue(at("link"), `the link must target a public write operation; "${mail.link}" is none`);
+        issue(at("link"), `the link must target a public write operation; "${linkOp}" is none`);
       else if (!required.includes("token"))
         issue(
           at("link"),
-          `public operation "${mail.link}" does not require "token", which the link sends`,
+          `public operation "${linkOp}" does not require "token", which the link sends`,
         );
+      if (m.mailUnsubscribe?.operation === linkOp)
+        issue(at("link"), `"${linkOp}" is the mailUnsubscribe operation, which has its own link`);
     }
 
     // Values: send mails only.
@@ -421,24 +430,114 @@ export function checkMails(
       issue(at("values"), "values are filled at send time: fire the mail with on: { send: true }");
 
     // Template.
-    const html = mail.template.html;
-    if (html !== undefined && new TextEncoder().encode(html).length > MAIL_HTML_MAX_BYTES)
-      issue(at("template", "html"), `the HTML body is over ${MAIL_HTML_MAX_BYTES / 1024} KB`);
-    const { names, raw } = mailPlaceholders(mail.template);
-    if (raw)
-      issue(at("template"), "placeholders are always escaped: write {{name}}, not {{{name}}}");
-    for (const p of new Set(names)) {
-      const problem = placeholderProblem(p, {
-        team,
-        rowValues,
-        row: row?.columns,
-        link: mail.link !== undefined,
-        unsubscribe: m.mailUnsubscribe !== undefined && "recipient" in to,
-        values: mail.values ?? {},
-      });
-      if (problem) issue(at("template"), `{{${p}}}: ${problem}`);
-    }
+    for (const problem of mailTemplateProblems(mail, m, mail.template))
+      issue(at("template", ...problem.path), problem.message);
   }
+}
+
+/** The public operation a mail's link opens, or null for a mail without one. */
+export function mailLinkOperation(mail: Pick<PluginMailDecl, "link">): string | null {
+  if (mail.link === undefined) return null;
+  return typeof mail.link === "string" ? mail.link : mail.link.operation;
+}
+
+/** Who a mail goes to: the kind of its `to`. */
+export type MailRecipientKind = "team" | "field" | "request" | "recipient";
+
+/** The kind of a mail's recipient. */
+export function mailRecipientKind(mail: Pick<PluginMailDecl, "to">): MailRecipientKind {
+  if ("team" in mail.to) return "team";
+  if ("field" in mail.to) return "field";
+  if ("request" in mail.to) return "request";
+  return "recipient";
+}
+
+/** Whether a team mail carries the row (always, or by its switch). */
+export function mailCarriesRow(mail: Pick<PluginMailDecl, "to" | "rowValues">): boolean {
+  return "team" in mail.to && mail.rowValues !== undefined && mail.rowValues !== false;
+}
+
+/** A mail template: the site's override or the declared default. */
+export interface MailTemplate {
+  readonly subject: string;
+  readonly text: readonly string[];
+  readonly html?: string;
+}
+
+/** One problem of a template, with where it is. */
+export interface MailTemplateProblem {
+  readonly path: (string | number)[];
+  readonly message: string;
+}
+
+/** Placeholders that would put visitor text into a mail. */
+function isVisitorPlaceholder(name: string): boolean {
+  return name === MAIL_VISITOR_INPUT_PLACEHOLDER || name.startsWith("row.");
+}
+
+/**
+ * Why `template` cannot be the template of `mail` (empty when it can): the
+ * same rules for the plugin's default (manifest lint) and the site's
+ * override (`set_mail_templates_many`).
+ *
+ * - every placeholder is one the mail can fill, written `{{name}}`;
+ * - visitor text never in the subject, and in a body only of a team mail
+ *   with `rowValues`;
+ * - a linking mail names `{{link.url}}` in its text part, which every
+ *   mail client shows;
+ * - the HTML body keeps the mail HTML rules (`@caelo-cms/shared/mail-html`).
+ */
+export function mailTemplateProblems(
+  mail: PluginMailDecl,
+  plugin: {
+    readonly tables?: PluginTables;
+    readonly mailUnsubscribe?: { readonly operation: string };
+  },
+  template: MailTemplate,
+): MailTemplateProblem[] {
+  const out: MailTemplateProblem[] = [];
+  const team = "team" in mail.to;
+  const rowValues = mailCarriesRow(mail);
+  const row = "insert" in mail.on ? plugin.tables?.[mail.on.insert] : undefined;
+  if (template.html !== undefined) {
+    for (const f of checkMailHtml(template.html)) out.push({ path: ["html"], message: f.message });
+  }
+  const { names, raw } = mailPlaceholders(template);
+  if (raw)
+    out.push({
+      path: [],
+      message: "placeholders are always escaped: write {{name}}, not {{{name}}}",
+    });
+  for (const p of new Set(names)) {
+    const problem = placeholderProblem(p, {
+      team,
+      rowValues,
+      row: row?.columns,
+      link: mail.link !== undefined,
+      unsubscribe: plugin.mailUnsubscribe !== undefined && "recipient" in mail.to,
+      values: mail.values ?? {},
+    });
+    if (problem) out.push({ path: [], message: `{{${p}}}: ${problem}` });
+  }
+  for (const p of mailPlaceholders({ subject: template.subject, text: [] }).names) {
+    if (isVisitorPlaceholder(p))
+      out.push({
+        path: ["subject"],
+        message: `{{${p}}}: the subject carries no visitor text (mail clients show it before anyone opens the mail); put it in the body`,
+      });
+  }
+  if (mail.link !== undefined) {
+    const inText = mailPlaceholders({ subject: "", text: template.text }).names.includes(
+      "link.url",
+    );
+    if (!inText)
+      out.push({
+        path: ["text"],
+        message:
+          "a linking mail names {{link.url}} in its text, so every mail client shows the link",
+      });
+  }
+  return out;
 }
 
 function placeholderProblem(
@@ -473,4 +572,35 @@ function placeholderProblem(
     return Object.hasOwn(mail.values, name.slice("values.".length)) ? null : "declare it in values";
   }
   return `unknown placeholder; use ${[...FIXED_PLACEHOLDERS].join(", ")}, row.<column>, ${MAIL_VISITOR_INPUT_PLACEHOLDER} or values.<slot>`;
+}
+
+/**
+ * What `ctx.email.send` takes for a declared mail (format 2). The
+ * framework renders it in the site's frame with the site's template and
+ * sends it within the caps; the caller never writes a subject or a body.
+ *
+ * - `to`: the address of a `request` or `recipient` mail (a `field` mail
+ *   reads it from `row`, a `team` mail from its addresses);
+ * - `row`: the row a `field` or team mail is about (its values fill
+ *   `row.*` and `visitor_input` of a team mail with `rowValues`);
+ * - `values`: the send-time slots of a `send` mail, by slot name;
+ * - `token`: the token the mail's link carries (the operation stored its
+ *   hash); the host signs it for this environment;
+ * - `unsubscribeRecipientId`: a `recipient` mail of a plugin with
+ *   `mailUnsubscribe` — the host makes the signed link and its headers.
+ */
+export interface DeclaredMailSend {
+  readonly mail: string;
+  readonly to?: string;
+  readonly row?: Readonly<Record<string, unknown>>;
+  readonly values?: Readonly<Record<string, string>>;
+  readonly token?: string;
+  readonly unsubscribeRecipientId?: string;
+}
+
+/** What a declared send did: how many mails left (0 when every recipient was capped or none was set). */
+export interface DeclaredMailSendResult {
+  readonly sent: number;
+  /** Why mails did not leave, by reason (`capped`, `no-recipient`, `staging-not-team`, …). */
+  readonly skipped: Readonly<Record<string, number>>;
 }

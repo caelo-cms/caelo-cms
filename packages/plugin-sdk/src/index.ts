@@ -108,7 +108,13 @@ import {
   type PluginMailUnsubscribe,
   pluginMailTemplates,
 } from "./mail-templates.js";
-import { checkMails, type PluginMails, pluginMails } from "./mails.js";
+import {
+  checkMails,
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
+  type PluginMails,
+  pluginMails,
+} from "./mails.js";
 import {
   checkDeclaredSources,
   checkModuleTemplates,
@@ -2515,10 +2521,20 @@ export interface PluginCaptcha {
  */
 export interface PluginEmail {
   /**
-   * Send a mail now. Admin side only (a campaign the Owner approved, sent
-   * by a worker); a visitor call has no transport and throws: it queues.
-   * Not available to runtime-installed plugins yet (#1735, a capped send
-   * for every plugin): they queue their `mailTemplates`.
+   * Epic #1893 part C — send one of the plugin's declared `mails` (format
+   * 2). The framework renders it in the site's frame with the site's
+   * template and sends it within the caps: from the gateway for a visitor's
+   * call, from the admin otherwise. Resolves with how many mails left; a
+   * capped or failed mail never throws (the ledger records it). See
+   * `./mails.ts` and docs/dev/mail.md.
+   */
+  send(args: DeclaredMailSend): Promise<DeclaredMailSendResult>;
+  /**
+   * Send a free-form mail now. Admin side only (a campaign the Owner
+   * approved, sent by a worker); a visitor call has no transport and
+   * throws: it queues. Not available to runtime-installed plugins yet
+   * (#1735, a capped send for every plugin): they queue their
+   * `mailTemplates`.
    */
   send(args: {
     to: string;

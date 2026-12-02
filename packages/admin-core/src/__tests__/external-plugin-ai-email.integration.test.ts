@@ -202,7 +202,7 @@ beforeAll(async () => {
       registry,
       lockPluginRow,
       stagingAdapter: stagingPublicAdapter(STAGING_ADMIN_URL as string),
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32), environment: "live" }),
       aiProvider: {
         resolve: async () => ({ provider: PROVIDER, model: MODEL }),
         complete: async () => {
@@ -603,7 +603,7 @@ describe("#1729 email — an installed plugin queues its reviewed templates (Q5 
     const infra = {
       adapter,
       registry,
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32), environment: "live" }),
     };
     const own = loadedPlugins.bySlug("ext-mail") as LoadedPlugin;
     expect(await verifyMailUnsubscribeToken(own, infra, token)).toBe(true);
