@@ -41,7 +41,12 @@ function memoryStore(seed: Record<string, Row[]>) {
         );
       return (row[k] ?? null) === v;
     });
-  const inner = {
+  const insert = async (table: string, values: Record<string, unknown>) => {
+    const row = { id: `00000000-0000-4000-a000-${String(next++).padStart(12, "0")}`, ...values };
+    rowsOf(table).push(row);
+    return row;
+  };
+  const q = indexCheckedQuery(plugin, "adminSchema", {
     list: async (table: string, filter: Record<string, unknown> = {}) => {
       const after = filter.afterId as string | undefined;
       return rowsOf(table)
@@ -65,11 +70,7 @@ function memoryStore(seed: Record<string, Row[]>) {
         rowsOf(table).filter((r) => r.id !== id),
       );
     },
-    insert: async (table: string, values: Record<string, unknown>) => {
-      const row = { id: `00000000-0000-4000-a000-${String(next++).padStart(12, "0")}`, ...values };
-      rowsOf(table).push(row);
-      return row;
-    },
+    insert,
     upsert: async (
       table: string,
       key: Record<string, unknown>,
@@ -81,11 +82,11 @@ function memoryStore(seed: Record<string, Row[]>) {
         if (opts.ifExists !== "keep") Object.assign(found, values);
         return found;
       }
-      return inner.insert(table, { ...key, ...values });
+      return insert(table, { ...key, ...values });
     },
-  };
+  });
   return {
-    q: indexCheckedQuery(plugin, "adminSchema", inner) as unknown as PluginAdminQuery,
+    q: q as unknown as PluginAdminQuery,
     rows: (t: string) => rowsOf(t),
   };
 }
