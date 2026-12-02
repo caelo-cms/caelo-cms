@@ -73,7 +73,14 @@ it writes a token per page and form (`lists/page-updated.ts` in shared), and:
   (`admin-core/src/search-feed/live-dates.ts`).
 
 The token keeps the date out of the fingerprint: a date that moved the
-fingerprint would date the page again on every Publish live. A page that
+fingerprint would date the page again on every Publish live.
+
+A plugin-data release (below) moves a page's date in the record, the sitemap,
+the feed and `article:modified_time`, but not yet the date the page shows:
+the build wrote it as plain text, so the release cannot find it. The page
+shows the new date with the next Publish live; the editor preview, which
+reads the record, shows it at once. #1905 records the places a build writes
+dates so the release can update them too. A page that
 never went live and does not go live with the build has no date (an empty
 value, `{{^page.updated_at}}` is true).
 
