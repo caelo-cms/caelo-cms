@@ -436,6 +436,7 @@ beforeAll(async () => {
           tables: TABLES,
           requestedCapabilities: ["email"],
           requires: ["email"],
+          capabilityConstraints: { email: { maxDailySends: 100 } },
           mails: {
             verify_email: sendMail("Confirm your address"),
             signup_existing_account: sendMail("You have an account"),

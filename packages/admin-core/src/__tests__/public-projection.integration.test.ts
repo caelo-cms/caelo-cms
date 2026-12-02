@@ -179,6 +179,15 @@ describe("drain (#635)", () => {
       "live_origins",
       // #1432 — held in cms_admin; a one-way copy for checking mail links.
       "mail_link_key",
+      // #1896 — the environment's mail settings (cms_public 1067): sender,
+      // SMTP server, caps and the address its mails link to. Never the
+      // sending key, which the gateway reads from its own file.
+      "mail_from",
+      "mail_smtp",
+      "mail_per_recipient_per_day",
+      "mail_site_per_hour",
+      "mail_team_per_hour",
+      "mail_site_url",
     ]);
   });
 });
