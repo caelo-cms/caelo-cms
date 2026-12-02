@@ -50,6 +50,7 @@ export {
   type ValidationFailureKind,
   type ValidationResult,
   validateManifest,
+  fetchInLoopHints,
   validatePlugin,
   validateSource,
   type WorkerCronCheck,

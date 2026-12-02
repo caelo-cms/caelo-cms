@@ -6,6 +6,7 @@
  * Owner activates and grants. It never edits plugins shipped with Caelo.
  */
 
+import { fetchInLoopHints } from "@caelo-cms/plugin-sandbox";
 import { externallyRequestable, externallyUnavailableDeclarations } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import { type SubmitPluginToolInput, submitPluginToolInput } from "@caelo-cms/shared";
@@ -54,59 +55,77 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     },
   },
   handler: async (ctx, input, toolCtx) => {
-    if (input.manifest.slug !== input.slug || input.manifest.version !== input.version)
-      return {
-        ok: false,
-        content: "submit_plugin failed: slug and version must match the manifest.",
-      };
-    if (
-      Array.isArray(input.manifest.requestedCapabilities) &&
-      input.manifest.requestedCapabilities.length > 0
-    ) {
-      const staged = await execute(
-        toolCtx.registry,
-        toolCtx.adapter,
-        ctx,
-        "plugins.stage_installation",
-        {
-          manifest: input.manifest,
-          source: input.source,
-          origin: "runtime-authored",
-        },
-      );
-      if (!staged.ok)
-        return toolError(staged.error, `submit_plugin failed: ${describeError(staged.error)}`);
-      return {
-        ok: true,
-        content: `Submitted plugin ${input.slug} v${input.version} for installation review. An Owner must review its exact source and grant each requested capability at /settings/plugins/installations. The package has not been activated.`,
-      };
-    }
-    const r = await execute(toolCtx.registry, toolCtx.adapter, ctx, "plugins.submit", input);
-    if (!r.ok) {
-      return toolError(r.error, `submit_plugin failed: ${describeError(r.error)}`);
-    }
-    const { pluginId, status, validationErrors } = r.value as {
-      pluginId: string;
-      status: string;
-      validationErrors: Array<{ kind: string; hint: string; snippet?: string }>;
+    const result = await submit(ctx, input, toolCtx);
+    // #1843 — the writing hint: refuses nothing; the measurement before
+    // activation refuses a feed handler whose cost per page grows.
+    const hints = fetchInLoopHints(input.source).map((h) => `- ${h.hint}`);
+    return hints.length === 0
+      ? result
+      : {
+          ...result,
+          content: `${result.content}\n\nWriting hints (fix before the Owner activates it):\n${hints.join("\n")}`,
+        };
+  },
+};
+
+/** Submit the package (the tool's work before its writing hints). */
+async function submit(
+  ctx: Parameters<ToolDefinitionWithHandler<SubmitPluginToolInput>["handler"]>[0],
+  input: SubmitPluginToolInput,
+  toolCtx: Parameters<ToolDefinitionWithHandler<SubmitPluginToolInput>["handler"]>[2],
+): Promise<{ ok: boolean; content: string }> {
+  if (input.manifest.slug !== input.slug || input.manifest.version !== input.version)
+    return {
+      ok: false,
+      content: "submit_plugin failed: slug and version must match the manifest.",
     };
-    if (status === "awaiting_activation") {
-      return {
-        ok: true,
-        content:
-          `Submitted plugin ${input.slug} v${input.version} (id=${pluginId}). Status: awaiting_activation. ` +
-          `An Owner must click Approve at /settings/plugins to activate. The plugin is NOT active yet.`,
-      };
-    }
-    const errorList = validationErrors
-      .map((e, i) => `  ${i + 1}. [${e.kind}] ${e.hint}${e.snippet ? ` — near: ${e.snippet}` : ""}`)
-      .join("\n");
+  if (
+    Array.isArray(input.manifest.requestedCapabilities) &&
+    input.manifest.requestedCapabilities.length > 0
+  ) {
+    const staged = await execute(
+      toolCtx.registry,
+      toolCtx.adapter,
+      ctx,
+      "plugins.stage_installation",
+      {
+        manifest: input.manifest,
+        source: input.source,
+        origin: "runtime-authored",
+      },
+    );
+    if (!staged.ok)
+      return toolError(staged.error, `submit_plugin failed: ${describeError(staged.error)}`);
+    return {
+      ok: true,
+      content: `Submitted plugin ${input.slug} v${input.version} for installation review. An Owner must review its exact source and grant each requested capability at /settings/plugins/installations. The package has not been activated.`,
+    };
+  }
+  const r = await execute(toolCtx.registry, toolCtx.adapter, ctx, "plugins.submit", input);
+  if (!r.ok) {
+    return toolError(r.error, `submit_plugin failed: ${describeError(r.error)}`);
+  }
+  const { pluginId, status, validationErrors } = r.value as {
+    pluginId: string;
+    status: string;
+    validationErrors: Array<{ kind: string; hint: string; snippet?: string }>;
+  };
+  if (status === "awaiting_activation") {
     return {
       ok: true,
       content:
-        `Submitted plugin ${input.slug} v${input.version} (id=${pluginId}). Status: draft (validation failed).\n\n` +
-        `Validator returned ${validationErrors.length} structured error${validationErrors.length === 1 ? "" : "s"}:\n${errorList}\n\n` +
-        `Fix the source per each hint and resubmit. Plugins may import ONLY from "@caelo-cms/plugin-sdk".`,
+        `Submitted plugin ${input.slug} v${input.version} (id=${pluginId}). Status: awaiting_activation. ` +
+        `An Owner must click Approve at /settings/plugins to activate. The plugin is NOT active yet.`,
     };
-  },
-};
+  }
+  const errorList = validationErrors
+    .map((e, i) => `  ${i + 1}. [${e.kind}] ${e.hint}${e.snippet ? ` — near: ${e.snippet}` : ""}`)
+    .join("\n");
+  return {
+    ok: true,
+    content:
+      `Submitted plugin ${input.slug} v${input.version} (id=${pluginId}). Status: draft (validation failed).\n\n` +
+      `Validator returned ${validationErrors.length} structured error${validationErrors.length === 1 ? "" : "s"}:\n${errorList}\n\n` +
+      `Fix the source per each hint and resubmit. Plugins may import ONLY from "@caelo-cms/plugin-sdk".`,
+  };
+}

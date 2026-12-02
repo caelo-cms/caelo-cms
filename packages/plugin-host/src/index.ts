@@ -174,6 +174,17 @@ export {
   type ResolvedContentVariants,
   resolveContentVariants,
 } from "./content-variants.js";
+// #1843 — measurement before activation (decision 5).
+export {
+  type CostMeasurement,
+  type CostSample,
+  describeCost,
+  type HandlerCost,
+  MEASURE_SIZES,
+  measureFeedCost,
+  type OperationRunner,
+} from "./cost-measure/measure.js";
+export { waitingReleaseCost } from "./cost-measure/waiting-release.js";
 export {
   hasDeferralContributors,
   type ResolvedDeferral,

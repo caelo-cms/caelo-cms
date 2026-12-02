@@ -49,7 +49,7 @@ const PFX = "b1-";
 /** Templates survive the per-file reset: a run's fixtures get their own slugs. */
 const RUN = crypto.randomUUID().slice(0, 8);
 /** Every plugin this file installs: their schemas outlive the per-file reset. */
-const SCHEMAS = ["b1-cms", "b1-journal", "b1-no-read", "b1-old-consumer"].map(
+const SCHEMAS = ["b1-cms", "b1-journal", "b1-no-read", "b1-old-consumer", "b1-grows"].map(
   (slug) => `plugin_${slug.replaceAll("-", "_")}`,
 );
 const dropSchemas = () =>
@@ -363,6 +363,45 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
       ),
     ).rejects.toThrow("a draft-feed subscription needs the cms_admin read grant");
   });
+
+  it("#1843: refuses to activate a plugin whose feed handler costs more per page the larger the site is", async () => {
+    await expect(
+      installExternal(
+        {
+          slug: "b1-grows",
+          version: "1.0.0",
+          tier: 2,
+          schema: {},
+          adminSchema: { page_index: { page_id: "text", title: "text" } },
+          indexes: { adminSchema: { page_index: [["page_id"]] } },
+          operations: ["feed"],
+          requestedCapabilities: ["cms_admin_schema", "page_output"],
+          capabilityReasons: {
+            cms_admin_schema: "Keep a page index",
+            page_output: "Read the staged pages",
+          },
+          contentFeed: {
+            operation: "feed",
+            subscriptions: [
+              {
+                name: "pages",
+                feed: "stage",
+                items: "pages",
+                details: ["output"],
+                ownRows: [{ table: "page_index", key: "page_id" }],
+              },
+            ],
+          },
+        },
+        `export default {slug:"b1-grows",version:"1.0.0",tier:2,operations:{
+          feed: async (ctx, args) => {
+            await ctx.adminQuery.readAll("page_index");
+            return { rows: { page_index: { upsert: args.pages.map((p) => ({ key: { page_id: p.pageId }, values: { title: "t" } })) } } };
+          },
+        }};`,
+      ),
+    ).rejects.toThrow("the cost per page of feed (pages) grows with the site");
+  }, 180_000);
 
   it("refuses a manifest that still declares changeConsumer, with the next step", async () => {
     await expect(
