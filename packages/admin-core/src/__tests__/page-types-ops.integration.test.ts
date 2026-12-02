@@ -556,7 +556,7 @@ describe("#1269 — a vocabulary's tagged-page count reads the tagged and the pe
 });
 
 describe("#1853 — lists.list counts tagged pages for vocabularies only", () => {
-  it("probes no list that no page type uses as a vocabulary; lists.get still counts it", async () => {
+  it("probes no list that no page type uses as a vocabulary and says so; lists.get still counts it", async () => {
     const news = await seedNews("probe");
     const page = await op<{ pageId: string }>(SYS, "pages.create", {
       slug: `${PFX}probe1`,
@@ -585,10 +585,11 @@ describe("#1853 — lists.list counts tagged pages for vocabularies only", () =>
       (tx) => tx`INSERT INTO page_terms (page_id, list_id, item_id)
                  VALUES (${page.pageId}::uuid, ${menuId}::uuid, ${item}::uuid)`,
     );
-    type Usage = { taggedPageCount: number; taggedPageCountCapped: boolean };
+    type Usage = { taggedPageCount: number | null; taggedPageCountCapped: boolean };
     const listed = await op<{ lists: { id: string; usage: Usage }[] }>(SYS, "lists.list", {});
     const usageOf = (id: string) => listed.lists.find((l) => l.id === id)?.usage;
-    expect(usageOf(menuId)?.taggedPageCount).toBe(0);
+    // Not counted, and not reported as 0: the terms are there.
+    expect(usageOf(menuId)?.taggedPageCount).toBeNull();
     expect(usageOf(news.vocabId)?.taggedPageCount).toBe(1);
     const got = await op<{ list: { usage: Usage } }>(SYS, "lists.get", { id: menuId });
     expect(got.list.usage.taggedPageCount).toBe(1);

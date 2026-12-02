@@ -44,7 +44,7 @@ interface ListUsageView {
   placementCount: number;
   samplePages: { path: string }[];
   pageTypes: string[];
-  taggedPageCount: number;
+  taggedPageCount: number | null;
   taggedPageCountCapped?: boolean;
 }
 
@@ -77,7 +77,7 @@ const listListsInput = (listListsOp.input as unknown as z.ZodObject<z.ZodRawShap
 export const listListsTool = makeListReadTool<Record<string, unknown>, ListSummaryRow>({
   name: "list_lists",
   description:
-    "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use, last edit. Entries -> `get_list`.\n" +
+    "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use with its tagged pages, last edit. Entries, and the tagged pages of a list no page type uses as a vocabulary -> `get_list`.\n" +
     "Call BEFORE creating a list: 'add Careers to the menu' -> the header's list is here (usedBy = header module) -> patch it, never mint a second menu.\n" +
     `${MENUS_ARE_LISTS} Local lists are not listed here -> \`list_modules\`.`,
   opName: "lists.list",

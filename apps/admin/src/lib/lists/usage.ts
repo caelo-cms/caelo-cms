@@ -12,7 +12,8 @@ export interface ListUsageInput {
   modules: readonly { displayName: string }[];
   placementCount: number;
   samplePages: readonly { path: string; title: string }[];
-  taggedPageCount: number;
+  /** #1853 — null in `lists.list` for a list no page type uses as a vocabulary (not counted). */
+  taggedPageCount: number | null;
   /** #1853 — more pages than the counted cap carry its terms. */
   taggedPageCountCapped?: boolean;
 }
@@ -29,7 +30,7 @@ export function usageSummary(usage: ListUsageInput): string {
         : "";
     parts.push(`${shown}${pages}`);
   }
-  if (usage.taggedPageCount > 0) {
+  if (usage.taggedPageCount !== null && usage.taggedPageCount > 0) {
     const n = `${usage.taggedPageCount}${usage.taggedPageCountCapped ? "+" : ""}`;
     parts.push(`${n} page${usage.taggedPageCount === 1 ? "" : "s"} tagged`);
   }

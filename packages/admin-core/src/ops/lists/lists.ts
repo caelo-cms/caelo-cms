@@ -71,8 +71,12 @@ const usageSchema = z.object({
   placementCount: z.number().int().nonnegative(),
   samplePages: z.array(z.object({ pageId: z.string(), path: z.string(), title: z.string() })),
   pageTypes: z.array(z.string()),
-  /** Pages carrying its terms, counted up to a cap (#1853). */
-  taggedPageCount: z.number().int().nonnegative(),
+  /**
+   * Pages carrying its terms, counted up to a cap (#1853); null in
+   * `lists.list` for a list no page type uses as a vocabulary (not counted:
+   * `lists.get` counts it).
+   */
+  taggedPageCount: z.number().int().nonnegative().nullable(),
   /** More pages than the cap carry its terms. */
   taggedPageCountCapped: z.boolean(),
 });
@@ -176,7 +180,7 @@ export const listListsOp = withHumanisedLinks(
               placementCount: u?.placementCount ?? 0,
               samplePages: [...(u?.samplePages ?? [])],
               pageTypes: [...(u?.pageTypes ?? [])],
-              taggedPageCount: u?.taggedPageCount ?? 0,
+              taggedPageCount: u === undefined ? 0 : u.taggedPageCount,
               taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
             },
             ...(input.includeItems ? { items: [...l.state.items] } : {}),
@@ -240,7 +244,7 @@ export const getListOp = withHumanisedLinks(
             placementCount: u?.placementCount ?? 0,
             samplePages: [...(u?.samplePages ?? [])],
             pageTypes: [...(u?.pageTypes ?? [])],
-            taggedPageCount: u?.taggedPageCount ?? 0,
+            taggedPageCount: u === undefined ? 0 : u.taggedPageCount,
             taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
           },
           items: structuredClone(l.state.items) as z.infer<typeof listItemInputSchema>[],
@@ -764,7 +768,7 @@ export const deleteListsManyOp = defineOperation({
           usage.pageTypes.length > 0
             ? `page types using it as a vocabulary: ${usage.pageTypes.join(", ")}`
             : "",
-          usage.taggedPageCount > 0
+          (usage.taggedPageCount ?? 0) > 0
             ? `${usage.taggedPageCountCapped ? "at least " : ""}${usage.taggedPageCount} page(s) carry its terms`
             : "",
         ].filter(Boolean);
