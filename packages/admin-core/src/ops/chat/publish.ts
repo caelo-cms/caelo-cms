@@ -51,6 +51,7 @@ import {
   SnapshotSchemaError,
 } from "../../snapshots/index.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { referencesLeftToBuild } from "../../stage/references-checked-by-build.js";
 import {
   claimPendingDesignations,
   composeLivePathsBeforePluginMerge,
@@ -111,10 +112,10 @@ interface MergeOptions {
   readonly sinceLastStagedAt: boolean;
   /**
    * #1873 — run the reference check on the merged state (`linkWarnings`).
-   * False when the caller builds right after (the Stage flow): the build's
-   * start (`deploy.start_trigger`) checks exactly this merged state on every
-   * build, so checking here as well read every content instance of the site
-   * a second time and was most of a Stage merge's time.
+   * False for the Stage flow's merge (`referencesLeftToBuild`): the build's
+   * start (`deploy.start_trigger`) checks exactly this merged state, so
+   * checking here as well read every content instance of the site a second
+   * time and was most of a Stage merge's time.
    */
   readonly checkReferences: boolean;
 }
@@ -1316,13 +1317,6 @@ const chatMergeToMainInput = chatPublishInput.extend({
    * …", the Stage flow classifies again).
    */
   headerIds: z.array(z.string().uuid()).max(20000).optional(),
-  /**
-   * #1873 — the caller builds right after this merge (the Stage flow), and
-   * the build's start (`deploy.start_trigger`) checks the references of
-   * exactly the merged state: the merge leaves out its own check and
-   * `linkWarnings` comes back empty. Omitted: the merge checks.
-   */
-  referencesCheckedByBuild: z.boolean().optional(),
 });
 
 export const mergeChatToMainOp = defineOperation({
@@ -1357,7 +1351,7 @@ export const mergeChatToMainOp = defineOperation({
     mergedHeaderIds: z.array(z.string()),
   }),
   handler: async (ctx, input, tx) => {
-    const { headerIds: fixedHeaderIds, referencesCheckedByBuild, ...publishInput } = input;
+    const { headerIds: fixedHeaderIds, ...publishInput } = input;
     const merged = await mergeBranchSnapshotsToMain(
       tx,
       ctx,
@@ -1368,7 +1362,8 @@ export const mergeChatToMainOp = defineOperation({
         honourStageFilter: false,
         recordPublishMarks: false,
         sinceLastStagedAt: true,
-        checkReferences: referencesCheckedByBuild !== true,
+        // #1873 — the Stage flow's merge leaves it to the build that follows.
+        checkReferences: !referencesLeftToBuild(),
       },
       fixedHeaderIds,
     );

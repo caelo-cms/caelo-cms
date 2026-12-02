@@ -43,6 +43,7 @@ import type { AffectedChat } from "../draft.js";
 import type { LinkNotice } from "../links/link-notice.js";
 import { STAGE_CHANGED_PREFIX } from "../ops/chat/publish.js";
 import type { StagedBy } from "../quality/chat-feedback.js";
+import { mergeWithReferencesLeftToBuild } from "./references-checked-by-build.js";
 
 /** Registry + adapter the flow executes ops through. */
 export interface StageFlowDeps {
@@ -299,20 +300,20 @@ export async function stageChatSessions(
     const { unit } = entry;
     let attempt = 1;
     for (;;) {
-      const r = unit.draft
-        ? await execute(registry, adapter, ctx, "chat.merge_draft_to_main", {
-            chatSessionIds: unit.chatSessionIds,
-            deferConsume: true,
-            headerIds: entry.value.headerIds,
-            // #1873 — deploy.trigger below checks the merged state's links.
-            referencesCheckedByBuild: true,
-          })
-        : await execute(registry, adapter, ctx, "chat.merge_to_main", {
-            chatSessionId: unit.chatSessionIds[0],
-            deferConsume: true,
-            headerIds: entry.value.headerIds,
-            referencesCheckedByBuild: true,
-          });
+      // #1873 — deploy.trigger below checks the merged state's references.
+      const r = await mergeWithReferencesLeftToBuild(() =>
+        unit.draft
+          ? execute(registry, adapter, ctx, "chat.merge_draft_to_main", {
+              chatSessionIds: unit.chatSessionIds,
+              deferConsume: true,
+              headerIds: entry.value.headerIds,
+            })
+          : execute(registry, adapter, ctx, "chat.merge_to_main", {
+              chatSessionId: unit.chatSessionIds[0],
+              deferConsume: true,
+              headerIds: entry.value.headerIds,
+            }),
+      );
       if (
         !r.ok &&
         r.error.kind === "HandlerError" &&

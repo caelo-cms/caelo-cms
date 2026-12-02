@@ -30,6 +30,7 @@ import { sql } from "drizzle-orm";
 import { mergeDraftToMainOp } from "../ops/chat/draft-ops.js";
 import { startTriggerOp } from "../ops/deploy-trigger.js";
 import { registerAdminOps } from "../register.js";
+import { mergeWithReferencesLeftToBuild } from "../stage/references-checked-by-build.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
@@ -162,17 +163,22 @@ async function openChat(title: string): Promise<{ id: string; branch: ExecutionC
 
 type Result = { ok: boolean; value?: unknown; error?: unknown };
 
-/** The Stage's merge of `chatSessionId`, as `stageChatSessions` runs it. */
+/**
+ * The merge of `chatSessionId`: as `stageChatSessions` runs it (inside
+ * `mergeWithReferencesLeftToBuild`), or as any other caller of the op does.
+ */
 async function stageMerge(
   tx: TransactionRunner,
   chatSessionId: string,
-  referencesCheckedByBuild: boolean,
+  asTheStage: boolean,
 ): Promise<{ linkWarnings: string[] }> {
-  const r = (await mergeDraftToMainOp.handler(
-    OWNER,
-    { chatSessionIds: [chatSessionId], deferConsume: true, referencesCheckedByBuild },
-    tx,
-  )) as Result;
+  const merge = async () =>
+    (await mergeDraftToMainOp.handler(
+      OWNER,
+      { chatSessionIds: [chatSessionId], deferConsume: true },
+      tx,
+    )) as Result;
+  const r = asTheStage ? await mergeWithReferencesLeftToBuild(merge) : await merge();
   if (!r.ok) throw new Error(`merge: ${JSON.stringify(r.error)}`);
   return r.value as { linkWarnings: string[] };
 }
@@ -329,7 +335,8 @@ describe("#1873 — the checks before a Stage's build", () => {
         startReads: readSince(r1, r2, "content_instances"),
       };
     });
-    // A merge that checks reads every instance itself: the counter sees the check.
+    // Any other caller's merge checks, and reads every instance itself: the
+    // counter sees the check (and no op input switches it off).
     const checking = await measured(async (tx) => {
       const r0 = await rowsRead(tx);
       const merged = await stageMerge(tx, chat.id, false);
