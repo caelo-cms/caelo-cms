@@ -457,6 +457,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason: "the last step of undo_data_import, after the kind removed its rows",
   },
+  "plugin_tables.remove_import_rows": {
+    kind: "internal",
+    reason:
+      "a step of undo_data_import: the rows an undone import stamped in its plugin's format-2 tables (#1893)",
+  },
   "data_uploads.get": {
     kind: "internal",
     reason: "the import pipeline reads the uploads import_<kind> names",
