@@ -9,7 +9,7 @@ import {
   lookupKeyString,
   mailsOnInsert,
   mailsOnOperation,
-  operationRunsBlock,
+  planBlockMail,
   planDeclaredMail,
   replyToAddress,
   rowFieldValue,
@@ -64,14 +64,51 @@ describe("which mails a write sends", () => {
     expect(mailsOnOperation(mails, "subscribe").map((m) => m.name)).toEqual(["subscribed"]);
   });
 
-  it("leaves a block operation's mails to its block", () => {
-    const ops = [
-      { name: "signup", run: { action: "block" } },
-      { name: "subscribe", run: { action: "insert" } },
-    ];
-    expect(operationRunsBlock(ops, "signup")).toBe(true);
-    expect(operationRunsBlock(ops, "subscribe")).toBe(false);
-    expect(operationRunsBlock(undefined, "signup")).toBe(false);
+  it("plans a mail a core block named: its address, its token, counted per address", () => {
+    const blockMails = pluginMails.parse({
+      confirm_subscription: {
+        description: "Asks the visitor to confirm.",
+        on: { send: true },
+        to: { recipient: true },
+        link: "confirm",
+        template: { subject: "Confirm", text: ["{{link.url}}"] },
+      },
+      existing: {
+        description: "Says the address has an account.",
+        on: { send: true },
+        to: { recipient: true },
+        template: { subject: "Known", text: ["You have an account."] },
+      },
+    }) as PluginMails;
+    const plan = planBlockMail(blockMails, {
+      mail: "confirm_subscription",
+      to: " Ann@Example.COM ",
+      token: "abcdefghijklmnop1234",
+    });
+    expect(plan.kind).toBe("request");
+    expect(plan.recipients).toEqual([{ address: "ann@example.com", kind: "request" }]);
+    expect(plan.token).toBe("abcdefghijklmnop1234");
+    expect(plan.showRow).toBe(false);
+    // A mail without a link carries no token, whatever the block passed.
+    expect(
+      planBlockMail(blockMails, { mail: "existing", to: "a@b.example", token: "x" }).token,
+    ).toBe(null);
+    expect(
+      planBlockMail(blockMails, { mail: "existing", to: "not an address" }).recipients,
+    ).toEqual([]);
+  });
+
+  it("refuses a block's mail the plugin does not declare as a block's", () => {
+    expect(() => planBlockMail(mails, { mail: "missing", to: "a@b.example" })).toThrow(
+      "does not declare",
+    );
+    expect(() => planBlockMail(mails, { mail: "constructor", to: "a@b.example" })).toThrow(
+      "does not declare",
+    );
+    // Declared, but for a visitor's operation: the hook sends it, never a block.
+    expect(() => planBlockMail(mails, { mail: "welcome", to: "a@b.example" })).toThrow(
+      "on: { send: true } and to: { recipient: true }",
+    );
   });
 
   it("reads fields, lookup keys and the Reply-To", () => {

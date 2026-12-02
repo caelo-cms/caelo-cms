@@ -4,9 +4,12 @@
  * The mails of the newsletter plugin (epic #1893 part C, docs/dev/mail.md).
  *
  * - `confirm_subscription`: the double opt-in. The `subscribe` operation
- *   runs the double-opt-in block, which sends it with the confirmation
- *   token (also when the address signed up before and its link is still
- *   valid); the gateway's hook leaves a block's mails to the block.
+ *   runs the double-opt-in block with `options.mail:
+ *   "confirm_subscription"`; the block names the mail with the address and
+ *   the new confirmation token (also when the address signed up before
+ *   and is not confirmed yet), and the gateway's mail hook sends it. A
+ *   block's mail is declared `on: { send: true }` and `to: { recipient:
+ *   true }`.
  * - `campaign`: one approved campaign, sent by the admin once per
  *   subscriber (`ctx.email.send({ mail: "campaign", to, values,
  *   unsubscribeRecipientId })`), with the subscriber's signed unsubscribe
@@ -14,9 +17,10 @@
  *   HTML slot; the text part is made from it.
  *
  * What the mails need from the plugin (wired by package D): the public
- * write operations `subscribe` (input `email`) and `confirm` (input
- * `token`), `mailUnsubscribe: { operation: "unsubscribe" }`, and
- * `requires: ["email"]` with the `email` capability.
+ * write operations `subscribe` (input `email`, block
+ * `double-opt-in.subscribe`) and `confirm` (input `token`, block
+ * `double-opt-in.confirm`), `mailUnsubscribe: { operation: "unsubscribe" }`,
+ * and `requires: ["email"]` with the `email` capability and its daily cap.
  */
 
 import type { PluginMails } from "@caelo-cms/plugin-sdk";
@@ -26,8 +30,8 @@ export const newsletterMails = {
   confirm_subscription: {
     description:
       "Asks the visitor who signed up to confirm the address (double opt-in); without it they get no newsletter.",
-    on: { operation: "subscribe" },
-    to: { request: "email" },
+    on: { send: true },
+    to: { recipient: true },
     link: {
       operation: "confirm",
       label: "Confirm subscription",

@@ -3,12 +3,18 @@
 /**
  * The gateway's declared mails (epic #1893 part C, docs/dev/mail.md).
  *
- * A visitor's write triggers its mails here, inside the visitor's request:
+ * A visitor's write triggers its mails here, inside the visitor's request,
+ * through one visitor-write hook:
  *
- *   - the visitor-write hook sends the mails declared `on` the insert or
- *     the operation that just succeeded (a team notice, a receipt);
- *   - `ctx.email.send({ mail, to, token })` sends a mail a core block names
- *     (a confirmation link).
+ *   - the mails declared `on` the insert or the operation that just
+ *     succeeded (a team notice, a receipt);
+ *   - the mails a core block named (`event.blockMails`: a sign-up's
+ *     confirmation, a password reset, a double opt-in), each with the
+ *     address and the token its link carries. The block decided whether a
+ *     mail goes out; it never sends one itself.
+ *
+ * No plugin code runs on the gateway (#1340), so nothing here answers
+ * `ctx.email.send`: the hook is the gateway's only way to mail.
  *
  * Each send reads what the admin published for this environment (settings,
  * the release's mail design, the plugin's overrides and team rows) and
@@ -20,12 +26,19 @@
  *
  * The staging gateway mails only the site's team (the hashes the last Stage
  * froze); everything else is recorded as skipped.
+ *
+ * Whether a block names a mail depends on the address (a reset only for a
+ * known one, a double opt-in only for one not yet confirmed), and a send
+ * inside the request takes the provider's round trip. So the hook holds
+ * the answer of an operation whose block may name a mail for a floor
+ * ({@link BLOCK_MAIL_ANSWER_FLOOR_MS}), mail or not: the response time does
+ * not tell who has an account or a subscription (#763 M5, the blocks' own
+ * 300 ms floor covers only their database work).
  */
 
 import {
   buildEmailTransport,
   type DeclaredMailPlan,
-  type DeclaredMailSender,
   deliverPlannedMail,
   type EmailTransport,
   type LoadedPlugin,
@@ -36,12 +49,12 @@ import {
   mailRecipientHash,
   mailsOnInsert,
   mailsOnOperation,
-  operationRunsBlock,
+  planBlockMail,
   planDeclaredMail,
   releasedMailContext,
   type VisitorWriteEvent,
 } from "@caelo-cms/plugin-host/gateway";
-import type { DeclaredMailSendResult, PluginMailDecl } from "@caelo-cms/plugin-sdk";
+import { MANIFEST_FORMAT, PUBLIC_BLOCK_TABLE_CONTRACTS } from "@caelo-cms/plugin-sdk";
 import type { DatabaseAdapter } from "@caelo-cms/query-api";
 import { type GatewayMailKey, readGatewayMailKey } from "./key.js";
 import { gatewayMailLedger } from "./ledger.js";
@@ -50,8 +63,16 @@ import { type PublishedMail, readPublishedMail, stagingTeamHashes } from "./publ
 /** How long all of one request's sends may take. */
 export const GATEWAY_MAIL_SEND_BOUND_MS = 5000;
 
-/** What the sender needs from its gateway. */
-export interface GatewayMailSenderDeps {
+/**
+ * The least time the hook takes for an operation whose core block may name
+ * a mail, whether it named one or not. Above a provider's usual send (an
+ * API call or an SMTP session); a send slower than this still shows, and
+ * the 5-second bound caps it.
+ */
+export const BLOCK_MAIL_ANSWER_FLOOR_MS = 2000;
+
+/** What the mail hook needs from its gateway. */
+export interface GatewayMailHookDeps {
   readonly adapter: DatabaseAdapter;
   readonly environment: MailEnvironment;
   /** The loaded plugin a visitor write belongs to. */
@@ -65,6 +86,17 @@ export interface GatewayMailSenderDeps {
     smtp: PublishedMail["settings"]["smtp"],
   ) => EmailTransport;
   readonly boundMs?: number;
+  /** {@link BLOCK_MAIL_ANSWER_FLOOR_MS}; tests pass a shorter one. */
+  readonly blockFloorMs?: number;
+}
+
+/** Whether `operation` of a format-2 plugin runs a core block that may name a mail. */
+function blockMayMail(plugin: LoadedPlugin, operation: string): boolean {
+  const d = plugin.definition;
+  if (d.manifestFormat !== MANIFEST_FORMAT) return false;
+  const run = d.publicOperations?.find((o) => o.name === operation)?.run;
+  if (run?.action !== "block") return false;
+  return (PUBLIC_BLOCK_TABLE_CONTRACTS[run.block]?.mails.length ?? 0) > 0;
 }
 
 function realTransport(
@@ -109,25 +141,27 @@ function mailPlugin(plugin: LoadedPlugin): MailPlugin {
   };
 }
 
-/** The gateway's declared-mail sender and its visitor-write hook. */
-export function createGatewayMailSender(deps: GatewayMailSenderDeps): {
-  readonly sender: DeclaredMailSender;
-  readonly hook: (event: VisitorWriteEvent) => Promise<void>;
-} {
+/** One mail to send, with the row it is about (null for a block's mail or an operation's). */
+interface PlannedMail {
+  readonly plan: DeclaredMailPlan;
+  readonly row: Readonly<Record<string, unknown>> | null;
+}
+
+/** The gateway's visitor-write hook that sends a write's declared mails. */
+export function createGatewayMailHook(
+  deps: GatewayMailHookDeps,
+): (event: VisitorWriteEvent) => Promise<void> {
   const readKey = deps.readKey ?? readGatewayMailKey;
   const transportFor = deps.transportFor ?? realTransport;
   const bound = deps.boundMs ?? GATEWAY_MAIL_SEND_BOUND_MS;
+  const blockFloor = deps.blockFloorMs ?? BLOCK_MAIL_ANSWER_FLOOR_MS;
 
   /** Send planned mails of one plugin; one bound for all of them. */
   const deliver = async (
     plugin: LoadedPlugin,
     published: PublishedMail,
-    planned: readonly {
-      plan: DeclaredMailPlan;
-      row: Readonly<Record<string, unknown>> | null;
-      slots?: Readonly<Record<string, string>>;
-    }[],
-  ): Promise<DeclaredMailSendResult> => {
+    planned: readonly PlannedMail[],
+  ): Promise<void> => {
     const s = published.settings;
     let transport: EmailTransport | null = null;
     if (s.from !== null) {
@@ -165,68 +199,52 @@ export function createGatewayMailSender(deps: GatewayMailSenderDeps): {
       mayMail,
       signal: AbortSignal.timeout(bound),
     };
-    let sent = 0;
-    const skipped: Record<string, number> = {};
     const target = mailPlugin(plugin);
-    for (const p of planned) {
-      const r = await deliverPlannedMail(sendDeps, target, p.plan, {
-        row: p.row,
-        ...(p.slots ? { slots: p.slots } : {}),
-      });
-      sent += r.sent;
-      for (const [k, n] of Object.entries(r.skipped)) skipped[k] = (skipped[k] ?? 0) + n;
-    }
-    return { sent, skipped };
+    // Each outcome is in the ledger; the visitor's answer never depends on it.
+    for (const p of planned) await deliverPlannedMail(sendDeps, target, p.plan, { row: p.row });
   };
 
-  const sender: DeclaredMailSender = {
-    send: async (plugin, _invocation, args) => {
-      const decl = plugin.definition.mails?.[args.mail] as PluginMailDecl | undefined;
-      if (!decl) throw new Error(`plugin "${plugin.slug}" declares no mail "${args.mail}"`);
-      if ("recipient" in decl.to) {
-        throw new Error(
-          `ctx.email.send: mail "${args.mail}" goes to a list's recipients; the admin sends those (a batch or an admin operation), never a visitor's call`,
-        );
-      }
-      const published = await readPublishedMail(deps.adapter, plugin.pluginId);
-      const plan = await planDeclaredMail(
-        { name: args.mail, decl },
-        { row: args.row ?? null, args: null, to: args.to ?? null, token: args.token ?? null },
-        releasedMailContext(published.team),
-      );
-      return deliver(plugin, published, [
-        { plan, row: args.row ?? null, ...(args.values ? { slots: args.values } : {}) },
-      ]);
-    },
-  };
-
-  const hook = async (event: VisitorWriteEvent): Promise<void> => {
-    const plugin = deps.pluginOf(event.pluginSlug);
-    const mails = plugin?.definition.mails;
-    if (!plugin || !mails) return;
+  /** Send what one visitor write triggers. */
+  const sendFor = async (plugin: LoadedPlugin, event: VisitorWriteEvent): Promise<void> => {
+    const mails = plugin.definition.mails;
     const row = event.inserted?.values ?? null;
     const named = [
       ...(event.inserted ? mailsOnInsert(mails, event.inserted.table, event.inserted.values) : []),
-      ...(operationRunsBlock(plugin.definition.publicOperations, event.operation)
-        ? []
-        : mailsOnOperation(mails, event.operation)),
+      ...mailsOnOperation(mails, event.operation),
     ].filter((m, i, all) => all.findIndex((o) => o.name === m.name) === i);
-    if (named.length === 0) return;
+    // Planned before anything is read or sent: a named mail the plugin
+    // does not declare as a block's throws here, and nothing of the write leaves.
+    const fromBlock = event.blockMails.map((m) => planBlockMail(mails, m));
+    if (named.length === 0 && fromBlock.length === 0) return;
     const published = await readPublishedMail(deps.adapter, plugin.pluginId);
     const ctx = releasedMailContext(published.team);
     const args =
       event.args !== null && typeof event.args === "object" && !Array.isArray(event.args)
         ? (event.args as Record<string, unknown>)
         : null;
-    const planned = [];
+    const planned: PlannedMail[] = [];
     for (const mail of named) {
       planned.push({
         plan: await planDeclaredMail(mail, { row, args, to: null, token: null }, ctx),
         row,
       });
     }
+    for (const plan of fromBlock) planned.push({ plan, row: null });
     await deliver(plugin, published, planned);
   };
 
-  return { sender, hook };
+  return async (event: VisitorWriteEvent): Promise<void> => {
+    const plugin = deps.pluginOf(event.pluginSlug);
+    if (!plugin)
+      throw new Error(
+        `mail: plugin "${event.pluginSlug}" ran ${event.operation} but is not loaded on this gateway`,
+      );
+    const floorAt = blockMayMail(plugin, event.operation) ? Date.now() + blockFloor : null;
+    try {
+      await sendFor(plugin, event);
+    } finally {
+      const wait = floorAt === null ? 0 : floorAt - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  };
 }

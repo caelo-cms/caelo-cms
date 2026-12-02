@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-/** Epic #1893 part C — the newsletter plugin's mails pass the SDK's mail checks. */
+/**
+ * Epic #1893 — the newsletter plugin's mails pass the SDK's mail checks,
+ * and the confirmation is declared as the double-opt-in block's mail.
+ */
 
 import { describe, expect, it } from "bun:test";
-import { checkMails, pluginMails } from "@caelo-cms/plugin-sdk";
+import { checkMails, PUBLIC_BLOCK_TABLE_CONTRACTS, pluginMails } from "@caelo-cms/plugin-sdk";
 import { newsletterMails } from "./mails.js";
 
 const write = (name: string, ...required: string[]) => ({
@@ -36,5 +39,12 @@ describe("newsletter mails", () => {
       (path, message) => issues.push(`${path.join(".")}: ${message}`),
     );
     expect(issues).toEqual([]);
+  });
+
+  it("declares the double opt-in's confirmation as the block's mail", () => {
+    // The block names the mail its `options.mail` gives.
+    expect(PUBLIC_BLOCK_TABLE_CONTRACTS["double-opt-in.subscribe"]?.mails).toEqual(["<mail>"]);
+    expect(newsletterMails.confirm_subscription.on).toEqual({ send: true });
+    expect(newsletterMails.confirm_subscription.to).toEqual({ recipient: true });
   });
 });

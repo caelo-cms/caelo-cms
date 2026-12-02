@@ -28,7 +28,7 @@ A mail to an address a visitor typed (`field`, `request`) carries only template 
 
 ## The gateway sends inside the request
 
-The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation:
+The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `createGatewayMailHook` in `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation, and the mails a core block named. It is the gateway's only way to mail: no plugin code runs there (#1340), so `ctx.email.send` has no sender on the gateway and refuses.
 
 - **Bounded.** All sends of one request share 5 seconds. A send cut off is recorded as failed. A mail never changes the visitor's answer.
 - **Read fresh.** Each send reads what the admin published for this environment (settings, design, the plugin's templates and team rows, `published.ts`) and parses it: the public database is attacker-writable, so a broken row is refused, never sent.
@@ -36,7 +36,7 @@ The gateway registers its sender as a visitor-write hook (`registerVisitorWriteH
 - **Caps in the ledger** (`ledger.ts`, cms_public 1066). Every mail counts against the site's hourly cap; a mail to a typed address against that address's daily cap (by SHA-256, no address stored). A team message counts against the team's hourly budget (30 by default). Past it the message is held, and the first held message after an hour without a summary sends one summary mail instead (#1848): a flood of form spam never spends the quota that confirmations and resets need. Reservations take one advisory lock, so two requests cannot both take the last slot.
 - **Staging mails only the team.** The staging gateway sends only to the hashes the last Stage froze (`published_staging_mail_team`: the site's users and the plugins' team addresses). Everything else is recorded as skipped.
 - **Signed links.** A mail with `link` points at the gateway's confirmation page with the operation's token signed for this plugin, operation and environment (`plugin-host/src/mail/link.ts`), so a staging link never opens on live and a token cannot be moved to another operation.
-- **A block sends its own mails.** An operation that runs a core block (the visitor login core) decides itself whether a mail goes out and with which token; it calls `ctx.email.send({ mail, to, token })`, and the hook skips that operation's declared mails (`operationRunsBlock`).
+- **A block names its mails; the hook sends them.** A core block (sign-up, password reset, double opt-in) decides whether a mail goes out, to which address and with which token, and puts it into `VisitorWriteEvent.blockMails` (`BlockMail { mail, to, token? }`). The hook sends exactly those, under the same caps and ledger as a mail to a typed address (kind `request`), with the token signed for the plugin, the link's operation and the environment (`planBlockMail`). The names are the block's (`PUBLIC_BLOCK_TABLE_CONTRACTS`): `verify_email` and `signup_existing_account` for sign-up, `password_reset` for a reset, the `options.mail` of the double opt-in. The plugin declares each `on: { send: true }` and `to: { recipient: true }` (`checkBlock` refuses anything else at load); the hook refuses a name it does not declare that way before it sends anything. A block that names no mail (a confirmed subscriber signing up again, an unknown address asking for a reset) sends none, and its answer is the same either way. So is its timing: the hook holds the answer of an operation whose block may name a mail for 2 seconds from its start, mail or not (`BLOCK_MAIL_ANSWER_FLOOR_MS`, #763 M5; the blocks' own 300 ms floor covers only their database work). A send slower than that still shows; the 5-second bound caps it.
 
 ## The admin sends from decided calls only
 
@@ -70,7 +70,8 @@ The free-form `send({ to, subject, html })` stays for shipped format-1 plugins u
 ## Tests
 
 - `plugin-host/src/mail/*.test.ts`: the renderer, the HTML rules, recipients, signed links, planning and the send steps.
-- `apps/api-gateway/src/mail/mail.integration.test.ts`: sends from a visitor's write through the gateway (Reply-To, the site's template), the caps, the team budget and summary, staging's team rule, no key, the bound, a block's linking mail, a campaign refused.
+- `apps/api-gateway/src/mail/mail.integration.test.ts`: sends from a visitor's write through the gateway (Reply-To, the site's template), the caps, the team budget and summary, staging's team rule, no key, the bound, a block's mail with its signed link and the per-address cap, a block naming a mail not declared as a block's.
+- `apps/api-gateway/src/mail/block-mails.integration.test.ts`: sign-up, an existing account, password reset and double opt-in through `handleRequest` with the auth and newsletter plugins' own mail declarations; each link opens its operation, a bare token is refused.
 - `admin-core/src/__tests__/mail-design.integration.test.ts`: the design ops (frame, templates on a chat's branch, preview, test mail).
 - `admin-core/src/__tests__/mail-release.integration.test.ts`: a Stage and Publish live carry the frame, templates, team rows and staging hashes; the admin's operation hook and campaign sends.
 - `admin-core/src/__tests__/gateway-mail-settings.integration.test.ts`: the settings, the proposal gate, the key store, the health line.

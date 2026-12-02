@@ -8,10 +8,15 @@
  * - A visitor's insert into a table sends the table's `on: { insert }`
  *   mails whose `unless` does not match the row; a plugin operation sends
  *   its `on: { operation }` mails. The hooks send those.
- * - A mail with a `link` is never sent by a hook: its link carries a token
- *   only the trigger's code holds (it stored the token's hash), so the
- *   code sends it with `ctx.email.send({ mail, to, token })`. So is every
- *   `on: { send: true }` mail.
+ * - A core block (sign-up, password reset, double opt-in) names the mails
+ *   it decided on, each with the address and the token its link carries
+ *   (`VisitorWriteEvent.blockMails`); the gateway's hook sends exactly
+ *   those ({@link planBlockMail}). The block never sends itself.
+ * - Any other mail with a `link` is never sent by a hook: its link carries
+ *   a token only the trigger's code holds (it stored the token's hash), so
+ *   the admin-side code sends it with `ctx.email.send({ mail, to, token })`.
+ *   So is every other `on: { send: true }` mail. On the gateway no plugin
+ *   code runs (#1340): there a token comes only from a block.
  */
 
 import {
@@ -22,6 +27,7 @@ import {
   type PluginMails,
 } from "@caelo-cms/plugin-sdk";
 import { mailLookupKeyString, type PublishedMailTeamRow } from "@caelo-cms/shared/mail-release";
+import type { BlockMail } from "../visitor-write-hooks.js";
 import { deliverableAddress } from "./recipients.js";
 
 /** A declared mail with its name. */
@@ -54,21 +60,6 @@ export function mailsOnInsert(
     out.push({ name, decl });
   }
   return out;
-}
-
-/**
- * Whether a public operation runs a core block (visitor login, double
- * opt-in). A block sends the mails its contract names itself, with their
- * tokens and only when they apply (a sign-up mails "you already have an
- * account" only for a known address), so the hook sends none for it.
- */
-export function operationRunsBlock(
-  publicOperations:
-    | ReadonlyArray<{ readonly name: string; readonly run?: { readonly action: string } }>
-    | undefined,
-  operation: string,
-): boolean {
-  return (publicOperations ?? []).some((o) => o.name === operation && o.run?.action === "block");
 }
 
 /** The mails a hook sends after a successful call of `operation` (no link). */
@@ -214,6 +205,39 @@ export async function planDeclaredMail(
     showRow,
     replyTo: replyToAddress(mail.decl, input.row),
     token: mailLinkOperation(mail.decl) === null ? null : input.token,
+  };
+}
+
+/**
+ * The plan of a mail a core block named (`VisitorWriteEvent.blockMails`).
+ * The block decided that it goes out: to the address the visitor typed,
+ * with the token its link carries. The block's contract requires the mail
+ * declared `on: { send: true }, to: { recipient: true }`
+ * (`checkPublicRunTables`); because a visitor typed the address, the
+ * ledger counts it as a `request` mail, so the per-address daily cap holds.
+ *
+ * @throws when the plugin declares no such mail or declares it otherwise;
+ *   the manifest check refuses both, so reaching this is a host fault.
+ */
+export function planBlockMail(mails: PluginMails | undefined, named: BlockMail): DeclaredMailPlan {
+  const decl =
+    mails !== undefined && Object.hasOwn(mails, named.mail) ? mails[named.mail] : undefined;
+  if (!decl)
+    throw new Error(
+      `a core block named mail "${named.mail}", which the plugin does not declare: declare it in mails with on: { send: true } and to: { recipient: true }`,
+    );
+  if (!("send" in decl.on) || !("recipient" in decl.to))
+    throw new Error(
+      `a core block named mail "${named.mail}", which is declared for another trigger: a block's mail is declared with on: { send: true } and to: { recipient: true }`,
+    );
+  const address = deliverableAddress(named.to);
+  return {
+    mail: { name: named.mail, decl },
+    kind: "request",
+    recipients: address === null ? [] : [{ address, kind: "request" }],
+    showRow: false,
+    replyTo: null,
+    token: mailLinkOperation(decl) === null ? null : (named.token ?? null),
   };
 }
 

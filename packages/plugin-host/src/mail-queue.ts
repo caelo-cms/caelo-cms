@@ -216,7 +216,9 @@ export function makePluginEmail(
     }
     if (!infra.mailSender) {
       throw new Error(
-        `ctx.email.send: this side sends no declared mail (no mail sender is set up for ${publicSide ? "the gateway" : "the admin"})`,
+        publicSide
+          ? `ctx.email.send: the gateway sends a visitor write's mails itself (the mails declared on the insert or operation, and the ones a core block names); nothing sends mail "${args.mail}" there`
+          : "ctx.email.send: this side sends no declared mail (no mail sender is set up for the admin)",
       );
     }
     return infra.mailSender.send(plugin, invocation, args);

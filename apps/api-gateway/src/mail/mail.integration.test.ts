@@ -5,8 +5,9 @@
  * triggers, against the real cms_public as the gateway's own login: the
  * published settings and design, the ledger's caps, the team flood budget
  * with its summary (#1848), the staging team rule, a missing key, the
- * 5-second bound and the signed link of a mail a block names. The
- * transport is a fake; everything else is the gateway's own code.
+ * 5-second bound and the mails a core block names (`blockMails`), with
+ * their links signed for the environment. The transport is a fake;
+ * everything else is the gateway's own code.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
@@ -22,7 +23,7 @@ import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { GATEWAY_DATABASE_ROLES } from "../database-env.js";
 import type { GatewayMailKey } from "./key.js";
-import { createGatewayMailSender } from "./sender.js";
+import { createGatewayMailHook } from "./sender.js";
 
 const PUBLIC_URL = process.env.PUBLIC_DATABASE_URL;
 const PUBLIC_ADMIN_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -63,8 +64,8 @@ const mails = {
   }),
   confirm: mail({
     description: "Asks a visitor to confirm the sign-up.",
-    on: { operation: "subscribe" },
-    to: { request: "email" },
+    on: { send: true },
+    to: { recipient: true },
     link: "confirm",
     template: { subject: "Confirm", text: ["Confirm here: {{link.url}}"] },
   }),
@@ -97,10 +98,10 @@ const fakeTransport: EmailTransport = {
 };
 const KEY: GatewayMailKey = { transport: "resend", apiKey: "re_test_0123456789" };
 
-function gatewaySender(
-  over: Partial<Parameters<typeof createGatewayMailSender>[0]> = {},
-): ReturnType<typeof createGatewayMailSender> {
-  return createGatewayMailSender({
+function gatewayHook(
+  over: Partial<Parameters<typeof createGatewayMailHook>[0]> = {},
+): ReturnType<typeof createGatewayMailHook> {
+  return createGatewayMailHook({
     adapter,
     environment: "live",
     pluginOf: (slug) => (slug === SLUG ? plugin : undefined),
@@ -154,6 +155,7 @@ function insertEvent(contact: string, message = "Hello there"): VisitorWriteEven
     pluginSlug: SLUG,
     operation: "send_message",
     inserted: { table: "submissions", id: crypto.randomUUID(), values: { contact, message } },
+    blockMails: [],
     args: { contact, message },
     answer: { ok: true },
     ctx: {} as VisitorWriteEvent["ctx"],
@@ -193,7 +195,7 @@ afterAll(async () => {
 describe("the gateway's mails (#1896)", () => {
   it("sends the team notice with the visitor as Reply-To and the receipt with the site's template", async () => {
     await publishSettings({ perDay: 2, site: 1000, team: 100 });
-    await gatewaySender().hook(insertEvent("Eve@Example.test", "Please call me"));
+    await gatewayHook()(insertEvent("Eve@Example.test", "Please call me"));
     const team = sent.filter((s) => s.subject.startsWith("New message"));
     expect(team.map((s) => s.to)).toEqual(TEAM);
     expect(team[0]?.replyTo).toBe("eve@example.test");
@@ -209,10 +211,10 @@ describe("the gateway's mails (#1896)", () => {
 
   it("caps the mails to one visitor address a day, by hash", async () => {
     await publishSettings({ perDay: 2, site: 1000, team: 100 });
-    const s = gatewaySender();
+    const s = gatewayHook();
     // The first test sent one receipt to this address already.
-    await s.hook(insertEvent("eve@example.test"));
-    await s.hook(insertEvent("eve@example.test"));
+    await s(insertEvent("eve@example.test"));
+    await s(insertEvent("eve@example.test"));
     expect(sent.filter((m) => m.to === "eve@example.test")).toHaveLength(1);
     const rows = (await ledger()).filter((r) => r.mail === "receipt");
     expect(rows.map((r) => r.outcome)).toEqual(["sent", "sent", "capped"]);
@@ -221,8 +223,8 @@ describe("the gateway's mails (#1896)", () => {
   it("holds team notices past the hourly budget and sends one summary instead (#1848)", async () => {
     const spent = (await ledger()).filter((r) => r.kind === "team" && r.outcome === "sent").length;
     await publishSettings({ perDay: 100, site: 1000, team: spent + 2 });
-    const s = gatewaySender();
-    for (let i = 0; i < 5; i++) await s.hook(insertEvent(`v${i}@example.test`));
+    const s = gatewayHook();
+    for (let i = 0; i < 5; i++) await s(insertEvent(`v${i}@example.test`));
     const team = sent.filter((m) => TEAM.includes(m.to));
     const subjects = [...new Set(team.map((m) => m.subject))];
     expect(subjects).toEqual([
@@ -241,7 +243,7 @@ describe("the gateway's mails (#1896)", () => {
 
   it("on staging mails only the site's team and marks the mail", async () => {
     await publishSettings({ perDay: 100, site: 1000, team: 1000 });
-    await gatewaySender({ environment: "staging" }).hook(insertEvent("stranger@example.test"));
+    await gatewayHook({ environment: "staging" })(insertEvent("stranger@example.test"));
     expect(sent.map((m) => m.to)).toEqual([TEAM[0]]);
     expect(sent[0]?.subject).toBe("[Staging] New message on Acme");
   });
@@ -249,9 +251,9 @@ describe("the gateway's mails (#1896)", () => {
   it("records the mails it cannot send without a key", async () => {
     await publishSettings({ perDay: 100, site: 1000, team: 1000 });
     const before = (await ledger()).length;
-    await gatewaySender({
+    await gatewayHook({
       readKey: async () => ({ ok: false, problem: "no mail key is stored" }),
-    }).hook(insertEvent("nokey@example.test"));
+    })(insertEvent("nokey@example.test"));
     expect(sent).toEqual([]);
     const rows = (await ledger()).slice(before);
     expect(rows.map((r) => [r.mail, r.outcome])).toEqual([
@@ -270,9 +272,7 @@ describe("the gateway's mails (#1896)", () => {
         }),
     };
     const started = Date.now();
-    await gatewaySender({ transportFor: () => slow, boundMs: 300 }).hook(
-      insertEvent("slow@example.test"),
-    );
+    await gatewayHook({ transportFor: () => slow, boundMs: 300 })(insertEvent("slow@example.test"));
     expect(Date.now() - started).toBeLessThan(5000);
     const rows = (await ledger()).slice(before);
     expect(rows.map((r) => r.outcome)).toEqual(["failed", "failed"]);
@@ -281,38 +281,49 @@ describe("the gateway's mails (#1896)", () => {
     expect(rows[1]?.error).toContain("cut off at the request's time limit");
   });
 
-  it("sends a linking mail a block names, with a link signed for this environment", async () => {
-    await publishSettings({ perDay: 100, site: 1000, team: 1000 });
-    const r = await gatewaySender().sender.send(plugin, {} as never, {
-      mail: "confirm",
-      to: "Fan@Example.test",
-      token: "abcdefghijklmnop1234",
+  it("sends the mail a block named, with a link signed for this environment, capped per address", async () => {
+    await publishSettings({ perDay: 1, site: 1000, team: 1000 });
+    const before = (await ledger()).length;
+    const blockEvent = (to: string): VisitorWriteEvent => ({
+      pluginId: PLUGIN_ID,
+      pluginSlug: SLUG,
+      operation: "subscribe",
+      inserted: null,
+      blockMails: [{ mail: "confirm", to, token: "abcdefghijklmnop1234" }],
+      args: { email: to },
+      answer: { awaitingConfirm: true },
+      ctx: {} as VisitorWriteEvent["ctx"],
     });
-    expect(r).toEqual({ sent: 1, skipped: {} });
+    await gatewayHook()(blockEvent("Fan@Example.test"));
+    expect(sent.map((m) => m.to)).toEqual(["fan@example.test"]);
     const url = sent[0]?.text.match(/https:\/\/acme\.test\/api\/_caelo\/mail-link\/\S+/)?.[0];
     expect(url).toBeDefined();
     const token = decodeURIComponent(new URL(url as string).searchParams.get("token") ?? "");
     const scope = { slug: SLUG, operation: "confirm", environment: "live" as const };
     expect(verifyMailLinkToken(LINK_KEY, scope, token)).toBe("abcdefghijklmnop1234");
     expect(verifyMailLinkToken(LINK_KEY, { ...scope, environment: "staging" }, token)).toBeNull();
+    expect(verifyMailLinkToken(LINK_KEY, { ...scope, operation: "other" }, token)).toBeNull();
+    // A visitor typed the address: the per-address cap holds for a block's mail too.
+    await gatewayHook()(blockEvent("fan@example.test"));
+    expect(sent).toHaveLength(1);
+    expect((await ledger()).slice(before).map((r) => [r.mail, r.kind, r.outcome])).toEqual([
+      ["confirm", "request", "sent"],
+      ["confirm", "request", "capped"],
+    ]);
   });
 
-  it("refuses a campaign mail: the admin sends those", async () => {
-    const campaign = {
-      ...plugin,
-      definition: {
-        mails: {
-          news: mail({
-            description: "A campaign.",
-            on: { send: true },
-            to: { recipient: true },
-            template: { subject: "News", text: ["Hello."] },
-          }),
-        },
-      },
-    } as unknown as LoadedPlugin;
-    await expect(
-      gatewaySender().sender.send(campaign, {} as never, { mail: "news", to: "a@b.test" }),
-    ).rejects.toThrow("the admin sends those");
+  it("sends nothing when a block names a mail the plugin does not declare as a block's", async () => {
+    await publishSettings({ perDay: 100, site: 1000, team: 1000 });
+    const before = (await ledger()).length;
+    const named = (mailName: string): VisitorWriteEvent => ({
+      ...insertEvent("both@example.test"),
+      blockMails: [{ mail: mailName, to: "x@example.test" }],
+    });
+    // Declared for an insert: a block never sends it.
+    await expect(gatewayHook()(named("receipt"))).rejects.toThrow("declared for another trigger");
+    await expect(gatewayHook()(named("missing"))).rejects.toThrow("does not declare");
+    // Planned before anything is sent: the insert's own mails did not leave either.
+    expect(sent).toEqual([]);
+    expect((await ledger()).length).toBe(before);
   });
 });

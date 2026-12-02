@@ -135,7 +135,7 @@ import {
 import { gatewayStateGc } from "./gc.js";
 import { GATEWAY_HEALTH_PATH, gatewayHealth } from "./health.js";
 import { type IpHashKeys, ipHashKeys } from "./ip-hash-key.js";
-import { createGatewayMailSender } from "./mail/sender.js";
+import { createGatewayMailHook } from "./mail/sender.js";
 import {
   isOneClickBody,
   MAIL_ONE_CLICK_MAX_BYTES,
@@ -2029,16 +2029,21 @@ if (import.meta.main) {
   // generates (the gateway never imports a dist, so it signs nothing).
   // Dispatch-only: verify what this image ships, attach what the admin's
   // registry marks active, write nothing (#613).
-  // Epic #1893 part C — the mails a visitor's write triggers are sent here,
-  // inside the request, with this environment's own key (mail/sender.ts).
-  const mail = createGatewayMailSender({
-    adapter,
-    environment: urls.environment,
-    pluginOf: (slug) => loadedPlugins.bySlug(slug),
-  });
-  registerVisitorWriteHook("mail", mail.hook);
+  // Epic #1893 part C — the mails a visitor's write triggers (its declared
+  // mails and the ones a core block names) are sent by this hook, inside
+  // the request, with this environment's own key (mail/sender.ts). It is
+  // the gateway's only way to mail: no `mailSender`, so nothing here
+  // answers `ctx.email.send`.
+  registerVisitorWriteHook(
+    "mail",
+    createGatewayMailHook({
+      adapter,
+      environment: urls.environment,
+      pluginOf: (slug) => loadedPlugins.bySlug(slug),
+    }),
+  );
   const report = await bootstrapDispatchOnly({
-    infra: { adapter, registry, mailLinks: gatewayMailLinks, mailSender: mail.sender },
+    infra: { adapter, registry, mailLinks: gatewayMailLinks },
     pluginsRoot: PLUGINS_ROOT,
     systemActorId: SYSTEM_ACTOR_ID,
   });
