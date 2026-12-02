@@ -1,0 +1,64 @@
+# Declared mails
+
+How a plugin's mails are written, look like the site, and get sent (epic #1893 part C, #1896). A plugin declares its mails in its manifest (format 2, [plugin-tables.md](../plugin-tables.md) §5); the framework renders and sends them. Plugins on manifest format 1 still mail through the public outbox ([mail-outbox.md](./mail-outbox.md)) until package D moves them over.
+
+## Who sends what
+
+| Mail | Sent by | When | Key | Ledger |
+|---|---|---|---|---|
+| A mail a visitor's write triggers: a team notice of a form entry, a comment notice, a sign-up confirmation | the gateway of the environment (live or staging) | inside the visitor's request | the gateway's own send-only key | cms_public `gateway_mail_deliveries` |
+| A team mail of an admin operation (a worker, the Owner panel, an approved tool call) | the admin | after the operation succeeded | the admin's transport (Settings → Email) | cms_admin `public_mail_deliveries` |
+| A campaign mail (`to: { recipient: true }`, `ctx.email.send({ mail, … })`) | the admin | from a worker or an approved call | the admin's transport | cms_admin `public_mail_deliveries` |
+| A test mail (`send_test_mail`) | the admin | on request | the admin's transport | cms_admin `public_mail_deliveries` |
+
+Both sides use the same code: `plugin-host/src/mail/` renders (`render.ts`), plans the recipients (`declared.ts`), asks the ledger, sends and records (`send.ts`). Each side brings its ledger, its transport and its view of the site's design. The transports (Resend, SMTP) are in `plugin-host/src/mail/transports/`, shared by both sides and by the admin's own mail (`email_config`).
+
+## The design is site content
+
+A mail has three layers: the site's **frame** (logo, colours, footer, with the body at its one `{{content}}`), the **template** (the site's version of the plugin's mail, else the plugin's own) and the **placeholders**.
+
+- The frame is the active theme's `mail_frame` (cms_admin 1056). `NULL` means the neutral frame. A write goes through `mail_design.set_frame`, which checks the mail HTML rules, takes the theme's entity lock in a chat and writes a theme snapshot, so it is undone like any theme change.
+- The site's templates are rows of the plugin's host table `caelo_mail_templates`, branch-aware like the plugin's configuration (`plugin-host/src/mail/templates-store.ts`): a chat's change waits on its branch, and a reset writes `{}`, which means "the plugin's own".
+- A Stage freezes both into the release (`migrations/src/release-extensions.ts`): the frame, site name and logo into `published_mail_frame`, the templates and every team mail's addresses into `published_plugin_rows` (`caelo_mail_templates`, `caelo_mail_team`). Staging gets them with its pointer, the live database with Publish live. Nothing a chat changes reaches a mail before that.
+- The admin sends in the **live** release's design too (`mail_design.live`, system-only), never the draft, so a team mail from a worker looks like the one the gateway sends.
+
+### What a placeholder may carry
+
+A mail to an address a visitor typed (`field`, `request`) carries only template text and site values: otherwise a form relays whatever a stranger writes to whatever address they give. Only a team mail with `rowValues` may show the visitor's input (`{{visitor_input}}`, `{{row.<column>}}`), text-escaped under "From a visitor — unverified". The subject never carries visitor text. A template that no longer fits its declaration (an update dropped a column it names) is refused with the problems and recorded as failed, never sent half-rendered.
+
+## The gateway sends inside the request
+
+The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation:
+
+- **Bounded.** All sends of one request share 5 seconds. A send cut off is recorded as failed. A mail never changes the visitor's answer.
+- **Read fresh.** Each send reads what the admin published for this environment (settings, design, the plugin's templates and team rows, `published.ts`) and parses it: the public database is attacker-writable, so a broken row is refused, never sent.
+- **Its own key.** Each environment's gateway reads its own key file per send (`CAELO_GATEWAY_MAIL_KEY_FILE`, `key.ts`). The admin's transport is never used for visitor mail.
+- **Caps in the ledger** (`ledger.ts`, cms_public 1066). Every mail counts against the site's hourly cap; a mail to a typed address against that address's daily cap (by SHA-256, no address stored). A team message counts against the team's hourly budget (30 by default). Past it the message is held, and the first held message after an hour without a summary sends one summary mail instead (#1848): a flood of form spam never spends the quota that confirmations and resets need. Reservations take one advisory lock, so two requests cannot both take the last slot.
+- **Staging mails only the team.** The staging gateway sends only to the hashes the last Stage froze (`published_staging_mail_team`: the site's users and the plugins' team addresses). Everything else is recorded as skipped.
+- **Signed links.** A mail with `link` points at the gateway's confirmation page with the operation's token signed for this plugin, operation and environment (`plugin-host/src/mail/link.ts`), so a staging link never opens on live and a token cannot be moved to another operation.
+- **A block sends its own mails.** An operation that runs a core block (the visitor login core) decides itself whether a mail goes out and with which token; it calls `ctx.email.send({ mail, to, token })`, and the hook skips that operation's declared mails (`operationRunsBlock`).
+
+## The admin sends from decided calls only
+
+`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). The sandbox wire has no `email.send` yet, so a runtime-installed plugin cannot send a declared mail itself; its insert and operation mails still go out through the hooks. It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel or an approved tool call sends. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
+
+## Settings → Email: the gateways' mail
+
+- **Sender and caps** per environment are `gateway_mail_config` rows (cms_admin 1057), published with the `settings` section into `published_gateway_settings`. `gateway_mail.set` is human-only; the AI proposes with `propose_set_gateway_mail` behind the owner-settings gate (§11.A), and only someone with `settings.write` approves. An SMTP key needs its SMTP server, a published setting.
+- **The key** is pasted by a human and sent once to the environment's secret (`admin-core/src/email/gateway-mail-key.ts`). Google Cloud: Secret Manager `gateway-mail-key` and `gateway-mail-staging-key`; the admin may add versions and reads neither, each gateway reads only its own. Self-hosted: `gateway-mail/<environment>/key.json`, mounted read-only into its gateway. AWS and Azure refuse with the reason (#749, #750). The database records only which kind is stored and when. The key is not tried first: a send-only key can only send, and a send would mail someone.
+- **The advice on the page:** a send-only key, a sending subdomain of its own, and a daily limit at the provider. **The stated risk:** the gateway is the public part of the site; if it were broken into, an attacker could send with this key from this address, up to the provider's limit. The caps hold only while the gateway works as it should.
+- **Health:** `gateway_mail.health` counts the live gateway's ledger over 24 hours with up to three recent errors. It is written by the public side, so the page and `get_gateway_mail` show it as unverified.
+
+## AI tools
+
+`get_mail_design` lists every mail with when it goes out, to whom, its templates and the placeholders it may use, so the AI can change a mail without asking which plugin it belongs to (CLAUDE.md §1A). `set_mail_frame` and `set_mail_templates_many` write draft state; `preview_mail` renders with sample data; `send_test_mail` mails the acting person only, marked `[Test]`. `get_gateway_mail` and `propose_set_gateway_mail` read and propose the gateway settings; no tool ever touches a key.
+
+## Tests
+
+- `plugin-host/src/mail/*.test.ts`: the renderer, the HTML rules, recipients, signed links, planning and the send steps.
+- `apps/api-gateway/src/mail/mail.integration.test.ts`: sends from a visitor's write through the gateway (Reply-To, the site's template), the caps, the team budget and summary, staging's team rule, no key, the bound, a block's linking mail, a campaign refused.
+- `admin-core/src/__tests__/mail-design.integration.test.ts`: the design ops (frame, templates on a chat's branch, preview, test mail).
+- `admin-core/src/__tests__/mail-release.integration.test.ts`: a Stage and Publish live carry the frame, templates, team rows and staging hashes; the admin's operation hook and campaign sends.
+- `admin-core/src/__tests__/gateway-mail-settings.integration.test.ts`: the settings, the proposal gate, the key store, the health line.
+- `apps/admin/e2e/settings-email-gateway-mail.browser.ts`: Settings → Email.
+- `packages/plugins/{forms,comments,newsletter,auth}/src/mails.test.ts`: the plugins' declarations pass the manifest checks.
