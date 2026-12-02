@@ -541,8 +541,8 @@ describe("#1271 Stage memory is flat in the site's size", () => {
 
       expect(large.generatorPeakMb - small.generatorPeakMb).toBeLessThan(MAX_GROWTH_MB);
       // tmpfs: the HTML went to Hosting as it was written; what stayed on
-      // disk is the build's description (asset references, parity digests,
-      // render deps) — a small fraction of what was uploaded.
+      // disk is the build's description (asset references, parity digests)
+      // — a small fraction of what was uploaded.
       // Every page carries ~2.8 KB of copy, so 10k pages are ≥ 28 MB of HTML;
       // the description is a few hundred bytes per page.
       expect(large.uploadedPages).toBeGreaterThan(0);

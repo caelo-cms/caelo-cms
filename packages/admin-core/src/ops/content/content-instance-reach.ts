@@ -19,8 +19,9 @@
  * when anything in (2) or (3) still shows it. Every consumer that asks
  * "is this instance used, and where?" — the delete guard, `get` / `list`
  * usage, the `set_values` blast radius and its `page.updated` events, the
- * publish impact of a chat's edits — reads {@link loadContentInstanceReach}
- * so they agree with each other and with the renderer.
+ * Publish live review's part placement — reads
+ * {@link loadContentInstanceReach} so they agree with each other and with
+ * the renderer.
  */
 
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -469,7 +470,7 @@ export function isOrphan(r: ContentInstanceReach): boolean {
  *   for a caller that only needs to know whether an instance shows on one
  *   page or many (the change lists, part-placement.ts), so an instance
  *   synced on every page costs that many rows, not the site. The delete
- *   guard, the blast radius and the incremental Stage read everything.
+ *   guard and the blast radius read everything.
  */
 export async function loadContentInstanceReach(
   tx: Tx,

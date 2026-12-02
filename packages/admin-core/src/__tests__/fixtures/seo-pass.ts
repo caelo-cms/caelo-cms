@@ -65,11 +65,7 @@ export async function runSeoPass(args: {
     pageUrlStyle: args.pageUrlStyle,
     notFoundPageId: args.notFoundPageId,
     siteShareImageAssetId: args.siteShareImageAssetId ?? null,
-    // Only these pages are built: none of the others counts as removed.
-    contentStates: await ContentStates.load(args.tx, {
-      publishAt: new Date().toISOString(),
-      full: false,
-    }),
+    contentStates: await ContentStates.load(args.tx, { publishAt: new Date().toISOString() }),
     feed: args.feed ?? null,
   });
   const pages = args.pages.map((p) => ({

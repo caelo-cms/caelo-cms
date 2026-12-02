@@ -337,7 +337,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "chat.rename_session": { kind: "internal", reason: "chat sidebar UI (session title)" },
   "chat.archive_session": { kind: "internal", reason: "chat sidebar UI (session lifecycle)" },
   "chat.branch_edited_modules": { kind: "internal", reason: "/edit preview + pending-changes UI" },
-  "chat.branch_edited_entities": { kind: "internal", reason: "/edit preview + pending-changes UI" },
   "chat.branch_change_count": { kind: "internal", reason: "/edit toolbar pending-changes pill" },
   "chat.list_active_pages": {
     kind: "internal",
@@ -370,10 +369,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason:
       "pre-v0.12 placement-content read kept for plugin actors (#397); the AI reads placement content through content_instances",
-  },
-  "snapshots.publish_impact_pages": {
-    kind: "internal",
-    reason: "publish dialog read; publishing a chat is the operator's review step",
   },
   "ai_providers.get_mode": {
     kind: "internal",

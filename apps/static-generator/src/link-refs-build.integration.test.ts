@@ -10,6 +10,11 @@
  * the page, the module and the marker; so does a malformed `caelo:`
  * href; a media reference goes through the media pass like a literal
  * embed and ships as the content-hashed `/_assets/…` file.
+ *
+ * Every build here is a whole-site build (#1812): a test deletes its page
+ * once it has seen the outcome (a page left broken on purpose, or one whose
+ * media file lives in that test's build root only), so it does not stand in
+ * the way of the next test's build.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -97,6 +102,18 @@ beforeAll(async () => {
     templateId,
     blocks: [{ name: "content", displayName: "Content", position: 0 }],
   });
+  // issue #302 — a staging or production build needs a page at the root.
+  const home = await buildPage(
+    `${PFX}-home`,
+    "published",
+    "<p>{{body_text}}</p>",
+    { body_text: "Home" },
+    TEXT,
+  );
+  const designated = await execute(registry, adapter, SYSTEM, "pages.set_home_page", {
+    pageId: home,
+  });
+  if (!designated.ok) throw new Error(`set_home_page: ${JSON.stringify(designated.error)}`);
 });
 
 afterAll(async () => {
@@ -145,6 +162,15 @@ function stagingTarget(): DeployTarget {
   };
 }
 
+function productionTarget(): DeployTarget {
+  return { ...stagingTarget(), name: "production", env: "production", robotsDefault: "index" };
+}
+
+/** Take a page left broken on purpose out of every later build. */
+async function retire(pageId: string): Promise<void> {
+  await asSystem((tx) => tx`UPDATE pages SET deleted_at = now() WHERE id = ${pageId}::uuid`);
+}
+
 const TEXT = [{ name: "body_text", kind: "text", label: "Body" }];
 
 describe("static build — internal references", () => {
@@ -163,7 +189,7 @@ describe("static build — internal references", () => {
       { body_text: "Soon" },
       TEXT,
     );
-    const home = await buildPage(
+    await buildPage(
       `${PFX}-links`,
       "published",
       '<nav><a href="{{about_href}}">About</a>{{#more}}<a href="{{link}}">{{label}}</a>{{/more}}</nav>',
@@ -193,7 +219,6 @@ describe("static build — internal references", () => {
         target: stagingTarget(),
         runId,
         repoRoot: root,
-        changedPageIds: [home],
       }),
     );
     const html = await readFile(
@@ -238,13 +263,13 @@ describe("static build — internal references", () => {
         publishAt: new Date().toISOString(),
         tx,
         plugins: localBuildPluginServices,
-        target: stagingTarget(),
+        target: productionTarget(),
         runId: `${PFX}-run2`,
         repoRoot: root,
-        changedPageIds: [linking],
       }),
     );
     await expect(build).rejects.toThrow(`link-target-missing:page/${gone}`);
+    await retire(linking);
   });
 
   it("refuses to ship a malformed caelo: href and names the marker", async () => {
@@ -275,13 +300,13 @@ describe("static build — internal references", () => {
         publishAt: new Date().toISOString(),
         tx,
         plugins: localBuildPluginServices,
-        target: stagingTarget(),
+        target: productionTarget(),
         runId: `${PFX}-run3`,
         repoRoot: root,
-        changedPageIds: [linking],
       }),
     );
     await expect(build).rejects.toThrow(`link-ref-malformed:caelo:page/${target}/team`);
+    await retire(linking);
   });
 
   it("ships a media reference as the media pass's hashed asset", async () => {
@@ -330,7 +355,6 @@ describe("static build — internal references", () => {
         target: stagingTarget(),
         runId,
         repoRoot: root,
-        changedPageIds: [page],
       }),
     );
     const html = await readFile(
@@ -340,9 +364,11 @@ describe("static build — internal references", () => {
     const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
     expect(html).toContain(`<a class="dl" href="/_assets/${slug}.${hash}.png"`);
     expect(html).not.toContain("caelo:media/");
+    // Its media file lives in this test's build root only.
+    await retire(page);
   });
 
-  it("refuses a media size the image does not have outside a full Stage (#1600)", async () => {
+  it("refuses a media size the image does not have outside a Stage (#1600)", async () => {
     const bytes = Buffer.from([0x52, 0x49, 0x46, 0x46]);
     const upload = await execute(registry, adapter, SYSTEM, "media.upload", {
       sha256: NARROW_SHA,
@@ -385,19 +411,8 @@ describe("static build — internal references", () => {
     const root = mkdtempSync(join(tmpdir(), "caelo-link-refs-build-"));
     await mkdir(join(root, "data", "media", NARROW_SHA), { recursive: true });
     await writeFile(join(root, "data", "media", NARROW_SHA, "orig.png"), bytes);
-    // An incremental staging build cannot speak for the pages it leaves
-    // alone, so it stops like a production build (#1604); only a full
-    // staging build reports instead.
-    for (const target of [
-      stagingTarget(),
-      {
-        ...stagingTarget(),
-        name: "production",
-        env: "production" as const,
-        robotsDefault: "index" as const,
-      },
-    ]) {
-      const build = adapter.withAdminTransaction(SYSTEM, (tx) =>
+    const build = (target: DeployTarget) =>
+      adapter.withAdminTransaction(SYSTEM, (tx) =>
         generateSite({
           publishAt: new Date().toISOString(),
           tx,
@@ -405,11 +420,17 @@ describe("static build — internal references", () => {
           target,
           runId: `${PFX}-run-narrow-${target.env}`,
           repoRoot: root,
-          changedPageIds: [page],
         }),
       );
-      await expect(build).rejects.toBeInstanceOf(BuildRefusal);
-      await expect(build).rejects.toThrow(`${slug}/webp-800 (has: orig)`);
-    }
+    // A production build stops on it.
+    const production = build(productionTarget());
+    await expect(production).rejects.toBeInstanceOf(BuildRefusal);
+    await expect(production).rejects.toThrow(`${slug}/webp-800 (has: orig)`);
+    // A Stage ships the page and reports it for the run to record (#1604).
+    const staged = await build(stagingTarget());
+    expect(staged.renderFailures.map((f) => [f.pageId, f.reason])).toEqual([
+      [page, `media-variant-missing:${slug}/webp-800:orig`],
+    ]);
+    await retire(page);
   });
 });

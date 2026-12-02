@@ -100,11 +100,8 @@ never page rows nobody published. When several production targets serve
 the same build, each target's copy gets the same entries. Those are the only bytes it writes besides the
 regions (`search_feed.plan_plugin_data`, `applyPluginDataChanges`).
 
-An incremental build renders only the pages a change reached. It records
-their changes and takes the other pages' dates, titles and summaries from
-the record (each row stores the title and meta description the page was
-published with), never from page rows that may hold unpublished edits. It cannot
-tell which pages were removed.
+A build renders every published page (#1812), so it knows every page's
+change, the removed pages included.
 
 ## The feed
 
