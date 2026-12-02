@@ -326,6 +326,10 @@ export function renderMail(input: MailRenderInput): MailRenderResult {
     problems.push(
       `the site address "${input.values.site.url}" is not an http(s) URL: set the site's base URL (propose_set_site_seo)`,
     );
+  if (input.values.site.name.trim() === "")
+    problems.push(
+      "the site has no name: set it (set_site_identity), then Stage so the gateways get it",
+    );
   // A team mail whose switch is off renders the note, never the row.
   const values: MailRenderValues = mailCarriesRow(input.mail)
     ? input.values

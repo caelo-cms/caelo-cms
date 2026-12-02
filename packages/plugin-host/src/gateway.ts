@@ -31,6 +31,8 @@ export {
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
 export {
+  type DeclaredMailSender,
+  type EmailTransport,
   hostInfra,
   isPluginDisabled,
   type LoadedPlugin,

@@ -120,6 +120,9 @@ export const ADMIN_PRESERVE: ReadonlySet<string> = new Set([
   "ai_pricing",
   "deploy_targets",
   "email_config",
+  // #1896 — one seeded row per gateway environment; the settings publish
+  // refuses without them.
+  "gateway_mail_config",
   "layout_blocks",
   "layouts",
   // Seed-bearing since 0611 (#1337): the Owner's caps on visitor mail.

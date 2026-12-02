@@ -190,8 +190,11 @@ describe("renderMail", () => {
     expect(bad.ok).toBe(false);
   });
 
-  it("refuses a site without an http(s) address", () => {
+  it("refuses a site without an http(s) address or without a name", () => {
     const r = renderMail(input({ values: { ...input().values, site: { ...site, url: "" } } }));
     expect(r.ok).toBe(false);
+    const n = renderMail(input({ values: { ...input().values, site: { ...site, name: " " } } }));
+    expect(n.ok).toBe(false);
+    if (!n.ok) expect(n.problems.join(" ")).toContain("the site has no name");
   });
 });
