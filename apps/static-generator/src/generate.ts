@@ -71,11 +71,13 @@ import {
   FEED_FILE,
   fontUnresolvableMarker,
   formatStaticFilesManifest,
+  hasPageUpdatedToken,
   indexNowKeyFile,
   isRasterImageMime,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
+  makeDateFormatter,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -92,6 +94,7 @@ import {
   STATIC_FILES_MANIFEST_FILE,
   type StaticFileContentType,
   servableRedirectTargetIssue,
+  setPageUpdatedDates,
   siteFeedLink,
   siteSecurityPolicySchema,
   staticFileCollisions,
@@ -107,7 +110,7 @@ import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-referen
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
-import { bodyContentDigest } from "./content-fingerprint.js";
+import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
 import { publishFontFiles } from "./font-assets.js";
@@ -1032,6 +1035,28 @@ async function buildSite(
   const linkIndex = await loadBuildLinkIndex(tx, target.env, pageUrlStyle, args.plugins);
   const listRenderOpts = { dormantPluginSources: dormantSources };
   const baseListContext = createListRenderContext(listData, listRenderOpts);
+  const formatDate = makeDateFormatter(listData.siteLanguage);
+  // #1900 — a body's digests. Fingerprint version 1 saw `{{page.updated_at}}`
+  // as the page row's date, so a body that shows one is read that way once
+  // more for it: a page whose live row is of version 1 stays unchanged.
+  const bodyDigestsOf = (body: string): BodyDigests =>
+    bodyContentDigests(
+      body,
+      hasPageUpdatedToken(body)
+        ? setPageUpdatedDates(
+            body,
+            (id) => {
+              const row = listData.pages.get(id);
+              if (!row)
+                throw new Error(
+                  `a body shows the updated date of page ${id}, which the build does not know`,
+                );
+              return row.updatedAt;
+            },
+            formatDate,
+          )
+        : body,
+    );
   // #1307 — the list-resolve overlays, asked per batch for what its pages
   // can show (never the whole site at once); none asked without variants
   // or without a contributing plugin.
@@ -1065,6 +1090,10 @@ async function buildSite(
     notFoundPageId,
     siteShareImageAssetId: tr?.social_share_media_id ?? null,
     contentStates,
+    pageDates: {
+      firstPublishedAt: (pageId) => listData.pages.get(pageId)?.firstPublishedAt ?? null,
+      formatDate,
+    },
     feed,
   });
   // #1719 — on a Stage, the pages whose share image could not be published.
@@ -1186,7 +1215,7 @@ async function buildSite(
         ...(pageOutput && n === 1 ? { composed: composedRefs(blocks, layoutBlocks) } : {}),
         // What the page itself shows, without the layout's chrome: page 1
         // stands for the page in the live record (docs/dev/search-engine-feed.md).
-        bodyDigest: n === 1 ? bodyContentDigest(stripContentInstances(composed.contentHtml)) : null,
+        bodyDigests: n === 1 ? bodyDigestsOf(stripContentInstances(composed.contentHtml)) : null,
         relPath:
           n === 1
             ? outputPathOf(page)
@@ -1853,8 +1882,8 @@ interface BuiltPage {
   pageSlug: string;
   pageTitle: string;
   relPath: string;
-  /** The digest of what the page's own body shows (page 1 only; see SeoPagesContext). */
-  bodyDigest: string | null;
+  /** The digests of what the page's own body shows (page 1 only; see SeoPagesContext). */
+  bodyDigests: BodyDigests | null;
   /** #1142 — the trail the page's breadcrumbs showed, for the BreadcrumbList JSON-LD. */
   breadcrumbTrail: readonly string[] | null;
   /** #1759 — the pages its page queries showed, for an overview's ItemList. */

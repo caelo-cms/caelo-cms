@@ -80,6 +80,7 @@ import {
   listThemeCssVarNames,
   MARKUP_LEFT_OPEN_LISTED,
   type MarkupLeftOpen,
+  makeDateFormatter,
   type NestedModuleResource,
   type NestedRenderResolver,
   ok,
@@ -124,6 +125,7 @@ import {
   resolveLinkPartition,
   resolvePageListOverlays,
 } from "../../lists/load.js";
+import { setLivePageUpdatedDates } from "../../search-feed/live-dates.js";
 import { PAGE_SEO_COLUMN_DEFAULTS } from "../../seo/page-seo.js";
 import { resolvePageShareImages } from "../../seo/share-image.js";
 import { previewStructuredData } from "../../seo/structured-data-preview.js";
@@ -1060,6 +1062,14 @@ async function renderPreview(
       cssVarMarkers.push(unknownCssVarMarker(u.name));
     }
   }
+
+  // #1900 — `{{page.updated_at}}`: the dates the pages it names have live.
+  html = await reads.read((tx) =>
+    setLivePageUpdatedDates(tx, html, {
+      firstPublishedAt: (id) => listData.pages.get(id)?.firstPublishedAt ?? null,
+      formatDate: makeDateFormatter(listData.siteLanguage),
+    }),
+  );
 
   return ok({
     html,
