@@ -34,6 +34,7 @@
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
+import { DUE_READ_MAX_KEYS } from "../ops/scheduled_tasks.js";
 import {
   NO_OCCURRENCE_RECHECK_SECONDS,
   type ScheduledTask,
@@ -80,6 +81,8 @@ export interface SchedulerTickDeps {
   readonly budgetMs?: number;
   /** How far ahead the due-read looks ({@link DUE_LOOKAHEAD_MS}); tests shorten it. */
   readonly dueLookaheadMs?: number;
+  /** Task keys per due-read call ({@link DUE_READ_MAX_KEYS}); tests make it small. */
+  readonly dueReadBatch?: number;
   /** Milliseconds since the epoch; tests pin it. */
   readonly now?: () => number;
   readonly log?: (line: string) => void;
@@ -155,19 +158,29 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
   let candidates = new Set<string>();
   let readAt = Number.NEGATIVE_INFINITY;
   const reported = new Set<string>();
+  const batch = Math.min(deps.dueReadBatch ?? DUE_READ_MAX_KEYS, DUE_READ_MAX_KEYS);
   const readDue = async (): Promise<void> => {
     // Stamped before the read: the database's answer is never older than this.
     const asked = now();
-    const answer = await call<{ due: string[]; refused: string[] }>(deps, "scheduled_tasks.due", {
-      taskKeys: deps.tasks.map((t) => t.key),
-      withinSeconds: Math.ceil(lookahead / 1000),
-    });
-    candidates = new Set(answer.due);
+    const keys = deps.tasks.map((t) => t.key);
+    const due: string[] = [];
+    const refused: string[] = [];
+    // One call for every install's task list; more plugin workers than one
+    // call takes are asked for in further calls, never refused.
+    for (let i = 0; i < keys.length; i += batch) {
+      const answer = await call<{ due: string[]; refused: string[] }>(deps, "scheduled_tasks.due", {
+        taskKeys: keys.slice(i, i + batch),
+        withinSeconds: Math.ceil(lookahead / 1000),
+      });
+      due.push(...answer.due);
+      refused.push(...answer.refused);
+    }
+    candidates = new Set(due);
     readAt = asked;
     // A key the due-table refuses never runs. That must not stop the
     // others, and it must not pass unnoticed: reported as a failed run, in
     // every tick's answer and log.
-    for (const key of answer.refused) {
+    for (const key of refused) {
       if (reported.has(key)) continue;
       reported.add(key);
       const detail =

@@ -43,6 +43,13 @@ export const SCHEDULED_TASK_KEY =
 export const SCHEDULED_TASK_KEY_SQL =
   "^(core:[a-z0-9_-]{1,80}|plugin:[a-z][a-z0-9-]{0,119}/[^[:cntrl:]/]{1,120})$";
 
+/**
+ * The most task keys one `scheduled_tasks.due` call takes. The tick asks
+ * in batches of this many (scheduler/tick.ts), so the number of plugin
+ * workers, which no manifest limit bounds, never fails a tick.
+ */
+export const DUE_READ_MAX_KEYS = 2000;
+
 const taskKey = z.string().regex(SCHEDULED_TASK_KEY);
 const holder = z.string().min(1).max(200);
 
@@ -111,7 +118,7 @@ export const scheduledTasksDueOp = defineOperation({
   database: "cms_admin",
   input: z
     .object({
-      taskKeys: z.array(z.string().min(1).max(400)).min(1).max(2000),
+      taskKeys: z.array(z.string().min(1).max(400)).min(1).max(DUE_READ_MAX_KEYS),
       withinSeconds: z.number().int().min(0).max(3600),
     })
     .strict(),

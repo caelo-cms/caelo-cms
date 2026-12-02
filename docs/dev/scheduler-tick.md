@@ -17,7 +17,7 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 
 ## How a tick runs
 
-First `scheduled_tasks.due` says, in one statement for the whole list, which tasks can be due within the next 15 seconds; the others are skipped without a transaction each (#1853). The answer only filters: it leaves out a task that cannot be claimed for 15 seconds (due later, or leased longer), the tick asks again whenever 15 seconds have passed, and the claim below still decides what runs. So a task that turns due while a slow task ahead of it runs is claimed in the same tick. A key the table's rule refuses (a control or invisible character in a plugin worker's name) is not written and stops nothing: every tick reports it as a failed run, in its answer and its log.
+First `scheduled_tasks.due` says, in one statement for the whole list (one more per 2,000 tasks: no manifest limit bounds the plugin workers), which tasks can be due within the next 15 seconds; the others are skipped without a transaction each (#1853). The answer only filters: it leaves out a task that cannot be claimed for 15 seconds (due later, or leased longer), the tick asks again whenever 15 seconds have passed, and the claim below still decides what runs. So a task that turns due while a slow task ahead of it runs is claimed in the same tick. A key the table's rule refuses (a control or invisible character in a plugin worker's name) is not written and stops nothing: every tick reports it as a failed run, in its answer and its log.
 
 Then for each listed task, in order:
 

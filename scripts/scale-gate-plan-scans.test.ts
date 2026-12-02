@@ -79,6 +79,23 @@ describe("wholeScans (#1853)", () => {
     expect(plain?.repeatedBy).toBeUndefined();
   });
 
+  it("finds a parallel sequential scan too", () => {
+    const parallel = entry("caelo/content_instances.list", "SELECT * FROM content_instances", [
+      "Gather  (cost=1000.00..52000.00 rows=168516 width=64)",
+      "  Workers Planned: 2",
+      "  ->  Parallel Seq Scan on content_instances  (cost=0.00..34000.00 rows=70215 width=64)",
+    ]);
+    const scans = wholeScans([marker("agent reads"), parallel].join("\n"), ["content_instances"]);
+    expect(scans.map((s) => [s.flow, s.table, s.count, s.scan])).toEqual([
+      [
+        "agent reads",
+        "content_instances",
+        1,
+        "->  Parallel Seq Scan on content_instances  (cost=0.00..34000.00 rows=70215 width=64)",
+      ],
+    ]);
+  });
+
   it("looks only at the tables asked for, and never at an index scan", () => {
     expect(wholeScans(log, ["pages"]).map((s) => [s.flow, s.table, s.count])).toEqual([
       ["editor page load", "pages", 2],

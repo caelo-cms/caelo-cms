@@ -18,7 +18,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
-import { SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
+import { DUE_READ_MAX_KEYS, SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
 import { registerAdminOps } from "../register.js";
 import type { ScheduledTask } from "../scheduler/task.js";
 import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
@@ -163,6 +163,44 @@ describe("runSchedulerTick (#1140)", () => {
     const next = await tick([...tasks, fresh]);
     expect(next.ran.map((r) => r.key)).toEqual([fresh.key]);
     expect(next.notDue).toBe(30);
+  });
+
+  // No manifest limit bounds the number of plugin workers, and one due-read
+  // takes at most DUE_READ_MAX_KEYS keys: more tasks than that must be
+  // asked for in further reads, not fail the whole tick.
+  it("asks for more tasks than one due-read takes in batches (#1853)", async () => {
+    const tasks = Array.from({ length: 5 }, (_, i) =>
+      counting(`${PFX}batch-${i}`, { everySeconds: 3600 }),
+    );
+    const statements: string[] = [];
+    const counted = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      onStatement: (statement) => statements.push(statement),
+    });
+    try {
+      const report = await runSchedulerTick({
+        adapter: counted,
+        registry,
+        tasks,
+        holder: "test/batch",
+        log: () => undefined,
+        dueReadBatch: 2,
+      });
+      expect(report.ran.map((r) => [r.key, r.outcome])).toEqual(tasks.map((t) => [t.key, "ok"]));
+    } finally {
+      await counted.close();
+    }
+    // Three reads of two, two and one key: every task was asked for once.
+    expect(statements.filter((s) => s.includes("WITH given AS"))).toHaveLength(3);
+    expect(tasks.every((t) => t.runs() === 1)).toBe(true);
+    // The op itself refuses a longer list, so the batches are what keep
+    // the tick going.
+    const tooMany = await execute(registry, adapter, SYSTEM, "scheduled_tasks.due", {
+      taskKeys: Array.from({ length: DUE_READ_MAX_KEYS + 1 }, (_, i) => `${PFX}x-${i}`),
+      withinSeconds: 0,
+    });
+    expect(tooMany.ok).toBe(false);
   });
 
   // The due-read is a filter only. Deciding at the tick's start what is
