@@ -64,6 +64,16 @@ async function withSql<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   }
 }
 
+/** Templates survive the per-file reset (seed-bearing): drop ours and their pages. */
+async function wipeTemplates(): Promise<void> {
+  await withSql(async (tx) => {
+    await tx`DELETE FROM page_modules WHERE page_id IN (SELECT p.id FROM pages p JOIN templates t ON t.id = p.template_id WHERE t.slug LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM pages WHERE template_id IN (SELECT id FROM templates WHERE slug LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM template_blocks WHERE template_id IN (SELECT id FROM templates WHERE slug LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM templates WHERE slug LIKE ${`${PFX}%`}`;
+  });
+}
+
 async function op<T>(ctx: ExecutionContext, name: string, input: unknown): Promise<T> {
   const r = await execute(registry, adapter, ctx, name, input);
   if (!r.ok) throw new Error(`${name}: ${JSON.stringify(r.error)}`);
@@ -171,6 +181,7 @@ beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   registry = new OperationRegistry();
   registerAdminOps(registry);
+  await wipeTemplates();
   await withSql(async (tx) => {
     await tx`INSERT INTO actors (id, kind, display_name) VALUES (${OWNER_ID}::uuid, 'human', 't1873 owner')`;
     await tx`INSERT INTO users (id, email, password_hash) VALUES (${OWNER_ID}::uuid, ${`${OWNER_ID}@example.test`}, 'test-only')`;
@@ -223,12 +234,51 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
+  await wipeTemplates();
   await restoreBase?.();
   await restoreLang?.();
   await adapter.close();
 });
 
 describe("#1873 — the checks before a Stage's build", () => {
+  it("merge a one-list change with the same reads at 40 and at 400 pages", async () => {
+    const chat = await openChat("Menu label");
+    const list = await op<{ list: { items: { id: string; values: Record<string, unknown> }[] } }>(
+      chat.branch,
+      "lists.get",
+      { slug: `${PFX}menu` },
+    );
+    await op(chat.branch, "lists.upsert_many", {
+      lists: [
+        {
+          slug: `${PFX}menu`,
+          name: "Menu",
+          purpose: "Main navigation of the test site.",
+          type: "menu",
+          items: list.list.items.map((it) => ({ ...it, values: { ...it.values, label: "Start" } })),
+        },
+      ],
+    });
+    const mergeReads = () =>
+      measured(async (tx) => {
+        const r0 = await rowsRead(tx);
+        await stageMerge(tx, chat.id, true);
+        return readSince(r0, await rowsRead(tx));
+      });
+    const small = await mergeReads();
+    await growTo(400);
+    const large = await mergeReads();
+    console.info(
+      `[t1873] rows read by the merge of a one-list change: 40 pages ${small}, 400 pages ${large}`,
+    );
+    expect(small).toBeGreaterThan(0);
+    // Ten times the pages: the merge reads what it merges (a few rows of
+    // slack for a deeper index), never the site.
+    expect(large).toBeLessThanOrEqual(small + 20);
+  });
+
+  // After the list test: the site has 400 pages, so every read the planner
+  // can serve from an index is served from one.
   it("read the content instances once: the build's start checks, the Stage's merge does not", async () => {
     const chat = await openChat("Broken link");
     const ids = new Map(
@@ -279,6 +329,15 @@ describe("#1873 — the checks before a Stage's build", () => {
         startReads: readSince(r1, r2, "content_instances"),
       };
     });
+    // A merge that checks reads every instance itself: the counter sees the check.
+    const checking = await measured(async (tx) => {
+      const r0 = await rowsRead(tx);
+      const merged = await stageMerge(tx, chat.id, false);
+      return { merged, reads: readSince(r0, await rowsRead(tx), "content_instances") };
+    });
+    console.info(
+      `[t1873] content-instance rows read: merge ${stage.mergeReads}, build start ${stage.startReads}, a merge that checks ${checking.reads}; live instances ${instances}`,
+    );
     // The merge reads what it merges, not the site.
     expect(stage.mergeReads).toBeLessThan(instances / 4);
     // The build's start reads every instance, once.
@@ -292,46 +351,7 @@ describe("#1873 — the checks before a Stage's build", () => {
       expect.arrayContaining(["start.seo", "start.references", "start.plugins", "start"]),
     );
 
-    // A merge that checks reads every instance itself: the counter sees the check.
-    const checking = await measured(async (tx) => {
-      const r0 = await rowsRead(tx);
-      const merged = await stageMerge(tx, chat.id, false);
-      return { merged, reads: readSince(r0, await rowsRead(tx), "content_instances") };
-    });
     expect(checking.reads).toBeGreaterThanOrEqual(instances);
     expect(checking.merged.linkWarnings.join(" ")).toContain(target);
-  });
-
-  it("merge a one-list change with the same reads at 40 and at 400 pages", async () => {
-    const chat = await openChat("Menu label");
-    const list = await op<{ list: { items: { id: string; values: Record<string, unknown> }[] } }>(
-      chat.branch,
-      "lists.get",
-      { slug: `${PFX}menu` },
-    );
-    await op(chat.branch, "lists.upsert_many", {
-      lists: [
-        {
-          slug: `${PFX}menu`,
-          name: "Menu",
-          purpose: "Main navigation of the test site.",
-          type: "menu",
-          items: list.list.items.map((it) => ({ ...it, values: { ...it.values, label: "Start" } })),
-        },
-      ],
-    });
-    const mergeReads = () =>
-      measured(async (tx) => {
-        const r0 = await rowsRead(tx);
-        await stageMerge(tx, chat.id, true);
-        return readSince(r0, await rowsRead(tx));
-      });
-    const small = await mergeReads();
-    await growTo(400);
-    const large = await mergeReads();
-    expect(small).toBeGreaterThan(0);
-    // Ten times the pages: the merge reads what it merges (a few rows of
-    // slack for a deeper index), never the site.
-    expect(large).toBeLessThanOrEqual(small + 20);
   });
 });
