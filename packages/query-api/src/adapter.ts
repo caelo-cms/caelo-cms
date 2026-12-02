@@ -599,6 +599,12 @@ export class DatabaseAdapter {
     const cancel = currentCancellation();
     if (cancel?.aborted) throw new OperationCancelledError(holder, cancel.reason);
     const reserved = await this.#reserve(pool, raw, holder);
+    // The caller may have stopped waiting while the checkout waited: an
+    // abort before the listener below exists would not reach it.
+    if (cancel?.aborted) {
+      reserved.release();
+      throw new OperationCancelledError(holder, cancel.reason);
+    }
     const endHold = this.#demand[pool].beginHold(holder);
     // A cancellable transaction names itself, so an abort cancels exactly
     // its backend's statement (cancellation.ts).
@@ -606,7 +612,7 @@ export class DatabaseAdapter {
     if (cancel) {
       const tag = cancellableTransactionTag(holder);
       marker.cancelTag = tag;
-      onAbort = () => void this.#cancelBackend(raw, tag);
+      onAbort = () => void this.#cancelBackend(pool, tag);
       cancel.addEventListener("abort", onAbort, { once: true });
     }
     try {
@@ -639,16 +645,29 @@ export class DatabaseAdapter {
     }
   }
 
+  /** #1843 — one connection per pool for cancels only, opened on the first cancel. */
+  readonly #cancellers: Partial<Record<PoolName, SQL>> = {};
+
   /**
    * #1843 — cancel the statement of the transaction tagged `tag`, from a
-   * connection of its own pool (the same role may cancel its own
-   * backends). Matches nothing once the transaction ended: its tag was
-   * LOCAL. A failure is logged; the caller has stopped waiting already.
+   * connection of its own outside the work pool (the same role may cancel
+   * its own backends): a saturated pool, its connections held by the very
+   * statements to cancel, must not make the cancel wait for one of them.
+   * Matches nothing once the transaction ended: its tag was LOCAL. A
+   * failure is logged; the caller has stopped waiting already.
    */
-  async #cancelBackend(raw: SQL, tag: string): Promise<void> {
+  async #cancelBackend(pool: PoolName, tag: string): Promise<void> {
     try {
-      await raw`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-                 WHERE application_name = ${tag} AND pid <> pg_backend_pid()`;
+      const url = pool === "admin" ? this.#adminUrl : this.#publicUrl;
+      if (url === null) return;
+      this.#cancellers[pool] ??= new SQL(url, {
+        max: 1,
+        idleTimeout: POOL_IDLE_TIMEOUT_SECONDS,
+        ...(this.#tls ? { tls: this.#tls } : {}),
+      });
+      const canceller = this.#cancellers[pool] as SQL;
+      await canceller`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                       WHERE application_name = ${tag} AND pid <> pg_backend_pid()`;
     } catch (thrown) {
       console.error("[query-api] could not cancel an abandoned statement", {
         tag,
@@ -1324,6 +1343,8 @@ export class DatabaseAdapter {
     await Promise.all([
       this.#adminRaw?.end(),
       this.#publicRaw.end(),
+      this.#cancellers.admin?.end(),
+      this.#cancellers.public?.end(),
       ...listeners.map((l) => l.close()),
     ]);
   }

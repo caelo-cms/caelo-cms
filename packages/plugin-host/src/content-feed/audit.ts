@@ -180,5 +180,13 @@ export async function feedFindingsForAudit(
       state: "missing",
       message: `plugin "${slug}" did not check ${r.uncovered} staged page${r.uncovered === 1 ? "" : "s"} (${r.uncoveredSample.join(", ")}${r.uncovered > r.uncoveredSample.length ? ", …" : ""})${r.stageError ? `: its content-feed handler failed on this Stage — ${r.stageError}` : ": they never reached it on this Stage"}. Fix the plugin (get_plugin shows its health), then Stage again.`,
     };
+  // A handler that failed on this Stage (a settings-only delivery, its final
+  // call) may leave every page's hash covered while its findings of the
+  // Stage were dropped: the previous ones would read as this Stage's.
+  if (r.stageError)
+    return {
+      state: "missing",
+      message: `plugin "${slug}" failed on this Stage, so its findings are not this Stage's: its content-feed handler said — ${r.stageError}. Fix the plugin (get_plugin shows its health), then Stage again.`,
+    };
   return { state: "ready", findings: r.findings, total: r.total };
 }

@@ -165,6 +165,60 @@ describe("#1843 — cancellation down to the SQL statement", () => {
     }
   }, 20_000);
 
+  it("cancels with a connection of its own while the pool is saturated by the statement to cancel", async () => {
+    const single = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+    });
+    try {
+      const caller = new AbortController();
+      const started = Date.now();
+      // Both connections of the pool run statements the abort must end.
+      const results = [1, 2].map(() =>
+        withCancellation(caller.signal, () =>
+          execute(registry, single, ctx, "test.cancel_sleep", { seconds: 30 }),
+        ),
+      );
+      await until(
+        () => running("test.cancel_sleep"),
+        (r) => r.length === 2,
+      );
+      caller.abort(new Error("the Stage was stopped"));
+      for (const r of await Promise.all(results)) expect(r.ok).toBe(false);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      await single.close();
+    }
+  }, 20_000);
+
+  it("does not start work whose caller stopped waiting while it waited for a connection", async () => {
+    const single = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+    });
+    try {
+      // Both connections are busy for a second.
+      const busy = [1, 2].map(() =>
+        execute(registry, single, ctx, "test.cancel_sleep", { seconds: 1 }),
+      );
+      await Bun.sleep(200);
+      const caller = new AbortController();
+      const waiting = withCancellation(caller.signal, () =>
+        execute(registry, single, ctx, "test.cancel_sleep", { seconds: 0 }),
+      );
+      await Bun.sleep(100);
+      caller.abort(new Error("the request ended"));
+      const r = await waiting;
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect("message" in r.error && r.error.message).toContain("cancelled");
+      for (const b of await Promise.all(busy)) expect(b.ok).toBe(true);
+    } finally {
+      await single.close();
+    }
+  }, 20_000);
+
   it("changes nothing outside a cancellation scope", async () => {
     const r = await execute(registry, adapter, ctx, "test.cancel_sleep", { seconds: 0 });
     expect(r.ok).toBe(true);

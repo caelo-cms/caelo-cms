@@ -161,12 +161,31 @@ describe("bulk writes in private storage (#1843)", () => {
         64 * 1024,
       );
       seen.push(...page.rows);
+      // The budget holds at a row boundary, also for a page shorter than
+      // the store's 1,000 (Codex on #1845).
+      expect(Buffer.byteLength(JSON.stringify(page.rows))).toBeLessThanOrEqual(64 * 1024 + 4096);
       pages++;
       if (page.next === null) break;
       after = page.next;
     }
     expect(pages).toBeGreaterThan(1);
     expect(seen).toHaveLength(2500);
+    expect(new Set(seen.map((r) => (r as { id: string }).id)).size).toBe(2500);
+    // By keys too, across the chunks of 1,000 keys.
+    const byKeys: unknown[] = [];
+    let cursor: { chunk: number; afterId: string | null } | null = null;
+    for (;;) {
+      const page: {
+        rows: unknown[];
+        next: { chunk: number; afterId: string | null } | null;
+      } = await q.readByKeysPage("items", "page_id", pageIds, cursor, 64 * 1024);
+      expect(Buffer.byteLength(JSON.stringify(page.rows))).toBeLessThanOrEqual(64 * 1024 + 4096);
+      byKeys.push(...page.rows);
+      if (page.next === null) break;
+      cursor = page.next;
+    }
+    expect(new Set(byKeys.map((r) => (r as { id: string }).id)).size).toBe(byKeys.length);
+    expect(byKeys.length).toBe(2500);
   });
 
   it("lists the distinct values of a column", async () => {

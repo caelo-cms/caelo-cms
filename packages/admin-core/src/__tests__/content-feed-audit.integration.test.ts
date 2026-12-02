@@ -436,6 +436,12 @@ describe("findings in the content feed (#1843 wave 2)", () => {
     try {
       const r = await stage({ [p4]: "p4-once-more" });
       expect(r.failed[0]?.error).toContain("answered findings on its final call");
+      // Every page came, so none is uncovered: the failure alone must keep
+      // the previous findings from reading as this Stage's (Codex, #1845).
+      const answer = await feedFindingsReport(r.runId);
+      expect(answer.state).toBe("missing");
+      if (answer.state === "missing")
+        expect(answer.message).toContain("failed on this Stage");
     } finally {
       mode = "normal";
     }

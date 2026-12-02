@@ -197,6 +197,13 @@ async function assertIndexed(
 }
 
 /**
+ * {@link pageThrough}'s answer when the byte budget was spent before it took
+ * a row of its plan (the rows of an earlier plan filled it): resume the plan
+ * where it started.
+ */
+const NOTHING_TAKEN = "\u0000";
+
+/**
  * Reads every row of `plan` in pages of {@link PAGE} by id, starting after
  * `afterId`, until done, past `maxRows`, or past `maxBytes` (then `next`).
  */
@@ -210,16 +217,29 @@ async function pageThrough(
   op: string,
 ): Promise<string | null> {
   let after = afterId;
+  // The id of the last row this call took (a resume point inside `plan`).
+  let lastTaken: string | null = null;
   for (;;) {
     const page = await privateList(tx, ctx, t, { ...plan, afterId: after });
     for (const row of page) {
+      // The byte budget holds at a row boundary (#1843, Codex): a row that
+      // would pass it ends this answer, and the next one starts with it. A
+      // first row is always taken, so a read always moves on.
+      const size = budget.maxBytes !== null ? Buffer.byteLength(JSON.stringify(row)) : 0;
+      if (
+        budget.maxBytes !== null &&
+        budget.rows.length > 0 &&
+        budget.bytes + size > budget.maxBytes
+      )
+        return lastTaken === null ? NOTHING_TAKEN : lastTaken;
       budget.rows.push(row);
+      lastTaken = String(row.id).toLowerCase();
       if (budget.rows.length > BULK_READ_MAX_ROWS)
         refused(
           op,
           `${op}: more than ${BULK_READ_MAX_ROWS} rows of "${t.table}" match — read them by keys (readByKeys) or narrow the filter`,
         );
-      if (budget.maxBytes !== null) budget.bytes += Buffer.byteLength(JSON.stringify(row));
+      budget.bytes += size;
     }
     if (page.length < PAGE) return null;
     after = String(page[page.length - 1]?.id).toLowerCase();
@@ -322,7 +342,11 @@ const readByKeys = defineOperation({
       if (chunk === start.chunk) await assertIndexed(op, tx, ctx, input, plan);
       const after = chunk === start.chunk ? start.afterId : null;
       const next = await pageThrough(tx, ctx, input, plan, after, budget, op);
-      if (next !== null) return ok({ rows: budget.rows, next: { chunk, afterId: next } });
+      if (next !== null)
+        return ok({
+          rows: budget.rows,
+          next: { chunk, afterId: next === NOTHING_TAKEN ? after : next },
+        });
       if (budget.maxBytes !== null && budget.bytes >= budget.maxBytes)
         return ok({ rows: budget.rows, next: { chunk: chunk + 1, afterId: null } });
     }

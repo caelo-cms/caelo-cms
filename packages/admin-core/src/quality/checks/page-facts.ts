@@ -7,8 +7,4 @@
  * audit's checks read pages with the same code.
  */
 
-export {
-  extractPageFacts,
-  parseSitemapAlternates,
-  type SitemapAlternates,
-} from "@caelo-cms/plugin-host";
+export { extractPageFacts, parseSitemapAlternates } from "@caelo-cms/plugin-host";
