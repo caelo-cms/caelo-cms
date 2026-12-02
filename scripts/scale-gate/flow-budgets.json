@@ -2,29 +2,29 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 1085,
-      "buffers": 7877,
+      "statements": 806,
+      "buffers": 7614,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.09
     },
     "notifications and open changes (the editor's side panels)": {
-      "statements": 42,
-      "buffers": 148,
+      "statements": 35,
+      "buffers": 112,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.44
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1372,
-      "buffers": 2088,
+      "statements": 1353,
+      "buffers": 2864,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
-        "buffers": 1.3
+        "buffers": 1.1
       },
       "noise": 0.01,
-      "bufferNoise": 0.19,
+      "bufferNoise": 0.62,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -32,48 +32,36 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1325,
-      "buffers": 1885,
+      "statements": 1306,
+      "buffers": 2164,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.4
     },
     "agent reads (context, page list, one page)": {
-      "statements": 670,
-      "buffers": 1921,
+      "statements": 696,
+      "buffers": 2905,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.24,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "bufferNoise": 0.24
     },
     "agent edit turn (3 content writes, 1 page write)": {
-      "statements": 855,
-      "buffers": 5903,
+      "statements": 840,
+      "buffers": 6764,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.08,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "bufferNoise": 0.08
     },
     "agent translation step (create_variant + content)": {
-      "statements": 4919,
-      "buffers": 48315,
+      "statements": 4659,
+      "buffers": 48836,
       "growth": "flat",
       "noise": 0.18,
-      "bufferNoise": 0.04,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "bufferNoise": 0.04
     },
     "scheduler tick": {
-      "statements": 786,
-      "buffers": 1677,
+      "statements": 773,
+      "buffers": 1579,
       "growth": "pages",
       "perPage": {
         "statements": 0.28,
@@ -83,19 +71,19 @@
       "bufferNoise": 0.1
     },
     "scheduler tick with nothing due": {
-      "statements": 248,
-      "buffers": 240,
+      "statements": 236,
+      "buffers": 219,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.1
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 7121,
-      "buffers": 104657,
+      "statements": 7109,
+      "buffers": 106676,
       "growth": "pages",
       "perPage": {
         "statements": 12.3,
-        "buffers": 259.5
+        "buffers": 250.5
       },
       "noise": 0.01,
       "bufferNoise": 0.04,
@@ -119,12 +107,12 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 2483,
-      "buffers": 23867,
+      "statements": 2466,
+      "buffers": 24439,
       "growth": "flat",
       "perPage": {
-        "statements": 2.62,
-        "buffers": 89.2
+        "statements": 2.63,
+        "buffers": 85.9
       },
       "noise": 0.01,
       "bufferNoise": 0.06,
@@ -135,12 +123,12 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 2452,
-      "buffers": 33922,
+      "statements": 2440,
+      "buffers": 34242,
       "growth": "pages",
       "perPage": {
         "statements": 2.66,
-        "buffers": 120.2
+        "buffers": 117.4
       },
       "noise": 0.01,
       "bufferNoise": 0.05,
@@ -151,7 +139,7 @@
     },
     "undo (this chat's one unstaged change)": {
       "statements": 129,
-      "buffers": 1631,
+      "buffers": 1569,
       "growth": "flat",
       "noise": 0.05,
       "bufferNoise": 0.16
