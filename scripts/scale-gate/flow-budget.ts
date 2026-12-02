@@ -66,8 +66,7 @@ export interface MeasuredFlow {
  * a flat flow runs without writing must be declared `readOnly`.
  */
 export const WRITES_ON_OTHER_CALLS: Readonly<Record<string, string>> = {
-  "auth.resolve_session":
-    "renews the session's last-seen time and expiry once it is old enough",
+  "auth.resolve_session": "renews the session's last-seen time and expiry once it is old enough",
   "chat.observe_draft_reads": "records which draft states the chat read, when they are new",
   "mcp.begin_tool_call": "opens the MCP tool call's record",
   "mcp.finish_tool_call": "closes the MCP tool call's record",
