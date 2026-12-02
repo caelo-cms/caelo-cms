@@ -72,8 +72,8 @@
       }
     },
     "scheduler tick": {
-      "statements": 786,
-      "buffers": 1677,
+      "statements": 1010,
+      "buffers": 2011,
       "growth": "pages",
       "perPage": {
         "statements": 0.28,
