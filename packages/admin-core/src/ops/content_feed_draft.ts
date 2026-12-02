@@ -376,18 +376,25 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
   output: z.object({ plugins: z.array(draftAuditState) }),
   handler: async (_ctx, input, tx) => {
     if (input.plugins.length === 0) return ok({ plugins: [] });
-    // The consumer has seen every transaction the mark saw: what the
-    // journal held when the audit was queued, its Stage's merge among it
-    // (the test of change-journal.ts checkJournalMark).
+    // The consumer has processed every journal row the mark saw (what the
+    // journal held when the audit was queued, its Stage's merge among it):
+    // no row visible in the mark is unseen by its cursor, read by key as
+    // the journal's own reads are (`unseenRows`, change-journal.ts). A
+    // transaction that journaled nothing holds nothing.
     const rows = (await tx.execute(sql`
       WITH m AS (SELECT journal_mark AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
       SELECT x.plugin_id::text AS "pluginId", (m.s IS NULL) AS unmarked, (c.name IS NOT NULL) AS consumer,
              COALESCE(c.rebuild_pending, true) AS "rebuildPending",
              (c.cursor_snapshot IS NOT NULL AND m.s IS NOT NULL
-              AND pg_snapshot_xmax(m.s) <= pg_snapshot_xmax(c.cursor_snapshot)
               AND NOT EXISTS (
-                SELECT 1 FROM pg_snapshot_xip(c.cursor_snapshot) AS ip(xid)
-                 WHERE ip.xid < pg_snapshot_xmax(m.s) AND pg_visible_in_snapshot(ip.xid, m.s)
+                SELECT 1 FROM entity_changes ec
+                 WHERE ec.xid >= pg_snapshot_xmax(c.cursor_snapshot) AND ec.xid < pg_snapshot_xmax(m.s)
+                   AND pg_visible_in_snapshot(ec.xid, m.s)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM entity_changes ec
+                 WHERE ec.xid = ANY(ARRAY(SELECT pg_snapshot_xip(c.cursor_snapshot)))
+                   AND pg_visible_in_snapshot(ec.xid, m.s)
               )) AS reached,
              st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
              COALESCE(st.pass_done, 0) AS "passDone", COALESCE(st.pass_total, 0) AS "passTotal",

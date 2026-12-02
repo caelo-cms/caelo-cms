@@ -439,8 +439,8 @@ export const contentFeedPassStepOp = defineOperation({
         pass_version = NULL, pass_reason = NULL, pass_phase = NULL, pass_cursor = NULL,
         pass_error = NULL, pass_inputs_hash = NULL, pass_updated_at = now(), passed_at = now()
       WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
-      RETURNING plugin_id
-    `)) as unknown as unknown[];
+      RETURNING plugin_id, pass_requested_at IS NOT NULL AS "followUp"
+    `)) as unknown as { followUp: boolean }[];
     if (r.length === 0) return ok({ applied: false, indexRuns: [] });
     await planModuleCounts(tx, null, input.pluginId, new Map(input.moduleCounts));
     if (input.removed.length > 0) {
@@ -454,7 +454,9 @@ export const contentFeedPassStepOp = defineOperation({
         WHERE plugin_id = ${input.pluginId}::uuid AND page_id = ANY(${uuidArray(input.removed)})
       `);
     }
-    // The Stage whose index waited for this pass takes in its writes now.
+    // The Stage whose index waited for this pass takes in its writes now;
+    // with one more pass asked for meanwhile (X12), at the end of that one.
+    if (r[0]?.followUp) return ok({ applied: true, indexRuns: [] });
     return ok({ applied: true, indexRuns: await releaseWaitingCollections(tx, input.pluginId) });
   },
 });
