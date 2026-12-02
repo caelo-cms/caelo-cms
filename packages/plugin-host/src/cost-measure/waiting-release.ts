@@ -9,9 +9,9 @@
  * hard state, CLAUDE.md §2).
  */
 
-import type { PluginDefinition } from "@caelo-cms/plugin-sdk";
+import type { PluginDefinition, PluginManifest } from "@caelo-cms/plugin-sdk";
 import { describeCost } from "./measure.js";
-import { readShippedFeedCost, type ShippedCostReading } from "./shipped.js";
+import { feedCostDigest, readShippedFeedCost, type ShippedCostReading } from "./shipped.js";
 
 interface WaitingRelease {
   readonly version: string;
@@ -25,12 +25,14 @@ const waiting = new Map<string, WaitingRelease>();
 /**
  * The loader did not start `def` because its release waits for approval.
  *
- * @param manifestDigest the release's manifest digest (what the Owner approves).
+ * @param manifest the release's verified manifest.
+ * @param manifestDigest its manifest digest (what the Owner approves).
  * @param pluginDir its package directory, which carries the measurement;
  *   null for a plugin handed to the host as a definition.
  */
 export function rememberWaitingRelease(
   def: Pick<PluginDefinition<never>, "slug" | "version" | "contentFeed">,
+  manifest: PluginManifest,
   manifestDigest: string,
   pluginDir: string | null,
 ): void {
@@ -38,7 +40,11 @@ export function rememberWaitingRelease(
     version: def.version,
     manifestDigest,
     reading: def.contentFeed
-      ? readShippedFeedCost(pluginDir, { slug: def.slug, version: def.version, manifestDigest })
+      ? readShippedFeedCost(pluginDir, {
+          slug: def.slug,
+          version: def.version,
+          declarationsDigest: feedCostDigest(manifest),
+        })
       : null,
   });
 }

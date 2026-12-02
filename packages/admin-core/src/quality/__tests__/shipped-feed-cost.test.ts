@@ -9,7 +9,8 @@
  *
  * #1845 — the release carries the result: each shipped plugin with a
  * content feed has `feed-cost.json` in its package, the measurement of
- * exactly this release (its version and manifest digest). A release that
+ * exactly this release (its version and declarations digest: the manifest
+ * digest without its client files, whose text is the toolchain's). A release that
  * waits for the Owner's approval shows it on its card without running any
  * of its code in the admin. This test fails when the file is missing, stale
  * or differs from what the code measures now; write them again with
@@ -85,7 +86,7 @@ describe("#1843 — every shipped plugin's cost per page does not grow with the 
       const reading = readShippedFeedCost(dir, {
         slug: record.slug,
         version: record.version,
-        manifestDigest: record.manifestDigest,
+        declarationsDigest: record.declarationsDigest,
       });
       expect(reading.kind).toBe("measured");
     }, 120_000);

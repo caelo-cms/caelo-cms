@@ -5,7 +5,8 @@
  * travels with its release. CI measures every shipped plugin's content-feed
  * handlers (admin-core `shipped-feed-cost.test.ts`) and checks that the
  * plugin package carries exactly that result in `feed-cost.json`, bound to
- * the release it measured (its slug, version and manifest digest). The
+ * the release it measured (its slug, version and declarations digest,
+ * {@link feedCostDigest}). The
  * image ships the file beside the plugin's dist; the approval card of a
  * release that waits for the Owner reads it ({@link readShippedFeedCost}).
  *
@@ -28,6 +29,21 @@ import { type CostMeasurement, measureFeedCost, type OperationRunner } from "./m
 
 /** The file a shipped plugin's package carries its measurement in. */
 export const SHIPPED_FEED_COST_FILE = "feed-cost.json";
+
+/**
+ * The digest a measurement is bound to: the release's manifest digest
+ * without its client files. A client file can be text a function's source
+ * is built into (site-search's runtime script), and that text is the
+ * toolchain's: the dist `tsc` emits, a test's transpile and a coverage run
+ * each give another, so the full manifest digest of one release differs
+ * between CI and the image. What it reads per page depends on its feed
+ * declarations and handlers, never on the browser files it ships; with the
+ * version, this names the release the measurement is of.
+ */
+export function feedCostDigest(manifest: PluginManifest): string {
+  const { clientFiles: _clientFiles, ...declarations } = manifest;
+  return releaseManifestDigest(declarations as PluginManifest);
+}
 
 const sample = z
   .object({
@@ -70,8 +86,8 @@ export const shippedFeedCost = z
   .object({
     slug: z.string().min(1),
     version: z.string().min(1),
-    /** `releaseManifestDigest` of the release's manifest. */
-    manifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    /** {@link feedCostDigest} of the release's manifest. */
+    declarationsDigest: z.string().regex(/^[0-9a-f]{64}$/),
     handlers: z.array(handlerCost),
     refusal: z.string().nullable(),
   })
@@ -97,7 +113,7 @@ export async function measureShippedRelease(
   return {
     slug: manifest.slug,
     version: manifest.version,
-    manifestDigest: releaseManifestDigest(manifest),
+    declarationsDigest: feedCostDigest(manifest),
     handlers: m.handlers.map((h) => ({ ...h })),
     refusal: m.refusal,
   };
@@ -110,14 +126,18 @@ export type ShippedCostReading =
 
 /**
  * The measurement `pluginDir` carries for the release `slug`@`version`
- * with manifest digest `manifestDigest`.
+ * with declarations digest `declarationsDigest` ({@link feedCostDigest}).
  *
  * @param pluginDir the plugin's package directory; null when the plugin
  *   was handed to the host as a definition (tests), which carries no file.
  */
 export function readShippedFeedCost(
   pluginDir: string | null,
-  release: { readonly slug: string; readonly version: string; readonly manifestDigest: string },
+  release: {
+    readonly slug: string;
+    readonly version: string;
+    readonly declarationsDigest: string;
+  },
 ): ShippedCostReading {
   const path = pluginDir === null ? null : join(pluginDir, SHIPPED_FEED_COST_FILE);
   if (path === null || !existsSync(path))
@@ -134,11 +154,11 @@ export function readShippedFeedCost(
   if (
     parsed.slug !== release.slug ||
     parsed.version !== release.version ||
-    parsed.manifestDigest !== release.manifestDigest
+    parsed.declarationsDigest !== release.declarationsDigest
   )
     return {
       kind: "missing",
-      why: `its ${SHIPPED_FEED_COST_FILE} measured another release (${parsed.slug} ${parsed.version}, manifest ${parsed.manifestDigest.slice(0, 12)}), not this one (${release.version}, manifest ${release.manifestDigest.slice(0, 12)})`,
+      why: `its ${SHIPPED_FEED_COST_FILE} measured another release (${parsed.slug} ${parsed.version}, declarations ${parsed.declarationsDigest.slice(0, 12)}), not this one (${release.version}, declarations ${release.declarationsDigest.slice(0, 12)})`,
     };
   return { kind: "measured", cost: { handlers: parsed.handlers, refusal: parsed.refusal } };
 }

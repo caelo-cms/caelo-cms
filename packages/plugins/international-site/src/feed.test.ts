@@ -8,13 +8,14 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import type {
-  ContentFeedAnswer,
-  ContentFeedArgs,
-  ContentFeedPage,
-  ContentFeedRow,
-  PageOutputFacts,
-  PluginAuditPageFacts,
+import {
+  type ContentFeedAnswer,
+  type ContentFeedArgs,
+  type ContentFeedPage,
+  type ContentFeedRow,
+  indexCheckedQuery,
+  type PageOutputFacts,
+  type PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
 import { BuildModel, type SiteRuleState } from "./audit-rules.js";
 import {
@@ -356,12 +357,13 @@ describe("the content-feed handler on a language group", () => {
     const reads: { table: string; filter: unknown }[] = [];
     const ctx = new Proxy(
       {
-        adminQuery: {
+        // The host's read rule applies (#1536): a read no index drives throws.
+        adminQuery: indexCheckedQuery(plugin, "adminSchema", {
           list: async (table: string, filter: unknown) => {
             reads.push({ table, filter });
             return [];
           },
-        },
+        }),
       },
       {
         get: (t, key) => {

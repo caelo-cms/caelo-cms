@@ -1270,7 +1270,7 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} waits for the Owner to approve new capabilities (${unapproved.join(", ")}) at /settings/plugins`,
       );
-      rememberWaitingRelease(def, manifestDigest, opts.sourcePath);
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
     // #1332 — the same gate for the whole manifest: a release that changes
@@ -1282,7 +1282,7 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       );
       // #1843 — its approval card shows what the release costs per page,
       // as CI measured it (the package's feed-cost.json): nothing of it runs.
-      rememberWaitingRelease(def, manifestDigest, opts.sourcePath);
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
   }

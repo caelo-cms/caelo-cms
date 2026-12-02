@@ -176,11 +176,11 @@ describe("#1843 — the approval card shows the measured cost per page", () => {
   }, 60_000);
 
   it("says a release is not measured when its package measured another release", async () => {
-    // The file of an older release (another manifest digest) beside this one.
+    // The file of an older release (another declarations digest) beside this one.
     const measured = await measureShippedRelease(plugin as never);
     await writeFile(
       join(packageDir, SHIPPED_FEED_COST_FILE),
-      JSON.stringify({ ...measured, version: "0.2.0", manifestDigest: "a".repeat(64) }),
+      JSON.stringify({ ...measured, version: "0.2.0", declarationsDigest: "a".repeat(64) }),
     );
     ran.feed = 0;
     resetPluginHost();
