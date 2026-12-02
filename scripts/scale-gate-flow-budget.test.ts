@@ -198,16 +198,24 @@ describe("flow budget (#1853)", () => {
       check(
         {},
         {
-          "agent reads": {
-            statements: 720,
-            buffers: 36_000,
+          "editor load": {
+            statements: 300,
+            buffers: 2200,
+            wholeReads: ["page_types"],
             undeclaredReads: ["pages.list", "auth.resolve_session"],
           },
         },
       ),
     ).toEqual([
-      "agent reads: pages.list wrote nothing at 1000 pages and is not declared readOnly: declare it (query-api operation.ts `readOnly: true`) after checking that no call of it writes, or name it in WRITES_ON_OTHER_CALLS with why it writes",
+      "editor load: pages.list wrote nothing at 1000 pages and is not declared readOnly: declare it (query-api operation.ts `readOnly: true`) after checking that no call of it writes, or name it in WRITES_ON_OTHER_CALLS with why it writes",
     ]);
+    // A flow listed as not flat yet is held to its growth instead.
+    expect(
+      check(
+        {},
+        { "agent reads": { statements: 720, buffers: 36_000, undeclaredReads: ["pages.list"] } },
+      ),
+    ).toEqual([]);
     // A page-rebuilding flow writes by nature and is not held to it.
     expect(
       check({ stage: { statements: 2000, buffers: 30_000, undeclaredReads: ["pages.list"] } }),

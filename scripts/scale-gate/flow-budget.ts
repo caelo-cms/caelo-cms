@@ -21,10 +21,11 @@
  *    flat now or adds more per page than recorded, or a flow is well
  *    below its budget: the list and the budgets only shrink, so a win is
  *    recorded and cannot be lost again unnoticed;
- * 5. a flat flow ran an operation whose transaction wrote nothing and
- *    that is not declared `readOnly` (query-api operation.ts), unless it is
- *    one that writes on other calls ({@link WRITES_ON_OTHER_CALLS}): a
- *    declared read opens read-only and skips the projection-dirty check.
+ * 5. a flat flow (not listed as not flat yet) ran an operation whose
+ *    transaction wrote nothing and that is not declared `readOnly`
+ *    (query-api operation.ts), unless it is one that writes on other calls
+ *    ({@link WRITES_ON_OTHER_CALLS}): a declared read opens read-only and
+ *    skips the projection-dirty check.
  *
  * There is no allowance beyond each flow's own noise: what lands in a
  * flow by chance (the plugin host's heartbeat, a cron worker's minute) is
@@ -279,11 +280,15 @@ export function checkFlowBudgets(
         `${name}: grows with the site: statements ${s.statements} → ${l.statements}, buffers ${s.buffers} → ${l.buffers} from ${pagesSmall} to ${pagesLarge} pages`,
       );
     }
-    // 5. Reads declared as such, at both sizes.
-    for (const [size, flow] of [
-      [pagesSmall, s],
-      [pagesLarge, l],
-    ] as const) {
+    // 5. Reads declared as such, at both sizes: the flat flows an editor
+    // or an agent runs. A flow listed as not flat yet (a Stage that still
+    // rebuilds every page) is held to its growth instead.
+    for (const [size, flow] of budget.notFlat
+      ? []
+      : ([
+          [pagesSmall, s],
+          [pagesLarge, l],
+        ] as const)) {
       if (flow.undeclaredReads === undefined) {
         failures.push(
           `${name}: the profile at ${size} pages does not say which operations wrote nothing: start the admin with CAELO_UNDECLARED_READS_FILE and pass the same file to profile-flows.ts as --undeclared-reads`,
