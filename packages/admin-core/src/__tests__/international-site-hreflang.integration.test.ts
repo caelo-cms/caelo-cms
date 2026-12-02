@@ -365,7 +365,7 @@ describe("#398 — hreflang + sitemap contributions, language selector", () => {
     const hreflangOf = (entries: readonly { kind: string }[] | undefined) =>
       (entries ?? []).map((e) => (e as { hreflang?: string; href?: string }).hreflang);
     const switcher = async (pageId: string) => {
-      const lists = await resolveListSources([pageId], MAIN_RENDER, "directory");
+      const lists = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
       return (lists.get(pageId)?.language_links ?? []).map((i) => i.id).sort();
     };
 
@@ -443,7 +443,7 @@ describe("#398 — hreflang + sitemap contributions, language selector", () => {
     await sysOp("pages.set_status", { pageId: sourceId, status: "published" });
     await sysOp("pages.set_status", { pageId: de.pageId, status: "published" });
 
-    const lists = await resolveListSources([sourceId], MAIN_RENDER, "directory");
+    const lists = await resolveListSources([sourceId], MAIN_RENDER, "directory", "skip");
     // Checked values stay the plugin's until they land (#1729): read them plain.
     const items = (lists.get(sourceId)?.language_links ?? []).map((i) => ({
       ...i,

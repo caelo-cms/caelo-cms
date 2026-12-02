@@ -407,7 +407,12 @@ export const previewListSourceOp = withHumanisedLinks(
             ),
           };
         }
-        const resolved = await resolveListSources([pageId], { chatBranchId: branchId }, style);
+        const resolved = await resolveListSources(
+          [pageId],
+          { chatBranchId: branchId },
+          style,
+          "read",
+        );
         pluginSources = resolved.get(pageId) ?? {};
       }
       const page = createListRenderContext(data, {

@@ -12,6 +12,7 @@ import {
   commentArchiveListForPageOp,
   registerImportRowOps,
   registerTableImportOps,
+  setModuleTemplateValidator,
 } from "@caelo-cms/plugin-host";
 import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
@@ -174,6 +175,12 @@ import {
 } from "./ops/content/layouts.js";
 import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
 import { checkReferencesOp, publishNoticeOp } from "./ops/content/link-integrity.js";
+import {
+  insertFromPluginTemplateOp,
+  listTemplateCopiesOp,
+  moduleTemplateValidator,
+  outdatedTemplateCopiesOp,
+} from "./ops/content/module-templates.js";
 import {
   createModuleOp,
   deleteModuleOp,
@@ -851,6 +858,7 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import { drainPageDataOp } from "./plugin-data/page-data-marks.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1269,6 +1277,13 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #969 — the keep-alive worker's refresh of the served staging preview.
   // #1155 — plugin data into the live HTML: stale marks + the plugin-data build.
   registry.register(markPluginDataPagesOp);
+  registry.register(drainPageDataOp);
+  // Epic #1893 — module templates: the copy op, its reads, and the checks a
+  // plugin's templates must pass before it runs (the ones these ops run).
+  registry.register(insertFromPluginTemplateOp);
+  registry.register(listTemplateCopiesOp);
+  registry.register(outdatedTemplateCopiesOp);
+  setModuleTemplateValidator(moduleTemplateValidator);
   registry.register(buildPluginDataOp);
   // #1220 — deploy.build_plugin_data's steps (no transaction across the upload).
   registry.register(startPluginDataOp);

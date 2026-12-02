@@ -298,7 +298,7 @@ describe("plugin list sources", () => {
 
   it("hands valid entries to the page, typed by the source's node", async () => {
     sourceAnswer = (ids) => entries(ids, [{ id: "a", values: { text: "New", on: true } }]);
-    const r = await resolveListSources([pageId], MAIN_RENDER, "directory");
+    const r = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
     expect(plainEntries(r.get(pageId)?.t1114_badges)).toEqual([
       { id: "a", values: { text: "New", on: true } },
     ]);
@@ -365,7 +365,9 @@ describe("plugin list sources", () => {
   for (const [what, answer, message] of refused) {
     it(`refuses ${what} loudly`, async () => {
       sourceAnswer = answer;
-      await expect(resolveListSources([pageId], MAIN_RENDER, "directory")).rejects.toThrow(message);
+      await expect(resolveListSources([pageId], MAIN_RENDER, "directory", "skip")).rejects.toThrow(
+        message,
+      );
     });
   }
 
@@ -551,7 +553,7 @@ describe("list-resolve", () => {
       },
     });
     listResolveCalls.length = 0;
-    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory");
+    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
     expect(plainEntries(sources.get(pageId)?.t1114_badges)).toEqual([
       { id: "marketing", values: { ...original, text: "Advertising" } },
     ]);

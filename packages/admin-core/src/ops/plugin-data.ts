@@ -12,17 +12,59 @@
  *   - `operation`: the admin's own call of the trigger (the Owner's or the
  *     AI's moderation click), dispatched by the admin's plugin host;
  *   - `visitor`: a visitor op event the gateway recorded in cms_public,
- *     read back as an UNTRUSTED hint (plugin-data/visitor-hints.ts).
+ *     read back as an UNTRUSTED hint (plugin-data/visitor-hints.ts);
+ *   - `page-data` (epic #1893): a change of a plugin table a page-data
+ *     region shows, read from the change journal
+ *     (plugin-data/page-data-marks.ts).
  *
  * Either way a mark is only a reason to re-render from authoritative
  * state. It changes nothing in cms_admin a page shows, and a page id
  * counts only when it names a main-line page that exists.
  */
 
-import { defineOperation, uuidArray } from "@caelo-cms/query-api";
+import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+
+/** Why a page was marked (`plugin_data_stale_pages.last_source`). */
+export type StaleMarkSource = "operation" | "visitor" | "page-data";
+
+/**
+ * Mark main-line pages of an active plugin stale. Ids that name no
+ * main-line page, and every id of a plugin that is not active, are
+ * ignored.
+ *
+ * @returns how many pages were marked
+ */
+export async function markStalePages(
+  tx: TransactionRunner,
+  pluginId: string,
+  pageIds: readonly string[],
+  source: StaleMarkSource,
+): Promise<number> {
+  const ids = [...new Set(pageIds.map((id) => id.toLowerCase()))];
+  if (ids.length === 0) return 0;
+  const active = (await tx.execute(sql`
+    SELECT 1 AS ok FROM plugins WHERE id = ${pluginId}::uuid AND status = 'active'
+  `)) as unknown as unknown[];
+  if (active.length === 0) return 0;
+  // clock_timestamp(), not now(): the mark must be later than the commit
+  // of the data it announces, which happened before this transaction.
+  const rows = (await tx.execute(sql`
+    INSERT INTO plugin_data_stale_pages (plugin_id, page_id, first_marked_at, last_marked_at,
+                                         last_source)
+    SELECT ${pluginId}::uuid, p.id, clock_timestamp(), clock_timestamp(), ${source}
+    FROM pages p
+    WHERE p.id = ANY(${uuidArray(ids)})
+      AND p.deleted_at IS NULL
+      AND p.chat_branch_id IS NULL
+    ON CONFLICT (plugin_id, page_id) DO UPDATE
+      SET last_marked_at = clock_timestamp(), last_source = EXCLUDED.last_source
+    RETURNING page_id
+  `)) as unknown as unknown[];
+  return rows.length;
+}
 
 export const markPluginDataPagesOp = defineOperation({
   name: "plugin_data.mark_pages",
@@ -46,25 +88,8 @@ export const markPluginDataPagesOp = defineOperation({
     ignored: z.number().int(),
   }),
   handler: async (_ctx, input, tx) => {
-    const ids = [...new Set(input.pageIds.map((id) => id.toLowerCase()))];
-    const active = (await tx.execute(sql`
-      SELECT 1 AS ok FROM plugins WHERE id = ${input.pluginId}::uuid AND status = 'active'
-    `)) as unknown as unknown[];
-    if (active.length === 0) return ok({ marked: 0, ignored: ids.length });
-    // clock_timestamp(), not now(): the mark must be later than the commit
-    // of the data it announces, which happened before this transaction.
-    const rows = (await tx.execute(sql`
-      INSERT INTO plugin_data_stale_pages (plugin_id, page_id, first_marked_at, last_marked_at,
-                                           last_source)
-      SELECT ${input.pluginId}::uuid, p.id, clock_timestamp(), clock_timestamp(), ${input.source}
-      FROM pages p
-      WHERE p.id = ANY(${uuidArray(ids)})
-        AND p.deleted_at IS NULL
-        AND p.chat_branch_id IS NULL
-      ON CONFLICT (plugin_id, page_id) DO UPDATE
-        SET last_marked_at = clock_timestamp(), last_source = EXCLUDED.last_source
-      RETURNING page_id
-    `)) as unknown as unknown[];
-    return ok({ marked: rows.length, ignored: ids.length - rows.length });
+    const ids = new Set(input.pageIds.map((id) => id.toLowerCase()));
+    const marked = await markStalePages(tx, input.pluginId, [...ids], input.source);
+    return ok({ marked, ignored: ids.size - marked });
   },
 });

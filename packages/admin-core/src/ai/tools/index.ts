@@ -101,6 +101,7 @@ import {
 } from "./import-run-actions.js";
 import { addImportPageNotesTool, getImportRunReportTool } from "./import-run-report.js";
 import { importThemeTool } from "./import-theme.js";
+import { insertModuleTemplateTool } from "./insert-module-template.js";
 import { inspectBuiltPageTool } from "./inspect-built-page.js";
 import { inspectDesignDraftTool } from "./inspect-design-draft.js";
 import { inspectExternalPageTool } from "./inspect-external-page.js";
@@ -110,6 +111,7 @@ import { listContentInstancesTool } from "./list-content-instances.js";
 import { listImportPagesTool } from "./list-import-pages.js";
 import { listLayoutsTool } from "./list-layouts.js";
 import { listMissingMediaTool } from "./list-missing-media.js";
+import { listModuleTemplatesTool } from "./list-module-templates.js";
 import { listModulesTool } from "./list-modules.js";
 import { listPageAssetsTool } from "./list-page-assets.js";
 import { listPagesTool } from "./list-pages.js";
@@ -475,6 +477,9 @@ export function createDefaultToolRegistry(): ToolRegistry {
   // module). Tier-1 plugins go live at next deploy; Tier-2 stubs reject
   // with a clear "execution runtime pending" message.
   registry.register(addPluginToPageTool);
+  // Epic #1893 — ready-made modules plugins ship, copied into the library.
+  registry.register(listModuleTemplatesTool);
+  registry.register(insertModuleTemplateTool);
   registry.register(createTemplateTool);
   // Explicit, URL-driven media import: the AI names the exact source-site
   // asset URLs (from inspect_external_page's image inventory) to pull into

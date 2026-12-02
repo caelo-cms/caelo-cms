@@ -10,7 +10,9 @@ types and checks, the DDL emitter, the shared constants, the hook
 registries and the tool input schemas. Package A makes `tables` real: the
 loader provisions them, the collect, publish now, the door and retention
 run, visitor operations and the core blocks work over them, and data
-imports write into them (§2.6–§2.11).
+imports write into them (§2.6–§2.11). Package B's runtime (reading
+declared sources, regions, module templates) is described in
+[plugin-page-data.md](./plugin-page-data.md).
 
 ## 1. Manifest format 2
 
@@ -287,7 +289,10 @@ The `list_sources` capability is still requested. `codeListSources` and
 
 ### 3.1 Regions
 
-Only sources over tables without a draft get regions in the built page.
+Only sources over tables without a draft, and without `when`, get regions
+in the built page, and only for a top-level section in element content
+(how they are made, stored and refreshed:
+[plugin-page-data.md](./plugin-page-data.md) §2 and §3).
 
 ```
 <!--caelo-src:<slug>:<source>:<pageId>:<tplHash>-->…<!--/caelo-src:<slug>:<source>:<pageId>-->
@@ -313,7 +318,9 @@ source the plugin does not declare, and duplicate page types.
 
 `insert_module_template` copies a template into the module library and can
 place it in the same call. The copy belongs to the site; a newer version is
-offered, never forced.
+offered, never forced. A template must also pass the checks
+`modules.create` runs before its plugin runs
+([plugin-page-data.md](./plugin-page-data.md) §4).
 
 ## 5. Mails
 

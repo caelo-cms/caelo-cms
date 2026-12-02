@@ -231,7 +231,7 @@ async function preview(
         args: { pageIds: [pageId] },
       });
       if (!annotated.ok) throw new Error(annotated.error.message);
-      const sources = await resolveListSources([pageId], scope, "directory");
+      const sources = await resolveListSources([pageId], scope, "directory", "skip");
       await resolveContentVariants([{ pageId, placements: [] }], scope);
       await resolveLinkVariants([pageId, ...referenced], scope, { keep: true });
       const contributed = await collectContributions([pageId], {
@@ -434,7 +434,7 @@ describe("#1213 — international-site render hooks at scale", () => {
       expect(contributed.sitemap.get(id)?.alternates?.length).toBe(3);
     }
 
-    const sources = await resolveListSources(ids, MAIN_RENDER, "directory");
+    const sources = await resolveListSources(ids, MAIN_RENDER, "directory", "skip");
     for (const id of ids) {
       expect(
         (sources.get(id)?.language_links ?? []).map(

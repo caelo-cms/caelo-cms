@@ -311,7 +311,8 @@ describe("branch-aware plugin storage", () => {
     const PAGE = "00000000-0000-4000-8000-0000000000aa";
     const listed = async (chatBranchId: string | null) =>
       (
-        (await resolveListSources([PAGE], { chatBranchId }, "directory")).get(PAGE)?.pbs_notes ?? []
+        (await resolveListSources([PAGE], { chatBranchId }, "directory", "skip")).get(PAGE)
+          ?.pbs_notes ?? []
       ).map((i) => pluginValueOf(i.values.label)?.value ?? i.values.label);
     expect(await listed(a.chatBranchId)).toEqual(["a-new", "seed-a"]);
     expect(await listed(MAIN_RENDER.chatBranchId)).toEqual(["seed"]);

@@ -485,7 +485,9 @@ describe("own rows with a render chunk (#1843 wave 3)", () => {
       if (!r.ok) throw new Error(JSON.stringify(r.error));
     }
     renderCalls.length = 0;
-    const { ops } = await counting(() => resolveListSources(pages, MAIN_RENDER, "directory"));
+    const { ops } = await counting(() =>
+      resolveListSources(pages, MAIN_RENDER, "directory", "skip"),
+    );
     const mine = renderCalls.filter((c) => c.slug === A);
     expect(mine).toHaveLength(1);
     expect(mine[0]?.ownRows.pages_seen?.map((r) => r.page_id).sort()).toEqual(

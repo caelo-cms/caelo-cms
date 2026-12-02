@@ -379,8 +379,14 @@ export const startPromoteOp = defineOperation({
     });
     // docs/dev/search-engine-feed.md — the Stage this run ships keeps what
     // its build changes until the run ends, however many Stages finish since.
+    // Epic #1893 — the copy's page-data regions are the Stage's: their
+    // stored templates stay with the Stage's run.
     await tx.execute(sql`
-      UPDATE deploy_runs SET promoted_from_run_id = ${fromRow.id}::uuid WHERE id = ${input.runId}::uuid
+      UPDATE deploy_runs
+         SET promoted_from_run_id = ${fromRow.id}::uuid,
+             source_template_run_id = (SELECT f.source_template_run_id FROM deploy_runs f
+                                        WHERE f.id = ${fromRow.id}::uuid)
+       WHERE id = ${input.runId}::uuid
     `);
     const num = (v: number | string | null): number | null =>
       v === null ? null : typeof v === "string" ? Number.parseInt(v, 10) : v;

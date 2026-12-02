@@ -15,9 +15,12 @@
  * and render only what the model needs.
  */
 
+import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
+import { updateOffered } from "../../ops/content/module-templates.js";
 import type { contentFeedStatusOp } from "../../ops/content_feed_pass.js";
 import type { getEmailConfigOp } from "../../ops/email_config.js";
 import type {
@@ -33,7 +36,8 @@ import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_
 import { describeError, toolError } from "./_describe-error.js";
 import { makeListReadTool } from "./_list-read-tool.js";
 import { makeReadTool } from "./_make-read-tool.js";
-import type { ToolDefinitionWithHandler } from "./dispatch.js";
+import type { ToolContext, ToolDefinitionWithHandler } from "./dispatch.js";
+import { copiesLine, templateCopies, UPDATE_OFFER_STEPS } from "./list-module-templates.js";
 
 type OpValue<O extends { output: z.ZodType }> = z.infer<O["output"]>;
 
@@ -264,6 +268,66 @@ function contentFeedLine(
   }
 }
 
+/**
+ * Epic #1893 — a format-2 plugin's tables in one line: each with its
+ * direction (where its rows come from and when they reach visitors) and
+ * its daily cap of visitor inserts.
+ */
+function tablesLine(tables: object): string {
+  const entries = Object.entries(tables as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const parts = entries.map(([name, raw]) => {
+    const t = (raw ?? {}) as {
+      direction?: Record<string, Record<string, unknown>>;
+      dailyCap?: unknown;
+    };
+    const [kind, args] = Object.entries(t.direction ?? {})[0] ?? ["unknown", {}];
+    const how =
+      kind === "collect" || kind === "both"
+        ? `${kind}: visitors write outside, collected within ${String(args.within)}`
+        : kind === "publish"
+          ? `publish: reaches visitors ${args.when === "release" ? "with Publish live" : "at once"}`
+          : kind === "adminOnly"
+            ? `admin only${args.draft ? ", with a draft" : ""}`
+            : kind;
+    return `${name} (${how}${typeof t.dailyCap === "number" ? `, at most ${t.dailyCap} visitor inserts a day` : ""})`;
+  });
+  return parts.join(", ") || "(none)";
+}
+
+/**
+ * Epic #1893 — one line per module template: its copies, and UPDATE
+ * OFFERED where a copy was made from another version than the running one.
+ * A plugin that does not run shows the names its manifest declares.
+ */
+async function moduleTemplateLines(
+  ctx: ExecutionContext,
+  toolCtx: ToolContext,
+  plugin: { readonly id: string; readonly slug: string },
+  declared: readonly unknown[],
+): Promise<string[]> {
+  const running = runningModuleTemplates(plugin.slug);
+  if (running.length === 0) {
+    return [`module templates (not running): ${names(declared).join(", ")}`];
+  }
+  const copies = await templateCopies(ctx, toolCtx, [plugin.id]);
+  if (!copies.ok) return [`module templates: copies unavailable (${copies.message})`];
+  const lines = running.map(
+    (t) =>
+      `module template ${t.template.name}: ${copiesLine(t, copies.value.get(`${t.pluginId}/${t.template.name}`) ?? [])}`,
+  );
+  const offered = running.some((t) =>
+    (copies.value.get(`${t.pluginId}/${t.template.name}`) ?? []).some((c) => updateOffered(c, t)),
+  );
+  if (offered) {
+    lines.push(
+      `update offered: list_module_templates shows the current template. ${UPDATE_OFFER_STEPS}`,
+    );
+  }
+  return lines;
+}
+
 export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
   name: "get_plugin",
   description:
@@ -298,6 +362,12 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
           : "(none)"
       }${m.config ? "; has settings (get_plugin_config)" : ""}`,
     ];
+    // Epic #1893 — its tables, each with where its rows come from.
+    if (m.tables && typeof m.tables === "object") lines.push(`tables: ${tablesLine(m.tables)}`);
+    // Epic #1893 — its ready-made modules and the library's copies of them.
+    if (Array.isArray(m.moduleTemplates) && m.moduleTemplates.length > 0) {
+      lines.push(...(await moduleTemplateLines(ctx, toolCtx, plugin, m.moduleTemplates)));
+    }
     const h = plugin.health;
     lines.push(
       `health: ${h.state} (servers: ${h.servers.loaded} loaded, ${h.servers.failing} failing)`,

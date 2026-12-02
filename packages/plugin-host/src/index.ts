@@ -366,6 +366,8 @@ export {
   runOperationHooks,
   unregisterOperationHook,
 } from "./operation-hooks.js";
+// Epic #1893 part B — page data (declared list sources).
+export * from "./page-data/index.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,

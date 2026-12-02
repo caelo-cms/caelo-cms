@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import {
+  assertModuleTemplates,
   type CostMeasurement,
   costMeasurement,
   describeCost,
@@ -155,6 +156,9 @@ export function stagePluginInstallationVersionOp(registry: OperationRegistry) {
         });
       try {
         validateInstallationPolicy(manifest);
+        // Epic #1893 — its module templates must pass as modules before
+        // the Owner is asked (the loader checks them again on load).
+        assertModuleTemplates(manifest);
         for (const tool of manifest.tools ?? []) z.fromJSONSchema(tool.inputJsonSchema);
         assertCallableAllowlist(registry, manifest);
       } catch (error) {

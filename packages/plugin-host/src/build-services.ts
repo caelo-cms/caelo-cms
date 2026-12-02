@@ -79,6 +79,8 @@ import {
   resolveListSources,
 } from "./list-source-resolution.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
+import type { DeclaredSourceUse } from "./page-data/declarations.js";
+import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import { recordPluginError } from "./runtime-health.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
@@ -116,6 +118,12 @@ export interface BuildPluginServices {
   dormantListSourceNames(): Promise<Record<string, string>>;
   /** Every declared list-source name, running or not. */
   declaredListSourceNames(): Promise<string[]>;
+  /**
+   * Epic #1893 — every running plugin's declared list sources with their
+   * configuration answers: the build reads them from the plugin's tables
+   * in its own transaction (`page-data-pass.ts`), no plugin code runs.
+   */
+  declaredPageSources(): Promise<DeclaredSourceUse[]>;
   hasListResolveContributors(): Promise<boolean>;
   /**
    * The list-resolve point's overlays for these variants (epic #1107),
@@ -229,9 +237,12 @@ function localServices(base: RenderScope): BuildPluginServices {
         pageIds,
         { ...base, siteBaseUrl: urlContext.siteBaseUrl },
         urlContext.pageUrlStyle,
+        // The build reads declared sources itself (page-batch.ts).
+        "skip",
       ),
     dormantListSourceNames: async () => dormantListSourceNames(),
     declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
+    declaredPageSources: () => pageDataUses(base),
     hasListResolveContributors: async () => hasListResolveContributors(),
     // The build's pass (#1307), as its marker and never as a `renderId`: a
     // render with one has the preview's time budget. Build-scoped services
@@ -374,6 +385,7 @@ export const BUILD_PLUGIN_METHODS = [
   "resolveListSources",
   "dormantListSourceNames",
   "declaredListSourceNames",
+  "declaredPageSources",
   "hasListResolveContributors",
   "resolveListOverlays",
   "reportListOverlayIssues",

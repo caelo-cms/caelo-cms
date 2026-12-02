@@ -374,7 +374,7 @@ describe("#451 — consent-manager", () => {
   });
 
   it("offers the categories to a module as a list source, not as markup", async () => {
-    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory");
+    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
     const items = plainEntries(sources.get(pageId)?.consent_categories);
     expect(items).toBeDefined();
     // The category key is the stable entry id. Only real choices (#1129):
