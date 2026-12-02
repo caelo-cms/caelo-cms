@@ -42,6 +42,7 @@ import {
   storedMediaReference,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
+import { type MockBucket, makeBucket, makeFile } from "../../__tests__/fixtures/fake-gcs-bucket.js";
 import type { GcpUrlMap } from "../gcp-url-map-redirects.js";
 import { CACHE_POLICY_VERSION } from "../static-publisher-gcs.js";
 
@@ -51,111 +52,6 @@ const SITE_HEADERS_FILE = JSON.stringify(
 );
 
 const realGcsStorageExports = { ...realGcsStorage };
-
-interface MockFile {
-  name: string;
-  body?: Buffer;
-  metadata?: Record<string, unknown>;
-  exists: () => Promise<[boolean]>;
-  download: () => Promise<[Buffer]>;
-  getMetadata: () => Promise<[Record<string, unknown>]>;
-  save: ReturnType<typeof mock>;
-  copy: ReturnType<typeof mock>;
-  delete: ReturnType<typeof mock>;
-}
-
-interface MockBucket {
-  name: string;
-  files: Map<string, MockFile>;
-  file: (key: string) => MockFile;
-  upload: ReturnType<typeof mock>;
-  getFiles: (opts?: { prefix?: string }) => Promise<[MockFile[]]>;
-}
-
-function makeFile(bucket: MockBucket, key: string): MockFile {
-  const f: MockFile = {
-    name: key,
-    exists: () => Promise.resolve([bucket.files.has(key)]),
-    download: () => {
-      const cached = bucket.files.get(key);
-      if (!cached?.body) throw new Error(`no body for ${key}`);
-      return Promise.resolve([cached.body]);
-    },
-    getMetadata: () => Promise.resolve([bucket.files.get(key)?.metadata ?? {}]),
-    save: mock(
-      async (
-        body: Buffer | string,
-        opts?: { contentType?: string; metadata?: { cacheControl?: string } },
-      ) => {
-        bucket.files.set(key, {
-          ...f,
-          body: typeof body === "string" ? Buffer.from(body) : body,
-          metadata: { contentType: opts?.contentType, ...opts?.metadata },
-        });
-      },
-    ),
-    copy: mock(
-      async (
-        dest: MockFile,
-        opts?: { contentType?: string; metadata?: { cacheControl?: string } },
-      ) => {
-        const src = bucket.files.get(key);
-        if (!src?.body) throw new Error(`no source body for copy from ${key}`);
-        // Find which bucket dest belongs to via the captured closure.
-        // For simplicity here both buckets share the registry below;
-        // dest.name is the key in dest's bucket.
-        // The test fixture wires this correctly.
-        destBucketRegistry.get(dest)?.files.set(dest.name, {
-          ...dest,
-          body: src.body,
-          metadata: { contentType: opts?.contentType, ...opts?.metadata },
-        });
-      },
-    ),
-    delete: mock(async () => {
-      bucket.files.delete(key);
-    }),
-  };
-  return f;
-}
-
-const destBucketRegistry = new WeakMap<MockFile, MockBucket>();
-
-function makeBucket(name: string): MockBucket {
-  const bucket: MockBucket = {
-    name,
-    files: new Map(),
-    file: (key: string) => {
-      const cached = bucket.files.get(key);
-      if (cached) return cached;
-      const f = makeFile(bucket, key);
-      destBucketRegistry.set(f, bucket);
-      return f;
-    },
-    upload: mock(
-      async (
-        absolutePath: string,
-        opts: { destination: string; contentType?: string; metadata?: { cacheControl?: string } },
-      ) => {
-        const body = await Bun.file(absolutePath).bytes();
-        bucket.files.set(opts.destination, {
-          ...makeFile(bucket, opts.destination),
-          body: Buffer.from(body),
-          metadata: { contentType: opts.contentType, ...opts.metadata },
-        });
-      },
-    ),
-    getFiles: async (opts?: { prefix?: string }) => {
-      const prefix = opts?.prefix ?? "";
-      const result: MockFile[] = [];
-      for (const [key, f] of bucket.files.entries()) {
-        if (key.startsWith(prefix)) result.push(f);
-      }
-      return [result];
-    },
-  };
-  return bucket;
-}
 
 let staticBucket: MockBucket;
 let stagingBucket: MockBucket;
@@ -1321,13 +1217,13 @@ describe("gcsStaticPublisher — a build streamed into the staging prefix (#1271
 
   it("saves the bytes it was given, not a copy of them", async () => {
     // A copy held every streamed file twice while it was taken, and a few
-    // build files grow with the site (render deps: 2.7 MB at 10k pages).
+    // build files grow with the site (the routing manifest, the sitemap).
     const gcs = await publisher();
     const upload = await gcs.openBuildUpload!({ runId: "run-bytes", target: TARGET });
     // Larger than any buffer pool, so a copy would land in memory of its own.
-    const bytes = Buffer.alloc(256 * 1024, '{"pageId":"p","deps":["caelo:list/l"]},');
-    await upload.put({ relPath: "render-deps.json", body: bytes });
-    const saved = stagingBucket.files.get("run-bytes/render-deps.json")?.body;
+    const bytes = Buffer.alloc(256 * 1024, '{"pageId":"p","outputPath":"p/index.html"},');
+    await upload.put({ relPath: "routing-manifest.json", body: bytes });
+    const saved = stagingBucket.files.get("run-bytes/routing-manifest.json")?.body;
     // The same memory (a copy would be equal bytes elsewhere).
     expect(saved?.buffer === bytes.buffer).toBe(true);
     expect(saved?.byteOffset).toBe(bytes.byteOffset);

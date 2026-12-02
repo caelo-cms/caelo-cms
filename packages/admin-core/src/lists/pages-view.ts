@@ -94,6 +94,20 @@ export async function loadPageRows(
   const visible = opts.ids
     ? sql`${branchVisible} AND p.id = ANY(${uuidArray(opts.ids)})`
     : branchVisible;
+  // A page's terms. Named pages look theirs up; the whole site reads the
+  // terms once and joins them (#1853): as a subquery per page row the
+  // read scanned `page_terms` once per page of the site (it is a small
+  // table, so Postgres scans it) — 4.5 million scans on searchVIU in five
+  // weeks, 360 per read of the site.
+  const termList = sql`array_agg('caelo:term/' || pt.list_id::text || '/' || pt.item_id::text
+                              ORDER BY pt.created_at, pt.list_id, pt.item_id)`;
+  const termsJoin = opts.ids
+    ? sql`LEFT JOIN LATERAL (
+            SELECT ${termList} AS terms FROM page_terms pt WHERE pt.page_id = p.id
+          ) t ON true`
+    : sql`LEFT JOIN (
+            SELECT pt.page_id, ${termList} AS terms FROM page_terms pt GROUP BY pt.page_id
+          ) t ON t.page_id = p.id`;
   const rows = (await tx.execute(sql`
     SELECT p.id::text AS id, p.slug, p.title, p.short_title, p.current_path,
            p.parent_page_id::text AS parent_page_id, p.template_id::text AS template_id,
@@ -101,12 +115,9 @@ export async function loadPageRows(
            p.properties, p.version,
            p.first_published_at, p.updated_at, p.deleted_at,
            p.chat_branch_id::text AS chat_branch_id,
-           COALESCE((
-             SELECT array_agg('caelo:term/' || pt.list_id::text || '/' || pt.item_id::text
-                              ORDER BY pt.created_at, pt.list_id, pt.item_id)
-             FROM page_terms pt WHERE pt.page_id = p.id
-           ), '{}') AS terms
+           COALESCE(t.terms, '{}') AS terms
     FROM pages p
+    ${termsJoin}
     WHERE ${visible}
     ORDER BY p.current_path, p.id
   `)) as unknown as PageRow[];

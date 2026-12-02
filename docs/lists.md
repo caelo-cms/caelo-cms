@@ -287,10 +287,8 @@ preview lists and Publish live refuses. With the `link-resolve` partition,
 a named page shows in the rendering page's language: its version in that
 variant (same group) when there is one, else the page itself, whose link
 then fails as `link-variant-missing` like every link to an untranslated
-page. The named pages are render dependencies of the page (`pages` in
-`render-deps.json`): editing an author's title or role rebuilds every
-article that shows it. An overlay cannot replace a `page` value (it is
-structure, like `module` and `term`).
+page. An overlay cannot replace a `page` value (it is structure, like
+`module` and `term`).
 
 ## 6. Sources
 
@@ -468,9 +466,7 @@ sequence is "page not found".
 SEO pass: a follow-up page's canonical (and `og:url`, JSON-LD `url`) is
 the overview's own public URL — never its canonical override — plus
 `/page/<n>/`; indexable follow-ups follow page 1 in `sitemap.xml`.
-Render dependencies: the overview's entry in `render-deps.json` is the
-union of all its pages' reads (`mergeListRenderDeps`), so a new page of
-the type rebuilds the whole sequence. The `link-resolve` variant
+The `link-resolve` variant
 partition applies as everywhere: a query only matches pages of the
 overview's variant, and the follow-up pages are the overview's, in its
 variant. The quality audit fetches the published pages; the links
@@ -480,8 +476,8 @@ any other same-site URL.
 ### Breadcrumbs (#1142)
 
 The `breadcrumbs` source reads the page tree at render time, so a move or
-a renamed short title reaches every trail on the next render, and the
-page-tree render dependency rebuilds every page that shows one. The home
+a renamed short title reaches every trail on the next build (every build
+renders every page). The home
 page is not a parent in the tree, yet every trail starts there: the
 source prepends `site_defaults.home_page_id` unless the chain already
 holds it. A variant page's trail starts at the home page's version in
@@ -500,10 +496,8 @@ overview page's own trail plus the page: Home → Topics → SEO → Article,
 for an article filed under `/blog/`. A page the page tree already puts
 below the overview page keeps its tree trail; an overview page the build
 does not ship, one in another language than the page (the home crumb's
-rule), or a term without one leaves the tree trail as it is. The
-vocabulary list is a render dependency, so setting a term's overview page
-rebuilds the pages that show such a trail; the JSON-LD follows the visible
-trail as always.
+rule), or a term without one leaves the tree trail as it is. The JSON-LD
+follows the visible trail as always.
 
 Like every generated page entry (queries, `children`, `siblings`,
 `term_pages`), a crumb names only a page that is in the build being
@@ -725,8 +719,6 @@ site's other page types (maintainer decision 2026-11-24,
 
 The lookup reads only the loaded page types (every page type of the site
 is in the render data, in the preview and in a build), never a page.
-Changing a page type rebuilds the whole site, so no render dependency
-tracks it.
 
 **A `{{page.*}}` key or path the page cannot answer (#1717,
 `lists/page-paths.ts`).** The page object has a fixed set of keys (`id`,
@@ -970,33 +962,11 @@ tools (`translate_chrome`, `apply_translations` with `kind: "addresses"`,
 - Preview composer and static generator build the context identically;
   the preview loads the draft overlay of lists, list types, pages,
   properties and terms.
-- Render dependencies: the per-page context records `lists` (ids),
-  `listTypes` (slugs), `queries` (normalised filters) and `pageTree`,
-  lazily — only what the render reached. The generator writes
-  `render-deps.json` (`lists/render-deps.ts`) into the build directory
-  and next to the target's builds (`<outDir>/render-deps.json`, merged
-  across incremental builds):
-
-  ```json
-  {
-    "version": 4,
-    "pages": { "<pageId>": { "lists": [], "listTypes": [], "queries": [{ "pageType": "article", "terms": [], "parent": null, "refersTo": { "property": "authors", "pages": ["<pageId>"] } }], "pageTree": false, "pages": [] } },
-    "index": { "<pageId>": { "pageType": "article", "terms": [], "parent": null, "refs": { "authors": ["<author id>"] }, "title": "…", "shortTitle": "…", "inBuild": true } }
-  }
-  ```
-
-  An incremental build (`deploy.trigger` with `changedPageIds`,
-  `changedListIds`, `changedListTypeIds`) adds every page whose deps intersect the
-  change: a changed list or type, a page whose filter attributes before
-  (the file's `index`) or after match a recorded query — `refs`, the pages
-  each `page` property names, included, so an article that starts or stops
-  naming an author rebuilds the author's page (#1754) — every page whose
-  render showed a changed page as an entry (`pages`: the named authors, the
-  crumbs, the children), and every page-tree reader when a changed page's
-  title, parent or build membership changed. Without a deps file, or with
-  one of an older `version`, the build renders every page.
-  A list-domain write whose audit row names no entity, and every page
-  type write, rebuild every page.
+- Builds: every build renders every published page (#1812); nobody
+  tells it which lists or pages changed. A build of some pages would take
+  every other page offline, because each publisher makes the served site
+  equal to the build. Building only the pages a change reaches is planned
+  from Caelo's own record of what each page's render read (epic #1872).
 - Limits: depth ≤ 8, ≤ 500 entries per list, ≤ 50 per query (per page
   of a paginated list, §6 "Pagination"), embedded
   module recursion limited by the nested renderer's existing depth guard.

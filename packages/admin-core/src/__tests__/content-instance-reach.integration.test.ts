@@ -16,8 +16,6 @@
  *   - An embedded instance that leaves a field unset renders its module's
  *     default there (a local list also when it stores null), so the
  *     default's child reaches the embedding pages.
- *   - `snapshots.publish_impact_pages` and `chat.branch_edited_entities`
- *     carry content-instance edits to the pages they render on.
  *
  * Integration tier against a throwaway Postgres (never the dev DB).
  */
@@ -263,15 +261,6 @@ describe("#627 — nested-only instances reach the pages their parents render on
     expect(written.renderedPageCount).toBe(2);
     // Staleness workers see the edit on both pages, not on none.
     expect(await stalenessPagesFor(SYS, grandchild)).toEqual([pageA, pageB].sort());
-
-    // A Publish live re-bakes the ancestor pages of a nested-only edit.
-    const impact = await op<{ pageIds: string[]; fullSite: boolean }>(
-      SYS,
-      "snapshots.publish_impact_pages",
-      { contentInstanceIds: [grandchild] },
-    );
-    expect(impact.fullSite).toBe(false);
-    expect(impact.pageIds.sort()).toEqual([pageA, pageB].sort());
   });
 
   it("deleting a nested-only child is refused with its parent and pages named", async () => {
@@ -320,7 +309,8 @@ describe("#627 — nested-only instances reach the pages their parents render on
     // module-list defaults, so it is written to the row directly.
     await setFieldDefault(chrome, "items", [ref(child)]);
     await op(SYS, "layout_modules.set", { layoutId, blockName: "header", moduleIds: [chrome] });
-    const { pageId } = await op<{ pageId: string }>(SYS, "pages.create", {
+    // A page on the layout, so the chrome renders somewhere.
+    await op(SYS, "pages.create", {
       slug: `cireach-chrome-page-${TS}`,
       shortTitle: "chrome",
       title: "chrome",
@@ -340,12 +330,6 @@ describe("#627 — nested-only instances reach the pages their parents render on
     if (!refused.ok) {
       expect((refused.error as { message: string }).message).toContain("update_modules_many");
     }
-
-    // The layout's pages are what a Publish live of this edit re-bakes.
-    const impact = await op<{ pageIds: string[] }>(SYS, "snapshots.publish_impact_pages", {
-      contentInstanceIds: [child],
-    });
-    expect(impact.pageIds).toContain(pageId);
   });
 
   it("chrome a chat adds on its branch gives the child site-wide reach there, not on main", async () => {
@@ -510,34 +494,6 @@ describe("#627 — nested-only instances reach the pages their parents render on
     // null falls back to the default (resolveListField); [] overrides it.
     const got = await op<Got>(SYS, "content_instances.get", { id: shown });
     expect(got.renderedOn.map((p) => p.pageId)).toEqual([nullPage]);
-  });
-
-  it("chat.branch_edited_entities lists the content instances a chat edited", async () => {
-    const child = await instance(cardId, "Chat child", { title: "Before" });
-    const parent = await instance(listModuleId, "Chat parent", { items: [ref(child)] });
-    const pageId = await pageShowing("chat", parent);
-    const session = await op<{ chatSessionId: string; chatBranchId: string }>(
-      SYS,
-      "chat.create_session",
-      { title: `cireach-chat-${TS}` },
-    );
-    const chat: ExecutionContext = {
-      actorId: HUMAN,
-      actorKind: "ai",
-      requestId: "cireach-chat",
-      chatBranchId: session.chatBranchId,
-      chatTaskId: session.chatSessionId,
-    };
-    await op(chat, "content_instances.set_values", { id: child, values: { title: "After" } });
-
-    const edited = await op<{ contentInstanceIds: string[] }>(SYS, "chat.branch_edited_entities", {
-      chatSessionId: session.chatSessionId,
-    });
-    expect(edited.contentInstanceIds).toEqual([child]);
-    const impact = await op<{ pageIds: string[] }>(SYS, "snapshots.publish_impact_pages", {
-      contentInstanceIds: edited.contentInstanceIds,
-    });
-    expect(impact.pageIds).toEqual([pageId]);
   });
 });
 

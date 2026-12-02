@@ -11,7 +11,8 @@
  *      hand-off (`testPlugins`), write the form module the way the
  *      forms-setup skill teaches, register its fields with `save_forms`,
  *      put it on one published page and run the real static generator —
- *      the plugin's runtime is linked exactly as on a live build. Release
+ *      the plugin's runtime is linked exactly as on a live build. The build
+ *      renders every page of the site (#1812); see consent-site.ts. Release
  *      the main line as a Stage plus Publish live does, so the gateway
  *      knows the form's fields.
  *   2. Gateway side (public_role only, no cms_admin login, #635): the
@@ -250,7 +251,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     modules: [{ blockName: "content", moduleId }],
   });
   if (!page.ok) throw new Error(`page: ${JSON.stringify(page.error)}`);
-  const pageId = (page.value as { pageId: string }).pageId;
 
   // The build on a pool of its own, as in production (consent-site.ts).
   const buildAdapter = new DatabaseAdapter({
@@ -275,12 +275,15 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
           },
           runId: `${PFX}-run`,
           repoRoot: root,
-          changedPageIds: [pageId],
           syncCurrent: false,
         }),
       { holder: "static-generator.build" },
     )
     .finally(() => buildAdapter.close());
+  // What the whole-site build cost, for the Playwright job's log (#1812).
+  console.error(
+    `[forms-site] built ${built.pageCount} page(s), ${built.fileCount} file(s) in ${built.durationMs} ms`,
+  );
   // A Stage plus Publish live: the plugin registry and the form's fields
   // reach the gateway. `as-loaded`, as a Stage freezes.
   await releaseProjectionForTests(adminAdapter, STAGING_ADAPTER, undefined, "as-loaded");

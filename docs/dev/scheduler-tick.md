@@ -12,12 +12,14 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 | Core tasks and their cadences | `coreScheduledTasks` (`packages/admin-core/src/scheduler/core-tasks.ts`) |
 | Plugin workers | `pluginWorkerTasks` (`packages/admin-core/src/scheduler/plugin-workers.ts`), over the registry in `packages/plugin-host/src/scheduler.ts` |
 | Plugin change consumers | `pluginChangeConsumersTask` (same file): `core:plugin-change-consumers`, every tick |
-| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.claim` / `scheduled_tasks.finish` |
+| Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.due` / `scheduled_tasks.claim` / `scheduled_tasks.finish` |
 | Interval | install knob `schedulerIntervalMinutes`, 1–15, default 5 |
 
 ## How a tick runs
 
-For each task, in order:
+First `scheduled_tasks.due` says, in one statement for the whole list (one more per 2,000 tasks: no manifest limit bounds the plugin workers), which tasks can be due within the next 15 seconds; the others are skipped without a transaction each (#1853). The answer only filters: it leaves out a task that cannot be claimed for 15 seconds (due later, or leased longer), the tick asks again whenever 15 seconds have passed, and the claim below still decides what runs. So a task that turns due while a slow task ahead of it runs is claimed in the same tick. A key the due-table's rule refuses (a control or invisible character, or a `/`, in a plugin worker's name) is never asked for, never written and stops nothing: every tick reports it as a failed run, in its answer and its log. The tick checks each key with the code's rule (`SCHEDULED_TASK_KEY`) before the read, because the claim and the finish judge by that rule, while the table's `[:cntrl:]` depends on the database's locale and lets a zero-width space through under glibc; the read's own check by the table's rule stays as the backstop.
+
+Then for each listed task, in order:
 
 1. `scheduled_tasks.claim` leases it. The claim succeeds only when the task is due and no other tick holds it, so concurrent ticks on several admin instances run it once. A task the table has never seen is due at once.
 2. The tick runs the task. It stops waiting after the task's lease. Such a run keeps its lease until the lease expires, so no other tick starts it twice.
@@ -25,7 +27,7 @@ For each task, in order:
 
 The tick stops claiming once its budget (4 minutes) is spent. Tasks it did not reach stay unclaimed and run on the next tick. Every-tick tasks come first, because they are cheap.
 
-A task that throws is recorded as `failed` on its row and runs again at its next due time. It never stops the tick, and the scheduler gets a 200. A failing due-table op (the database) fails the tick, and the scheduler's next call retries.
+A task that throws is recorded as `failed` on its row and runs again at its next due time. It never stops the tick, and the scheduler gets a 200. Neither does one task's bookkeeping: a claim that fails for one task reports that task as failed (it did not run, nothing is leased, it is due again next tick), and a finish that fails (another tick took the lease over, or the database refused) reports it as failed with "its outcome was not recorded"; the tick goes on with the next task. A failing due-read (the database) fails the tick, and the scheduler's next call retries.
 
 ## Every request starts the same way (#1361)
 

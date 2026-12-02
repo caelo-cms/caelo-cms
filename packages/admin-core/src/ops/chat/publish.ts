@@ -239,7 +239,7 @@ export async function mergeBranchSnapshotsToMain(
       // every plugin row the branch holds — the post-merge path refresh
       // and the reference gate both rely on it. Same rule as the draft
       // Stage (draft-ops.ts).
-      pluginCompletenessFilter: staging ? sql` AND ${pendingSnapshotSql()}` : filter,
+      pluginCompleteness: staging ? "pending" : filter,
       graduateLayouts: input.entities === undefined,
     },
     input.entities,
@@ -265,11 +265,13 @@ export interface MergeWindow {
   /** Extra predicate on `ss` (leading " AND"), e.g. pending or a header set. */
   readonly filter: SQL;
   /**
-   * The window the "plugin rows go live together" check compares against
-   * (leading " AND"). For a draft selection: every pending draft snapshot —
-   * the selection closes over plugin rows, so it must contain them all.
+   * The window the "plugin rows go live together" check compares against:
+   * `"pending"` for every pending snapshot of the branch (a Stage; for a
+   * draft selection too — the selection closes over plugin rows, so it
+   * must contain them all), or an extra predicate on `ss` (leading " AND")
+   * for a whole-branch publish.
    */
-  readonly pluginCompletenessFilter: SQL;
+  readonly pluginCompleteness: "pending" | SQL;
   /** Clear chat_branch_id on layouts the branch created (whole-branch merges only). */
   readonly graduateLayouts: boolean;
 }
@@ -558,17 +560,33 @@ export async function mergeWindowToMain(
   // only the post-merge state when every plugin row of the branch goes
   // live together.
   if (pluginRowRows.length > 0) {
-    const pendingRows = (await tx.execute(sql`
-      SELECT count(DISTINCT prs.row_id)::int AS n
-      FROM plugin_row_snapshots prs
-      JOIN site_snapshots ss ON ss.id = prs.site_snapshot_id
-      WHERE ss.chat_branch_id = ${window.branchId}::uuid${window.pluginCompletenessFilter}
-        AND prs.row_id::text NOT IN (
+    const notPublished = sql`NOT IN (
           SELECT entity_id::text FROM chat_branch_publish_marks
           WHERE chat_branch_id = ${window.branchId}::uuid
             AND entity_kind = 'pluginRow' AND stage_state = 'published'
-        )
-    `)) as unknown as { n: number }[];
+        )`;
+    // The branch's pending plugin rows are what the draft head holds of
+    // them (one row per pending row and owner, #1268), so a Stage counts
+    // them there. Joining the row states to the pending headers instead
+    // was planned for the 12,000 pending headers the planner expects on
+    // a shared draft that has 52: a hash join over every plugin row state
+    // ever written, once per Stage (#1853).
+    const pendingRows = (await tx.execute(
+      window.pluginCompleteness === "pending"
+        ? sql`
+      SELECT count(DISTINCT d.entity_id)::int AS n
+      FROM draft_pending_entities d
+      WHERE d.chat_branch_id = ${window.branchId}::uuid AND d.entity_kind = 'pluginRow'
+        AND d.entity_id::text ${notPublished}
+    `
+        : sql`
+      SELECT count(DISTINCT prs.row_id)::int AS n
+      FROM plugin_row_snapshots prs
+      JOIN site_snapshots ss ON ss.id = prs.site_snapshot_id
+      WHERE ss.chat_branch_id = ${window.branchId}::uuid${window.pluginCompleteness}
+        AND prs.row_id::text ${notPublished}
+    `,
+    )) as unknown as { n: number }[];
     if ((pendingRows[0]?.n ?? 0) !== pluginRowRows.length) {
       return {
         ok: false,
@@ -1382,7 +1400,7 @@ export const mergeChatToMainOp = defineOperation({
         mergedAt,
       );
       // v0.10.8 — stamp `last_staged_at` so chat.branch_change_count /
-      // branch_edited_entities / list_pending_changes can filter out
+      // list_pending_changes can filter out
       // already-merged snapshots. Without this, the toolbar's pending-
       // changes pill stays at the chat's lifetime total after Stage
       // instead of resetting to 0.
