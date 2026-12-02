@@ -61,6 +61,8 @@ export const sandboxMethod = z.enum([
   "adminQuery.insertMany",
   "adminQuery.upsertMany",
   "adminQuery.deleteMany",
+  // Epic #1893 — drain a collect or both table's outside twin now.
+  "adminQuery.collectNow",
   // #1843 — the plugin asks for its own content-feed full pass.
   "feed.requestFullPass",
   // #1729 — core operations through the cms_admin broker (§7.1).

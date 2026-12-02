@@ -553,6 +553,10 @@ async function brokerBulkStorage(
       const [t, ids] = z.tuple([table, z.array(id).max(1000)]).parse(args);
       return adminQuery.deleteMany(t, ids);
     }
+    case "adminQuery.collectNow": {
+      const [t] = z.tuple([table]).parse(args);
+      return adminQuery.collectNow(t);
+    }
     default:
       return NOT_BULK;
   }

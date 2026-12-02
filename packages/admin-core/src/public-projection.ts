@@ -48,7 +48,7 @@ import {
   releaseMainLineForTests,
   type VisitorProjectionDeclarations,
 } from "@caelo-cms/migrations/public-projection";
-import { loadedPlugins } from "@caelo-cms/plugin-host";
+import { loadedPlugins, visitorProjectionOf } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import {
   ADMIN_PUBLIC_STAGING_POOL_MAX,
@@ -87,7 +87,8 @@ export function stagingPublicAdapter(
 }
 
 /**
- * The visitorProjection declaration of every plugin this host loaded —
+ * The visitorProjection declaration of every plugin this host loaded (a
+ * format-2 plugin's `publish release` tables and their columns) —
  * `null` for one that declares none. A plugin not loaded here has no entry,
  * so this instance cannot freeze a release state (#1329,
  * `freezeRelease`).
@@ -95,7 +96,8 @@ export function stagingPublicAdapter(
 export function loadedVisitorProjections(): VisitorProjectionDeclarations {
   const out = new Map<string, Readonly<Record<string, ReadonlyArray<string>>> | null>();
   for (const p of loadedPlugins.all()) {
-    const projection = p.definition.visitorProjection;
+    // Epic #1893 — a format-2 plugin's `publish release` tables.
+    const projection = visitorProjectionOf(p.definition);
     out.set(p.slug, projection && Object.keys(projection).length > 0 ? projection : null);
   }
   return out;

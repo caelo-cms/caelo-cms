@@ -511,6 +511,8 @@ export {
   hasStructuredDataContributors,
   type StructuredDataInput,
 } from "./structured-data.js";
+// Epic #1893 — a format-2 plugin's tables: provisioning, collect, publish now, retention.
+export * from "./tables/index.js";
 export { recordExternalToolApproval } from "./tool-approval-binding.js";
 export {
   pluginToolsRegistry,

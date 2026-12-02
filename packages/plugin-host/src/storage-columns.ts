@@ -44,10 +44,26 @@ export function valueSql(
 ) {
   // A jsonb object/array must travel as ONE parameter: bound straight
   // into the template drizzle expands an array into a SQL tuple.
-  return columns[column] === "jsonb" && value !== null && typeof value === "object"
-    ? sql`${sql.param(value)}`
-    : sql`${value}`;
+  const type = columns[column];
+  if (type === "jsonb" && value !== null && typeof value === "object") {
+    return sql`${sql.param(value)}`;
+  }
+  // Epic #1893 — a list column (`list:<element>`) binds its array as one
+  // JSON parameter, unpacked into the column's array type.
+  const element = type ? LIST_ELEMENT_TYPES[type] : undefined;
+  if (element && Array.isArray(value)) {
+    return sql`ARRAY(SELECT jsonb_array_elements_text((${JSON.stringify(value)}::text)::jsonb))::${sql.raw(element)}[]`;
+  }
+  return sql`${value}`;
 }
+
+/** The SQL element type of each list column type (plugin-host tables/definition.ts). */
+const LIST_ELEMENT_TYPES: Readonly<Record<string, string>> = {
+  "list:string": "text",
+  "list:email": "text",
+  "list:int": "integer",
+  "list:uuid": "uuid",
+};
 
 /**
  * #644 — an `undefined` value is refused, never bound. Drizzle renders an
@@ -88,7 +104,13 @@ export function keyValueOf(
   }
   if (spec === "int") return Number.isInteger(v) ? (v as number) : refuse("an integer");
   if (spec === "bool") return typeof v === "boolean" ? v : refuse("true or false");
-  if (spec === "string" || spec === "text" || spec.startsWith("enum:")) {
+  if (
+    spec === "string" ||
+    spec === "text" ||
+    spec === "email" ||
+    spec === "hash" ||
+    spec.startsWith("enum:")
+  ) {
     return typeof v === "string" ? v : refuse("a string");
   }
   return { problem: `${op}: the ${spec} column "${column}" cannot be part of a key` };

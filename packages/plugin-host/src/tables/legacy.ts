@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1893 — the loader's one-time legacy step for a plugin that moves
+ * to manifest format 2 (docs/plugin-tables.md, "Legacy data"). It runs on
+ * every load and does nothing once the data has moved:
+ *
+ * 1. **Before the admin DDL** (`prepareAdminTwins`): an admin table that
+ *    already exists and now needs `environment` gets it, filled `live`
+ *    (the emitter adds it without a default, which a table with rows
+ *    refuses); a table that loses its draft has its branch-created rows
+ *    moved to the main line, so the never-branched rule can hold.
+ * 2. **Old inbox and visitor-state tables** stay where they are: the
+ *    outside DDL alters them in place, their rows are pending, and the
+ *    collect takes them normally (with `environment` from the database).
+ * 3. **After the DDL** (`moveLegacyRows`): an old public table whose
+ *    format-2 table has no outside twin (a `private` or `published` table
+ *    that now lives in the admin) is copied into the admin twin once,
+ *    every row validated as untrusted, then dropped from both public
+ *    databases (the staging copy is test data and is not copied).
+ * 4. Rows core kept for the plugin (`plugin_legacy_rows`, filled by the
+ *    contract migration from `comment_archive`) are inserted into the
+ *    admin twin by their id and deleted there.
+ *
+ * Every insert is by id with `ON CONFLICT DO NOTHING`, so a step a crash
+ * interrupted is finished by the next load without duplicates.
+ */
+
+import {
+  type PluginTableDecl,
+  type PluginTables,
+  tableHasDraft,
+  tableHasEnvironment,
+  tableHasOutsideTwin,
+} from "@caelo-cms/plugin-sdk";
+import {
+  type DatabaseAdapter,
+  defineOperation,
+  execute,
+  type OperationDefinition,
+  type OperationRegistry,
+  textArray,
+  uuidArray,
+} from "@caelo-cms/query-api";
+import { ok } from "@caelo-cms/shared";
+import { sql } from "drizzle-orm";
+import { z } from "zod";
+import { pluginTablesSchema, tablesContext } from "./collect.js";
+import { storageColumnType, tableValueProblem } from "./definition.js";
+import {
+  col,
+  columnTypes,
+  fqTable,
+  pluginSchemaIdent,
+  recordsetColumns,
+  tableIdent,
+} from "./sql.js";
+
+const SYSTEM_ONLY = ["system"] as const;
+/** Rows one copy step moves. */
+const LEGACY_BATCH_ROWS = 1000;
+
+const prepareOp = defineOperation({
+  name: "plugin_tables.legacy_prepare",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_admin",
+  input: z
+    .object({
+      schema: pluginSchemaIdent,
+      tables: z
+        .array(
+          z.object({ table: tableIdent, environment: z.boolean(), noDraft: z.boolean() }).strict(),
+        )
+        .max(32),
+    })
+    .strict(),
+  output: z.object({ environmentAdded: z.array(z.string()), unbranched: z.number().int() }),
+  handler: async (_ctx, input, tx) => {
+    const environmentAdded: string[] = [];
+    let unbranched = 0;
+    for (const t of input.tables) {
+      const found = (await tx.execute(sql`
+        SELECT
+          to_regclass(${`"${input.schema}"."${t.table}"`}) IS NOT NULL AS exists,
+          EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = ${input.schema} AND table_name = ${t.table}
+                     AND column_name = 'environment') AS has_environment,
+          EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = ${input.schema} AND table_name = ${t.table}
+                     AND column_name = 'caelo_chat_branch_id') AS has_branch
+      `)) as unknown as { exists: boolean; has_environment: boolean; has_branch: boolean }[];
+      const state = found[0];
+      if (!state?.exists) continue;
+      const fq = fqTable(input.schema, t.table);
+      if (t.environment && !state.has_environment) {
+        // Rows from before format 2 were all the live site's.
+        await tx.execute(sql`
+          ALTER TABLE ${fq} ADD COLUMN "environment" text NOT NULL DEFAULT 'live'
+            CHECK ("environment" IN ('live', 'staging'))
+        `);
+        await tx.execute(sql`ALTER TABLE ${fq} ALTER COLUMN "environment" DROP DEFAULT`);
+        environmentAdded.push(t.table);
+      }
+      if (t.noDraft && state.has_branch) {
+        const moved = (await tx.execute(sql`
+          UPDATE ${fq} SET "caelo_chat_branch_id" = NULL WHERE "caelo_chat_branch_id" IS NOT NULL RETURNING id
+        `)) as unknown as unknown[];
+        unbranched += moved.length;
+      }
+    }
+    return ok({ environmentAdded, unbranched });
+  },
+});
+
+const publicTablesOp = defineOperation({
+  name: "plugin_tables.legacy_public_tables",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_public",
+  input: z.object({ schema: pluginSchemaIdent, tables: z.array(tableIdent).max(32) }).strict(),
+  output: z.object({ existing: z.array(z.string()) }),
+  handler: async (_ctx, input, tx) => {
+    if (input.tables.length === 0) return ok({ existing: [] });
+    const rows = (await tx.execute(sql`
+      SELECT table_name FROM information_schema.tables
+       WHERE table_schema = ${input.schema} AND table_name = ANY(${textArray(input.tables)})
+    `)) as unknown as { table_name: string }[];
+    return ok({ existing: rows.map((r) => r.table_name) });
+  },
+});
+
+const readPublicOp = defineOperation({
+  name: "plugin_tables.legacy_read_public",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_public",
+  input: z
+    .object({
+      schema: pluginSchemaIdent,
+      table: tableIdent,
+      afterId: z.string().uuid().nullable(),
+    })
+    .strict(),
+  output: z.object({ rows: z.array(z.record(z.string(), z.unknown())) }),
+  handler: async (_ctx, input, tx) => {
+    const t = fqTable(input.schema, input.table);
+    const after = input.afterId ? sql`WHERE t.id > ${input.afterId}::uuid` : sql.raw("");
+    const rows = (await tx.execute(sql`
+      SELECT to_jsonb(t) AS row FROM ${t} AS t ${after} ORDER BY t.id LIMIT ${LEGACY_BATCH_ROWS}
+    `)) as unknown as { row: Record<string, unknown> }[];
+    return ok({ rows: rows.map((r) => r.row) });
+  },
+});
+
+const dropPublicOp = defineOperation({
+  name: "plugin_tables.legacy_drop_public",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_public",
+  input: z.object({ schema: pluginSchemaIdent, table: tableIdent }).strict(),
+  output: z.object({}),
+  handler: async (_ctx, input, tx) => {
+    await tx.execute(sql`DROP TABLE IF EXISTS ${fqTable(input.schema, input.table)}`);
+    return ok({});
+  },
+});
+
+const coreRowsOp = defineOperation({
+  name: "plugin_tables.legacy_core_rows",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_admin",
+  input: z.object({ slug: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/), table: tableIdent }).strict(),
+  output: z.object({ rows: z.array(z.object({ id: z.string(), values: z.unknown() })) }),
+  handler: async (_ctx, input, tx) => {
+    const rows = (await tx.execute(sql`
+      SELECT id::text AS id, row_values AS values FROM plugin_legacy_rows
+       WHERE plugin_slug = ${input.slug} AND table_name = ${input.table}
+       ORDER BY id LIMIT ${LEGACY_BATCH_ROWS}
+    `)) as unknown as { id: string; values: unknown }[];
+    return ok({ rows });
+  },
+});
+
+const insertOp = defineOperation({
+  name: "plugin_tables.legacy_insert",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_admin",
+  input: z
+    .object({
+      schema: pluginSchemaIdent,
+      table: tableIdent,
+      types: columnTypes,
+      /** Validated rows: `id`, optional `created_at`, and `types`' columns. */
+      rows: z.array(z.record(z.string(), z.unknown())).max(LEGACY_BATCH_ROWS),
+      /** The table has `environment`: legacy rows are the live site's. */
+      environment: z.boolean(),
+      /** `plugin_legacy_rows` ids to delete in the same transaction. */
+      consumed: z.array(z.string().uuid()).max(LEGACY_BATCH_ROWS),
+      slug: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+    })
+    .strict(),
+  output: z.object({ inserted: z.number().int() }),
+  handler: async (_ctx, input, tx) => {
+    let inserted = 0;
+    if (input.rows.length > 0) {
+      const names = Object.keys(input.types);
+      const defs = recordsetColumns(input.types, [["created_at", "timestamptz"]]);
+      const host = input.environment ? `, "environment", "caelo_collected_at"` : "";
+      const hostValues = input.environment ? `, 'live', now()` : "";
+      const rows = (await tx.execute(sql`
+        INSERT INTO ${fqTable(input.schema, input.table)}
+          ("id", "created_at"${sql.raw(host)}${sql.raw(names.map((n) => `, ${col(n)}`).join(""))})
+        SELECT r."id", COALESCE(r."created_at", now())${sql.raw(hostValues)}${sql.raw(names.map((n) => `, r.${col(n)}`).join(""))}
+          FROM jsonb_to_recordset((${JSON.stringify(input.rows)}::text)::jsonb) AS r(${defs})
+        ON CONFLICT (id) DO NOTHING
+        RETURNING id
+      `)) as unknown as unknown[];
+      inserted = rows.length;
+    }
+    if (input.consumed.length > 0)
+      await tx.execute(sql`
+        DELETE FROM plugin_legacy_rows
+         WHERE id = ANY(${uuidArray(input.consumed)}) AND plugin_slug = ${input.slug}
+      `);
+    return ok({ inserted });
+  },
+});
+
+/** The legacy step's operation names. */
+export const LEGACY_OPS = {
+  prepare: prepareOp.name,
+  publicTables: publicTablesOp.name,
+  readPublic: readPublicOp.name,
+  dropPublic: dropPublicOp.name,
+  coreRows: coreRowsOp.name,
+  insert: insertOp.name,
+} as const;
+
+/** Register the legacy step's operations; idempotent. */
+export function registerLegacyOps(registry: OperationRegistry): void {
+  for (const op of [prepareOp, publicTablesOp, readPublicOp, dropPublicOp, coreRowsOp, insertOp]) {
+    if (!registry.has(op.name)) registry.register(op as OperationDefinition<unknown, unknown>);
+  }
+}
+
+/** What the legacy step needs from the process. */
+export interface LegacyInfra {
+  readonly adapter: DatabaseAdapter;
+  readonly stagingAdapter?: DatabaseAdapter;
+  readonly registry: OperationRegistry;
+}
+
+async function run<T>(
+  infra: LegacyInfra,
+  adapter: DatabaseAdapter,
+  pluginId: string,
+  op: string,
+  input: unknown,
+): Promise<T> {
+  registerLegacyOps(infra.registry);
+  const r = await execute(
+    infra.registry,
+    adapter,
+    tablesContext(pluginId, "plugin-legacy-step"),
+    op,
+    input,
+  );
+  if (!r.ok) throw new Error(`${op}: ${"message" in r.error ? r.error.message : r.error.kind}`);
+  return r.value as T;
+}
+
+/** Step 1, before the admin DDL. */
+export async function prepareAdminTwins(
+  infra: LegacyInfra,
+  plugin: { readonly pluginId: string; readonly slug: string },
+  tables: PluginTables,
+): Promise<{ environmentAdded: string[]; unbranched: number }> {
+  return run(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.prepare, {
+    schema: pluginTablesSchema(plugin.slug),
+    tables: Object.entries(tables).map(([table, decl]) => ({
+      table,
+      environment: tableHasEnvironment(decl),
+      noDraft: !tableHasDraft(decl),
+    })),
+  });
+}
+
+/** One legacy row as the admin twin takes it, or null when it does not fit (counted). */
+function legacyRow(
+  table: string,
+  decl: PluginTableDecl,
+  raw: unknown,
+): Record<string, unknown> | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = z.string().uuid().safeParse(r.id);
+  if (!id.success) return null;
+  const row: Record<string, unknown> = { id: id.data };
+  const created = z.string().max(64).safeParse(r.created_at);
+  if (created.success && !Number.isNaN(Date.parse(created.data))) row.created_at = created.data;
+  const values: Record<string, unknown> = {};
+  for (const column of Object.keys(decl.columns)) {
+    if (column in r) values[column] = r[column] ?? null;
+  }
+  if (tableValueProblem(table, decl, values) !== null) return null;
+  return { ...row, ...values };
+}
+
+function typesOf(decl: PluginTableDecl): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(decl.columns).map(([c, spec]) => [c, storageColumnType(spec)]),
+  );
+}
+
+/** What steps 3 and 4 moved. */
+export interface LegacyMoveReport {
+  readonly copied: Readonly<Record<string, number>>;
+  readonly dropped: Readonly<Record<string, number>>;
+  readonly droppedTables: readonly string[];
+}
+
+/** Steps 3 and 4, after the DDL. */
+export async function moveLegacyRows(
+  infra: LegacyInfra,
+  plugin: { readonly pluginId: string; readonly slug: string },
+  tables: PluginTables,
+): Promise<LegacyMoveReport> {
+  const schema = pluginTablesSchema(plugin.slug);
+  const copied: Record<string, number> = {};
+  const dropped: Record<string, number> = {};
+  const count = (into: Record<string, number>, table: string, n: number) => {
+    if (n > 0) into[table] = (into[table] ?? 0) + n;
+  };
+  const adminOnly = Object.entries(tables).filter(([, d]) => !tableHasOutsideTwin(d));
+  const droppedTables: string[] = [];
+  const live = await run<{ existing: string[] }>(
+    infra,
+    infra.adapter,
+    plugin.pluginId,
+    LEGACY_OPS.publicTables,
+    { schema, tables: adminOnly.map(([t]) => t) },
+  );
+  for (const table of live.existing) {
+    const decl = tables[table] as PluginTableDecl;
+    let afterId: string | null = null;
+    for (;;) {
+      const page: { rows: Record<string, unknown>[] } = await run(
+        infra,
+        infra.adapter,
+        plugin.pluginId,
+        LEGACY_OPS.readPublic,
+        { schema, table, afterId },
+      );
+      if (page.rows.length === 0) break;
+      const good = page.rows.map((r) => legacyRow(table, decl, r)).filter((r) => r !== null);
+      count(dropped, table, page.rows.length - good.length);
+      const r = await run<{ inserted: number }>(
+        infra,
+        infra.adapter,
+        plugin.pluginId,
+        LEGACY_OPS.insert,
+        {
+          schema,
+          table,
+          types: typesOf(decl),
+          rows: good,
+          environment: tableHasEnvironment(decl),
+          consumed: [],
+          slug: plugin.slug,
+        },
+      );
+      count(copied, table, r.inserted);
+      const last = page.rows.at(-1)?.id;
+      afterId = typeof last === "string" ? last : null;
+      if (afterId === null || page.rows.length < LEGACY_BATCH_ROWS) break;
+    }
+  }
+  // Dropped only after the copy finished: a crash before leaves the table
+  // to copy again (by id, nothing twice).
+  for (const adapter of [infra.adapter, ...(infra.stagingAdapter ? [infra.stagingAdapter] : [])]) {
+    const here =
+      adapter === infra.adapter
+        ? live.existing
+        : (
+            await run<{ existing: string[] }>(
+              infra,
+              adapter,
+              plugin.pluginId,
+              LEGACY_OPS.publicTables,
+              {
+                schema,
+                tables: adminOnly.map(([t]) => t),
+              },
+            )
+          ).existing;
+    for (const table of here) {
+      await run(infra, adapter, plugin.pluginId, LEGACY_OPS.dropPublic, { schema, table });
+      if (!droppedTables.includes(table)) droppedTables.push(table);
+    }
+  }
+  for (const [table, decl] of Object.entries(tables)) {
+    for (;;) {
+      const page = await run<{ rows: { id: string; values: unknown }[] }>(
+        infra,
+        infra.adapter,
+        plugin.pluginId,
+        LEGACY_OPS.coreRows,
+        { slug: plugin.slug, table },
+      );
+      if (page.rows.length === 0) break;
+      const good: Record<string, unknown>[] = [];
+      for (const row of page.rows) {
+        const values =
+          row.values !== null && typeof row.values === "object" && !Array.isArray(row.values)
+            ? row.values
+            : {};
+        const parsed = legacyRow(table, decl, { ...values, id: row.id });
+        if (parsed) good.push(parsed);
+      }
+      count(dropped, table, page.rows.length - good.length);
+      const r = await run<{ inserted: number }>(
+        infra,
+        infra.adapter,
+        plugin.pluginId,
+        LEGACY_OPS.insert,
+        {
+          schema,
+          table,
+          types: typesOf(decl),
+          rows: good,
+          environment: tableHasEnvironment(decl),
+          consumed: page.rows.map((p) => p.id),
+          slug: plugin.slug,
+        },
+      );
+      count(copied, table, r.inserted);
+      if (page.rows.length < LEGACY_BATCH_ROWS) break;
+    }
+  }
+  return { copied, dropped, droppedTables };
+}

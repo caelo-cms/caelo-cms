@@ -26,6 +26,7 @@ import type {
   PluginInvocation,
   PluginQuery,
   PluginQueryFilter,
+  PluginTables,
   PluginTheme,
   PluginUpsertOptions,
   PluginUpsertResult,
@@ -65,6 +66,20 @@ import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js"
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
+import {
+  collectBeforeRead,
+  collectNow as collectNowFromBroker,
+  publishAfterWrite,
+  type TableRules,
+  tableRulesOf,
+} from "./tables/broker.js";
+import {
+  format2Tables,
+  outsideReadableColumns,
+  outsideSchemaMapOf,
+  visitorProjectionOf,
+} from "./tables/definition.js";
+import { TooManyTodayError } from "./tables/door.js";
 import { checkUrlTableWrite, type UrlTableWrite, urlTableRole } from "./url-tables.js";
 
 export interface MakePluginContextOpts {
@@ -225,9 +240,13 @@ export async function makePluginContext(
   // Owner approved for this exact artifact (§14.5): author handles never on
   // a render or visitor call, for a human only when they may author
   // content, and private storage on main in the calls that act for nobody.
+  // Epic #1893 — a format-2 plugin's own `tables` are its base: its
+  // storage handle needs no `cms_admin_schema` grant (docs/plugin-tables.md).
+  const ownTables = format2Tables(plugin.definition) !== null;
   if (plugin.provenance === "runtime-authored") {
     const approval = plugin.externalApproval;
     if (!approval) return baseCtx;
+    const grantedStorage = ownTables || approval.capabilities.includes("cms_admin_schema");
     // The declared purposes are manifest metadata, not author data: a
     // granted consent provider reads them on every origin — the gateway
     // asks for its rule as `system`, never on someone's behalf.
@@ -241,10 +260,7 @@ export async function makePluginContext(
     // a declared public operation is core code running on this handle.
     if (isPublicSideHost(infra)) {
       const gatewayCtx: Mutable<PluginContextTier1> = { ...consentCtx };
-      if (
-        approval.capabilities.includes("cms_admin_schema") &&
-        Object.keys(plugin.definition.visitorProjection ?? {}).length > 0
-      ) {
+      if (grantedStorage && Object.keys(visitorProjectionOf(plugin.definition)).length > 0) {
         gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
       }
       // #1729 — the declared mail blocks (double opt-in, visitor accounts)
@@ -292,7 +308,7 @@ export async function makePluginContext(
       !visitorContext &&
       ((UNATTENDED_ORIGINS.has(invocation.origin) && !invocation.chatBranchId) || journalWork)
     ) {
-      return approval.capabilities.includes("cms_admin_schema")
+      return grantedStorage
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -305,7 +321,7 @@ export async function makePluginContext(
     // refuse every write from a render (`assertAuthoring`, the cms
     // broker's pluginAccess rule), so a page view never changes data.
     if (!visitorContext && invocation.origin === "render") {
-      return approval.capabilities.includes("cms_admin_schema")
+      return grantedStorage
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -313,7 +329,7 @@ export async function makePluginContext(
         : callCtx;
     }
     if (visitorContext || !AUTHORING_ORIGINS.has(invocation.origin)) return nonAuthorCtx;
-    const wantsStorage = approval.capabilities.includes("cms_admin_schema");
+    const wantsStorage = grantedStorage;
     const wantsFiles = approval.capabilities.includes("private_files");
     // Image generation stores its results as private files, so it needs both.
     const wantsImages = wantsFiles && approval.capabilities.includes("image_generation");
@@ -353,7 +369,10 @@ export async function makePluginContext(
     // fonts, media) are not attached at all, so a visitor operation that
     // reaches for one fails at the plugin, by name.
     if (requested.has("cms_admin")) tier1.cms = makePluginCms(plugin, infra, invocation, {});
-    if (requested.has("cms_admin_schema")) {
+    if (
+      requested.has("cms_admin_schema") ||
+      (ownTables && Object.keys(visitorProjectionOf(plugin.definition)).length > 0)
+    ) {
       tier1.adminQuery = makeProjectedAdminQuery(plugin, infra);
     }
     if (requested.has("email")) {
@@ -371,7 +390,7 @@ export async function makePluginContext(
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
   }
-  if (requested.has("cms_admin_schema")) {
+  if (requested.has("cms_admin_schema") || ownTables) {
     tier1.adminQuery = makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind);
   }
   if (requested.has("ai_provider") && infra.aiProvider) {
@@ -514,7 +533,15 @@ interface QueryScope {
   /** #1729 — the call's kind when its origin does not say it (MakePluginContextOpts.sandboxKind). */
   readonly kind?: SandboxKind;
   /** Which manifest map declares the reachable tables. */
-  readonly schemaLabel: "schema" | "adminSchema";
+  readonly schemaLabel: "schema" | "adminSchema" | "tables";
+  /** Epic #1893 — a format-2 plugin's table rules (admin pool only, tables/broker.ts). */
+  readonly rules?: TableRules;
+  /**
+   * Epic #1893 — public pool of a format-2 plugin: its tables, whose
+   * outside twins the handle reaches (the gateway's runs and blocks);
+   * null on the admin side, where every table goes through ctx.adminQuery.
+   */
+  readonly outside?: PluginTables | null;
   readonly schemaMap: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly pool: "public" | "admin";
   /** #1332 — on a visitor call, the contract bounding which tables it reaches. */
@@ -643,6 +670,10 @@ function makeScopedQuery(
 
   /** The table's declared column map, or a loud error naming the plugin. */
   function tableColumns(method: string, table: string): Record<string, string> {
+    if (scope.outside === null)
+      throw new Error(
+        `${scope.label}.${method}: plugin "${plugin.slug}" declares \`tables\` (manifest format 2) — read and write them through ctx.adminQuery`,
+      );
     validateIdent(table, "table");
     assertDeclaredAccess(method, table);
     const declared = declaredColumnsIn(scope.schemaMap, table);
@@ -668,6 +699,61 @@ function makeScopedQuery(
       }
       validateIdent(k, "column");
     }
+  }
+
+  const rules = scope.pool === "admin" ? scope.rules : undefined;
+  const tablesInfra = {
+    adapter: scope.adapter ?? infra.adapter,
+    ...(infra.stagingAdapter ? { stagingAdapter: infra.stagingAdapter } : {}),
+    registry: infra.registry,
+  };
+
+  /**
+   * Epic #1893 — an insert into an outside twin: the database numbers the
+   * row, and the table's `dailyCap` is counted at the door (storage-ops.ts).
+   */
+  function doorOf(table: string): { readonly dailyCap?: number; readonly returnId?: true } {
+    const decl = scope.outside?.[table];
+    if (!decl) return {};
+    return decl.dailyCap === undefined
+      ? { returnId: true }
+      : { dailyCap: decl.dailyCap, returnId: true };
+  }
+
+  /** Epic #1893 — an outside twin is read by the columns visitors may read. */
+  function selectOf(table: string): { readonly select?: string[] } {
+    const decl = scope.outside?.[table];
+    const columns = decl ? outsideReadableColumns(decl) : null;
+    return columns ? { select: [...columns] } : {};
+  }
+
+  /** Epic #1893 — `{ draft: false }` for a format-2 table without a draft. */
+  function draftOf(table: string): { readonly draft?: false } {
+    return rules ? rules.draftInput(table) : {};
+  }
+
+  /** Epic #1893 — values must fit their declared column kinds. */
+  function checkValues(method: string, table: string, values: Readonly<Record<string, unknown>>) {
+    rules?.checkValues(`${scope.label}.${method}`, table, values);
+  }
+
+  /**
+   * Epic #1893 — an owner panel, a chat or an approved call reads a
+   * collect or both table with what visitors just wrote: one batch per
+   * environment is collected first. Render, feed, worker and visitor
+   * calls read what the tick collected.
+   */
+  async function collectFirst(table: string): Promise<void> {
+    if (!rules?.collects(table) || !AUTHORING_ORIGINS.has(invocation.origin)) return;
+    await collectBeforeRead(tablesInfra, plugin, table, rules.decl(table));
+  }
+
+  /** Epic #1893 — a write to a now or both table is live outside before it returns. */
+  async function published<T>(table: string, write: Promise<T>): Promise<T> {
+    const out = await write;
+    if (rules?.publishes(table))
+      await publishAfterWrite(tablesInfra, plugin, rules.tables, scope.label);
+    return out;
   }
 
   async function run<T>(opName: string, input: unknown): Promise<T> {
@@ -738,6 +824,7 @@ function makeScopedQuery(
       maxBytes: number | undefined,
     ) => {
       const columns = tableColumns("readAll", table);
+      if (afterId === null) await collectFirst(table);
       return run<{ rows: T[]; next: string | null }>(BULK_STORAGE_OPS.readAll, {
         schema: schemaName,
         table,
@@ -760,6 +847,7 @@ function makeScopedQuery(
         throw new Error(
           `${scope.label}.readByKeys: at most ${BULK_KEYS_MAX} values per call — split the list into several calls`,
         );
+      if (cursor === null) await collectFirst(table);
       return run<{ rows: T[]; next: { chunk: number; afterId: string | null } | null }>(
         BULK_STORAGE_OPS.readByKeys,
         {
@@ -784,13 +872,23 @@ function makeScopedQuery(
       if (Object.keys(data).length === 0) {
         throw new Error(`${scope.label}.insert: data must include at least one declared column`);
       }
-      return urlTableWrite({ method: "insert", table: tableStr, data }, () =>
-        run<{ id: string }>(ops.insert, {
-          schema: schemaName,
-          table: tableStr,
-          columns,
-          data,
-        }),
+      checkValues("insert", tableStr, data);
+      const values = rules ? rules.insertValues(tableStr, data) : data;
+      return published(
+        tableStr,
+        urlTableWrite({ method: "insert", table: tableStr, data: values }, () =>
+          run<{ id: string; capped?: boolean }>(ops.insert, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            data: values,
+            ...draftOf(tableStr),
+            ...doorOf(tableStr),
+          }).then((r) => {
+            if (r.capped) throw new TooManyTodayError(plugin.slug, tableStr);
+            return { id: r.id };
+          }),
+        ),
       );
     },
 
@@ -842,11 +940,13 @@ function makeScopedQuery(
         }
         if (!reserved.has(k)) assertDeclared("list", table, columns, [k]);
       }
+      await collectFirst(table);
       const out = await run<{ rows: T[] }>(ops.list, {
         schema: schemaName,
         table,
         columns,
         ...(filter ? { filter } : {}),
+        ...selectOf(table),
       });
       // #635 — on the admin side, rows of a public table were written by
       // the public side: validated against the declaration before the
@@ -866,8 +966,19 @@ function makeScopedQuery(
       if (keys.length === 0) {
         throw new Error(`${scope.label}.update: patch must include at least one declared column`);
       }
-      await urlTableWrite({ method: "update", table: tableStr, id, data: patch }, () =>
-        run(ops.update, { schema: schemaName, table: tableStr, columns, id, patch }),
+      checkValues("update", tableStr, patch);
+      await published(
+        tableStr,
+        urlTableWrite({ method: "update", table: tableStr, id, data: patch }, () =>
+          run(ops.update, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            id,
+            patch,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -888,14 +999,19 @@ function makeScopedQuery(
           `${scope.label}.updateMany: at most ${UPDATE_MANY_MAX} ids per call — split the list into several calls`,
         );
       }
-      await urlTableWrite({ method: "updateMany", table: tableStr, data: patch }, () =>
-        run(ops.updateMany, {
-          schema: schemaName,
-          table: tableStr,
-          columns,
-          ids: [...ids],
-          patch,
-        }),
+      checkValues("updateMany", tableStr, patch);
+      await published(
+        tableStr,
+        urlTableWrite({ method: "updateMany", table: tableStr, data: patch }, () =>
+          run(ops.updateMany, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            ids: [...ids],
+            patch,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -903,8 +1019,17 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("delete");
       const columns = tableColumns("delete", tableStr);
-      await urlTableWrite({ method: "delete", table: tableStr, id }, () =>
-        run(ops.delete, { schema: schemaName, table: tableStr, columns, id }),
+      await published(
+        tableStr,
+        urlTableWrite({ method: "delete", table: tableStr, id }, () =>
+          run(ops.delete, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            id,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -912,9 +1037,10 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("compareAndSwap");
       const columns = tableColumns("compareAndSwap", tableStr);
-      const out = await urlTableWrite(
-        { method: "compareAndSwap", table: tableStr, id, data: patch },
-        () =>
+      checkValues("compareAndSwap", tableStr, patch);
+      const out = await published(
+        tableStr,
+        urlTableWrite({ method: "compareAndSwap", table: tableStr, id, data: patch }, () =>
           run<{ swapped: boolean }>(ops.compareAndSwap, {
             schema: schemaName,
             table: tableStr,
@@ -922,7 +1048,9 @@ function makeScopedQuery(
             id,
             expected,
             patch,
+            ...draftOf(tableStr),
           }),
+        ),
       );
       return out.swapped;
     },
@@ -938,17 +1066,23 @@ function makeScopedQuery(
               ...Object.keys(key),
               ...Object.keys(values),
             ]);
-            return urlTableWrite(
-              { method: "upsert", table: tableStr, key, data: { ...key, ...values } },
-              () =>
-                run<PluginUpsertResult>(STORAGE_OPS.private.upsert, {
-                  schema: schemaName,
-                  table: tableStr,
-                  columns,
-                  key,
-                  values,
-                  ifExists: options?.ifExists ?? "update",
-                }),
+            checkValues("upsert", tableStr, { ...key, ...values });
+            const rowKey = rules ? rules.upsertKey(tableStr, key) : key;
+            return published(
+              tableStr,
+              urlTableWrite(
+                { method: "upsert", table: tableStr, key: rowKey, data: { ...rowKey, ...values } },
+                () =>
+                  run<PluginUpsertResult>(STORAGE_OPS.private.upsert, {
+                    schema: schemaName,
+                    table: tableStr,
+                    columns,
+                    key: rowKey,
+                    values,
+                    ifExists: options?.ifExists ?? "update",
+                    ...draftOf(tableStr),
+                  }),
+              ),
             );
           },
           // #1843 — bulk reads and writes (bulk-storage.ts). A shipped
@@ -977,18 +1111,25 @@ function makeScopedQuery(
             assertAuthoring("insertMany");
             assertNotUrlTable("insertMany", table);
             const columns = tableColumns("insertMany", table);
-            for (const row of rows) assertDeclared("insertMany", table, columns, Object.keys(row));
+            for (const row of rows) {
+              assertDeclared("insertMany", table, columns, Object.keys(row));
+              checkValues("insertMany", table, row);
+            }
             if (rows.length > BULK_WRITE_MAX)
               throw new Error(
                 `${scope.label}.insertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
               );
             if (rows.length === 0) return { ids: [] };
-            return run<{ ids: string[] }>(BULK_STORAGE_OPS.insertMany, {
-              schema: schemaName,
+            return published(
               table,
-              columns,
-              rows: [...rows],
-            });
+              run<{ ids: string[] }>(BULK_STORAGE_OPS.insertMany, {
+                schema: schemaName,
+                table,
+                columns,
+                rows: rows.map((r) => (rules ? rules.insertValues(table, r) : r)),
+                ...draftOf(table),
+              }),
+            );
           },
           upsertMany: async (
             table: string,
@@ -1001,24 +1142,33 @@ function makeScopedQuery(
             assertAuthoring("upsertMany");
             assertNotUrlTable("upsertMany", table);
             const columns = tableColumns("upsertMany", table);
-            for (const r of rows)
+            for (const r of rows) {
               assertDeclared("upsertMany", table, columns, [
                 ...Object.keys(r.key),
                 ...Object.keys(r.values),
               ]);
+              checkValues("upsertMany", table, { ...r.key, ...r.values });
+            }
             if (rows.length > BULK_WRITE_MAX)
               throw new Error(
                 `${scope.label}.upsertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
               );
             if (rows.length === 0) return [];
             return (
-              await run<{ rows: PluginUpsertResult[] }>(BULK_STORAGE_OPS.upsertMany, {
-                schema: schemaName,
+              await published(
                 table,
-                columns,
-                rows: rows.map((r) => ({ key: r.key, values: r.values })),
-                ifExists: options?.ifExists ?? "update",
-              })
+                run<{ rows: PluginUpsertResult[] }>(BULK_STORAGE_OPS.upsertMany, {
+                  schema: schemaName,
+                  table,
+                  columns,
+                  rows: rows.map((r) => ({
+                    key: rules ? rules.upsertKey(table, r.key) : r.key,
+                    values: r.values,
+                  })),
+                  ifExists: options?.ifExists ?? "update",
+                  ...draftOf(table),
+                }),
+              )
             ).rows;
           },
           deleteMany: async (table: string, ids: readonly string[]) => {
@@ -1030,12 +1180,29 @@ function makeScopedQuery(
                 `${scope.label}.deleteMany: at most ${BULK_WRITE_MAX} ids per call — split the list into several calls`,
               );
             if (ids.length === 0) return;
-            await run(BULK_STORAGE_OPS.deleteMany, {
-              schema: schemaName,
+            await published(
               table,
-              columns,
-              ids: [...ids],
-            });
+              run(BULK_STORAGE_OPS.deleteMany, {
+                schema: schemaName,
+                table,
+                columns,
+                ids: [...ids],
+                ...draftOf(table),
+              }),
+            );
+          },
+          // Epic #1893 — drain a collect or both table now (tables/broker.ts).
+          collectNow: async (table: string) => {
+            tableColumns("collectNow", table);
+            if (!rules?.collects(table))
+              throw new Error(
+                `${scope.label}.collectNow: "${table}" is not a collect or both table of plugin "${plugin.slug}" — only visitor rows are collected`,
+              );
+            if (invocation.origin === "render" || invocation.origin === "visitor")
+              throw new Error(
+                `${scope.label}.collectNow: plugin "${plugin.slug}" cannot collect from a ${invocation.origin} call — collect from a chat tool, the Owner panel, a worker or a batch`,
+              );
+            return collectNowFromBroker(tablesInfra, plugin, table, rules.decl(table), scope.label);
           },
         }
       : {}),
@@ -1051,11 +1218,16 @@ function makePluginQuery(
   adapter?: DatabaseAdapter,
   kind?: SandboxKind,
 ): PluginQuery {
+  // Epic #1893 — a format-2 plugin's public handle reaches the outside
+  // twins of its tables, and only on the public side.
+  const tables = format2Tables(plugin.definition);
+  const outside = tables ? (isPublicSideHost(infra) ? tables : null) : undefined;
   return makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.query",
-    schemaLabel: "schema",
-    schemaMap: plugin.definition.schema,
+    schemaLabel: tables ? "tables" : "schema",
+    schemaMap: tables ? outsideSchemaMapOf(tables) : plugin.definition.schema,
     pool: "public",
+    ...(outside !== undefined ? { outside } : {}),
     ...(publicOperation ? { publicOperation } : {}),
     ...(adapter ? { adapter } : {}),
     ...(kind ? { kind } : {}),
@@ -1076,11 +1248,14 @@ function makePluginAdminQuery(
   /** #1705 — the call's kind: a change-journal batch's writes are the system's. */
   kind: SandboxKind | undefined,
 ): HostAdminQuery {
+  // Epic #1893 — a format-2 plugin reaches the admin twins of its `tables`.
+  const rules = tableRulesOf(plugin.definition);
   const handle = makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.adminQuery",
-    schemaLabel: "adminSchema",
-    schemaMap: plugin.definition.adminSchema ?? {},
+    schemaLabel: rules ? "tables" : "adminSchema",
+    schemaMap: rules ? rules.schemaMap : (plugin.definition.adminSchema ?? {}),
     pool: "admin",
+    ...(rules ? { rules } : {}),
     ...(kind ? { kind } : {}),
   });
   const {
@@ -1093,8 +1268,10 @@ function makePluginAdminQuery(
     insertMany,
     upsertMany,
     deleteMany,
+    collectNow,
   } = handle;
   if (
+    !collectNow ||
     !upsert ||
     !readAll ||
     !readByKeys ||
@@ -1117,6 +1294,7 @@ function makePluginAdminQuery(
     insertMany,
     upsertMany,
     deleteMany,
+    collectNow,
   };
 }
 

@@ -2307,6 +2307,16 @@ export interface PluginAdminQuery extends PluginQuery {
    * main one statement and one change; from a chat each row as `delete`.
    */
   deleteMany<TableName extends string>(table: TableName, ids: readonly string[]): Promise<void>;
+  /**
+   * Epic #1893 — move every row visitors wrote into a `collect` or `both`
+   * table's outside twin into its admin table now, from the live and the
+   * staging database (docs/plugin-tables.md). Reads already collect one
+   * batch first when an owner panel, a chat or an approved call reads;
+   * call this before work that must see every row, such as a campaign
+   * batch that must not mail a visitor who just unsubscribed. Refused for
+   * a table of another direction.
+   */
+  collectNow<TableName extends string>(table: TableName): Promise<{ readonly collected: number }>;
 }
 
 /** #1843 — most rows (or distinct values) one bulk read returns. */

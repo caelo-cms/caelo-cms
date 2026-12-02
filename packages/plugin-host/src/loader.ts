@@ -34,8 +34,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
   generateManifestKeyPair,
   releaseManifestDigest,
   signManifest,
@@ -86,12 +84,11 @@ import { timedStep } from "./load-timing.js";
 import { resetLocalLoadOutcomes } from "./local-availability.js";
 import { resolveTrustRoot, unapprovedCapabilities } from "./manifest-definition.js";
 import { registerOperationHook } from "./operation-hooks.js";
-import { CONFIG_OPS, withHostConfigTables } from "./plugin-config.js";
+import { CONFIG_OPS } from "./plugin-config.js";
 import { inactiveRequiredPlugins, requirementsMessage } from "./plugin-dependencies.js";
 import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
 import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
-import { provisionPluginPublicSchemas } from "./public-schemas.js";
 import {
   configureRuntimeHeartbeat,
   inPhase,
@@ -102,6 +99,7 @@ import {
 } from "./runtime-health.js";
 import { runSandbox } from "./sandbox-runtime.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
+import { provisionPluginStorage } from "./tables/provision.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
 import { declaredUrlContributions } from "./url-tables.js";
@@ -611,36 +609,17 @@ async function loadTier2Row(
   assertUrlSlotsClaimable(definition);
   // Both the registry and in-chat activation paths use this idempotent
   // provisioning, in both public databases (#1329).
+  // #1645 — a declared configuration adds the host's config tables; epic
+  // #1893 — a format-2 plugin's `tables` (tables/provision.ts).
   const emitted = await inPhase("provision", async () => {
-    const live = await provisionPluginPublicSchemas(opts.infra, {
+    const provisioned = await provisionPluginStorage(opts.infra, {
       pluginId: row.id,
       slug: row.slug,
-      schema: definition.schema,
-      indexes: definition.indexes?.schema,
-      tableKinds: definition.tableKinds,
+      declaration: definition,
+      publicAlways: true,
     });
-    // #1645 — a declared configuration adds the host's config tables.
-    const admin1 = withHostConfigTables(
-      definition,
-      definition.adminSchema,
-      definition.indexes?.adminSchema,
-    );
-    if (Object.keys(admin1.adminSchema).length) {
-      const privateSchema = adminSchemaFromSpec({
-        pluginId: row.id,
-        slug: row.slug,
-        adminSchema: admin1.adminSchema,
-        indexes: admin1.indexes,
-        // #635 — the declared projection's tables republish on every write.
-        projectedTables: Object.keys(definition.visitorProjection ?? {}),
-        target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-      });
-      await opts.infra.adapter.provisionPluginAdminSchema({
-        pluginId: row.id,
-        sql: privateSchema.sql,
-      });
-    }
-    return live;
+    if (!provisioned.live) throw new Error("provisionPluginStorage: no public DDL was emitted");
+    return provisioned.live;
   });
   const actorId = await opts.infra.adapter.withAdminTransaction(
     {
@@ -985,33 +964,12 @@ export async function activateApprovedExternalPlugin(
     // package was submitted (cost-measure/sandboxed.ts), and approval
     // refuses a package whose cost per page grows or that was not measured
     // (plugins.approve_installation): activation runs none of it again.
-    await provisionPluginPublicSchemas(opts.infra, {
+    await provisionPluginStorage(opts.infra, {
       pluginId: artifact.pluginId,
       slug: manifest.slug,
-      schema: manifest.schema,
-      indexes: manifest.indexes?.schema,
-      tableKinds: manifest.tableKinds,
+      declaration: manifest,
+      publicAlways: true,
     });
-    const admin2 = withHostConfigTables(
-      manifest,
-      manifest.adminSchema,
-      manifest.indexes?.adminSchema,
-    );
-    if (Object.keys(admin2.adminSchema).length) {
-      const privateSchema = adminSchemaFromSpec({
-        pluginId: artifact.pluginId,
-        slug: manifest.slug,
-        adminSchema: admin2.adminSchema,
-        indexes: admin2.indexes,
-        // #635 — the declared projection's tables republish on every write.
-        projectedTables: Object.keys(manifest.visitorProjection ?? {}),
-        target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-      });
-      await opts.infra.adapter.provisionPluginAdminSchema({
-        pluginId: artifact.pluginId,
-        sql: privateSchema.sql,
-      });
-    }
     const finalized = await execute(
       opts.infra.registry,
       opts.infra.adapter,
@@ -1312,42 +1270,15 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
   // idempotent no-op for an already-provisioned schema. #1329: in both
   // public databases — the first boot after the upgrade that brings the
   // staging database backfills every active plugin's tables there.
-  if (Object.keys(def.schema).length > 0) {
-    await timedStep("provision", () =>
-      inPhase("provision", () =>
-        provisionPluginPublicSchemas(opts.infra, {
-          pluginId,
-          slug: def.slug,
-          schema: def.schema,
-          indexes: def.indexes?.schema,
-          tableKinds: def.tableKinds,
-        }),
-      ),
-    );
-  }
-
-  // #389 — provision the plugin's OWN cms_admin schema (release-signed
-  // only; the validator rejects runtime-authored adminSchema and
-  // requires the cms_admin_schema capability). The emitted DDL adds the
+  // #389 — and the plugin's OWN cms_admin schema. The emitted DDL adds the
   // columns a version bump declares and drops the ones it no longer
   // declares (#1146, pre-1.0; audited), host caelo_ columns untouched.
-  const admin3 = withHostConfigTables(def, def.adminSchema, def.indexes?.adminSchema);
-  if (Object.keys(admin3.adminSchema).length > 0) {
-    const emitted = adminSchemaFromSpec({
-      pluginId,
-      slug: def.slug,
-      adminSchema: admin3.adminSchema,
-      indexes: admin3.indexes,
-      // #635 — the declared projection's tables republish on every write.
-      projectedTables: Object.keys(def.visitorProjection ?? {}),
-      target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-    });
-    await timedStep("provision", () =>
-      inPhase("provision", () =>
-        opts.infra.adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql }),
-      ),
-    );
-  }
+  // Epic #1893 — a format-2 plugin's `tables` (tables/provision.ts).
+  await timedStep("provision", () =>
+    inPhase("provision", () =>
+      provisionPluginStorage(opts.infra, { pluginId, slug: def.slug, declaration: def }),
+    ),
+  );
 
   const lp: LoadedPlugin = {
     pluginId,

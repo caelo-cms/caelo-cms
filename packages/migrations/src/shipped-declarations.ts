@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The `visitorProjection` declarations of the plugins this image ships,
+ * The `visitorProjection` declarations of the plugins this image ships
+ * (format 2: their `publish release` tables, epic #1893),
  * read from their signed `manifest.json` files on disk (issue #635).
  *
  * The migration job runs inside the admin image but loads no plugin code;
@@ -26,8 +27,36 @@ import {
 
 const manifestDeclaration = z.object({
   slug: z.string(),
+  manifestFormat: z.number().int().optional(),
   visitorProjection: z.record(z.string(), z.array(z.string())).optional(),
+  /**
+   * Epic #1893 — format 2: only what the projection needs of each table,
+   * its `publish release` columns (the loader checks the rest).
+   */
+  tables: z
+    .record(
+      z.string(),
+      z.object({
+        direction: z.object({
+          publish: z.object({ when: z.string(), columns: z.array(z.string()) }).optional(),
+        }),
+      }),
+    )
+    .optional(),
 });
+
+/** The projection a shipped manifest declares: format 2's release tables, else `visitorProjection`. */
+function projectionOf(parsed: z.infer<typeof manifestDeclaration>): VisitorProjection | null {
+  if (parsed.manifestFormat === 2) {
+    const out: Record<string, string[]> = {};
+    for (const [table, decl] of Object.entries(parsed.tables ?? {})) {
+      const publish = decl.direction.publish;
+      if (publish?.when === "release") out[table] = [...publish.columns];
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  return parsed.visitorProjection ?? null;
+}
 
 /**
  * Read every `<pluginsRoot>/<dir>/manifest.json`: its projection, or `null`
@@ -42,12 +71,13 @@ export function readShippedVisitorProjections(pluginsRoot: string): VisitorProje
     const path = resolve(pluginsRoot, dir, "manifest.json");
     if (!existsSync(path)) continue;
     const parsed = manifestDeclaration.parse(JSON.parse(readFileSync(path, "utf8")));
-    if (!parsed.visitorProjection) {
+    const projection = projectionOf(parsed);
+    if (!projection) {
       out.set(parsed.slug, null);
       continue;
     }
-    assertVisitorProjection(parsed.slug, parsed.visitorProjection);
-    out.set(parsed.slug, parsed.visitorProjection);
+    assertVisitorProjection(parsed.slug, projection);
+    out.set(parsed.slug, projection);
   }
   return out;
 }

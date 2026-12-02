@@ -50,6 +50,7 @@ import {
   privateInsert,
   privateList,
   privateStorageRefusal,
+  recordsRowSnapshots,
   sameValue,
 } from "./private-storage.js";
 import { privateUpsert, upsertKeyPlan } from "./private-upsert.js";
@@ -85,6 +86,8 @@ const base = {
   table: ident,
   /** The table's declared columns → declared type, from the manifest. */
   columns: z.record(ident, z.string().min(1).max(200)),
+  /** Epic #1893 — false for a table without a draft (storage-ops.ts `withDraftRule`). */
+  draft: z.boolean().optional(),
 };
 const keyScalar = z.union([z.string().max(2000), z.number(), z.boolean()]);
 /** A bulk read's filter: equality, `anyOf`, `since` / `before`; the host pages. */
@@ -444,6 +447,8 @@ async function snapshotMany(
   opKind: PluginRowOpKind,
   rows: readonly { id: string; row: Record<string, unknown> }[],
 ): Promise<void> {
+  // Epic #1893 — a table without a draft records no snapshot.
+  if (!recordsRowSnapshots(ctx)) return;
   await emitPluginRowSnapshots(tx, {
     pluginId: ctx.pluginId as string,
     schema: t.schema,
