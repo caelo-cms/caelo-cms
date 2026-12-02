@@ -97,7 +97,8 @@ export const stagePluginInstallationOp = defineStepwiseOperation({
     const { feedCost: stored, ...out } = version;
     const manifest = pluginManifest.parse(input.manifest);
     let cost = storedCost(stored);
-    if (manifest.contentFeed && (cost === null || cost.unfinished)) {
+    // Only an artifact that waits for review: an approved one was cleared.
+    if (manifest.contentFeed && out.status === "pending" && (cost === null || cost.unfinished)) {
       cost = await measureSubmittedFeedCost(manifest, input.source);
       if (cost) {
         const recorded = await execute(
