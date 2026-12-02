@@ -573,6 +573,19 @@ reads that plugin source too; module fields always win. Names of an
 installed-but-inactive plugin render `list-source-unavailable:<name>
 plugin=<slug>`.
 
+**Declared sources (manifest format 2, epic #1893).** A source with
+`from` is data, not code: no `listSourcesOperation` runs. The host reads
+the plugin's own table (or configuration) with one statement per source
+and batch of pages (`plugin-host/src/page-data/read.ts`), keyed by page,
+group or site, at most `max` rows per key; a cut at `max` is a Stage
+warning. The values pass the same checks as an operation's
+(`plugin-values.ts`); a page link to a page the build does not ship is
+dropped. The editor preview and `preview_list_source` read the draft view
+(the chat's pending rows where the table has a draft), a build the live
+rows. A top-level section over a source whose table has no draft becomes a
+region the plugin-data tick refreshes between releases. Details:
+[plugin-page-data.md](./plugin-page-data.md).
+
 ## 7. Module field kind `list`
 
 Replaces `text-list` and `link-list` (`module-list` stays: it composes

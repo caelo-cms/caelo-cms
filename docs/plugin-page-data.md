@@ -1,0 +1,239 @@
+# Plugin page data and module templates (manifest format 2)
+
+Epic #1893 part B (#1895). A format-2 plugin does not render pages. It
+declares the data its pages show (`listSources[].from`, over its own
+`tables`), and it can ship ready-made modules (`moduleTemplates`) the AI
+copies into the site. Core reads the data, renders it with the site's own
+modules, and keeps it current between releases. No plugin code runs while
+a page is built or while its data is refreshed.
+
+The declarations themselves (fields, checks, limits) are in
+[plugin-tables.md](./plugin-tables.md) §3 and §4. This page is how they
+run. The format-1 path (`staticRender` with `bakedData`,
+[plugin-baked-data.md](./plugin-baked-data.md)) keeps working until every
+shipped plugin has moved (package D of the epic).
+
+## 1. Reading declared sources
+
+`readDeclaredSources` (`plugin-host/src/page-data/read.ts`) is the one
+reader. The editor preview, `preview_list_source` and the build all use it.
+
+- **One statement per source and batch.** The build reads the sources a
+  batch of pages shows (`apps/static-generator/src/page-data-pass.ts`:
+  only the section names its modules and list types use), never per page.
+- **Keys.** A page key reads the rows whose page column names a page of
+  the batch; a group key the rows of each page's group; a site key one cut
+  for every page.
+- **Rows.** `where` constants, `order` with `id` as the tie-break, and at
+  most `max` rows per key. The rows of `view: "live"` are the live
+  environment; `view: "draft"` (the preview) adds the chat branch's
+  pending rows for tables that have a draft.
+- **A cut is reported.** The reader reads `max + 1` rows; a key with more
+  shows `max`, and the Stage warns (`truncatedLists` with `pluginSource`,
+  `deploy/truncated-lists.ts`), once per site source, once per page
+  otherwise.
+- **Values are checked** like every plugin value (`plugin-values.ts`):
+  text is escaped, links keep to safe schemes. A page link to a page the
+  build does not ship is dropped, never rendered as a broken link.
+- **Rows the plugin imported** (`imports`) read like any other row.
+
+`resolveListSources` takes a fourth argument, `"read"` or `"skip"`: the
+preview reads declared sources, a caller that renders without them says
+so.
+
+## 2. Regions
+
+A section over a declared source whose rows change between releases
+(approved comments, a rating) becomes a **region** in the built page, so
+a plugin-data build can refresh it without a Publish live.
+
+**When a section becomes a region** (`template-sections.ts`,
+`regionSection`): the section is top-level in the module (not inside
+another list's entry), sits in element content (never in an attribute),
+and iterates a source that reads a table without a draft and has no
+`when`. Every other section renders in place, as before.
+
+**What the region stores.** The section's body as a template, with every
+outer value it uses frozen in: page fields (`{{page.title}}`), site texts
+and the module's own fields. Only the entry keys stay placeholders (the
+source's fields, `id`, `index`, `first`, `last`, `depth`). A section whose
+frozen values hold `{{`, `}}`, a `caelo:` reference or a region marker
+renders in place instead: the re-render resolves no links.
+
+**Markers and the stand-in.** The page is composed with an unguessable
+stand-in where each region goes. Then every marker-shaped comment in the
+page is neutralised (`neutraliseSourceMarkers`), and only then are the
+stand-ins replaced by the wrapped regions
+(`apps/static-generator/src/page-data-regions.ts`):
+
+```html
+<!--caelo-src:comments:approved_comments:<pageId>:<tplHash>-->…<!--/caelo-src:comments:approved_comments:<pageId>-->
+```
+
+**One renderer.** A region renders on its own through `renderSourceRegion`
+(`shared/src/page-data-regions.ts`) at build time and on every re-render,
+so the same rows give the same bytes. Region contents skip the page-level
+link and media passes; that is why a region cannot hold a `caelo:` value.
+
+**Stored with the run.** `deploy_source_templates(run_id, tpl_hash,
+plugin_id, source, source_digest, site_language, template)`,
+`deploy_source_regions(run_id, plugin_id, source, page_id, tpl_hash,
+key_value)` and `deploy_runs.source_template_run_id` (migration 1050).
+`tplHash` is the first 16 hex digits of sha256 over source, declaration
+digest, site language and template. An incremental build stores the
+regions it rendered and carries the others forward from the target's last
+template run. Publish live copies the staged run's
+`source_template_run_id` onto the production run (`deploy-promote.ts`).
+
+**Fingerprint.** A region counts in the page's plugin fingerprint, never in
+its body digest (`content-fingerprint.ts`): a refreshed region moves the
+page's `<lastmod>` the way a plugin-data build does for format 1.
+
+## 3. Keeping regions current
+
+**Marks.** The `page-data` journal consumer
+(`admin-core/src/plugin-data/page-data-marks.ts`,
+`plugin_data.drain_page_data`, drained by the plugin-data tick) reads the
+main-line changes of tables behind region sources. It maps each changed
+row to its key value and the key value to the live pages whose regions
+show it (`deploy_source_regions` of the live runs' template runs; a site
+key marks every region of the source), and marks them in
+`plugin_data_stale_pages` with source `page-data`. A new consumer, or one
+behind the journal's horizon, marks every live region page once. A row
+deleted for good names no key and marks nothing (a soft delete does).
+
+**Re-render.** `runPluginDataBuildIfDue` treats a plugin with region
+sources like a format-1 plugin with `bakedData`. For each marked page it
+finds the page's regions in the live files and asks
+`page_data.render_regions` (`plugin-host/src/page-data/live-regions.ts`)
+for their new text: the stored template, the live rows (`view: "live"`),
+and page links from the live build's routing manifest. Only the bytes
+between the markers change; the existing publishers write the files.
+
+**A region waits** (keeps its published bytes, and its page's mark stays
+pending until the next Publish live) when the live build stored no
+template for it, when the plugin's declaration changed since that build
+(another digest: the template may name fields the rows no longer have),
+when the plugin does not run, or when the render records a failure. The
+tick's message says how many pages wait and why.
+
+## 4. Module templates
+
+A template is a module the plugin ships: name, description, kind, HTML,
+CSS, optional JS, fields, the sources it shows and the page types it fits.
+The AI copies it; the copy belongs to the site.
+
+**Checked before the plugin runs.** A template must pass the checks
+`modules.create` runs on a module's code: the module input's shape,
+script syntax, a section over nothing declared inside a tag, a
+placeholder path its field cannot answer, and script that builds content
+the markup should carry. admin-core sets the checks
+(`setModuleTemplateValidator`, `ops/content/module-templates.ts`); the
+loader runs them before it registers the plugin, and the submission of a
+runtime-installed plugin runs them before the Owner is asked. Links and
+values are checked when a copy is made, against this site. Templates are
+part of the manifest digest.
+
+**Copy.** `insert_module_template` (op
+`modules.insert_from_plugin_template`) creates the module through
+`modules.create` and, with a target (page, template or layout), places it
+through `pages.place_module` in the same transaction. The copy's slug is
+`<plugin>-<template>`, then `-2`, `-3`. Its row remembers where it came
+from (`modules.source_plugin_id`, `source_template`, `source_version`,
+`source_digest`, migration 1051). A template without fields is copied
+like any module written without fields: its literal text becomes fields.
+
+**Updates are offered, never applied.** `list_module_templates`,
+`get_plugin` and the module library (badge "From <plugin>", "Update
+offered") compare a copy's digest with the running template's. A copy is
+never changed by a plugin update: the AI compares and adapts it with
+`update_modules_many`, or inserts a fresh copy.
+
+**Contract check.** The core Stage check `plugin-module-contract`
+([quality-checks.md](./quality-checks.md)) shows each copy made from an
+older plugin version to that plugin's `writeHintsOperation` (kind
+`module`); what the plugin says is a finding with the next step.
+
+**The operator never hears "module".** The tools tell the AI to say what
+now shows where ("comments under every post"), not how it was built
+(CLAUDE.md §1A).
+
+`add_plugin_to_page` refuses a plugin that ships templates and names
+`insert_module_template`.
+
+## 5. Example
+
+A guestbook: visitors sign, the Owner approves, approved entries show
+under the page. The table and source are as in
+[plugin-tables.md](./plugin-tables.md); the template shows the source.
+
+```ts
+// SPDX-License-Identifier: MPL-2.0
+import { definePlugin, type PluginContextTier1 } from "@caelo-cms/plugin-sdk";
+
+export default definePlugin<PluginContextTier1>({
+  slug: "guestbook",
+  version: "2.0.0",
+  tier: 1,
+  manifestFormat: 2,
+  requestedCapabilities: ["list_sources"],
+  schema: {},
+  operations: {},
+  tables: {
+    entries: {
+      description: "Guestbook entries.",
+      columns: { page_id: "uuid", author: "string", status: "enum:new,approved" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["page_id", "author"] },
+      retention: { live: "365d" },
+      dailyCap: 1000,
+    },
+  },
+  listSources: [
+    {
+      name: "guestbook_entries",
+      label: "Guestbook entries",
+      description: "The approved entries of this page, newest first.",
+      from: {
+        table: "entries",
+        key: { page: "page_id" },
+        where: { status: "approved" },
+        order: [{ column: "created_at", dir: "desc" }],
+        max: 50,
+      },
+      fields: { author: { column: "author", type: "text", label: "Author" } },
+    },
+  ],
+  moduleTemplates: [
+    {
+      name: "entry-list",
+      description: "The approved guestbook entries under a page, newest first.",
+      kind: "content",
+      html: `<section class="guestbook"><h2>{{heading}}</h2><ul>{{#guestbook_entries}}<li>{{author}}</li>{{/guestbook_entries}}</ul></section>`,
+      css: ".guestbook ul{list-style:none;padding:0}",
+      fields: [{ name: "heading", kind: "text", label: "Heading", default: "Guestbook" }],
+      sources: ["guestbook_entries"],
+    },
+  ],
+});
+```
+
+The section `{{#guestbook_entries}}` is top-level, in element content,
+over a table without a draft: it becomes a region, and an approved entry
+reaches the live page with the next plugin-data tick.
+
+## 6. Code map
+
+| Piece | Where |
+|---|---|
+| Reader, uses, digests | `packages/plugin-host/src/page-data/{read,declarations,registry}.ts` |
+| Preview | `plugin-host/src/page-data/preview.ts`, `list-source-resolution.ts` |
+| Region recorder and freezing | `packages/shared/src/template-sections.ts`, `lists/resolve.ts` |
+| Region renderer | `packages/shared/src/page-data-regions.ts` |
+| Build | `apps/static-generator/src/{page-data-pass,page-data-regions,page-batch,generate}.ts` |
+| Re-render | `plugin-host/src/page-data/live-regions.ts`, `admin-core/src/plugin-data/build.ts` |
+| Marks | `admin-core/src/plugin-data/page-data-marks.ts`, `ops/plugin-data.ts` |
+| Module templates | `plugin-host/src/page-data/module-templates.ts`, `admin-core/src/ops/content/module-templates.ts`, tools `insert-module-template.ts`, `list-module-templates.ts` |
+| Contract check | `admin-core/src/quality/checks/plugin-module-contract{,-source}.ts` |
+| Schema | `cms_admin` 1050 (regions), 1051 (module origin) |
+| Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |

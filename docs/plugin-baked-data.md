@@ -2,6 +2,12 @@
 
 Issue #1155, CMS_REQUIREMENTS §6.1 / §6.2.
 
+**Format 1.** This page describes `staticRender` with `bakedData`. A
+format-2 plugin declares its data instead (`listSources[].from`), and core
+renders and refreshes it: see [plugin-page-data.md](./plugin-page-data.md).
+The plugin-data build below serves both; the format-1 parts go when the
+last shipped plugin has moved (epic #1893, package D).
+
 A plugin that shows visitor data on pages (comments, ratings, a guestbook) bakes that data into the static HTML with `staticRender`, and its browser runtime (`clientFiles`) fetches what came after the bake (the delta feed, `since` = the bake's `data-baked-at`). Nothing reaches production except a human Publish live (#1154), with one exception: **a plugin-data build**, which puts newly approved items into the HTML and publishes nothing else.
 
 ## The flow

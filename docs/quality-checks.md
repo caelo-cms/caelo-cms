@@ -4,7 +4,7 @@ Every Stage gets a quality audit (epic #727). It runs against the **staged build
 
 ## Shape
 
-- **Registry** (`checks/registry.ts`): Lighthouse plus the *findings checks*. Core registers `structure` (#820), `links` (#849) and `references` (#724). Active plugins contribute through the content feed and their `siteAuditOperation` (see *Plugin contributions* below): one `plugin.<slug>` check each, registered with `{ kind: "plugin", slug }`.
+- **Registry** (`checks/registry.ts`): Lighthouse plus the *findings checks*. Core registers `structure` (#820), `links` (#849), `references` (#724), `security-headers`, `render`, `structured-data` and `plugin-module-contract` (epic #1893). Active plugins contribute through the content feed and their `siteAuditOperation` (see *Plugin contributions* below): one `plugin.<slug>` check each, registered with `{ kind: "plugin", slug }`.
 - **Findings check** (`checks/check.ts`): `{ id, title, scope: "page" | "site", timeoutMs?, run(ctx) }`. A page check gets one page's rendered HTML; a site check gets every page plus `build`, the staged build itself (`baseUrl`, `displayBaseUrl`, `probe(path)`, which asks the staged origin whether it serves a path, and `text(path)`, which reads a file such as `sitemap.xml`, null when the build has none).
 - **Findings** (`checks/findings.ts`): `{ ruleId: "<checkId>/<rule>", severity, pageId?, message, fix?: { tool, hint } }`. The message leads with a short label before the first colon and says what to do next (CLAUDE.md §11). The runner validates every finding with Zod and allows at most `MAX_FINDINGS_PER_CALL` per call.
 - **Gate** (`checks/evaluate.ts`, `gate.ts`): every `error` finding blocks Publish live until it is fixed or the Owner accepts it (per rule and page, bulk acceptance included). Warnings and info are reported and never block.
@@ -173,6 +173,18 @@ Every staged page's JSON-LD, read as ONE graph per page (a search engine resolve
 | `structured-data/not-checked` | warning | The page's JSON-LD is larger than the audit reads (the page-facts JSON-LD budget); the rest is not checked. |
 
 The rules are objective only (epic #1751): whether a node has every property a rich result needs, or whether a value matches the visible text, is a rule of the `seo` plugin, which files its own findings.
+
+## Core check: `plugin-module-contract` (epic #1893)
+
+A module the AI copied from a plugin's module template belongs to the site, and a plugin update never changes it ([plugin-page-data.md](./plugin-page-data.md) §4). When the running plugin is a newer version than the one a copy was made from, the plugin may expect other markup. So the check shows each such copy, as stored on the main line, to that plugin's `writeHintsOperation` (kind `module`), one call per copy, at most 25 per Stage. The calls run in the admin: the audit job asks for the answer as one `source` read (`moduleContract`, `checks/plugin-module-contract-source.ts`). Code: `checks/plugin-module-contract.ts`.
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| `plugin-module-contract/outdated-copy` | error | The plugin says what no longer fits. Fix: `update_modules_many`, comparing with the current template (`list_module_templates`). |
+| `plugin-module-contract/check-failed` | warning | The plugin could not answer; `get_plugin` shows its health. |
+| `plugin-module-contract/limit-reached` | info | More copies than one Stage checks. |
+
+A copy the plugin has nothing to say about passes, and a plugin without a `writeHintsOperation` is never asked.
 
 ## Core check: `references` (#724 rollout F)
 

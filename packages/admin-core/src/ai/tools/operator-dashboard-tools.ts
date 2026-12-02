@@ -268,6 +268,34 @@ function contentFeedLine(
 }
 
 /**
+ * Epic #1893 — a format-2 plugin's tables in one line: each with its
+ * direction (where its rows come from and when they reach visitors) and
+ * its daily cap of visitor inserts.
+ */
+function tablesLine(tables: object): string {
+  const entries = Object.entries(tables as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const parts = entries.map(([name, raw]) => {
+    const t = (raw ?? {}) as {
+      direction?: Record<string, Record<string, unknown>>;
+      dailyCap?: unknown;
+    };
+    const [kind, args] = Object.entries(t.direction ?? {})[0] ?? ["unknown", {}];
+    const how =
+      kind === "collect" || kind === "both"
+        ? `${kind}: visitors write outside, collected within ${String(args.within)}`
+        : kind === "publish"
+          ? `publish: reaches visitors ${args.when === "release" ? "with Publish live" : "at once"}`
+          : kind === "adminOnly"
+            ? `admin only${args.draft ? ", with a draft" : ""}`
+            : kind;
+    return `${name} (${how}${typeof t.dailyCap === "number" ? `, at most ${t.dailyCap} visitor inserts a day` : ""})`;
+  });
+  return parts.join(", ") || "(none)";
+}
+
+/**
  * Epic #1893 — one line per module template: its copies, and UPDATE
  * OFFERED where a copy was made from another version than the running one.
  * A plugin that does not run shows the names its manifest declares.
@@ -324,6 +352,8 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
           : "(none)"
       }${m.config ? "; has settings (get_plugin_config)" : ""}`,
     ];
+    // Epic #1893 — its tables, each with where its rows come from.
+    if (m.tables && typeof m.tables === "object") lines.push(`tables: ${tablesLine(m.tables)}`);
     // Epic #1893 — its ready-made modules and the library's copies of them.
     if (Array.isArray(m.moduleTemplates) && m.moduleTemplates.length > 0) {
       lines.push(...(await moduleTemplateLines(ctx, toolCtx, plugin, m.moduleTemplates)));

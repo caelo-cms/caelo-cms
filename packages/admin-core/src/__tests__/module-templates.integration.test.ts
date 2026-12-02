@@ -115,7 +115,13 @@ beforeAll(async () => {
     (tx) => tx`
       INSERT INTO plugins (id, slug, version, tier, status, manifest_json, manifest_signature, submitted_by)
       VALUES (${PLUGIN_ID}::uuid, ${SLUG}, '1.0.0', 1, 'active',
-              ${JSON.stringify({ moduleTemplates: [TEMPLATE] })}::text::jsonb, 'test-signature',
+              ${JSON.stringify({
+                moduleTemplates: [TEMPLATE],
+                tables: {
+                  comments: { direction: { collect: { within: "1h" } }, dailyCap: 1000 },
+                  posts: { direction: { publish: { when: "release", columns: ["title"] } } },
+                },
+              })}::text::jsonb, 'test-signature',
               ${SYSTEM.actorId}::uuid)`,
   );
   load("1.0.0", TEMPLATE);
@@ -278,6 +284,9 @@ describe("module templates", () => {
       const { getPluginTool } = await import("../ai/tools/operator-dashboard-tools.js");
       const detail = await getPluginTool.handler(AI, { slug: SLUG }, toolCtx);
       expect(detail.content).toContain("module template comment-list: copies:");
+      expect(detail.content).toContain(
+        "tables: comments (collect: visitors write outside, collected within 1h, at most 1000 visitor inserts a day), posts (publish: reaches visitors with Publish live)",
+      );
       expect(detail.content).toContain("UPDATE OFFERED");
       // The copies keep the markup they were made with.
       expect((await copies()).every((c) => c.html === TEMPLATE.html)).toBe(true);
