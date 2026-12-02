@@ -691,6 +691,49 @@ describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
   });
 });
 
+describe("whole tables are read only up to their allowance (#1845 review, X14)", () => {
+  it("stops reading a run input table one row past what it may take", async () => {
+    await fresh(["p0"]);
+    const rows = Array.from({ length: 3000 }, (_, i) => ({ term: `${i}:${"x".repeat(200)}` }));
+    for (let i = 0; i < rows.length; i += 1000) {
+      const seeded = await runPluginOperation({
+        pluginSlug: SLUG,
+        operationName: "seed",
+        args: { table: "glossary", rows: rows.slice(i, i + 1000) },
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      });
+      expect(seeded.ok).toBe(true);
+    }
+    // Count the rows the host's reads hand back.
+    const found = registry.lookup("plugin_storage.read_all");
+    if (!found.ok) throw new Error("plugin_storage.read_all is not registered");
+    const readAll = found.value as unknown as {
+      handler: (...a: unknown[]) => Promise<{ ok: boolean; value?: { rows: unknown[] } }>;
+    };
+    const handler = readAll.handler;
+    let read = 0;
+    readAll.handler = async (...a: unknown[]) => {
+      const r = await handler(...a);
+      if (r.ok) read += r.value?.rows.length ?? 0;
+      return r;
+    };
+    try {
+      await runPluginOperation({
+        pluginSlug: SLUG,
+        operationName: "ask",
+        args: {},
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      });
+      const slice = await pass();
+      expect(slice.failed[SLUG]).toContain("takes more than the 262144 bytes");
+    } finally {
+      readAll.handler = handler;
+    }
+    expect(read).toBeGreaterThan(0);
+    expect(read).toBeLessThan(2000);
+  });
+});
+
 describe("a release waits only for a plugin that runs (#1845 review, X13)", () => {
   it("the backstop ends the wait of a plugin that was deactivated", async () => {
     await fresh(["p0"]);

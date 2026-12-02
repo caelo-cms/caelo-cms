@@ -11,7 +11,7 @@ import {
   type ContentFeedDraftItems,
   FEED_DRAFT_CALL_ITEMS,
 } from "@caelo-cms/plugin-sdk";
-import { draftCalls, parseDraftAnswer } from "./draft.js";
+import { draftCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
 
 const page = (id: string): ContentFeedDraftItem<never> => ({
   id,
@@ -63,5 +63,79 @@ describe("parseDraftAnswer", () => {
         ],
       }),
     ).toContain("answered findings on a draft call");
+  });
+});
+
+/** #1845 review (X5) — the host reads for a plugin only what its own call could read. */
+describe("draftReadRefusal and needs", () => {
+  const sub = (
+    provenance: "release" | "runtime-authored",
+    kinds: [string, { details?: string[] }][],
+    approval: { capabilities: string[]; cmsOperations?: string[] },
+  ) =>
+    ({
+      plugin: {
+        slug: "p",
+        provenance,
+        definition: { requestedCapabilities: approval.capabilities },
+        externalApproval:
+          provenance === "runtime-authored"
+            ? { capabilities: approval.capabilities, cmsOperations: approval.cmsOperations }
+            : undefined,
+      },
+      kinds: new Map(kinds.map(([k, s]) => [k, { feed: "draft", items: k, ...s }])),
+      own: null,
+    }) as unknown as Parameters<typeof draftReadRefusal>[0];
+
+  it("refuses a detail whose read the receipt does not approve, for an installed plugin", () => {
+    const refused = draftReadRefusal(
+      sub("runtime-authored", [["pages", { details: ["content"] }]], {
+        capabilities: ["page_output", "change_journal", "cms_admin"],
+        cmsOperations: ["pages.list"],
+      }),
+    );
+    expect(refused).toContain("page_module_content.list_for_pages");
+    expect(
+      draftReadRefusal(
+        sub("runtime-authored", [["pages", { details: ["content"] }]], {
+          capabilities: ["page_output", "change_journal", "cms_admin"],
+          cmsOperations: ["pages.list", "page_module_content.list_for_pages"],
+        }),
+      ),
+    ).toBeNull();
+    // The layouts' placements are what pages.list_shared_content reads.
+    expect(
+      draftReadRefusal(
+        sub("runtime-authored", [["modules", { details: ["layoutPlacements"] }]], {
+          capabilities: ["page_output", "change_journal", "cms_admin"],
+          cmsOperations: ["modules.list"],
+        }),
+      ),
+    ).toContain("pages.list_shared_content");
+  });
+
+  it("refuses a shipped plugin without the cms_admin grant too", () => {
+    expect(
+      draftReadRefusal(
+        sub("release", [["modules", {}]], { capabilities: ["page_output", "change_journal"] }),
+      ),
+    ).toContain("holds no cms_admin grant");
+  });
+
+  it("refuses needs of a kind the plugin does not subscribe to", () => {
+    expect(
+      parseDraftAnswer(
+        "p",
+        { needs: { pages: ["00000000-0000-4000-8000-000000000001"] } },
+        new Set(["modules"]),
+      ),
+    ).toContain("pages in needs, which it does not subscribe to");
+    expect(
+      parseDraftAnswer(
+        "p",
+        { needs: { modules: ["00000000-0000-4000-8000-000000000001"] } },
+        new Set(["modules"]),
+      ),
+    ).toMatchObject({ needs: { items: { modules: ["00000000-0000-4000-8000-000000000001"] } } });
   });
 });

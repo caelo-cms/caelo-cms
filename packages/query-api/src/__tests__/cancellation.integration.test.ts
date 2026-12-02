@@ -219,6 +219,39 @@ describe("#1843 — cancellation down to the SQL statement", () => {
     }
   }, 20_000);
 
+  it("an abort as the transaction begins stops it before its work runs (#1845 review, X15)", async () => {
+    // The abort lands between BEGIN and the transaction's tag: before the
+    // fix the listener existed already, its cancel found no backend by the
+    // tag, and the whole transaction ran and committed.
+    const caller = new AbortController();
+    let armed = true;
+    const early = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: 2,
+      onStatement: (statement) => {
+        if (armed && statement === "BEGIN") {
+          armed = false;
+          caller.abort(new Error("the caller stopped waiting"));
+        }
+      },
+    });
+    let ran = false;
+    try {
+      await expect(
+        withCancellation(caller.signal, () =>
+          early.withAdminTransaction(ctx, async () => {
+            ran = true;
+            return "ran";
+          }),
+        ),
+      ).rejects.toBeInstanceOf(OperationCancelledError);
+      expect(ran).toBe(false);
+    } finally {
+      await early.close();
+    }
+  });
+
   it("changes nothing outside a cancellation scope", async () => {
     const r = await execute(registry, adapter, ctx, "test.cancel_sleep", { seconds: 0 });
     expect(r.ok).toBe(true);

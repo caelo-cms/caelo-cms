@@ -27,8 +27,10 @@ import {
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { type ExecutionContext, pluginValueOf } from "@caelo-cms/shared";
+import { describeFeedWait, type ExecutionContext, pluginValueOf } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
+import { holdForFeed } from "../quality/feed-hold.js";
 import { registerAdminOps } from "../register.js";
 
 /** Entries with their plugin values unwrapped (#1729: checked values stay the plugin's until they land). */
@@ -928,6 +930,84 @@ describe("#451 — consent-manager", () => {
     const decided = await call("classify_embed", { moduleId: id, category: "marketing" });
     if (!decided.ok) throw new Error(JSON.stringify(decided.error));
     expect((await audit()).some((f) => f.message.includes("t451-pending"))).toBe(false);
+  });
+
+  it("the Stage audit waits for consent's draft feed, then names the unreviewed embed (#1845 review, X4)", async () => {
+    await drain();
+    const [plugin] = await sqlSystem(
+      async (tx) =>
+        (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`) as {
+          id: string;
+        }[],
+    );
+    const pluginId = plugin?.id as string;
+    // Its draft pass is due (a new version, say) when a chat adds an embed
+    // nobody ruled on and Stages.
+    const asked = await execute(registry, adapter, SYS_CTX, "content_feed.draft_step", {
+      kind: "request",
+      pluginId,
+    });
+    if (!asked.ok) throw new Error(JSON.stringify(asked.error));
+    const mod = await execute(registry, adapter, SYS_CTX, "modules.create", {
+      slug: "t451-x4-pending",
+      displayName: "Pending embed during the pass",
+      html: '<iframe src="https://player.x4-vendor.example/v"></iframe>',
+      css: "",
+      js: "",
+      fields: [],
+    });
+    if (!mod.ok) throw new Error(JSON.stringify(mod.error));
+    const { deployRunId, auditRunId } = await sqlSystem(async (tx) => {
+      const [run] =
+        (await tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
+        SELECT t.id, ${SYS_CTX.actorId}::uuid, 'succeeded', now(), now() FROM deploy_targets t
+        WHERE t.name = 'staging' RETURNING id::text AS id`) as { id: string }[];
+      const [audit] =
+        (await tx`INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification)
+        VALUES (${run?.id}::uuid, ${SYS_CTX.actorId}::uuid, 'queued',
+                '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb)
+        RETURNING id::text AS id`) as { id: string }[];
+      return { deployRunId: run?.id as string, auditRunId: audit?.id as string };
+    });
+    try {
+      // The audit holds, and says for whom.
+      const held = await holdForFeed({ adapter, registry }, [auditRunId]);
+      expect(describeFeedWait(held.get(auditRunId) ?? [])).toContain("consent-manager");
+      // Its whole-site call refuses while the feed has not caught up.
+      const site = qualityAuditJobKind.actions["plugin-findings"];
+      if (!site) throw new Error("the audit answers no plugin-findings report");
+      const ask = () =>
+        site.handle(
+          { adapter, registry },
+          auditRunId,
+          {
+            slug: "consent-manager",
+            label: "site",
+            args: { pages: [], pageUrlStyle: "directory" },
+          },
+          { helperId: null, attempt: 1 },
+        );
+      await expect(ask()).rejects.toThrow("consent-manager");
+      // The feed takes in the change and ends its pass: the audit starts,
+      // and names the embed.
+      await drain();
+      await drain();
+      expect((await holdForFeed({ adapter, registry }, [auditRunId])).size).toBe(0);
+      await sqlSystem(
+        (tx) =>
+          tx`UPDATE quality_audit_runs SET status = 'running', started_at = now() WHERE id = ${auditRunId}::uuid`,
+      );
+      const answer = (await ask()).value as { findings: { rule: string; message: string }[] };
+      expect(answer.findings.filter((f) => f.message.includes("t451-x4-pending"))).toEqual([
+        expect.objectContaining({ rule: "embed-not-reviewed" }),
+      ]);
+    } finally {
+      await sqlSystem(async (tx) => {
+        await tx`DELETE FROM quality_audit_plugin_calls WHERE audit_run_id = ${auditRunId}::uuid`;
+        await tx`DELETE FROM quality_audit_runs WHERE id = ${auditRunId}::uuid`;
+        await tx`DELETE FROM deploy_runs WHERE id = ${deployRunId}::uuid`;
+      });
+    }
   });
 
   it("resolves the category list for a module in the LAYOUT", async () => {
