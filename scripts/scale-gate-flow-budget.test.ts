@@ -189,7 +189,7 @@ describe("flow budget (#1853)", () => {
   });
 
   it("records the small size's numbers, whole reads and growth per page, keeping the decisions", () => {
-    const recorded = recordFlowBudgets(budgets, [100, 1000], small, large);
+    const recorded = recordFlowBudgets(budgets, [100, 1000], [{ small, large }]);
     expect(recorded.flows.stage).toEqual({
       statements: 2000,
       buffers: 30_000,
@@ -200,7 +200,7 @@ describe("flow budget (#1853)", () => {
     expect(recorded.flows["agent reads"]?.notFlat).toContain("FIXME(#1853)");
     expect(recorded.flows["agent reads"]?.perPage).toEqual({ statements: 0.03, buffers: 35.6 });
     expect(recorded.flows["editor load"]?.wholeReads).toEqual({ small: [], large: ["page_types"] });
-    expect(recordFlowBudgets(null, [100, 1000], small, large).flows.stage).toEqual({
+    expect(recordFlowBudgets(null, [100, 1000], [{ small, large }]).flows.stage).toEqual({
       statements: 2000,
       buffers: 30_000,
       growth: "flat",
@@ -208,5 +208,50 @@ describe("flow budget (#1853)", () => {
     });
     // What it records passes its own check.
     expect(checkFlowBudgets(recorded, small, large).failures).toEqual([]);
+  });
+
+  it("records several runs: the highest counts, every whole read, and each flow's noise measured", () => {
+    const again = {
+      small: {
+        ...small,
+        "editor load": { statements: 300, buffers: 2300, wholeReads: ["modules"] },
+        stage: { statements: 2050, buffers: 30_300 },
+      },
+      large: {
+        ...large,
+        stage: { statements: 3900, buffers: 121_000 },
+      },
+    };
+    const recorded = recordFlowBudgets(budgets, [100, 1000], [{ small, large }, again]);
+    // Statements repeat exactly: held exactly. Buffers spread 15 %.
+    expect(recorded.flows["editor load"]).toEqual({
+      statements: 300,
+      buffers: 2300,
+      growth: "flat",
+      noise: 0.01,
+      bufferNoise: 0.15,
+      wholeReads: { small: ["modules"], large: ["page_types"] },
+    });
+    // 2,000 and 2,050 statements: 2.5 %, rounded up; growth per page the
+    // larger of (3,800 - 2,000) / 900 and (3,900 - 2,050) / 900.
+    expect(recorded.flows.stage).toEqual({
+      statements: 2050,
+      buffers: 30_300,
+      growth: "pages",
+      perPage: { statements: 2.06, buffers: 100.8 },
+      noise: 0.03,
+      bufferNoise: 0.02,
+    });
+    // Each run passes what the runs recorded.
+    expect(checkFlowBudgets(recorded, small, large).failures).toEqual([]);
+    expect(checkFlowBudgets(recorded, again.small, again.large).failures).toEqual([]);
+    // A failed run is no measurement.
+    const failedRun = {
+      small: { ...small, stage: { statements: 10, buffers: 10, note: "failed: build" } },
+      large,
+    };
+    expect(
+      recordFlowBudgets(budgets, [100, 1000], [failedRun, { small, large }]).flows.stage,
+    ).toMatchObject({ statements: 2000, noise: 0.05 });
   });
 });

@@ -33,9 +33,12 @@
  *   bun scripts/scale-gate/flow-budget.ts --small flows-362.json \
  *     --large flows-3620.json [--budgets scripts/scale-gate/flow-budgets.json] [--record]
  *
- * `--record` writes the budgets file from the two profiles, keeping every
- * flow's `growth`, `noise` and `notFlat`: run it after a deliberate change
- * and review the diff like code.
+ * `--record` writes the budgets file from profile pairs of the same code,
+ * one pair per run of the job (`--small a/flows-362.json,b/flows-362.json
+ * --large a/flows-3620.json,b/flows-3620.json`): the highest counts, and
+ * each flow's noise measured from the spread between the runs. It keeps
+ * every flow's `growth` and `notFlat`. Run it after a deliberate change,
+ * from five runs or more, and review the diff like code.
  */
 
 /** What the check reads of one measured flow (`FlowCost` of profile-flows.ts). */
@@ -241,41 +244,92 @@ export function checkFlowBudgets(
   return { report, failures };
 }
 
+/** The profiles of one run of the job: the small and the large size. */
+export interface ProfilePair {
+  readonly small: Readonly<Record<string, MeasuredFlow>>;
+  readonly large: Readonly<Record<string, MeasuredFlow>>;
+}
+
+/** Spread of `values` above their least: (max - min) / min, 0 for one value. */
+function spread(values: readonly number[]): number {
+  const least = Math.min(...values);
+  return least > 0 ? (Math.max(...values) - least) / least : 0;
+}
+
+/** Rounded up to hundredths, at least `floor`. */
+function noiseOf(measured: number, floor: number): number {
+  return Math.max(floor, Math.ceil(measured * 100 - 1e-9) / 100);
+}
+
 /**
- * The budgets a pair of profiles record: each flow's numbers at the small
- * size, the tables it reads whole at each size, and for a `pages` or
- * `notFlat` flow its growth per added page, rounded up. What a flow may
- * grow with (`growth`), its noise and its `notFlat` reason are decisions,
- * kept from `previous`; a flow new to the file starts flat with 1 % noise.
+ * The budgets profile pairs of the same code record (one pair per run of
+ * the job). Per flow: the highest count at the small size, every table a
+ * run read whole at each size, and for a `pages` or `notFlat` flow the
+ * highest growth per added page, rounded up. With two pairs or more, the
+ * flow's `noise` and `bufferNoise` are measured: the spread of its counts
+ * between the runs, at whichever size spreads more (at least 1 % for
+ * statements, 2 % for buffers). So the bar is the highest count seen plus
+ * the whole spread seen, and a flow that repeats exactly is held exactly.
+ * With one pair the noise is kept from `previous`. What a flow may grow
+ * with (`growth`) and its `notFlat` reason are decisions, kept from
+ * `previous`; a flow new to the file starts flat.
  */
 export function recordFlowBudgets(
   previous: FlowBudgets | null,
   pages: readonly [number, number],
-  small: Readonly<Record<string, MeasuredFlow>>,
-  large: Readonly<Record<string, MeasuredFlow>>,
+  pairs: readonly ProfilePair[],
 ): FlowBudgets {
+  const first = pairs[0];
+  if (!first) throw new Error("recordFlowBudgets needs at least one pair of profiles");
+  const added = pages[1] - pages[0];
   const flows: Record<string, FlowBudget> = {};
-  for (const [name, s] of Object.entries(small)) {
-    const l = large[name];
+  for (const name of Object.keys(first.small)) {
+    const runs = pairs.flatMap((p) => {
+      const s = p.small[name];
+      const l = p.large[name];
+      const failed = (f: MeasuredFlow | undefined) => !f || f.note?.startsWith("failed");
+      return failed(s) || failed(l) ? [] : [{ s: s as MeasuredFlow, l: l as MeasuredFlow }];
+    });
+    if (runs.length === 0) throw new Error(`${name}: no pair of profiles measured it`);
     const was = previous?.flows[name];
     const growth = was?.growth ?? "flat";
     const perPage =
-      (growth === "pages" || was?.notFlat) && l
+      growth === "pages" || was?.notFlat
         ? {
             statements:
-              Math.ceil(((l.statements - s.statements) / (pages[1] - pages[0])) * 100) / 100,
-            buffers: Math.ceil(((l.buffers - s.buffers) / (pages[1] - pages[0])) * 10) / 10,
+              Math.ceil(
+                Math.max(...runs.map((r) => (r.l.statements - r.s.statements) / added)) * 100,
+              ) / 100,
+            buffers:
+              Math.ceil(Math.max(...runs.map((r) => (r.l.buffers - r.s.buffers) / added)) * 10) /
+              10,
           }
         : undefined;
-    const wholeSmall = [...(s.wholeReads ?? [])].sort();
-    const wholeLarge = [...(l?.wholeReads ?? [])].sort();
+    const measured = runs.length >= 2;
+    const noise = measured
+      ? noiseOf(
+          Math.max(
+            spread(runs.map((r) => r.s.statements)),
+            spread(runs.map((r) => r.l.statements)),
+          ),
+          0.01,
+        )
+      : (was?.noise ?? 0.01);
+    const bufferNoise = measured
+      ? noiseOf(
+          Math.max(spread(runs.map((r) => r.s.buffers)), spread(runs.map((r) => r.l.buffers))),
+          0.02,
+        )
+      : was?.bufferNoise;
+    const wholeSmall = [...new Set(runs.flatMap((r) => r.s.wholeReads ?? []))].sort();
+    const wholeLarge = [...new Set(runs.flatMap((r) => r.l.wholeReads ?? []))].sort();
     flows[name] = {
-      statements: s.statements,
-      buffers: s.buffers,
+      statements: Math.max(...runs.map((r) => r.s.statements)),
+      buffers: Math.max(...runs.map((r) => r.s.buffers)),
       growth,
       ...(perPage ? { perPage } : {}),
-      noise: was?.noise ?? 0.01,
-      ...(was?.bufferNoise !== undefined ? { bufferNoise: was.bufferNoise } : {}),
+      noise,
+      ...(bufferNoise !== undefined ? { bufferNoise } : {}),
       ...(was?.notFlat ? { notFlat: was.notFlat } : {}),
       ...(wholeSmall.length + wholeLarge.length > 0
         ? { wholeReads: { small: wholeSmall, large: wholeLarge } }
@@ -291,12 +345,19 @@ function arg(flag: string): string | undefined {
 }
 
 async function main(): Promise<void> {
-  const smallPath = arg("--small");
-  const largePath = arg("--large");
-  if (!smallPath || !largePath) throw new Error("--small and --large (profile-flows.ts outputs)");
+  const smallPaths = arg("--small")?.split(",");
+  const largePaths = arg("--large")?.split(",");
+  if (!smallPaths || !largePaths || smallPaths.length !== largePaths.length) {
+    throw new Error(
+      "--small and --large (profile-flows.ts outputs; with --record, comma-separated lists of one pair per run)",
+    );
+  }
   const budgetsPath = arg("--budgets") ?? new URL("./flow-budgets.json", import.meta.url).pathname;
-  const small = (await Bun.file(smallPath).json()) as Record<string, MeasuredFlow>;
-  const large = (await Bun.file(largePath).json()) as Record<string, MeasuredFlow>;
+  const read = (path: string) => Bun.file(path).json() as Promise<Record<string, MeasuredFlow>>;
+  const pairs: ProfilePair[] = [];
+  for (const [i, smallPath] of smallPaths.entries()) {
+    pairs.push({ small: await read(smallPath), large: await read(largePaths[i] as string) });
+  }
   const budgetsFile = Bun.file(budgetsPath);
   const previous = (await budgetsFile.exists())
     ? ((await budgetsFile.json()) as FlowBudgets)
@@ -308,7 +369,7 @@ async function main(): Promise<void> {
         ? ([pagesArg[0] as number, pagesArg[1] as number] as const)
         : previous?.pages;
     if (!pages) throw new Error("--record needs --pages <small>,<large> the first time");
-    const recorded = recordFlowBudgets(previous, pages, small, large);
+    const recorded = recordFlowBudgets(previous, pages, pairs);
     // The page pair on one line, as the formatter keeps it.
     const json = JSON.stringify(recorded, null, 2).replace(
       /"pages": \[\s+(\d+),\s+(\d+)\s+\]/,
@@ -321,7 +382,9 @@ async function main(): Promise<void> {
     return;
   }
   if (!previous) throw new Error(`${budgetsPath} does not exist: record it first (--record)`);
-  const verdict = checkFlowBudgets(previous, small, large);
+  const [pair, ...more] = pairs;
+  if (!pair || more.length > 0) throw new Error("the check takes one pair of profiles");
+  const verdict = checkFlowBudgets(previous, pair.small, pair.large);
   console.log(
     `[flow-budget] per flow at ${previous.pages[0]} / ${previous.pages[1]} pages:\n${verdict.report.join("\n")}`,
   );
