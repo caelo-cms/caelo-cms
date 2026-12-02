@@ -1024,27 +1024,21 @@ const holds = new ChangeConsumerHolds();
  * every time, and fewer rounds run.
  *
  * Not throttling (#1253): the work is the same, only its drain waits for
- * the end of the call that caused it, and never longer than
- * {@link CHANGE_CONSUMER_HOLD_MAX_MS}: a call that runs longer (a Stage,
- * an image) ends its hold then, by a timer that lives only as long as the
- * call; and while other calls' holds stay open, a wake-up that waited that
- * long runs at the next wake-up, request start or tick. The drain is not
- * waited for: the call answers as before.
+ * the end of the call that caused it. No timer ends a hold (#1140, CLAUDE.md
+ * §11.B): a wake-up that has waited {@link CHANGE_CONSUMER_HOLD_MAX_MS}
+ * runs at the next wake-up (the call's own next commit), the next request
+ * start or the next tick, whatever holds are open, so a long call (a
+ * Stage, an image) or overlapping calls never stall the consumers longer.
+ * The drain starts inside the request whose call ends (as a due retry does
+ * at a request start, {@link resumeDueChangeConsumers}) and is not waited
+ * for: the call answers as before.
  */
 export async function withChangeConsumersHeld<T>(work: () => Promise<T>): Promise<T> {
   holds.open();
-  let closed = false;
-  const close = (): void => {
-    if (closed) return;
-    closed = true;
-    if (holds.close()) void activeLoop?.drain();
-  };
-  const cap = setTimeout(close, CHANGE_CONSUMER_HOLD_MAX_MS);
   try {
     return await work();
   } finally {
-    clearTimeout(cap);
-    close();
+    if (holds.close()) void activeLoop?.drain();
   }
 }
 let startingLoop: Promise<ChangeConsumersHandle> | null = null;

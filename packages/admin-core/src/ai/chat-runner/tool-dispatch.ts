@@ -55,6 +55,10 @@ import type {
  * Guarded by `isE2eAutoApproveEnabled()` at the call site; NEVER runs
  * under NODE_ENV=production.
  */
+
+/** #1853 — tools whose call runs child turns: not held (see the dispatch below). */
+const SUBAGENT_SPAWN_TOOLS: ReadonlySet<string> = new Set(["spawn_subagent", "spawn_subagents"]);
+
 export async function autoApproveChatProposals(
   registry: OperationRegistry,
   adapter: DatabaseAdapter,
@@ -329,7 +333,13 @@ export async function dispatchToolCall(
     // runPluginOperation. Built-in tools fall through to tools.dispatch.
     const pluginTool = pluginToolsRegistry.resolve(call.name);
     // #1853 — the call's writes wake the change consumers once, after it.
-    const dispatchPromise: Promise<ToolDispatchResult> = withChangeConsumersHeld(() =>
+    // A subagent spawn is not held: its child turns are tool calls of their
+    // own (each held), and a hold around them would delay the consumers for
+    // the whole child run.
+    const hold = SUBAGENT_SPAWN_TOOLS.has(call.name)
+      ? <T>(work: () => Promise<T>) => work()
+      : withChangeConsumersHeld;
+    const dispatchPromise: Promise<ToolDispatchResult> = hold(() =>
       pluginTool
         ? runPluginOperation({
             pluginSlug: pluginTool.pluginSlug,
