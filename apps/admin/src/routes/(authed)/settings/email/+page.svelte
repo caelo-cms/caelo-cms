@@ -2,6 +2,7 @@
   // SPDX-License-Identifier: MPL-2.0
   import { Mail } from "lucide-svelte";
   import { enhance } from "$app/forms";
+  import GatewayMailCard from "#lib/components/GatewayMailCard.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -166,6 +167,8 @@
       </form>
     </CardContent>
   </Card>
+
+  <GatewayMailCard settings={data.gatewayMail} health={data.gatewayMailHealth} />
 
   {#if data.config.transport === "resend"}
     <Card>

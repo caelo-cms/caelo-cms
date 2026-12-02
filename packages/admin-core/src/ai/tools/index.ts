@@ -133,6 +133,15 @@ import {
 } from "./list-type-tools.js";
 import { loadSkillTool } from "./load-skill.js";
 import { logPageEditTool } from "./log-page-edit.js";
+import {
+  getGatewayMailTool,
+  getMailDesignTool,
+  previewMailTool,
+  proposeSetGatewayMailTool,
+  sendTestMailTool,
+  setMailFrameTool,
+  setMailTemplatesManyTool,
+} from "./mail-design.js";
 import { mapExternalPageTypesTool } from "./map-external-page-types.js";
 import { checkRunBudgetTool, setMigrationBudgetTool } from "./migration-budget.js";
 import { moveModuleTool } from "./move-module.js";
@@ -652,6 +661,14 @@ export function createDefaultToolRegistry(): ToolRegistry {
   registry.register(proposeSetPluginAiCostCapTool);
   registry.register(proposeSetMailCapsTool);
   registry.register(getMailCapsTool);
+  // Epic #1893 part C — the site's mail design and the gateways' mail settings.
+  registry.register(getMailDesignTool);
+  registry.register(setMailFrameTool);
+  registry.register(setMailTemplatesManyTool);
+  registry.register(previewMailTool);
+  registry.register(sendTestMailTool);
+  registry.register(getGatewayMailTool);
+  registry.register(proposeSetGatewayMailTool);
   // #1654 — the visitor AI: settings through the owner-settings gate.
   registry.register(proposeSetVisitorAiTool);
   registry.register(getVisitorAiTool);

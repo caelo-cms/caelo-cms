@@ -21,6 +21,7 @@ import { type ExecutionContext, err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../../audit.js";
+import { parseUntrustedRows } from "../../untrusted/public-data.js";
 import {
   errorMessage,
   handlerError,
@@ -300,3 +301,52 @@ export async function applyGatewayMailProposal(
   const r = await setGatewayMailOp.handler(ctx, patch, tx);
   return r.ok ? null : `gateway_mail.set failed: ${errorMessage(r.error)}`;
 }
+
+const healthRow = z.object({
+  outcome: z.enum(["reserved", "sent", "failed", "capped", "held", "summarised", "not-set-up"]),
+  n: z.number().int().min(0),
+});
+const errorRow = z.object({ error: z.string().max(500) });
+
+export const gatewayMailHealthOp = defineOperation({
+  name: "gateway_mail.health",
+  readScope: "request",
+  actorScope: ["human", "ai", "system"],
+  database: "cms_public",
+  input: z.object({}).strict(),
+  output: z.object({
+    /** Mails of the live gateway in the last 24 hours, by outcome. */
+    last24h: z.record(z.string(), z.number()),
+    /** The latest distinct send errors, as the gateway wrote them: untrusted text. */
+    recentErrors: z.array(z.string()),
+    /** Rows that failed validation (the ledger is attacker-writable, #635). */
+    dropped: z.number(),
+  }),
+  handler: async (_ctx, _input, tx) => {
+    const counts = parseUntrustedRows(
+      "gateway_mail.health",
+      healthRow,
+      (await tx.execute(sql`
+        SELECT outcome, count(*)::int AS n FROM gateway_mail_deliveries
+        WHERE created_at > now() - interval '24 hours' GROUP BY outcome
+      `)) as unknown as unknown[],
+    );
+    const errors = parseUntrustedRows(
+      "gateway_mail.health",
+      errorRow,
+      (await tx.execute(sql`
+        SELECT error FROM (
+          SELECT error, max(created_at) AS at FROM gateway_mail_deliveries
+          WHERE created_at > now() - interval '24 hours' AND outcome IN ('failed', 'not-set-up')
+            AND error IS NOT NULL
+          GROUP BY error
+        ) e ORDER BY at DESC LIMIT 3
+      `)) as unknown as unknown[],
+    );
+    return ok({
+      last24h: Object.fromEntries(counts.rows.map((r) => [r.outcome, r.n])),
+      recentErrors: errors.rows.map((r) => r.error),
+      dropped: counts.dropped + errors.dropped,
+    });
+  },
+});

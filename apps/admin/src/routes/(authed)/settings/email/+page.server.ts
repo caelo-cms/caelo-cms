@@ -8,12 +8,30 @@
  * missing, so this action only shapes the form into the stored config.
  */
 
-import { describeError } from "@caelo-cms/admin-core";
+import { describeError, removeGatewayMailKey, storeGatewayMailKey } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
 import { fail } from "@sveltejs/kit";
 import { requirePermission } from "#lib/server/guards.js";
 import { getQueryContext } from "#lib/server/query.js";
 import type { Actions, PageServerLoad } from "./$types";
+
+/** Epic #1893 part C — one gateway's mail settings (`gateway_mail.get`). */
+interface GatewayMail {
+  fromAddress: string | null;
+  fromName: string | null;
+  smtp: { host: string; port: number; secure: boolean } | null;
+  perRecipientPerDay: number;
+  sitePerHour: number;
+  teamPerHour: number;
+  key: { transport: "resend" | "smtp" | null; setAt: string | null };
+}
+
+/** The live gateway's ledger of the last 24 hours, read as untrusted data (#635). */
+interface GatewayMailHealth {
+  last24h: Record<string, number>;
+  recentErrors: string[];
+  dropped: number;
+}
 
 /** #1337 — the Owner's caps on visitor mail (`mail_caps.get`). */
 interface MailCaps {
@@ -28,6 +46,11 @@ export const load: PageServerLoad = async ({ locals }) => {
   const capsResult = await execute(registry, adapter, locals.ctx, "mail_caps.get", {});
   if (!capsResult.ok) throw new Error(`mail_caps.get: ${describeError(capsResult.error)}`);
   const mailCaps = (capsResult.value as { caps: MailCaps }).caps;
+  const gm = await execute(registry, adapter, locals.ctx, "gateway_mail.get", {});
+  if (!gm.ok) throw new Error(`gateway_mail.get: ${describeError(gm.error)}`);
+  const gatewayMail = gm.value as { live: GatewayMail; staging: GatewayMail };
+  const health = await execute(registry, adapter, locals.ctx, "gateway_mail.health", {});
+  const gatewayMailHealth = health.ok ? (health.value as GatewayMailHealth) : null;
   const r = await execute(registry, adapter, locals.ctx, "email_config.get", {});
   if (!r.ok) {
     return {
@@ -39,6 +62,8 @@ export const load: PageServerLoad = async ({ locals }) => {
       },
       error: r.error.kind,
       mailCaps,
+      gatewayMail,
+      gatewayMailHealth,
     };
   }
   return {
@@ -54,7 +79,14 @@ export const load: PageServerLoad = async ({ locals }) => {
     ).config,
     error: null,
     mailCaps,
+    gatewayMail,
+    gatewayMailHealth,
   };
+};
+
+const environmentOf = (form: FormData) => {
+  const v = form.get("environment");
+  return v === "live" || v === "staging" ? v : null;
 };
 
 /**
@@ -136,6 +168,66 @@ export const actions: Actions = {
     });
     if (!r.ok) return fail(400, { error: describeError(r.error) });
     return { ok: true, message: "Mail caps saved." };
+  },
+  /**
+   * Epic #1893 part C — one gateway's sender, SMTP server and caps. A human
+   * saves them directly; the AI proposes (propose_set_gateway_mail).
+   */
+  saveGatewayMail: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const environment = environmentOf(form);
+    if (!environment) return fail(400, { error: "Choose the live or the staging gateway." });
+    const text = (k: string) => String(form.get(k) ?? "").trim();
+    const num = (k: string) => Number.parseInt(text(k), 10);
+    const host = text("smtpHost");
+    const { adapter, registry } = getQueryContext();
+    const r = await execute(registry, adapter, locals.ctx, "gateway_mail.set", {
+      environment,
+      fromAddress: text("fromAddress") || null,
+      fromName: text("fromName") || null,
+      smtp: host ? { host, port: num("smtpPort"), secure: text("smtpEncryption") === "tls" } : null,
+      perRecipientPerDay: num("perRecipientPerDay"),
+      sitePerHour: num("sitePerHour"),
+      teamPerHour: num("teamPerHour"),
+    });
+    if (!r.ok) return fail(400, { error: describeError(r.error) });
+    return {
+      ok: true,
+      message: `The ${environment} gateway's mail settings are saved. The gateway sends with them within seconds.`,
+    };
+  },
+  /** Epic #1893 part C — store one gateway's send-only key; it is never shown again. */
+  storeGatewayMailKey: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const transport = form.get("transport");
+    const { adapter, registry } = getQueryContext();
+    const r = await storeGatewayMailKey(registry, adapter, locals.ctx, {
+      environment: environmentOf(form),
+      transport,
+      ...(transport === "smtp"
+        ? { user: String(form.get("user") ?? "").trim(), pass: String(form.get("pass") ?? "") }
+        : { apiKey: String(form.get("apiKey") ?? "").trim() }),
+    });
+    if (!r.ok) return fail(422, { error: `${r.error}. ${r.nextStep}` });
+    return {
+      ok: true,
+      message:
+        "Key stored. It is never shown again, not even to you. The gateway uses it from its next mail.",
+    };
+  },
+  removeGatewayMailKey: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const environment = environmentOf(await request.formData());
+    if (!environment) return fail(400, { error: "Choose which gateway's key to remove." });
+    const { adapter, registry } = getQueryContext();
+    const r = await removeGatewayMailKey(registry, adapter, locals.ctx, environment);
+    if (!r.ok) return fail(422, { error: `${r.error}. ${r.nextStep}` });
+    return {
+      ok: true,
+      message: `Key removed: the ${environment} gateway sends no mail now. Revoke the key at the provider too.`,
+    };
   },
   /** #1337 — the sending domain's DNS records as the provider sees them. */
   checkDomain: async ({ request, locals }) => {

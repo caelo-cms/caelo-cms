@@ -125,6 +125,11 @@ export {
   createAdminMailSender,
 } from "./email/declared-send.js";
 export {
+  type GatewayMailKeyResult,
+  removeGatewayMailKey,
+  storeGatewayMailKey,
+} from "./email/gateway-mail-key.js";
+export {
   type DeliverResetEmailArgs,
   deliverPasswordResetEmail,
   passwordResetEmailProblem,

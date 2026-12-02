@@ -12,6 +12,7 @@ import {
   setMailTemplatesManyOp,
 } from "./design.js";
 import {
+  gatewayMailHealthOp,
   getGatewayMailOp,
   proposeSetGatewayMailOp,
   recordGatewayMailKeyOp,
@@ -31,6 +32,7 @@ export function registerMailOps(registry: OperationRegistry): void {
   registry.register(sendTestMailOp);
   registry.register(liveMailDesignOp);
   registry.register(getGatewayMailOp);
+  registry.register(gatewayMailHealthOp);
   registry.register(setGatewayMailOp);
   registry.register(recordGatewayMailKeyOp);
   registry.register(proposeSetGatewayMailOp);
