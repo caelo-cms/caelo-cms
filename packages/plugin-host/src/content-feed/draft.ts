@@ -420,7 +420,9 @@ export async function readDraftContents(
     for (const [id, c] of out.sharedContent)
       out.sharedContent.set(id, { ...c, module: modules.get(c.moduleId) ?? null });
   }
-  if (wanted.lists.size > 0) {
+  // Only the lists the batch names, 1,000 a read (Codex on #1845: every
+  // list of the site with its entries, per chunk of a pass, was quadratic).
+  for (const ids of chunks(wanted.lists)) {
     const r = await coreRead<{
       lists: {
         id: string;
@@ -430,7 +432,7 @@ export async function readDraftContents(
         role: string;
         items?: ListItem[];
       }[];
-    }>(branchId, "lists.list", { includeItems: true });
+    }>(branchId, "lists.list", { includeItems: true, ids });
     for (const l of r.lists)
       if (wanted.lists.has(l.id))
         out.lists.set(l.id, {
@@ -1911,6 +1913,30 @@ async function sweepOrphans(sub: DraftSubscriber, query: HostAdminQuery | null):
   }
 }
 
+/** Bytes of one page of the cleanup's whole-table read. */
+const CLEANUP_PAGE_BYTES = 1024 * 1024;
+
+/**
+ * The distinct values of `column` in `table`, read in byte-bounded pages
+ * (Codex on #1845): a table may name more items than one `distinct` call
+ * answers (10,000), and a pass's end must not fail on a large site.
+ */
+async function distinctValues(
+  query: HostAdminQuery,
+  table: string,
+  column: string,
+): Promise<unknown[]> {
+  const seen = new Set<unknown>();
+  let afterId: string | null = null;
+  for (;;) {
+    const page: { rows: ContentFeedRow[]; next: string | null } =
+      await query.readAllPage<ContentFeedRow>(table, undefined, afterId, CLEANUP_PAGE_BYTES);
+    for (const row of page.rows) seen.add(row[column]);
+    if (page.next === null) return [...seen];
+    afterId = page.next;
+  }
+}
+
 /**
  * The ids of `kind` that the distinct values of the plugin's own column
  * name (behind `prefix`) and that no longer exist on main: one distinct
@@ -1924,7 +1950,7 @@ async function goneIds(
   prefix: string,
 ): Promise<string[]> {
   const infra = hostInfra();
-  const named = (await query.distinct(table, column))
+  const named = (await distinctValues(query, table, column))
     .filter((v): v is string => typeof v === "string" && v.startsWith(prefix))
     .map((v) => v.slice(prefix.length).toLowerCase())
     .filter((k) => z.string().uuid().safeParse(k).success);

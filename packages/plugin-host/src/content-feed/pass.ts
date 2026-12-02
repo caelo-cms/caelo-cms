@@ -177,6 +177,8 @@ export async function runContentFeedPasses(opts: {
     cursor.set(p.sub.plugin.pluginId, { phase: s.passPhase ?? "walk", at: s.passCursor });
   }
   const skip = new Set<string>();
+  /** Plugins whose pages with settings this tick offered again before the sweep. */
+  const settingsSwept = new Set<string>();
   const failWith = async (target: FeedTarget, error: string): Promise<void> => {
     const { plugin } = target.sub;
     skip.add(plugin.pluginId);
@@ -341,6 +343,16 @@ export async function runContentFeedPasses(opts: {
     const [pluginId] = live[0] as [string, unknown];
     const target = await targetOf(pluginId);
     if (!target) continue;
+    // The pages whose own settings changed after the walk passed them (an
+    // Owner excluding a page from the search): their HTML and the digest
+    // are the same, so the hash comparison below cannot see them. Each
+    // page with settings is offered again; only one whose settings moved
+    // is called (Codex on #1845).
+    if (!settingsSwept.has(pluginId)) {
+      settingsSwept.add(pluginId);
+      const ok = await sweepPageSettings(target, deliver);
+      if (!ok) continue;
+    }
     const owed = await op<{
       owed: string[];
       removed: string[];
@@ -381,4 +393,36 @@ export async function runContentFeedPasses(opts: {
     finished.push(target.sub.plugin.slug);
   }
   return { delivered, finished, failed, waitingForStage: false, indexRuns };
+}
+
+/** Pages one store read takes by id. */
+const SETTINGS_READ_PAGES = 1000;
+
+/**
+ * Offers every staged page the plugin keeps settings for again, so a page
+ * whose settings changed after the walk passed it reaches the plugin
+ * before its pass ends (`deliver` calls only the pages whose received hash,
+ * settings included, moved). False when its delivery failed.
+ */
+async function sweepPageSettings(
+  target: FeedTarget,
+  deliver: (
+    pluginIds: readonly string[],
+    pages: readonly StoreRow[],
+    deliveries: readonly Delivery[],
+  ) => Promise<Set<string>>,
+): Promise<boolean> {
+  const { plugin } = target.sub;
+  if (!target.reader || !plugin.definition.entityConfig?.page) return true;
+  const ids = [...(await target.reader.configured("page"))];
+  for (let i = 0; i < ids.length; i += SETTINGS_READ_PAGES) {
+    const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+      pageIds: ids.slice(i, i + SETTINGS_READ_PAGES),
+      pluginIds: [plugin.pluginId],
+    });
+    if (read.pages.length === 0) continue;
+    const ok = await deliver([plugin.pluginId], read.pages, read.deliveries);
+    if (!ok.has(plugin.pluginId)) return false;
+  }
+  return true;
 }

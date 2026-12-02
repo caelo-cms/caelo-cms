@@ -71,6 +71,8 @@ function usedBy(u: ListUsageView): string {
  */
 const listListsInput = (listListsOp.input as unknown as z.ZodObject<z.ZodRawShape>).omit({
   includeItems: true,
+  // The draft feed's read of the lists a batch names; the AI lists them all.
+  ids: true,
 });
 
 export const listListsTool = makeListReadTool<Record<string, unknown>, ListSummaryRow>({
