@@ -150,10 +150,12 @@ export const listListsOp = withHumanisedLinks(
         }
         return true;
       });
+      // Every list of the site: count tagged pages for the vocabularies only.
       const usage = await loadListUsage(
         tx,
         branchId,
         lists.map((l) => l.id),
+        { termProbe: "vocabularies" },
       );
       return ok({
         lists: lists.map((l) => {

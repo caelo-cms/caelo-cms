@@ -56,11 +56,21 @@ export function isBound(u: ListUsage): boolean {
 
 const SAMPLE_PAGES = 3;
 
-/** Usage of each of `listIds`, keyed by list id. */
+/**
+ * Usage of each of `listIds`, keyed by list id.
+ *
+ * @param options.termProbe which lists' tagged pages are counted:
+ *   `"every"` (the default) asks for each list; `"vocabularies"` only for
+ *   the lists a page type uses as a vocabulary (#1853). A page's terms are
+ *   checked against its type's vocabularies on every write, so a menu or a
+ *   footer list carries none: `lists.list`, which asks for every list of the
+ *   site, then probes the vocabularies only, not every list.
+ */
 export async function loadListUsage(
   tx: TransactionRunner,
   branchId: string | null,
   listIds: readonly string[],
+  options: { readonly termProbe?: "every" | "vocabularies" } = {},
 ): Promise<Map<string, ListUsage>> {
   const out = new Map<string, ListUsage>();
   if (listIds.length === 0) return out;
@@ -138,7 +148,14 @@ export async function loadListUsage(
       ]);
     }
   }
-  const tagged = await countPagesTaggedWithLists(tx, branchId, listIds);
+  const vocabularies = new Set(
+    pageTypes.flatMap((pt) => pt.state.definition.vocabularies.map((v) => v.list)),
+  );
+  const tagged = await countPagesTaggedWithLists(
+    tx,
+    branchId,
+    options.termProbe === "vocabularies" ? listIds.filter((id) => vocabularies.has(id)) : listIds,
+  );
 
   for (const listId of listIds) {
     const modules = modulesByList.get(listId) ?? [];
