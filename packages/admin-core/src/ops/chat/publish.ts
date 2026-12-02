@@ -51,6 +51,7 @@ import {
   SnapshotSchemaError,
 } from "../../snapshots/index.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { referencesLeftToBuild } from "../../stage/references-checked-by-build.js";
 import {
   claimPendingDesignations,
   composeLivePathsBeforePluginMerge,
@@ -109,6 +110,14 @@ interface MergeOptions {
    * already-shipped dedup is the publish-marks mechanism).
    */
   readonly sinceLastStagedAt: boolean;
+  /**
+   * #1873 — run the reference check on the merged state (`linkWarnings`).
+   * False for the Stage flow's merge (`referencesLeftToBuild`): the build's
+   * start (`deploy.start_trigger`) checks exactly this merged state, so
+   * checking here as well read every content instance of the site a second
+   * time and was most of a Stage merge's time.
+   */
+  readonly checkReferences: boolean;
 }
 
 interface MergeResult {
@@ -126,8 +135,9 @@ interface MergeResult {
    * Epic #724 (rollout F) — reference-integrity warnings of the merged
    * state (links to deleted or draft pages, legacy literal paths); each
    * message names the page, the place and the fixing tool, the ones Publish
-   * live refuses first (#1604, `stageReferenceGate`). Empty when clean or
-   * when the branch had nothing to merge.
+   * live refuses first (#1604, `stageReferenceGate`). Empty when clean,
+   * when the branch had nothing to merge, or when the merge left the check
+   * to the build that follows it (`MergeOptions.checkReferences`).
    */
   readonly linkWarnings: string[];
 }
@@ -1115,18 +1125,22 @@ export async function mergeWindowToMain(
   // literal path; the staging build shows it and Publish live refuses it.
   // Only a check that cannot run refuses — thrown so the whole replay rolls
   // back and nothing reaches main. A merge with nothing to replay returns
-  // earlier: `deploy.start_trigger` runs the same check on every build (#1240).
-  const gate = await stageReferenceGate(tx, window.branchId, {
-    pluginRowsMerged: pluginRowRows.length > 0,
-  });
-  if (!gate.ok) {
-    throw new OperationAbortError({
-      kind: "HandlerError",
-      operation: options.opKind,
-      message: gate.message,
+  // earlier: `deploy.start_trigger` runs the same check on every build (#1240),
+  // which is why a merge the caller builds right after skips it (#1873).
+  let linkWarnings: string[] = [];
+  if (options.checkReferences) {
+    const gate = await stageReferenceGate(tx, window.branchId, {
+      pluginRowsMerged: pluginRowRows.length > 0,
     });
+    if (!gate.ok) {
+      throw new OperationAbortError({
+        kind: "HandlerError",
+        operation: options.opKind,
+        message: gate.message,
+      });
+    }
+    linkWarnings = gate.warnings;
   }
-  const linkWarnings = gate.warnings;
 
   return {
     ok: true,
@@ -1235,6 +1249,7 @@ export const publishChatSessionOp = defineOperation({
       honourStageFilter: true,
       recordPublishMarks: true,
       sinceLastStagedAt: false,
+      checkReferences: true,
     });
     if (!merged.ok) return err(merged.error);
 
@@ -1365,6 +1380,8 @@ export const mergeChatToMainOp = defineOperation({
         honourStageFilter: false,
         recordPublishMarks: false,
         sinceLastStagedAt: true,
+        // #1873 — the Stage flow's merge leaves it to the build that follows.
+        checkReferences: !referencesLeftToBuild(),
       },
       fixedHeaderIds,
     );

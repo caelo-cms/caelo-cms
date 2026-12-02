@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { PhaseTimer, phaseTimingSchema } from "./phase-timer.js";
+import {
+  type MemoryReadings,
+  PhaseTimer,
+  phaseTimingSchema,
+  RSS_SAMPLE_MS,
+} from "./phase-timer.js";
 
 function clock(...ticks: number[]): () => number {
   let i = 0;
@@ -81,5 +86,71 @@ describe("PhaseTimer", () => {
     const t = new PhaseTimer(clock(0, 1));
     t.include("generator", [{ phase: "compose", ms: 3, peakRssMb: 120 }]);
     expect(t.phases()).toEqual([{ phase: "generator.compose", ms: 3, peakRssMb: 120 }]);
+  });
+
+  it("a step that raised the process's high-water mark reports it exactly; one below an earlier peak its readings (#1873)", () => {
+    const MiB = 1024 * 1024;
+    let rss = 100 * MiB;
+    let max = 100 * MiB;
+    const readings: MemoryReadings = { rss: () => rss, maxRss: () => max };
+    const t = new PhaseTimer(clock(0, 1, 2, 3), { memory: true, readings });
+    try {
+      // A 900 MiB spike between two readings: only the high-water mark saw it.
+      max = 900 * MiB;
+      rss = 120 * MiB;
+      t.lap("spike");
+      // Lower than the spike: the step's own readings bound it.
+      rss = 300 * MiB;
+      t.lap("below");
+      t.lap("flat");
+      expect(t.phases().map((p) => [p.phase, p.peakRssMb])).toEqual([
+        ["spike", 900],
+        ["below", 300],
+        ["flat", 300],
+      ]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("samples the resident set alone, at most once a second (#1873)", async () => {
+    expect(RSS_SAMPLE_MS).toBeGreaterThanOrEqual(1_000);
+    const original = process.memoryUsage;
+    let full = 0;
+    const counting = Object.assign(
+      (...args: Parameters<typeof process.memoryUsage>) => {
+        full += 1;
+        return original(...args);
+      },
+      { rss: original.rss },
+    ) as typeof process.memoryUsage;
+    process.memoryUsage = counting;
+    const t = PhaseTimer.withMemory();
+    try {
+      const parts = new Map<string, { ms: number }>();
+      await t.measure(parts, "x", () => Bun.sleep(20));
+      t.lap("y");
+    } finally {
+      t.close();
+      process.memoryUsage = original;
+    }
+    // memoryUsage() also gathers the heap statistics; the timer never needs them.
+    expect(full).toBe(0);
+  });
+
+  it("a boundaries timer records CPU and peaks without the sampler, and record() keeps earlier steps as they are (#1873)", () => {
+    const MiB = 1024 * 1024;
+    const readings: MemoryReadings = { rss: () => 50 * MiB, maxRss: () => 80 * MiB };
+    const t = new PhaseTimer(clock(0, 4), { memory: "boundaries", readings });
+    t.record([{ phase: "stage.merge", ms: 12, cpuMs: 10 }]);
+    t.lap("checks");
+    const [merge, checks] = t.phases();
+    expect(merge).toEqual({ phase: "stage.merge", ms: 12, cpuMs: 10 });
+    expect(checks?.phase).toBe("checks");
+    expect(checks?.ms).toBe(4);
+    expect(checks?.peakRssMb).toBe(50);
+    expect(typeof checks?.cpuMs).toBe("number");
+    // Nothing to close: no sampler runs for it.
+    t.close();
   });
 });
