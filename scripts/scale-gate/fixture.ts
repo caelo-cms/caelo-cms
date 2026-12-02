@@ -419,11 +419,15 @@ async function main(): Promise<void> {
         INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
         SELECT p.id, 'content', 1, '${feed.moduleId}', ci.id, 'synced'
         FROM pages p, ci WHERE p.slug ~ '^news-[0-9]+$' AND (substring(p.slug from 6)::int % 50) = 0`);
-      // About every 20th page embeds the video, with its own content instance.
+      // About every 20th page embeds the video, with its own content
+      // instance. Which pages, and each page's category below, follow the
+      // slug, not the random id: every run of a size seeds the same site,
+      // so a flow that previews a page measures the same modules each time
+      // (the flow budget, #1853).
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
                SELECT id, title, gen_random_uuid() AS ci_id FROM pages
-               WHERE deleted_at IS NULL AND (abs(hashtext(id::text)) % ${VIDEO_EVERY}) = 0),
+               WHERE deleted_at IS NULL AND (abs(hashtext(slug)) % ${VIDEO_EVERY}) = 0),
              ci AS (
                INSERT INTO content_instances (id, module_id, "values")
                SELECT p.ci_id, '${video.moduleId}',
@@ -434,7 +438,7 @@ async function main(): Promise<void> {
         FROM p WHERE EXISTS (SELECT 1 FROM ci WHERE ci.id = p.ci_id)`);
       await tx.unsafe(`
         INSERT INTO page_terms (page_id, list_id, item_id)
-        SELECT p.id, '${vocabId}', (ARRAY['${catItems.join("','")}']::uuid[])[1 + (abs(hashtext(p.id::text)) % ${catItems.length})]
+        SELECT p.id, '${vocabId}', (ARRAY['${catItems.join("','")}']::uuid[])[1 + (abs(hashtext(p.slug)) % ${catItems.length})]
         FROM pages p`);
       await tx.unsafe(`
         INSERT INTO pages_seo (page_id, meta_description)
@@ -499,15 +503,16 @@ async function main(): Promise<void> {
     const ratingsId = ratingsRows[0]?.id ?? "";
     if (!ratingsId) throw new Error("ratings plugin row missing");
     const rated = (await asSystem(
-      (tx) => tx`SELECT id::text AS id FROM pages
+      (tx) => tx`SELECT id::text AS id, slug FROM pages
                  WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
-    )) as unknown as { id: string }[];
+    )) as unknown as { id: string; slug: string }[];
     await rawPublic.begin(async (tx) => {
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
       await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
-        SELECT p.id, 'sg-visitor-' || v, 1 + (abs(hashtext(p.id || v::text)) % 5), now()
-        FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[]) AS p(id),
+        SELECT p.id, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
+        FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[],
+                    ARRAY['${rated.map((p) => p.slug).join("','")}']::text[]) AS p(id, slug),
              generate_series(1, 3) v`);
     });
     step(`plugin data: ${placeholders.length} component placements, ${rated.length * 3} ratings`);
@@ -672,7 +677,7 @@ async function main(): Promise<void> {
             'parentPageId', p.parent_page_id, 'pageTypeId', p.page_type_id, 'pageTypeConfirmed', p.page_type_confirmed, 'properties', p.properties,
             'terms', '[]'::jsonb)`;
         await tx.unsafe(`
-          WITH pg AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM pages),
+          WITH pg AS (SELECT id, row_number() OVER (ORDER BY slug, id) AS rn FROM pages),
                cnt AS (SELECT count(*) AS c FROM pg),
                h AS (
                  INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id,
@@ -689,7 +694,7 @@ async function main(): Promise<void> {
           JOIN pg ON pg.rn = 1 + (h.i % cnt.c)
           JOIN pages p ON p.id = pg.id`);
         await tx.unsafe(`
-          WITH pg AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM pages),
+          WITH pg AS (SELECT id, row_number() OVER (ORDER BY slug, id) AS rn FROM pages),
                h AS (
                  INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id, created_at)
                  SELECT '${owner.id}', 'pages.update', 'pending ' || i,
