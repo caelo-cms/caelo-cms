@@ -62,6 +62,7 @@ import {
   type TransactionRunner,
 } from "@caelo-cms/query-api";
 import { EMBEDDING_MODELS, type ExecutionContext, ok } from "@caelo-cms/shared";
+import { MAIL_TEMPLATES_TABLE } from "@caelo-cms/shared/mail-release";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -75,6 +76,8 @@ import {
 export const CONFIG_TABLE = "caelo_config";
 /** Host-owned table of the per-entity configuration rows. */
 export const ENTITY_CONFIG_TABLE = "caelo_entity_config";
+/** Host-owned table of the site's mail template overrides (shared mail-release.ts). */
+export { MAIL_TEMPLATE_COLUMNS, MAIL_TEMPLATES_TABLE };
 
 const CONFIG_COLUMNS = {
   id: "uuid",
@@ -87,6 +90,13 @@ const ENTITY_COLUMNS = {
   entity_id: "text",
   values: "jsonb",
 } as const;
+
+/**
+ * Epic #1893 part C — the site's template overrides of a plugin's declared
+ * mails: one row per mail (`hostRowId("mail:<name>")`), `template` `{}`
+ * while the plugin's default applies. Branch-aware like the configuration.
+ */
+const MAIL_TEMPLATE_COLUMNS = { id: "uuid", mail: "text", template: "jsonb" } as const;
 
 /** The namespace of the host's deterministic row ids (a random v4, fixed forever). */
 const NAMESPACE = "3d8e1f52-7c4b-4a3e-9b1d-5f2c6a7e8d90";
@@ -116,6 +126,8 @@ export interface ConfigDeclaration {
   readonly slug: string;
   readonly config?: unknown;
   readonly entityConfig?: unknown;
+  /** Epic #1893 part C — declared mails add the site's template overrides (mail/templates-store.ts). */
+  readonly mails?: unknown;
 }
 
 /** The parsed configuration schemas of a plugin (defaults filled in). */
@@ -132,7 +144,7 @@ export function parsedConfigOf(def: ConfigDeclaration): ParsedConfig {
   };
 }
 
-/** The host tables a plugin's admin schema gains for its configuration. */
+/** The host tables a plugin's admin schema gains for its configuration and its mails. */
 export function hostConfigTables(def: ConfigDeclaration): {
   tables: PluginSchemaMap;
   indexes: PluginIndexMap;
@@ -144,6 +156,8 @@ export function hostConfigTables(def: ConfigDeclaration): {
     tables[ENTITY_CONFIG_TABLE] = { ...ENTITY_COLUMNS };
     indexes[ENTITY_CONFIG_TABLE] = [{ columns: ["entity_kind"] }];
   }
+  if (def.mails && typeof def.mails === "object" && Object.keys(def.mails).length > 0)
+    tables[MAIL_TEMPLATES_TABLE] = { ...MAIL_TEMPLATE_COLUMNS };
   return { tables, indexes };
 }
 

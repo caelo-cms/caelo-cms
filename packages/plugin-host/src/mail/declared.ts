@@ -21,6 +21,7 @@ import {
   type PluginMailDecl,
   type PluginMails,
 } from "@caelo-cms/plugin-sdk";
+import { mailLookupKeyString } from "@caelo-cms/shared/mail-release";
 import { deliverableAddress } from "./recipients.js";
 
 /** A declared mail with its name. */
@@ -89,14 +90,8 @@ export function lookupKey(
   return key;
 }
 
-/** A lookup key as one stable string (sorted columns), for maps and published rows. */
-export function lookupKeyString(key: Readonly<Record<string, string>>): string {
-  return JSON.stringify(
-    Object.keys(key)
-      .sort()
-      .map((k) => [k, key[k]]),
-  );
-}
+/** A lookup key as one stable string (sorted columns), as published rows carry it. */
+export const lookupKeyString = mailLookupKeyString;
 
 /**
  * The Reply-To of a team mail (#1848): the row's address when the field

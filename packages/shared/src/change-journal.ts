@@ -281,6 +281,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "#1654: the Owner's visitor-AI settings; read per call, and published to the gateways by its projection trigger",
   public_mail_deliveries:
     "#1337: the ledger of mails the admin sent from the public mail outboxes; only counted for the delivery caps",
+  gateway_mail_config:
+    "#1896: the Owner's gateway mail settings; read per send by the gateways through the settings section, nothing is derived from it",
   telemetry_settings: "the install's telemetry consent",
   staging_access:
     "staging access settings, synced to the hosting provider on save (docs/dev/redirects-and-settings-sync.md)",

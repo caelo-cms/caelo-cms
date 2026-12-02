@@ -64,6 +64,13 @@ export {
   renderPlanned,
 } from "./send.js";
 export {
+  type MailTemplateOwner,
+  type MailTemplateWrite,
+  mailTemplateRowId,
+  readMailTemplateOverrides,
+  writeMailTemplates,
+} from "./templates-store.js";
+export {
   buildEmailTransport,
   type EmailConfigRow,
   emailDeliveryProblem,

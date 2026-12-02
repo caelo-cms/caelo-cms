@@ -110,6 +110,15 @@
 
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
+import {
+  GATEWAY_MAIL_SETTINGS_COLUMNS,
+  GATEWAY_MAIL_SETTINGS_RECORDSET,
+  isMailRelease,
+  type MailRelease,
+  readGatewayMailSettings,
+  readMailRelease,
+  writeMailRelease,
+} from "./release-extensions.js";
 
 /** The query surface a publisher needs on each side (a drizzle transaction fits). */
 export interface ProjectionTx {
@@ -504,6 +513,12 @@ export interface ReleaseState {
    * leaf path). Absent in states frozen before it existed: nothing published.
    */
   readonly visitorConfig?: readonly Row[];
+  /**
+   * Epic #1893 part C — the site's mail design (release-extensions.ts):
+   * frame, site name, logo and the staging team. Its template and team
+   * rows ride in `pluginRows`. Absent in states frozen before it existed.
+   */
+  readonly mail?: MailRelease;
 }
 
 const releaseState = {
@@ -517,7 +532,8 @@ const releaseState = {
       !Array.isArray(v.grants) ||
       !Array.isArray(v.pluginRows) ||
       !Array.isArray(v.projected) ||
-      (v.visitorConfig !== undefined && !Array.isArray(v.visitorConfig))
+      (v.visitorConfig !== undefined && !Array.isArray(v.visitorConfig)) ||
+      (v.mail !== undefined && !isMailRelease(v.mail))
     ) {
       throw new Error("projection_releases.state has an unknown shape (expected version 1)");
     }
@@ -742,7 +758,19 @@ async function readCurrentRelease(
     pluginRows.push(...found);
     projected.push(plugin.id);
   }
-  return { version: 1, plugins, grants, pluginRows, projected, visitorConfig };
+  // Epic #1893 part C — the mail design: templates, team addresses, frame.
+  const mail = await readMailRelease(
+    tx,
+    active.map((p) => ({ ...p, manifest: manifests.find((m) => m.id === p.id)?.manifest_json })),
+    (slug, table) => {
+      if (completeness === "as-loaded") return;
+      throw new ReleaseFreezeError(
+        `plugin "${slug}" declares mails but its table "${table}" is not provisioned yet, so its mail design cannot be frozen; reload it`,
+      );
+    },
+  );
+  pluginRows.push(...mail.pluginRows);
+  return { version: 1, plugins, grants, pluginRows, projected, visitorConfig, mail: mail.mail };
 }
 
 /** Why a frozen release state was taken. */
@@ -963,6 +991,7 @@ export function narrowRelease(state: ReleaseState, now: CurrentNarrowing): Relea
     pluginRows: state.pluginRows.filter((r) => active(r.plugin_id)),
     projected: state.projected.filter((id) => active(id)),
     visitorConfig: (state.visitorConfig ?? []).filter((c) => active(c.plugin_id)),
+    ...(state.mail ? { mail: state.mail } : {}),
   };
 }
 
@@ -1054,12 +1083,13 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
       | { staging_host: string | null }
       | undefined
   )?.staging_host;
+  const baseUrl = (
+    (await rows(tx, sql`SELECT site_base_url FROM site_defaults WHERE id = 1`))[0] as
+      | { site_base_url: string | null }
+      | undefined
+  )?.site_base_url;
   const origins = liveSiteOrigins({
-    baseUrl: (
-      (await rows(tx, sql`SELECT site_base_url FROM site_defaults WHERE id = 1`))[0] as
-        | { site_base_url: string | null }
-        | undefined
-    )?.site_base_url,
+    baseUrl,
     publicHosts: (
       (await rows(tx, sql`SELECT hostname FROM domains WHERE kind = 'public'`)) as {
         hostname: string;
@@ -1068,12 +1098,18 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
     stagingHost,
   });
   const row = found[0];
+  // Epic #1893 part C — each environment's mail settings (cms_admin 1057).
+  const mail = await readGatewayMailSettings(tx, {
+    live: liveSiteOrigins({ baseUrl: baseUrl, publicHosts: [], stagingHost: null })[0] ?? null,
+    staging: stagingSiteOrigins(stagingHost)[0] ?? null,
+  });
   // A secret not set up yet leaves the section unpublished (the gateway
   // answers ProjectionNotPublished), never a shared or empty one.
   const of = (
     secret: string | null | undefined,
     allowed: readonly string[],
     mailLinkKey: string | null | undefined,
+    mailSettings: Row,
   ): Row[] =>
     row && secret
       ? [
@@ -1084,17 +1120,19 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
             captcha_pow_target_prefix: row.captcha_pow_target_prefix,
             live_origins: allowed,
             mail_link_key: mailLinkKey ?? null,
+            ...mailSettings,
           },
         ]
       : [];
   return {
-    live: of(row?.gateway_cookie_secret, origins, row?.mail_link_key),
+    live: of(row?.gateway_cookie_secret, origins, row?.mail_link_key, mail.live),
     // #1330 — the staging gateway takes plugin posts only from the staging
     // site's own pages; a live page must never write into staging data.
     staging: of(
       row?.gateway_staging_cookie_secret,
       stagingSiteOrigins(stagingHost),
       row?.mail_link_staging_key,
+      mail.staging,
     ),
   };
 }
@@ -1311,7 +1349,10 @@ async function writeRelease(
   tx: ProjectionTx,
   release: ReleaseState,
   collections: readonly Row[],
+  target: PublicTarget,
 ): Promise<ProjectionSection[]> {
+  // Epic #1893 part C — the mail frame, and staging's team list.
+  await writeMailRelease(tx, release.mail, target);
   await replaceAll(
     tx,
     "published_collections",
@@ -1501,8 +1542,8 @@ async function writeSnapshot(
     await replaceAll(
       tx,
       "published_gateway_settings",
-      "cookie_secret, max_body_bytes, captcha_provider, captcha_pow_target_prefix, live_origins, mail_link_key",
-      "cookie_secret text, max_body_bytes int, captcha_provider text, captcha_pow_target_prefix text, live_origins text[], mail_link_key text",
+      `cookie_secret, max_body_bytes, captcha_provider, captcha_pow_target_prefix, live_origins, mail_link_key, ${GATEWAY_MAIL_SETTINGS_COLUMNS}`,
+      `cookie_secret text, max_body_bytes int, captcha_provider text, captcha_pow_target_prefix text, live_origins text[], mail_link_key text, ${GATEWAY_MAIL_SETTINGS_RECORDSET}`,
       settings,
     );
     sections.push("settings");
@@ -1558,7 +1599,7 @@ async function writeSnapshot(
   }
   const release = snap.releases?.[target];
   if (release && (await may("plugins", true))) {
-    sections.push(...(await writeRelease(tx, release, snap.collections?.[target] ?? [])));
+    sections.push(...(await writeRelease(tx, release, snap.collections?.[target] ?? [], target)));
   }
   let comments = 0;
   if (snap.allComments !== undefined || snap.commentChanges.size > 0) {
