@@ -125,7 +125,7 @@ history.replaceState(null,"",location.pathname);
 function hex(b){return Array.prototype.map.call(new Uint8Array(b),function(x){return x.toString(16).padStart(2,"0")}).join("")}
 async function proof(){var r=await fetch("/api/captcha/challenge",{credentials:"same-origin",headers:consent()});if(r.status===204)return null;if(!r.ok)throw new Error("challenge");
 var env=await r.json();var c=env.data.challenge,t=env.data.target,enc=new TextEncoder();
-for(var n=0;n<5000000;n++){var nonce=n.toString(16);var d=hex(await crypto.subtle.digest("SHA-256",enc.encode(c+"|"+slug+"."+op+"|"+nonce)));if(d.indexOf(t)===0)return{challenge:c,nonce:nonce}}
+for(var n=0;n<5000000;n++){var nonce=n.toString(16);var d=hex(await crypto.subtle.digest("SHA-256",enc.encode(c+"|"+slug+"."+op+"|"+nonce)));if(d.slice(0,t.length)<=t)return{challenge:c,nonce:nonce}}
 throw new Error("pow")}
 form.addEventListener("submit",async function(ev){ev.preventDefault();var btn=form.querySelector("button");btn.disabled=true;status.textContent="…";
 try{var body={token:token};Array.prototype.forEach.call(form.querySelectorAll("input"),function(i){body[i.name]=i.value});

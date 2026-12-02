@@ -11,17 +11,4 @@
 # expired entry, so a stale exception is removed, never left behind. Delete the
 # entry in the PR that bumps the base digest to a build with the fix.
 
-vulnerabilities:
-  - id: CVE-2026-124851
-    purls:
-      # The libzstd1 of gcr.io/distroless/cc-debian13:nonroot
-      # @sha256:cb87acc5… (gateway, mcp-auth-proxy). Debian fixed it in
-      # 1.5.7+dfsg-1+deb13u1 (DSA-6657-1); the newest distroless build on
-      # 2026-11-25 (sha256:532c7a94…) still ships 1.5.7+dfsg-1.
-      - "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1"
-    statement: >-
-      Not reachable: both images run only /usr/local/bin/bun, whose ELF NEEDED
-      entries are libc, ld-linux, libpthread, libdl and libm, so the system
-      libzstd is never loaded. Remove with the distroless digest bump that
-      ships 1.5.7+dfsg-1+deb13u1.
-    expired_at: 2026-12-02
+vulnerabilities: []
