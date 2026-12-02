@@ -292,6 +292,69 @@ describe("runSchedulerTick (#1140)", () => {
     await asSystem((tx) => tx`DELETE FROM scheduled_tasks WHERE task_key LIKE 'plugin:t1140/%'`);
   });
 
+  // A zero-width space is a format character (Cf): the code's rule refuses
+  // it, while the table's [:cntrl:] under a glibc locale lets it through.
+  // The due-read judges by the table's rule, so such a key was listed as
+  // due, its claim (the code's rule) was refused, and the throw ended the
+  // tick: every task after it was skipped, on every tick.
+  it("a key only the code's rule refuses is reported and stops no other task (#1853)", async () => {
+    const before = counting(`${PFX}zw-before`, { everySeconds: 0 });
+    const zeroWidthKey = "plugin:t1140/drain​sends";
+    const zeroWidth = counting(zeroWidthKey, { everySeconds: 0 });
+    const after = counting(`${PFX}zw-after`, { everySeconds: 0 });
+    const lines: string[] = [];
+    const report = await runSchedulerTick({
+      adapter,
+      registry,
+      tasks: [before, zeroWidth, after],
+      holder: "test/zero-width",
+      log: (line) => lines.push(line),
+    });
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [zeroWidthKey, "failed"],
+      [before.key, "ok"],
+      [after.key, "ok"],
+    ]);
+    expect(zeroWidth.runs()).toBe(0);
+    expect(lines.join("\n")).toContain("the due-table refuses this key");
+    // Never asked for, so never written; and its claim would be refused.
+    expect(await row(zeroWidthKey)).toBeUndefined();
+    const claim = await execute(registry, adapter, SYSTEM, "scheduled_tasks.claim", {
+      taskKey: zeroWidthKey,
+      holder: "test/zero-width",
+      leaseSeconds: 60,
+    });
+    expect(claim.ok).toBe(false);
+  });
+
+  // No single task's bookkeeping may stop the tick: a claim or a finish
+  // that fails for one task is that task's failed run.
+  it("a failed claim or finish of one task is its failed run, and the tick goes on (#1853)", async () => {
+    // The claim refuses a lease under 10 s.
+    const badLease = counting(`${PFX}bad-lease`, { everySeconds: 0 }, async () => undefined, 5);
+    // Another tick takes the lease over while this one runs: the finish
+    // is refused.
+    const stolen = counting(`${PFX}stolen`, { everySeconds: 0 }, async () => {
+      await asSystem(
+        (tx) =>
+          tx`UPDATE scheduled_tasks SET lease_holder = 'test/other' WHERE task_key = ${`${PFX}stolen`}`,
+      );
+      return "done";
+    });
+    const last = counting(`${PFX}last`, { everySeconds: 0 });
+    const report = await tick([badLease, stolen, last], "test/bookkeeping");
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [badLease.key, "failed"],
+      [stolen.key, "failed"],
+      [last.key, "ok"],
+    ]);
+    expect(report.ran[0]?.detail).toContain("its claim failed, so it did not run");
+    expect(badLease.runs()).toBe(0);
+    expect(report.ran[1]?.detail).toContain("ran (ok), but its outcome was not recorded");
+    expect(stolen.runs()).toBe(1);
+    expect(last.runs()).toBe(1);
+  });
+
   it("an every-tick task runs on every tick", async () => {
     const each = counting(`${PFX}each`, { everySeconds: 0 });
     await tick([each]);

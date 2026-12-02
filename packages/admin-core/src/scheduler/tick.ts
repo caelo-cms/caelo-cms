@@ -27,14 +27,17 @@
  *     meanwhile; its outcome is only in the logs.
  *
  * A task that throws is recorded as failed and retried at its next due
- * time; it never stops the tick. A failing due-table op does: that is the
- * database, and the scheduler's next call retries.
+ * time; it never stops the tick. Neither does one task's bookkeeping: a
+ * key the due-table's rule refuses, or a claim or finish that fails for
+ * one task, is reported as that task's failed run and the others run. A
+ * failing due-read does stop the tick: that is the database, and the
+ * scheduler's next call retries.
  */
 
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
-import { DUE_READ_MAX_KEYS } from "../ops/scheduled_tasks.js";
+import { DUE_READ_MAX_KEYS, SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
 import {
   NO_OCCURRENCE_RECHECK_SECONDS,
   type ScheduledTask,
@@ -103,6 +106,10 @@ async function call<T>(deps: SchedulerTickDeps, op: string, input: unknown): Pro
 
 const TIMED_OUT = Symbol("timed out");
 
+function message(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 /** Run `task` but stop waiting after its lease. */
 async function runBounded(task: ScheduledTask): Promise<string | undefined | typeof TIMED_OUT> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -158,18 +165,35 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
   let candidates = new Set<string>();
   let readAt = Number.NEGATIVE_INFINITY;
   const reported = new Set<string>();
+  /** One task's failure that is not its run: reported once, and the tick goes on. */
+  const failTask = (key: string, detail: string, durationMs = 0): void => {
+    ran.push({ key, outcome: "failed", durationMs, detail });
+    log(`[scheduler] ${key} failed: ${detail}`);
+  };
+  const refusedDetail =
+    "the due-table refuses this key (a control or invisible character in the worker's name): it never runs until the name is changed";
+  // A key the code's rule refuses is never asked for. The claim and the
+  // finish take only keys that rule accepts, while the database's rule,
+  // which the due-read judges by, may let through what the code's refuses
+  // (a zero-width space under a glibc locale): such a task would be listed
+  // as due and then refused at its claim.
+  for (const task of deps.tasks) {
+    if (SCHEDULED_TASK_KEY.test(task.key) || reported.has(task.key)) continue;
+    reported.add(task.key);
+    failTask(task.key, refusedDetail);
+  }
+  const askable = deps.tasks.filter((t) => !reported.has(t.key)).map((t) => t.key);
   const batch = Math.min(deps.dueReadBatch ?? DUE_READ_MAX_KEYS, DUE_READ_MAX_KEYS);
   const readDue = async (): Promise<void> => {
     // Stamped before the read: the database's answer is never older than this.
     const asked = now();
-    const keys = deps.tasks.map((t) => t.key);
     const due: string[] = [];
     const refused: string[] = [];
     // One call for every install's task list; more plugin workers than one
     // call takes are asked for in further calls, never refused.
-    for (let i = 0; i < keys.length; i += batch) {
+    for (let i = 0; i < askable.length; i += batch) {
       const answer = await call<{ due: string[]; refused: string[] }>(deps, "scheduled_tasks.due", {
-        taskKeys: keys.slice(i, i + batch),
+        taskKeys: askable.slice(i, i + batch),
         withinSeconds: Math.ceil(lookahead / 1000),
       });
       due.push(...answer.due);
@@ -183,10 +207,7 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
     for (const key of refused) {
       if (reported.has(key)) continue;
       reported.add(key);
-      const detail =
-        "the due-table refuses this key (a control or invisible character in the worker's name): it never runs until the name is changed";
-      ran.push({ key, outcome: "failed", durationMs: 0, detail });
-      log(`[scheduler] ${key} failed: ${detail}`);
+      failTask(key, refusedDetail);
     }
   };
 
@@ -195,17 +216,24 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
       deferred.push(task.key);
       continue;
     }
-    if (now() - readAt >= lookahead) await readDue();
+    if (now() - readAt >= lookahead && askable.length > 0) await readDue();
     if (reported.has(task.key)) continue;
     if (!candidates.has(task.key)) {
       notDue += 1;
       continue;
     }
-    const { claimed } = await call<{ claimed: boolean }>(deps, "scheduled_tasks.claim", {
-      taskKey: task.key,
-      holder: deps.holder,
-      leaseSeconds: task.leaseSeconds,
-    });
+    let claimed: boolean;
+    try {
+      ({ claimed } = await call<{ claimed: boolean }>(deps, "scheduled_tasks.claim", {
+        taskKey: task.key,
+        holder: deps.holder,
+        leaseSeconds: task.leaseSeconds,
+      }));
+    } catch (e) {
+      // Not run, and nothing leased: the task is due again next tick.
+      failTask(task.key, `its claim failed, so it did not run: ${message(e)}`.slice(0, 2000));
+      continue;
+    }
     if (!claimed) {
       notDue += 1;
       continue;
@@ -224,7 +252,7 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
       }
     } catch (e) {
       outcome = "failed";
-      detail = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
+      detail = message(e).slice(0, 2000);
     }
     const durationMs = Math.max(0, now() - t0);
     ran.push({ key: task.key, outcome, durationMs, detail });
@@ -233,23 +261,35 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
       log(`[scheduler] ${task.key} ${detail}`);
       continue;
     }
-    const finish = await execute(
-      deps.registry,
-      deps.adapter,
-      ctx(deps.holder),
-      "scheduled_tasks.finish",
-      {
-        taskKey: task.key,
-        holder: deps.holder,
-        outcome,
-        error: outcome === "failed" ? detail : null,
-        durationMs,
-        ...nextDue(task, now()),
-      },
-    );
-    // Lost lease: another tick took over after this run outlived it. Its
-    // record stands; this one is logged.
-    if (!finish.ok) log(`[scheduler] ${task.key}: ${JSON.stringify(finish.error)}`);
+    let unrecorded: string | null = null;
+    try {
+      const finish = await execute(
+        deps.registry,
+        deps.adapter,
+        ctx(deps.holder),
+        "scheduled_tasks.finish",
+        {
+          taskKey: task.key,
+          holder: deps.holder,
+          outcome,
+          error: outcome === "failed" ? detail : null,
+          durationMs,
+          ...nextDue(task, now()),
+        },
+      );
+      // Lost lease: another tick took over after this run outlived it.
+      // Its record stands.
+      if (!finish.ok) unrecorded = JSON.stringify(finish.error);
+    } catch (e) {
+      unrecorded = message(e);
+    }
+    if (unrecorded !== null) {
+      // The run happened, but its outcome and next due time are not on its
+      // row: reported as failed, so it does not pass for a recorded run.
+      ran.pop();
+      const why = `ran (${outcome}), but its outcome was not recorded: ${unrecorded}`;
+      failTask(task.key, why.slice(0, 2000), durationMs);
+    }
   }
   return { holder: deps.holder, ran, notDue, deferred };
 }
