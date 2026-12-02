@@ -14,6 +14,7 @@
  */
 
 import {
+  draftAuditRefusal,
   feedAuditContributors,
   feedFindingsForAudit,
   pluginSiteAuditCall,
@@ -211,6 +212,11 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             `plugin "${input.slug}" no longer declares a whole-site audit call (it was deactivated or replaced while the audit ran)`,
           );
         }
+        // #1843 review (X4) — the call reads state the plugin's draft feed
+        // derives: it runs only once that feed took in this Stage's
+        // changes, and fails the check when the feed failed.
+        const draft = await draftAuditRefusal(input.slug, subjectId);
+        if (draft !== null) throw new ActionRefusal(draft);
         // #1839 — at most once at a time per audit, and its answer for
         // every later report of the same call (the next attempt's after the
         // job stopped waiting for this one): quality/plugin-call-ledger.ts.
@@ -311,8 +317,9 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
     // #1843 — an audit waits while a content-feed plugin re-checks every
     // page; its progress is recorded for the editor, and the audit starts on
     // the first tick after the last pass ends.
-    if ((await holdForFeed(deps, r.auditRunIds)).length > 0) return [];
-    return r.auditRunIds;
+    // Each audit against its own Stage (the draft feed's journal mark).
+    const held = await holdForFeed(deps, r.auditRunIds);
+    return r.auditRunIds.filter((id) => !held.has(id));
   },
 
   async giveUp(deps, subjectId, message) {

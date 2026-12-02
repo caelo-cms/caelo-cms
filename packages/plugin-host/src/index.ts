@@ -144,6 +144,10 @@ export {
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
 export {
+  type DraftAuditState,
+  draftAuditRefusal,
+  draftAuditStates,
+  draftAuditWait,
   type FeedAuditContributor,
   type FeedAuditFindings,
   type FeedAuditWait,
@@ -154,9 +158,13 @@ export {
   feedStatuses,
 } from "./content-feed/audit.js";
 export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
+/** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
+export { applyStageRows } from "./content-feed/pending-rows.js";
 export {
   type DeliveredPage,
   type FeedStageFinish,
+  feedStageRunsInFlight,
+  forgetFeedStageRun,
   type OfferedPage,
   resetFeedStageRuns,
 } from "./content-feed/stage.js";

@@ -161,6 +161,9 @@ async function auditCheck(runId: string): Promise<Finding[]> {
         RETURNING id::text AS id`) as { id: string }[];
     return a?.id as string;
   });
+  // The audit's hold waits until the draft feed took in every change
+  // journaled before the audit was queued (#1843 review, X4): so does this.
+  await drain();
   const [target] = await sqlSystem(
     async (tx) =>
       (await tx`SELECT out_dir FROM deploy_targets WHERE name = 'staging'`) as {

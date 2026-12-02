@@ -53,7 +53,7 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import { pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import { forgetFeedStageRun, pluginHostBootstrapped } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -1291,6 +1291,9 @@ async function runTrigger(
       `the build stopped on an unexpected error: ${e instanceof Error ? e.message : String(e)}`,
     );
   } finally {
+    // #1843 review (X8) — the content feed's state of this Stage, whatever
+    // ended it: a build that failed or was stopped never reached its end.
+    if (plan.target.env === "staging") forgetFeedStageRun(runId);
     await heartbeat.stop();
     timer.close();
     // #1211 — uploaded or failed: an uploading publisher keeps no build in

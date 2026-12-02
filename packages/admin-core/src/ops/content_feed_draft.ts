@@ -199,6 +199,8 @@ const draftStateRow = z.object({
   passTotal: z.number().int(),
   passError: z.string().nullable(),
   passRequestedAt: z.string().nullable(),
+  /** Why its last draft delivery failed, until it delivers again (#1843 review, X4). */
+  deliveryError: z.string().nullable(),
 });
 
 export const contentFeedDraftStatesOp = defineOperation({
@@ -214,7 +216,8 @@ export const contentFeedDraftStatesOp = defineOperation({
     const rows = (await tx.execute(sql`
       SELECT plugin_id::text AS "pluginId", digest, version, pass_digest AS "passDigest",
              pass_reason AS "passReason", pass_done AS "passDone", pass_total AS "passTotal",
-             pass_error AS "passError", pass_requested_at::text AS "passRequestedAt"
+             pass_error AS "passError", pass_requested_at::text AS "passRequestedAt",
+             delivery_error AS "deliveryError"
       FROM plugin_draft_feed_states WHERE plugin_id = ANY(${uuidArray(input.pluginIds)})
     `)) as unknown as z.infer<typeof draftStateRow>[];
     return ok({ states: rows });
@@ -262,9 +265,37 @@ export const contentFeedDraftStepOp = defineOperation({
      * first pass is due anyway.
      */
     z.object({ kind: z.literal("request"), pluginId: uuid }).strict(),
+    /**
+     * #1843 review (X4) — how the subscriber's last delivery went: the
+     * error it failed with (its batch comes again after its backoff), or
+     * null once it delivers again. A Stage audit fails the plugin's check
+     * while one is recorded, instead of reading derived state the draft
+     * feed never brought up to date.
+     */
+    z
+      .object({
+        kind: z.literal("delivery"),
+        pluginId: uuid,
+        error: z.string().max(2000).nullable(),
+      })
+      .strict(),
   ]),
   output: z.object({ applied: z.boolean() }),
   handler: async (_ctx, input, tx) => {
+    if (input.kind === "delivery") {
+      const r = (await tx.execute(
+        input.error === null
+          ? sql`
+        UPDATE plugin_draft_feed_states SET delivery_error = NULL
+        WHERE plugin_id = ${input.pluginId}::uuid AND delivery_error IS NOT NULL
+        RETURNING plugin_id`
+          : sql`
+        INSERT INTO plugin_draft_feed_states (plugin_id, delivery_error) VALUES (${input.pluginId}::uuid, ${input.error})
+        ON CONFLICT (plugin_id) DO UPDATE SET delivery_error = EXCLUDED.delivery_error
+        RETURNING plugin_id`,
+      )) as unknown as unknown[];
+      return ok({ applied: r.length === 1 });
+    }
     if (input.kind === "begin") {
       // A request is consumed by the pass it starts.
       await tx.execute(sql`
@@ -310,6 +341,115 @@ export const contentFeedDraftStepOp = defineOperation({
   },
 });
 
+/** Where a draft subscriber stands against a Stage audit's journal mark. */
+const draftAuditState = z.object({
+  pluginId: z.string(),
+  slug: z.string(),
+  /**
+   * `ready`: it processed every change journaled before the audit was
+   * queued; `behind`: not yet; `passing`: its full pass over the draft
+   * runs or is due; `failed`: its last delivery or its pass failed.
+   */
+  state: z.enum(["ready", "behind", "passing", "failed"]),
+  reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+  done: z.number().int(),
+  total: z.number().int(),
+  error: z.string().nullable(),
+});
+
+export const contentFeedDraftAuditWaitOp = defineOperation({
+  name: "content_feed.draft_audit_wait",
+  readScope: "request",
+  // Why system-only: the audit's hold and its plugin check ask where each
+  // draft subscriber stands; the admin reads as the system.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      auditRunId: uuid,
+      /** The draft subscribers with a whole-site audit call, each with its digest now. */
+      plugins: z
+        .array(z.object({ pluginId: uuid, slug: z.string().max(120), digest: hash }).strict())
+        .max(64),
+    })
+    .strict(),
+  output: z.object({ plugins: z.array(draftAuditState) }),
+  handler: async (_ctx, input, tx) => {
+    if (input.plugins.length === 0) return ok({ plugins: [] });
+    // The consumer has seen every transaction the mark saw: what the
+    // journal held when the audit was queued, its Stage's merge among it
+    // (the test of change-journal.ts checkJournalMark).
+    const rows = (await tx.execute(sql`
+      WITH m AS (SELECT journal_mark AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
+      SELECT x.plugin_id::text AS "pluginId", (m.s IS NULL) AS unmarked, (c.name IS NOT NULL) AS consumer,
+             COALESCE(c.rebuild_pending, true) AS "rebuildPending",
+             (c.cursor_snapshot IS NOT NULL AND m.s IS NOT NULL
+              AND pg_snapshot_xmax(m.s) <= pg_snapshot_xmax(c.cursor_snapshot)
+              AND NOT EXISTS (
+                SELECT 1 FROM pg_snapshot_xip(c.cursor_snapshot) AS ip(xid)
+                 WHERE ip.xid < pg_snapshot_xmax(m.s) AND pg_visible_in_snapshot(ip.xid, m.s)
+              )) AS reached,
+             st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
+             COALESCE(st.pass_done, 0) AS "passDone", COALESCE(st.pass_total, 0) AS "passTotal",
+             st.pass_error AS "passError", st.pass_requested_at::text AS "passRequestedAt",
+             st.delivery_error AS "deliveryError"
+      FROM unnest(${uuidArray(input.plugins.map((p) => p.pluginId))}) AS x(plugin_id)
+      LEFT JOIN m ON true
+      LEFT JOIN change_consumers c ON c.name = 'feed:' || x.plugin_id::text
+      LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = x.plugin_id
+    `)) as unknown as {
+      pluginId: string;
+      unmarked: boolean;
+      consumer: boolean;
+      rebuildPending: boolean;
+      reached: boolean;
+      digest: string | null;
+      passDigest: string | null;
+      passReason: "new" | "version" | "settings" | "request" | null;
+      passDone: number;
+      passTotal: number;
+      passError: string | null;
+      passRequestedAt: string | null;
+      deliveryError: string | null;
+    }[];
+    const byId = new Map(rows.map((r) => [r.pluginId, r] as const));
+    return ok({
+      plugins: input.plugins.map((p) => {
+        const r = byId.get(p.pluginId);
+        const base = { pluginId: p.pluginId, slug: p.slug, done: 0, total: 0, error: null };
+        if (!r || r.unmarked) return { ...base, state: "ready" as const, reason: null };
+        const error = r.deliveryError ?? r.passError;
+        if (error !== null) return { ...base, state: "failed" as const, reason: null, error };
+        const passing =
+          !r.consumer ||
+          r.rebuildPending ||
+          r.passDigest !== null ||
+          r.passRequestedAt !== null ||
+          r.digest !== p.digest;
+        if (passing)
+          return {
+            ...base,
+            state: "passing" as const,
+            reason:
+              r.passReason ??
+              (r.passRequestedAt !== null
+                ? ("request" as const)
+                : r.digest === null
+                  ? ("new" as const)
+                  : ("settings" as const)),
+            done: r.passDone,
+            total: r.passTotal,
+          };
+        return {
+          ...base,
+          state: r.reached ? ("ready" as const) : ("behind" as const),
+          reason: null,
+        };
+      }),
+    });
+  },
+});
+
 /** Every draft-feed op, for content_feed.ts's list. */
 export const CONTENT_FEED_DRAFT_OPS = [
   contentFeedDraftIdsOp,
@@ -319,4 +459,5 @@ export const CONTENT_FEED_DRAFT_OPS = [
   contentFeedDraftInstancesOfOp,
   contentFeedDraftStatesOp,
   contentFeedDraftStepOp,
+  contentFeedDraftAuditWaitOp,
 ] as const;

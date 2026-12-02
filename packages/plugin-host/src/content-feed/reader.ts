@@ -440,9 +440,26 @@ export async function readRunInputs(
         `plugin "${sub.plugin.slug}" reads its own tables as run inputs, but its private storage grant (cms_admin_schema) is missing`,
       );
     // A table declared for one feed's calls is no input of the other's.
-    for (const { table, feed } of runInputTables(sub.plugin.definition.contentFeed))
-      if (feed === null || feed === sub.subscription.feed)
-        ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
+    // Each is read only up to what it may take (#1843 review, X14): a table
+    // past its allowance is never read whole first.
+    for (const { table, feed, maxBytes } of runInputTables(sub.plugin.definition.contentFeed)) {
+      if (feed !== null && feed !== sub.subscription.feed) continue;
+      const wire =
+        sub.plugin.provenance === "runtime-authored"
+          ? RUN_INPUT_WIRE_BYTES
+          : Number.POSITIVE_INFINITY;
+      const allowance = Math.min(maxBytes ?? FEED_RUN_INPUT_BYTES, wire);
+      const read = await readAllWithin(query, table, allowance);
+      if (read.over)
+        throw new Error(
+          maxBytes !== null && maxBytes <= wire
+            ? `plugin "${sub.plugin.slug}": its run input table "${table}" takes more than the ${maxBytes} bytes it declares (contentFeed.runInputs.ownTables[].maxBytes) — a release that declares a larger allowance, approved by the Owner, reads it again`
+            : allowance === wire
+              ? `plugin "${sub.plugin.slug}": its run input table "${table}" takes more than the ${RUN_INPUT_WIRE_BYTES} bytes that travel with a call across the sandbox — read the large table in the handler instead (ctx.adminQuery.readAll, which pages on the wire)`
+              : `plugin "${sub.plugin.slug}": its run input table "${table}" takes more than the ${FEED_RUN_INPUT_BYTES} bytes that travel with every call — key the rows to pages (contentFeed ownRows), or give a table that grows with what editors enter its own allowance (runInputs.ownTables: [{ table, maxBytes }])`,
+        );
+      ownTables[table] = read.rows;
+    }
   }
   const run: ContentFeedRunInputs = { lists, listsByRole, ownTables, ...types, ...site };
   // A table with its own allowance is measured against it; everything
@@ -493,6 +510,40 @@ async function readAsPlugin<T>(
       `plugin "${sub.plugin.slug}": its run input ${input} could not be read (${"message" in r.error ? String(r.error.message) : r.error.kind})`,
     );
   return r.value as T;
+}
+
+/** Bytes one bounded page of a whole-table read asks for at most (`plugin_storage.read_all`'s cap). */
+const READ_PAGE_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * #1843 review (X14) — a whole table read only up to `allowance` bytes:
+ * the host pages it with a byte bound and stops one row past the
+ * allowance, so a table far larger than it may take is never read whole
+ * (and held in memory) before it is refused.
+ *
+ * @returns the rows read, and whether the table takes more than `allowance`
+ *   (then the rows are a prefix).
+ */
+export async function readAllWithin(
+  query: HostAdminQuery,
+  table: string,
+  allowance: number,
+): Promise<{ readonly rows: ContentFeedRow[]; readonly over: boolean }> {
+  const rows: ContentFeedRow[] = [];
+  let bytes = 0;
+  let afterId: string | null = null;
+  for (;;) {
+    const want = Math.min(READ_PAGE_MAX_BYTES, Math.max(1024, allowance + 1 - bytes));
+    const page: { rows: ContentFeedRow[]; next: string | null } =
+      await query.readAllPage<ContentFeedRow>(table, undefined, afterId, want);
+    for (const row of page.rows) {
+      rows.push(row);
+      bytes += Buffer.byteLength(JSON.stringify(row));
+    }
+    if (bytes > Math.max(allowance, 0)) return { rows, over: true };
+    if (page.next === null) return { rows, over: false };
+    afterId = page.next;
+  }
 }
 
 /**

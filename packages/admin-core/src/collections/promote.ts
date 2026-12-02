@@ -73,11 +73,11 @@ export async function collectionGateProblem(
       problems.push(
         w?.error
           ? `${name} waits for ${c.slug} to re-check every page, and its re-check failed (${w.error}); it retries on every scheduler tick — fix the plugin (get_plugin shows its health), and this Stage's index is built when it is done`
-          : `${name} waits for ${w ? describeFeedWait([{ slug: c.slug, ...w }]) : `${c.slug} to re-check every page`}: it is built when that is done, then Publish live opens (get_stage_status shows how far it is)`,
+          : `${name} waits for ${w ? describeFeedWait([{ slug: c.slug, ...w }]) : `${c.slug} to re-check every page`}: it is built when that is done, then Publish live opens (get_stage_status shows how far it is; deactivating a plugin that does not get there ends its wait at the next scheduler tick)`,
       );
     } else if (r.state === "pending" && waits.size > 0) {
       problems.push(
-        `${name} is built once every plugin of this Stage has caught up (the Stage's index starts as one)`,
+        `${name} is built once every plugin of this Stage has caught up (the Stage's index starts as one; get_stage_status shows for whom it waits)`,
       );
     } else if (r.state === "pending") {
       const now = r.now instanceof Date ? r.now.getTime() : Date.parse(String(r.now));

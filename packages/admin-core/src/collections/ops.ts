@@ -22,7 +22,12 @@
  */
 
 import { schemaDigest } from "@caelo-cms/collection-index";
-import { isPluginDisabled, loadedPlugins } from "@caelo-cms/plugin-host";
+import {
+  applyStageRows,
+  isPluginDisabled,
+  loadedPlugins,
+  stagePageSubscribers,
+} from "@caelo-cms/plugin-host";
 import type { PluginCollectionManifest } from "@caelo-cms/plugin-sdk";
 import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
@@ -228,12 +233,19 @@ export const collectionsFinishStageOp = defineOperation({
       );
     // The feed commits first: it says which skipped plugins are still
     // catching up, and their releases wait for them.
-    const { waiting } = await commitContentFeedRun(tx, {
+    // Its answers' own rows are applied here, as each plugin: a plugin
+    // whose rows cannot be stored fails like a handler that failed.
+    const fed = await commitContentFeedRun(tx, {
       runId: input.runId,
       failed: input.failed,
       waiting: input.waiting,
+      applyRows: applyStageRows,
     });
-    const planned = await planCollections(tx, { ...input, waiting });
+    const planned = await planCollections(
+      tx,
+      { ...input, failed: fed.failed, waiting: fed.waiting },
+      new Set(fed.voided),
+    );
     await tx.execute(sql`
       INSERT INTO stage_output_commits (run_id, started_at) VALUES (${input.runId}::uuid, ${run.started_at}::timestamptz)
       ON CONFLICT (run_id) DO NOTHING
@@ -253,6 +265,12 @@ export const collectionsFinishStageOp = defineOperation({
 async function planCollections(
   tx: TransactionRunner,
   input: z.infer<typeof collectionsFinishStageOp.input>,
+  /**
+   * #1843 review (X1) — plugins whose deliveries of the run were voided
+   * at its commit: what they wrote into the run's index was judged under
+   * what they knew when the Stage began; their pass writes it again.
+   */
+  voided: ReadonlySet<string> = new Set(),
 ): Promise<{ pending: number; carried: number; failed: number; waiting: number }> {
   const failedBy = new Map(input.failed.map((f) => [f.pluginId, f.error] as const));
   const waitingFor = new Set(input.waiting);
@@ -291,6 +309,12 @@ async function planCollections(
       failed++;
       continue;
     }
+    if (voided.has(c.pluginId))
+      await tx.execute(sql`
+        UPDATE collection_changes SET discarded_at = now()
+        WHERE plugin_id = ${c.pluginId}::uuid AND collection = ${c.collection}
+          AND run_id = ${input.runId}::uuid AND applied_run_id IS NULL AND discarded_at IS NULL
+      `);
     if (waitingFor.has(c.pluginId)) {
       // Nothing of this Stage reached the plugin: its full pass delivers
       // the pages, and its end plans this release (releaseWaitingCollections).
@@ -697,6 +721,15 @@ export const collectionUnstartedRunsOp = defineOperation({
   input: z.object({ limit: z.number().int().min(1).max(100) }).strict(),
   output: z.object({ runIds: z.array(z.string()) }),
   handler: async (_ctx, input, tx) => {
+    // #1843 review (X13) — a release waits only for a plugin that still
+    // re-checks the pages: one deactivated or stopped meanwhile never ends
+    // its pass, and its wait would hold the run's other indexes forever.
+    const subscribers = stagePageSubscribers().map((s) => s.plugin.pluginId);
+    await tx.execute(sql`
+      UPDATE collection_releases SET state = 'failed', finished_at = now(),
+        error = 'its plugin stopped re-checking every page while this index waited for it (the plugin was deactivated, or it no longer runs) — activate it again or leave it off, then Stage again'
+      WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)}))
+    `);
     const rows = (await tx.execute(sql`
       SELECT DISTINCT r.run_id::text AS run_id
       FROM collection_releases r

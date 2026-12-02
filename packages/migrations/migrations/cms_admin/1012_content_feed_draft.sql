@@ -15,12 +15,6 @@
 --   plugin_feed_states.pass_reason 'stage'  a pass that delivers only what
 --                                 a Stage changed while the plugin caught up
 --                                 (it finished during that Stage's build).
---   stage_page_facts.committed_hash  the source hash of the page as the
---                                 last committed Stage built it. A Stage
---                                 writes facts while it builds; the audit
---                                 of an older Stage compares deliveries with
---                                 what was committed, so a newer Stage that
---                                 fails meanwhile changes nothing it reads.
 --   stage_page_store_pending      a running Stage's end of the store (its
 --                                 page and placement counts, the pages it
 --                                 no longer builds): applied when the Stage
@@ -47,11 +41,6 @@ ALTER TABLE collection_releases ADD CONSTRAINT collection_releases_state_check
 ALTER TABLE plugin_feed_states DROP CONSTRAINT plugin_feed_states_pass_reason_check;
 ALTER TABLE plugin_feed_states ADD CONSTRAINT plugin_feed_states_pass_reason_check
   CHECK (pass_reason IN ('new', 'version', 'settings', 'request', 'stage'));
-
-ALTER TABLE stage_page_facts
-  ADD COLUMN committed_hash text NULL CHECK (committed_hash IS NULL OR committed_hash ~ '^[0-9a-f]{64}$');
--- The rows of the previous waves were committed with their Stage.
-UPDATE stage_page_facts SET committed_hash = source_hash;
 
 CREATE TABLE stage_page_store_pending (
   run_id        uuid PRIMARY KEY REFERENCES deploy_runs(id) ON DELETE CASCADE,

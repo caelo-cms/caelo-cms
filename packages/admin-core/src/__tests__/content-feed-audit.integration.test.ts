@@ -24,6 +24,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  applyStageRows,
   bootstrap,
   feedAuditContributors,
   localBuildPluginServices,
@@ -291,7 +292,7 @@ async function stage(
   if (opts.fails) await op("content_feed.discard_run", { runId });
   else
     await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-      commitContentFeedRun(tx, { runId, failed: finish.failed }),
+      commitContentFeedRun(tx, { runId, failed: finish.failed, applyRows: applyStageRows }),
     );
   return { runId, failed: finish.failed };
 }
@@ -573,7 +574,7 @@ describe("the audit waits for a plugin re-checking every page (#1843 wave 2)", (
     expect(await statusOf()).toMatchObject({ state: "catching_up", done: 0 });
 
     const waits = await holdForFeed(ADMIN(), [auditRunId]);
-    expect(waits.map((w) => w.slug)).toEqual([SLUG]);
+    expect((waits.get(auditRunId) ?? []).map((w) => w.slug)).toEqual([SLUG]);
     const read = await op<{ run: { status: string; feedWait: { slug: string; total: number }[] } }>(
       "quality_audits.get",
       { auditRunId },

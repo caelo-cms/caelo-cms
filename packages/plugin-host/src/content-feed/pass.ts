@@ -43,8 +43,10 @@ import { recordDeliveries } from "./stage.js";
 import {
   feedConfigReader,
   feedDigestOf,
+  feedHash,
   hasGrantedCapability,
   placementThresholdsOf,
+  stableJson,
   stagePageSubscribers,
   versionOf,
 } from "./subscribers.js";
@@ -204,6 +206,17 @@ export async function runContentFeedPasses(opts: {
     const base = { ...p, run: { lists: {}, listsByRole: {}, ownTables: {} } } as FeedTarget;
     try {
       const target = { ...base, run: await readRunInputs(p.sub, p.reader, p.query) };
+      // #1843 review (X11) — a pass judges each tick's chunks by that
+      // tick's run inputs. When they changed since an earlier tick of this
+      // pass (a glossary edit), its earlier chunks were judged by others:
+      // one more pass follows this one, so the mark the plugin stores at
+      // the end is never newer than the findings it holds.
+      await op("content_feed.pass_step", {
+        kind: "inputs",
+        pluginId,
+        digest: p.digest,
+        inputsHash: feedHash(stableJson(target.run)),
+      });
       targets.set(pluginId, target);
       return target;
     } catch (e) {

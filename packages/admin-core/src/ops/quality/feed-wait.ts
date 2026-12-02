@@ -27,6 +27,10 @@ export const feedWaitEntrySchema = z
     reason: z.enum(["new", "version", "settings", "request", "stage"]).nullable(),
     done: z.number().int().min(0),
     total: z.number().int().min(0),
+    /** #1843 review — `draft`: its draft feed (X4); absent: its full pass. */
+    feed: z.enum(["stage", "draft"]).optional(),
+    /** #1843 review (X12) — passes in a row it asked for while the previous one ran. */
+    askedInRow: z.number().int().min(0).optional(),
   })
   .strict();
 

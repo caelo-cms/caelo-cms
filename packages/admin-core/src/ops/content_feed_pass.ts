@@ -56,6 +56,13 @@ export const contentFeedEnsurePassesOp = defineOperation({
             .strict(),
         )
         .max(64),
+      /**
+       * The Stage that opens with these plugins (#1843 review, X1): each
+       * one caught up now is recorded with its digest and the end of its
+       * last pass, which the Stage's commit compares with (a pass that
+       * ran, started or was asked for meanwhile voids the run's deliveries).
+       */
+      runId: uuid.optional(),
     })
     .strict(),
   output: z.object({ states: z.array(stateRow), started: z.array(z.string()) }),
@@ -81,7 +88,10 @@ export const contentFeedEnsurePassesOp = defineOperation({
       const requested = s.passRequestedAt !== null;
       const moved = s.digest !== p.digest;
       // A pass under this digest runs already; a moved digest restarts it.
-      if (s.passDigest === p.digest && !requested) continue;
+      // An ask while it runs does not restart it (#1843 review, X12): the
+      // asks coalesce into one more pass after it, so a plugin that asks on
+      // every run still finishes each pass.
+      if (s.passDigest === p.digest) continue;
       if (!moved && !requested && s.passDigest === null) continue;
       const reason: z.infer<typeof passReason> = requested
         ? "request"
@@ -99,16 +109,43 @@ export const contentFeedEnsurePassesOp = defineOperation({
         await tx.execute(
           sql`UPDATE plugin_feed_deliveries SET digest = '' WHERE plugin_id = ${p.pluginId}::uuid`,
         );
+      // Passes it asked for in a row: an ask made while the previous pass
+      // ran (before that pass ended) follows it, and counts on.
       await tx.execute(sql`
         UPDATE plugin_feed_states SET pass_digest = ${p.digest}, pass_version = ${p.version},
           pass_reason = ${reason}, pass_phase = 'walk', pass_cursor = NULL, pass_done = 0,
           pass_total = (SELECT count(*)::int FROM stage_page_facts), pass_started_at = now(),
-          pass_updated_at = now(), pass_error = NULL, pass_requested_at = NULL
+          pass_updated_at = now(), pass_error = NULL, pass_requested_at = NULL, pass_inputs_hash = NULL,
+          passes_asked_in_row = CASE
+            WHEN ${reason} = 'request' AND passed_at IS NOT NULL AND pass_requested_at <= passed_at
+            THEN passes_asked_in_row + 1 ELSE 0 END
         WHERE plugin_id = ${p.pluginId}::uuid
       `);
       started.push(p.pluginId);
     }
-    return ok({ states: await readStates(tx, ids), started });
+    const after = await readStates(tx, ids);
+    if (input.runId !== undefined) {
+      const caughtUp = after.filter(
+        (s) =>
+          s.passDigest === null &&
+          s.passRequestedAt === null &&
+          input.plugins.some((p) => p.pluginId === s.pluginId && p.digest === s.digest),
+      );
+      if (caughtUp.length > 0)
+        await tx.execute(sql`
+          INSERT INTO plugin_feed_run_plugins (run_id, plugin_id, digest, passed_at)
+          SELECT ${input.runId}::uuid, x.plugin_id, x.digest, x.passed_at
+          FROM jsonb_to_recordset(${jsonbParam(
+            caughtUp.map((s) => ({
+              plugin_id: s.pluginId,
+              digest: s.digest,
+              passed_at: s.passedAt,
+            })),
+          )}) AS x(plugin_id uuid, digest text, passed_at timestamptz)
+          ON CONFLICT (run_id, plugin_id) DO NOTHING
+        `);
+    }
+    return ok({ states: after, started });
   },
 });
 
@@ -129,10 +166,19 @@ export const contentFeedReadOp = defineOperation({
         .optional(),
       /** The plugins whose deliveries of these pages to return (one statement for all). */
       pluginIds: z.array(uuid).max(64),
+      /**
+       * The Stage reading by id (a handler's `needs`, a group's other
+       * pages): its own pending facts first, the committed store else. A
+       * full pass names none: it reads only what a committed Stage built.
+       */
+      runId: uuid.optional(),
     })
     .strict()
     .refine((i) => (i.pageIds === undefined) !== (i.after === undefined), {
       message: "name pageIds or after, not both",
+    })
+    .refine((i) => i.runId === undefined || i.pageIds !== undefined, {
+      message: "a Stage reads pages by id; a full pass walks the committed store",
     }),
   output: z.object({
     pages: z.array(
@@ -180,6 +226,40 @@ export const contentFeedReadOp = defineOperation({
       audit: Record<string, unknown>;
       placements: [string, number][];
     }[];
+    if (input.runId !== undefined && input.pageIds !== undefined && input.pageIds.length > 0) {
+      // The run's own facts of these pages win; a placements-only row
+      // (its HTML unchanged, its counts moved) keeps the committed facts.
+      const mine = (await tx.execute(sql`
+        SELECT page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts,
+               audit_hash AS "auditHash", audit_facts AS audit, placements
+        FROM stage_page_facts_pending
+        WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(input.pageIds)})
+      `)) as unknown as (Omit<
+        (typeof pages)[number],
+        "facts" | "audit" | "factsHash" | "auditHash"
+      > & {
+        facts: Record<string, unknown> | null;
+        audit: Record<string, unknown> | null;
+        factsHash: string | null;
+        auditHash: string | null;
+      })[];
+      const byId = new Map(pages.map((p) => [p.pageId, p] as const));
+      for (const m of mine) {
+        const committed = byId.get(m.pageId);
+        if (m.facts !== null)
+          byId.set(m.pageId, {
+            pageId: m.pageId,
+            sourceHash: m.sourceHash,
+            factsHash: m.factsHash as string,
+            facts: m.facts,
+            auditHash: m.auditHash as string,
+            audit: m.audit as Record<string, unknown>,
+            placements: m.placements,
+          });
+        else if (committed) byId.set(m.pageId, { ...committed, placements: m.placements });
+      }
+      pages.splice(0, pages.length, ...byId.values());
+    }
     if (pages.length === 0 || input.pluginIds.length === 0) return ok({ pages, deliveries: [] });
     const deliveries = (await tx.execute(sql`
       SELECT plugin_id::text AS "pluginId", item_id::text AS "pageId", source_hash AS "sourceHash",
@@ -289,6 +369,20 @@ export const contentFeedPassStepOp = defineOperation({
       .strict(),
     z
       .object({
+        /**
+         * #1843 review (X11) — the run inputs one tick of the pass judges
+         * by (their hash): when they differ from an earlier tick's, the
+         * pass's earlier chunks were judged by others, and one more pass
+         * follows this one (coalesced with any ask).
+         */
+        kind: z.literal("inputs"),
+        pluginId: uuid,
+        digest: hash,
+        inputsHash: hash,
+      })
+      .strict(),
+    z
+      .object({
         kind: z.literal("finish"),
         pluginId: uuid,
         digest: hash,
@@ -321,6 +415,17 @@ export const contentFeedPassStepOp = defineOperation({
       `)) as unknown as unknown[];
       return ok({ applied: r.length === input.plugins.length, indexRuns: [] });
     }
+    if (input.kind === "inputs") {
+      const r = (await tx.execute(sql`
+        UPDATE plugin_feed_states s SET pass_inputs_hash = ${input.inputsHash},
+          pass_requested_at = CASE
+            WHEN s.pass_inputs_hash IS NOT NULL AND s.pass_inputs_hash <> ${input.inputsHash}
+            THEN now() ELSE s.pass_requested_at END
+        WHERE s.plugin_id = ${input.pluginId}::uuid AND s.pass_digest = ${input.digest}
+        RETURNING s.plugin_id
+      `)) as unknown as unknown[];
+      return ok({ applied: r.length === 1, indexRuns: [] });
+    }
     if (input.kind === "failed") {
       const r = (await tx.execute(sql`
         UPDATE plugin_feed_states SET pass_error = ${input.error}, pass_updated_at = now()
@@ -332,9 +437,8 @@ export const contentFeedPassStepOp = defineOperation({
     const r = (await tx.execute(sql`
       UPDATE plugin_feed_states SET digest = pass_digest, version = pass_version, pass_digest = NULL,
         pass_version = NULL, pass_reason = NULL, pass_phase = NULL, pass_cursor = NULL,
-        pass_error = NULL, pass_updated_at = now(), passed_at = now()
+        pass_error = NULL, pass_inputs_hash = NULL, pass_updated_at = now(), passed_at = now()
       WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
-        AND pass_requested_at IS NULL
       RETURNING plugin_id
     `)) as unknown as unknown[];
     if (r.length === 0) return ok({ applied: false, indexRuns: [] });
@@ -393,6 +497,8 @@ const statusRow = z.object({
   total: z.number().int(),
   error: z.string().nullable(),
   passedAt: z.string().nullable(),
+  /** #1843 review (X12) — passes in a row it asked for while the previous one ran. */
+  askedInRow: z.number().int(),
 });
 
 export const contentFeedStatusOp = defineOperation({
@@ -451,6 +557,10 @@ export const contentFeedStatusOp = defineOperation({
               : (s?.passTotal ?? 0),
           error: s?.passError ?? null,
           passedAt: s?.passedAt ?? null,
+          // Asked again before its running pass ended: the next one counts on.
+          askedInRow:
+            (s?.passesAskedInRow ?? 0) +
+            (s && s.passDigest !== null && s.passRequestedAt !== null ? 1 : 0),
         };
       }),
     });

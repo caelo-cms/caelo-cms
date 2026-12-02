@@ -609,12 +609,8 @@ export class DatabaseAdapter {
     // A cancellable transaction names itself, so an abort cancels exactly
     // its backend's statement (cancellation.ts).
     let onAbort: (() => void) | null = null;
-    if (cancel) {
-      const tag = cancellableTransactionTag(holder);
-      marker.cancelTag = tag;
-      onAbort = () => void this.#cancelBackend(pool, tag);
-      cancel.addEventListener("abort", onAbort, { once: true });
-    }
+    const tag = cancel ? cancellableTransactionTag(holder) : null;
+    if (tag !== null) marker.cancelTag = tag;
     try {
       // drizzle's transaction() is `client.begin()`, which on a reserved
       // connection runs on exactly that connection.
@@ -623,6 +619,17 @@ export class DatabaseAdapter {
       const out = await db.transaction((tx) =>
         this.#guard.run(pool, marker, async () => {
           marker.tx = tx;
+          if (cancel && tag !== null) {
+            // #1843 review (X15) — the tag reaches the backend BEFORE the
+            // abort listener exists: an abort from then on finds the
+            // backend by it (an earlier one would have matched nothing and
+            // let the whole transaction run), and one that came first is
+            // seen here.
+            await tx.execute(sql`SELECT set_config('application_name', ${tag}, true)`);
+            onAbort = () => void this.#cancelBackend(pool, tag);
+            cancel.addEventListener("abort", onAbort, { once: true });
+            if (cancel.aborted) throw new OperationCancelledError(holder, cancel.reason);
+          }
           if (exemptFromSessionTimeouts(holder)) await liftSessionTimeouts(tx);
           return fn(tx, false);
         }),

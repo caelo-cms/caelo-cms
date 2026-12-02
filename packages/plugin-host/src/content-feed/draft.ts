@@ -128,6 +128,20 @@ const READ_OP: Readonly<Record<DraftKind, string>> = {
   pages: "pages.list",
 };
 
+/**
+ * #1843 review (X5) — the plugin-callable read that gives what each detail
+ * carries: the plugin may receive a detail only where its own call of this
+ * operation would be allowed (the layouts' placements are what
+ * `pages.list_shared_content { layoutOnly }` reads, as the run input
+ * `layoutPlacements` does).
+ */
+const DETAIL_READ_OP: Readonly<Record<DraftFeedDetail, string>> = {
+  content: "page_module_content.list_for_pages",
+  shownOn: "content_instances.rendered_on_many",
+  layoutPlacements: "pages.list_shared_content",
+  module: "modules.list",
+};
+
 /** The journal kinds of a plugin's own storage rows. */
 const OWN_ROW_KINDS = ["plugin_storage", "plugin_row"] as const;
 
@@ -553,19 +567,31 @@ function draftQuery(
     : null;
 }
 
-/** A refused grant of a runtime-installed plugin, or null. */
-function readRefusal(sub: DraftSubscriber): string | null {
+/**
+ * Why the host may not read what a subscriber's draft calls carry, or
+ * null (#1843 review, X5; CLAUDE.md §2, plugin data zones). Every read the
+ * host makes for the plugin, of each subscribed kind (also a kind it names
+ * in `needs`, which must be one it subscribes to) and of each detail, is
+ * checked as the plugin's own `ctx.cms` call of the same operation would
+ * be: the `cms_admin` grant, and for an artifact whose receipt names its
+ * operations, the operation among them. One rule for shipped and
+ * runtime-installed plugins.
+ */
+export function draftReadRefusal(sub: DraftSubscriber): string | null {
+  const { plugin } = sub;
+  const reads = new Set([...sub.kinds.keys()].map((k) => READ_OP[k]));
+  for (const subscription of sub.kinds.values())
+    for (const d of subscription.details ?? []) reads.add(DETAIL_READ_OP[d as DraftFeedDetail]);
+  if (!hasGrantedCapability(plugin, "cms_admin"))
+    return `plugin "${plugin.slug}" subscribes to draft items, which Caelo reads for it with the plugin's own cms_admin grant (${[...reads].join(", ")}), but it holds no cms_admin grant — request cms_admin with those operations and ship a version for the Owner to approve`;
   const ops =
-    sub.plugin.provenance === "runtime-authored"
-      ? (sub.plugin.externalApproval?.cmsOperations ?? [])
+    plugin.provenance === "runtime-authored"
+      ? (plugin.externalApproval?.cmsOperations ?? [])
       : null;
   if (!ops) return null;
-  const reads = new Set([...sub.kinds.keys()].map((k) => READ_OP[k]));
-  // An instance's module is a module read.
-  if (wants(sub, "sharedContent", "module")) reads.add(READ_OP.modules);
   const missing = [...reads].filter((op) => !ops.includes(op));
   return missing.length > 0
-    ? `plugin "${sub.plugin.slug}" subscribes to draft items its approved cms_admin operations do not read (${missing.join(", ")}) — declare them among its cms_admin operations and ship a version for the Owner to approve`
+    ? `plugin "${plugin.slug}" subscribes to draft items or details its approved cms_admin operations do not read (${missing.join(", ")}) — declare them among its cms_admin operations and ship a version for the Owner to approve, or drop the subscription or detail`
     : null;
 }
 
@@ -853,7 +879,12 @@ interface OwnNeed {
 }
 
 /** The handler's answer for the draft feed, or the reason it is refused. */
-export function parseDraftAnswer(slug: string, value: unknown): DraftAnswer | string {
+export function parseDraftAnswer(
+  slug: string,
+  value: unknown,
+  /** The kinds the plugin subscribes to: `needs` may name only these (#1843 review, X5). */
+  subscribed: ReadonlySet<string> = new Set(DRAFT_KINDS),
+): DraftAnswer | string {
   if (value === undefined || value === null) return { rows: undefined, needs: null };
   const parsed = contentFeedAnswer.safeParse(value);
   if (!parsed.success)
@@ -872,6 +903,9 @@ export function parseDraftAnswer(slug: string, value: unknown): DraftAnswer | st
     lists: [...new Set(n.lists ?? [])],
     pages: [...new Set(n.pages ?? [])],
   };
+  const foreign = DRAFT_KINDS.filter((k) => items[k].length > 0 && !subscribed.has(k));
+  if (foreign.length > 0)
+    return `plugin "${slug}": its content-feed handler named ${foreign.join(", ")} in needs, which it does not subscribe to — Caelo reads for a plugin only what it subscribed to, with its approved operations. Subscribe to ${foreign.join(", ")} (a draft subscription with those items), or keep what crosses items in your own rows`;
   const count = DRAFT_KINDS.reduce((s, k) => s + items[k].length, 0);
   if (count > FEED_DRAFT_CALL_ITEMS)
     return `plugin "${slug}": its content-feed handler asked for ${count} other items; at most ${FEED_DRAFT_CALL_ITEMS} come per batch — subscribe to the kind instead (its changes come on their own), or keep what crosses items in your own rows`;
@@ -903,7 +937,7 @@ async function callDraft(
     sandboxKind: kind,
   });
   if (!r.ok) return new HandlerFailed(r.error.message);
-  const answer = parseDraftAnswer(plugin.slug, r.value);
+  const answer = parseDraftAnswer(plugin.slug, r.value, new Set(sub.kinds.keys()));
   return typeof answer === "string" ? new Error(answer) : answer;
 }
 
@@ -1108,6 +1142,7 @@ interface DraftState {
   readonly passTotal: number;
   readonly passError: string | null;
   readonly passRequestedAt: string | null;
+  readonly deliveryError: string | null;
 }
 
 /** A subscriber as one drain serves it. */
@@ -1130,6 +1165,10 @@ interface Drained {
   passAsked?: boolean;
   /** A pass it asked for is recorded: drain again, and the pass begins. */
   passRecorded?: boolean;
+  /** It delivered in this drain (a batch committed, or its pass ended). */
+  delivered?: boolean;
+  /** Its pass is due once its branch changes are delivered (X9). */
+  passAfterBatches?: boolean;
 }
 
 /** One subscriber's part of a branch in a round: its items, and what brings more. */
@@ -1389,6 +1428,17 @@ export async function drainDraftFeed(
     console.error(`[plugin-host] draft feed of "${d.sub.plugin.slug}" stopped: ${message}`);
     if (!recorded)
       await recordHostStepError(adapter, registry, d.sub.plugin, `draft feed: ${message}`, null);
+    // #1843 review (X4) — a Stage audit fails the plugin's check while its
+    // draft feed fails, instead of reading state it never brought up to date.
+    await op("content_feed.draft_step", {
+      kind: "delivery",
+      pluginId: d.sub.plugin.pluginId,
+      error: message.slice(0, 2000),
+    }).catch((e: unknown) =>
+      console.error(
+        `[plugin-host] could not record the draft feed failure of "${d.sub.plugin.slug}": ${e instanceof Error ? e.message : String(e)}`,
+      ),
+    );
   };
   // Every claimed subscriber's claim, renewed while the drain runs.
   const timer = setInterval(() => {
@@ -1403,7 +1453,7 @@ export async function drainDraftFeed(
   try {
     for (const d of drained) {
       try {
-        const refused = readRefusal(d.sub);
+        const refused = draftReadRefusal(d.sub);
         if (refused) {
           await fail(d, refused, false);
           continue;
@@ -1429,7 +1479,24 @@ export async function drainDraftFeed(
           s === undefined || s.passRequestedAt !== null || (s.passDigest ?? s.digest) !== d.digest;
         let pending = c.rebuildPending;
         let cursor = c.rebuildCursor;
-        if (due && !(c.rebuildPending && s?.passDigest === d.digest)) {
+        // #1843 review (X9) — a pass moves the cursor to now and walks main
+        // only: a subscriber that follows chats' branches first takes in the
+        // branch changes it has not received, each on its branch (this
+        // drain's batches), and its pass begins once it is caught up.
+        const followsBranches = [...d.sub.kinds.values()].some((k) => linesOf(k) !== "main");
+        const undelivered =
+          due && !c.rebuildPending && followsBranches
+            ? (
+                await op<ChangeBatch>("plugin_changes.poll", {
+                  name: d.name,
+                  filter: draftFilter(d.sub),
+                  limit: 1,
+                })
+              ).changes.length > 0
+            : false;
+        if (undelivered) {
+          d.passAfterBatches = true;
+        } else if (due && !(c.rebuildPending && s?.passDigest === d.digest)) {
           if (!c.rebuildPending) await op("plugin_changes.begin_rebuild", { name: d.name });
           await beginPass(d, op);
           pending = true;
@@ -1441,6 +1508,7 @@ export async function drainDraftFeed(
         }
         if (pending) {
           const outcome = await runPass(d, cursor, maxRebuildChunks, op, holder, claimMs);
+          if (outcome === "finished") d.delivered = true;
           if (outcome !== "finished") {
             d.done = true;
             if (outcome === "resume") d.rebuilding = true;
@@ -1560,16 +1628,36 @@ export async function drainDraftFeed(
             d.done = true;
             continue;
           }
+          d.delivered = true;
           if (last) {
             d.more = batch.more;
             d.done = true;
             d.claimed = false;
+            // Caught up with every change before it: its pass begins now
+            // and runs at the next drain (X9).
+            if (d.passAfterBatches && !batch.more) {
+              const again = await op<{ claimed: boolean }>("plugin_changes.claim", claimInput(d));
+              if (again.claimed) {
+                await op("plugin_changes.begin_rebuild", { name: d.name });
+                await beginPass(d, op);
+                await op("plugin_changes.release", { name: d.name, holder });
+              }
+              d.more = true;
+            }
           }
         } catch (e) {
           await fail(d, e instanceof Error ? e.message : String(e), false);
         }
       }
     }
+    // A subscriber that delivers again clears the failure it had recorded.
+    for (const d of drained)
+      if (d.delivered && d.error === undefined && d.state?.deliveryError)
+        await op("content_feed.draft_step", {
+          kind: "delivery",
+          pluginId: d.sub.plugin.pluginId,
+          error: null,
+        });
   } finally {
     clearInterval(timer);
     for (const d of drained)
@@ -1646,6 +1734,7 @@ async function beginPass(
     passTotal: total,
     passError: null,
     passRequestedAt: null,
+    deliveryError: s?.deliveryError ?? null,
   };
 }
 

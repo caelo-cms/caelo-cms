@@ -13,6 +13,7 @@
  * that serves an index it did not build.
  */
 
+import { forgetFeedStageRun } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { EMBEDDING_MODEL_IDS, type ExecutionContext, embeddingModel } from "@caelo-cms/shared";
 import { describeError } from "../ai/tools/_describe-error.js";
@@ -150,6 +151,8 @@ export async function afterFailedStage(
   sys: ExecutionContext,
   runId: string,
 ): Promise<void> {
+  // #1843 review (X8) — its content-feed state in the host goes with it.
+  forgetFeedStageRun(runId);
   for (const op of ["content_feed.discard_run", "collections.discard_run_changes"] as const) {
     const r = await execute(deps.registry, deps.adapter, sys, op, { runId });
     if (!r.ok)

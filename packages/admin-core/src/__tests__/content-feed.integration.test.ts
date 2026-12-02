@@ -24,10 +24,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  applyStageRows,
   bootstrap,
   localBuildPluginServices,
   type PassSlice,
   registerPluginStorageOps,
+  resetFeedStageRuns,
   resetPluginHost,
   resetPluginHostSync,
   runContentFeedPasses,
@@ -575,15 +577,23 @@ describe("the content feed at a Stage (#1843)", () => {
       );
       expect(pending[0]?.n).toBe(1);
       await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-        commitContentFeedRun(tx, { runId, failed: [] }),
+        commitContentFeedRun(tx, { runId, failed: [], applyRows: applyStageRows }),
       );
       // Committed: the same offer needs nothing.
+      const next = crypto.randomUUID();
+      await sqlSystem(async (tx) => {
+        await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+                 SELECT ${next}::uuid, t.id, ${SYSTEM_ACTOR_ID}::uuid, 'running', now()
+                 FROM deploy_targets t WHERE t.name = 'staging'`;
+      });
       const again = await services.feedStageNeeds(
-        crypto.randomUUID(),
+        next,
         offered.map((p) => (p.pageId === changed ? { ...p, htmlHash: hex("edited") } : p)),
         offered.length,
       );
       expect(again).toEqual([]);
+      resetFeedStageRuns();
+      await sqlSystem(async (tx) => tx`DELETE FROM deploy_runs WHERE id = ${next}::uuid`);
     } finally {
       await sqlSystem(async (tx) => tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`);
     }

@@ -24,6 +24,13 @@
  *   transaction rolls back, and the operation answers that it was
  *   cancelled.
  *
+ * What an abort does NOT stop (#1843 review, X15): Postgres cancels only a
+ * statement that runs. An abort while the transaction is idle between
+ * two statements (its code awaits something else) cancels nothing: the
+ * transaction's further statements run, and it commits. Only the scope's
+ * later transactions are refused. A step that must not outlive its caller
+ * checks `signal.aborted` between its statements itself.
+ *
  * Code outside a cancellation scope runs exactly as before.
  */
 

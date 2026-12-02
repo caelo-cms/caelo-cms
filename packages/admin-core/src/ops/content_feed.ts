@@ -55,6 +55,13 @@ import {
   uuid,
 } from "./content_feed_shared.js";
 
+/** A page's placements with their content counts, as the build counted them. */
+const placementsSchema = z.array(z.tuple([z.string().max(80), z.number().int().min(0)])).max(5000);
+
+/** Placements as one comparable text (their order is the build's). */
+const placementsKey = (p: readonly (readonly [string, number])[]) =>
+  JSON.stringify([...p].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
 export const contentFeedStageOfferOp = defineOperation({
   name: "content_feed.stage_offer",
   readScope: "request",
@@ -63,9 +70,11 @@ export const contentFeedStageOfferOp = defineOperation({
   database: "cms_admin",
   input: z
     .object({
-      /** The chunk's pages and the hash of what they ship (HTML + page data). */
+      /** The Stage whose build offers the chunk. */
+      runId: uuid,
+      /** The chunk's pages, the hash of what they ship (HTML + page data) and their placements. */
       pages: z
-        .array(z.object({ pageId: uuid, sourceHash: hash }).strict())
+        .array(z.object({ pageId: uuid, sourceHash: hash, placements: placementsSchema }).strict())
         .min(1)
         .max(1000),
       /** The subscribing plugins, each with its digest and its item hash per page. */
@@ -94,14 +103,43 @@ export const contentFeedStageOfferOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     const pageIds = input.pages.map((p) => p.pageId);
+    // What the last committed Stage built (#1843 review, X2): facts a
+    // Stage that failed read are its own and were dropped with it, so the
+    // next Stage reads such a page again and commits it.
     const stored = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, source_hash FROM stage_page_facts
+      SELECT page_id::text AS page_id, source_hash, placements FROM stage_page_facts
       WHERE page_id = ANY(${uuidArray(pageIds)})
-    `)) as unknown as { page_id: string; source_hash: string }[];
-    const storedHash = new Map(stored.map((r) => [r.page_id, r.source_hash] as const));
+    `)) as unknown as { page_id: string; source_hash: string; placements: [string, number][] }[];
+    const storedOf = new Map(stored.map((r) => [r.page_id, r] as const));
     const read = input.pages
-      .filter((p) => storedHash.get(p.pageId) !== p.sourceHash)
+      .filter((p) => storedOf.get(p.pageId)?.source_hash !== p.sourceHash)
       .map((p) => p.pageId);
+    // A page whose HTML is the same while its placement counts moved (a
+    // page that shows the same content came or went): its counts are kept
+    // for the run without reading its facts again, so a later full pass
+    // judges its modules' steps by what this Stage built (Codex on #1845).
+    const recounted = input.pages.filter((p) => {
+      const s = storedOf.get(p.pageId);
+      return (
+        s !== undefined &&
+        s.source_hash === p.sourceHash &&
+        placementsKey(s.placements) !== placementsKey(p.placements)
+      );
+    });
+    if (recounted.length > 0)
+      await tx.execute(sql`
+        INSERT INTO stage_page_facts_pending (run_id, page_id, source_hash, placements)
+        SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.placements
+        FROM jsonb_to_recordset(${jsonbParam(
+          recounted.map((p) => ({
+            page_id: p.pageId,
+            source_hash: p.sourceHash,
+            placements: p.placements,
+          })),
+        )}) AS x(page_id uuid, source_hash text, placements jsonb)
+        ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
+          WHERE stage_page_facts_pending.facts IS NULL
+      `);
     const states = new Map(
       (
         await readStates(
@@ -166,7 +204,7 @@ export const contentFeedStoreFactsOp = defineOperation({
               auditHash: hash,
               audit: z.record(z.string(), z.unknown()),
               /** Its placements with their content counts, for a pass's module steps. */
-              placements: z.array(z.tuple([z.string().max(80), z.number().int().min(0)])).max(5000),
+              placements: placementsSchema,
             })
             .strict(),
         )
@@ -176,9 +214,12 @@ export const contentFeedStoreFactsOp = defineOperation({
     .strict(),
   output: z.object({ stored: z.number().int() }),
   handler: async (_ctx, input, tx) => {
+    // Pending for the run (#1843 review, X3): the staged page store holds
+    // only what a committed Stage built, which is what a full pass, an
+    // audit and the next Stage read. The commit moves these in.
     await tx.execute(sql`
-      INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements, updated_at)
-      SELECT x.page_id, ${input.runId}::uuid, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts, x.placements, now()
+      INSERT INTO stage_page_facts_pending (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
+      SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts, x.placements
       FROM jsonb_to_recordset(${jsonbParam(
         input.pages.map((p) => ({
           page_id: p.pageId,
@@ -190,9 +231,9 @@ export const contentFeedStoreFactsOp = defineOperation({
           placements: p.placements,
         })),
       )}) AS x(page_id uuid, source_hash text, facts_hash text, facts jsonb, audit_hash text, audit_facts jsonb, placements jsonb)
-      ON CONFLICT (page_id) DO UPDATE SET run_id = EXCLUDED.run_id, source_hash = EXCLUDED.source_hash,
+      ON CONFLICT (run_id, page_id) DO UPDATE SET source_hash = EXCLUDED.source_hash,
         facts_hash = EXCLUDED.facts_hash, facts = EXCLUDED.facts, audit_hash = EXCLUDED.audit_hash,
-        audit_facts = EXCLUDED.audit_facts, placements = EXCLUDED.placements, updated_at = now()
+        audit_facts = EXCLUDED.audit_facts, placements = EXCLUDED.placements
     `);
     return ok({ stored: input.pages.length });
   },
@@ -247,6 +288,78 @@ export const contentFeedRecordOp = defineOperation({
       `);
     }
     return ok({ recorded: input.deliveries.length });
+  },
+});
+
+/** One table's writes of a feed answer, as the answer names them. */
+const tableWrites = z
+  .object({
+    upsert: z
+      .array(
+        z
+          .object({
+            key: z.record(z.string(), z.unknown()),
+            values: z.record(z.string(), z.unknown()),
+          })
+          .strict(),
+      )
+      .optional(),
+    delete: z.array(z.record(z.string(), z.unknown())).optional(),
+  })
+  .strict();
+
+export const contentFeedStoreRowsPendingOp = defineOperation({
+  name: "content_feed.store_rows_pending",
+  readScope: "request",
+  // Why system-only: the host keeps what a Stage's feed handler answered
+  // until the Stage commits (#1843 review, X3).
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      runId: uuid,
+      pluginId: uuid,
+      tables: z
+        .array(
+          z
+            .object({ table: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/), writes: tableWrites })
+            .strict(),
+        )
+        .min(1)
+        .max(64),
+    })
+    .strict(),
+  output: z.object({ stored: z.number().int() }),
+  handler: async (_ctx, input, tx) => {
+    // One statement per answer: the commit applies them in this order.
+    await tx.execute(sql`
+      INSERT INTO plugin_feed_rows_pending (run_id, plugin_id, table_name, writes)
+      SELECT ${input.runId}::uuid, ${input.pluginId}::uuid, e.v->>'table_name', e.v->'writes'
+      FROM jsonb_array_elements(${jsonbParam(
+        input.tables.map((t) => ({ table_name: t.table, writes: t.writes })),
+      )}) WITH ORDINALITY AS e(v, n)
+      ORDER BY e.n
+    `);
+    return ok({ stored: input.tables.length });
+  },
+});
+
+export const contentFeedWantPassOp = defineOperation({
+  name: "content_feed.want_pass",
+  readScope: "request",
+  // Why system-only: a Stage's answer asked for every page again; the ask
+  // counts at the Stage's commit, with its deliveries (#1843 review, X1).
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ runId: uuid, pluginId: uuid }).strict(),
+  output: z.object({ recorded: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    const r = (await tx.execute(sql`
+      UPDATE plugin_feed_run_plugins SET pass_wanted = true
+      WHERE run_id = ${input.runId}::uuid AND plugin_id = ${input.pluginId}::uuid
+      RETURNING plugin_id
+    `)) as unknown as unknown[];
+    return ok({ recorded: r.length === 1 });
   },
 });
 
@@ -472,14 +585,12 @@ export const contentFeedAuditFindingsOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     // Plain reads by key, compared here: a join would be a filtered scan
-    // of the store (cf. content_feed.sweep). What the last committed Stage
-    // built (`committed_hash`): a newer Stage that runs or failed meanwhile
-    // wrote facts the audited Stage never delivered, and changes nothing here.
-    const store = (
-      (await tx.execute(
-        sql`SELECT page_id::text AS page_id, committed_hash AS source_hash FROM stage_page_facts`,
-      )) as unknown as { page_id: string; source_hash: string | null }[]
-    ).filter((p): p is { page_id: string; source_hash: string } => p.source_hash !== null);
+    // of the store (cf. content_feed.sweep). The store holds what the last
+    // committed Stage built: a newer Stage that runs or failed meanwhile
+    // keeps its facts pending, and changes nothing here.
+    const store = (await tx.execute(
+      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+    )) as unknown as { page_id: string; source_hash: string }[];
     const received = (await tx.execute(sql`
       SELECT item_id::text AS item_id, source_hash FROM plugin_feed_deliveries
       WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
@@ -521,6 +632,8 @@ export const CONTENT_FEED_OPS = [
   contentFeedStageFinishOp,
   contentFeedDiscardRunOp,
   contentFeedStoreFindingsOp,
+  contentFeedStoreRowsPendingOp,
+  contentFeedWantPassOp,
   contentFeedAuditFindingsOp,
   contentFeedEnsurePassesOp,
   contentFeedReadOp,

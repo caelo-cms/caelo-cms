@@ -20,6 +20,7 @@ import { z } from "zod";
 import { makePluginCollections } from "../collections-host.js";
 import { hostInfra, type LoadedPlugin } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
+import { recordStageRows } from "./pending-rows.js";
 import { feedReadInvocation, hasGrantedCapability } from "./subscribers.js";
 
 /** A checked answer. */
@@ -83,9 +84,12 @@ export function matching(
 }
 
 /**
- * Stores an answer's rows and collection entries in bulk, as the plugin,
- * on main. `runId`: the Stage whose index the collection writes belong to
- * (null in a full pass: the next Stage's).
+ * Stores an answer's rows and collection entries in bulk, as the plugin.
+ * `runId`: the Stage whose call answered (null in a full pass or a draft
+ * call). A Stage's rows are pending until it commits (#1843 review, X3:
+ * pending-rows.ts) and its collection writes belong to its index; a full
+ * pass writes at once, on main, and its collection writes go to the next
+ * Stage's index.
  */
 export async function storeAnswer(
   plugin: LoadedPlugin,
@@ -98,7 +102,8 @@ export async function storeAnswer(
     throw new Error(
       `plugin "${plugin.slug}" answered own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
     );
-  for (const [table, write] of rows) {
+  if (runId !== null && rows.length > 0) await recordStageRows(plugin, runId, answer.rows ?? {});
+  for (const [table, write] of runId === null ? rows : []) {
     const q = query as HostAdminQuery;
     const deletes = write.delete ?? [];
     const byId = deletes.length > 0 && deletes.every((k) => Object.keys(k).join() === "id");

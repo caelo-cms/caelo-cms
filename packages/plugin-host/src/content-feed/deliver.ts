@@ -31,6 +31,8 @@ import {
   FEED_CALL_BYTES,
   FEED_CALL_PAGES,
   FEED_FINDINGS_PER_PAGE,
+  FEED_NEEDS_KEYS_MAX,
+  FEED_NEEDS_PAGES_MAX,
   type PageOutputFacts,
   type PlacementChange,
   type PluginAuditFinding,
@@ -42,7 +44,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, runPluginOperation } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
-import { type FeedAnswer, needsOf, parseAnswer, storeAnswer } from "./answers.js";
+import { type FeedAnswer, type FeedNeeds, needsOf, parseAnswer, storeAnswer } from "./answers.js";
 import {
   readLinkedRows,
   readOwnRows,
@@ -166,6 +168,12 @@ export interface ChunkResult {
   readonly passRequested: ReadonlySet<string>;
 }
 
+/**
+ * Pages one `ownRows` group may tie together: a group always comes in one
+ * call (#1843 review, X7), so a larger one is refused for its plugin.
+ */
+export const FEED_GROUP_PAGES_MAX = 1000;
+
 /** The answer bytes a feed call may return: collection documents of 200 pages. */
 const FEED_ANSWER_BYTES = 32 * 1024 * 1024;
 
@@ -261,26 +269,42 @@ const systemCtx = (): ExecutionContext => ({
   requestId: "content-feed",
 });
 
-/** Reads pages of the staged page store by id (a handler's `needs`, a group's other pages). */
-export async function storePages(pageIds: readonly string[]): Promise<ChunkPage[]> {
-  if (pageIds.length === 0) return [];
+/** Page ids one `content_feed.read` by id takes. */
+const READ_PAGES = 1000;
+
+/**
+ * Reads pages of the staged page store by id (a handler's `needs`, a
+ * group's other pages), {@link READ_PAGES} a read, so a request of any
+ * size is served. `runId`: the Stage reading, whose own facts of a page
+ * win over the committed store's; null in a full pass.
+ */
+export async function storePages(
+  pageIds: readonly string[],
+  runId: string | null = null,
+): Promise<ChunkPage[]> {
   const infra = hostInfra();
-  const r = await execute(infra.registry, infra.adapter, systemCtx(), "content_feed.read", {
-    pageIds: [...pageIds],
-    pluginIds: [],
-  });
-  if (!r.ok)
-    throw new Error(
-      `content_feed.read: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
-    );
-  return (r.value as { pages: ChunkPage[] }).pages.map((p) => ({
-    pageId: p.pageId,
-    sourceHash: p.sourceHash,
-    facts: p.facts,
-    audit: p.audit,
-    auditHash: p.auditHash,
-    placements: p.placements,
-  }));
+  const out: ChunkPage[] = [];
+  for (let i = 0; i < pageIds.length; i += READ_PAGES) {
+    const r = await execute(infra.registry, infra.adapter, systemCtx(), "content_feed.read", {
+      pageIds: pageIds.slice(i, i + READ_PAGES),
+      pluginIds: [],
+      ...(runId !== null ? { runId } : {}),
+    });
+    if (!r.ok)
+      throw new Error(
+        `content_feed.read: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
+      );
+    for (const p of (r.value as { pages: ChunkPage[] }).pages)
+      out.push({
+        pageId: p.pageId,
+        sourceHash: p.sourceHash,
+        facts: p.facts,
+        audit: p.audit,
+        auditHash: p.auditHash,
+        placements: p.placements,
+      });
+  }
+  return out;
 }
 
 /** The args of one call, the rest filled in. */
@@ -416,16 +440,39 @@ export async function deliverChunk(input: {
       return false;
     }
     if (needs) {
+      // The calls of one chunk name their needs together (#1843 review,
+      // X6): one read per table and column, every value any of them named,
+      // and the pages of all of them, as the draft feed merges them.
       const prior = asked.get(t.sub.plugin.pluginId);
-      asked.set(t.sub.plugin.pluginId, {
-        chunk,
-        needs: prior
-          ? {
-              pages: [...new Set([...prior.needs.pages, ...needs.pages])],
-              ownRows: { ...prior.needs.ownRows, ...needs.ownRows },
-            }
-          : needs,
-      });
+      const pages = [...new Set([...(prior?.needs.pages ?? []), ...needs.pages])];
+      if (pages.length > FEED_NEEDS_PAGES_MAX) {
+        fail(
+          t,
+          `plugin "${t.sub.plugin.slug}": its content-feed handler asked for ${pages.length} other pages over the calls of one chunk; at most ${FEED_NEEDS_PAGES_MAX} come per chunk — subscribe to the items instead (every page comes in its own chunk), or keep what crosses pages in your own rows`,
+        );
+        return false;
+      }
+      const ownRows: Record<string, FeedNeeds["ownRows"][string]> = { ...prior?.needs.ownRows };
+      for (const [table, want] of Object.entries(needs.ownRows)) {
+        const had = ownRows[table];
+        if (had && had.column !== want.column) {
+          fail(
+            t,
+            `plugin "${t.sub.plugin.slug}": its content-feed handler asked for rows of its table "${table}" by two columns (${had.column}, ${want.column}) in one chunk — name one column per table`,
+          );
+          return false;
+        }
+        const values = [...new Set([...(had?.values ?? []), ...want.values])];
+        if (values.length > FEED_NEEDS_KEYS_MAX) {
+          fail(
+            t,
+            `plugin "${t.sub.plugin.slug}": its content-feed handler asked for ${values.length} values of its table "${table}" over the calls of one chunk; at most ${FEED_NEEDS_KEYS_MAX} come per chunk — key the rows to pages (contentFeed ownRows) or read the table once per run (runInputs.ownTables)`,
+          );
+          return false;
+        }
+        ownRows[table] = { column: want.column, values };
+      }
+      asked.set(t.sub.plugin.pluginId, { chunk, needs: { pages, ownRows } });
     }
     return true;
   };
@@ -466,10 +513,14 @@ export async function deliverChunk(input: {
       const settings = new Map(chunk.settings);
       const due = new Set(toCall.map((p) => p.pageId));
       const siblingIds = own.siblings.filter((id) => !due.has(id) && (input.shipped?.(id) ?? true));
+      const largest = largestGroup(own.together);
+      if (largest !== null && largest.pages > FEED_GROUP_PAGES_MAX)
+        throw new Error(
+          `plugin "${t.sub.plugin.slug}": its ownRows group ${largest.key} ties ${largest.pages} pages together, more than the ${FEED_GROUP_PAGES_MAX} one call carries (a group always comes in one call) — tie fewer pages together by the group column (contentFeed.subscriptions[].ownRows[].group)`,
+        );
       if (siblingIds.length > 0) {
         const missing = siblingIds.filter((id) => !known.has(id));
-        for (let i = 0; i < missing.length; i += 1000)
-          for (const p of await storePages(missing.slice(i, i + 1000))) known.set(p.pageId, p);
+        for (const p of await storePages(missing, input.runId)) known.set(p.pageId, p);
         const siblings = siblingIds
           .map((id) => known.get(id))
           .filter((p): p is ChunkPage => p !== undefined);
@@ -550,7 +601,7 @@ export async function deliverChunk(input: {
     const wanted = [...new Set([...asked.values()].flatMap((a) => a.needs.pages))];
     let fetched: Map<string, ChunkPage>;
     try {
-      fetched = new Map((await storePages(wanted)).map((p) => [p.pageId, p] as const));
+      fetched = new Map((await storePages(wanted, input.runId)).map((p) => [p.pageId, p] as const));
     } catch (e) {
       for (const { chunk } of asked.values())
         fail(chunk.target, e instanceof Error ? e.message : String(e));
@@ -597,16 +648,18 @@ export async function deliverChunk(input: {
       })),
     }));
   if (writes.length > 0) {
-    try {
-      await storeFindings(input.runId, writes);
-      for (const w of writes)
-        stored.set(w.pluginId, {
-          pages: w.pageIds.length,
-          findings: w.findings.reduce((n, p) => n + p.findings.length, 0),
-        });
-    } catch (e) {
-      // The findings could not be kept: nothing of these plugins counts as received.
-      for (const w of writes) if (!failed.has(w.pluginId)) failed.set(w.pluginId, String(e));
+    const refused = await storeFindings(input.runId, writes);
+    for (const w of writes) {
+      const error = refused.get(w.pluginId);
+      // Its findings could not be kept: nothing of it counts as received.
+      if (error !== undefined) {
+        if (!failed.has(w.pluginId)) failed.set(w.pluginId, error);
+        continue;
+      }
+      stored.set(w.pluginId, {
+        pages: w.pageIds.length,
+        findings: w.findings.reduce((n, p) => n + p.findings.length, 0),
+      });
     }
   }
   return {
@@ -633,20 +686,44 @@ export interface FindingsWrite {
   }[];
 }
 
+/** Pages one `content_feed.store_findings` takes (its input's cap per plugin and per call). */
+const FINDINGS_WRITE_PAGES = 2000;
+
+/** A plugin's findings write in parts of at most {@link FINDINGS_WRITE_PAGES} pages. */
+function findingsParts(w: FindingsWrite): FindingsWrite[] {
+  if (w.pageIds.length <= FINDINGS_WRITE_PAGES) return [w];
+  const byPage = new Map(w.findings.map((f) => [f.pageId, f] as const));
+  const out: FindingsWrite[] = [];
+  for (let i = 0; i < w.pageIds.length; i += FINDINGS_WRITE_PAGES) {
+    const pageIds = w.pageIds.slice(i, i + FINDINGS_WRITE_PAGES);
+    out.push({
+      pluginId: w.pluginId,
+      pageIds,
+      findings: pageIds.flatMap((id) => {
+        const f = byPage.get(id);
+        return f ? [f] : [];
+      }),
+    });
+  }
+  return out;
+}
+
 /**
  * Writes findings of every plugin of a chunk (`content_feed.store_findings`),
  * in parts that stay small: pending for a Stage's run until it commits, at
- * once in a full pass (`runId` null).
+ * once in a full pass (`runId` null). A plugin given more pages than one
+ * write takes (a large group) is written in parts. A write that fails is
+ * tried again plugin by plugin, so a failure fails only the plugin whose
+ * findings caused it (#1843 review, X7).
+ *
+ * @returns per plugin id, why its findings could not be kept.
  */
 async function storeFindings(
   runId: string | null,
   writes: readonly FindingsWrite[],
-): Promise<void> {
+): Promise<Map<string, string>> {
   const infra = hostInfra();
-  let part: FindingsWrite[] = [];
-  let pages = 0;
-  const flush = async () => {
-    if (part.length === 0) return;
+  const write = async (part: readonly FindingsWrite[]): Promise<string | null> => {
     const r = await execute(
       infra.registry,
       infra.adapter,
@@ -654,19 +731,48 @@ async function storeFindings(
       "content_feed.store_findings",
       { runId, plugins: part },
     );
-    if (!r.ok)
-      throw new Error(
-        `content_feed.store_findings: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
-      );
-    part = [];
+    return r.ok
+      ? null
+      : `content_feed.store_findings: ${"message" in r.error ? String(r.error.message) : r.error.kind}`;
+  };
+  const refused = new Map<string, string>();
+  let batch: FindingsWrite[] = [];
+  let pages = 0;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const error = await write(batch);
+    if (error !== null) {
+      // Whose part was it: each plugin's parts alone.
+      const plugins = [...new Set(batch.map((w) => w.pluginId))];
+      if (plugins.length === 1) refused.set(plugins[0] as string, error);
+      else
+        for (const pluginId of plugins)
+          for (const part of batch.filter((w) => w.pluginId === pluginId)) {
+            const own = await write([part]);
+            if (own !== null && !refused.has(pluginId)) refused.set(pluginId, own);
+          }
+    }
+    batch = [];
     pages = 0;
   };
-  for (const w of writes) {
-    if (pages + w.pageIds.length > 2000) await flush();
-    part.push(w);
-    pages += w.pageIds.length;
+  for (const part of writes.flatMap(findingsParts)) {
+    if (pages + part.pageIds.length > FINDINGS_WRITE_PAGES) await flush();
+    batch.push(part);
+    pages += part.pageIds.length;
   }
   await flush();
+  return refused;
+}
+
+/** The largest `ownRows` group of a target's pages (its key and page count), or null. */
+function largestGroup(
+  together: ReadonlyMap<string, string>,
+): { readonly key: string; readonly pages: number } | null {
+  const count = new Map<string, number>();
+  for (const key of together.values()) count.set(key, (count.get(key) ?? 0) + 1);
+  let best: { key: string; pages: number } | null = null;
+  for (const [key, pages] of count) if (!best || pages > best.pages) best = { key, pages };
+  return best;
 }
 
 /** The last call of a Stage or a full pass: pages gone and placement counts changed. */
@@ -694,32 +800,29 @@ export async function callFinal(
     return `plugin "${target.sub.plugin.slug}": its content-feed handler answered findings on its final call, which gives it no page — answer a page's findings on the call that gives the page; a check that spans pages belongs in its siteAuditOperation`;
   try {
     await storeAnswer(target.sub.plugin, target.query, base.runId, answer);
-    // A Stage's last call may ask for every page again; a pass delivers them all anyway.
-    if (answer.requestFullPass && base.pass === null) await requestPassAs(target);
+    // A Stage's last call may ask for every page again, which counts at
+    // the Stage's commit; a pass delivers them all anyway.
+    if (answer.requestFullPass && base.pass === null && base.runId !== null)
+      await wantPass(base.runId, target.sub.plugin.pluginId);
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
   return null;
 }
 
-/** Asks for the plugin's full pass as the plugin (`content_feed.request_pass`). */
-export async function requestPassAs(target: FeedTarget): Promise<void> {
-  const { plugin } = target.sub;
+/**
+ * Records that a Stage's answer asked for every page again
+ * (`content_feed.want_pass`): the ask counts at the Stage's commit, with
+ * its deliveries, and a Stage that fails asks nothing.
+ */
+export async function wantPass(runId: string, pluginId: string): Promise<void> {
   const infra = hostInfra();
-  const r = await execute(
-    infra.registry,
-    infra.adapter,
-    {
-      actorId: plugin.pluginActorId,
-      actorKind: "plugin",
-      pluginId: plugin.pluginId,
-      requestId: `plugin-${plugin.slug}-feed`,
-    },
-    "content_feed.request_pass",
-    {},
-  );
+  const r = await execute(infra.registry, infra.adapter, systemCtx(), "content_feed.want_pass", {
+    runId,
+    pluginId,
+  });
   if (!r.ok)
     throw new Error(
-      `content_feed.request_pass: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
+      `content_feed.want_pass: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
     );
 }

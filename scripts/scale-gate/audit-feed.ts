@@ -39,6 +39,7 @@
 
 import { writeFileSync } from "node:fs";
 import {
+  applyStageRows,
   bootstrap,
   feedAuditContributors,
   localBuildPluginServices,
@@ -265,7 +266,7 @@ async function main(): Promise<void> {
       })
       .then((finish) =>
         adapter.withAdminTransaction(SYS, (tx) =>
-          commitContentFeedRun(tx, { runId, failed: finish.failed }),
+          commitContentFeedRun(tx, { runId, failed: finish.failed, applyRows: applyStageRows }),
         ),
       );
     return runId;

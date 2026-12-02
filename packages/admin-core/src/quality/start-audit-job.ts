@@ -24,7 +24,7 @@ import { holdForFeed } from "./feed-hold.js";
 /** Start the job of queued audit `auditRunId`; logs what went wrong instead of throwing. */
 export async function startQualityAuditJob(deps: AdminJobDeps, auditRunId: string): Promise<void> {
   try {
-    if ((await holdForFeed(deps, [auditRunId])).length > 0) return;
+    if ((await holdForFeed(deps, [auditRunId])).size > 0) return;
     const r = await startReportingJob(deps, "quality_audit", auditRunId);
     if (r.outcome === "launch-failed" || r.outcome === "given-up") {
       console.error(`[quality-audit] audit ${auditRunId}: ${r.outcome}: ${r.message}`);

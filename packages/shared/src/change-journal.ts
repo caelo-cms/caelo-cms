@@ -336,6 +336,12 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "a running Stage's feed findings (#1843), committed or dropped with the run",
   stage_page_store_pending:
     "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
+  stage_page_facts_pending:
+    "a running Stage's page facts (#1843): moved into the staged page store at its commit, dropped with the run; derived from the build",
+  plugin_feed_rows_pending:
+    "a running Stage's feed answer rows (#1843): applied as the plugin, through its storage operations (journaled there), at the Stage's commit, or dropped with the run",
+  plugin_feed_run_plugins:
+    "a running Stage's view of its feed plugins at its start (#1843): what its commit checks before it counts their deliveries; dropped with the run",
   plugin_draft_feed_states:
     "derived (#1843): the digest a draft-feed subscriber received every draft item under and its full pass's progress; losing it only runs the pass again",
   plugin_batch_runs:

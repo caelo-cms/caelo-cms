@@ -49,6 +49,7 @@ export const stateRow = z.object({
   passRequestedAt: z.string().nullable(),
   passStartedAt: z.string().nullable(),
   passedAt: z.string().nullable(),
+  passesAskedInRow: z.number().int(),
 });
 type ContentFeedStateRow = z.infer<typeof stateRow>;
 
@@ -63,7 +64,8 @@ export async function readStates(
            pass_version AS "passVersion", pass_reason AS "passReason", pass_phase AS "passPhase",
            pass_cursor::text AS "passCursor", pass_done AS "passDone", pass_total AS "passTotal",
            pass_error AS "passError", pass_requested_at::text AS "passRequestedAt",
-           pass_started_at::text AS "passStartedAt", passed_at::text AS "passedAt"
+           pass_started_at::text AS "passStartedAt", passed_at::text AS "passedAt",
+           passes_asked_in_row AS "passesAskedInRow"
     FROM plugin_feed_states WHERE plugin_id = ANY(${uuidArray([...pluginIds])})
   `)) as unknown as ContentFeedStateRow[];
 }

@@ -23,6 +23,7 @@ import {
   renderDistinctKey,
 } from "@caelo-cms/plugin-sdk";
 import { hostAdminQueryFor } from "./capabilities.js";
+import { readAllWithin } from "./content-feed/reader.js";
 import { hostInfra, type LoadedPlugin } from "./dispatch.js";
 
 /**
@@ -56,17 +57,22 @@ export async function renderOwnRowsFor(
     ownRows[table] = rows.filter((r) => wanted.has(String(r[key] ?? "").toLowerCase()));
   }
   let wholeBytes = 0;
+  const tooLarge = () =>
+    new Error(
+      `plugin "${plugin.slug}": its renderOwnRows.${point} tables and distinct values take more than the ${RENDER_OWN_ROWS_BYTES} bytes that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
+    );
   for (const table of spec.tables ?? []) {
-    ownRows[table] = await q.readAll<string, ContentFeedRow>(table);
+    // Read only up to what is left of the call's allowance (#1843 review,
+    // X14): a large table is never read whole before it is refused.
+    const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
+    if (read.over) throw tooLarge();
+    ownRows[table] = read.rows;
     wholeBytes += Buffer.byteLength(JSON.stringify(ownRows[table]));
   }
   for (const d of spec.distinct ?? []) {
     distinct[renderDistinctKey(d)] = await q.distinct(d.table, d.column, d.where ?? {});
     wholeBytes += Buffer.byteLength(JSON.stringify(distinct[renderDistinctKey(d)]));
   }
-  if (wholeBytes > RENDER_OWN_ROWS_BYTES)
-    throw new Error(
-      `plugin "${plugin.slug}": its renderOwnRows.${point} tables and distinct values take ${wholeBytes} bytes, more than the ${RENDER_OWN_ROWS_BYTES} that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
-    );
+  if (wholeBytes > RENDER_OWN_ROWS_BYTES) throw tooLarge();
   return { ownRows, distinct };
 }

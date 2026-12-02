@@ -19,7 +19,8 @@
 import { execute } from "@caelo-cms/query-api";
 import { describeFeedWait, type ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, isPluginDisabled, loadedPlugins } from "../dispatch.js";
-import { stagePageSubscribers } from "./subscribers.js";
+import { draftSubscribers } from "./draft.js";
+import { feedConfigReader, feedDigestOf, stagePageSubscribers } from "./subscribers.js";
 
 /** A plugin whose checks the Stage audit runs on the feed's terms. */
 export interface FeedAuditContributor {
@@ -52,10 +53,14 @@ export function feedAuditContributors(): FeedAuditContributor[] {
 export interface FeedAuditWait {
   readonly pluginId: string;
   readonly slug: string;
-  /** Why its full pass runs. */
+  /** Why its full pass runs (null: its draft feed takes in the latest changes). */
   readonly reason: "new" | "version" | "settings" | "request" | "stage" | null;
   readonly done: number;
   readonly total: number;
+  /** `draft`: its draft feed (X4); absent: its full pass over the staged pages. */
+  readonly feed?: "stage" | "draft";
+  /** Passes in a row it asked for while the previous one ran (X12). */
+  readonly askedInRow?: number;
 }
 
 /** One plugin's feed state, as `content_feed.status` reports it. */
@@ -67,6 +72,7 @@ export interface FeedStatus {
   readonly done: number;
   readonly total: number;
   readonly error: string | null;
+  readonly askedInRow: number;
 }
 
 const systemCtx = (): ExecutionContext => ({
@@ -108,7 +114,82 @@ export async function feedAuditWait(): Promise<FeedAuditWait[]> {
       reason: s.reason,
       done: s.done,
       total: s.total,
+      ...(s.askedInRow > 0 ? { askedInRow: s.askedInRow } : {}),
     }));
+}
+
+/** Where a draft subscriber with a whole-site check stands for one audit. */
+export interface DraftAuditState {
+  readonly pluginId: string;
+  readonly slug: string;
+  readonly state: "ready" | "behind" | "passing" | "failed";
+  readonly reason: "new" | "version" | "settings" | "request" | null;
+  readonly done: number;
+  readonly total: number;
+  readonly error: string | null;
+}
+
+/**
+ * #1843 review (X4) — the draft subscribers whose plugin declares a
+ * whole-site audit call, against audit `auditRunId`'s journal mark (the
+ * journal as it was when the audit was queued, its Stage's merge in it).
+ * Their whole-site check reads state the draft feed derives (consent's
+ * verdicts of the embeds the build withholds): it may run only once the
+ * feed processed every change up to the mark.
+ */
+export async function draftAuditStates(auditRunId: string): Promise<DraftAuditState[]> {
+  const subs = draftSubscribers().filter(
+    (s) => typeof s.plugin.definition.siteAuditOperation === "string",
+  );
+  if (subs.length === 0) return [];
+  const plugins = [];
+  for (const s of subs)
+    plugins.push({
+      pluginId: s.plugin.pluginId,
+      slug: s.plugin.slug,
+      digest: await feedDigestOf(s.plugin, feedConfigReader(s.plugin, null)),
+    });
+  const r = await op<{ plugins: DraftAuditState[] }>("content_feed.draft_audit_wait", {
+    auditRunId,
+    plugins,
+  });
+  return r.plugins;
+}
+
+/**
+ * The draft subscribers audit `auditRunId` waits for: those catching up
+ * with the changes up to its mark or re-reading every draft item. One whose
+ * delivery failed holds nothing: the audit runs, and its plugin's check
+ * fails with the reason ({@link draftAuditRefusal}).
+ */
+export async function draftAuditWait(auditRunId: string): Promise<FeedAuditWait[]> {
+  return (await draftAuditStates(auditRunId))
+    .filter((s) => s.state === "behind" || s.state === "passing")
+    .map((s) => ({
+      pluginId: s.pluginId,
+      slug: s.slug,
+      reason: s.state === "behind" ? null : s.reason,
+      done: s.done,
+      total: s.total,
+      feed: "draft" as const,
+    }));
+}
+
+/**
+ * Why plugin `slug`'s whole-site check may not run for audit `auditRunId`
+ * (its draft feed failed, or has not taken in the Stage's changes), or
+ * null. The check then fails with this: it never passes on state the
+ * draft feed did not bring up to date.
+ */
+export async function draftAuditRefusal(slug: string, auditRunId: string): Promise<string | null> {
+  const s = (await draftAuditStates(auditRunId)).find((x) => x.slug === slug);
+  if (!s || s.state === "ready") return null;
+  if (s.state === "failed")
+    return `plugin "${slug}" did not take in the latest changes: its draft feed failed — ${s.error}. Fix the plugin (get_plugin shows its health); its feed retries on its own, then run the check again (retry_quality_audit).`;
+  const wait = describeFeedWait([
+    { ...s, reason: s.state === "behind" ? null : s.reason, feed: "draft" },
+  ]);
+  return `${wait}, so what plugin "${slug}"'s check reads is not this Stage's yet. Run the check again once it is done (retry_quality_audit; get_plugin shows its progress).`;
 }
 
 /** What the audit reads of one plugin's feed findings. */
@@ -178,7 +259,7 @@ export async function feedFindingsForAudit(
   if (r.uncovered > 0)
     return {
       state: "missing",
-      message: `plugin "${slug}" did not check ${r.uncovered} staged page${r.uncovered === 1 ? "" : "s"} (${r.uncoveredSample.join(", ")}${r.uncovered > r.uncoveredSample.length ? ", …" : ""})${r.stageError ? `: its content-feed handler failed on this Stage — ${r.stageError}` : ": they never reached it on this Stage"}. Fix the plugin (get_plugin shows its health), then Stage again.`,
+      message: `plugin "${slug}" did not check ${r.uncovered} staged page${r.uncovered === 1 ? "" : "s"} (${r.uncoveredSample.join(", ")}${r.uncovered > r.uncoveredSample.length ? ", …" : ""})${r.stageError ? `: its content-feed handler failed on this Stage — ${r.stageError}. Fix the plugin (get_plugin shows its health), then Stage again.` : ": it has not received them as the committed Stage built them. Its full pass delivers what it lacks (get_plugin shows its state): run the check again once that is done (retry_quality_audit), and Stage again if it stays."}`,
     };
   // A handler that failed on this Stage (a settings-only delivery, its final
   // call) may leave every page's hash covered while its findings of the

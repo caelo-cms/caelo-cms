@@ -37,10 +37,10 @@ import {
   type FeedTarget,
   itemHashOf,
   type Placements,
-  requestPassAs,
   settingsHashOf,
   stepsKeyOf,
   storePages,
+  wantPass,
 } from "./deliver.js";
 import { feedAdminQuery, readOwnRowsWithGroups, readRunInputs, readSettings } from "./reader.js";
 import {
@@ -101,8 +101,6 @@ interface StageTarget {
 interface RunState {
   readonly targets: StageTarget[];
   publishedPageCount: number;
-  /** Pages whose facts the store lacks in this form: kept when they arrive. */
-  readonly storeStale: Set<string>;
   /** Per caught-up plugin, per needed page: what it received before (null: never). */
   readonly needs: Map<string, Map<string, string | null>>;
   /** Per caught-up plugin, its settings for the pages offered. */
@@ -161,6 +159,9 @@ async function openRun(runId: string): Promise<RunState> {
       digest: p.digest,
       version: versionOf(p.sub.plugin),
     })),
+    // The plugins caught up now are recorded with the run: its commit
+    // counts their deliveries only if nothing about them moved meanwhile.
+    runId,
   });
   const states = new Map(ensured.states.map((s) => [s.pluginId, s] as const));
   return {
@@ -176,7 +177,6 @@ async function openRun(runId: string): Promise<RunState> {
       };
     }),
     publishedPageCount: 0,
-    storeStale: new Set(),
     needs: new Map(),
     settings: new Map(),
     sources: new Map(),
@@ -240,13 +240,15 @@ export async function feedStageNeeds(
       read: string[];
       needs: { pluginId: string; pageId: string; receivedHash: string | null }[];
     }>("content_feed.stage_offer", {
-      pages: chunk.map((p) => ({ pageId: p.pageId, sourceHash: p.htmlHash })),
+      runId,
+      pages: chunk.map((p) => ({
+        pageId: p.pageId,
+        sourceHash: p.htmlHash,
+        placements: p.modules ?? [],
+      })),
       plugins,
     });
-    for (const id of r.read) {
-      state.storeStale.add(id);
-      out.add(id);
-    }
+    for (const id of r.read) out.add(id);
     for (const n of r.needs) {
       let m = state.needs.get(n.pluginId);
       if (!m) {
@@ -294,8 +296,10 @@ export async function feedStageDeliver(
   delivered: readonly DeliveredPage[],
 ): Promise<void> {
   const state = await stateOf(runId);
-  const fresh = delivered.filter((d) => state.storeStale.has(d.facts.pageId));
-  for (const write of storeWrites(fresh)) {
+  // Every page read is kept for the run, also one whose HTML is unchanged
+  // but which a plugin needed again (a module's placement step moved): its
+  // facts carry the counts this build saw (Codex on #1845).
+  for (const write of storeWrites(delivered)) {
     await op("content_feed.store_facts", {
       runId,
       pages: write.map((d) => ({
@@ -309,7 +313,6 @@ export async function feedStageDeliver(
       })),
     });
   }
-  for (const d of fresh) state.storeStale.delete(d.facts.pageId);
   const pages = new Map<string, ChunkPage>(
     delivered.map((d) => [
       d.facts.pageId,
@@ -419,7 +422,7 @@ export async function feedStageFinish(
       if (error !== null) state.failed.set(t.sub.plugin.pluginId, error);
       else if (state.passWanted.has(t.sub.plugin.pluginId)) {
         try {
-          await requestPassAs(target);
+          await wantPass(runId, t.sub.plugin.pluginId);
         } catch (e) {
           state.failed.set(t.sub.plugin.pluginId, e instanceof Error ? e.message : String(e));
         }
@@ -470,7 +473,7 @@ async function regroupAfterRemoval(
     }
     for (let i = 0; i < again.length; i += FEED_CALL_PAGES) {
       const slice = again.slice(i, i + FEED_CALL_PAGES);
-      const pages = new Map((await storePages(slice)).map((p) => [p.pageId, p] as const));
+      const pages = new Map((await storePages(slice, runId)).map((p) => [p.pageId, p] as const));
       const result = await deliverChunk({
         runId,
         pass: null,
@@ -497,6 +500,21 @@ async function regroupAfterRemoval(
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
+}
+
+/**
+ * Forgets a run's state whatever ended it (#1843 review, X8): a build that
+ * failed or was stopped never reaches {@link feedStageFinish}, and its run
+ * inputs (a glossary of up to 32 MB) and per-page maps would stay until
+ * the process restarts. Called from the build's `finally`.
+ */
+export function forgetFeedStageRun(runId: string): void {
+  runs.delete(runId);
+}
+
+/** The runs whose state the host holds (for tests). */
+export function feedStageRunsInFlight(): string[] {
+  return [...runs.keys()];
 }
 
 /** For tests: forget every run in flight. */
