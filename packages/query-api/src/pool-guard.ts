@@ -135,6 +135,12 @@ export interface HeldTransaction {
   readonly joined: SerialQueue;
   /** Root only: work deferred until the transaction ended ({@link PoolGuard.deferUntilEnd}). */
   readonly afterEnd: Array<() => Promise<void>>;
+  /**
+   * Root only, #1843: the `application_name` of a transaction its caller
+   * may cancel (cancellation.ts); null when it runs outside a cancellation
+   * scope. A joined savepoint runs on the root's connection and keeps it.
+   */
+  cancelTag: string | null;
 }
 
 /**
@@ -216,6 +222,7 @@ function newMarker(holder: string, root: HeldTransaction | null): HeldTransactio
     tx: null,
     identity: null,
     identityOpName: null,
+    cancelTag: null,
     root,
     joined: new SerialQueue(),
     afterEnd: [],
