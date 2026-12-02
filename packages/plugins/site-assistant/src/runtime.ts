@@ -127,7 +127,9 @@ const MAIN = String.raw`
             return crypto.subtle
               .digest("SHA-256", enc.encode(env.data.challenge + "|" + scope + "|" + nonce))
               .then(function (d) {
-                return hex(d).indexOf(env.data.target) === 0
+                // The gateway's meetsPowTarget: the first digits at most the target.
+                var t = env.data.target;
+                return hex(d).slice(0, t.length) <= t
                   ? { challenge: env.data.challenge, nonce: nonce }
                   : next();
               });
