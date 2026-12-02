@@ -1,0 +1,134 @@
+{
+  "slug": "international-site",
+  "version": "0.2.0",
+  "manifestDigest": "35704c4cddbf4344c0cee542bffa53b78c6ffaa7318cf4dd9d80a960c4e46dc8",
+  "handlers": [
+    {
+      "handler": "content_feed (pages)",
+      "small": {
+        "pages": 50,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "grew": null
+    },
+    {
+      "handler": "content_feed (draft_pages)",
+      "small": {
+        "pages": 50,
+        "calls": 2,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 26,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "grew": null
+    },
+    {
+      "handler": "content_feed (draft_content)",
+      "small": {
+        "pages": 50,
+        "calls": 5,
+        "rows": 0,
+        "largest": {
+          "call": "list chrome_variants",
+          "rows": 0
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 101,
+        "rows": 0,
+        "largest": {
+          "call": "list chrome_variants",
+          "rows": 0
+        }
+      },
+      "grew": null
+    },
+    {
+      "handler": "content_feed (draft_modules)",
+      "small": {
+        "pages": 50,
+        "calls": 2,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 4,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "grew": null
+    },
+    {
+      "handler": "content_feed (draft_lists)",
+      "small": {
+        "pages": 50,
+        "calls": 4,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 4,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "grew": null
+    },
+    {
+      "handler": "content_feed (draft_own)",
+      "small": {
+        "pages": 50,
+        "calls": 1,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 1,
+        "rows": 0,
+        "largest": {
+          "call": "list list_value_translations",
+          "rows": 0
+        }
+      },
+      "grew": null
+    }
+  ],
+  "refusal": null
+}

@@ -26,7 +26,7 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     `- Requestable capabilities: ${externallyRequestable()}. Any other is refused.\n` +
     `- Not available yet, refused: ${externallyUnavailableDeclarations()}; render a widget in the browser from its \`component\`.\n` +
     "- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` gives `ctx.email.queue` of the plugin's `mailTemplates` (from a worker, the Owner panel or an approved tool call) and `unsubscribeLink`; no `send`.\n" +
-    "- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Activation measures each feed handler on sites of 50 and 5,000 pages and refuses one whose cost per page grows; the result names reads inside loops as writing hints.\n" +
+    "- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n" +
     "- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
   schema: submitPluginToolInput,
   inputSchema: {
@@ -97,9 +97,27 @@ async function submit(
     );
     if (!staged.ok)
       return toolError(staged.error, `submit_plugin failed: ${describeError(staged.error)}`);
+    const { feedCost, refusal, unfinished } = staged.value as {
+      feedCost: string[];
+      refusal: string | null;
+      unfinished: string | null;
+    };
+    // #1845 — the measurement before activation ran with the submission:
+    // an artifact it refuses cannot be approved, so the AI that wrote it
+    // gets the verdict and the next step now, not the Owner at approval.
+    if (refusal !== null)
+      return {
+        ok: false,
+        content: `Submitted plugin ${input.slug} v${input.version}, but the Owner cannot approve it as it is: ${refusal}. Fix it and submit a new version.`,
+      };
+    if (unfinished !== null)
+      return {
+        ok: false,
+        content: `Submitted plugin ${input.slug} v${input.version}, but its measurement before activation could not finish: ${unfinished}. Submit the same package again in a minute; the Owner cannot approve it until it is measured.`,
+      };
     return {
       ok: true,
-      content: `Submitted plugin ${input.slug} v${input.version} for installation review. An Owner must review its exact source and grant each requested capability at /settings/plugins/installations. The package has not been activated.`,
+      content: `Submitted plugin ${input.slug} v${input.version} for installation review. An Owner must review its exact source and grant each requested capability at /settings/plugins/installations. The package has not been activated.${feedCost.length > 0 ? `\n${feedCost.join("\n")}` : ""}`,
     };
   }
   const r = await execute(toolCtx.registry, toolCtx.adapter, ctx, "plugins.submit", input);

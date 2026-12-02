@@ -334,16 +334,17 @@ async function waitingRelease(tx: Tx, operation: string, input: ProposeApproveRe
   return ok({ pluginId: row.id, release });
 }
 
-/** The release in the Owner's words, for the chat's approval card. */
 /**
  * #1843 (decision 5) — what the release's content-feed handlers cost per
- * page on a site of 50 and of 5,000 pages, measured before it runs
- * (plugin-host cost-measure); empty when it has none.
+ * page on a site of 50 and of 5,000 pages, as CI measured exactly this
+ * release (its package's feed-cost.json, plugin-host cost-measure/shipped.ts);
+ * nothing of the waiting release runs to tell. Empty when it has none.
  */
-async function costOf(release: ReleaseApproval): Promise<string[]> {
-  return (await waitingReleaseCost(release.slug, release.version)) ?? [];
+function costOf(release: ReleaseApproval): string[] {
+  return waitingReleaseCost(release.slug, release.version, release.manifestDigest) ?? [];
 }
 
+/** The release in the Owner's words, for the chat's approval card. */
 function describeRelease(release: ReleaseApproval, cost: readonly string[] = []): string {
   const lines = [`Approve the new release of ${release.slug} (${release.version}). It runs again.`];
   if (release.capabilities.length > 0) {
@@ -378,7 +379,7 @@ export const previewApproveReleaseOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const found = await waitingRelease(tx, "plugins.preview_approve_release", input);
     if (!found.ok) return found;
-    return ok({ preview: describeRelease(found.value.release, await costOf(found.value.release)) });
+    return ok({ preview: describeRelease(found.value.release, costOf(found.value.release)) });
   },
 });
 
@@ -404,7 +405,7 @@ export const proposeApproveReleaseOp = defineOperation({
           ? "unknown: the approved version was not recorded"
           : release.changes.map((c) => c.area),
       effect: `"${input.slug}" runs again, with these permissions.`,
-      costPerPage: await costOf(release),
+      costPerPage: costOf(release),
     };
     const chatSessionId = await resolveChatSessionId(tx, ctx.chatBranchId, ctx.chatTaskId);
     let inserted: { id: string }[];

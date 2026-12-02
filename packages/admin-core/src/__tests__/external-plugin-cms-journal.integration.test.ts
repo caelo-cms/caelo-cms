@@ -55,6 +55,7 @@ const SCHEMAS = [
   "b1-no-read",
   "b1-old-consumer",
   "b1-grows",
+  "b1-keyed",
   "b1-legacy",
 ].map((slug) => `plugin_${slug.replaceAll("-", "_")}`);
 const dropSchemas = () =>
@@ -369,44 +370,103 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
     ).rejects.toThrow("a draft-feed subscription needs the cms_admin read grant");
   });
 
-  it("#1843: refuses to activate a plugin whose feed handler costs more per page the larger the site is", async () => {
-    await expect(
-      installExternal(
-        {
-          slug: "b1-grows",
-          version: "1.0.0",
-          tier: 2,
-          schema: {},
-          adminSchema: { page_index: { page_id: "text", title: "text" } },
-          indexes: { adminSchema: { page_index: [["page_id"]] } },
-          operations: ["feed"],
-          requestedCapabilities: ["cms_admin_schema", "page_output"],
-          capabilityReasons: {
-            cms_admin_schema: "Keep a page index",
-            page_output: "Read the staged pages",
+  it("#1843/#1845: measures a plugin in the sandbox when it is submitted, and the Owner cannot approve one whose cost per page grows", async () => {
+    const manifest = (slug: string) => ({
+      slug,
+      version: "1.0.0",
+      tier: 2,
+      schema: {},
+      adminSchema: { page_index: { page_id: "text", title: "text" } },
+      indexes: { adminSchema: { page_index: [["page_id"]] } },
+      operations: ["feed"],
+      requestedCapabilities: ["cms_admin_schema", "page_output"],
+      capabilityReasons: {
+        cms_admin_schema: "Keep a page index",
+        page_output: "Read the staged pages",
+      },
+      contentFeed: {
+        operation: "feed",
+        subscriptions: [
+          {
+            name: "pages",
+            feed: "stage",
+            items: "pages",
+            details: ["output"],
+            ownRows: [{ table: "page_index", key: "page_id" }],
           },
-          contentFeed: {
-            operation: "feed",
-            subscriptions: [
-              {
-                name: "pages",
-                feed: "stage",
-                items: "pages",
-                details: ["output"],
-                ownRows: [{ table: "page_index", key: "page_id" }],
-              },
-            ],
-          },
-        },
-        `export default {slug:"b1-grows",version:"1.0.0",tier:2,operations:{
-          feed: async (ctx, args) => {
-            await ctx.adminQuery.readAll("page_index");
-            return { rows: { page_index: { upsert: args.pages.map((p) => ({ key: { page_id: p.pageId }, values: { title: "t" } })) } } };
-          },
-        }};`,
+        ],
+      },
+    });
+    const source = (
+      slug: string,
+      read: string,
+    ) => `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{
+      feed: async (ctx, args) => {
+        ${read}
+        return { rows: { page_index: { upsert: args.pages.map((p) => ({ key: { page_id: p.pageId }, values: { title: "t" } })) } } };
+      },
+    }};`;
+    type Staged = {
+      installationId: string;
+      artifactDigest: string;
+      feedCost: string[];
+      refusal: string | null;
+      unfinished: string | null;
+    };
+    // Submitted: measured before any approval, the verdict bound to the artifact.
+    const grows = (await call("plugins.stage_installation", {
+      manifest: manifest("b1-grows"),
+      source: source("b1-grows", 'await ctx.adminQuery.readAll("page_index");'),
+    })) as Staged;
+    expect(grows.refusal).toContain("the cost per page of feed (pages) grows with the site");
+    expect(grows.feedCost[0]).toContain("cannot be activated");
+    const review = (await call("plugins.list_installations", {})) as {
+      installations: { id: string; currentStateDigest: string; feedCost: string[] | null }[];
+    };
+    const item = review.installations.find((row) => row.id === grows.installationId);
+    expect(item?.feedCost?.[0]).toContain("grows with the site, so it cannot be activated");
+    // The Owner's approval is refused with the verdict; nothing was activated.
+    const approve = (staged: Staged, stateDigest: string) =>
+      execute(registry, adapter, ownerCtx, "plugins.approve_installation", {
+        installationId: staged.installationId,
+        artifactDigest: staged.artifactDigest,
+        expectedStateDigest: stateDigest,
+        capabilities: ["cms_admin_schema", "page_output"],
+      });
+    const refused = await approve(grows, item?.currentStateDigest ?? "");
+    expect(refused.ok).toBe(false);
+    expect(JSON.stringify(refused)).toContain("Refused by the measurement before activation");
+    // The verdict is the host's: no caller may write it.
+    const forged = await execute(registry, adapter, ownerCtx, "plugins.record_installation_cost", {
+      installationId: grows.installationId,
+      artifactDigest: grows.artifactDigest,
+      cost: { handlers: [], refusal: null, unfinished: null },
+    });
+    expect(forged.ok).toBe(false);
+    // A handler that reads by the keys of its call: measured, approvable,
+    // and its activation runs no measurement again.
+    const keyed = (await call("plugins.stage_installation", {
+      manifest: manifest("b1-keyed"),
+      source: source(
+        "b1-keyed",
+        'await ctx.adminQuery.readByKeys("page_index", "page_id", args.pages.map((p) => p.pageId));',
       ),
-    ).rejects.toThrow("the cost per page of feed (pages) grows with the site");
-  }, 180_000);
+    })) as Staged;
+    expect(keyed.refusal).toBeNull();
+    expect(keyed.feedCost[0]).toContain("does not grow with the site");
+    const again = (await call("plugins.list_installations", {})) as {
+      installations: { id: string; currentStateDigest: string }[];
+    };
+    const keyedItem = again.installations.find((row) => row.id === keyed.installationId);
+    const approved = await approve(keyed, keyedItem?.currentStateDigest ?? "");
+    expect(approved.ok).toBe(true);
+    const started = Date.now();
+    const loaded = await activateApprovedExternalPlugin(keyed.installationId);
+    expect(loaded.loaded).toBe(true);
+    // Two sites of 50 and 5,000 pages in the sandbox take far longer than
+    // an activation that measures nothing.
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 300_000);
 
   it("#1843: updates a plugin whose running release still declared changeConsumer", async () => {
     const manifest = (version: string) => ({

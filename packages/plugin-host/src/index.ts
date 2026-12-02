@@ -192,6 +192,14 @@ export {
   measureFeedCost,
   type OperationRunner,
 } from "./cost-measure/measure.js";
+export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
+export {
+  costMeasurement,
+  measureShippedRelease,
+  readShippedFeedCost,
+  SHIPPED_FEED_COST_FILE,
+  shippedFeedCost,
+} from "./cost-measure/shipped.js";
 export { waitingReleaseCost } from "./cost-measure/waiting-release.js";
 export {
   hasDeferralContributors,

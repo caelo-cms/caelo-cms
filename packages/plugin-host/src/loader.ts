@@ -61,7 +61,6 @@ import { runActivationSerialized } from "./activation-lock.js";
 import { makePluginContext } from "./capabilities.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { ensureConfigOps } from "./config-handle.js";
-import { measureFeedCost } from "./cost-measure/measure.js";
 import { rememberWaitingRelease } from "./cost-measure/waiting-release.js";
 import {
   hostSystemActorId,
@@ -977,28 +976,10 @@ export async function activateApprovedExternalPlugin(
       authorize: async () => {},
       denySdkCalls: true,
     });
-    // #1843 (decision 5) — the measurement before activation: every
-    // content-feed handler on generated sites of 50 and 5,000 pages, in the
-    // sandbox against its storage in memory. A cost per page that grows
-    // with the site refuses the activation, naming the handler, what grew
-    // and the next step (cost-measure/measure.ts); nothing else does.
-    if (manifest.contentFeed) {
-      const measured = await measureFeedCost(manifest, (operation, ctx, args) =>
-        runSandbox({
-          source: artifact.source,
-          manifest,
-          operation,
-          args,
-          context: ctx as never,
-          authorize: async () => {},
-          kind: "rebuild",
-        }),
-      );
-      if (measured.refusal !== null)
-        throw new Error(
-          `Activation refused by the measurement before activation: ${measured.refusal}`,
-        );
-    }
+    // #1843 (decision 5) — the measurement before activation ran when the
+    // package was submitted (cost-measure/sandboxed.ts), and approval
+    // refuses a package whose cost per page grows or that was not measured
+    // (plugins.approve_installation): activation runs none of it again.
     await provisionPluginPublicSchemas(opts.infra, {
       pluginId: artifact.pluginId,
       slug: manifest.slug,
@@ -1289,7 +1270,7 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} waits for the Owner to approve new capabilities (${unapproved.join(", ")}) at /settings/plugins`,
       );
-      rememberWaitingRelease(def);
+      rememberWaitingRelease(def, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
     // #1332 — the same gate for the whole manifest: a release that changes
@@ -1299,8 +1280,9 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} ${def.version} changes what it declares; it waits for the Owner to approve this release at /settings/plugins`,
       );
-      // #1843 — its approval card shows what the release costs per page.
-      rememberWaitingRelease(def);
+      // #1843 — its approval card shows what the release costs per page,
+      // as CI measured it (the package's feed-cost.json): nothing of it runs.
+      rememberWaitingRelease(def, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
   }

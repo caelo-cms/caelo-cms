@@ -12,6 +12,12 @@
  *   handler that reads core content is refused with the next step;
  * - the same measurement for a runtime-installed plugin, run in the Deno
  *   sandbox (one plugin model): the growing handler is refused there too.
+ *
+ * #1845 — a production feed call's context (origin `feed`, its feed named,
+ * the handles its grants give, outside handles as counted stubs); a handler
+ * asking for every page again on every Stage is refused; the memory and
+ * the time a measurement takes are bounded, and a full sandbox pool or the
+ * time bound leaves the plugin unfinished (try again), never refused.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -24,11 +30,21 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { runSandbox } from "../sandbox-runtime.js";
 import { describeCost, measureFeedCost, type OperationRunner } from "./measure.js";
+import { MEMORY_STORE_BYTES } from "./memory-store.js";
 
-type Ctx = { adminQuery: PluginAdminQuery; cms: { call(op: string): Promise<unknown> } };
+type Ctx = {
+  adminQuery: PluginAdminQuery;
+  cms: { call(op: string): Promise<unknown> };
+  invocation: { origin: string; feed?: string; stageRunId?: string };
+  ai?: { complete(opts: unknown): Promise<{ text: string }> };
+};
 
 /** A stage-feed plugin whose handler is `feed`. */
-function feedPlugin(slug: string, feed: (ctx: Ctx, args: ContentFeedArgs) => Promise<unknown>) {
+function feedPlugin(
+  slug: string,
+  feed: (ctx: Ctx, args: ContentFeedArgs) => Promise<unknown>,
+  extra: readonly ("cms_admin" | "ai_provider")[] = [],
+) {
   return definePlugin({
     slug,
     version: "0.1.0",
@@ -36,7 +52,7 @@ function feedPlugin(slug: string, feed: (ctx: Ctx, args: ContentFeedArgs) => Pro
     schema: {},
     adminSchema: { page_index: { page_id: "text", title: "text" } },
     indexes: { adminSchema: { page_index: [["page_id"]] } },
-    requestedCapabilities: ["cms_admin_schema", "page_output"],
+    requestedCapabilities: ["cms_admin_schema", "page_output", ...extra],
     contentFeed: {
       operation: "feed",
       subscriptions: [
@@ -126,15 +142,91 @@ describe("#1843 — the measurement before activation", () => {
   });
 
   it("refuses a handler that reads core content, with the next step", async () => {
-    const def = feedPlugin("cost-core", async (ctx) => {
-      await ctx.cms.call("pages.list");
-      return undefined;
-    });
+    const def = feedPlugin(
+      "cost-core",
+      async (ctx) => {
+        await ctx.cms.call("pages.list");
+        return undefined;
+      },
+      ["cms_admin"],
+    );
     const m = await measureFeedCost(manifestFromDefinition(def), inProcess(def));
     expect(m.refusal).toContain(
       'ctx.cms.call("pages.list"): a content-feed handler reads no core content',
     );
     expect(m.refusal).toContain("needs");
+  });
+
+  it("#1845: calls the handler as production does, and counts what reaches outside instead of refusing it", async () => {
+    const seen = new Set<string>();
+    const def = feedPlugin(
+      "cost-production",
+      async (ctx, args) => {
+        seen.add(
+          `${ctx.invocation.origin}/${ctx.invocation.feed}/${args.runId === null ? "pass" : "stage"}`,
+        );
+        // A handler may use the AI it is granted (a stub answers here).
+        if (args.pages.length > 0) await ctx.ai?.complete({ system: "s", messages: [] });
+        return indexRows(args);
+      },
+      ["ai_provider"],
+    );
+    const m = await measureFeedCost(manifestFromDefinition(def), inProcess(def));
+    expect(m.refusal).toBeNull();
+    expect(m.unfinished).toBeNull();
+    // A full pass, then an ordinary Stage, both as feed calls of the stage feed.
+    expect([...seen].sort()).toEqual(["feed/stage/pass", "feed/stage/stage"]);
+    // One AI call per chunk counts as a call: 50 pages in one chunk.
+    expect(m.handlers[0]?.small.calls).toBe(1);
+  });
+
+  it("#1845: refuses a handler that asks for every page again on an ordinary Stage", async () => {
+    const def = feedPlugin("cost-passes", async (_ctx, args) => ({
+      ...indexRows(args),
+      // Asked on every call: every Stage would re-read the whole site.
+      requestFullPass: true as const,
+    }));
+    const m = await measureFeedCost(manifestFromDefinition(def), inProcess(def));
+    expect(m.handlers[0]?.grew?.what).toBe("full passes asked for");
+    expect(m.refusal).toContain("asks for every page again (requestFullPass)");
+    expect(m.refusal).toContain("keep a digest of those inputs");
+    expect(describeCost(m)[1]).toContain("asks for every page again on every Stage");
+  });
+
+  it("#1845: stops a handler whose rows outgrow the memory bound, and refuses it", async () => {
+    const big = "x".repeat(64 * 1024);
+    const def = feedPlugin("cost-memory", async (ctx, args) => {
+      // 64 KB per page: 320 MB on the large site, in the admin's memory.
+      if (args.pages.length > 0)
+        await ctx.adminQuery.insertMany(
+          "page_index",
+          args.pages.map((p) => ({ page_id: p.pageId, title: big })),
+        );
+      return undefined;
+    });
+    const m = await measureFeedCost(manifestFromDefinition(def), inProcess(def));
+    expect(m.refusal).toContain(
+      `passed ${MEMORY_STORE_BYTES / 1024 / 1024} MB on a generated site`,
+    );
+    expect(m.refusal).toContain("keep per page only what");
+  });
+
+  it("#1845: a full sandbox pool or the time bound leaves it unfinished (try again), never refused", async () => {
+    const def = feedPlugin("cost-busy", async (_ctx, args) => indexRows(args));
+    const busy: OperationRunner = async () => {
+      throw new Error(
+        "SandboxBusy: all 2 background sandbox slots stayed taken for 30 s; retry once another plugin call has finished",
+      );
+    };
+    const m = await measureFeedCost(manifestFromDefinition(def), busy);
+    expect(m.refusal).toBeNull();
+    expect(m.unfinished).toContain("this is no fault of the plugin");
+    expect(describeCost(m)[0]).toContain("Not measured yet");
+    const slow = await measureFeedCost(manifestFromDefinition(def), inProcess(def), {
+      timeMs: -1,
+    });
+    expect(slow.refusal).toBeNull();
+    expect(slow.unfinished).toContain("took longer than");
   });
 
   it("measures a runtime-installed plugin in the sandbox the same way", async () => {
