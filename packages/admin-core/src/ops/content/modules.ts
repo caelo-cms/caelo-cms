@@ -42,6 +42,8 @@ import {
   loadBranchedModuleStates,
   loadModuleState,
   loadModuleStateWithBranchOverlay,
+  type ModuleOriginColumns,
+  moduleOriginOf,
 } from "../../snapshots/index.js";
 import type { ModuleOrigin, ModuleState } from "../../snapshots/state.js";
 import { buildPatchSet, jsonbParam } from "../../sql-helpers.js";
@@ -61,6 +63,7 @@ import {
   type ModulePlacements,
   usageOfModules,
 } from "./module-placements.js";
+import { followedTemplateOrigin } from "./module-template-follow.js";
 import { undeclaredSectionRefusal } from "./undeclared-sections.js";
 import { moduleWriteValueProblems } from "./value-structure.js";
 
@@ -662,9 +665,10 @@ export const updateModuleOp = defineOperation({
     // (v0.5.1) the branched-write path where we construct the new state
     // in-memory without touching the live `modules` row.
     const prevRows = (await tx.execute(sql`
-      SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at
+      SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at,
+             source_plugin_id::text AS source_plugin_id, source_template, source_version, source_digest
       FROM modules WHERE id = ${input.moduleId}::uuid AND deleted_at IS NULL LIMIT 1
-    `)) as unknown as {
+    `)) as unknown as (ModuleOriginColumns & {
       slug: string;
       display_name: string;
       description: string;
@@ -675,7 +679,7 @@ export const updateModuleOp = defineOperation({
       js: string;
       fields: unknown;
       deleted_at: Date | string | null;
-    }[];
+    })[];
     const prev = prevRows[0];
     if (!prev) {
       return err({
@@ -707,6 +711,22 @@ export const updateModuleOp = defineOperation({
         operation: "modules.update",
         message: "module not found while building branched state",
       });
+    }
+    // Epic #1893 — a copy takes or dismisses its update offer: its origin
+    // follows the running plugin's current template, read by the server.
+    let followed: ModuleOrigin | null = null;
+    if (input.followsTemplateVersion) {
+      const seen = branchBase?.origin !== undefined ? branchBase.origin : moduleOriginOf(prev);
+      const follow = await followedTemplateOrigin(tx, input.moduleId, seen);
+      if (!follow.ok) {
+        return err({
+          kind: "HandlerError",
+          operation: "modules.update",
+          message: follow.message,
+          refusal: true,
+        });
+      }
+      followed = follow.origin;
     }
 
     // v0.12.2 — auto-extract content from new HTML ONLY when the caller
@@ -895,6 +915,8 @@ export const updateModuleOp = defineOperation({
         css: input.css,
         js: input.js,
         fields: persistedFields !== undefined ? sql`${jsonbParam(persistedFields)}` : undefined,
+        source_version: followed?.version,
+        source_digest: followed?.digest,
       });
       await tx.execute(sql`
         UPDATE modules SET ${sets} WHERE id = ${input.moduleId}::uuid
@@ -920,6 +942,7 @@ export const updateModuleOp = defineOperation({
         input.html !== undefined && "html",
         input.css !== undefined && "css",
         input.js !== undefined && "js",
+        followed !== null && `followsTemplateVersion=${followed.version}`,
       ]
         .filter(Boolean)
         .join(",")}${branchId ? " (branch)" : ""}`,
@@ -936,6 +959,7 @@ export const updateModuleOp = defineOperation({
       const base = branchBase;
       state = {
         ...base,
+        ...(followed !== null ? { origin: followed } : {}),
         displayName: input.displayName ?? base.displayName,
         description: input.description ?? base.description ?? prev.description,
         kind: input.kind ?? base.kind ?? prev.kind,

@@ -53,13 +53,32 @@ export function copiesLine(t: RunningModuleTemplate, copies: readonly TemplateCo
     .join(", ")}`;
 }
 
+/** How to take or dismiss an update offer, for every surface that shows one. */
+export const UPDATE_OFFER_STEPS =
+  "To take an offer, merge the current template into the copy with update_modules_many and set followsTemplateVersion: true on its item; to keep the copy as it is, send only moduleId and followsTemplateVersion: true. Either clears the offer.";
+
+/**
+ * One template with its copies. A template a copy is offered an update of
+ * also shows its current code, so the AI can compare and merge without
+ * another call.
+ */
 function templateBlock(t: RunningModuleTemplate, copies: readonly TemplateCopy[]): string {
   const x = t.template;
-  return [
+  const lines = [
     `- ${t.pluginSlug}/${x.name} (${x.kind}): ${x.description}`,
     `  shows: ${x.sources.length > 0 ? x.sources.join(", ") : "no plugin data"}; fits page types: ${x.pageTypes?.join(", ") ?? "any"}; fields: ${x.fields.map((f) => f.name).join(", ") || "none"}`,
     `  ${copiesLine(t, copies)}`,
-  ].join("\n");
+  ];
+  if (copies.some((c) => updateOffered(c, t))) {
+    lines.push(
+      `  current template ${t.pluginVersion}: html: ${x.html}`,
+      `  css: ${x.css}`,
+      ...(x.js ? [`  js: ${x.js}`] : []),
+      `  fields: ${JSON.stringify(x.fields)}`,
+      `  ${UPDATE_OFFER_STEPS}`,
+    );
+  }
+  return lines.join("\n");
 }
 
 export const listModuleTemplatesTool: ToolDefinitionWithHandler<ListModuleTemplatesToolInput> = {
@@ -68,7 +87,7 @@ export const listModuleTemplatesTool: ToolDefinitionWithHandler<ListModuleTempla
     "List the ready-made modules active plugins ship (a comment list, a rating box): what each is for, its kind, the plugin data it shows, the page types it fits, its fields, and the copies already in the module library.",
     "USE FOR: before building something a plugin offers -> copy it with `insert_module_template` instead of writing it; checking copies marked UPDATE OFFERED.",
     "DO NOT USE FOR: the site's own modules -> `list_modules`.",
-    "UPDATE OFFERED: the plugin ships another version than a copy was made from. A copy is never changed for you: compare, then adapt it with `update_modules_many`, or insert a fresh copy and move the placements.",
+    "UPDATE OFFERED: the plugin ships another version than a copy was made from; a copy is never changed for you. The template's current code is listed with it: merge what fits into the copy with `update_modules_many` and `followsTemplateVersion: true` on its item, or send that flag alone to keep the copy as it is. Tell the operator what changes on the site, not how.",
   ].join("\n"),
   schema: listModuleTemplatesToolInput,
   handler: async (ctx, input, toolCtx) => {

@@ -150,8 +150,16 @@ any module written without fields: its literal text becomes fields.
 **Updates are offered, never applied.** `list_module_templates`,
 `get_plugin` and the module library (badge "From <plugin>", "Update
 offered") compare a copy's digest with the running template's. A copy is
-never changed by a plugin update: the AI compares and adapts it with
-`update_modules_many`, or inserts a fresh copy.
+never changed by a plugin update. `list_module_templates` shows the
+current code of a template a copy is offered, and the AI either merges it
+into the copy with `update_modules_many` and `followsTemplateVersion: true`
+on that item, or sends the flag alone to keep the copy as it is. Either
+clears the offer: the server records the running template's version and
+digest as the copy's origin (`ops/content/module-template-follow.ts`); the
+caller never names them. The flag is refused for a module that is no copy,
+for a plugin that does not run, and for a template the plugin no longer
+ships. It is snapshot state like the rest of the origin, so a revert brings
+the old version and the offer back.
 
 **Contract check.** The core Stage check `plugin-module-contract`
 ([quality-checks.md](./quality-checks.md)) shows each copy made from an

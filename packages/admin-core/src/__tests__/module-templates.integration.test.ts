@@ -16,6 +16,10 @@
  *   - every module snapshot of a copy carries its origin, and a revert
  *     (`revert_module`, `revert_site`) and a chat's merge write it back,
  *     so the copy keeps its update offer;
+ *   - `followsTemplateVersion` on `update_modules_many` takes or dismisses
+ *     an offer with the running template's version (in a chat too, through
+ *     the merge); a revert brings the old version and the offer back; it is
+ *     refused for a module that is no copy and while the plugin is off;
  *   - `add_plugin_to_page` points such a plugin at the templates.
  */
 
@@ -26,6 +30,7 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { addPluginToPageTool } from "../ai/tools/add-plugin-to-page.js";
+import { updateModulesManyTool } from "../ai/tools/bulk-pages-modules.js";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { insertModuleTemplateTool } from "../ai/tools/insert-module-template.js";
 import { listModuleTemplatesTool } from "../ai/tools/list-module-templates.js";
@@ -181,6 +186,20 @@ async function copies(): Promise<
     source_version: string;
     source_template: string;
   }[];
+}
+
+/** The template version 2.0.0 of the plugin ships. */
+const NEWER = {
+  ...TEMPLATE,
+  html: TEMPLATE.html.replace("<h2>", "<h3>").replace("</h2>", "</h3>"),
+} as PluginModuleTemplate;
+
+/** What `list_module_templates` says about the copy named `name`. */
+async function offerOf(name: string): Promise<string> {
+  const listed = await listModuleTemplatesTool.handler(AI, { plugin: SLUG }, toolCtx);
+  const found = new RegExp(`"${name}" \\(([^"]*)\\)`).exec(listed.content);
+  if (!found) throw new Error(`no copy "${name}" in: ${listed.content}`);
+  return found[1] ?? "";
 }
 
 /** The origin `insert_module_template` gives a copy of version 1.0.0. */
@@ -427,13 +446,98 @@ describe("module templates", () => {
       displayName: `${PFX} Copy in a chat, renamed`,
     });
     for (const snap of await moduleSnapshots(moduleId)) expect(snap.origin).toEqual(ORIGIN_V1());
+    // The chat also follows the newer template; main sees it with the merge.
+    load("2.0.0", NEWER);
+    try {
+      await okOp({ ...SYSTEM, chatBranchId: session.chatBranchId }, "modules.update", {
+        moduleId,
+        followsTemplateVersion: true,
+      });
+    } finally {
+      load("1.0.0", TEMPLATE);
+    }
+    expect((await rowOf(moduleId)).version).toBe("1.0.0");
 
     await clearOrigin(moduleId);
     await okOp(SYSTEM, "chat.merge_to_main", { chatSessionId: session.chatSessionId });
     expect(await rowOf(moduleId)).toMatchObject({
       ...ORIGIN_V1(),
+      version: "2.0.0",
+      digest: moduleTemplateDigest(NEWER),
       display_name: `${PFX} Copy in a chat, renamed`,
     });
+  });
+
+  it("followsTemplateVersion takes or dismisses an offer; a revert brings it back", async () => {
+    const copy = (await copies()).find((c) => c.slug === `${SLUG}-comment-list`);
+    if (!copy) throw new Error("the first copy is missing");
+    load("2.0.0", NEWER);
+    try {
+      expect(await offerOf("Comments")).toContain("UPDATE OFFERED");
+      const listed = await listModuleTemplatesTool.handler(AI, { plugin: SLUG }, toolCtx);
+      // The current code is there to compare, with how to take or dismiss.
+      expect(listed.content).toContain(`current template 2.0.0: html: ${NEWER.html}`);
+      expect(listed.content).toContain("followsTemplateVersion: true");
+
+      const taken = await updateModulesManyTool.handler(
+        AI,
+        { items: [{ moduleId: copy.id, followsTemplateVersion: true }] },
+        toolCtx,
+      );
+      expect(taken.ok).toBe(true);
+      expect(taken.content).toContain("the update offer is cleared");
+      // The server recorded the running template; the markup is untouched.
+      expect(await rowOf(copy.id)).toMatchObject({
+        version: "2.0.0",
+        digest: moduleTemplateDigest(NEWER),
+        html: TEMPLATE.html,
+      });
+      expect(await offerOf("Comments")).not.toContain("UPDATE OFFERED");
+      const snaps = await moduleSnapshots(copy.id);
+      expect(snaps.at(-1)?.origin).toMatchObject({ version: "2.0.0" });
+
+      await okOp(SYSTEM, "snapshots.revert_module", {
+        snapshotId: snaps.at(-2)?.snapshotId,
+        moduleId: copy.id,
+      });
+      expect((await rowOf(copy.id)).version).toBe("1.0.0");
+      expect(await offerOf("Comments")).toContain("UPDATE OFFERED");
+    } finally {
+      load("1.0.0", TEMPLATE);
+    }
+  });
+
+  it("followsTemplateVersion is refused for a module that is no copy and while the plugin is off", async () => {
+    const own = (await asSystem(
+      (tx) => tx`SELECT id::text AS id FROM modules WHERE display_name = ${`${PFX} Body`}`,
+    )) as { id: string }[];
+    const ownId = own[0]?.id as string;
+    const notCopy = await updateModulesManyTool.handler(
+      AI,
+      { items: [{ moduleId: ownId, followsTemplateVersion: true }] },
+      toolCtx,
+    );
+    expect(notCopy.ok).toBe(false);
+    expect(notCopy.content).toContain("is not a copy of a plugin's module template");
+
+    const copy = (await copies())[0];
+    if (!copy) throw new Error("no copy");
+    const before = await rowOf(copy.id);
+    loadedPlugins.unload(SLUG);
+    try {
+      const off = await updateModulesManyTool.handler(
+        AI,
+        { items: [{ moduleId: copy.id, followsTemplateVersion: true }] },
+        toolCtx,
+      );
+      expect(off.ok).toBe(false);
+      expect(off.content).toContain(
+        `plugin "${SLUG}", which module ${copy.id} was copied from, does not run`,
+      );
+    } finally {
+      load("1.0.0", TEMPLATE);
+    }
+    expect(await rowOf(copy.id)).toEqual(before);
   });
 
   it("add_plugin_to_page points a plugin with templates at insert_module_template", async () => {

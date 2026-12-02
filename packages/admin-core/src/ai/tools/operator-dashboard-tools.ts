@@ -20,6 +20,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
+import { updateOffered } from "../../ops/content/module-templates.js";
 import type { contentFeedStatusOp } from "../../ops/content_feed_pass.js";
 import type { getEmailConfigOp } from "../../ops/email_config.js";
 import type {
@@ -36,7 +37,7 @@ import { describeError, toolError } from "./_describe-error.js";
 import { makeListReadTool } from "./_list-read-tool.js";
 import { makeReadTool } from "./_make-read-tool.js";
 import type { ToolContext, ToolDefinitionWithHandler } from "./dispatch.js";
-import { copiesLine, templateCopies } from "./list-module-templates.js";
+import { copiesLine, templateCopies, UPDATE_OFFER_STEPS } from "./list-module-templates.js";
 
 type OpValue<O extends { output: z.ZodType }> = z.infer<O["output"]>;
 
@@ -312,10 +313,19 @@ async function moduleTemplateLines(
   }
   const copies = await templateCopies(ctx, toolCtx, [plugin.id]);
   if (!copies.ok) return [`module templates: copies unavailable (${copies.message})`];
-  return running.map(
+  const lines = running.map(
     (t) =>
       `module template ${t.template.name}: ${copiesLine(t, copies.value.get(`${t.pluginId}/${t.template.name}`) ?? [])}`,
   );
+  const offered = running.some((t) =>
+    (copies.value.get(`${t.pluginId}/${t.template.name}`) ?? []).some((c) => updateOffered(c, t)),
+  );
+  if (offered) {
+    lines.push(
+      `update offered: list_module_templates shows the current template. ${UPDATE_OFFER_STEPS}`,
+    );
+  }
+  return lines;
 }
 
 export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
