@@ -162,6 +162,13 @@ export const mergeDraftToMainOp = defineOperation({
        * longer pending refuses the merge ("Conflict: …"; classify again).
        */
       headerIds: headerIdsSchema.optional(),
+      /**
+       * #1873 — the caller builds right after this merge (the Stage flow),
+       * and the build's start (`deploy.start_trigger`) checks the
+       * references of exactly the merged state: the merge leaves out its
+       * own check and `linkWarnings` comes back empty. Omitted: it checks.
+       */
+      referencesCheckedByBuild: z.boolean().optional(),
     })
     .strict(),
   output: z.object({
@@ -216,6 +223,7 @@ export const mergeDraftToMainOp = defineOperation({
         honourStageFilter: false,
         recordPublishMarks: false,
         sinceLastStagedAt: true,
+        checkReferences: input.referencesCheckedByBuild !== true,
       },
     );
     if (!merged.ok) return err(merged.error);

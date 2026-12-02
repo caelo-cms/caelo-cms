@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1873 — the work a Stage does before its build follows what it merged.
+ *
+ *   - The reference check reads the site's content instances once per
+ *     Stage: the build's start (`deploy.start_trigger`) checks the merged
+ *     state, and the merge the Stage flow runs before it no longer checks
+ *     the same state a second time (it was most of a merge's time, and
+ *     grew with every page of the site).
+ *   - The merge of a one-list change reads the same rows at 40 and at 400
+ *     pages.
+ *
+ * Rows read are the transaction's own counters
+ * (`pg_stat_xact_user_tables`: sequential tuples read plus index fetches),
+ * exact inside the transaction that runs the steps; every measured
+ * transaction rolls back, so each measurement starts from the same state.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import {
+  DatabaseAdapter,
+  execute,
+  OperationRegistry,
+  type TransactionRunner,
+} from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import { SQL } from "bun";
+import { sql } from "drizzle-orm";
+import { mergeDraftToMainOp } from "../ops/chat/draft-ops.js";
+import { startTriggerOp } from "../ops/deploy-trigger.js";
+import { registerAdminOps } from "../register.js";
+import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
+import { pinSiteLanguage } from "./fixtures/site-language.js";
+
+const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
+const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+
+const OWNER_ID = crypto.randomUUID();
+const OWNER: ExecutionContext = { actorId: OWNER_ID, actorKind: "human", requestId: "t1873" };
+const PFX = "t1873-";
+const GONE = "00000000-0000-4000-8000-000000001873";
+
+let adapter: DatabaseAdapter;
+let registry: OperationRegistry;
+let restoreBase: (() => Promise<void>) | null = null;
+let restoreLang: (() => Promise<void>) | null = null;
+let templateId = "";
+let pageTypeId = "";
+let moduleId = "";
+let pages = 0;
+
+async function withSql<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
+  const db = new SQL(ADMIN_URL as string);
+  try {
+    let out: T | undefined;
+    await db.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      out = await fn(tx as unknown as SQL);
+    });
+    return out as T;
+  } finally {
+    await db.end();
+  }
+}
+
+async function op<T>(ctx: ExecutionContext, name: string, input: unknown): Promise<T> {
+  const r = await execute(registry, adapter, ctx, name, input);
+  if (!r.ok) throw new Error(`${name}: ${JSON.stringify(r.error)}`);
+  return r.value as T;
+}
+
+/** Grow the site to `total` published pages, each with a link module placement. */
+async function growTo(total: number): Promise<void> {
+  await withSql(async (tx) => {
+    await tx.unsafe(`
+      WITH p AS MATERIALIZED (
+        INSERT INTO pages (slug, title, short_title, template_id, page_type_id, page_type_confirmed,
+                           current_path, status, first_published_at)
+        SELECT '${PFX}p' || i, 'Page ' || i, 'Page ' || i, '${templateId}', '${pageTypeId}', true,
+               '/${PFX}p' || i, 'published', now()
+        FROM generate_series(${pages + 1}, ${total}) i
+        RETURNING id, slug),
+      ci AS MATERIALIZED (
+        SELECT p.id AS page_id, gen_random_uuid() AS id FROM p),
+      ins AS (
+        INSERT INTO content_instances (id, module_id, "values")
+        SELECT ci.id, '${moduleId}', jsonb_build_object('cta', '/${PFX}p1') FROM ci RETURNING id)
+      INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+      SELECT ci.page_id, 'content', 0, '${moduleId}', ci.id, 'unsynced' FROM ci
+      WHERE EXISTS (SELECT 1 FROM ins WHERE ins.id = ci.id)`);
+    await tx.unsafe(`
+      INSERT INTO pages_seo (page_id, meta_description)
+      SELECT id, 'About ' || title FROM pages WHERE slug LIKE '${PFX}%'
+      ON CONFLICT (page_id) DO UPDATE SET meta_description = EXCLUDED.meta_description`);
+    await tx.unsafe("ANALYZE pages, content_instances, page_modules");
+  });
+  pages = total;
+}
+
+/** Rows the transaction has read so far, per table. */
+async function rowsRead(tx: TransactionRunner): Promise<Map<string, number>> {
+  const rows = (await tx.execute(sql`
+    SELECT relname, (COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::int AS n
+      FROM pg_stat_xact_user_tables
+  `)) as unknown as { relname: string; n: number }[];
+  return new Map(rows.map((r) => [r.relname, r.n]));
+}
+
+function readSince(
+  before: Map<string, number>,
+  after: Map<string, number>,
+  table?: string,
+): number {
+  let n = 0;
+  for (const [t, v] of after) if (table === undefined || t === table) n += v - (before.get(t) ?? 0);
+  return n;
+}
+
+/** Thrown to roll a measured transaction back, carrying what it measured. */
+class Measured<T> extends Error {
+  constructor(readonly value: T) {
+    super("measured");
+  }
+}
+
+async function measured<T>(fn: (tx: TransactionRunner) => Promise<T>): Promise<T> {
+  try {
+    await adapter.withAdminTransaction(OWNER, async (tx) => {
+      throw new Measured(await fn(tx));
+    });
+  } catch (e) {
+    if (e instanceof Measured) return e.value as T;
+    throw e;
+  }
+  throw new Error("unreachable");
+}
+
+async function openChat(title: string): Promise<{ id: string; branch: ExecutionContext }> {
+  const s = await op<{ chatSessionId: string; chatBranchId: string }>(
+    OWNER,
+    "chat.create_session",
+    {
+      title: `${PFX}${title}`,
+    },
+  );
+  return {
+    id: s.chatSessionId,
+    branch: { ...OWNER, chatBranchId: s.chatBranchId, chatTaskId: s.chatSessionId },
+  };
+}
+
+type Result = { ok: boolean; value?: unknown; error?: unknown };
+
+/** The Stage's merge of `chatSessionId`, as `stageChatSessions` runs it. */
+async function stageMerge(
+  tx: TransactionRunner,
+  chatSessionId: string,
+  referencesCheckedByBuild: boolean,
+): Promise<{ linkWarnings: string[] }> {
+  const r = (await mergeDraftToMainOp.handler(
+    OWNER,
+    { chatSessionIds: [chatSessionId], deferConsume: true, referencesCheckedByBuild },
+    tx,
+  )) as Result;
+  if (!r.ok) throw new Error(`merge: ${JSON.stringify(r.error)}`);
+  return r.value as { linkWarnings: string[] };
+}
+
+beforeAll(async () => {
+  adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
+  registry = new OperationRegistry();
+  registerAdminOps(registry);
+  await withSql(async (tx) => {
+    await tx`INSERT INTO actors (id, kind, display_name) VALUES (${OWNER_ID}::uuid, 'human', 't1873 owner')`;
+    await tx`INSERT INTO users (id, email, password_hash) VALUES (${OWNER_ID}::uuid, ${`${OWNER_ID}@example.test`}, 'test-only')`;
+    await tx`INSERT INTO user_roles (user_id, role_id) SELECT ${OWNER_ID}::uuid, id FROM roles WHERE name = 'owner'`;
+  });
+  restoreBase = await pinSiteBaseUrl(ADMIN_URL as string, "https://example.com");
+  restoreLang = await pinSiteLanguage(ADMIN_URL as string, "en");
+  templateId = (
+    await op<{ templateId: string }>(OWNER, "templates.create", {
+      pageType: "home",
+      slug: `${PFX}tpl`,
+      displayName: "T",
+      html: '<!doctype html><html lang="en"><head><title>x</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>',
+      css: "",
+    })
+  ).templateId;
+  await op(OWNER, "template_blocks.set", {
+    templateId,
+    blocks: [{ name: "content", displayName: "Content", position: 0 }],
+  });
+  pageTypeId = (
+    await withSql(
+      (tx) =>
+        tx`SELECT page_type_id::text AS id FROM templates WHERE id = ${templateId}::uuid` as Promise<
+          { id: string }[]
+        >,
+    )
+  )[0]?.id as string;
+  moduleId = (
+    await op<{ moduleId: string }>(OWNER, "modules.create", {
+      slug: `${PFX}cta`,
+      displayName: "Call to action",
+      html: '<a href="{{cta}}">Go</a>',
+      fields: [{ name: "cta", kind: "url", label: "Link" }],
+    })
+  ).moduleId;
+  await op(OWNER, "lists.upsert_many", {
+    lists: [
+      {
+        slug: `${PFX}menu`,
+        name: "Menu",
+        purpose: "Main navigation of the test site.",
+        type: "menu",
+        items: [{ node: "entry", values: { label: "Home", link: { href: "/" } } }],
+      },
+    ],
+  });
+  await growTo(40);
+}, 120_000);
+
+afterAll(async () => {
+  await restoreBase?.();
+  await restoreLang?.();
+  await adapter.close();
+});
+
+describe("#1873 — the checks before a Stage's build", () => {
+  it("read the content instances once: the build's start checks, the Stage's merge does not", async () => {
+    const chat = await openChat("Broken link");
+    const instance = (
+      await withSql(
+        (tx) =>
+          tx`SELECT pm.content_instance_id::text AS id FROM page_modules pm JOIN pages p ON p.id = pm.page_id
+             WHERE p.slug = ${`${PFX}p7`}` as Promise<{ id: string }[]>,
+      )
+    )[0]?.id as string;
+    await op(chat.branch, "content_instances.set_values", {
+      id: instance,
+      values: { cta: `caelo:page/${GONE}` },
+    });
+    const instances = (
+      await withSql(
+        (tx) =>
+          tx`SELECT count(*)::int AS n FROM content_instances WHERE deleted_at IS NULL AND chat_branch_id IS NULL` as Promise<
+            { n: number }[]
+          >,
+      )
+    )[0]?.n as number;
+    expect(instances).toBeGreaterThanOrEqual(40);
+
+    const stage = await measured(async (tx) => {
+      const r0 = await rowsRead(tx);
+      const merged = await stageMerge(tx, chat.id, true);
+      const r1 = await rowsRead(tx);
+      const started = (await startTriggerOp.handler(
+        OWNER,
+        { targetName: "staging", runId: crypto.randomUUID(), leaseTtlMs: 60_000 },
+        tx,
+      )) as Result;
+      if (!started.ok) throw new Error(`start: ${JSON.stringify(started.error)}`);
+      const r2 = await rowsRead(tx);
+      return {
+        merged,
+        started: started.value as { linkWarnings: string[]; phases: { phase: string }[] },
+        mergeReads: readSince(r0, r1, "content_instances"),
+        startReads: readSince(r1, r2, "content_instances"),
+      };
+    });
+    // The merge reads what it merges, not the site.
+    expect(stage.mergeReads).toBeLessThan(instances / 4);
+    // The build's start reads every instance, once.
+    expect(stage.startReads).toBeGreaterThanOrEqual(instances);
+    expect(stage.startReads).toBeLessThan(2 * instances);
+    // The check moved, it was not lost: the build's start reports the link.
+    expect(stage.merged.linkWarnings).toEqual([]);
+    expect(stage.started.linkWarnings.join(" ")).toContain(GONE);
+    // …and times it (start.references, inside `start`).
+    expect(stage.started.phases.map((p) => p.phase)).toEqual(
+      expect.arrayContaining(["start.seo", "start.references", "start.plugins", "start"]),
+    );
+
+    // A merge that checks reads every instance itself: the counter sees the check.
+    const checking = await measured(async (tx) => {
+      const r0 = await rowsRead(tx);
+      const merged = await stageMerge(tx, chat.id, false);
+      return { merged, reads: readSince(r0, await rowsRead(tx), "content_instances") };
+    });
+    expect(checking.reads).toBeGreaterThanOrEqual(instances);
+    expect(checking.merged.linkWarnings.join(" ")).toContain(GONE);
+  });
+
+  it("merge a one-list change with the same reads at 40 and at 400 pages", async () => {
+    const chat = await openChat("Menu label");
+    const list = await op<{ list: { items: { id: string; values: Record<string, unknown> }[] } }>(
+      chat.branch,
+      "lists.get",
+      { slug: `${PFX}menu` },
+    );
+    await op(chat.branch, "lists.upsert_many", {
+      lists: [
+        {
+          slug: `${PFX}menu`,
+          name: "Menu",
+          purpose: "Main navigation of the test site.",
+          type: "menu",
+          items: list.list.items.map((it) => ({ ...it, values: { ...it.values, label: "Start" } })),
+        },
+      ],
+    });
+    const mergeReads = () =>
+      measured(async (tx) => {
+        const r0 = await rowsRead(tx);
+        await stageMerge(tx, chat.id, true);
+        return readSince(r0, await rowsRead(tx));
+      });
+    const small = await mergeReads();
+    await growTo(400);
+    const large = await mergeReads();
+    expect(small).toBeGreaterThan(0);
+    // Ten times the pages: the merge reads what it merges (a few rows of
+    // slack for a deeper index), never the site.
+    expect(large).toBeLessThanOrEqual(small + 20);
+  });
+});

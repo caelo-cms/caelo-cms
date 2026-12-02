@@ -231,7 +231,9 @@ export async function stageChatSessions(
   } = {},
 ): Promise<{ ok: true; value: StagedChats } | { ok: false; error: StageFailure }> {
   const { adapter, registry } = deps;
-  const timer = new PhaseTimer();
+  // #1873 — CPU and memory per step: the merge's cost is mostly the
+  // admin's own work, not the database's.
+  const timer = new PhaseTimer(undefined, { memory: "boundaries" });
   const stagedBy = options.stagedBy ?? "operator";
   const ids = [...new Set(chatSessionIds)];
   if (ids.length === 0) {
@@ -284,6 +286,7 @@ export async function stageChatSessions(
     if (!c.ok) return c;
     classified.push({ unit, chatSessionId: unit.chatSessionIds[0] ?? "", value: c.value });
   }
+  timer.lap("classify");
 
   const merged: {
     unit: Unit;
@@ -301,11 +304,14 @@ export async function stageChatSessions(
             chatSessionIds: unit.chatSessionIds,
             deferConsume: true,
             headerIds: entry.value.headerIds,
+            // #1873 — deploy.trigger below checks the merged state's links.
+            referencesCheckedByBuild: true,
           })
         : await execute(registry, adapter, ctx, "chat.merge_to_main", {
             chatSessionId: unit.chatSessionIds[0],
             deferConsume: true,
             headerIds: entry.value.headerIds,
+            referencesCheckedByBuild: true,
           });
       if (
         !r.ok &&
@@ -349,6 +355,7 @@ export async function stageChatSessions(
     }
   }
 
+  // A unit classified again because its changes moved on mid-Stage counts here.
   timer.lap("merge");
   if (options.abortSignal?.aborted) {
     return {
@@ -379,6 +386,8 @@ export async function stageChatSessions(
     {
       targetName: "staging",
       ...(options.deployRunId ? { runId: options.deployRunId } : {}),
+      // #1873 — the run records the whole Stage, its merge included.
+      stagePhases: timer.phases(),
       qualityAudit:
         feedbackChat === null
           ? { chatSessionId: null, branch: null }
@@ -390,7 +399,14 @@ export async function stageChatSessions(
     },
     options.abortSignal ? { signal: options.abortSignal } : {},
   );
-  if (deployed.ok) timer.include("deploy", (deployed.value as { phases: PhaseTiming[] }).phases);
+  if (deployed.ok) {
+    // The run's list starts with this Stage's own steps (stagePhases above).
+    const phases = (deployed.value as { phases: PhaseTiming[] }).phases;
+    timer.include(
+      "deploy",
+      phases.filter((p) => !p.phase.startsWith("stage.")),
+    );
+  }
   timer.lap("deploy");
   if (!deployed.ok) {
     // issue #262 — run #7's "silent no-op": keep this breadcrumb so a Stage
