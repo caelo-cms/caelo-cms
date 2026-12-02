@@ -123,6 +123,15 @@ export interface ReferenceScanInput {
   readonly env: ReferenceCheckEnv;
 }
 
+/**
+ * An issue before a gate's policy decides its severity: everything the
+ * scan finds is the same for a Stage and for Publish live (#1873). A link
+ * resolves to the same status under both (`createSiteLinkIndex`: only the
+ * editor preview treats a draft target as resolved), so one scan answers
+ * both gates ({@link referenceIssuesUnder}).
+ */
+export type ReferenceFinding = Omit<ReferenceIssue, "severity">;
+
 /** Mirrors the nested-module renderer's depth limit: nothing deeper renders. */
 const NESTED_MAX_DEPTH = 8;
 const NESTED_KINDS = new Set(["module", "module-list"]);
@@ -222,7 +231,38 @@ export type ReferenceSlot =
 
 /** Run the check. Issues are sorted: blocks first, then by place. */
 export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssue[] {
-  const { model, targets, index, env } = input;
+  return referenceIssuesUnder(findReferenceIssues(input), input.env);
+}
+
+/**
+ * The findings of one scan as `env`'s gate sees them: each with its
+ * severity, blocks first, then by message.
+ */
+export function referenceIssuesUnder(
+  findings: readonly ReferenceFinding[],
+  env: ReferenceCheckEnv,
+): ReferenceIssue[] {
+  return findings
+    .map(({ problem, ...rest }) => ({
+      problem,
+      severity: severityOf(problem, env, rest.shipped),
+      ...rest,
+    }))
+    .sort(
+      (a, b) =>
+        (a.severity === b.severity ? 0 : a.severity === "block" ? -1 : 1) ||
+        a.message.localeCompare(b.message),
+    );
+}
+
+/**
+ * Walk every place a stored link renders from and resolve it per rendering
+ * page: the issues without their severity ({@link ReferenceFinding}), in no
+ * particular order. The index's env (staging or production) changes no
+ * finding.
+ */
+export function findReferenceIssues(input: Omit<ReferenceScanInput, "env">): ReferenceFinding[] {
+  const { model, targets, index } = input;
   const pageInfo = new Map(targets.pages.map((p) => [p.id, p]));
   const livePage = (id: string) => pageInfo.has(id) && model.pageTemplates.has(id);
   const places = new Map<string, PlaceAcc>();
@@ -804,18 +844,16 @@ export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssu
       blockOfChrome.set(pv.moduleId, pv.replaces.blockName);
     }
   }
-  const out: ReferenceIssue[] = [];
+  const out: ReferenceFinding[] = [];
   for (const i of issues.values()) {
     const acc = places.get(i.placeKey) as PlaceAcc;
     const pageIds = [...i.pages].sort();
     const shipped = acc.siteWide || pageIds.some(isPublished);
-    const severity = severityOf(i.problem, env, shipped);
     // Shared by several pages, or synced on one: the instance is the place to fix.
     const instanceLevel = acc.pages.size > 1 || acc.synced;
     const fix = fixFor(i.problem, acc.place, i.target, i.variant, i.where, instanceLevel);
     out.push({
       problem: i.problem,
-      severity,
       target: i.target,
       targetPageId: i.targetPageId,
       variant: i.variant,
@@ -836,11 +874,7 @@ export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssu
       fix,
     });
   }
-  return out.sort(
-    (a, b) =>
-      (a.severity === b.severity ? 0 : a.severity === "block" ? -1 : 1) ||
-      a.message.localeCompare(b.message),
-  );
+  return out;
 }
 
 function severityOf(
