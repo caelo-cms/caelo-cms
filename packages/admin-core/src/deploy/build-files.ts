@@ -71,7 +71,7 @@ export function uniqueAssets(references: AssetReferences): AssetReference[] {
 /**
  * A streamed file's bytes as a Buffer over the same memory, for an upload's
  * `put`. Every file the generator streams passes through one, and a few grow
- * with the site (the sitemap, the routing manifest, the render deps): a copy
+ * with the site (the sitemap, the routing manifest): a copy
  * there held each of them twice while the provider took it.
  */
 export function bytesOfUpload(body: Uint8Array): Buffer {

@@ -29,6 +29,11 @@ let origin = "";
 let pagePath = "";
 
 test.beforeAll(async () => {
+  // #1812 — the fixture builds the whole site: the pages every earlier spec
+  // left, not only its own. In CI that took 2–3 s for 20 pages (the build
+  // itself 0.17 s); the fixture's own readiness timer allows 120 s, so the
+  // hook may run past the 30 s default up to that.
+  test.setTimeout(150_000);
   for (const name of [
     "ADMIN_DATABASE_URL",
     "PUBLIC_ADMIN_DATABASE_URL",

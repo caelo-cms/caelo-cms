@@ -2,9 +2,8 @@
 
 /**
  * Issue #1754 — page references (`docs/lists.md` §2, §6, §10): the `page`
- * field type, the `refers_to` page query, the render dependencies that
- * rebuild an author page when an article names it, and a term's overview
- * page in term chips and breadcrumbs.
+ * field type, the `refers_to` page query, and a term's overview page in
+ * term chips and breadcrumbs.
  *
  * The site: Home; a Team section with two author pages (Anna, Ben) and a
  * draft one (Cleo); a Blog with three articles naming them; a Topics

@@ -16,8 +16,8 @@
  * of unacknowledged files, so neither process holds the site. Here a file is
  * held once while the upload takes it: decoded as its line is read, and
  * passed on without a copy. A few files grow with the site (the sitemap, the
- * routing manifest, the render deps); each was held about four and a half
- * times its size before.
+ * routing manifest); each was held about four and a half times its size
+ * before.
  */
 
 import { spawn } from "node:child_process";

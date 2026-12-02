@@ -2,8 +2,8 @@
 
 /**
  * The list resolver (epic #1107, `docs/lists.md` §6, §9, §10): every
- * source kind, query knobs, variant scoping, overlays (replace, hide,
- * refused changes) and the render dependencies a page records.
+ * source kind, query knobs, variant scoping and overlays (replace, hide,
+ * refused changes).
  */
 
 import { describe, expect, it } from "bun:test";

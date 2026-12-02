@@ -205,7 +205,7 @@ async function preview(pageId: string): Promise<{ html: string; calls: ListResol
 
 const buildRoots: string[] = [];
 
-/** A staging build of the site (one page batch here): its build dir and list_resolve calls. */
+/** A staging build of the whole site: its build dir and list_resolve calls. */
 async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
   const root = mkdtempSync(join(tmpdir(), "caelo-t1307-"));
   buildRoots.push(root);
@@ -231,27 +231,6 @@ async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
     }),
   );
   return { dir: join(root, "out", "builds", runId), calls: [...calls] };
-}
-
-/**
- * Ask `asked` again, with their arguments and one render id between them
- * as one build's batch asks them: the calls as the plugin saw them.
- */
-async function replay(asked: readonly ListResolveCall[]): Promise<ListResolveCall[]> {
-  const renderId = crypto.randomUUID();
-  const out: ListResolveCall[] = [];
-  for (const c of asked) {
-    calls.length = 0;
-    const r = await runPluginOperation({
-      invocation: renderInvocation({ chatBranchId: null, renderId }),
-      pluginSlug: "international-site",
-      operationName: "list_resolve",
-      args: c.args,
-    });
-    if (!r.ok) throw new Error(`list_resolve: ${r.error.message}`);
-    out.push(calls[0] as ListResolveCall);
-  }
-  return out;
 }
 
 /** Site-wide reads a batch call must not repeat (FIXME(#1269) in the rows-read gate). */
@@ -639,8 +618,6 @@ describe("#1223 — list-resolve per previewed page", () => {
   });
 
   let smallBuild: ListResolveCall[] | null = null;
-  /** The small build's calls asked again outside the build, on the small site. */
-  let smallReplay: ListResolveCall[] | null = null;
   it("#1307 — a build asks per batch, scoped to the batch's pages, and ships the translations", async () => {
     const r = await build();
     // One batch: German and English each asked once, never without a scope.
@@ -651,7 +628,6 @@ describe("#1223 — list-resolve per previewed page", () => {
     expect(de.args.scope?.listIds).toContain(ids.list);
     expect(de.args.scope?.pageIds).toEqual([ids.de]);
     smallBuild = r.calls;
-    smallReplay = await replay(r.calls);
 
     const path = (
       await sqlSystem(
@@ -723,22 +699,21 @@ describe("#1223 — list-resolve per previewed page", () => {
   });
 
   it("#1307 — a build's batch call costs exactly as much on the big site", async () => {
-    if (!smallBuild || !smallReplay) throw new Error("the small build did not run");
-    // A build renders every page (#1812), so on the big site (seeded above)
-    // the small site's pages share their batch with others and no build
-    // asks with the small build's scopes again. What must not grow is the
-    // call: the small build's calls, asked again with their scopes, cost
-    // the same on the big site as on the small one.
-    const big = await replay(smallBuild);
+    if (!smallBuild) throw new Error("the small build did not run");
+    // A whole build of the big site (#1812: a build renders every page). Its
+    // added pages render no list, so they ask nothing: the build's calls are
+    // the batch calls for the pages that do, as on the small site. A call
+    // per page, or a scope that grows with the site, fails here.
+    const r = await build();
     console.log(
       "[list-resolve-scale] build",
       JSON.stringify({
-        small: smallReplay.map((c) => [c.ops.length, c.statements]),
-        big: big.map((c) => [c.ops.length, c.statements]),
+        small: smallBuild.map((c) => [c.ops.length, c.statements]),
+        big: r.calls.map((c) => [c.ops.length, c.statements]),
       }),
     );
-    expect(big.map((c) => c.args)).toEqual(smallReplay.map((c) => c.args));
-    expect(big.map((c) => [...c.ops].sort())).toEqual(smallReplay.map((c) => [...c.ops].sort()));
-    expect(big.map((c) => c.statements)).toEqual(smallReplay.map((c) => c.statements));
-  });
+    expect(r.calls.map((c) => c.args)).toEqual(smallBuild.map((c) => c.args));
+    expect(r.calls.map((c) => [...c.ops].sort())).toEqual(smallBuild.map((c) => [...c.ops].sort()));
+    expect(r.calls.map((c) => c.statements)).toEqual(smallBuild.map((c) => c.statements));
+  }, 300_000);
 });

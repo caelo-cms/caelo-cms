@@ -45,16 +45,20 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 
 /**
  * A call that starts a build or a publish: the op name followed by its input
- * object (`execute(…, "deploy.trigger", { … })`), or the op's handler run
- * directly. A bare "deploy.trigger" is also a permission name, so the string
- * alone does not count.
+ * object (`execute(…, "deploy.trigger", { … })`, `executeBuild(…)`), a build
+ * order for the carrier (`carryBuild(…, { kind: "deploy.trigger", … })`), or
+ * the op's handler run directly. A bare "deploy.trigger" is also a
+ * permission name, so the string alone does not count.
  */
-const DEPLOY_CALL =
-  /["'`]deploy\.(trigger|promote)["'`]\s*,\s*\{|\b(triggerDeployOp|promoteDeployOp)\.handler\b/;
+const callOf = (op: "trigger" | "promote" | "(trigger|promote)", handler: string) =>
+  new RegExp(
+    `["'\`]deploy\\.${op}["'\`]\\s*,\\s*\\{|\\bkind:\\s*["'\`]deploy\\.${op}["'\`]|\\b${handler}\\.handler\\b`,
+  );
+const DEPLOY_CALL = callOf("(trigger|promote)", "(triggerDeployOp|promoteDeployOp)");
 /** A call that starts a build (`deploy.trigger`). */
-const BUILD_CALL = /["'`]deploy\.trigger["'`]\s*,\s*\{|\btriggerDeployOp\.handler\b/;
+const BUILD_CALL = callOf("trigger", "triggerDeployOp");
 /** A call that publishes a staged build (`deploy.promote`). */
-const PUBLISH_CALL = /["'`]deploy\.promote["'`]\s*,\s*\{|\bpromoteDeployOp\.handler\b/;
+const PUBLISH_CALL = callOf("promote", "promoteDeployOp");
 
 /**
  * #1550 — a call of Go live now: the op (or its approval executor) with its
@@ -167,6 +171,11 @@ describe("no automatic caller starts a production build (#1154)", () => {
     expect(DEPLOY_CALL.test(worker)).toBe(true);
     expect(BUILD_CALL.test(worker)).toBe(true);
     expect(PUBLISH_CALL.test(worker)).toBe(false);
+    // A build ordered for the build carrier (#1574) is a build too.
+    const order = `await carryBuild(deps, SYSTEM, { kind: "deploy.trigger", input: { targetName: "production" } });`;
+    expect(BUILD_CALL.test(order)).toBe(true);
+    expect(DEPLOY_CALL.test(order)).toBe(true);
+    expect(PUBLISH_CALL.test(`carryBuild(d, c, { kind: 'deploy.promote', input })`)).toBe(true);
     expect(DEPLOY_CALL.test(`await promoteDeployOp.handler(ctx, input, tx);`)).toBe(true);
     // Permission checks name the same string and are not calls.
     expect(DEPLOY_CALL.test(`requirePermission(locals, "deploy.trigger");`)).toBe(false);

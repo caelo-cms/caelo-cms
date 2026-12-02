@@ -968,9 +968,8 @@ async function buildSite(
   // #1271 — the build holds no page beyond the chunk it is on, and no
   // media or font byte at all. Pages are loaded PAGE_BATCH at a time and
   // composed, rewritten and written a chunk at a time; what a later pass
-  // needs from every page (the
-  // sitemap's entries, output paths, render deps, link warnings) is kept
-  // as a small record per page. Media and fonts are referenced by their
+  // needs from every page (the sitemap's entries, output paths, link
+  // warnings) is kept as a small record per page. Media and fonts are referenced by their
   // stored digests (asset-references.ts): the publisher delivers them.
   const delivery: MediaDelivery = args.mediaDelivery ?? "link";
   const output = args.output ?? new DiskOutput(buildDir);

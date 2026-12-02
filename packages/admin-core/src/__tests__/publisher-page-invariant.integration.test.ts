@@ -22,9 +22,13 @@
  * `routing-manifest.json`), and the page files the publisher serves, on
  * staging (the staged build) and live (production).
  *
- * Each build runs as `deploy.trigger` runs it for that publisher: written to
- * disk and mirrored into `current/` for self-hosted, streamed into the
- * publisher's upload with media by reference for the cloud ones.
+ * These builds call `generateSite` and the publishers directly, set up the
+ * way `deploy.trigger` and `deploy.promote` set them up for each publisher:
+ * written to disk and mirrored into `current/` for self-hosted, streamed
+ * into the publisher's upload with media by reference for the cloud ones.
+ * The ops add gates and records, not files. The last describe runs the same
+ * check through the ops themselves, on the self-hosted publisher: Stage
+ * with `deploy.trigger`, Publish live with `deploy.promote`.
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
@@ -52,6 +56,7 @@ import type { BuildUpload, StaticPublisher } from "../deploy/static-publisher.js
 import { firebaseHostingPublisher } from "../deploy/static-publisher-firebase.js";
 import { createGcsStaticPublisher } from "../deploy/static-publisher-gcs.js";
 import { selfHostedStaticPublisher } from "../deploy/static-publisher-self-hosted.js";
+import { setDeployBridge } from "../ops/deploy.js";
 import { registerAdminOps } from "../register.js";
 import { FakeFirebase } from "./fixtures/fake-firebase-release.js";
 import { type MockBucket, makeBucket } from "./fixtures/fake-gcs-bucket.js";
@@ -68,6 +73,8 @@ const SYSTEM: ExecutionContext = {
   actorKind: "system",
   requestId: "publisher-page-invariant",
 };
+/** Publish live is a human's click (CLAUDE.md §2). */
+const HUMAN: ExecutionContext = { ...SYSTEM, actorKind: "human" };
 const SITE_BASE_URL = "https://www.example.com";
 const PFX = `inv-${Date.now().toString(36)}`;
 
@@ -388,6 +395,16 @@ function firebase(): Harness {
   };
 }
 
+/** Set `name` to `value` for the file; the returned function puts the previous value back. */
+function withRestoredEnv(name: string, value: string): () => Promise<void> {
+  const previous = process.env[name];
+  process.env[name] = value;
+  return async () => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  };
+}
+
 /** Run `fn` with `vars` set in the environment, then put the previous values back. */
 async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
   const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
@@ -425,7 +442,10 @@ beforeAll(async () => {
   registry = new OperationRegistry();
   registerAdminOps(registry);
   root = await mkdtemp(join(tmpdir(), "caelo-publisher-invariant-"));
-  process.env.MEDIA_ROOT_DIR = join(root, "media");
+  restore.push(withRestoredEnv("MEDIA_ROOT_DIR", join(root, "media")));
+  // No staging vhost in this harness (deploy.trigger's serve check).
+  restore.push(withRestoredEnv("CAELO_SKIP_STAGING_SERVE_CHECK", "1"));
+  setDeployBridge({ registry, adapter });
   ({ templateId } = await ok<{ templateId: string }>("templates.create", {
     pageType: "home",
     slug: `${PFX}-tpl`,
@@ -448,7 +468,6 @@ beforeAll(async () => {
 afterAll(async () => {
   mock.module("@google-cloud/storage", () => realGcsStorageExports);
   mock.module("google-auth-library", () => realGoogleAuthExports);
-  delete process.env.MEDIA_ROOT_DIR;
   for (const undo of restore.reverse()) await undo();
   await rm(root, { recursive: true, force: true });
   await adapter.close();
@@ -498,4 +517,41 @@ describe("#1812 — every publisher serves exactly the published pages, after an
       ["index.html", ...["alpha", "draft"].map((n) => `${PFX}-${n}/index.html`)].sort(),
     );
   }, 120_000);
+});
+
+/** A passed quality check for the staged run, so Publish live may ship it (#553). */
+async function markAudited(deployRunId: string): Promise<void> {
+  await asSystem(
+    (tx) => tx`
+      INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification, finished_at)
+      VALUES (${deployRunId}::uuid, ${HUMAN.actorId}::uuid, 'passed',
+              '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`,
+  );
+}
+
+/** A Stage (`deploy.trigger` on staging) and a Publish live (`deploy.promote`), as the ops run them. */
+async function stageAndPublishThroughTheOps(): Promise<ReadonlySet<string> | null> {
+  const staged = await execute(registry, adapter, HUMAN, "deploy.trigger", {
+    targetName: "staging",
+    repoRoot: root,
+  });
+  if (!staged.ok) throw new Error(`deploy.trigger: ${JSON.stringify(staged.error)}`);
+  await markAudited((staged.value as { runId: string }).runId);
+  const promoted = await execute(registry, adapter, HUMAN, "deploy.promote", {
+    fromTarget: "staging",
+    toTarget: "production",
+    repoRoot: root,
+  });
+  if (!promoted.ok) throw new Error(`deploy.promote: ${JSON.stringify(promoted.error)}`);
+  return selfHostedStaticPublisher.readServedFiles({ target: PRODUCTION, outputRoot: root });
+}
+
+describe("#1812 — through deploy.trigger and deploy.promote (self-hosted)", () => {
+  it("a Stage and Publish live after a change of one page serve every published page", async () => {
+    expect(pageFilesOf(await stageAndPublishThroughTheOps())).toEqual(await publishedPageFiles());
+    await ok("pages.update", { pageId: ids.alpha, title: "Alpha, changed again" });
+    const files = await publishedPageFiles();
+    expect(files.length).toBeGreaterThan(1);
+    expect(pageFilesOf(await stageAndPublishThroughTheOps())).toEqual(files);
+  }, 180_000);
 });
