@@ -20,11 +20,10 @@
  *   page of the build answers;
  * - findings about shared markup, each once.
  *
- * It also keeps the texts of other plugins that a translation leaves as
- * they are (`kept_plugin_texts` in `settings`): the feed handler judges
- * untranslated text by them, and cannot read another plugin's texts. A
- * change of them is picked up by the next Stage (the feed handler's run
- * inputs changed, so it asks for every page again).
+ * Read-only (#1845): core calls it as a render, which writes nothing. The
+ * texts of other plugins that a translation keeps as they are are judged
+ * where they are used, by the feed handler on each of its calls
+ * (./kept-texts.ts).
  */
 
 import { type PluginAuditFinding, type PluginSiteAuditArgs, z } from "@caelo-cms/plugin-sdk";
@@ -42,18 +41,10 @@ import {
   loadChromeVariants,
   type SharedContent,
 } from "./chrome-ops.js";
-import { KEPT_TEXTS_KEY, PAGE_AUDIT_TABLE, type PageAuditRow } from "./feed.js";
+import { PAGE_AUDIT_TABLE, type PageAuditRow } from "./feed.js";
 import type { PageVariantRow } from "./index.js";
-import { collectSources } from "./list-translation.js";
-import {
-  listFindings,
-  loadListTranslationState,
-  loadPluginSources,
-  type ValueTranslationRow,
-} from "./list-translation-ops.js";
+import { listFindings, loadListTranslationState } from "./list-translation-ops.js";
 import { pendingPropertyMoves } from "./page-prop-move.js";
-import { listWhereAnyOf } from "./store-reads.js";
-import { onePerValueAddress } from "./translation-rows.js";
 
 /** Most findings one answer may carry (the SDK contract). */
 const MAX_FINDINGS_PER_ANSWER = 499;
@@ -91,75 +82,6 @@ export function capFindings(found: readonly PluginAuditFinding[]): PluginAuditFi
     message: `Findings limit reached: ${found.length} language findings across the site; the ${MAX_FINDINGS_PER_ANSWER - 1} most severe are shown. Fix those and Stage again to see the rest.`,
   });
   return kept;
-}
-
-/**
- * Per language, the plugin texts whose current translation reads the same
- * as the source ("Marketing" is that in German and English). A translator
- * decided that; comparing the page with its source cannot tell (#1323).
- *
- * Read per language: the table's index leads with `locale_code`
- * (`["locale_code", "address"]`), so a read by address alone is one no
- * index can drive, and the host refuses it (#1292, #1536). A language
- * version only ever holds translations of its non-default languages.
- * Once per Stage audit (it ran once per fact batch before #1843).
- *
- * @param pageId any page of the site.
- */
-export async function pluginTextsKeptAsIs(
-  deps: ChromeDeps,
-  pageId: string | undefined,
-): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
-  const pluginSources = await loadPluginSources(deps.cms, pageId);
-  const { units } = collectSources({
-    listTypes: new Map(),
-    lists: [],
-    instances: [],
-    pluginSources,
-  });
-  const addresses = units.map((u) => u.address);
-  const translated = [...deps.locales.values()].filter((l) => !l.is_default);
-  const rows: ValueTranslationRow[] = [];
-  for (const l of translated) {
-    rows.push(
-      ...((await listWhereAnyOf(deps.q, "list_value_translations", "address", addresses, {
-        locale_code: l.code,
-      })) as unknown as ValueTranslationRow[]),
-    );
-  }
-  const unitByAddress = new Map(units.map((u) => [u.address, u]));
-  const out = new Map<string, Set<string>>();
-  // #1659 — rows that share a key read as the one every reader takes.
-  for (const r of onePerValueAddress(rows).rows) {
-    const u = unitByAddress.get(r.address);
-    if (!u || r.source_hash !== u.hash || r.value?.trim() !== u.text.trim()) continue;
-    const kept = out.get(r.locale_code) ?? new Set<string>();
-    kept.add(u.text.trim().toLowerCase());
-    out.set(r.locale_code, kept);
-  }
-  return out;
-}
-
-/**
- * Stores the kept texts for the feed handler when they changed. Derived
- * state: this is its rebuild, run with every Stage audit.
- */
-async function keepPluginTexts(
-  deps: ChromeDeps,
-  kept: ReadonlyMap<string, ReadonlySet<string>>,
-): Promise<void> {
-  const value = Object.fromEntries(
-    [...kept]
-      .map(([code, texts]) => [code, [...texts].sort()] as const)
-      .sort(([a], [b]) => (a < b ? -1 : 1)),
-  );
-  const rows = (await deps.q.list("settings", { key: KEPT_TEXTS_KEY, limit: 1 })) as {
-    value?: unknown;
-  }[];
-  const stored = rows[0]?.value;
-  if (stored === undefined && Object.keys(value).length === 0) return;
-  if (JSON.stringify(stored) === JSON.stringify(value)) return;
-  await deps.q.upsert("settings", { key: KEPT_TEXTS_KEY }, { value });
 }
 
 /** The list-translation findings (epic #1107), site-wide. */
@@ -247,7 +169,7 @@ export async function siteAudit(
   const parsed = siteAuditArgs.parse(args);
   // No language registered: the plugin has no opinion about any page.
   if (deps.locales.size === 0) return { findings: [] };
-  const [variants, shared, defaults, chromeRows, notes, kept] = await Promise.all([
+  const [variants, shared, defaults, chromeRows, notes] = await Promise.all([
     deps.q.readAll("page_variants") as Promise<unknown> as Promise<PageVariantRow[]>,
     deps.cms.call<SharedContent>("pages.list_shared_content", {}),
     deps.cms.call<{
@@ -257,9 +179,7 @@ export async function siteAudit(
     deps.q.readAll(PAGE_AUDIT_TABLE, { noted: true }) as Promise<unknown> as Promise<
       PageAuditRow[]
     >,
-    pluginTextsKeptAsIs(deps, parsed.pages[0]?.pageId),
   ]);
-  await keepPluginTexts(deps, kept);
   const labels = new Map(chromeTargetsOf(shared).map((t) => [t.key, t.label]));
   const state: SiteRuleState = {
     locales: deps.locales,

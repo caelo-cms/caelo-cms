@@ -73,7 +73,7 @@ describe("#1729 Q1 A — unattended calls of a runtime-installed plugin", () => 
     for (const invocation of [
       { origin: "worker", actorId },
       { origin: "system", actorId },
-      { origin: "feed", actorId, stageRunId: actorId },
+      { origin: "feed", feed: "stage", actorId, stageRunId: actorId },
       { origin: "batch", actorId, batchRunId: actorId },
     ] as PluginInvocation[]) {
       const ctx = await ctxFor(external(["cms_admin_schema"]), invocation);

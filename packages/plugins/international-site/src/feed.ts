@@ -28,10 +28,13 @@
  *   source language), which name no page and are filed once.
  *
  * The locales, the glossary, the neutral terms and the settings are run
- * inputs, read once per run. When one of them changed since the pages were
- * last judged, a Stage's last call asks for a full pass: every page's
- * findings depend on them, and a page whose HTML did not change would not
- * come again.
+ * inputs, read once per run; the texts of other plugins that a translation
+ * keeps as they are (./kept-texts.ts) are judged by the operation on every
+ * call that judges pages, from the run input `pluginTexts` and the plugin's
+ * own translation rows. When any of them changed since the pages were last
+ * judged, a Stage's last call asks for a full pass: every page's findings
+ * depend on them, and a page whose HTML did not change would not come
+ * again.
  */
 
 import {
@@ -40,6 +43,8 @@ import {
   type ContentFeedPage,
   type ContentFeedRow,
   canonicalSitePath,
+  type ListResolveSource,
+  type PluginAdminQuery,
   type PluginAuditFinding,
   type PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
@@ -51,6 +56,7 @@ import {
   type PageRuleState,
 } from "./audit-rules.js";
 import type { LocaleRow, PageVariantRow } from "./index.js";
+import { type KeptTexts, pluginTextsKeptAsIs } from "./kept-texts.js";
 import type { NeutralTermRow } from "./neutral-terms.js";
 import type { GlossaryRow } from "./page-translation.js";
 
@@ -59,9 +65,6 @@ export const PAGE_AUDIT_TABLE = "page_audit";
 
 /** `settings` key: the digest of the run inputs the pages were last judged by. */
 export const FEED_INPUTS_KEY = "feed_inputs_mark";
-
-/** `settings` key: per language, plugin texts a translation keeps as they are (./site-audit.ts). */
-export const KEPT_TEXTS_KEY = "kept_plugin_texts";
 
 /**
  * The glossary's allowance as a run input: 16 MB, about 80,000 terms with
@@ -144,14 +147,19 @@ interface RunState {
   readonly locales: Map<string, LocaleRow>;
   readonly glossary: GlossaryRow[];
   readonly neutralTerms: NeutralTermRow[];
-  readonly sameOnPurpose: Map<string, Set<string>>;
+  readonly sameOnPurpose: KeptTexts;
   readonly storedMark: string | undefined;
   /** The digest of what every page is judged by (computed when asked: the last call). */
   readonly mark: () => string;
 }
 
-/** Reads the run inputs (`runInputs.ownTables`) of a call. */
-export function runStateOf(run: ContentFeedArgs["run"]): RunState {
+/**
+ * Reads the run inputs (`runInputs.ownTables`) of a call.
+ *
+ * @param kept the plugin texts a translation keeps as they are, as the
+ *   operation judged them for this call (./kept-texts.ts).
+ */
+export function runStateOf(run: ContentFeedArgs["run"], kept: KeptTexts): RunState {
   const rows = (table: string) => run.ownTables[table] ?? [];
   const locales = new Map(
     (rows("locales") as unknown as LocaleRow[]).map((l) => [l.code, l] as const),
@@ -163,11 +171,7 @@ export function runStateOf(run: ContentFeedArgs["run"]): RunState {
   const glossary = byId(rows("glossary") as unknown as GlossaryRow[]);
   const neutralTerms = byId(rows("neutral_terms") as unknown as NeutralTermRow[]);
   const settings = new Map(rows("settings").map((r) => [String(r.key), r.value] as const));
-  const kept = (settings.get(KEPT_TEXTS_KEY) ?? {}) as Record<string, unknown>;
-  const sameOnPurpose = new Map<string, Set<string>>();
-  for (const [code, texts] of Object.entries(kept)) {
-    if (Array.isArray(texts)) sameOnPurpose.set(code, new Set(texts.map(String)));
-  }
+  const sameOnPurpose = kept;
   const stored = settings.get(FEED_INPUTS_KEY) as { mark?: unknown } | undefined;
   // What every page is judged by: a change of any of it asks for a pass.
   const mark = () =>
@@ -189,6 +193,31 @@ export function runStateOf(run: ContentFeedArgs["run"]): RunState {
     storedMark: typeof stored?.mark === "string" ? stored.mark : undefined,
     mark,
   };
+}
+
+/**
+ * The plugin texts a translation keeps as they are, for one stage-feed
+ * call (./kept-texts.ts): from the call's run input `pluginTexts` and the
+ * plugin's translation rows of those texts, a read per language. Nothing
+ * to judge without a language.
+ *
+ * @throws when the call carries no `pluginTexts` (the manifest declares it
+ *   for the stage feed's calls; a call without it is a host fault).
+ */
+export async function keptTextsOfCall(
+  q: PluginAdminQuery,
+  args: ContentFeedArgs,
+): Promise<KeptTexts> {
+  const locales = new Map(
+    ((args.run.ownTables.locales ?? []) as unknown as LocaleRow[]).map((l) => [l.code, l] as const),
+  );
+  if (locales.size === 0) return new Map();
+  const texts = args.run.pluginTexts;
+  if (!texts)
+    throw new Error(
+      "international-site: the stage feed's call carries no pluginTexts run input, which its manifest declares — the untranslated-text check cannot tell which plugin texts a translation keeps as they are",
+    );
+  return pluginTextsKeptAsIs(q, locales, texts.sources as unknown as ListResolveSource[]);
 }
 
 /** The rule state of one call: its pages, their groups, and the shared markup on each page. */
@@ -302,9 +331,14 @@ function linkNotesOf(
 
 type RowWrite = NonNullable<NonNullable<ContentFeedAnswer["rows"]>[string]>;
 
-/** The content-feed handler's answer to a call of the staged pages. */
-export function judgeStagedPages(args: ContentFeedArgs): ContentFeedAnswer {
-  const run = runStateOf(args.run);
+/**
+ * The content-feed handler's answer to a call of the staged pages.
+ *
+ * @param kept the plugin texts a translation keeps as they are, judged for
+ *   this call (./kept-texts.ts); part of what every page is judged by.
+ */
+export function judgeStagedPages(args: ContentFeedArgs, kept: KeptTexts): ContentFeedAnswer {
+  const run = runStateOf(args.run, kept);
   const upsert: NonNullable<RowWrite["upsert"]> = [];
   const remove: NonNullable<RowWrite["delete"]> = [];
   const findings: (PluginAuditFinding & { pageId: string })[] = [];

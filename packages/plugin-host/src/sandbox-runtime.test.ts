@@ -63,6 +63,7 @@ describe("configuration and collections through the sandbox (#1645, #1648)", () 
       ...context,
       invocation: {
         origin: "feed",
+        feed: "stage",
         actorId: "system",
         stageRunId: "33333333-3333-4333-8333-333333333333",
       },

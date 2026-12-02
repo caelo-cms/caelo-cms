@@ -55,6 +55,7 @@ export function stagePageSubscribers(): PageSubscriber[] {
 export function feedReadInvocation(runId: string | null) {
   return {
     origin: "feed" as const,
+    feed: "stage" as const,
     actorId: hostSystemActorId(),
     ...(runId ? { stageRunId: runId } : {}),
   };

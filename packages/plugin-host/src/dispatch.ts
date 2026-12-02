@@ -381,11 +381,21 @@ export function assertInvocationConsistent(
   if (invocation.origin === "chat" && !invocation.chatBranchId) {
     throw new Error("PluginInvocationInvalid: a chat invocation needs the chat's branch");
   }
-  // #1843 — a Stage's run binds collection writes to that Stage's index;
-  // only a content-feed call a Stage's build makes may name one.
-  if (invocation.stageRunId && invocation.origin !== "feed") {
+  // #1843 — a feed call says which feed it belongs to, and nothing else
+  // does: what its handles allow depends on it (a draft call writes no
+  // collection), so a feed call without it is refused, never guessed.
+  if ((invocation.origin === "feed") !== (invocation.feed !== undefined)) {
     throw new Error(
-      `PluginInvocationInvalid: origin "${invocation.origin}" names a Stage run; only a content-feed call of a Stage's build does`,
+      invocation.origin === "feed"
+        ? 'PluginInvocationInvalid: a content-feed call names its feed ("stage" or "draft")'
+        : `PluginInvocationInvalid: origin "${invocation.origin}" names a content feed; only a content-feed call does`,
+    );
+  }
+  // #1843 — a Stage's run binds collection writes to that Stage's index;
+  // only a stage-feed call a Stage's build makes may name one.
+  if (invocation.stageRunId && invocation.feed !== "stage") {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}"${invocation.feed ? ` (the ${invocation.feed} feed)` : ""} names a Stage run; only a stage-feed call of a Stage's build does`,
     );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
@@ -401,7 +411,7 @@ export function assertInvocationConsistent(
     invocation.origin !== "chat" &&
     invocation.origin !== "render" &&
     invocation.origin !== "approved" &&
-    !(invocation.origin === "feed" && !invocation.stageRunId)
+    invocation.feed !== "draft"
   ) {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}" cannot carry a chat branch`,

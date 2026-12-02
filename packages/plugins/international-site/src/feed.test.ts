@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type {
+  ContentFeedAnswer,
   ContentFeedArgs,
   ContentFeedPage,
   ContentFeedRow,
@@ -19,12 +20,12 @@ import { BuildModel, type SiteRuleState } from "./audit-rules.js";
 import {
   FEED_INPUTS_KEY,
   judgeStagedPages,
-  KEPT_TEXTS_KEY,
   PAGE_AUDIT_TABLE,
   type PageAuditRow,
   runStateOf,
 } from "./feed.js";
 import plugin, { type LocaleRow, type PageVariantRow } from "./index.js";
+import type { KeptTexts } from "./kept-texts.js";
 import { noteFindings } from "./site-audit.js";
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -198,11 +199,19 @@ function call(
         neutral_terms: [],
         settings: settings ?? [],
       },
+      pluginTexts: { sources: [], failed: [] },
     },
     more: null,
     ...rest,
   };
 }
+
+/** No plugin text kept as it is. */
+const NONE_KEPT: KeptTexts = new Map();
+
+/** The handler's answer, with the plugin texts a translation keeps as they are. */
+const judge = (args: ContentFeedArgs, kept: KeptTexts = NONE_KEPT): ContentFeedAnswer =>
+  judgeStagedPages(args, kept);
 
 /** The note a write stores. */
 function noteOf(write: { readonly values: unknown } | undefined): PageAuditRow {
@@ -221,7 +230,7 @@ const LONG =
 
 describe("the content-feed handler on a language group", () => {
   it("answers a group's findings with their pages and keeps shared markup for the whole-site check", () => {
-    const answer = judgeStagedPages(
+    const answer = judge(
       call([
         page({
           pageId: PRICES_EN,
@@ -271,7 +280,7 @@ describe("the content-feed handler on a language group", () => {
       variant(ABOUT_EN, "g-about", "en", "source"),
       variant(ABOUT_DE, "g-about", "de", "up_to_date"),
     ];
-    const answer = judgeStagedPages(
+    const answer = judge(
       call(
         [
           page({
@@ -313,11 +322,11 @@ describe("the content-feed handler on a language group", () => {
         variant(ABOUT_DE, "g-about", "de", "up_to_date"),
       ] as unknown as ContentFeedRow[],
     };
-    const first = judgeStagedPages(call([linking()], { linkedRows: linked }));
+    const first = judge(call([linking()], { linkedRows: linked }));
     const [write] = first.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
     const stored = { id: "n-1", page_id: PRICES_EN, ...write?.values } as unknown as PageAuditRow;
-    expect(judgeStagedPages(call([linking(stored)], { linkedRows: linked })).rows).toBeUndefined();
-    const gone = judgeStagedPages(
+    expect(judge(call([linking(stored)], { linkedRows: linked })).rows).toBeUndefined();
+    const gone = judge(
       call([
         page({
           pageId: PRICES_EN,
@@ -338,29 +347,68 @@ describe("the content-feed handler on a language group", () => {
     });
   });
 
-  it("reads nothing: the operation never touches its context", async () => {
-    // A feed call's core reads are refused by the host; this handler does
-    // not even hold the handles (no storage read per page, batch or retry).
-    const untouchable = new Proxy(
-      {},
+  it("reads only the translations of the texts other plugins offer, per language, once per call", async () => {
+    // A feed call's core reads are refused by the host; this operation
+    // touches no handle but its own storage, and only to tell which plugin
+    // texts a translation keeps as they are (#1845: judged on the call,
+    // stored nowhere). No storage read per page, and none at all when no
+    // plugin offers a text.
+    const reads: { table: string; filter: unknown }[] = [];
+    const ctx = new Proxy(
       {
-        get: (_t, key) => {
+        adminQuery: {
+          list: async (table: string, filter: unknown) => {
+            reads.push({ table, filter });
+            return [];
+          },
+        },
+      },
+      {
+        get: (t, key) => {
+          if (key === "adminQuery") return t.adminQuery;
           throw new Error(`the feed handler read ctx.${String(key)}`);
         },
       },
     );
     const run = plugin.operations.content_feed as (ctx: unknown, args: unknown) => Promise<unknown>;
-    const answer = await run(
-      untouchable,
-      call([page({ pageId: PRICES_EN, path: "/pricing", lang: "en", variants: prices })]),
-    );
-    expect(answer).toBeDefined();
+    const pages = [page({ pageId: PRICES_EN, path: "/pricing", lang: "en", variants: prices })];
+    expect(await run(ctx, call(pages))).toBeDefined();
+    expect(reads).toEqual([]);
+    const offered = call(pages);
+    const withTexts = {
+      ...offered,
+      run: {
+        ...offered.run,
+        pluginTexts: {
+          sources: [
+            {
+              name: "consent_categories",
+              label: "Consent categories",
+              fields: [
+                {
+                  name: "label",
+                  label: "Label",
+                  type: "text",
+                  ext: { "international-site": { translate: true } },
+                },
+              ],
+              entries: [{ id: "marketing", values: { label: "Marketing" } }],
+            },
+          ],
+          failed: [],
+        },
+      },
+    } as ContentFeedArgs;
+    expect(await run(ctx, withTexts)).toBeDefined();
+    // One read for the one language that is not the default.
+    expect(reads.map((r) => r.table)).toEqual(["list_value_translations"]);
+    expect(reads[0]?.filter).toMatchObject({ locale_code: "de" });
   });
 
   it("notes a link whose address may get a page of another language later", () => {
     // A German page links an address without a locale prefix where no page
     // answers yet: a page published there will be the default language's.
-    const german = judgeStagedPages(
+    const german = judge(
       call([
         page({
           pageId: PRICES_DE,
@@ -398,28 +446,26 @@ describe("the content-feed handler on a language group", () => {
       variants: [variant(ABOUT_EN, "g-about", "de", "up_to_date")],
       note: judged("en"),
     });
-    const staged = judgeStagedPages(call([nowGerman]));
+    const staged = judge(call([nowGerman]));
     expect(staged.requestFullPass).toBe(true);
     // Also when the page comes with a Stage's last call, on a first run
     // that stores its mark (no stored mark asks for nothing by itself).
-    expect(judgeStagedPages(call([nowGerman], { final: true })).requestFullPass).toBe(true);
+    expect(judge(call([nowGerman], { final: true })).requestFullPass).toBe(true);
     const [row] = staged.rows?.[PAGE_AUDIT_TABLE]?.upsert ?? [];
     expect(noteOf(row).locale).toBe("de");
     // A pass delivers every page anyway; the same language asks nothing;
     // a page seen for the first time has no language to compare with.
     const pass = { id: "p", reason: "request" as const, done: 0, total: 9 };
-    expect(
-      judgeStagedPages(call([nowGerman], { runId: null, pass })).requestFullPass,
-    ).toBeUndefined();
+    expect(judge(call([nowGerman], { runId: null, pass })).requestFullPass).toBeUndefined();
     const same = page({ pageId: ABOUT_EN, path: "/about", lang: "en", note: judged("en") });
-    expect(judgeStagedPages(call([same])).requestFullPass).toBeUndefined();
+    expect(judge(call([same])).requestFullPass).toBeUndefined();
     const first = page({
       pageId: ABOUT_EN,
       path: "/about",
       lang: "de",
       variants: [variant(ABOUT_EN, "g-about", "de", "up_to_date")],
     });
-    expect(judgeStagedPages(call([first])).requestFullPass).toBeUndefined();
+    expect(judge(call([first])).requestFullPass).toBeUndefined();
   });
 
   it("where a language has a host of its own, every link to an address no page answers is noted", () => {
@@ -432,7 +478,7 @@ describe("the content-feed handler on a language group", () => {
         links: [{ path: "/coming-soon", text: "Soon" }],
       }),
     ]);
-    const answer = judgeStagedPages({
+    const answer = judge({
       ...args,
       run: {
         ...args.run,
@@ -450,15 +496,15 @@ describe("the content-feed handler on a language group", () => {
       ...args,
       run: { ...args.run, ownTables: { ...args.run.ownTables, locales: [] } },
     };
-    expect(judgeStagedPages(none)).toEqual({});
+    expect(judge(none)).toEqual({});
   });
 });
 
 describe("the content-feed handler's last call", () => {
-  const mark = (args: ContentFeedArgs) => runStateOf(args.run).mark();
+  const mark = (args: ContentFeedArgs) => runStateOf(args.run, NONE_KEPT).mark();
 
   it("records what the pages were judged by, and drops the notes of pages that left", () => {
-    const answer = judgeStagedPages(call([], { final: true, removed: [PRICES_DE] }));
+    const answer = judge(call([], { final: true, removed: [PRICES_DE] }));
     expect(answer.rows?.[PAGE_AUDIT_TABLE]).toEqual({ delete: [{ page_id: PRICES_DE }] });
     expect(answer.rows?.settings?.upsert?.[0]?.key).toEqual({ key: FEED_INPUTS_KEY });
     // The first run delivers every page anyway: no pass is asked for.
@@ -467,10 +513,10 @@ describe("the content-feed handler's last call", () => {
 
   it("asks for every page again when a Stage finds the glossary or the kept texts changed", () => {
     const before = [{ key: FEED_INPUTS_KEY, value: { mark: "an older mark" } }];
-    const staged = judgeStagedPages(call([], { final: true, settings: before }));
+    const staged = judge(call([], { final: true, settings: before }));
     expect(staged.requestFullPass).toBe(true);
     // A pass delivers every page: its last call only records the mark.
-    const passed = judgeStagedPages(
+    const passed = judge(
       call([], {
         final: true,
         runId: null,
@@ -483,10 +529,10 @@ describe("the content-feed handler's last call", () => {
     // Unchanged inputs: nothing to record, nothing to ask.
     const same = call([], { final: true });
     const settled = [{ key: FEED_INPUTS_KEY, value: { mark: mark(same) } }];
-    expect(judgeStagedPages(call([], { final: true, settings: settled }))).toEqual({});
+    expect(judge(call([], { final: true, settings: settled }))).toEqual({});
     // The texts another plugin keeps as they are count among the inputs.
-    const kept = [...settled, { key: KEPT_TEXTS_KEY, value: { de: ["marketing"] } }];
-    expect(judgeStagedPages(call([], { final: true, settings: kept })).requestFullPass).toBe(true);
+    const kept = new Map([["de", new Set(["marketing"])]]);
+    expect(judge(call([], { final: true, settings: settled }), kept).requestFullPass).toBe(true);
   });
 });
 

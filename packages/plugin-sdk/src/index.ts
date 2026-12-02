@@ -2558,10 +2558,13 @@ export type PluginInvocationOrigin =
   | "render"
   | "visitor"
   | "system"
-  /** #1843 — core calls the plugin's content-feed handler (at a Stage or
-   *  in a full pass): it may write its collections and private storage
-   *  (main), never a public table, which visitors would see before Publish
-   *  live, and it reads no core content itself. */
+  /** #1843 — core calls the plugin's content-feed handler, or reads for
+   *  it ({@link PluginInvocation.feed} says which feed): it never writes a
+   *  public table, which visitors would see before Publish live, and it
+   *  reads no core content itself. A stage-feed call (at a Stage or in its
+   *  full pass) may write its collections and private storage on main; a
+   *  draft-feed call writes private storage on the change's line and no
+   *  collection. */
   | "feed"
   /** #1646 — a batch operation in a job container; the same write rules as `feed`. */
   | "batch";
@@ -2630,6 +2633,15 @@ export interface PluginInvocation {
    * read it from the call; a plugin never chooses it.
    */
   readonly importView?: RenderImportView;
+  /**
+   * #1843 — set for origin `feed`, and only there: which content feed the
+   * call belongs to. `stage`: a Stage's build or the stage feed's full
+   * pass; its collection writes go to a Stage's index. `draft`: unstaged
+   * changes, on main or on a chat's branch; it writes no collection, because
+   * a plugin's search index is built with a Stage (CLAUDE.md §2), and an
+   * unstaged chat's text must not reach the next Stage's index.
+   */
+  readonly feed?: "stage" | "draft";
   /**
    * #1647 / #1648 — set for origin `feed` when a Stage's build delivers
    * the call: the Stage's deploy run whose output the call reads.
