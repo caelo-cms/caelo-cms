@@ -272,4 +272,12 @@ export const HISTORY_ONLY_INPUTS: readonly RowsReadInput[] = [
     ctx: "system",
     input: (r) => ({ chatSessionId: r.isolatedChatSessionId }),
   },
+  // The same step for a chat on the shared draft: the closed selection
+  // over the draft's pending headers (`pendingHeaders`, draft.ts).
+  {
+    label: "quality_audits.classify_stage {draft chat}",
+    op: "quality_audits.classify_stage",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
+  },
 ];

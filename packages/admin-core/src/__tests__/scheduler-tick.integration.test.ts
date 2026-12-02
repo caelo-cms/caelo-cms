@@ -18,6 +18,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
+import { DUE_READ_MAX_KEYS, SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
 import { registerAdminOps } from "../register.js";
 import type { ScheduledTask } from "../scheduler/task.js";
 import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
@@ -86,8 +87,11 @@ function counting(
   };
 }
 
-const tick = (tasks: ScheduledTask[], holder = "test/1", extra: { budgetMs?: number } = {}) =>
-  runSchedulerTick({ adapter, registry, tasks, holder, log: () => undefined, ...extra });
+const tick = (
+  tasks: ScheduledTask[],
+  holder = "test/1",
+  extra: { budgetMs?: number; dueLookaheadMs?: number } = {},
+) => runSchedulerTick({ adapter, registry, tasks, holder, log: () => undefined, ...extra });
 
 beforeAll(() => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
@@ -122,6 +126,233 @@ describe("runSchedulerTick (#1140)", () => {
     expect(second.ran).toEqual([]);
     expect(second.notDue).toBe(1);
     expect(hourly.runs()).toBe(1);
+  });
+
+  it("a tick with nothing due asks the due-table once, not once per task (#1853)", async () => {
+    // Thirty hourly tasks, run once so none is due on the next tick.
+    const tasks = Array.from({ length: 30 }, (_, i) =>
+      counting(`${PFX}idle-${i}`, { everySeconds: 3600 }),
+    );
+    expect((await tick(tasks)).ran).toHaveLength(30);
+
+    const statements: string[] = [];
+    const counted = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      onStatement: (statement) => statements.push(statement),
+    });
+    try {
+      const idle = await runSchedulerTick({
+        adapter: counted,
+        registry,
+        tasks,
+        holder: "test/idle",
+        log: () => undefined,
+      });
+      expect(idle.ran).toEqual([]);
+      expect(idle.notDue).toBe(30);
+    } finally {
+      await counted.close();
+    }
+    // One statement names the due-table, whatever the number of tasks.
+    expect(statements.filter((s) => s.includes("scheduled_tasks"))).toHaveLength(1);
+    expect(tasks.every((t) => t.runs() === 1)).toBe(true);
+
+    // A task the table has never seen is due at once, through the same read.
+    const fresh = counting(`${PFX}idle-fresh`, { everySeconds: 3600 });
+    const next = await tick([...tasks, fresh]);
+    expect(next.ran.map((r) => r.key)).toEqual([fresh.key]);
+    expect(next.notDue).toBe(30);
+  });
+
+  // No manifest limit bounds the number of plugin workers, and one due-read
+  // takes at most DUE_READ_MAX_KEYS keys: more tasks than that must be
+  // asked for in further reads, not fail the whole tick.
+  it("asks for more tasks than one due-read takes in batches (#1853)", async () => {
+    const tasks = Array.from({ length: 5 }, (_, i) =>
+      counting(`${PFX}batch-${i}`, { everySeconds: 3600 }),
+    );
+    const statements: string[] = [];
+    const counted = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      onStatement: (statement) => statements.push(statement),
+    });
+    try {
+      const report = await runSchedulerTick({
+        adapter: counted,
+        registry,
+        tasks,
+        holder: "test/batch",
+        log: () => undefined,
+        dueReadBatch: 2,
+      });
+      expect(report.ran.map((r) => [r.key, r.outcome])).toEqual(tasks.map((t) => [t.key, "ok"]));
+    } finally {
+      await counted.close();
+    }
+    // Three reads of two, two and one key: every task was asked for once.
+    expect(statements.filter((s) => s.includes("WITH given AS"))).toHaveLength(3);
+    expect(tasks.every((t) => t.runs() === 1)).toBe(true);
+    // The op itself refuses a longer list, so the batches are what keep
+    // the tick going.
+    const tooMany = await execute(registry, adapter, SYSTEM, "scheduled_tasks.due", {
+      taskKeys: Array.from({ length: DUE_READ_MAX_KEYS + 1 }, (_, i) => `${PFX}x-${i}`),
+      withinSeconds: 0,
+    });
+    expect(tooMany.ok).toBe(false);
+  });
+
+  // The due-read is a filter only. Deciding at the tick's start what is
+  // due put a task off to the next tick when a slow task ran ahead of it
+  // (a 5-minute task behind a minute of SMTP timeouts ran every 10).
+  it("claims a task that turns due while a slow task ahead of it runs (#1853)", async () => {
+    const slow = counting(`${PFX}slow`, { everySeconds: 0 }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      return undefined;
+    });
+    const behind = counting(`${PFX}behind`, { everySeconds: 3600 });
+    expect((await tick([slow, behind])).ran).toHaveLength(2);
+    const dueIn = (seconds: number) =>
+      asSystem(
+        (tx) => tx`
+          UPDATE scheduled_tasks SET next_due_at = now() + make_interval(secs => ${seconds})
+           WHERE task_key = ${behind.key}`,
+      );
+
+    // Due in one second, inside the read's lookahead: listed, then claimed
+    // once the slow task is done and it is due.
+    await dueIn(1);
+    const within = await tick([slow, behind]);
+    expect(within.ran.map((r) => r.key)).toEqual([slow.key, behind.key]);
+
+    // Due in two seconds with a lookahead of one: not listed at the start,
+    // but the tick reads again after the slow task and claims it then.
+    await dueIn(2);
+    const reread = await tick([slow, behind], "test/1", { dueLookaheadMs: 1000 });
+    expect(reread.ran.map((r) => r.key)).toEqual([slow.key, behind.key]);
+    expect(behind.runs()).toBe(3);
+
+    // Due in an hour: skipped, and nobody claims it.
+    await dueIn(3600);
+    const later = await tick([slow, behind]);
+    expect(later.ran.map((r) => r.key)).toEqual([slow.key]);
+    expect(later.notDue).toBe(1);
+  }, 30_000);
+
+  // 0550's CHECK refuses [:cntrl:] in a worker's name, which under a UTF-8
+  // locale is more than the ASCII controls. The due-read writes every
+  // unseen key in one statement, so one refused key failed that statement
+  // and with it every task of every tick.
+  it("a key the due-table refuses is reported and stops no other task (#1853)", async () => {
+    const good = counting(`${PFX}good`, { everySeconds: 0 });
+    // A tab: every locale's [:cntrl:] holds it.
+    const refusedKey = "plugin:t1140/drain\tsends";
+    const refused = counting(refusedKey, { everySeconds: 0 });
+    const lines: string[] = [];
+    const report = await runSchedulerTick({
+      adapter,
+      registry,
+      tasks: [refused, good],
+      holder: "test/refused",
+      log: (line) => lines.push(line),
+    });
+    expect(good.runs()).toBe(1);
+    expect(refused.runs()).toBe(0);
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [refusedKey, "failed"],
+      [good.key, "ok"],
+    ]);
+    expect(lines.join("\n")).toContain("the due-table refuses this key");
+    expect(await row(refusedKey)).toBeUndefined();
+
+    // The rule in code refuses what any locale's [:cntrl:] can hold, so
+    // such a worker is left out (and logged) before it reaches the tick:
+    // a C1 control, a line separator, a zero-width joiner.
+    for (const name of ["a\u0085b", "a\u2028b", "a\u200db", "a\tb", "a/b"]) {
+      expect(SCHEDULED_TASK_KEY.test(`plugin:t1140/${name}`)).toBe(false);
+    }
+    expect(SCHEDULED_TASK_KEY.test("plugin:t1140/drain sends ü")).toBe(true);
+    // What the database makes of them depends on its locale. Whatever it
+    // refuses, the rule in code refuses too, so a key that passes in code
+    // is one the table takes.
+    const asked = ["plugin:t1140/drain sends ü", "plugin:t1140/a\u0085b", "plugin:t1140/a\u2028b"];
+    const answer = await execute(registry, adapter, SYSTEM, "scheduled_tasks.due", {
+      taskKeys: asked,
+      withinSeconds: 0,
+    });
+    if (!answer.ok) throw new Error(JSON.stringify(answer.error));
+    const value = answer.value as { due: string[]; refused: string[] };
+    expect(value.due).toContain("plugin:t1140/drain sends ü");
+    expect([...value.due, ...value.refused].sort()).toEqual([...asked].sort());
+    for (const key of value.refused) expect(SCHEDULED_TASK_KEY.test(key)).toBe(false);
+    console.log(
+      `[scheduler-tick test] this database's [:cntrl:] refuses ${value.refused.length} of the two non-ASCII names`,
+    );
+    await asSystem((tx) => tx`DELETE FROM scheduled_tasks WHERE task_key LIKE 'plugin:t1140/%'`);
+  });
+
+  // A zero-width space is a format character (Cf): the code's rule refuses
+  // it, while the table's [:cntrl:] under a glibc locale lets it through.
+  // The due-read judges by the table's rule, so such a key was listed as
+  // due, its claim (the code's rule) was refused, and the throw ended the
+  // tick: every task after it was skipped, on every tick.
+  it("a key only the code's rule refuses is reported and stops no other task (#1853)", async () => {
+    const before = counting(`${PFX}zw-before`, { everySeconds: 0 });
+    const zeroWidthKey = "plugin:t1140/drain​sends";
+    const zeroWidth = counting(zeroWidthKey, { everySeconds: 0 });
+    const after = counting(`${PFX}zw-after`, { everySeconds: 0 });
+    const lines: string[] = [];
+    const report = await runSchedulerTick({
+      adapter,
+      registry,
+      tasks: [before, zeroWidth, after],
+      holder: "test/zero-width",
+      log: (line) => lines.push(line),
+    });
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [zeroWidthKey, "failed"],
+      [before.key, "ok"],
+      [after.key, "ok"],
+    ]);
+    expect(zeroWidth.runs()).toBe(0);
+    expect(lines.join("\n")).toContain("the due-table refuses this key");
+    // Never asked for, so never written; and its claim would be refused.
+    expect(await row(zeroWidthKey)).toBeUndefined();
+    const claim = await execute(registry, adapter, SYSTEM, "scheduled_tasks.claim", {
+      taskKey: zeroWidthKey,
+      holder: "test/zero-width",
+      leaseSeconds: 60,
+    });
+    expect(claim.ok).toBe(false);
+  });
+
+  // No single task's bookkeeping may stop the tick: a claim or a finish
+  // that fails for one task is that task's failed run.
+  it("a failed claim or finish of one task is its failed run, and the tick goes on (#1853)", async () => {
+    // The claim refuses a lease under 10 s.
+    const badLease = counting(`${PFX}bad-lease`, { everySeconds: 0 }, async () => undefined, 5);
+    // Another tick takes the lease over while this one runs: the finish
+    // is refused.
+    const stolen = counting(`${PFX}stolen`, { everySeconds: 0 }, async () => {
+      await asSystem(
+        (tx) =>
+          tx`UPDATE scheduled_tasks SET lease_holder = 'test/other' WHERE task_key = ${`${PFX}stolen`}`,
+      );
+      return "done";
+    });
+    const last = counting(`${PFX}last`, { everySeconds: 0 });
+    const report = await tick([badLease, stolen, last], "test/bookkeeping");
+    expect(report.ran.map((r) => [r.key, r.outcome])).toEqual([
+      [badLease.key, "failed"],
+      [stolen.key, "failed"],
+      [last.key, "ok"],
+    ]);
+    expect(report.ran[0]?.detail).toContain("its claim failed, so it did not run");
+    expect(badLease.runs()).toBe(0);
+    expect(report.ran[1]?.detail).toContain("ran (ok), but its outcome was not recorded");
+    expect(stolen.runs()).toBe(1);
+    expect(last.runs()).toBe(1);
   });
 
   it("an every-tick task runs on every tick", async () => {
@@ -186,8 +417,12 @@ describe("runSchedulerTick (#1140)", () => {
     expect(report.ran.map((r) => r.key)).toEqual([first.key]);
     expect(report.deferred).toEqual([later.key]);
     expect(later.runs()).toBe(0);
-    // Never claimed: the next tick runs it.
-    expect(await row(later.key)).toBeUndefined();
+    // Never claimed: the tick's due read wrote its row (#1853), but no
+    // lease and no run, and it is still due. The next tick runs it.
+    const deferred = await row(later.key);
+    expect(deferred?.lease_holder).toBeNull();
+    expect(deferred?.last_outcome).toBeNull();
+    expect(deferred?.due_in_s).toBeLessThanOrEqual(0);
     expect((await tick([later])).ran.map((r) => r.key)).toEqual([later.key]);
   });
 

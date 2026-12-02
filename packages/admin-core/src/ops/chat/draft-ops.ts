@@ -206,7 +206,7 @@ export const mergeDraftToMainOp = defineOperation({
         branchId,
         title: `shared draft: ${chats.bindings.map((b) => b.title).join(", ")}`,
         filter: headerFilter(selection.headerIds),
-        pluginCompletenessFilter: sql` AND ${pendingSnapshotSql()}`,
+        pluginCompleteness: "pending",
         graduateLayouts: false,
       },
       undefined,

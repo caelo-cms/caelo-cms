@@ -295,12 +295,17 @@ export async function loadBuildListRenderData(
     SELECT p.id::text AS id, p.title, p.short_title, p.parent_page_id::text AS parent_id,
            p.page_type_id::text AS page_type_id, p.properties, p.status,
            p.first_published_at, p.updated_at,
-           COALESCE((
-             SELECT array_agg('caelo:term/' || pt.list_id::text || '/' || pt.item_id::text
-                              ORDER BY pt.created_at, pt.list_id, pt.item_id)
-             FROM page_terms pt WHERE pt.page_id = p.id
-           ), '{}') AS terms
-    FROM pages p WHERE p.chat_branch_id IS NULL AND p.deleted_at IS NULL
+           COALESCE(t.terms, '{}') AS terms
+    FROM pages p
+    -- The terms of every page in one pass, not a subquery per page row
+    -- (#1853: that scanned page_terms once per page of the site).
+    LEFT JOIN (
+      SELECT pt.page_id,
+             array_agg('caelo:term/' || pt.list_id::text || '/' || pt.item_id::text
+                       ORDER BY pt.created_at, pt.list_id, pt.item_id) AS terms
+        FROM page_terms pt GROUP BY pt.page_id
+    ) t ON t.page_id = p.id
+    WHERE p.chat_branch_id IS NULL AND p.deleted_at IS NULL
   `)) as unknown as {
     id: string;
     title: string;
