@@ -47,6 +47,20 @@ export const ALLOWED: readonly AllowedRule[] = [
     filter: "(is_active)",
     reason: FIXED_SIZE("One row per supported AI provider, four today."),
   },
+  // #1853 — the same read of `ai_providers.get_mode`, inside the editor's
+  // composed reads (they run its handler in their own transaction).
+  {
+    table: "public.ai_providers",
+    op: "admin_shell.read",
+    filter: "(is_active)",
+    reason: FIXED_SIZE("One row per supported AI provider, four today."),
+  },
+  {
+    table: "public.ai_providers",
+    op: "editor.read_open",
+    filter: "(is_active)",
+    reason: FIXED_SIZE("One row per supported AI provider, four today."),
+  },
   {
     table: "public.deploy_targets",
     reason: FIXED_SIZE("One row per environment (dev / staging / production)."),
