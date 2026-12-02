@@ -243,6 +243,8 @@ export async function emitThemeWrite(
     opKind: SnapshotOpKind;
     description: string;
     theme: Theme;
+    /** Epic #1893 part C — the theme's mail frame, when this write set it. */
+    mailFrame?: string | null;
   },
 ): Promise<void> {
   await emitSnapshot(tx, {
@@ -255,7 +257,10 @@ export async function emitThemeWrite(
       {
         kind: "theme",
         entityId: args.theme.id,
-        state: buildSnapshotState(args.theme),
+        state:
+          args.mailFrame === undefined
+            ? buildSnapshotState(args.theme)
+            : { ...buildSnapshotState(args.theme), mailFrame: args.mailFrame },
       },
     ],
   });

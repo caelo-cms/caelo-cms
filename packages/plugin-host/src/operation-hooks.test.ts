@@ -65,7 +65,15 @@ function event(
     slug: "comments",
     definition: { bakedData },
   } as unknown as LoadedPlugin;
-  return { plugin, operation: "moderate", args: {}, result, infra, systemActorId: ACTOR };
+  return {
+    plugin,
+    operation: "moderate",
+    args: {},
+    result,
+    infra,
+    systemActorId: ACTOR,
+    invocation: { origin: "owner-panel", actorId: ACTOR },
+  };
 }
 
 const BAKED: PluginBakedData = {

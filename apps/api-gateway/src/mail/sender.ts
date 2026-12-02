@@ -24,14 +24,11 @@
 
 import {
   buildEmailTransport,
-  type DeclaredMailContext,
   type DeclaredMailPlan,
   type DeclaredMailSender,
   deliverPlannedMail,
   type EmailTransport,
   type LoadedPlugin,
-  lookupKey,
-  lookupKeyString,
   type MailEnvironment,
   type MailPlugin,
   type MailSendDeps,
@@ -39,8 +36,8 @@ import {
   mailRecipientHash,
   mailsOnInsert,
   mailsOnOperation,
-  type NamedMail,
   planDeclaredMail,
+  releasedMailContext,
   type VisitorWriteEvent,
 } from "@caelo-cms/plugin-host/gateway";
 import type { DeclaredMailSendResult, PluginMailDecl } from "@caelo-cms/plugin-sdk";
@@ -108,42 +105,6 @@ function mailPlugin(plugin: LoadedPlugin): MailPlugin {
     slug: plugin.slug,
     ...(d.tables ? { tables: d.tables } : {}),
     ...(d.mailUnsubscribe ? { mailUnsubscribe: d.mailUnsubscribe } : {}),
-  };
-}
-
-/** Team addresses and row switches, as the release published them. */
-export function publishedMailContext(published: PublishedMail): DeclaredMailContext {
-  const keyOf = (target: unknown, row: Readonly<Record<string, unknown>> | null): string | null => {
-    if (typeof target === "string") return "[]";
-    const match = (target as { match: Record<string, string> }).match;
-    if (row === null) return null;
-    const key = lookupKey(match, row);
-    return key === null ? null : lookupKeyString(key);
-  };
-  return {
-    teamAddresses: async (mail: NamedMail, row) => {
-      const to = mail.decl.to;
-      if (!("team" in to)) return [];
-      const key = keyOf(to.team, row);
-      if (key === null) return [];
-      return (
-        (
-          published.team.find((t) => t.kind === "team" && t.mail === mail.name && t.key === key) as
-            | { addresses: string[] }
-            | undefined
-        )?.addresses ?? []
-      );
-    },
-    rowSwitch: async (mail: NamedMail, row) => {
-      const rv = mail.decl.rowValues;
-      if (rv === undefined || typeof rv === "boolean") return rv === true;
-      const key = keyOf(rv.switch, row);
-      if (key === null) return false;
-      const found = published.team.find(
-        (t) => t.kind === "switch" && t.mail === mail.name && t.key === key,
-      ) as { on: boolean } | undefined;
-      return found?.on === true;
-    },
   };
 }
 
@@ -230,7 +191,7 @@ export function createGatewayMailSender(deps: GatewayMailSenderDeps): {
       const plan = await planDeclaredMail(
         { name: args.mail, decl },
         { row: args.row ?? null, args: null, to: args.to ?? null, token: args.token ?? null },
-        publishedMailContext(published),
+        releasedMailContext(published.team),
       );
       return deliver(plugin, published, [
         { plan, row: args.row ?? null, ...(args.values ? { slots: args.values } : {}) },
@@ -249,7 +210,7 @@ export function createGatewayMailSender(deps: GatewayMailSenderDeps): {
     ].filter((m, i, all) => all.findIndex((o) => o.name === m.name) === i);
     if (named.length === 0) return;
     const published = await readPublishedMail(deps.adapter, plugin.pluginId);
-    const ctx = publishedMailContext(published);
+    const ctx = releasedMailContext(published.team);
     const args =
       event.args !== null && typeof event.args === "object" && !Array.isArray(event.args)
         ? (event.args as Record<string, unknown>)

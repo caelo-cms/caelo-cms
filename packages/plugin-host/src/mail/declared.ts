@@ -21,7 +21,7 @@ import {
   type PluginMailDecl,
   type PluginMails,
 } from "@caelo-cms/plugin-sdk";
-import { mailLookupKeyString } from "@caelo-cms/shared/mail-release";
+import { mailLookupKeyString, type PublishedMailTeamRow } from "@caelo-cms/shared/mail-release";
 import { deliverableAddress } from "./recipients.js";
 
 /** A declared mail with its name. */
@@ -198,5 +198,39 @@ export async function planDeclaredMail(
     showRow,
     replyTo: replyToAddress(mail.decl, input.row),
     token: mailLinkOperation(mail.decl) === null ? null : input.token,
+  };
+}
+
+/**
+ * The plan context of a release's team rows (shared mail-release.ts): the
+ * addresses of a team mail and the switch of a row-values mail, looked up
+ * by the row's lookup key (`"[]"` for a configuration leaf). The gateway
+ * reads the rows from its public database, the admin from the live
+ * release; both plan the same way.
+ */
+export function releasedMailContext(team: readonly PublishedMailTeamRow[]): DeclaredMailContext {
+  const keyOf = (target: unknown, row: Readonly<Record<string, unknown>> | null): string | null => {
+    if (typeof target === "string") return "[]";
+    if (row === null || target === null || typeof target !== "object") return null;
+    const key = lookupKey((target as { match: Record<string, string> }).match, row);
+    return key === null ? null : lookupKeyString(key);
+  };
+  return {
+    teamAddresses: async (mail, row) => {
+      const to = mail.decl.to;
+      if (!("team" in to)) return [];
+      const key = keyOf(to.team, row);
+      if (key === null) return [];
+      const found = team.find((t) => t.kind === "team" && t.mail === mail.name && t.key === key);
+      return found?.kind === "team" ? found.addresses : [];
+    },
+    rowSwitch: async (mail, row) => {
+      const rv = mail.decl.rowValues;
+      if (rv === undefined || typeof rv === "boolean") return rv === true;
+      const key = keyOf(rv.switch, row);
+      if (key === null) return false;
+      const found = team.find((t) => t.kind === "switch" && t.mail === mail.name && t.key === key);
+      return found?.kind === "switch" && found.on;
+    },
   };
 }

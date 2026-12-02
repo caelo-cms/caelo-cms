@@ -1006,6 +1006,7 @@ async function runPluginOperationNow(
       result: value,
       infra: cachedInfra,
       systemActorId: hostSystemActorId(),
+      invocation: opts.invocation,
     });
     return { ok: true, value };
   } catch (e) {

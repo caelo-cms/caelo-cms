@@ -118,6 +118,12 @@ export {
   describeUnpublishedLinks,
   type UnpublishedLinkTarget,
 } from "./deploy/unpublished-links.js";
+// Epic #1893 part C — the declared mails the admin sends itself.
+export {
+  ADMIN_MAIL_SEND_BOUND_MS,
+  type AdminMailSenderDeps,
+  createAdminMailSender,
+} from "./email/declared-send.js";
 export {
   type DeliverResetEmailArgs,
   deliverPasswordResetEmail,

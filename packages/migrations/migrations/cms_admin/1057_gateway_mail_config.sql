@@ -34,7 +34,7 @@ SET LOCAL caelo.actor_kind = 'system';
 CREATE TABLE IF NOT EXISTS gateway_mail_config (
   environment           text PRIMARY KEY CHECK (environment IN ('live', 'staging')),
   from_address          text NULL CHECK (from_address ~ '^[^@\s<>"]{1,64}@[^@\s<>"]{1,253}$'),
-  from_name             text NULL CHECK (char_length(from_name) BETWEEN 1 AND 100
+  from_name             text NULL CHECK (char_length(from_name) BETWEEN 1 AND 120
                                          AND from_name !~ '[\r\n<>"]'),
   smtp_host             text NULL CHECK (char_length(smtp_host) <= 253),
   smtp_port             integer NULL CHECK (smtp_port BETWEEN 1 AND 65535),

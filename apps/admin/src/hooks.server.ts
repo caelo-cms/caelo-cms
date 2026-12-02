@@ -33,6 +33,7 @@ import {
   configureMcpBridge,
   configurePluginUninstallFinalizer,
   configureProviderResolver,
+  createAdminMailSender,
   createGatewayRefresher,
   createPublicProjectionPublisher,
   type EmailConfigRow,
@@ -64,6 +65,7 @@ import {
   hostInstanceId,
   type AIProvider as PluginHostAIProvider,
   pluginHostRequestStart,
+  registerOperationHook,
 } from "@caelo-cms/plugin-host";
 import { execute, withBranchVisibilityScope } from "@caelo-cms/query-api";
 import { type ExecutionContext, servableRedirectTargetIssue } from "@caelo-cms/shared";
@@ -205,6 +207,10 @@ async function bootPluginHost(): Promise<void> {
       dropPluginPublicSchemas({ adapter, stagingAdapter }, schemaName),
     dropAdminSchema: (schemaName) => adapter.dropPluginAdminSchema({ schemaName }),
   });
+  // Epic #1893 part C — the declared mails the admin sends itself (a
+  // plugin's ctx.email.send({ mail }), the mails of an admin operation).
+  const declaredMail = createAdminMailSender({ registry, adapter });
+  registerOperationHook("mail", declaredMail.hook);
   const pluginsStarted = performance.now();
   const report = await bootstrapPluginHost({
     infra: {
@@ -235,6 +241,7 @@ async function bootPluginHost(): Promise<void> {
         };
       },
       lockPluginRow,
+      mailSender: declaredMail.sender,
     },
     pluginsRoot,
     systemActorId: SYSTEM_CTX.actorId,

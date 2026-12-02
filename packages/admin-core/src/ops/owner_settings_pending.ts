@@ -37,6 +37,7 @@ import { lookupPricing } from "../ai/pricing-cache.js";
 import { recordAudit } from "../audit.js";
 import { requiresApproverPermission } from "./_approver-permission.js";
 import { gatewaySettingsInput, getGatewaySettingsOp, setGatewaySettingsOp } from "./gateway.js";
+import { applyGatewayMailProposal } from "./mail/gateway.js";
 import { applyMailCapsProposal } from "./mail_caps.js";
 import {
   errorMessage,
@@ -444,6 +445,9 @@ const executeOwnerSettingsProposalOpDefinition = defineOperation({
       nextStep = SECURITY_HEADERS_NEXT_STEP;
     } else if (row.kind === "set_mail_caps") {
       const problem = await applyMailCapsProposal(ctx, tx, row.payload);
+      if (problem) return handlerError(op, problem);
+    } else if (row.kind === "set_gateway_mail") {
+      const problem = await applyGatewayMailProposal(ctx, tx, row.payload);
       if (problem) return handlerError(op, problem);
     } else if (row.kind === "set_visitor_ai") {
       const problem = await applyVisitorAiProposal(ctx, tx, row.payload);

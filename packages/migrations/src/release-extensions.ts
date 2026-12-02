@@ -412,3 +412,31 @@ export async function readGatewayMailSettings(
   };
   return { live: of("live"), staging: of("staging") };
 }
+
+/**
+ * The mail design the live site was last released with, for the mails the
+ * admin sends itself (operation mails, campaigns): the frame, site name and
+ * logo, and one plugin's template overrides and team rows. Read from the
+ * frozen state the live pointer names in cms_admin, never back from the
+ * public database. Null `mail` before the first release carried it.
+ */
+export async function readLiveMailDesign(
+  tx: ReleaseExtensionTx,
+  pluginId: string,
+): Promise<{ mail: MailRelease | null; rows: Row[] }> {
+  const found = await rows(
+    tx,
+    sql`SELECT r.state->'mail' AS mail,
+               COALESCE((SELECT jsonb_agg(jsonb_build_object('table_name', x->>'table_name', 'row', x->'row'))
+                         FROM jsonb_array_elements(r.state->'pluginRows') x
+                         WHERE x->>'plugin_id' = ${pluginId}
+                           AND x->>'table_name' IN (${MAIL_TEMPLATES_TABLE}, ${MAIL_TEAM_TABLE})),
+                        '[]'::jsonb) AS rows
+        FROM projection_release_pointers p
+        JOIN projection_releases r ON r.run_id = p.run_id
+        WHERE p.environment = 'live'`,
+  );
+  const r = found[0] as { mail: unknown; rows: Row[] } | undefined;
+  if (!r) return { mail: null, rows: [] };
+  return { mail: isMailRelease(r.mail) ? r.mail : null, rows: r.rows };
+}

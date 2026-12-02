@@ -17,6 +17,7 @@ export {
   type NamedMail,
   planDeclaredMail,
   type ResolvedRecipient,
+  releasedMailContext,
   replyToAddress,
   rowFieldValue,
   visitorAddress,

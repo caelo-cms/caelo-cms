@@ -19,6 +19,7 @@
  * the hook threw, and the caller still gets the operation's success.
  */
 
+import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { recordPluginError } from "./runtime-health.js";
 
@@ -35,6 +36,8 @@ export interface OperationSuccessEvent {
   readonly infra: PluginHostInfra;
   /** The actor the host acts as for its own writes. */
   readonly systemActorId: string;
+  /** Who called, and from where (a chat's work waits on its branch: mails skip it). */
+  readonly invocation: PluginInvocation;
 }
 
 /**
