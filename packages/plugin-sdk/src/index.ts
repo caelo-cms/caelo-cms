@@ -2927,7 +2927,9 @@ export interface PluginContext {
 /** #1729 — what a plugin may ask about its own change consumer (`ctx.changes`). */
 export interface PluginChanges {
   /**
-   * Whether the consumer's cursor is continuous: it exists, no rebuild is
+   * Whether the consumer's cursor is continuous — its declared change
+   * consumer's, or else its draft feed's (#1843, a draft subscription's full
+   * pass is that consumer's rebuild): it exists, no rebuild is
    * pending, and the journal's retention has not passed it. Only then has
    * every change since the plugin's derived state was last correct been
    * (or is about to be) delivered, so only then may a plugin adopt the

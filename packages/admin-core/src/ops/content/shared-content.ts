@@ -201,11 +201,18 @@ export const listSharedContentOp = defineOperation({
        * `listInstances` then comes back empty.
        */
       onPageIds: z.array(z.string().uuid()).min(1).max(1000).optional(),
+      /**
+       * #1843 — only `layoutPlacements`: the site's layout chrome, a few
+       * rows whatever the number of pages (a content-feed run input).
+       */
+      layoutOnly: z.literal(true).optional(),
     })
     .strict()
-    .refine((i) => [i.listInstanceIds, i.listPageIds, i.onPageIds].filter(Boolean).length <= 1, {
-      message: "pass at most one of listInstanceIds, listPageIds and onPageIds",
-    }),
+    .refine(
+      (i) =>
+        [i.listInstanceIds, i.listPageIds, i.onPageIds, i.layoutOnly].filter(Boolean).length <= 1,
+      { message: "pass at most one of listInstanceIds, listPageIds, onPageIds and layoutOnly" },
+    ),
   output: z.object({
     layoutPlacements: z.array(
       z.object({
@@ -247,6 +254,13 @@ export const listSharedContentOp = defineOperation({
   handler: async (ctx, input, tx) => {
     const branchId = ctx.chatBranchId ?? null;
     const visible = (alias: string) => visibleTo(branchId, alias);
+    if (input.layoutOnly) {
+      return ok({
+        layoutPlacements: await loadLayoutPlacements(tx, branchId),
+        sharedInstances: [],
+        listInstances: [],
+      });
+    }
     if (input.listInstanceIds || input.listPageIds) {
       return ok({
         layoutPlacements: [],

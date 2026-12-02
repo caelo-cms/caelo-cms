@@ -16,8 +16,10 @@
 import {
   BULK_KEYS_MAX,
   type ConfigEntityKind,
+  type ContentFeedLayoutChrome,
   type ContentFeedList,
   type ContentFeedListEntry,
+  type ContentFeedPluginTexts,
   type ContentFeedRoleList,
   type ContentFeedRow,
   type ContentFeedRunInputs,
@@ -25,9 +27,11 @@ import {
   FEED_RUN_INPUT_BYTES,
   type PageOutputFacts,
   type PluginConfigReader,
+  runInputFor,
   runInputTables,
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostAdminQueryFor } from "../capabilities.js";
 import { hostInfra, type LoadedPlugin } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
@@ -335,11 +339,12 @@ export async function readRunInputs(
   };
   // The site's list types and page types, as the plugin's own read gives
   // them: once per run, where a handler's own read is refused.
+  const feed = sub.subscription.feed;
   for (const [input, op, key] of [
     ["listTypes", "list_types.list", "listTypes"],
     ["pageTypes", "page_types.list", "pageTypes"],
   ] as const) {
-    if (!declared[input]) continue;
+    if (!runInputFor(declared[input], feed)) continue;
     if (!mayRead(op))
       throw new Error(
         `plugin "${sub.plugin.slug}" names ${input} as a run input, but holds no cms_admin grant for ${op} — declare ${op} among its cms_admin operations and ship a version for the Owner to approve`,
@@ -352,6 +357,7 @@ export async function readRunInputs(
       );
     types[input] = (r.value as Record<string, Readonly<Record<string, unknown>>[]>)[key] ?? [];
   }
+  const site = await readSiteRunInputs(sub, declared, asPlugin, mayRead);
   if ((declared.listRoles ?? []).length > 0) {
     // As the plugin, like its own ctx.cms read: links come as page references.
     if (!mayRead("lists.list"))
@@ -433,10 +439,12 @@ export async function readRunInputs(
       throw new Error(
         `plugin "${sub.plugin.slug}" reads its own tables as run inputs, but its private storage grant (cms_admin_schema) is missing`,
       );
-    for (const { table } of runInputTables(sub.plugin.definition.contentFeed))
-      ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
+    // A table declared for one feed's calls is no input of the other's.
+    for (const { table, feed } of runInputTables(sub.plugin.definition.contentFeed))
+      if (feed === null || feed === sub.subscription.feed)
+        ownTables[table] = await query.readAll<string, ContentFeedRow>(table);
   }
-  const run: ContentFeedRunInputs = { lists, listsByRole, ownTables, ...types };
+  const run: ContentFeedRunInputs = { lists, listsByRole, ownTables, ...types, ...site };
   // A table with its own allowance is measured against it; everything
   // else shares the run's limit.
   const allowed = runInputTables(sub.plugin.definition.contentFeed).filter(
@@ -463,6 +471,101 @@ export async function readRunInputs(
       `plugin "${sub.plugin.slug}": its run inputs take ${own + shared} bytes, and at most ${RUN_INPUT_WIRE_BYTES} travel with a call across the sandbox — read the large table in the handler instead (ctx.adminQuery.readAll, which pages on the wire)`,
     );
   return run;
+}
+
+/** A core read of a run input, as the plugin. */
+async function readAsPlugin<T>(
+  sub: PageSubscriber,
+  input: string,
+  op: string,
+  args: unknown,
+  asPlugin: () => ExecutionContext,
+  mayRead: (op: string) => boolean,
+): Promise<T> {
+  if (!mayRead(op))
+    throw new Error(
+      `plugin "${sub.plugin.slug}" names ${input} as a run input, but holds no cms_admin grant for ${op} — declare ${op} among its cms_admin operations and ship a version for the Owner to approve`,
+    );
+  const infra = hostInfra();
+  const r = await execute(infra.registry, infra.adapter, asPlugin(), op, args);
+  if (!r.ok)
+    throw new Error(
+      `plugin "${sub.plugin.slug}": its run input ${input} could not be read (${"message" in r.error ? String(r.error.message) : r.error.kind})`,
+    );
+  return r.value as T;
+}
+
+/**
+ * The site-level run inputs (wave 4c): the layouts' placements, the texts
+ * other plugins offer for translation, and the newest production build.
+ * Each is one or two reads per run, whatever the number of pages.
+ */
+async function readSiteRunInputs(
+  sub: PageSubscriber,
+  declared: NonNullable<NonNullable<LoadedPlugin["definition"]["contentFeed"]>["runInputs"]>,
+  asPlugin: () => ExecutionContext,
+  mayRead: (op: string) => boolean,
+): Promise<Pick<ContentFeedRunInputs, "layoutPlacements" | "pluginTexts" | "liveBuild">> {
+  const out: {
+    layoutPlacements?: ContentFeedLayoutChrome[];
+    pluginTexts?: ContentFeedPluginTexts;
+    liveBuild?: { startedAt: string } | null;
+  } = {};
+  const feed = sub.subscription.feed;
+  if (runInputFor(declared.layoutPlacements, feed)) {
+    const r = await readAsPlugin<{ layoutPlacements: ContentFeedLayoutChrome[] }>(
+      sub,
+      "layoutPlacements",
+      "pages.list_shared_content",
+      { layoutOnly: true },
+      asPlugin,
+      mayRead,
+    );
+    out.layoutPlacements = r.layoutPlacements;
+  }
+  if (runInputFor(declared.pluginTexts, feed)) {
+    // Texts are offered for the site, asked by one of its pages (a marked
+    // field has the same entries on every page).
+    const pages = await readAsPlugin<{ pages: { id: string }[] }>(
+      sub,
+      "pluginTexts",
+      "pages.list",
+      { limit: 1 },
+      asPlugin,
+      mayRead,
+    );
+    const pageId = pages.pages[0]?.id;
+    out.pluginTexts =
+      pageId === undefined
+        ? { sources: [], failed: [] }
+        : await readAsPlugin<ContentFeedPluginTexts>(
+            sub,
+            "pluginTexts",
+            "lists.plugin_source_texts",
+            { pluginSlug: sub.plugin.slug, pageId },
+            asPlugin,
+            mayRead,
+          );
+  }
+  if (runInputFor(declared.liveBuild, feed)) {
+    // Site builds only: a plugin-data build (#1155) republishes the live
+    // build with fresher plugin data, so it never makes a removal live.
+    const r = await readAsPlugin<{ runs: { env: string; status: string; startedAt: string }[] }>(
+      sub,
+      "liveBuild",
+      "deploy.list_runs",
+      { limit: 50, buildKind: "site" },
+      asPlugin,
+      mayRead,
+    );
+    const newest = r.runs
+      .filter((x) => x.env === "production" && x.status === "succeeded")
+      .map((x) => x.startedAt)
+      .sort()
+      .at(-1);
+    out.liveBuild = newest === undefined ? null : { startedAt: newest };
+  }
+  return out;
 }
 
 /** What a sandboxed call's run inputs may take: half of a feed call, the rest is its pages. */

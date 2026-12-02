@@ -185,13 +185,17 @@ export async function makePluginContext(
       : {};
   // #1729 — the plugin's own change consumer: its cursor state needs only
   // the change_journal grant, never cms_admin, and no visitor call asks it.
+  // #1843 — a draft-feed subscription follows the journal too.
   const changeJournalGranted =
     plugin.provenance === "runtime-authored"
       ? (plugin.externalApproval?.capabilities.includes("change_journal") ?? false)
       : requested.has("change_journal");
+  const followsJournal =
+    plugin.definition.changeConsumer !== undefined ||
+    (plugin.definition.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft");
   const changesHandle =
     changeJournalGranted &&
-    plugin.definition.changeConsumer &&
+    followsJournal &&
     !isPublicSideHost(infra) &&
     invocation.origin !== "visitor"
       ? { changes: makePluginChanges(plugin, infra) }

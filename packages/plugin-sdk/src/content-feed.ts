@@ -61,19 +61,55 @@ export type DraftFeedLines = (typeof DRAFT_FEED_LINES)[number];
  * `content` (pages): the page's placements with their content, module
  * fields and nested content, and its own SEO texts, as stored (links are
  * `caelo:page/<id>` references). `shownOn` (sharedContent): the pages the
- * instance renders on, directly or through a parent. `layoutPlacements`
- * (modules): where the module sits in the site's layouts. Caelo reads each
- * once for all items of a batch.
+ * instance renders on, directly or through a parent. `module`
+ * (sharedContent): the instance's module, with its field declarations.
+ * `layoutPlacements` (modules): where the module sits in the site's
+ * layouts. Caelo reads each once for all items of a batch.
+ *
+ * An item comes again when what it carries changes (see
+ * {@link DraftItemReason}): a page with `content` when a content instance
+ * it shows changes, an instance with `module` when its module's fields
+ * change, an instance with `shownOn` when a page it is on changes its
+ * placements or the plugin's own rows keyed to it.
  */
-export const DRAFT_FEED_DETAILS = ["content", "shownOn", "layoutPlacements"] as const;
+export const DRAFT_FEED_DETAILS = ["content", "shownOn", "module", "layoutPlacements"] as const;
 export type DraftFeedDetail = (typeof DRAFT_FEED_DETAILS)[number];
 
-/** The draft detail each kind of item may carry. */
-export const DRAFT_DETAIL_OF: Readonly<Partial<Record<ContentFeedItems, DraftFeedDetail>>> = {
-  pages: "content",
-  sharedContent: "shownOn",
-  modules: "layoutPlacements",
+/** The draft details each kind of item may carry. */
+export const DRAFT_DETAIL_OF: Readonly<
+  Partial<Record<ContentFeedItems, readonly DraftFeedDetail[]>>
+> = {
+  pages: ["content"],
+  sharedContent: ["shownOn", "module"],
+  modules: ["layoutPlacements"],
 };
+
+/**
+ * Why a draft item is in a call.
+ * - `changed`: the item itself changed.
+ * - `shows` (pages with `content`): a content instance the page shows changed.
+ * - `module` (sharedContent with `module`): its module's fields, name or
+ *   slug changed, or the module was removed or restored.
+ * - `placed` (sharedContent with `shownOn`): a page it is on changed its
+ *   placements, or the plugin's own rows keyed to that page changed (the
+ *   key column of a pages subscription's `ownRows`).
+ * - `group` (pages with an `ownRows` `group`): it came with a page of its
+ *   group; it did not change itself.
+ * - `pass`: a full pass walks it.
+ * - `needed`: a previous answer named it in `needs`.
+ *
+ * An item that came for several reasons carries the first of this order.
+ */
+export const DRAFT_ITEM_REASONS = [
+  "changed",
+  "shows",
+  "module",
+  "placed",
+  "group",
+  "pass",
+  "needed",
+] as const;
+export type DraftItemReason = (typeof DRAFT_ITEM_REASONS)[number];
 
 /** Items one draft-feed call carries at most (per kind together). */
 export const FEED_DRAFT_CALL_ITEMS = 500;
@@ -110,6 +146,21 @@ export const FEED_FINDINGS_PER_PAGE = 50;
 export const FEED_FINDINGS_PER_ANSWER = 10_000;
 
 const ident = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
+
+/**
+ * A site-level run input: `true` for the calls of both feeds, or the one
+ * feed whose calls carry it (a read the other feed's handler never uses is
+ * not made for it).
+ */
+const runInputFlag = z.union([z.literal(true), z.enum(CONTENT_FEEDS)]);
+
+/** Whether a run input declared as `flag` is read for a call of `feed`. */
+export function runInputFor(
+  flag: true | ContentFeedName | undefined,
+  feed: ContentFeedName,
+): boolean {
+  return flag === true || flag === feed;
+}
 
 const subscription = z
   .object({
@@ -212,10 +263,14 @@ export const contentFeedManifest = z
           .array(z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/))
           .max(4)
           .optional(),
-        /** Every list type of the site, as `list_types.list` gives them. Needs the cms_admin grant for it. */
-        listTypes: z.literal(true).optional(),
-        /** Every page type of the site, as `page_types.list` gives them. Needs the cms_admin grant for it. */
-        pageTypes: z.literal(true).optional(),
+        /**
+         * Every list type of the site, as `list_types.list` gives them. Needs
+         * the cms_admin grant for it. A change of a list type starts the
+         * draft feed's full pass of a plugin whose draft calls carry them.
+         */
+        listTypes: runInputFlag.optional(),
+        /** Every page type of the site, as `page_types.list` gives them (as `listTypes`). */
+        pageTypes: runInputFlag.optional(),
         /**
          * `adminSchema` tables read whole, once per run. A table named by
          * itself shares {@link FEED_RUN_INPUT_BYTES} with the run's other
@@ -226,7 +281,9 @@ export const contentFeedManifest = z
          * runtime-installed plugin's call crosses the sandbox's line, so its
          * allowances together stay under what one call carries; a larger
          * table it reads in its handler (`ctx.adminQuery.readAll`, which
-         * pages on the wire).
+         * pages on the wire). `feed` reads a table for the calls of one
+         * feed only (a glossary the Stage audit judges pages by is no input
+         * of a draft change).
          */
         ownTables: z
           .array(
@@ -235,13 +292,34 @@ export const contentFeedManifest = z
               z
                 .object({
                   table: ident,
-                  maxBytes: z.number().int().min(1024).max(FEED_RUN_TABLE_BYTES_MAX),
+                  maxBytes: z.number().int().min(1024).max(FEED_RUN_TABLE_BYTES_MAX).optional(),
+                  feed: z.enum(CONTENT_FEEDS).optional(),
                 })
                 .strict(),
             ]),
           )
           .max(8)
           .optional(),
+        /**
+         * Every placement of the site's layouts, with its module's field
+         * declarations and the values it renders (the module's defaults):
+         * site chrome, a few rows whatever the number of pages. Needs the
+         * cms_admin grant for `pages.list_shared_content`.
+         */
+        layoutPlacements: runInputFlag.optional(),
+        /**
+         * The texts other plugins offer this plugin to translate (a field
+         * marked with this plugin's attribute, #1323), as
+         * `lists.plugin_source_texts` gives them. Needs the cms_admin grant
+         * for it and for `pages.list`.
+         */
+        pluginTexts: runInputFlag.optional(),
+        /**
+         * When the newest production build that succeeded started (its
+         * `deploy.list_runs` row): what has reached the live site. Needs the
+         * cms_admin grant for `deploy.list_runs`.
+         */
+        liveBuild: runInputFlag.optional(),
       })
       .strict()
       .optional(),
@@ -315,10 +393,11 @@ export const contentFeedManifest = z
             "a subscription to own rows carries the written rows themselves: drop ownRows and details",
         });
       for (const detail of s.details ?? []) {
+        const carried = DRAFT_DETAIL_OF[s.items] ?? [];
         const allowed =
           s.feed === "stage"
             ? (PAGE_FEED_DETAILS as readonly string[]).includes(detail)
-            : DRAFT_DETAIL_OF[s.items] === detail;
+            : (carried as readonly string[]).includes(detail);
         if (!allowed)
           ctx.addIssue({
             code: "custom",
@@ -326,7 +405,7 @@ export const contentFeedManifest = z
             message:
               s.feed === "stage"
                 ? `"${detail}" is a detail of draft items — a staged page carries ${PAGE_FEED_DETAILS.join(", ")}`
-                : `draft ${s.items} do not carry "${detail}"${DRAFT_DETAIL_OF[s.items] ? ` — they carry "${DRAFT_DETAIL_OF[s.items]}"` : ""}`,
+                : `draft ${s.items} do not carry "${detail}"${carried.length > 0 ? ` — they carry ${carried.map((d) => `"${d}"`).join(", ")}` : ""}`,
           });
       }
       if (grouped.length > 1)
@@ -354,12 +433,19 @@ export const contentFeedManifest = z
 
 export type ContentFeedManifest = z.infer<typeof contentFeedManifest>;
 
-/** A run-input table's name and its own byte allowance (null: it shares the run's limit). */
-export function runInputTables(
-  feed: Pick<ContentFeedManifest, "runInputs"> | undefined,
-): { readonly table: string; readonly maxBytes: number | null }[] {
+/**
+ * A run-input table's name, its own byte allowance (null: it shares the
+ * run's limit) and the feed whose calls carry it (null: both).
+ */
+export function runInputTables(feed: Pick<ContentFeedManifest, "runInputs"> | undefined): {
+  readonly table: string;
+  readonly maxBytes: number | null;
+  readonly feed: ContentFeedName | null;
+}[] {
   return (feed?.runInputs?.ownTables ?? []).map((t) =>
-    typeof t === "string" ? { table: t, maxBytes: null } : { table: t.table, maxBytes: t.maxBytes },
+    typeof t === "string"
+      ? { table: t, maxBytes: null, feed: null }
+      : { table: t.table, maxBytes: t.maxBytes ?? null, feed: t.feed ?? null },
   );
 }
 export type ContentFeedSubscription = ContentFeedManifest["subscriptions"][number];
@@ -429,6 +515,40 @@ export interface ContentFeedRunInputs {
   readonly listTypes?: readonly Readonly<Record<string, unknown>>[];
   /** With `runInputs.pageTypes`: every page type, as `page_types.list` gives them. */
   readonly pageTypes?: readonly Readonly<Record<string, unknown>>[];
+  /** With `runInputs.layoutPlacements`: every placement of the site's layouts. */
+  readonly layoutPlacements?: readonly ContentFeedLayoutChrome[];
+  /** With `runInputs.pluginTexts`: the texts other plugins offer this plugin to translate. */
+  readonly pluginTexts?: ContentFeedPluginTexts;
+  /** With `runInputs.liveBuild`: the newest production build that succeeded; null before the first. */
+  readonly liveBuild?: { readonly startedAt: string } | null;
+}
+
+/** One placement of a site layout, as a run input carries it (`runInputs.layoutPlacements`). */
+export interface ContentFeedLayoutChrome extends ContentFeedLayoutPlacement {
+  readonly moduleId: string;
+  readonly moduleSlug: string;
+  readonly moduleName: string;
+  readonly fields: readonly ContentFeedPlacementField[];
+  /** The values it renders: its module's field defaults. */
+  readonly values: Readonly<Record<string, unknown>>;
+}
+
+/** The texts other plugins offer for translation (`runInputs.pluginTexts`). */
+export interface ContentFeedPluginTexts {
+  readonly sources: readonly {
+    readonly name: string;
+    readonly label: string;
+    readonly fields: readonly Readonly<Record<string, unknown>>[];
+    readonly entries: readonly {
+      readonly id: string;
+      readonly values: Readonly<Record<string, unknown>>;
+    }[];
+  }[];
+  /**
+   * Plugins whose texts could not be read: theirs are missing from
+   * `sources`, which does not say they are gone.
+   */
+  readonly failed: readonly string[];
 }
 
 /**
@@ -565,6 +685,17 @@ export interface ContentFeedSharedContent {
   readonly values: unknown;
   /** With `details: ["shownOn"]`: the pages it renders on, directly or through a parent. */
   readonly shownOn?: readonly string[];
+  /** With `details: ["module"]`: its module; null when the module is gone. */
+  readonly module?: ContentFeedInstanceModule | null;
+}
+
+/** The module of a content instance (`details: ["module"]`). */
+export interface ContentFeedInstanceModule {
+  readonly id: string;
+  readonly slug: string;
+  readonly displayName: string;
+  /** Its field declarations, with their defaults. */
+  readonly fields: readonly ContentFeedPlacementField[];
 }
 
 /** A list as the draft shows it (`items: "lists"`). */
@@ -599,6 +730,8 @@ export interface ContentFeedOwnRowChange {
 /** One draft item of a call. */
 export interface ContentFeedDraftItem<T> {
   readonly id: string;
+  /** Why it is in the call ({@link DraftItemReason}). */
+  readonly reason: DraftItemReason;
   /** The item as its branch shows it now; null when it is gone there (deleted). */
   readonly content: T | null;
   /**
@@ -629,8 +762,10 @@ export interface ContentFeedDraftItems {
  *
  * The answer's `rows` land on `branchId`, where the change is (a chat's
  * branch publishes them with it). A draft answer carries no findings (the
- * Stage audit reads the stage feed's), no collection entries (an index is
- * a Stage's) and no pass request (`ctx.feed.requestFullPass()` asks).
+ * Stage audit reads the stage feed's) and no collection entries (an index
+ * is a Stage's). `requestFullPass` on a batch's call asks for every draft
+ * item again (a change whose reach the plugin cannot name item by item);
+ * a full pass ignores it.
  */
 export interface ContentFeedDraftArgs extends ContentFeedDraftItems {
   readonly feed: "draft";
@@ -680,8 +815,9 @@ const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
  *   background, because what the plugin judges every page by changed in a
  *   way core cannot see (a run input such as the vocabularies, or
  *   something the plugin saw on one of the call's pages). Caelo asks once,
- *   at the Stage's end, and the Stage's audit waits for the pass. Ignored
- *   in a full pass, which delivers every page anyway.
+ *   at the Stage's end, and the Stage's audit waits for the pass. On a
+ *   draft batch's call: every draft item again, after the batch. Ignored
+ *   in a full pass, which delivers every item anyway.
  */
 export const contentFeedAnswer = z
   .object({

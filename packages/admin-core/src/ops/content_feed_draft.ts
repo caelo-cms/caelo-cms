@@ -15,6 +15,10 @@
  *   content_feed.draft_layout_placements
  *                              where the modules of a batch sit in the
  *                              site's layouts (a detail of module items)
+ *   content_feed.draft_instances_of
+ *                              the content instances of modules whose
+ *                              carried columns changed (instances with the
+ *                              `module` detail come again)
  *   content_feed.draft_states  the subscribers' state rows
  *   content_feed.draft_step    a pass begins, progresses, fails or ends
  *
@@ -25,6 +29,7 @@ import { defineOperation, uuidArray } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { findContentInstancesOfModules } from "./content/content-instance-refs.js";
 import { loadLayoutPlacements } from "./content/shared-content.js";
 import { hash, uuid } from "./content_feed_shared.js";
 
@@ -77,6 +82,36 @@ export const contentFeedDraftLayoutPlacementsOp = defineOperation({
           blockName: p.blockName,
           index: p.index,
         })),
+    });
+  },
+});
+
+/**
+ * The content instances of the given modules as the caller's branch shows
+ * them: a module whose fields, name or slug changed brings its instances
+ * to a subscription that carries the module with each instance
+ * (`details: ["module"]`). One read for every module of a batch; a module
+ * is used by as many instances as editors placed, which is the work the
+ * change asks for.
+ */
+export const contentFeedDraftInstancesOfOp = defineOperation({
+  name: "content_feed.draft_instances_of",
+  readScope: "request",
+  // Why system-only: see draft_ids.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ moduleIds: z.array(uuid).min(1).max(1000) }).strict(),
+  output: z.object({
+    instances: z.array(z.object({ moduleId: z.string(), id: z.string() })),
+  }),
+  handler: async (ctx, input, tx) => {
+    const refs = await findContentInstancesOfModules(
+      tx,
+      ctx.chatBranchId ?? null,
+      input.moduleIds.map((id) => id.toLowerCase()),
+    );
+    return ok({
+      instances: refs.map((r) => ({ moduleId: r.moduleId, id: r.contentInstanceId })),
     });
   },
 });
@@ -220,6 +255,13 @@ export const contentFeedDraftStepOp = defineOperation({
       })
       .strict(),
     z.object({ kind: z.literal("finish"), pluginId: uuid, digest: hash }).strict(),
+    /**
+     * A change whose reach the plugin cannot name item by item (its answer
+     * asked, or a run input it names changed): every draft item again, at
+     * the next drain. Nothing to do for a plugin without a state yet: its
+     * first pass is due anyway.
+     */
+    z.object({ kind: z.literal("request"), pluginId: uuid }).strict(),
   ]),
   output: z.object({ applied: z.boolean() }),
   handler: async (_ctx, input, tx) => {
@@ -236,6 +278,13 @@ export const contentFeedDraftStepOp = defineOperation({
           pass_error = NULL, pass_requested_at = NULL
       `);
       return ok({ applied: true });
+    }
+    if (input.kind === "request") {
+      const r = (await tx.execute(sql`
+        UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+        WHERE plugin_id = ${input.pluginId}::uuid
+        RETURNING plugin_id`)) as unknown as unknown[];
+      return ok({ applied: r.length === 1 });
     }
     const r = (await tx.execute(
       input.kind === "progress"
@@ -267,6 +316,7 @@ export const CONTENT_FEED_DRAFT_OPS = [
   contentFeedDraftCountOp,
   contentFeedDraftExistsOp,
   contentFeedDraftLayoutPlacementsOp,
+  contentFeedDraftInstancesOfOp,
   contentFeedDraftStatesOp,
   contentFeedDraftStepOp,
 ] as const;

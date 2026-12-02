@@ -71,12 +71,36 @@ import {
 import { type ExecutionContext, err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { hostSystemActorId, type LoadedPlugin, runPluginOperation } from "./dispatch.js";
+import {
+  hostSystemActorId,
+  type LoadedPlugin,
+  loadedPlugins,
+  runPluginOperation,
+} from "./dispatch.js";
 import { hostInstanceId, recordPluginError } from "./runtime-health.js";
 
 /** The consumer name of a plugin: keyed on its id, never its reusable slug. */
 export function changeConsumerName(pluginId: string): string {
   return `plugin:${pluginId}`;
+}
+
+/** #1843 — the draft feed's journal consumer of a plugin (content-feed/draft.ts). */
+export function draftConsumerName(pluginId: string): string {
+  return `feed:${pluginId}`;
+}
+
+/**
+ * The consumer that follows the change journal for a plugin: its declared
+ * change consumer, or else its draft feed's (a plugin that moved its
+ * derived state onto the draft feed, #1843).
+ */
+export function followingConsumerName(plugin: LoadedPlugin): string {
+  const drafts = (plugin.definition.contentFeed?.subscriptions ?? []).some(
+    (s) => s.feed === "draft",
+  );
+  return plugin.definition.changeConsumer || !drafts
+    ? changeConsumerName(plugin.pluginId)
+    : draftConsumerName(plugin.pluginId);
 }
 
 /** Changes one dispatch carries at most. */
@@ -437,8 +461,12 @@ const cursorStateOp = defineOperation({
           "plugin_changes.cursor_state answers for a plugin's own consumer; call it from the plugin",
       });
     }
+    const plugin = loadedPlugins.byId(ctx.pluginId);
     return ok({
-      continuous: await consumerCursorContinuous(tx, changeConsumerName(ctx.pluginId)),
+      continuous: await consumerCursorContinuous(
+        tx,
+        plugin ? followingConsumerName(plugin) : changeConsumerName(ctx.pluginId),
+      ),
     });
   },
 });
