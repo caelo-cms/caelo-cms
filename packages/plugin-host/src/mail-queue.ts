@@ -155,7 +155,7 @@ const NO_MAIL_ORIGINS: ReadonlySet<PluginInvocation["origin"]> = new Set([
 ]);
 
 /** Why `invocation` may not mail anyone, or null when it may. */
-function mailRefusal(
+export function mailRefusal(
   method: "queue" | "send",
   plugin: LoadedPlugin,
   invocation: PluginInvocation,
@@ -212,6 +212,23 @@ export function makePluginEmail(
     if ("recipient" in decl.to && args.to === undefined) {
       throw new Error(
         `ctx.email.send: mail "${args.mail}" goes to one recipient of a list: pass \`to\` (and unsubscribeRecipientId when the plugin declares mailUnsubscribe)`,
+      );
+    }
+    // A mail declared `on` an insert or an operation, without a link, goes
+    // out by itself once the row is stored (mail/team-insert.ts, the
+    // gateway's hook) or the operation succeeded (the operation hooks).
+    // Sent here as well, it would reach its recipients twice.
+    const trigger =
+      decl.link !== undefined
+        ? null
+        : "insert" in decl.on
+          ? `once a row is stored in "${decl.on.insert}"`
+          : "operation" in decl.on
+            ? `after operation "${decl.on.operation}" succeeds`
+            : null;
+    if (trigger !== null) {
+      throw new Error(
+        `ctx.email.send: mail "${args.mail}" goes out by itself ${trigger}; do not send it from code (only a mail declared on: { send: true }, or one with a link whose token the code holds, is sent with ctx.email.send)`,
       );
     }
     if (!infra.mailSender) {

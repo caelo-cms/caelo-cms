@@ -85,7 +85,7 @@ function plugin(provenance: LoadedPlugin["provenance"], capabilities: string[]):
   };
 }
 
-/** Two declared mails: a team mail and a campaign to one recipient. */
+/** Declared mails: a team mail on an operation, a campaign to one recipient, a team mail on an insert. */
 const mails = {
   alert: {
     description: "Tells the team.",
@@ -98,6 +98,12 @@ const mails = {
     on: { send: true },
     to: { recipient: true },
     template: { subject: "News", text: ["News."] },
+  },
+  received: {
+    description: "Tells the team of a new case.",
+    on: { insert: "cases" },
+    to: { team: "notify" },
+    template: { subject: "New case", text: ["A case came in."] },
   },
 };
 
@@ -295,6 +301,14 @@ describe("#1735 — a declared mail holds the same rules for every plugin", () =
         "it takes no `to`",
       );
       await expect(email.send({ mail: "news" })).rejects.toThrow("pass `to`");
+      // Epic #1893 — a mail on an insert or an operation goes out by
+      // itself; sent from code as well, it would arrive twice.
+      await expect(email.send({ mail: "alert" })).rejects.toThrow(
+        'goes out by itself after operation "close" succeeds',
+      );
+      await expect(email.send({ mail: "received", row: { title: "x" } })).rejects.toThrow(
+        'goes out by itself once a row is stored in "cases"',
+      );
       expect(reached).toEqual([]);
     });
 

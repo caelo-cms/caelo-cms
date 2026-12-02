@@ -62,6 +62,7 @@ import {
   importViewOfTableRead,
   makePluginImports,
 } from "./import-rows.js";
+import { sendTeamInsertMails } from "./mail/team-insert.js";
 import { makePluginEmail } from "./mail-queue.js";
 import { makePluginAi } from "./plugin-ai.js";
 import { timedPluginOpCall } from "./plugin-runtime-stats.js";
@@ -934,7 +935,7 @@ function makeScopedQuery(
       }
       checkValues("insert", tableStr, data);
       const values = rules ? rules.insertValues(tableStr, data) : data;
-      return published(
+      const stored = await published(
         tableStr,
         urlTableWrite({ method: "insert", table: tableStr, data: values }, () =>
           run<{ id: string; capped?: boolean }>(ops.insert, {
@@ -950,6 +951,9 @@ function makeScopedQuery(
           }),
         ),
       );
+      // Epic #1893 — the mails declared on this insert, once the row is stored.
+      if (rules) await sendTeamInsertMails(plugin, infra, invocation, tableStr, [data]);
+      return stored;
     },
 
     list: async <T = Record<string, unknown>>(
@@ -1186,7 +1190,7 @@ function makeScopedQuery(
                 `${scope.label}.insertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
               );
             if (rows.length === 0) return { ids: [] };
-            return published(
+            const stored = await published(
               table,
               run<{ ids: string[] }>(BULK_STORAGE_OPS.insertMany, {
                 schema: schemaName,
@@ -1196,6 +1200,9 @@ function makeScopedQuery(
                 ...draftOf(table),
               }),
             );
+            // Epic #1893 — the mails declared on these inserts, once the rows are stored.
+            if (rules) await sendTeamInsertMails(plugin, infra, invocation, table, rows);
+            return stored;
           },
           upsertMany: async (
             table: string,
