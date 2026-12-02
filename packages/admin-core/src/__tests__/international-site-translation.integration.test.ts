@@ -202,6 +202,26 @@ async function bootPlugin(): Promise<void> {
   pluginWorkerScheduler.pausePlugin("international-site");
 }
 
+/**
+ * Drains the change journal until international-site's draft feed has
+ * nothing left (#1843): a full pass a batch asks for (the site's languages
+ * changed), or one a cursor behind the horizon needs, runs at the next
+ * drain. Returns what its drains did together.
+ */
+async function settleIntl(): Promise<{ rebuilt: boolean; changes: number; error?: string }> {
+  let rebuilt = false;
+  let changes = 0;
+  for (let round = 0; round < 40; round++) {
+    const reports = await drainChangeConsumers({ adapter, registry });
+    for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    const mine = reports.find((r) => r.slug === "international-site");
+    rebuilt ||= mine?.rebuilt === true;
+    changes += mine?.changes ?? 0;
+    if (!mine?.more && !mine?.rebuilding) return { rebuilt, changes };
+  }
+  throw new Error("international-site's draft feed did not settle in 40 drains");
+}
+
 /** Run the source-hash backfill worker until it reports done (#1287). */
 async function runBackfill(): Promise<number> {
   let filled = 0;
@@ -420,10 +440,7 @@ describe("#397 — context-aware translation", () => {
     // translation wrote, then a live SOURCE edit marks the sibling
     // needs_update (the variant's own translate writes were skipped — its
     // row is not 'source').
-    const drain = async () => {
-      const reports = await drainChangeConsumers({ adapter, registry });
-      for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
-    };
+    const drain = settleIntl;
     await drain();
     const upd = await execute(registry, adapter, SYS_CTX, "pages.update", {
       pageId: sourceId,
@@ -550,11 +567,7 @@ describe("#397 — context-aware translation", () => {
             )) as { translation_status: string }[],
         )
       )[0]?.translation_status;
-    const drain = async () => {
-      const reports = await drainChangeConsumers({ adapter, registry });
-      for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
-      return reports.find((r) => r.slug === "international-site");
-    };
+    const drain = settleIntl;
     const gc = async (input: { retentionMs: number; stalledConsumerMs?: number }) => {
       const r = await execute(registry, adapter, SYS_CTX, "change_journal.collect_garbage", input);
       if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -636,11 +649,7 @@ describe("#397 — context-aware translation", () => {
             )) as { translation_status: string }[],
         )
       )[0]?.translation_status;
-    const drain = async () => {
-      const reports = await drainChangeConsumers({ adapter, registry });
-      for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
-      return reports.find((r) => r.slug === "international-site");
-    };
+    const drain = settleIntl;
     const setMeta = async (pageId: string, metaDescription: string) => {
       const r = await execute(registry, adapter, SYS_CTX, "pages_seo.set", {
         pageId,
@@ -703,11 +712,7 @@ describe("#397 — context-aware translation", () => {
           )) as { page_id: string; translation_status: string; source_hash: string | null }[],
       );
     const rowOf = async (pageId: string) => (await variantRows()).find((r) => r.page_id === pageId);
-    const drain = async () => {
-      const reports = await drainChangeConsumers({ adapter, registry });
-      for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
-      return reports.find((r) => r.slug === "international-site");
-    };
+    const drain = settleIntl;
     await drain();
     // The state a release before #1267 leaves: one up-to-date variant and
     // one stale, neither with a fingerprint, and the backfill not run yet.
@@ -802,10 +807,7 @@ describe("#397 — context-aware translation", () => {
             )) as { translation_status: string }[],
         )
       )[0]?.translation_status;
-    const drain = async () => {
-      const reports = await drainChangeConsumers({ adapter, registry });
-      return reports.find((r) => r.slug === "international-site");
-    };
+    const drain = settleIntl;
     expect((await drain())?.error).toBeUndefined();
 
     // One batch: a source page deleted (a soft delete keeps the linkage) and
@@ -867,7 +869,7 @@ describe("#397 — context-aware translation", () => {
             )) as { translation_status: string; source_hash: string | null }[],
         )
       )[0];
-    await drainChangeConsumers({ adapter, registry });
+    await settleIntl();
     // What a release before #1267 leaves: both translations up to date, no
     // hashes, the backfill not run — and in the old outbox, an edit of one
     // source the plugin already consumed and an edit of the other it had
@@ -929,7 +931,7 @@ describe("#397 — context-aware translation", () => {
       localeCode: "de",
       slug: "t397-bff-preise",
     });
-    await drainChangeConsumers({ adapter, registry });
+    await settleIntl();
     const hashOf = async () =>
       (
         await sqlAsPlugin(
@@ -996,7 +998,7 @@ describe("#397 — context-aware translation", () => {
       localeCode: "de",
       slug: "t397-bfr-preise",
     });
-    await drainChangeConsumers({ adapter, registry });
+    await settleIntl();
     const rowOf = async () =>
       (
         await sqlAsPlugin(

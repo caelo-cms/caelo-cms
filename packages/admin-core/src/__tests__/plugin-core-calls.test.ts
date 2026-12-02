@@ -91,12 +91,10 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
   },
   "international-site": {
-    "content_instances.get": { measured: ["content_instances.get"] },
     "content_instances.list": { pending: LIST_RESOLVE_1270 },
     "content_instances.rendered_on_many": {
       measured: ["content_instances.rendered_on_many"],
     },
-    "deploy.list_runs": { notBackground: "list translation tools report the last Stage" },
     "links.canonicalise_values": { pending: INTL_1255 },
     "list_types.list": { measured: ["list_types.list"] },
     "lists.list": { pending: LIST_RESOLVE_1270 },
@@ -116,8 +114,8 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "pages.resolve_public_urls": { pending: LIST_RESOLVE_1270 },
     "pages.update": { notBackground: "variant tools update the pages they name" },
     "pages_seo.apply_translation": { notBackground: "translate tools write one page's SEO" },
-    // The staleness consumer reads a version's own meta description when
-    // its source only gained one (the sources' texts come in bulk, #1843).
+    // A translation reads the pages' SEO texts; the draft feed hands its
+    // handler a version's own meta description with the page (#1843).
     "pages_seo.get": { measured: ["pages_seo.get"] },
     "pages_seo.check_share_image": {
       notBackground: "set_locale_share_image checks the image it is given",

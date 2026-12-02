@@ -40,6 +40,8 @@ import {
   type AiWorkItem,
   BULK_KEYS_MAX,
   type ContentFeedArgs,
+  type ContentFeedCall,
+  type ContentFeedDraftArgs,
   definePlugin,
   type HeadEntry,
   isAiDelegated,
@@ -68,20 +70,23 @@ import {
   prepareChromeTranslation,
   reattachChromeVariant,
   reattachChromeVariantDelegated,
-  refreshChromeStaleness,
   resolveChromeVariants,
   setChromeVariants,
   translateChrome,
 } from "./chrome-ops.js";
+import {
+  BACKFILLED_HASH,
+  judgeDraftChanges,
+  SOURCE_HASH_BACKFILL_KEY,
+  SOURCE_HASH_BACKFILL_PROGRESS_KEY,
+} from "./draft-feed.js";
 import { languageToolbarState } from "./editor-toolbar.js";
 import { GLOSSARY_RUN_BYTES, judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
 import { hreflangSet } from "./hreflang.js";
 import { chromeLinkLocations } from "./link-locations.js";
-import { reconcileListTranslations, reconcileScopeOf } from "./list-reconcile.js";
 import { resolveListOverlays } from "./list-resolve.js";
 import { entryStates, LIST_EXT_FIELD_SCHEMA } from "./list-translation.js";
 import {
-  lastLiveBuildAt,
   listFindings,
   listStatus,
   loadListTranslationState,
@@ -94,7 +99,6 @@ import {
   pendingPropertyMoves,
 } from "./page-prop-move.js";
 import {
-  adoptedAfterSourceMetaFill,
   currentSourceFingerprint,
   loadPageSources,
   loadPageTypes,
@@ -104,7 +108,6 @@ import {
   pageSourceFingerprint,
   pageTranslationBasis,
   preparePageTranslation,
-  propertiesStillCopies,
   recordCopiedFields,
   SEO_STALE_NEXT_STEP,
   translateVariantPage,
@@ -238,54 +241,12 @@ function aiOf(ctx: unknown): PluginAi {
   return ai;
 }
 
-/** What the host hands the change consumer (`PluginChangesArgs`, #1267). */
-const stalenessChangesArgs = z.object({
-  chatBranchId: z.string().uuid().nullable(),
-  changes: z
-    .array(
-      z.object({
-        kind: z.string(),
-        op: z.enum(["insert", "update", "delete", "truncate"]),
-        rowId: z.string(),
-        parentId: z.string().nullable(),
-        table: z.string().nullable().optional(),
-        changedColumns: z.array(z.string()).nullable().optional(),
-      }),
-    )
-    .max(500),
-});
-
-/**
- * #1267 — prefix of a `source_hash` the backfill adopted (the source's
- * content when the backfill ran) rather than one a translation recorded.
- * The backfill cannot know whether a change committed just before it read
- * the source was already delivered, so a variant carrying one is flagged by
- * any change to its source, as before #1267; a rebuild compares the
- * fingerprint, so an unchanged source stays up to date.
- */
-const BACKFILLED_HASH = "backfill:";
-
-/** `settings` key recording that the source-hash backfill ran. */
-const SOURCE_HASH_BACKFILL_KEY = "source_hash_backfill";
-
-/** `settings` key holding where an unfinished backfill stopped (keyset over variant ids). */
-const SOURCE_HASH_BACKFILL_PROGRESS_KEY = "source_hash_backfill_progress";
-
 /**
  * Variants one backfill step checks at most. Each needs its source page's
  * content; a step is one worker tick, so a large site is filled over a few
  * ticks instead of in one long call (#1287).
  */
 const SOURCE_HASH_BACKFILL_BATCH = 100;
-
-/** Variants one rebuild write flags at most (the storage's `updateMany` ceiling). */
-const REBUILD_WRITE_BATCH = 1000;
-
-/** The fingerprint a stored `source_hash` holds, without the backfill prefix. */
-function storedFingerprint(hash: string | null): string | null {
-  if (hash === null) return null;
-  return hash.startsWith(BACKFILLED_HASH) ? hash.slice(BACKFILLED_HASH.length) : hash;
-}
 
 /**
  * Per group, its source page's content and fingerprint now; null when the
@@ -339,39 +300,6 @@ interface SourceNow {
 }
 
 /**
- * Whether the up-to-date variant `sib` stays up to date against its source
- * now: an unchanged source, or one that only gained a meta description the
- * variant already has its own of ({@link adoptedAfterSourceMetaFill}, the
- * new fingerprint is stored).
- */
-async function staysUpToDate(
-  deps: Pick<ChromeDeps, "q" | "cms">,
-  sib: PageVariantRow,
-  now: SourceNow,
-  matches: (stored: string | null, hash: string) => boolean,
-): Promise<boolean> {
-  if (matches(sib.source_hash, now.hash)) return true;
-  const adopted = await adoptedAfterSourceMetaFill(deps, {
-    storedHash: sib.source_hash,
-    source: now.content,
-    variantPageId: sib.page_id,
-  });
-  if (adopted !== null) {
-    await deps.q.update("page_variants", sib.id, { source_hash: adopted });
-    return true;
-  }
-  // #1819 — page properties joined the page's fingerprint. A variant
-  // translated before carries a fingerprint without them; it stays up to
-  // date unless a property still shows the source's copy.
-  if (Object.keys(now.content.properties ?? {}).length === 0) return false;
-  const withoutProperties = await pageSourceFingerprint({ ...now.content, properties: {} });
-  if (!matches(sib.source_hash, withoutProperties)) return false;
-  if (await propertiesStillCopies(deps, sib.page_id, now.content)) return false;
-  await deps.q.update("page_variants", sib.id, { source_hash: now.hash });
-  return true;
-}
-
-/**
  * #1267 — the backfill of `page_variants.source_hash` (rule 3: every
  * derived structure has one). Every variant that is up to date and has no
  * hash (translated before #1267) adopts its source's current fingerprint,
@@ -380,11 +308,12 @@ async function staysUpToDate(
  * `needs_update` stay as they are.
  *
  * Runs as the `source-hash-backfill` worker, one bounded step per tick, and
- * only while the plugin's change cursor is continuous: then every change
- * since the variants were last checked is delivered after this, and flags
- * them (see {@link BACKFILLED_HASH}). With the cursor gone (a fresh or
- * repeated activation) the rebuild decides first; the next tick after it
- * finds the cursor continuous and goes on. Between steps the variants not
+ * only while the plugin's change cursor is continuous (its draft feed's,
+ * #1843): then every change since the variants were last checked is
+ * delivered after this, and flags them (see {@link BACKFILLED_HASH}). With
+ * the cursor gone (a fresh or repeated activation) the draft feed's full
+ * pass decides first, and records the backfill as done
+ * (./draft-feed.ts). Between steps the variants not
  * reached yet carry no hash, which any change to their source flags — the
  * same outcome a change delivered before the backfill had.
  *
@@ -434,7 +363,7 @@ async function backfillSourceHashesStep(
     const current = sources.get(row.group_id) ?? null;
     // No source to compare with (none, or deleted): left as it is.
     if (current === null) continue;
-    // A change-consumer tick or a rebuild runs beside this worker and may
+    // A draft-feed batch or its full pass runs beside this worker and may
     // flag the variant between the read above and this write; only a
     // variant still up to date and without a hash adopts the baseline.
     // (A variant translated again carries a hash, so the swap cannot
@@ -455,114 +384,15 @@ async function backfillSourceHashesStep(
     else await q.insert("settings", { key: SOURCE_HASH_BACKFILL_PROGRESS_KEY, value });
     return { status: "progress", filled };
   }
-  // Retired-outbox work outstanding at the upgrade (0430 marks its page
-  // part): chrome and list statuses are re-derived from their stored
-  // hashes, which covers module and list events the outbox still held.
-  await refreshChromeStaleness(deps);
-  await reconcileListTranslations(deps, await lastLiveBuildAt(deps));
+  // The chrome and list statuses need no re-derivation here: the draft
+  // feed's first pass ran before its cursor was continuous, and judged
+  // every page, instance and list (#1843).
   if (progressRow) await q.delete("settings", progressRow.id);
   await q.insert("settings", { key: SOURCE_HASH_BACKFILL_KEY, value: { filled: total } });
   return { status: "finished", filled };
 }
 
-/**
- * A finished rebuild leaves the backfill nothing to do: it compared every
- * up-to-date variant with its source (one without a hash is flagged) and
- * re-derived the chrome and list statuses. Record the backfill as done, so
- * the worker does not repeat that work after it.
- */
-async function supersedeSourceHashBackfill(q: PluginAdminQuery): Promise<void> {
-  const progress = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_PROGRESS_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  if (progress[0]) await q.delete("settings", progress[0].id);
-  const done = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  if (!done[0]) {
-    await q.insert("settings", {
-      key: SOURCE_HASH_BACKFILL_KEY,
-      value: { supersededBy: "rebuild" },
-    });
-  }
-}
-
-/**
- * Of these possibly changed pages, the SOURCE pages: mark each up-to-date
- * sibling variant `needs_update` whose `source_hash` no longer matches the
- * source's content (#1267). The comparison is with the content, not with
- * the delivery, so a change delivered after the translation it preceded
- * flags nothing, and the rebuild decides exactly the same way. A sibling
- * without a hash, or with a backfilled one, is flagged by any change.
- *
- * #1843 — the variant rows of every changed page and of their groups are
- * two reads for the whole batch, and the flags one write per 1000
- * variants: a change of content that every page shows (a shared block)
- * names every page of the site, and took two reads and a write per page.
- * Only a source page with an up-to-date version has its content read.
- */
-async function markSiblingsStale(
-  deps: Pick<ChromeDeps, "q" | "cms" | "listTypes">,
-  sourcePageIds: Iterable<string>,
-): Promise<number> {
-  const { q } = deps;
-  const pageIds = [...new Set(sourcePageIds)];
-  const sources: PageVariantRow[] = [];
-  for (let i = 0; i < pageIds.length; i += BULK_KEYS_MAX) {
-    const rows = (await q.readByKeys(
-      "page_variants",
-      "page_id",
-      pageIds.slice(i, i + BULK_KEYS_MAX),
-    )) as unknown as PageVariantRow[];
-    sources.push(...rows.filter((r) => r.translation_status === "source"));
-  }
-  if (sources.length === 0) return 0;
-  const siblingsOf = new Map<string, PageVariantRow[]>();
-  const groupIds = sources.map((r) => r.group_id);
-  for (let i = 0; i < groupIds.length; i += BULK_KEYS_MAX) {
-    const rows = (await q.readByKeys(
-      "page_variants",
-      "group_id",
-      groupIds.slice(i, i + BULK_KEYS_MAX),
-    )) as unknown as PageVariantRow[];
-    for (const r of rows) {
-      if (r.translation_status !== "up_to_date") continue;
-      siblingsOf.set(r.group_id, [...(siblingsOf.get(r.group_id) ?? []), r]);
-    }
-  }
-  const translated = sources.filter((r) => (siblingsOf.get(r.group_id) ?? []).length > 0);
-  if (translated.length === 0) return 0;
-  // A deleted source (a soft delete keeps the linkage) is no basis: its
-  // variants stay as they are, and the rest of the batch goes on.
-  const contents = await loadPageSources(
-    deps,
-    translated.map((r) => r.page_id),
-    deps.listTypes,
-    await loadPageTypes(deps),
-  );
-  const stale: string[] = [];
-  for (const source of translated) {
-    const content = contents.get(source.page_id);
-    if (!content) continue;
-    const now = { hash: await pageSourceFingerprint(content), content };
-    for (const sib of siblingsOf.get(source.group_id) ?? []) {
-      // A backfilled hash (BACKFILLED_HASH) is no basis for a delivered
-      // change: the change may predate the backfill's read.
-      if (await staysUpToDate(deps, sib, now, (stored, hash) => stored === hash)) continue;
-      stale.push(sib.id);
-    }
-  }
-  for (let i = 0; i < stale.length; i += REBUILD_WRITE_BATCH) {
-    await q.updateMany("page_variants", stale.slice(i, i + REBUILD_WRITE_BATCH), {
-      translation_status: "needs_update",
-    });
-  }
-  return stale.length;
-}
-
-/** #1729 — the plugin's own change consumer (`change_journal` grant). */
+/** #1729 — the cursor of the plugin's draft feed (`change_journal` grant, #1843). */
 function changesOf(ctx: unknown): PluginChanges {
   const changes = (ctx as { changes?: PluginChanges }).changes;
   if (!changes) {
@@ -1541,7 +1371,7 @@ export default definePlugin<PluginContextTier1>({
       neutral_terms: [["locale_code", "term"]],
       style_guides: [["locale_code"]],
       settings: [["key"]],
-      // #1269 — the change consumer reads one target's rows (by target,
+      // #1269 — the draft feed's handler reads one target's rows (by target,
       // list or page, every language) and the orphaned rows by status.
       list_value_translations: [["locale_code", "address"], ["target"], ["status"]],
       list_item_visibility: [["locale_code", "address"]],
@@ -1695,12 +1525,17 @@ export default definePlugin<PluginContextTier1>({
       setListItemVisibility(await chromeDepsOf(ctx), args),
 
     /**
-     * The content-feed handler (#1843): the staged pages, whole language
+     * The content-feed handler (#1843). The staged pages, whole language
      * groups per call, answered with each page's Stage-audit findings and
-     * its notes for the whole-site check (./feed.ts). Pure: it reads
-     * nothing.
+     * its notes for the whole-site check (./feed.ts, pure: it reads
+     * nothing). The draft: which versions, shared content and list
+     * translations are out of date (./draft-feed.ts; it reads its own rows,
+     * no core content).
      */
-    content_feed: async (_ctx, args) => judgeStagedPages(args as ContentFeedArgs),
+    content_feed: async (ctx, args) =>
+      (args as ContentFeedCall).feed === "draft"
+        ? judgeDraftChanges(adminQueryOf(ctx), args as ContentFeedDraftArgs)
+        : judgeStagedPages(args as ContentFeedArgs),
 
     /**
      * The one whole-site call of a Stage audit (`siteAuditOperation`): the
@@ -2586,159 +2421,10 @@ export default definePlugin<PluginContextTier1>({
     },
 
     /**
-     * The change consumer (#397, on the change journal since #1267): the
-     * host hands it committed changes of the MAIN line — a chat's change
-     * arrives when its Stage lands it there, which is when staleness
-     * starts. Marks the sibling variants of changed SOURCE pages
-     * needs_update, re-derives chrome staleness when a module or a shared
-     * content instance changed, and the list translations' statuses from
-     * the main line on any change. At-least-once delivery is safe: every
-     * mark is idempotent.
-     */
-    translation_staleness_tick: async (ctx, args) => {
-      const { changes } = stalenessChangesArgs.parse(args);
-      if (changes.length === 0) return { marked: 0, scanned: 0 };
-      const cms = cmsOf(ctx);
-      const sourcePageIds = new Set<string>();
-      const instanceIds = new Set<string>();
-      // #592 — a live edit of a module (layout chrome renders its field
-      // defaults) or of a shared content instance may change chrome a
-      // translated locale variant was derived from.
-      let chromeTouched = false;
-      for (const c of changes) {
-        if (c.op === "truncate") continue;
-        switch (c.kind) {
-          case "module":
-            chromeTouched = true;
-            break;
-          case "content_instance":
-            chromeTouched = true;
-            instanceIds.add(c.rowId);
-            break;
-          case "page":
-          case "page_layout":
-          case "page_seo":
-            if (c.op !== "delete") sourcePageIds.add(c.rowId);
-            break;
-          case "page_module_content":
-            if (c.parentId) sourcePageIds.add(c.parentId);
-            break;
-          // Lists, list types, page types and terms are the list
-          // reconciliation's (below); a page's own staleness is its content.
-          default:
-            break;
-        }
-      }
-      // A value edit on a (possibly shared) instance is a content change on
-      // EVERY page it renders on (#627: its parents' pages included).
-      for (const id of instanceIds) {
-        const got = await cms
-          .call<{ renderedOn: { pageId: string }[] }>("content_instances.get", { id })
-          .catch((e: unknown) => {
-            // A deleted instance has no pages left to render on; its
-            // placements changed with it and arrive as page changes.
-            if (e instanceof Error && /not found|NotFound/i.test(e.message)) return null;
-            throw e;
-          });
-        for (const p of got?.renderedOn ?? []) sourcePageIds.add(p.pageId);
-      }
-      const deps = await chromeDepsOf(ctx);
-      let marked = await markSiblingsStale(deps, sourcePageIds);
-      if (chromeTouched) marked += await refreshChromeStaleness(deps);
-      // #1269 — the list translations of what the batch names, not the site.
-      // A structural change takes the whole reconcile; the result says why.
-      const scoped = await reconcileScopeOf(deps, changes);
-      const lists = await reconcileListTranslations(
-        deps,
-        await lastLiveBuildAt(deps),
-        "whole" in scoped ? "all" : scoped.scope,
-      );
-      return {
-        marked,
-        scanned: changes.length,
-        lists: { ...lists, whole: "whole" in scoped ? scoped.whole : null },
-      };
-    },
-
-    /**
-     * The change consumer's rebuild (#1267): runs on first activation and
-     * when the plugin's journal cursor fell behind the journal's horizon
-     * (its consumer stalled for a week, or the plugin was deactivated in
-     * between). Every status is recomputed from stored source
-     * fingerprints, exactly: an up-to-date page variant is flagged
-     * needs_update only when its group source's content differs from the
-     * `source_hash` it was translated from (or that the backfill adopted).
-     * A variant with no hash has no basis to compare and is flagged; one
-     * whose source is gone (none, or deleted) is left as it is.
-     */
-    rebuild_translation_staleness: async (ctx) => {
-      const deps = await chromeDepsOf(ctx);
-      const { q } = deps;
-      let marked = 0;
-      // listAll pages by ascending id; the hand-rolled loop here asked for
-      // its second page in the store's default (descending) order, which
-      // the store refuses, so a site past 1000 variants failed its rebuild.
-      const rows = (await listAll(q, "page_variants", {
-        translation_status: "up_to_date",
-      })) as unknown as PageVariantRow[];
-      const sources = await sourcesOfGroups(
-        deps,
-        rows.map((r) => r.group_id),
-      );
-      const stale: string[] = [];
-      for (const row of rows) {
-        const current = sources.get(row.group_id) ?? null;
-        // No source to compare with (none, or deleted): left as it is.
-        if (current === null) continue;
-        const same = (stored: string | null, hash: string) => storedFingerprint(stored) === hash;
-        if (await staysUpToDate(deps, row, current, same)) continue;
-        stale.push(row.id);
-      }
-      // #1391 — one write per thousand variants, not one per variant: on a
-      // large site every variant can be stale (translations from before
-      // their fingerprints), and a write each took minutes of database time.
-      for (let i = 0; i < stale.length; i += REBUILD_WRITE_BATCH) {
-        await q.updateMany("page_variants", stale.slice(i, i + REBUILD_WRITE_BATCH), {
-          translation_status: "needs_update",
-        });
-      }
-      marked += stale.length;
-      marked += await refreshChromeStaleness(deps);
-      const lists = await reconcileListTranslations(deps, await lastLiveBuildAt(deps));
-      await supersedeSourceHashBackfill(q);
-      return { marked, lists };
-    },
-
-    /**
      * Worker tick — one step of the source-fingerprint backfill
      * ({@link backfillSourceHashesStep}); a settings read once it is done.
      */
     backfill_source_hashes: async (ctx) => backfillSourceHashesStep(ctx),
-  },
-  /**
-   * Translation staleness from the change journal (#397, #1267): live
-   * changes only — a chat's change counts once its Stage lands it.
-   */
-  changeConsumer: {
-    operationName: "translation_staleness_tick",
-    rebuildOperationName: "rebuild_translation_staleness",
-    kinds: [
-      "page",
-      "page_layout",
-      "page_seo",
-      "page_module_content",
-      "page_terms",
-      "page_type",
-      "module",
-      "content_instance",
-      "list",
-      "list_type",
-    ],
-    // #1269 — a variant written names the pages whose list translations
-    // to re-check; a language added or removed re-checks all of them
-    // (list-reconcile.ts).
-    ownTables: ["page_variants", "locales"],
-    lines: "main",
   },
   workers: [
     {
@@ -2748,7 +2434,8 @@ export default definePlugin<PluginContextTier1>({
     },
     {
       // #1267 / #1287 — fills translations from before the change journal
-      // with their source's fingerprint, a bounded batch per tick.
+      // with their source's fingerprint, a bounded batch per tick. The
+      // draft feed's full pass supersedes it (draft-feed.ts).
       name: "source-hash-backfill",
       cron: "30 * * * * *",
       operationName: "backfill_source_hashes",
@@ -3225,17 +2912,62 @@ export default definePlugin<PluginContextTier1>({
           { table: PAGE_AUDIT_TABLE, key: "page_id" },
         ],
       },
+      // The draft (./draft-feed.ts), main only: a chat's change counts once
+      // its Stage lands it. A source page comes with its content, its
+      // group's variant rows and the other pages of its group, also when a
+      // content instance it shows changed.
+      {
+        name: "draft_pages",
+        feed: "draft",
+        items: "pages",
+        lines: "main",
+        details: ["content"],
+        // A deleted page keeps its linkage (an undo restores it): the rows
+        // stay past their page.
+        ownRows: [
+          { table: "page_variants", key: "page_id", group: "group_id", keepWhenGone: true },
+          { table: "page_prop_translations", key: "page_id", keepWhenGone: true },
+        ],
+      },
+      // Shared chrome and local lists: an instance comes with its module
+      // and its pages, also when its module's fields change or a page it
+      // is on changes its placements or its language.
+      {
+        name: "draft_content",
+        feed: "draft",
+        items: "sharedContent",
+        lines: "main",
+        details: ["shownOn", "module"],
+      },
+      // A module change re-checks the layout chrome.
+      { name: "draft_modules", feed: "draft", items: "modules", lines: "main" },
+      { name: "draft_lists", feed: "draft", items: "lists", lines: "main" },
+      // The languages, and a language version removed: every target again.
+      {
+        name: "draft_own",
+        feed: "draft",
+        items: "ownRows",
+        lines: "main",
+        tables: ["page_variants", "locales"],
+      },
     ],
     // The glossary grows with what editors enter (a large site keeps tens
     // of thousands of terms): it has its own allowance, outside the limit
-    // the small tables share.
+    // the small tables share. The Stage audit judges pages by it and by the
+    // neutral terms; the draft's jobs by the site's chrome, list and page
+    // types, the texts other plugins offer and the last production build.
     runInputs: {
       ownTables: [
         "locales",
-        "neutral_terms",
+        { table: "neutral_terms", feed: "stage" },
         "settings",
-        { table: "glossary", maxBytes: GLOSSARY_RUN_BYTES },
+        { table: "glossary", maxBytes: GLOSSARY_RUN_BYTES, feed: "stage" },
       ],
+      listTypes: "draft",
+      pageTypes: "draft",
+      layoutPlacements: "draft",
+      pluginTexts: "draft",
+      liveBuild: "draft",
     },
   },
   siteAuditOperation: "site_audit",

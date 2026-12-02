@@ -49,7 +49,7 @@ page deleted for good are dropped.
 
 Each table holds one row per language and address (or entry, or page
 property). Every write goes through `ctx.adminQuery.upsert`, so two chats
-translating the same text at once, or a chat and the change consumer's
+translating the same text at once, or a chat and the draft feed's
 `missing` placeholder, leave one row: in the shared draft the later
 write meets the earlier one as a draft conflict, clears it with the read
 the conflict names, and wins (#1659,
@@ -104,10 +104,9 @@ the site default.
 
 Statuses (`translated | needs_update | missing | orphaned`) are computed
 from the source and the stored `source_hash` on every render, so a
-chat's preview, the build and the worker agree; the worker
-(`translation_staleness_tick`, the plugin's change consumer of the entity
-change journal — list / page / module changes of
-the main line) persists them.
+chat's preview, the build and the draft feed agree; the draft feed's
+handler (`src/draft-feed.ts`: list, instance, module and page changes of
+the main line, handed over by the content feed, #1843) persists them.
 
 | change | what happens |
 |---|---|

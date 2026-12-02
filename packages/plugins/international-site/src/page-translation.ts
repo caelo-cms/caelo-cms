@@ -399,14 +399,6 @@ function keepEntryTexts(source: unknown, variant: unknown): unknown {
   return out;
 }
 
-/** A page's stored meta description; "" when it has none. */
-async function loadMetaDescription(
-  deps: Pick<TranslationDeps, "cms">,
-  pageId: string,
-): Promise<string> {
-  return (await loadSeoTexts(deps, pageId)).metaDescription;
-}
-
 /**
  * #1752 — a page's own SEO texts: the meta description and the head texts
  * (SEO title, og:title, og:description); "" for each the page has none of.
@@ -528,31 +520,31 @@ export async function loadPageTypes(
  * #1819 — whether a variant translated before page properties joined the
  * page translation still shows a source property untranslated: one it
  * lacks, or one that equals the source's, with no translation stored the
- * old way
- * (which ./page-prop-move.ts moves into the page). Such a variant is out
- * of date, not up to date with a fingerprint that only lacked its
+ * old way (which ./page-prop-move.ts moves into the page). Such a variant
+ * is out of date, not up to date with a fingerprint that only lacked its
  * properties.
+ *
+ * @param variant the version page's own properties, and its rows of
+ *   `page_prop_translations` (the draft feed hands both over with the page).
  */
-export async function propertiesStillCopies(
-  deps: Pick<TranslationDeps, "cms" | "q">,
-  variantPageId: string,
+export function propertiesStillCopies(
+  variant: {
+    readonly properties: Readonly<Record<string, unknown>>;
+    readonly stored: readonly {
+      readonly field: string;
+      readonly value: string | null;
+      readonly source_hash: string | null;
+    }[];
+  },
   source: PageSource,
-): Promise<boolean> {
+): boolean {
   const names = Object.keys(source.properties ?? {});
   if (names.length === 0) return false;
-  const listed = await deps.cms.call<{ pages: PageRead[] }>("pages.list", {
-    pageIds: [variantPageId],
-  });
-  const own = listed.pages.find((p) => p.id === variantPageId)?.properties ?? {};
-  const stored = (await deps.q.list("page_prop_translations", {
-    page_id: variantPageId,
-    limit: 1000,
-  })) as unknown as { field: string; value: string | null; source_hash: string | null }[];
   // #1821 review — only a translation of the CURRENT source text counts:
   // one made from an older source (needs_update, or a hash that no longer
   // matches) leaves the variant out of date.
   const translatedOldWay = new Set(
-    stored
+    variant.stored
       .filter(
         (r) => r.value !== null && r.source_hash === valueDigest(source.properties?.[r.field]),
       )
@@ -561,7 +553,7 @@ export async function propertiesStillCopies(
   // A property the version lacks is as untranslated as a copy of the source's.
   return names.some((n) => {
     if (translatedOldWay.has(n)) return false;
-    const value = own[n];
+    const value = variant.properties[n];
     return (
       typeof value !== "string" ||
       value.trim() === "" ||
@@ -585,17 +577,65 @@ export async function propertiesStillCopies(
  *
  * @param args.storedHash the variant's `source_hash` (an exact one; a
  *   backfilled hash is no basis, see BACKFILLED_HASH in index.ts).
+ * @param args.variantMetaDescription the version page's own meta description.
  * @returns the source's current fingerprint to store, or null.
  */
-export async function adoptedAfterSourceMetaFill(
-  deps: Pick<TranslationDeps, "cms">,
-  args: { storedHash: string | null; source: PageSource; variantPageId: string },
-): Promise<string | null> {
+export async function adoptedAfterSourceMetaFill(args: {
+  storedHash: string | null;
+  source: PageSource;
+  variantMetaDescription: string;
+}): Promise<string | null> {
   if (args.storedHash === null || args.source.metaDescription === "") return null;
   const beforeFill = await pageSourceFingerprint({ ...args.source, metaDescription: "" });
   if (args.storedHash !== beforeFill) return null;
-  if ((await loadMetaDescription(deps, args.variantPageId)) === "") return null;
+  if (args.variantMetaDescription === "") return null;
   return pageSourceFingerprint(args.source);
+}
+
+/**
+ * The {@link PageSource} of a page as the draft feed hands it over
+ * (`details: ["content"]`: the page's row, its placements and SEO texts, as
+ * `page_module_content.list_for_pages` reads them): what a translation pass
+ * reads of it, without a read.
+ */
+export function pageSourceOfDraft(
+  page: {
+    readonly title?: unknown;
+    readonly shortTitle?: unknown;
+    readonly pageType?: unknown;
+    readonly properties?: unknown;
+    readonly placements?: readonly unknown[];
+    readonly seo?: {
+      readonly metaDescription: string;
+      readonly seoTitle: string;
+      readonly ogTitle: string;
+      readonly ogDescription: string;
+    };
+  },
+  listTypes: ReadonlyMap<string, ListTypeDef>,
+  pageTypes: ReadonlyMap<string, PageTypeDef>,
+): PageSource {
+  if (!page.placements || !page.seo)
+    throw new Error(
+      'international-site: a draft page came without its content — the pages subscription must carry details: ["content"]',
+    );
+  const { slots } = pageSlotsOf(page.placements as PlacementRead[], listTypes);
+  const props = translatableProperties(
+    pageTypes.get(typeof page.pageType === "string" ? page.pageType : ""),
+    page.properties as Readonly<Record<string, unknown>> | undefined,
+  );
+  return {
+    title: String(page.title ?? ""),
+    shortTitle: String(page.shortTitle ?? ""),
+    metaDescription: page.seo.metaDescription,
+    headTexts: {
+      seoTitle: page.seo.seoTitle,
+      ogTitle: page.seo.ogTitle,
+      ogDescription: page.seo.ogDescription,
+    },
+    slots,
+    properties: props.texts,
+  };
 }
 
 /**

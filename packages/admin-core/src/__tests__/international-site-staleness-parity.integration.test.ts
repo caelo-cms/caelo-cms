@@ -23,6 +23,12 @@
  * default in the layout, a shared list's entries renamed, removed and
  * added, a language version written, a deleted source, and an edit in a
  * chat, which counts when its Stage lands it and not before.
+ *
+ * Since the move (#1843 wave 4c) the series runs on the draft feed; a
+ * second test resets what the plugin derived and has a full pass of the
+ * draft derive it again, interrupted after every chunk: maintained == full
+ * pass, for all three kinds. A third links a version and edits its source
+ * in a chat: main sees nothing until the chat's Stage lands both.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -105,19 +111,30 @@ async function plugin<T>(operationName: string, args: unknown): Promise<T> {
   return r.value as T;
 }
 
+/** A human Owner (linking a version in a chat needs content.write); returns its actor id. */
+async function seedOwner(): Promise<string> {
+  const owner = crypto.randomUUID();
+  await sqlSystem(async (tx) => {
+    await tx`INSERT INTO actors (id, kind, display_name) VALUES (${owner}::uuid, 'human', 'Owner')`;
+    await tx`INSERT INTO users (id, email, password_hash) VALUES (${owner}::uuid, ${`${owner}@tsp.test`}, 'test-only')`;
+    await tx`INSERT INTO user_roles (user_id, role_id) SELECT ${owner}::uuid, id FROM roles WHERE name = 'owner'`;
+  });
+  return owner;
+}
+
 /** Everything a change makes the plugin derive, until nothing is left to deliver. */
-async function settle(): Promise<void> {
-  for (let round = 0; round < 20; round++) {
-    const reports = await drainChangeConsumers({ adapter, registry });
+async function settle(limits: { maxRebuildChunks?: number } = {}): Promise<void> {
+  for (let round = 0; round < 40; round++) {
+    const reports = await drainChangeConsumers({ adapter, registry }, undefined, limits);
     for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
     if (reports.every((r) => !r.more && !r.rebuilding)) return;
   }
-  throw new Error("the plugin's changes did not settle in 20 drains");
+  throw new Error("the plugin's changes did not settle in 40 drains");
 }
 
 type Row = Record<string, unknown>;
 
-/** The plugin's derived state, ids replaced by names, in a stable order. */
+/** The plugin's derived state on main, ids replaced by names, in a stable order. */
 async function derived(): Promise<Record<string, string[]>> {
   const names = new Map<string, string>();
   const read = await sqlSystem(async (tx) => {
@@ -139,20 +156,20 @@ async function derived(): Promise<Record<string, string[]>> {
         `SELECT page_id::text AS page_id, locale_code, translation_status,
                 CASE WHEN source_hash IS NULL THEN 'none'
                      WHEN source_hash LIKE 'backfill:%' THEN 'backfilled' ELSE 'exact' END AS hash
-           FROM plugin_international_site.page_variants`,
+           FROM plugin_international_site.page_variants WHERE caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL`,
       )) as Row[],
       chrome: (await tx.unsafe(
         `SELECT target_key, locale_code, mode, translation_status
-           FROM plugin_international_site.chrome_variants`,
+           FROM plugin_international_site.chrome_variants WHERE caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL`,
       )) as Row[],
       values: (await tx.unsafe(
         `SELECT locale_code, address, target, value, status, orphaned_at IS NOT NULL AS orphaned
-           FROM plugin_international_site.list_value_translations`,
+           FROM plugin_international_site.list_value_translations WHERE caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL`,
       )) as Row[],
       terms: (await tx.unsafe(
         `SELECT locale_code, list_id::text AS list_id, item_id::text AS item_id, name, status,
                 orphaned_at IS NOT NULL AS orphaned
-           FROM plugin_international_site.term_translations`,
+           FROM plugin_international_site.term_translations WHERE caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL`,
       )) as Row[],
     };
   });
@@ -208,7 +225,7 @@ beforeAll(async () => {
     testPlugins: [{ definition: intlPlugin }],
   } as Parameters<typeof bootstrap>[0]);
   expect(r.failed).toEqual([]);
-  site = await seedBilingualSite({ adminUrl: ADMIN_URL as string, adapter, registry }, PFX, 12, 4);
+  site = await seedBilingualSite({ adminUrl: ADMIN_URL as string, adapter, registry }, PFX, 12, 6);
   await syncPluginHost(true);
   const [row] = await sqlSystem(
     async (tx) =>
@@ -395,4 +412,80 @@ describe("what international-site derives from a series of edits (#1843)", () =>
     expect(stale("that chat staged")).toBe(stale("a source page deleted") + 1);
     expect(JSON.stringify(steps)).not.toContain("<unnamed>");
   }, 900_000);
+
+  it("maintained == full pass: a pass of the draft derives the same, resumed after every chunk", async () => {
+    const maintained = await derived();
+    const statuses = await sqlSystem(async (tx) => {
+      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
+      // Forget what the changes derived: every flag back to up to date, the
+      // list rows back to translated, the placeholders gone.
+      const pv = (await tx.unsafe(
+        `UPDATE plugin_international_site.page_variants SET translation_status = 'up_to_date'
+          WHERE translation_status = 'needs_update' RETURNING 1`,
+      )) as unknown[];
+      const cv = (await tx.unsafe(
+        `UPDATE plugin_international_site.chrome_variants SET translation_status = 'up_to_date'
+          WHERE translation_status = 'needs_update' RETURNING 1`,
+      )) as unknown[];
+      const lv = (await tx.unsafe(
+        `UPDATE plugin_international_site.list_value_translations
+            SET status = 'translated', orphaned_at = NULL
+          WHERE status IN ('needs_update', 'orphaned') RETURNING 1`,
+      )) as unknown[];
+      const missing = (await tx.unsafe(
+        `DELETE FROM plugin_international_site.list_value_translations
+          WHERE status = 'missing' RETURNING 1`,
+      )) as unknown[];
+      return [pv.length, cv.length, lv.length, missing.length];
+    });
+    // Each kind had something to derive again.
+    for (const n of statuses) expect(n).toBeGreaterThan(0);
+    expect(await derived()).not.toEqual(maintained);
+    await sqlSystem(
+      (tx) => tx`
+        UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+         WHERE plugin_id = ${pluginId}::uuid`,
+    );
+    // One chunk per drain: the pass is interrupted and resumed until done.
+    await settle({ maxRebuildChunks: 1 });
+    expect(await derived()).toEqual(maintained);
+  }, 600_000);
+
+  it("a version linked and its source edited in a chat reach main with the chat's Stage", async () => {
+    const before = await derived();
+    const loner = (n: number) => site.loners[n] as (typeof site.loners)[number];
+    const chat = await ok<{ chatSessionId: string; chatBranchId: string }>("chat.create_session", {
+      title: `${PFX} link in a chat`,
+    });
+    const inChat = { ...HUMAN, chatBranchId: chat.chatBranchId, chatTaskId: chat.chatSessionId };
+    const owner = await seedOwner();
+    const r = await runPluginOperation({
+      invocation: {
+        origin: "chat",
+        actorId: owner,
+        operatorActorId: owner,
+        chatBranchId: chat.chatBranchId,
+        chatTaskId: chat.chatSessionId,
+      },
+      pluginSlug: "international-site",
+      operationName: "link_page_variants",
+      args: { groupPageId: loner(4).id, pageId: loner(5).id, localeCode: "de" },
+    });
+    if (!r.ok) throw new Error(r.error.message);
+    await ok("pages.update", { pageId: loner(4).id, title: "Notes, renamed in a chat" }, inChat);
+    await settle();
+    // The link and the edit are the chat's: main's derived state is as it was.
+    expect(await derived()).toEqual(before);
+    const staged = await stageChatSessions({ registry, adapter }, HUMAN, [chat.chatSessionId]);
+    if (!staged.ok) throw new Error(JSON.stringify(staged.error));
+    await settle();
+    const after = (await derived()).pageVersions?.join("\n") ?? "";
+    expect(after).toContain(
+      '"page_id":"<page tsp-solo-5>","locale_code":"en","translation_status":"source"',
+    );
+    // The version was made from the title before the edit: out of date.
+    expect(after).toContain(
+      '"page_id":"<page tsp-solo-6>","locale_code":"de","translation_status":"needs_update"',
+    );
+  }, 600_000);
 });

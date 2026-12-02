@@ -147,7 +147,15 @@ async function drain(): Promise<void> {
   for (let i = 0; i < 50; i++) {
     const reports = await drainChangeConsumers({ adapter, registry });
     for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
-    if (reports.every((r) => (r as { more?: boolean }).more !== true)) break;
+    // A draft feed's full pass resumes over several drains (#1843 wave 4c).
+    if (
+      reports.every(
+        (r) =>
+          (r as { more?: boolean }).more !== true &&
+          (r as { rebuilding?: boolean }).rebuilding !== true,
+      )
+    )
+      break;
   }
 }
 

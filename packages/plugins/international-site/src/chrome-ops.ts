@@ -220,30 +220,141 @@ function requireTargetLocale(deps: ChromeDeps, localeCode: string): LocaleRow {
 }
 
 /**
- * Mark translated variants whose source changed since they were derived.
- * Independent variants are never touched — that is what detaching means.
+ * A module's field declarations as a chrome target carries them
+ * (`pages.list_shared_content`'s shape): a variant's `source_hash` is a
+ * fingerprint of exactly these keys, so fields the draft feed hands over
+ * as declared are read the same way.
+ */
+export function chromeFieldsOf(raw: unknown): ChromeField[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChromeField[] = [];
+  for (const f of raw) {
+    if (!f || typeof f !== "object") continue;
+    const o = f as {
+      name?: unknown;
+      kind?: unknown;
+      default?: unknown;
+      listType?: unknown;
+      bind?: unknown;
+    };
+    if (typeof o.name !== "string") continue;
+    out.push({
+      name: o.name,
+      kind: typeof o.kind === "string" ? o.kind : "text",
+      ...(o.default !== undefined ? { default: o.default } : {}),
+      ...(typeof o.listType === "string" ? { listType: o.listType } : {}),
+      ...(o.bind === "local" || o.bind === "shared" || o.bind === "source" ? { bind: o.bind } : {}),
+    } as ChromeField);
+  }
+  return out;
+}
+
+/** The values a placement of these fields renders by default. */
+function defaultsOf(fields: readonly ChromeField[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const f of fields) {
+    const d = (f as { default?: unknown }).default;
+    if (d !== undefined) out[f.name] = d;
+  }
+  return out;
+}
+
+/** The chrome targets of the site's layouts (the draft feed's `layoutPlacements` run input). */
+export function layoutChromeTargets(
+  placements: readonly {
+    readonly layoutId: string;
+    readonly layoutSlug: string;
+    readonly blockName: string;
+    readonly index: number;
+    readonly moduleName: string;
+    readonly fields: readonly unknown[];
+    readonly values: Readonly<Record<string, unknown>>;
+  }[],
+): ChromeTarget[] {
+  return placements.map((p) => ({
+    key: layoutTargetKey(p.layoutId, p.blockName, p.index),
+    kind: "layout" as const,
+    replaces: { layoutId: p.layoutId, blockName: p.blockName, position: p.index },
+    label: `${p.moduleName} — site layout "${p.layoutSlug}", ${p.blockName} area`,
+    area: `the ${p.blockName}`,
+    fields: chromeFieldsOf(p.fields),
+    values: p.values,
+  }));
+}
+
+/**
+ * A content instance as a chrome target, from what the draft feed hands
+ * over (its values, its module, the pages it shows on); null when it is no
+ * shared content any more (gone, its module gone, or on no page).
+ */
+export function instanceChromeTarget(
+  instance: {
+    readonly id: string;
+    readonly values: unknown;
+    readonly shownOn?: readonly string[];
+    readonly module?: { readonly displayName: string; readonly fields: readonly unknown[] } | null;
+  } | null,
+): ChromeTarget | null {
+  if (!instance?.module || (instance.shownOn ?? []).length === 0) return null;
+  const fields = chromeFieldsOf(instance.module.fields);
+  return {
+    key: instanceTargetKey(instance.id),
+    kind: "instance",
+    replaces: { contentInstanceId: instance.id },
+    label: `${instance.module.displayName} — shared content on ${(instance.shownOn ?? []).length} page(s)`,
+    area: `the shared section "${instance.module.displayName}"`,
+    fields,
+    values: { ...defaultsOf(fields), ...((instance.values ?? {}) as Record<string, unknown>) },
+  };
+}
+
+/**
+ * Mark the translated variants of `targets` whose source changed since
+ * they were derived: a variant keyed to a target not given is left as it
+ * is. Independent variants are never touched — that is what detaching
+ * means. One read of the variants, one write per thousand marked.
+ *
+ * @returns how many variants were newly marked `needs_update`.
+ */
+export async function markChromeStale(
+  q: PluginAdminQuery,
+  targets: readonly ChromeTarget[],
+): Promise<number> {
+  if (targets.length === 0) return 0;
+  // Every stored row, not the one per key reads take (#1659): an
+  // up-to-date duplicate left as it is would become the row reads take
+  // once the other is marked, and hide that the translation is outdated.
+  const variants = await loadChromeVariantRows(q);
+  if (variants.length === 0) return 0;
+  const byKey = new Map(targets.map((t) => [t.key, t]));
+  const stale: string[] = [];
+  for (const v of variants) {
+    if (v.mode !== "translated" || v.translation_status === "needs_update") continue;
+    const target = byKey.get(v.target_key);
+    if (!target) continue;
+    const src = chromeSource(target);
+    if (sourceFingerprint(src.fields, src.values) !== v.source_hash) stale.push(v.id);
+  }
+  for (let i = 0; i < stale.length; i += CHROME_WRITE_BATCH)
+    await q.updateMany("chrome_variants", stale.slice(i, i + CHROME_WRITE_BATCH), {
+      translation_status: "needs_update",
+    });
+  return stale.length;
+}
+
+/** Chrome variants one write marks at most (the storage's `updateMany` ceiling). */
+const CHROME_WRITE_BATCH = 1000;
+
+/**
+ * Mark translated variants whose source changed since they were derived,
+ * for every target of the live site: the on-demand refresh of
+ * `intl_status` (a chat tool reads core content as it is asked; the draft
+ * feed keeps the variants current between).
  *
  * @returns how many variants were newly marked `needs_update`.
  */
 export async function refreshChromeStaleness(deps: ChromeDeps): Promise<number> {
-  // Every stored row, not the one per key reads take (#1659): an
-  // up-to-date duplicate left as it is would become the row reads take
-  // once the other is marked, and hide that the translation is outdated.
-  const variants = await loadChromeVariantRows(deps.q);
-  if (variants.length === 0) return 0;
-  const byKey = new Map((await loadChromeTargets(deps.cms)).map((t) => [t.key, t]));
-  let marked = 0;
-  for (const v of variants) {
-    if (v.mode !== "translated" || v.translation_status === "needs_update") continue;
-    const target = byKey.get(v.target_key);
-    if (!target) continue; // the source was removed; the variant no longer renders
-    const src = chromeSource(target);
-    if (sourceFingerprint(src.fields, src.values) !== v.source_hash) {
-      await deps.q.update("chrome_variants", v.id, { translation_status: "needs_update" });
-      marked += 1;
-    }
-  }
-  return marked;
+  return markChromeStale(deps.q, await loadChromeTargets(deps.cms));
 }
 
 /** Per target, per non-default locale: what the locale has. Feeds intl_status. */

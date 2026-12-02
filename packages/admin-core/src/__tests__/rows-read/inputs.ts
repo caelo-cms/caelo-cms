@@ -65,12 +65,7 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     input: (r) => ({ pageId: r.pageId }),
   },
   { op: "modules.get", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
-  {
-    op: "content_instances.get",
-    ctx: "chat",
-    plugins: ["international-site"],
-    input: (r) => ({ id: r.instanceId }),
-  },
+  { op: "content_instances.get", ctx: "chat", input: (r) => ({ id: r.instanceId }) },
   // #1453 — international-site asks where the content it is about to write renders.
   {
     op: "content_instances.rendered_on_many",

@@ -148,7 +148,15 @@ async function fixtureManifest(): Promise<PluginManifest> {
     deferralPlaceholders: consent.deferralPlaceholders,
     linkResolveReads: international.linkResolveReads,
     aiChatOperations: assistant.aiChatOperations,
-    changeConsumer: international.changeConsumer,
+    // #1843 — no shipped plugin declares a change consumer since
+    // international-site follows the draft feed; the field is still brokered.
+    changeConsumer: {
+      operationName: "tools_list",
+      rebuildOperationName: "tools_list",
+      kinds: ["page"],
+      ownTables: ["documents"],
+      lines: "main",
+    },
     // #1843 — the render hooks' own rows: consent-manager's.
     renderOwnRows: consent.renderOwnRows,
     contributes: international.contributes,
