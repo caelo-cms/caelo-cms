@@ -2,11 +2,12 @@
 
 /**
  * Consent statistics (#1131): counts only, from visitor-written rows that
- * are validated before they are counted.
+ * are validated before they are counted. Epic #1893: the rows are read from
+ * the admin twin of `consent_log`; staging decisions are test data.
  */
 
 import { describe, expect, it } from "bun:test";
-import { indexCheckedQuery, type PluginQuery } from "@caelo-cms/plugin-sdk";
+import { indexCheckedQuery, type PluginAdminQuery } from "@caelo-cms/plugin-sdk";
 import type { CategoryRow } from "./categories.js";
 import { consentLogCsv, consentLogPage, consentStats, describeConsentLog } from "./consent-log.js";
 import consentPlugin from "./index.js";
@@ -22,17 +23,22 @@ const CATEGORIES: CategoryRow[] = ["necessary", "functional", "analytics", "mark
   }),
 );
 
-/** `created_at > since`, ordered, limited — the host's semantics. */
-function logQuery(rows: Array<Record<string, unknown>>, pageSize: { calls: number }): PluginQuery {
-  return indexCheckedQuery(consentPlugin, "schema", {
-    list: async (_t: string, f: { since?: string; limit?: number } = {}) => {
+/** `environment` when given, `created_at > since`, ordered, limited — the host's semantics. */
+function logQuery(
+  rows: Array<Record<string, unknown>>,
+  pageSize: { calls: number },
+): PluginAdminQuery {
+  return indexCheckedQuery(consentPlugin, "tables", {
+    list: async (_t: string, f: { since?: string; limit?: number; environment?: string } = {}) => {
       pageSize.calls += 1;
       return rows
+        .map((r) => ({ environment: "live", ...r }))
+        .filter((r) => !f.environment || r.environment === f.environment)
         .filter((r) => !f.since || new Date(String(r.created_at)) > new Date(f.since))
         .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
         .slice(0, f.limit ?? 100) as never;
     },
-  }) as unknown as PluginQuery;
+  }) as unknown as PluginAdminQuery;
 }
 
 const now = Date.now();
@@ -60,6 +66,14 @@ describe("consentStats", () => {
       { id: "5", granted: ["necessary"], policy_version: 1, created_at: at(60 * 24 * 40) },
       // Not the declared shape: never classified.
       { id: "6", granted: "everything", policy_version: 2, created_at: at(10) },
+      // A test click on the staging site: never counted.
+      {
+        id: "7",
+        granted: ["necessary"],
+        policy_version: 2,
+        created_at: at(5),
+        environment: "staging",
+      },
     ];
     const calls = { calls: 0 };
     const out = await consentStats(
@@ -109,14 +123,17 @@ describe("describeConsentLog (#1132)", () => {
  * column's microsecond precision (the strings below), while rows come back
  * as millisecond Dates like the driver returns them.
  */
-function newestFirst(rows: Array<{ id: string; at: string }>): PluginQuery {
+function newestFirst(
+  rows: Array<{ id: string; at: string; environment?: "live" | "staging" }>,
+): PluginAdminQuery {
   const micros = (iso: string) => {
     const [base, frac = ""] = iso.replace("Z", "").split(".");
     return Date.parse(`${base}Z`) * 1000 + Number(frac.padEnd(6, "0"));
   };
-  return indexCheckedQuery(consentPlugin, "schema", {
-    list: async (_t: string, f: { before?: string; limit?: number } = {}) =>
+  return indexCheckedQuery(consentPlugin, "tables", {
+    list: async (_t: string, f: { before?: string; limit?: number; environment?: string } = {}) =>
       rows
+        .filter((r) => !f.environment || (r.environment ?? "live") === f.environment)
         .filter((r) => !f.before || micros(r.at) < micros(f.before))
         .sort((a, b) => micros(b.at) - micros(a.at))
         .slice(0, f.limit ?? 100)
@@ -126,8 +143,9 @@ function newestFirst(rows: Array<{ id: string; at: string }>): PluginQuery {
           granted: ["necessary"],
           policy_version: 1,
           created_at: new Date(Math.floor(micros(r.at) / 1000)),
+          environment: r.environment ?? "live",
         })),
-  }) as unknown as PluginQuery;
+  }) as unknown as PluginAdminQuery;
 }
 
 describe("consentLogPage", () => {
@@ -156,8 +174,31 @@ describe("consentLogPage", () => {
     const { csv, rows: count } = await consentLogCsv(newestFirst(rows));
     expect(count).toBe(4);
     const lines = csv.split("\n");
-    expect(lines[0]).toBe("recorded_at,consent_id,policy_version,granted");
+    expect(lines[0]).toBe("recorded_at,environment,consent_id,policy_version,granted");
     expect(lines).toHaveLength(5);
+    expect(lines[1]).toContain('"live"');
+  });
+
+  it("marks staging decisions in the page, the filter and the export (#1857)", async () => {
+    const mixed = [
+      { id: "l", at: "2026-10-26T10:00:00.001000Z" },
+      { id: "s", at: "2026-10-26T10:00:00.002000Z", environment: "staging" as const },
+    ];
+    const both = await consentLogPage(newestFirst(mixed), {});
+    expect(both.rows.map((r) => [r.id, r.environment])).toEqual([
+      ["s", "staging"],
+      ["l", "live"],
+    ]);
+    const live = await consentLogPage(newestFirst(mixed), { environment: "live" });
+    expect(live.rows.map((r) => r.id)).toEqual(["l"]);
+    const { csv } = await consentLogCsv(newestFirst(mixed));
+    expect(csv.split("\n")[1]).toContain('"staging"');
+    const table = consentPlugin.adminPanels
+      ?.flatMap((p) => p.sections)
+      .find((s) => s.kind === "table" && s.id === "log");
+    expect(table?.kind === "table" ? table.environments : undefined).toEqual({
+      arg: "environment",
+    });
   });
 
   it("hands the panel its cursor on the last row: the declared key equals nextBefore", async () => {
