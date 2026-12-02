@@ -124,6 +124,25 @@ const callCostSummary = z.object({
   ops: z.array(callCost),
 });
 
+/**
+ * Epic #1893 — one collect or both table of a format-2 plugin in one
+ * environment (`plugin_collect_state`, written by every collect): when its
+ * outside twin was last drained to empty, the rows still outside after the
+ * last run, when the gateway's door closed in the last 24 hours (its
+ * `dailyCap` was reached, so visitors got "too many today") and the error
+ * of the last run, when it failed.
+ */
+const collectTable = z.object({
+  table: z.string(),
+  environment: z.enum(["live", "staging"]),
+  lastFull: z.string().nullable(),
+  backlog: z.number().int(),
+  cappedAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  lastErrorAt: z.string().nullable(),
+});
+export type PluginCollectTableHealth = z.infer<typeof collectTable>;
+
 export const pluginHealth = z.object({
   state: pluginHealthState,
   servers: z.object({ loaded: z.number().int(), failing: z.number().int() }),
@@ -151,6 +170,8 @@ export const pluginHealth = z.object({
   unscheduledWorkers: z.array(unscheduledWorker),
   /** The core operations it called and their time (#1390). */
   callCost: callCostSummary,
+  /** Epic #1893 — its collect and both tables, per environment. */
+  collectTables: z.array(collectTable),
 });
 export type PluginHealth = z.infer<typeof pluginHealth>;
 
@@ -376,6 +397,46 @@ export async function readPluginHealth(
       { resumable: r.resumable, since: new Date(r.since).toISOString() },
     ]),
   );
+  // Epic #1893 — one row per collect or both table and environment
+  // (plugin_collect_state's primary key leads with plugin_id).
+  const collect = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, s.table_name, s.environment,
+           to_char(s.last_full AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_full,
+           s.backlog,
+           CASE WHEN s.capped_at > now() - interval '24 hours'
+                THEN to_char(s.capped_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END
+             AS capped_at,
+           s.last_error,
+           to_char(s.last_error_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_error_at
+    FROM plugins p
+    JOIN plugin_collect_state s ON s.plugin_id = p.id
+    WHERE p.slug = ANY(${slugArray})
+    ORDER BY p.slug, s.table_name, s.environment
+  `)) as unknown as {
+    plugin_slug: string;
+    table_name: string;
+    environment: "live" | "staging";
+    last_full: string | null;
+    backlog: number;
+    capped_at: string | null;
+    last_error: string | null;
+    last_error_at: string | null;
+  }[];
+  const collectBySlug = new Map<string, PluginCollectTableHealth[]>();
+  for (const c of collect) {
+    collectBySlug.set(c.plugin_slug, [
+      ...(collectBySlug.get(c.plugin_slug) ?? []),
+      {
+        table: c.table_name,
+        environment: c.environment,
+        lastFull: c.last_full,
+        backlog: c.backlog,
+        cappedAt: c.capped_at,
+        lastError: c.last_error,
+        lastErrorAt: c.last_error_at,
+      },
+    ]);
+  }
   const serversBySlug = new Map(servers.map((s) => [s.plugin_slug, s]));
   const backoffBySlug = new Map(
     backoffs.flatMap((b) => {
@@ -422,6 +483,7 @@ export async function readPluginHealth(
       consumerRebuild: rebuildBySlug.get(p.slug) ?? null,
       unscheduledWorkers: unscheduledBySlug.get(p.slug) ?? [],
       callCost: costSummary(costs.filter((c) => c.plugin_slug === p.slug)),
+      collectTables: collectBySlug.get(p.slug) ?? [],
     });
   }
   return out;
@@ -466,4 +528,27 @@ export function describeDiscoveryFailure(f: PluginDiscoveryFailure): string {
     "Nothing of it is loaded. Fix: rebuild the plugin (dist/index.js) and sign its manifest again, then redeploy or restart; " +
     "it then appears in /settings/plugins awaiting activation."
   );
+}
+
+/**
+ * Epic #1893 — the lines a person or the AI needs about a plugin's collect
+ * and both tables: a failed collect, rows outside after the last run, and
+ * the door closed by `dailyCap`. A table with nothing to report has none.
+ */
+export function collectTableProblems(tables: readonly PluginCollectTableHealth[]): string[] {
+  const out: string[] = [];
+  for (const t of tables) {
+    const where = `${t.table} (${t.environment})`;
+    if (t.lastError)
+      out.push(
+        `${where}: the last collect failed at ${t.lastErrorAt ?? "an unknown time"}: ${t.lastError}; the next scheduler tick tries again`,
+      );
+    else if (t.backlog > 0)
+      out.push(`${where}: ${t.backlog} visitor rows still outside after the last collect`);
+    if (t.cappedAt)
+      out.push(
+        `${where}: its daily cap was reached at ${t.cappedAt}; visitors got "too many today" for the rest of that UTC day`,
+      );
+  }
+  return out;
 }

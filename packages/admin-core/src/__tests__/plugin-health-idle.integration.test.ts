@@ -175,3 +175,33 @@ describe("#1361 — an idling server never reads as not running", () => {
     expect((await gate()).map((p) => p.slug)).toEqual([SLUG]);
   });
 });
+
+describe("epic #1893 — collect tables in plugin health", () => {
+  it("reports a failed collect, a backlog and a door closed in the last 24 hours", async () => {
+    await sqlSystem(
+      (tx) => tx`
+        INSERT INTO plugin_collect_state
+          (plugin_id, table_name, environment, last_full, backlog, capped_at, last_error, last_error_at)
+        SELECT id, 'inbox', 'live', now() - interval '1 hour', 3, now() - interval '10 minutes', NULL, NULL
+          FROM plugins WHERE slug = ${SLUG}
+        UNION ALL
+        SELECT id, 'inbox', 'staging', NULL, 0, now() - interval '3 days', 'outside unreachable', now()
+          FROM plugins WHERE slug = ${SLUG}`,
+    );
+    const h = (await health()) as unknown as {
+      collectTables: {
+        table: string;
+        environment: string;
+        backlog: number;
+        cappedAt: string | null;
+        lastError: string | null;
+      }[];
+    };
+    expect(h.collectTables).toMatchObject([
+      { table: "inbox", environment: "live", backlog: 3, lastError: null },
+      { table: "inbox", environment: "staging", cappedAt: null, lastError: "outside unreachable" },
+    ]);
+    // A door closed three days ago is history, not health.
+    expect(h.collectTables[0]?.cappedAt).not.toBeNull();
+  });
+});
