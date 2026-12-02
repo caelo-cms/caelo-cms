@@ -194,7 +194,8 @@ beforeAll(async () => {
   pageTypeId = (
     await withSql(
       (tx) =>
-        tx`SELECT page_type_id::text AS id FROM templates WHERE id = ${templateId}::uuid` as Promise<
+        tx`SELECT id::text AS id FROM page_types
+           WHERE slug = 'home' AND deleted_at IS NULL AND chat_branch_id IS NULL` as Promise<
           { id: string }[]
         >,
     )
