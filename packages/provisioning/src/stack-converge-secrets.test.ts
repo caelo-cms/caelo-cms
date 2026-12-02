@@ -369,6 +369,8 @@ describe("upgrading a v0.10.35 install: the gateway leaves admin_role (#613)", (
       "CAELO_COLLECTIONS_LIVE_STORE",
       // #1329 — the gateway says it is the live site's.
       "CAELO_GATEWAY_ENVIRONMENT",
+      // #1896 — the mail key file only this gateway mounts.
+      "CAELO_GATEWAY_MAIL_KEY_FILE",
       // Whose refresh pings it takes: the admin's account.
       "CAELO_GATEWAY_REFRESH_ACCOUNT",
       // No remote-MCP env: the broker is the MCP-Auth-Proxy's (#1328).

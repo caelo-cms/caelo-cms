@@ -454,6 +454,14 @@ const logWorkspace = new azure.operationalinsights.Workspace(`${namePrefix}-logs
 // its collections as failed, and Publish live refuses until the plugin is
 // deactivated.
 //
+// FIXME(issue #750): no gateway mail key yet (#1896). On GCP each gateway
+// sends the mails a visitor triggers with its own environment's send-only
+// key, a secret only that gateway's account reads and the admin may only add
+// versions to (src/stack-contract.ts GATEWAY_MAIL_KEY_FILE); the Azure
+// equivalent is one Key Vault secret per environment with the same split
+// and CAELO_GATEWAY_MAIL_KEY_FILE on each gateway app. Until it exists no
+// app gets a key, and visitor-triggered mail is refused with this gap.
+//
 // FIXME(issue #750): no capture Container Apps job yet. On GCP every
 // server-side browser render (screenshots, external page renders, the
 // site-import crawl) runs in its own short-lived container (#1217,

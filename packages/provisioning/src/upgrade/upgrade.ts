@@ -219,8 +219,8 @@ export async function upgradeGcpInstallOutcome(
   }
   // #1682 — the gateway's account and every CLI-generated secret first:
   // the services set up next are granted the secrets they read, a secret
-  // this release adds included (#1654's visitor-AI keys). A secret the
-  // admin still runs as a plain env var keeps that value.
+  // a release adds included (#1654's visitor-AI keys, #1896's gateway mail
+  // keys). A secret the admin still runs as a plain env var keeps that value.
   const install = {
     provider: target.provider,
     projectId,

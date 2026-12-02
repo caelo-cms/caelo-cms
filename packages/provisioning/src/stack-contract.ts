@@ -556,7 +556,22 @@ export type RuntimeSecret =
    * choice), read only by the staging gateway: a staging gateway never
    * holds the live key unless the Owner gave staging the same one.
    */
-  | "visitor-ai-staging-key";
+  | "visitor-ai-staging-key"
+  /**
+   * #1896 — the live gateway's mail key: the send-only key of the site's
+   * mail provider that mails a visitor triggers go out with, JSON, `{}`
+   * while none is set. The Owner stores it under Settings → Email (the
+   * admin may add versions, never read them); only the live gateway reads
+   * it, from a file.
+   */
+  | "gateway-mail-key"
+  /**
+   * #1896 — staging's own gateway mail key, read only by the staging
+   * gateway: whoever takes over one gateway sends with that gateway's key
+   * only, and a staging gateway never holds the live key unless the Owner
+   * gave staging the same one.
+   */
+  | "gateway-mail-staging-key";
 
 /**
  * Every {@link RuntimeSecret} as a value (the record makes the compiler
@@ -575,6 +590,8 @@ export const RUNTIME_SECRETS = Object.keys({
   "mcp-oauth-seal-key": true,
   "visitor-ai-key": true,
   "visitor-ai-staging-key": true,
+  "gateway-mail-key": true,
+  "gateway-mail-staging-key": true,
 } satisfies Record<RuntimeSecret, true>) as readonly RuntimeSecret[];
 
 /** The Postgres roles Caelo's services log in as, with their passwords. */
@@ -626,6 +643,9 @@ export const CLI_GENERATED_SECRETS = [
   // #1654 — the visitor AI's keys start as `{}` (no key); the Owner adds one.
   "visitor-ai-key",
   "visitor-ai-staging-key",
+  // #1896 — so do the gateways' mail keys.
+  "gateway-mail-key",
+  "gateway-mail-staging-key",
 ] as const satisfies readonly RuntimeSecret[];
 
 /**
@@ -665,6 +685,9 @@ export const GENERATED_SECRET_FORMAT: Readonly<
   // #1654 — "no key" until the Owner pastes one; a version must exist for the volume.
   "visitor-ai-key": { kind: "placeholder", value: "{}" },
   "visitor-ai-staging-key": { kind: "placeholder", value: "{}" },
+  // #1896 — the same for the gateways' mail keys.
+  "gateway-mail-key": { kind: "placeholder", value: "{}" },
+  "gateway-mail-staging-key": { kind: "placeholder", value: "{}" },
 };
 
 /**
@@ -791,6 +814,39 @@ export const VISITOR_AI_STAGING_KEY_FILE: SecretFileContract = {
   version: "latest",
 };
 
+/** #1896 — the env var naming the mail key file a gateway sends visitor-triggered mail with. */
+export const GATEWAY_MAIL_KEY_FILE_ENV = "CAELO_GATEWAY_MAIL_KEY_FILE";
+
+/**
+ * #1896 — self-hosted only: the env var naming the admin's writable file of
+ * staging's mail key. The admin gets {@link GATEWAY_MAIL_KEY_FILE_ENV} for
+ * the live one's; on Google Cloud it gets the two stores instead
+ * ({@link GATEWAY_MAIL_KEY_STORE_ENV}, {@link GATEWAY_MAIL_STAGING_KEY_STORE_ENV}).
+ */
+export const GATEWAY_MAIL_STAGING_KEY_FILE_ENV = "CAELO_GATEWAY_MAIL_STAGING_KEY_FILE";
+
+/**
+ * #1896 — the live gateway's mail key file. Read per send: a file at
+ * `latest`, so a key the Owner replaces or removes takes effect at once,
+ * without a new revision.
+ */
+export const GATEWAY_MAIL_KEY_FILE: SecretFileContract = {
+  secret: "gateway-mail-key",
+  volumeName: "gateway-mail-key",
+  mountDir: "/secrets/gateway-mail",
+  fileName: "key.json",
+  version: "latest",
+};
+
+/** #1896 — the staging gateway's own mail key, at the same path (one image, one env). */
+export const GATEWAY_MAIL_STAGING_KEY_FILE: SecretFileContract = {
+  secret: "gateway-mail-staging-key",
+  volumeName: "gateway-mail-staging-key",
+  mountDir: "/secrets/gateway-mail",
+  fileName: "key.json",
+  version: "latest",
+};
+
 /** Full path of a secret file inside the container. */
 export function secretFilePath(file: SecretFileContract): string {
   return `${file.mountDir}/${file.fileName}`;
@@ -798,13 +854,13 @@ export function secretFilePath(file: SecretFileContract): string {
 
 /**
  * Each service's secret files: the MCP-Auth-Proxy's Google sign-in client,
- * and (#1654) each gateway's own visitor-AI key. The admin has none: it
- * adds key versions and never reads one.
+ * and each gateway's own visitor-AI key (#1654) and mail key (#1896). The
+ * admin has none: it adds key versions and never reads one.
  */
 export const SERVICE_SECRET_FILES: Readonly<Record<CloudRunSlug, readonly SecretFileContract[]>> = {
   admin: [],
-  gateway: [VISITOR_AI_KEY_FILE],
-  "staging-gateway": [VISITOR_AI_STAGING_KEY_FILE],
+  gateway: [VISITOR_AI_KEY_FILE, GATEWAY_MAIL_KEY_FILE],
+  "staging-gateway": [VISITOR_AI_STAGING_KEY_FILE, GATEWAY_MAIL_STAGING_KEY_FILE],
   "mcp-auth-proxy": [OPERATOR_OAUTH_CLIENT_FILE],
 };
 
@@ -1086,6 +1142,8 @@ export function gatewayEnvContract<V>(inputs: RuntimeEnvInputs<V>): CloudRunEnvV
     },
     // #1654 — the live site's visitor-AI key, a file only this gateway mounts.
     { name: VISITOR_AI_KEY_FILE_ENV, value: secretFilePath(VISITOR_AI_KEY_FILE) },
+    // #1896 — the live site's mail key, a file only this gateway mounts.
+    { name: GATEWAY_MAIL_KEY_FILE_ENV, value: secretFilePath(GATEWAY_MAIL_KEY_FILE) },
     ...secretEnv("gateway", inputs.env),
   ];
 }
@@ -1123,6 +1181,8 @@ export function stagingGatewayEnvContract<V>(
     },
     // #1654 — staging's own visitor-AI key file, never the live one's secret.
     { name: VISITOR_AI_KEY_FILE_ENV, value: secretFilePath(VISITOR_AI_STAGING_KEY_FILE) },
+    // #1896 — staging's own mail key file, never the live one's secret.
+    { name: GATEWAY_MAIL_KEY_FILE_ENV, value: secretFilePath(GATEWAY_MAIL_STAGING_KEY_FILE) },
     ...secretEnv("staging-gateway", inputs.env),
   ];
 }
@@ -1263,6 +1323,19 @@ export function visitorAiKeySecretResource(
   environment: "live" | "staging",
 ): string {
   return `projects/${projectId}/secrets/${gcpSecretId(env, environment === "live" ? "visitor-ai-key" : "visitor-ai-staging-key")}`;
+}
+
+/** #1896 — admin env vars naming the secrets the Owner's gateway mail keys are added to. */
+export const GATEWAY_MAIL_KEY_STORE_ENV = "CAELO_GATEWAY_MAIL_KEY_STORE";
+export const GATEWAY_MAIL_STAGING_KEY_STORE_ENV = "CAELO_GATEWAY_MAIL_STAGING_KEY_STORE";
+
+/** `projects/<project>/secrets/<id>` of an environment's gateway mail key (#1896). */
+export function gatewayMailKeySecretResource(
+  projectId: string,
+  env: string,
+  environment: "live" | "staging",
+): string {
+  return `projects/${projectId}/secrets/${gcpSecretId(env, environment === "live" ? "gateway-mail-key" : "gateway-mail-staging-key")}`;
 }
 
 /** Admin env var naming the Secret Manager secret the Owner writes the Google sign-in client to. */
@@ -1591,6 +1664,16 @@ export function adminEnvContract<V>(inputs: AdminEnvInputs<V>): CloudRunEnvVar<V
       name: VISITOR_AI_STAGING_KEY_STORE_ENV,
       value: visitorAiKeySecretResource(projectId, env, "staging"),
     },
+    // #1896 — where the Owner's gateway mail keys are added, the same
+    // add-version-only grant.
+    {
+      name: GATEWAY_MAIL_KEY_STORE_ENV,
+      value: gatewayMailKeySecretResource(projectId, env, "live"),
+    },
+    {
+      name: GATEWAY_MAIL_STAGING_KEY_STORE_ENV,
+      value: gatewayMailKeySecretResource(projectId, env, "staging"),
+    },
   ];
   // #1330 — the staging bucket: the full staged build in two slots that the
   // staging gateway serves from (gcp: Stage also keeps its per-run prefixes
@@ -1789,6 +1872,25 @@ const GCP_COMMON: readonly IamInvariant[] = [
     target: { kind: "secret", name: "visitor-ai-staging-key" },
     onFailure: "warn",
     why: "staging's visitor-AI key is stored for the staging gateway; without it only storing the key fails",
+  },
+  // #1896 — the Owner's gateway mail keys: the same add-version-only grant,
+  // one per environment's secret. The admin can replace or remove a key,
+  // never read it; each gateway reads only its own (secretAccessors).
+  {
+    stackResource: "admin-gateway-mail-key-version-adder",
+    role: SECRET_VERSION_ADDER,
+    member: "run-sa",
+    target: { kind: "secret", name: "gateway-mail-key" },
+    onFailure: "warn",
+    why: "the Owner's gateway mail key (Settings → Email) is stored for the live gateway; without it only storing the key fails",
+  },
+  {
+    stackResource: "admin-gateway-mail-staging-key-version-adder",
+    role: SECRET_VERSION_ADDER,
+    member: "run-sa",
+    target: { kind: "secret", name: "gateway-mail-staging-key" },
+    onFailure: "warn",
+    why: "staging's gateway mail key is stored for the staging gateway; without it only storing the key fails",
   },
   {
     // #1764 — read-only: the services the project enables and their quotas.

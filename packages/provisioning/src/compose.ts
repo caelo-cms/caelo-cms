@@ -39,6 +39,8 @@ import {
 import {
   ADMIN_MEMORY_DEFAULT,
   GATEWAY_ENVIRONMENT_ENV,
+  GATEWAY_MAIL_KEY_FILE_ENV,
+  GATEWAY_MAIL_STAGING_KEY_FILE_ENV,
   GATEWAY_TRUSTED_PROXY_HOPS,
   MCP_AUTH_PROXY_TRUSTED_PROXY_HOPS,
   memoryQuantityMiB,
@@ -148,6 +150,19 @@ export const VISITOR_AI_DIR = "visitor-ai";
 export const VISITOR_AI_ROOT = "/data/visitor-ai";
 /** Where a gateway sees its own environment's key directory. */
 export const GATEWAY_VISITOR_AI_DIR = "/secrets/visitor-ai";
+
+/**
+ * #1896 — the gateways' mail key per environment, kept exactly like the
+ * visitor-AI key ({@link VISITOR_AI_DIR}): `live/key.json` and
+ * `staging/key.json` on the host, created as `{}`; the admin replaces a
+ * file when the Owner stores or removes a key and reads none; each gateway
+ * mounts its own environment's directory read-only, never the other.
+ */
+export const GATEWAY_MAIL_DIR = "gateway-mail";
+/** Where {@link GATEWAY_MAIL_DIR} appears in the admin container (read-write). */
+export const GATEWAY_MAIL_ROOT = "/data/gateway-mail";
+/** Where a gateway sees its own environment's mail key directory. */
+export const GATEWAY_MAIL_MOUNT_DIR = "/secrets/gateway-mail";
 
 /** The gateway's HTTP port inside the Compose network. */
 export const COMPOSE_GATEWAY_PORT = 8090;
@@ -527,6 +542,8 @@ ${serviceRuntime(
     `./${COLLECTIONS_DIR}:${COLLECTIONS_ROOT}`,
     // #1654 — where the Owner's visitor-AI keys are stored, one per environment.
     `./${VISITOR_AI_DIR}:${VISITOR_AI_ROOT}`,
+    // #1896 — and the gateways' mail keys, likewise.
+    `./${GATEWAY_MAIL_DIR}:${GATEWAY_MAIL_ROOT}`,
     DATABASE_CA_MOUNT,
   ],
 )}
@@ -555,6 +572,8 @@ ${serviceRuntime(
       ${COLLECTIONS_LIVE_STORE_ENV}: "file://${COLLECTIONS_ROOT}/live"
       CAELO_VISITOR_AI_KEY_FILE: "${VISITOR_AI_ROOT}/live/key.json"
       CAELO_VISITOR_AI_STAGING_KEY_FILE: "${VISITOR_AI_ROOT}/staging/key.json"
+      ${GATEWAY_MAIL_KEY_FILE_ENV}: "${GATEWAY_MAIL_ROOT}/live/key.json"
+      ${GATEWAY_MAIL_STAGING_KEY_FILE_ENV}: "${GATEWAY_MAIL_ROOT}/staging/key.json"
       CAELO_PROVIDER: "self-hosted"
 ${poolEnvLines("admin")}
       NODE_ENV: production
@@ -570,6 +589,8 @@ ${serviceRuntime(spec.images, "gateway", "bun run apps/api-gateway/src/server.ts
   `./${COLLECTIONS_DIR}/live:${GATEWAY_COLLECTIONS_ROOT}/live:ro`,
   // #1654 — the live site's visitor-AI key only, read-only.
   `./${VISITOR_AI_DIR}/live:${GATEWAY_VISITOR_AI_DIR}:ro`,
+  // #1896 — and the live site's mail key only, read-only.
+  `./${GATEWAY_MAIL_DIR}/live:${GATEWAY_MAIL_MOUNT_DIR}:ro`,
 ])}
     restart: unless-stopped
     depends_on:
@@ -583,6 +604,7 @@ ${serviceRuntime(spec.images, "gateway", "bun run apps/api-gateway/src/server.ts
       GATEWAY_PORT: "${COMPOSE_GATEWAY_PORT}"
       ${COLLECTIONS_LIVE_STORE_ENV}: "file://${GATEWAY_COLLECTIONS_ROOT}/live"
       CAELO_VISITOR_AI_KEY_FILE: "${GATEWAY_VISITOR_AI_DIR}/key.json"
+      ${GATEWAY_MAIL_KEY_FILE_ENV}: "${GATEWAY_MAIL_MOUNT_DIR}/key.json"
       # Caddy is the one proxy in front (client-ip.ts in the gateway).
       ${TRUSTED_PROXY_HOPS_ENV}: "${GATEWAY_TRUSTED_PROXY_HOPS["self-hosted"]}"
 ${poolEnvLines("gateway")}
@@ -606,6 +628,8 @@ ${serviceRuntime(spec.images, "gateway", "bun run apps/api-gateway/src/server.ts
   `./${COLLECTIONS_DIR}/staging:${GATEWAY_COLLECTIONS_ROOT}/staging:ro`,
   // #1654 — staging's own visitor-AI key, never the live one's directory.
   `./${VISITOR_AI_DIR}/staging:${GATEWAY_VISITOR_AI_DIR}:ro`,
+  // #1896 — and staging's own mail key, never the live one's directory.
+  `./${GATEWAY_MAIL_DIR}/staging:${GATEWAY_MAIL_MOUNT_DIR}:ro`,
 ])}
     restart: unless-stopped
     depends_on:
@@ -617,6 +641,7 @@ ${serviceRuntime(spec.images, "gateway", "bun run apps/api-gateway/src/server.ts
       ${STAGING_STORAGE_ENV}: "file://${STAGING_GATEWAY_STORAGE_DIR}"
       ${COLLECTIONS_STAGING_STORE_ENV}: "file://${GATEWAY_COLLECTIONS_ROOT}/staging"
       CAELO_VISITOR_AI_KEY_FILE: "${GATEWAY_VISITOR_AI_DIR}/key.json"
+      ${GATEWAY_MAIL_KEY_FILE_ENV}: "${GATEWAY_MAIL_MOUNT_DIR}/key.json"
       # Caddy is the one proxy in front (client-ip.ts in the gateway).
       ${TRUSTED_PROXY_HOPS_ENV}: "${STAGING_GATEWAY_TRUSTED_PROXY_HOPS["self-hosted"]}"
 ${poolEnvLines("gateway")}
