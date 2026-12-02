@@ -73,17 +73,22 @@ export function adminSchemaMapOf(tables: PluginTables): Record<string, Record<st
 }
 
 /**
- * The columns the gateway's `ctx.query` reaches on an outside twin: those
- * `outsideTableColumns` names. Tables without an outside twin are absent.
+ * The columns the gateway's `ctx.query` reaches on an outside twin: `id`
+ * (a block finds an account by it; an insert never names it, the database
+ * numbers the row) and those `outsideTableColumns` names. Tables without an
+ * outside twin are absent.
  */
 export function outsideSchemaMapOf(tables: PluginTables): Record<string, Record<string, string>> {
   const out: Record<string, Record<string, string>> = {};
   for (const [table, decl] of Object.entries(tables)) {
     const cols = outsideTableColumns(decl);
     if (cols.length === 0) continue;
-    out[table] = Object.fromEntries(
-      cols.map((c) => [c, storageColumnType(decl.columns[c] as TableColumnSpec)]),
-    );
+    out[table] = {
+      id: "uuid",
+      ...Object.fromEntries(
+        cols.map((c) => [c, storageColumnType(decl.columns[c] as TableColumnSpec)]),
+      ),
+    };
   }
   return out;
 }

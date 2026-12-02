@@ -190,6 +190,7 @@ export * from "./mail-templates.js";
 export * from "./mails.js";
 export * from "./page-data.js";
 export * from "./public-run.js";
+export * from "./public-run-tables.js";
 export * from "./public-surface.js";
 export * from "./sitemap-entries.js";
 export * from "./structured-data.js";

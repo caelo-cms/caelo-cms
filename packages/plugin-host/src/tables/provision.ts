@@ -12,7 +12,8 @@
  *   the host's configuration tables (`plugin_schema_provisions` keeps one
  *   digest per schema, so two separate provisionings would rewrite each
  *   other on every boot), then each outside twin in cms_public and
- *   cms_public_staging, then the legacy rows.
+ *   cms_public_staging, then the legacy rows, then the core blocks'
+ *   legacy visitor state (`block-legacy.ts`).
  *
  * Every step is idempotent; a load that stopped part way is finished by
  * the next one.
@@ -35,10 +36,12 @@ import {
   type PluginSchemaMap,
   type PluginTableKinds,
   type PluginTables,
+  type PublicOperationDef,
 } from "@caelo-cms/plugin-sdk";
 import type { PluginHostInfra } from "../dispatch.js";
 import { type ConfigDeclaration, withHostConfigTables } from "../plugin-config.js";
 import { provisionPluginPublicSchemas } from "../public-schemas.js";
+import { type BlockLegacyReport, moveBlockLegacyRows } from "./block-legacy.js";
 import { format2Tables } from "./definition.js";
 import { type LegacyMoveReport, moveLegacyRows, prepareAdminTwins } from "./legacy.js";
 
@@ -52,6 +55,7 @@ export interface StorageDeclaration extends ConfigDeclaration {
   readonly indexes?: { readonly schema?: PluginIndexMap; readonly adminSchema?: PluginIndexMap };
   readonly tableKinds?: PluginTableKinds;
   readonly visitorProjection?: Readonly<Record<string, readonly string[]>>;
+  readonly publicOperations?: ReadonlyArray<Pick<PublicOperationDef, "run">>;
 }
 
 /** What the provisioning did, for the activation's record and the tests. */
@@ -62,6 +66,8 @@ export interface StorageProvisioning {
   readonly legacy?: LegacyMoveReport & {
     readonly environmentAdded: readonly string[];
     readonly unbranched: number;
+    /** What the core blocks' legacy step moved (`block-legacy.ts`). */
+    readonly blocks: BlockLegacyReport;
   };
 }
 
@@ -148,5 +154,6 @@ export async function provisionPluginStorage(
       : undefined,
   ]);
   const moved = await moveLegacyRows(infra, plugin, tables);
-  return { live, legacy: { ...moved, ...prepared } };
+  const blocks = await moveBlockLegacyRows(infra, plugin, def.publicOperations ?? []);
+  return { live, legacy: { ...moved, ...prepared, blocks } };
 }

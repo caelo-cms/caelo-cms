@@ -62,6 +62,8 @@
 import { z } from "zod";
 import type { PluginConfigSchema } from "./config.js";
 import { checkPublicRun, type PublicRun, publicRun } from "./public-run.js";
+import { checkPublicRunTables, visitorReadableColumns } from "./public-run-tables.js";
+import { type PluginTables, tableDirectionKind } from "./tables.js";
 
 /** The four kinds a public (`schema`) table can have. */
 export const PLUGIN_TABLE_KINDS = ["published", "inbox", "visitor-state", "private"] as const;
@@ -213,9 +215,16 @@ export function checkPublicSurface(
     readonly operations: ReadonlyArray<string>;
     readonly publicOperations?: ReadonlyArray<PublicOperationManifest>;
     readonly config?: PluginConfigSchema;
+    /** Epic #1893 — manifest format 2: the runs are checked against `tables`. */
+    readonly tables?: PluginTables;
+    readonly mails?: Readonly<Record<string, { readonly on: object; readonly to: object }>>;
   },
   addIssue: (path: (string | number)[], message: string) => void,
 ): void {
+  if (m.tables) {
+    checkPublicSurfaceTables({ ...m, tables: m.tables }, addIssue);
+    return;
+  }
   const kinds = m.tableKinds ?? {};
   for (const table of Object.keys(m.schema)) {
     if (!(table in kinds)) {
@@ -262,6 +271,63 @@ export function checkPublicSurface(
           );
         }
       }
+    }
+    if (op.kind === "read" && op.writes.length > 0) {
+      addIssue(
+        ["publicOperations", i, "writes"],
+        `public operation "${op.name}" is a read but writes ${op.writes.join(", ")}: declare it kind "write"`,
+      );
+    }
+  }
+}
+
+/**
+ * The public surface of a format-2 plugin: unique names, no code operation
+ * of the same name, each run against `tables`, and `reads` / `writes`
+ * naming only tables a visitor call reaches.
+ */
+function checkPublicSurfaceTables(
+  m: {
+    readonly operations: ReadonlyArray<string>;
+    readonly publicOperations?: ReadonlyArray<PublicOperationManifest>;
+    readonly config?: PluginConfigSchema;
+    readonly tables: PluginTables;
+    readonly mails?: Readonly<Record<string, { readonly on: object; readonly to: object }>>;
+  },
+  addIssue: (path: (string | number)[], message: string) => void,
+): void {
+  const seen = new Set<string>();
+  for (const [i, op] of (m.publicOperations ?? []).entries()) {
+    if (seen.has(op.name)) {
+      addIssue(["publicOperations", i, "name"], `public operation "${op.name}" is declared twice`);
+    }
+    seen.add(op.name);
+    if (m.operations.includes(op.name)) {
+      addIssue(
+        ["publicOperations", i, "name"],
+        `public operation "${op.name}" is also a code operation: a public operation runs only its declared \`run\` (no plugin code reaches the gateway), so remove "${op.name}" from operations or rename the admin-side one`,
+      );
+    }
+    checkPublicRunTables(op, m, (path, message) =>
+      addIssue(["publicOperations", i, ...path], message),
+    );
+    for (const [j, table] of op.reads.entries()) {
+      const decl = m.tables[table];
+      const kind = decl ? tableDirectionKind(decl) : null;
+      if (!decl || (kind !== "publish-now" && kind !== "both") || !visitorReadableColumns(decl))
+        addIssue(
+          ["publicOperations", i, "reads", j],
+          `public operation "${op.name}" reads "${table}": reads names only publish-now and both tables of tables (released rows are read without it)`,
+        );
+    }
+    for (const [j, table] of op.writes.entries()) {
+      const decl = m.tables[table];
+      const kind = decl ? tableDirectionKind(decl) : null;
+      if (kind !== "collect" && kind !== "both")
+        addIssue(
+          ["publicOperations", i, "writes", j],
+          `public operation "${op.name}" writes "${table}": writes names only collect and both tables of tables`,
+        );
     }
     if (op.kind === "read" && op.writes.length > 0) {
       addIssue(
