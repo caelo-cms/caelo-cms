@@ -1604,6 +1604,18 @@ export const pluginManifest = z
     aiChatOperations: z.array(aiChatOperationManifest).max(MAX_AI_CHAT_OPERATIONS).optional(),
     /** See `PluginDefinition.contentFeed` (#1843). Needs the `page_output` capability. */
     contentFeed: contentFeedManifest.optional(),
+    /**
+     * Removed (#1843): the content feed's stage subscription to the staged
+     * pages replaces the page-output observer. Declared only so a manifest
+     * that still names it is refused with that next step (#1845) instead of
+     * an unknown key.
+     */
+    pageOutputObserver: z
+      .never({
+        error:
+          'pageOutputObserver was removed (#1843): subscribe to the staged pages in contentFeed (feed: "stage", items: "pages", details: ["output"]) and answer your rows or search entries from that handler; its full pass replaces the observer\'s catch-up',
+      })
+      .optional(),
     /** See `PluginDefinition.renderOwnRows` (#1843). Needs `cms_admin_schema`. */
     renderOwnRows: renderOwnRowsManifest.optional(),
     /** See `PluginDefinition.batchOperations` (#1646). Needs the `batch_jobs` capability. */

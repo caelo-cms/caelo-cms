@@ -256,7 +256,7 @@ function contentFeedLine(
     case "caught_up":
       return "content feed: caught up — every Stage delivers it the pages that changed";
     case "catching_up":
-      return `content feed: catching up in the background (${s.reason ?? "new"}): ${s.done} of ${s.total} pages; its search index carries them from the Stage after the pass`;
+      return `content feed: catching up in the background (${s.reason ?? "new"}): ${s.done} of ${s.total} pages; a Stage built meanwhile waits for it: that Stage's quality check and search index finish when the pass ends, no second Stage needed`;
     case "waiting_for_stage":
       return "content feed: waiting for the next Stage to read the pages, then it catches up in the background";
     case "failed":

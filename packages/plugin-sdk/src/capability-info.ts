@@ -104,7 +104,7 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
   page_output: {
     label: "What your pages show",
     allows:
-      "Receive the text, links and module structure of your staged pages: the changed ones at every Stage, all of them in the background once it is activated or its settings change. It sees staged pages only, never unfinished work in a chat.",
+      "Receive the text, links and module structure of your staged pages: the changed ones at every Stage, all of them in the background once it is activated or its settings change. If it follows changes, it also receives each change to your pages, modules, shared content and lists as it is made: on the site's draft, and, when it declares that it follows chats, the unfinished work of every chat too.",
   },
   collections: {
     label: "Search index",

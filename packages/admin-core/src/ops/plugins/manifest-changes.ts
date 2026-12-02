@@ -55,6 +55,7 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   writeHintsKinds: "Writes it gives hints on",
   agentFilesOperation: "Files for AI agents (llms.txt)",
   changeConsumer: "Followed site changes",
+  pageOutputObserver: "What it read of the staged pages",
   requestedCapabilities: "Permissions it asks for",
   capabilityReasons: "Its reasons for its permissions",
   capabilityConstraints: "Limits on its permissions",

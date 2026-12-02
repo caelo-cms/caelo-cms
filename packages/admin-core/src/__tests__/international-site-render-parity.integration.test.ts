@@ -12,12 +12,13 @@
  * one language) and a Stage of every page with its sitemap. Each document
  * is compared, byte for byte after its ids are numbered in order of
  * appearance, with `international-site-render-parity.golden.json`: the
- * digests of the same documents rendered on main before the move
- * (aa2e1eab4), written by this file there (`CAELO_WRITE_RENDER_GOLDEN=1`).
- * The theme's style block is left out of the comparison since wave 4b (the
- * seeded theme is another file's to change); the digests were written
- * again without it on a tree whose documents, block included, matched
- * main's.
+ * digests of the same documents rendered on main before the move, at
+ * {@link RENDERED_FROM}. The theme's style block is left out of the
+ * comparison (the seeded theme is another file's to change).
+ *
+ * #1845 — the file is reproducible: `scripts/international-site-render-golden.ts`
+ * runs this file on a checkout of main with `CAELO_WRITE_RENDER_GOLDEN=1`,
+ * copies the digests back and records the commit here.
  *
  * `CAELO_RENDER_PARITY_DUMP=<dir>` writes the normalized documents, to
  * diff a mismatch against a dump of the other tree.
@@ -63,6 +64,8 @@ const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 const HUMAN: ExecutionContext = { actorId: SYSTEM_ACTOR_ID, actorKind: "human", requestId: "tir" };
 const PFX = "tir";
 const GOLDEN = join(import.meta.dir, "international-site-render-parity.golden.json");
+/** The main commit the golden digests were rendered on (scripts/international-site-render-golden.ts). */
+const RENDERED_FROM = "404a9564e05d71e941514c6e8547bf5d21854297";
 const WRITE = process.env.CAELO_WRITE_RENDER_GOLDEN === "1";
 const DUMP = process.env.CAELO_RENDER_PARITY_DUMP;
 
@@ -272,7 +275,10 @@ describe("what international-site renders, before and after the content feed (#1
     if (WRITE) await Bun.write(GOLDEN, `${JSON.stringify(docs, null, 2)}\n`);
     const golden = JSON.parse(await readFile(GOLDEN, "utf8")) as Record<string, string>;
     const differing = Object.keys({ ...golden, ...docs }).filter((k) => golden[k] !== docs[k]);
-    expect(differing).toEqual([]);
+    expect(
+      differing,
+      `these documents differ from what main rendered at ${RENDERED_FROM} (scripts/international-site-render-golden.ts renders them again)`,
+    ).toEqual([]);
     // The German pages do show German chrome and a translated menu: the
     // comparison is not one of two empty renders.
     const de = await readFile(join(dir, pageOutputPath(pair(3).dePath)), "utf8");
