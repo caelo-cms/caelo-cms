@@ -14,6 +14,5 @@ export {
   newPluginWorkflows,
   offeredPluginWorkflows,
   pluginWorkflowSuggestions,
-  type SkillPlugins,
   USAGE_BATCH,
 } from "@caelo-cms/admin-core";
