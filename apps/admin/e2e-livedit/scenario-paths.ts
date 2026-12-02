@@ -521,8 +521,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/password.ts`,
   `${A}/csrf.ts`,
   `${A}/healthcheck.ts`,
-  // Install-time connection budget, read by provisioning (#1254).
-  `${SHARED}/pool-budget.ts`,
+  // Install-time connection budget, read by provisioning (#1254), with its
+  // memory half and the scale-out fit (#1772).
+  `${SHARED}/pool-budget*.ts`,
   // The gateway's measured memory, read by provisioning and the gateway's
   // index cache (#1745): no AI path.
   `${SHARED}/gateway-memory.ts`,

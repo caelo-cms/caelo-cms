@@ -47,6 +47,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { TransactionRunner } from "./operation.js";
+import type { PoolPressure } from "./pool-pressure.js";
 
 /** Which of the adapter's two pools a checkout targets. */
 export type PoolName = "admin" | "public";
@@ -158,9 +159,55 @@ export class NestedPoolCheckoutError extends Error {
 }
 
 /**
- * Thrown when no pooled connection became free within the acquire deadline.
- * The request did nothing; the message tells the caller (often the AI) what
- * to do next.
+ * #1772 — what the adapter knows about a pool at the moment a caller's wait
+ * for a connection ran out, in the caller's words: what the pool looked
+ * like, and what it means if it keeps happening. The two cases need
+ * different next steps, and before this the message claimed the first one
+ * every time:
+ *
+ * - every connection is in use: the admin is the limit, and the holders
+ *   say which requests keep the pool;
+ * - connections are free to open, but opening one did not finish in time:
+ *   the pool is not full at all. The database server is slow to accept a
+ *   connection (out of CPU or memory, at `max_connections`), or this server
+ *   had no CPU for the handshake (an instance being drained; production,
+ *   2026-11-26: "every connection is busy" from an instance that held none).
+ *
+ * `pressure` counts the waiting caller itself among `waiting`.
+ */
+export function describeAcquireTimeout(pressure: PoolPressure): {
+  readonly state: string;
+  readonly ifItPersists: string;
+} {
+  const others = Math.max(0, pressure.waiting - 1);
+  const waiting =
+    others === 0 ? "" : `; ${others} other caller${others === 1 ? " is" : "s are"} waiting too`;
+  if (pressure.inUse >= pressure.max) {
+    const longest = pressure.holders
+      .slice(0, 3)
+      .map((h) => `${h.holder} for ${(h.heldMs / 1000).toFixed(1)} s`)
+      .join(", ");
+    return {
+      state: `all ${pressure.max} of its connections are in use (longest: ${longest})${waiting}`,
+      ifItPersists:
+        "the admin is overloaded or a request holds its connections — the server log names it",
+    };
+  }
+  return {
+    state: `${pressure.inUse} of its ${pressure.max} connections ${pressure.inUse === 1 ? "is" : "are"} in use, so the pool is not full: a new connection to the database did not open in time${waiting}`,
+    // Either end can be the cause, so neither is ruled out: an admin
+    // instance without CPU cannot finish the handshake any more than a
+    // database server without it can answer.
+    ifItPersists:
+      "the limit is not the pool's size: the database server is slow to accept connections (out of CPU or memory, or at its connection limit) or this admin instance has no CPU left for opening one — check the database server's load first, then the admin's",
+  };
+}
+
+/**
+ * Thrown when a caller got no pooled connection within the acquire
+ * deadline. The request did nothing; the message says what the pool looked
+ * like ({@link describeAcquireTimeout}) and what the caller (often the AI)
+ * does next.
  */
 export class PoolAcquireTimeoutError extends Error {
   override readonly name = "PoolAcquireTimeoutError";
@@ -168,11 +215,14 @@ export class PoolAcquireTimeoutError extends Error {
     readonly pool: PoolName,
     readonly requester: string,
     readonly timeoutMs: number,
+    /** The pool's demand when the wait ran out (pool-pressure.ts). */
+    readonly pressure: PoolPressure,
   ) {
+    const { state, ifItPersists } = describeAcquireTimeout(pressure);
     super(
-      `the ${pool} database pool had no free connection for ${requester} within ${timeoutMs} ms: every connection is busy. ` +
+      `the ${pool} database pool had no free connection for ${requester} within ${timeoutMs} ms: ${state}. ` +
         `Nothing was changed. Retry in a few seconds (wait about ${Math.round(POOL_BUSY_RETRY_AFTER_MS / 1000)} s, then send the same call again unchanged); ` +
-        "if it keeps happening the admin is overloaded or a request holds its connections — the server log names it.",
+        `if it keeps happening ${ifItPersists}.`,
     );
   }
 }
