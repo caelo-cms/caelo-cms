@@ -311,68 +311,6 @@ describe("overlays (list-resolve)", () => {
   });
 });
 
-describe("render dependencies", () => {
-  it("records shared lists, types, queries and page-tree reads", () => {
-    const ctx = page(PAGE.team);
-    entries(ctx, {
-      name: "menu",
-      listType: "menu",
-      bind: "shared",
-      list: `caelo:list/${LIST.header}`,
-    });
-    entries(ctx, query({ page_type: "news", terms: [TERM.event], order: "title_asc", limit: 3 }));
-    entries(ctx, {
-      name: "b",
-      listType: "links",
-      bind: "source",
-      source: { kind: "system", name: "breadcrumbs" },
-    });
-    expect(ctx.deps()).toEqual({
-      lists: [LIST.header],
-      listTypes: ["menu"],
-      queries: [{ pageType: "news", terms: [TERM.event], parent: null, refersTo: null }],
-      pageTree: true,
-      // The breadcrumb trail's pages (home included): their values render as entries.
-      pages: [PAGE.home, PAGE.about, PAGE.team].sort(),
-    });
-  });
-
-  it("#1433 — a module link field's internal target is a dependency of the page", () => {
-    const ctx = page(PAGE.home);
-    ctx.linkScope({ href: "https://example.com/" });
-    expect(ctx.deps().pages).toEqual([]);
-    ctx.linkScope({ href: `caelo:page/${PAGE.team}` });
-    expect(ctx.deps().pages).toEqual([PAGE.team]);
-  });
-
-  it("records only what the render reached (lazy)", () => {
-    const ctx = page(PAGE.home);
-    const mega = entries(ctx, {
-      name: "mega",
-      listType: "mega-menu",
-      bind: "shared",
-      list: `caelo:list/${LIST.mega}`,
-    });
-    expect(ctx.deps().queries).toEqual([]);
-    const columns = mega[0]?.get("columns");
-    if (columns?.kind !== "list") throw new Error("columns");
-    columns.entries[1]?.get("items");
-    expect(ctx.deps().queries).toEqual([
-      { pageType: "news", terms: [], parent: null, refersTo: null },
-    ]);
-  });
-
-  it("term reads record the vocabulary list", () => {
-    const ctx = page(PAGE.newsA);
-    const scope = ctx.pageScope();
-    if (scope?.kind !== "record") throw new Error("page scope");
-    const terms = scope.get("terms");
-    if (terms?.kind !== "record") throw new Error("terms");
-    terms.get("tags");
-    expect(ctx.deps().lists).toEqual([LIST.tags]);
-  });
-});
-
 describe("breadcrumbs (#1142)", () => {
   const CRUMBS: ListFieldSpec = {
     name: "crumbs",
@@ -407,8 +345,6 @@ describe("breadcrumbs (#1142)", () => {
       { kind: "bool", value: true },
     ]);
     expect(ctx.breadcrumbTrail()).toEqual([PAGE.home, PAGE.about, PAGE.team]);
-    expect(ctx.deps().pageTree).toBe(true);
-    expect(ctx.deps().pages).toEqual([PAGE.home, PAGE.about, PAGE.team].sort());
   });
 
   it("the home page's own trail is the home page alone", () => {
@@ -466,8 +402,6 @@ describe("breadcrumbs (#1142)", () => {
     ]);
     // The JSON-LD is built from the recorded trail: the same crumbs.
     expect(ctx.breadcrumbTrail()).toEqual([PAGE.home, PAGE.news, PAGE.team]);
-    // Publishing the ancestor changes the tree, which rebuilds every trail.
-    expect(ctx.deps().pageTree).toBe(true);
   });
 
   it("shows no home crumb while the home page is not in the build", () => {
@@ -532,14 +466,12 @@ describe("site texts (#1142)", () => {
   });
   const read = (ctx: ListPageContext, key: string) => ctx.siteTextScope().get(key);
 
-  it("reads a text by key and records the list as a dependency", () => {
+  it("reads a text by key", () => {
     const ctx = page(
       PAGE.about,
       fixtureData({ lists: [list([text(LABEL, "breadcrumb_label", "Breadcrumb")])] }),
     );
     expect(read(ctx, "breadcrumb_label")).toEqual({ kind: "text", text: "Breadcrumb" });
-    expect(ctx.deps().lists).toContain(SITE_TEXTS);
-    expect(ctx.deps().listTypes).toContain("site-texts");
   });
 
   it("an unknown key is loud, never empty", () => {

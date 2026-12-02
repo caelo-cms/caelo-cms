@@ -205,8 +205,8 @@ async function preview(pageId: string): Promise<{ html: string; calls: ListResol
 
 const buildRoots: string[] = [];
 
-/** A staging build of `pageIds` (one page batch): its build dir and list_resolve calls. */
-async function build(pageIds: string[]): Promise<{ dir: string; calls: ListResolveCall[] }> {
+/** A staging build of the site (one page batch here): its build dir and list_resolve calls. */
+async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
   const root = mkdtempSync(join(tmpdir(), "caelo-t1307-"));
   buildRoots.push(root);
   const runId = crypto.randomUUID();
@@ -228,10 +228,30 @@ async function build(pageIds: string[]): Promise<{ dir: string; calls: ListResol
       target,
       runId,
       repoRoot: root,
-      changedPageIds: pageIds,
     }),
   );
   return { dir: join(root, "out", "builds", runId), calls: [...calls] };
+}
+
+/**
+ * Ask `asked` again, with their arguments and one render id between them
+ * as one build's batch asks them: the calls as the plugin saw them.
+ */
+async function replay(asked: readonly ListResolveCall[]): Promise<ListResolveCall[]> {
+  const renderId = crypto.randomUUID();
+  const out: ListResolveCall[] = [];
+  for (const c of asked) {
+    calls.length = 0;
+    const r = await runPluginOperation({
+      invocation: renderInvocation({ chatBranchId: null, renderId }),
+      pluginSlug: "international-site",
+      operationName: "list_resolve",
+      args: c.args,
+    });
+    if (!r.ok) throw new Error(`list_resolve: ${r.error.message}`);
+    out.push(calls[0] as ListResolveCall);
+  }
+  return out;
 }
 
 /** Site-wide reads a batch call must not repeat (FIXME(#1269) in the rows-read gate). */
@@ -488,6 +508,9 @@ beforeAll(async () => {
     properties: { tagline: "DE:Fast" },
   });
   await sysOp("pages.set_status", { pageId: ids.de, status: "published" });
+  // issue #302 — a staging build needs a page at the root; the page that
+  // renders no list is it, so no batch gains a page.
+  await sysOp("pages.set_home_page", { pageId: ids.plain });
   await tick();
   await op("translate_chrome", { localeCode: "de" });
 });
@@ -616,10 +639,10 @@ describe("#1223 — list-resolve per previewed page", () => {
   });
 
   let smallBuild: ListResolveCall[] | null = null;
-  const built = () => [ids.en, ids.de, ids.about, ids.plain];
-
+  /** The small build's calls asked again outside the build, on the small site. */
+  let smallReplay: ListResolveCall[] | null = null;
   it("#1307 — a build asks per batch, scoped to the batch's pages, and ships the translations", async () => {
-    const r = await build(built());
+    const r = await build();
     // One batch: German and English each asked once, never without a scope.
     expect(r.calls.map((c) => c.args.variants)).toEqual([["de"], ["en"]]);
     for (const c of r.calls) expect(c.args.scope).toBeDefined();
@@ -628,6 +651,7 @@ describe("#1223 — list-resolve per previewed page", () => {
     expect(de.args.scope?.listIds).toContain(ids.list);
     expect(de.args.scope?.pageIds).toEqual([ids.de]);
     smallBuild = r.calls;
+    smallReplay = await replay(r.calls);
 
     const path = (
       await sqlSystem(
@@ -699,17 +723,22 @@ describe("#1223 — list-resolve per previewed page", () => {
   });
 
   it("#1307 — a build's batch call costs exactly as much on the big site", async () => {
-    if (!smallBuild) throw new Error("the small build did not run");
-    const r = await build(built());
+    if (!smallBuild || !smallReplay) throw new Error("the small build did not run");
+    // A build renders every page (#1812), so on the big site (seeded above)
+    // the small site's pages share their batch with others and no build
+    // asks with the small build's scopes again. What must not grow is the
+    // call: the small build's calls, asked again with their scopes, cost
+    // the same on the big site as on the small one.
+    const big = await replay(smallBuild);
     console.log(
       "[list-resolve-scale] build",
       JSON.stringify({
-        small: smallBuild.map((c) => [c.ops.length, c.statements]),
-        big: r.calls.map((c) => [c.ops.length, c.statements]),
+        small: smallReplay.map((c) => [c.ops.length, c.statements]),
+        big: big.map((c) => [c.ops.length, c.statements]),
       }),
     );
-    expect(r.calls.map((c) => c.args)).toEqual(smallBuild.map((c) => c.args));
-    expect(r.calls.map((c) => [...c.ops].sort())).toEqual(smallBuild.map((c) => [...c.ops].sort()));
-    expect(r.calls.map((c) => c.statements)).toEqual(smallBuild.map((c) => c.statements));
+    expect(big.map((c) => c.args)).toEqual(smallReplay.map((c) => c.args));
+    expect(big.map((c) => [...c.ops].sort())).toEqual(smallReplay.map((c) => [...c.ops].sort()));
+    expect(big.map((c) => c.statements)).toEqual(smallReplay.map((c) => c.statements));
   });
 });

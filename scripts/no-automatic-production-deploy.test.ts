@@ -7,12 +7,16 @@
  *
  * - the ops: `deploy.trigger` / `deploy.promote` refuse every non-human
  *   production request (covered by deploy.integration.test.ts);
- * - this test: the code that may start a build or a publish at all is an
- *   exact, reviewed list. Every entry is a human's request (a form action, an
- *   approved proposal applied as its approver, a publish-anyway decision) or
- *   builds staging only. A new caller — a background worker, a scheduler
- *   tick, a plugin hook — fails here until someone decides it belongs, and
- *   the op-level refusal still stops it from building production.
+ * - this test: the code that may start a build, and the code that may
+ *   publish one, are exact, reviewed lists. Every entry is a human's request
+ *   (a form action, an approved proposal applied as its approver, a
+ *   publish-anyway decision) or builds staging only. A new caller — a
+ *   background worker, a scheduler tick, a plugin hook — fails here until
+ *   someone decides it belongs, and the op-level refusal still stops it from
+ *   building production. The lists shrink, never grow by accident: #1812
+ *   took the editor's `?/publishToProduction` (a production build of the
+ *   pages a chat touched, which took every other page offline) off the
+ *   build list; the editor only publishes the staged build now.
  *
  * And the automatic redeploy's trigger does not come back: no admin source
  * polls `audit_events` on a timer.
@@ -47,6 +51,10 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
  */
 const DEPLOY_CALL =
   /["'`]deploy\.(trigger|promote)["'`]\s*,\s*\{|\b(triggerDeployOp|promoteDeployOp)\.handler\b/;
+/** A call that starts a build (`deploy.trigger`). */
+const BUILD_CALL = /["'`]deploy\.trigger["'`]\s*,\s*\{|\btriggerDeployOp\.handler\b/;
+/** A call that publishes a staged build (`deploy.promote`). */
+const PUBLISH_CALL = /["'`]deploy\.promote["'`]\s*,\s*\{|\bpromoteDeployOp\.handler\b/;
 
 /**
  * #1550 — a call of Go live now: the op (or its approval executor) with its
@@ -63,23 +71,33 @@ const GO_LIVE_CALLERS: Record<string, string> = {
     "the in-chat Approve of an external redirect asked live now, run as the approving human",
 };
 
-/** Every source that may start a build or a publish, and why it may. */
-const ALLOWED_CALLERS: Record<string, string> = {
+/** Every source that may start a build (`deploy.trigger`), and why it may. */
+const BUILD_CALLERS: Record<string, string> = {
   "apps/admin/src/routes/(authed)/settings/deployments/+page.server.ts":
-    "Settings → Deployments form actions: the Owner's own production build / promote",
+    "Settings → Deployments form actions: the Owner's own production build",
   "apps/admin/src/routes/(authed)/content/pages/+page.server.ts":
-    "the pages list's Stage / Publish live buttons (a human request)",
-  "apps/admin/src/routes/(authed)/edit/+page.server.ts":
-    "the editor toolbar's Stage / Publish live (a human request)",
-  "packages/admin-core/src/ops/deploy_pending.ts":
-    "deploy.execute_proposal: an approved propose_deploy_promote, applied as the approving human",
-  "packages/admin-core/src/ops/quality/gate.ts":
-    "quality_audits.publish_anyway: a human's recorded decision to publish over a failed check",
+    "the pages list's Stage button (a human request)",
   "packages/admin-core/src/stage/stage-chats.ts": "the Stage flow: builds staging only",
   "packages/admin-core/src/build-carrier/run-order.ts":
     "the build carrier's `run` (#1574): runs only the build a request above ordered, as that request's caller (so the ops' refusal of every non-human production request still decides); the tick never starts an order — one whose carrier never started is given up",
   "packages/admin-core/src/ai/tools/deploy-staging.ts":
     "the AI's deploy_staging tool: staging only (refuses production before calling)",
+};
+
+/** Every source that may publish a staged build (`deploy.promote`), and why it may. */
+const PUBLISH_CALLERS: Record<string, string> = {
+  "apps/admin/src/routes/(authed)/settings/deployments/+page.server.ts":
+    "Settings → Deployments form actions: the Owner's own promote",
+  "apps/admin/src/routes/(authed)/content/pages/+page.server.ts":
+    "the pages list's Publish live button (a human request)",
+  "apps/admin/src/routes/(authed)/edit/+page.server.ts":
+    "the editor toolbar's Publish live (a human request)",
+  "packages/admin-core/src/ops/deploy_pending.ts":
+    "deploy.execute_proposal: an approved propose_deploy_promote, applied as the approving human",
+  "packages/admin-core/src/ops/quality/gate.ts":
+    "quality_audits.publish_anyway: a human's recorded decision to publish over a failed check",
+  "packages/admin-core/src/build-carrier/run-order.ts":
+    "the build carrier's `run` (#1574): runs only the publish a request above ordered, as that request's caller",
 };
 
 const SOURCE_ROOTS = ["apps", "packages"];
@@ -120,17 +138,35 @@ describe("no automatic caller starts a production build (#1154)", () => {
   });
 
   it("only the reviewed, human-driven or staging-only sources start a build or a publish", () => {
-    const callers = ALL_SOURCES.filter(
-      (s) => s.path !== "packages/admin-core/src/ops/deploy.ts" && DEPLOY_CALL.test(s.text),
-    )
-      .map((s) => s.path)
-      .sort();
-    expect(callers).toEqual(Object.keys(ALLOWED_CALLERS).sort());
+    const callers = (call: RegExp) =>
+      ALL_SOURCES.filter(
+        (s) => s.path !== "packages/admin-core/src/ops/deploy.ts" && call.test(s.text),
+      )
+        .map((s) => s.path)
+        .sort();
+    expect(callers(BUILD_CALL)).toEqual(Object.keys(BUILD_CALLERS).sort());
+    expect(callers(PUBLISH_CALL)).toEqual(Object.keys(PUBLISH_CALLERS).sort());
+    // Every source that calls either op is on one of the lists.
+    expect(callers(DEPLOY_CALL)).toEqual(
+      [...new Set([...Object.keys(BUILD_CALLERS), ...Object.keys(PUBLISH_CALLERS)])].sort(),
+    );
+  });
+
+  it("#1812: the editor publishes the staged build and builds nothing", () => {
+    const edit = ALL_SOURCES.find(
+      (s) => s.path === "apps/admin/src/routes/(authed)/edit/+page.server.ts",
+    );
+    expect(edit).toBeDefined();
+    expect(BUILD_CALL.test(edit?.text ?? "")).toBe(false);
+    expect(PUBLISH_CALL.test(edit?.text ?? "")).toBe(true);
+    expect(edit?.text).not.toContain("publishToProduction");
   });
 
   it("would catch a worker that builds production", () => {
     const worker = `setInterval(() => execute(registry, adapter, SYSTEM, "deploy.trigger", { targetName: "production" }), 1000);`;
     expect(DEPLOY_CALL.test(worker)).toBe(true);
+    expect(BUILD_CALL.test(worker)).toBe(true);
+    expect(PUBLISH_CALL.test(worker)).toBe(false);
     expect(DEPLOY_CALL.test(`await promoteDeployOp.handler(ctx, input, tx);`)).toBe(true);
     // Permission checks name the same string and are not calls.
     expect(DEPLOY_CALL.test(`requirePermission(locals, "deploy.trigger");`)).toBe(false);

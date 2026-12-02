@@ -49,6 +49,10 @@ test.beforeAll(async () => {
       PUBLIC_STAGING_ADMIN_DATABASE_URL: process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
       // The browser talks to the fixture directly: no proxy in front.
       CAELO_TRUSTED_PROXY_HOPS: "0",
+      // #1812 — the fixture builds the whole site, the media other specs
+      // uploaded included: the admin server's media root (`MEDIA_ROOT_DIR`,
+      // else `data/media` under apps/admin).
+      MEDIA_ROOT_DIR: resolve(REPO_ROOT, "apps/admin", process.env.MEDIA_ROOT_DIR ?? "data/media"),
     },
     stdio: ["ignore", "pipe", "inherit"],
   });

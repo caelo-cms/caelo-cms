@@ -38,6 +38,12 @@ import { PageOutputCollector } from "./page-output.js";
  * fonts are never read: the build references them by their stored digests
  * (asset-references.ts) and the publisher delivers them — self-hosted
  * hard-links them into the build (`mediaDelivery: "link"`).
+ *
+ * #1812 — a build is never partial: it renders every page of its target,
+ * and nobody tells it which pages changed. Every publisher makes the
+ * served site equal to the build's file list (a page the build does not
+ * list is deleted), so a build of some pages would take every other page
+ * offline. The build's page record is its `routing-manifest.json`.
  */
 
 import { randomUUID } from "node:crypto";
@@ -69,9 +75,7 @@ import {
   isRasterImageMime,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
-  type ListRenderDeps,
   linkMarkersOf,
-  mergeListRenderDeps,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -110,16 +114,7 @@ import { publishFontFiles } from "./font-assets.js";
 import { loadSiteFontUsage } from "./font-usage-sources.js";
 import { defaultFontsCacheDir, resolveThemeFonts } from "./fonts-resolver.js";
 import { loadBuildLinkIndex } from "./link-index.js";
-import {
-  type BuildChange,
-  incrementalPageIds,
-  isIncremental,
-  loadBuildListRenderData,
-  readTargetRenderDeps,
-  renderVariants,
-  withListOverlays,
-  writeRenderDeps,
-} from "./list-data.js";
+import { loadBuildListRenderData, renderVariants, withListOverlays } from "./list-data.js";
 import { BuildListOverlays, type OverlayBatchPage } from "./list-overlay-batches.js";
 import { buildLlmsTxt, LLMS_TXT_CONTENT_TYPE, LLMS_TXT_FILE } from "./llms-txt.js";
 import {
@@ -157,7 +152,7 @@ import {
 import { BakeStore, type BakeTarget, runPluginRenderPass } from "./plugin-pass.js";
 import { rewritePreviewFontUrls } from "./preview-font-urls.js";
 import { redirectFiles } from "./redirects-pass.js";
-import { CspScanner, readPreviousCspScan, writeCspScan } from "./security-headers-pass.js";
+import { CspScanner } from "./security-headers-pass.js";
 import {
   buildRobotsTxtWithSitemap,
   prepareSeoPass,
@@ -322,6 +317,12 @@ export interface CrossVariantLink {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * An id list as a SQL array literal. v0.2.80 — drizzle's bound-array
+ * interpolation through bun-sql produced invalid SQL inside transactions
+ * (`ANY(($1)::uuid[])` with a scalar parameter), so the ids are inlined;
+ * each is checked to be a UUID first, so nothing else reaches the SQL.
+ */
 function uuidArrayLiteral(ids: ReadonlyArray<string>): string {
   for (const id of ids) {
     if (!UUID_RE.test(id)) throw new Error(`uuidArrayLiteral: not a UUID: ${id}`);
@@ -378,10 +379,7 @@ export function builtPageOutputPath(
  * empty site. Per CLAUDE.md §2 (no fallbacks pre-1.0) this must fail
  * loudly with the next step, not ship an empty build.
  *
- * Scope: full builds on non-dev targets only. `dev` is an unfiltered
- * debugging surface, and an *incremental* build (`changedPageIds`)
- * matching zero published pages is a routine no-op — e.g. a rebuild of
- * pages that are all still drafts — not an unservable site.
+ * Scope: non-dev targets only. `dev` is an unfiltered debugging surface.
  *
  * @returns the error message to throw, or null when the build may
  *   proceed. Pure so the guard is unit-testable without a DB.
@@ -389,9 +387,8 @@ export function builtPageOutputPath(
 export function zeroPageBuildError(args: {
   pageCount: number;
   env: DeployTarget["env"];
-  incremental: boolean;
 }): string | null {
-  if (args.pageCount > 0 || args.env === "dev" || args.incremental) return null;
+  if (args.pageCount > 0 || args.env === "dev") return null;
   return (
     `static-generator: 0 published pages for env='${args.env}' — nothing to serve. ` +
     "Pages with status='draft' are live-edit-only and never ship to staging or production. " +
@@ -408,7 +405,7 @@ export function zeroPageBuildError(args: {
  * Per CLAUDE.md §2 (no fallbacks pre-1.0) this fails loudly with the fix
  * spelled out instead of shipping an unservable root.
  *
- * Scope mirrors `zeroPageBuildError`: full builds on non-dev targets.
+ * Scope mirrors `zeroPageBuildError`: non-dev targets.
  *
  * @returns the error message to throw, or null when the build may proceed.
  *   Pure so the guard is unit-testable without a DB.
@@ -419,9 +416,8 @@ export function missingRootPageError(args: {
   /** Every built page's slug — any of them could claim the root. */
   rootEligibleSlugs: readonly string[];
   env: DeployTarget["env"];
-  incremental: boolean;
 }): string | null {
-  if (args.env === "dev" || args.incremental) return null;
+  if (args.env === "dev") return null;
   if (args.outputPaths.includes("index.html")) return null;
   if (args.rootEligibleSlugs.length === 0) return null;
   const sample = args.rootEligibleSlugs.slice(0, 10).join(", ");
@@ -605,15 +601,6 @@ export async function generateSite(args: {
    * build without the plugin host ships pages missing plugin output.
    */
   plugins: BuildPluginServices;
-  /** P13 ideas-pass — incremental rebuild whitelist. When non-empty,
-   *  only re-bake the listed page ids — plus every page whose render
-   *  dependencies (`render-deps.json`, epic #1107) the change reaches;
-   *  the rest are left alone in the build dir. Omitted = full rebuild. */
-  changedPageIds?: ReadonlyArray<string>;
-  /** Epic #1107 — shared lists changed since the last build (incremental). */
-  changedListIds?: ReadonlyArray<string>;
-  /** Epic #1107 — list types changed since the last build (incremental). */
-  changedListTypeIds?: ReadonlyArray<string>;
   /**
    * Mirror the finished build into `<outDir>/current/` (the directory the
    * self-hosted serving layer serves). Default true. #1003 — cloud
@@ -684,58 +671,17 @@ async function buildSite(
   await mkdir(buildDir, { recursive: true });
 
   // Epic #1107 — lists of the whole build, loaded once: menus, page
-  // queries and system sources resolve per page from this, and the
-  // incremental selection below reads the page index from it.
+  // queries and system sources resolve per page from this.
   const listData = await loadBuildListRenderData(tx, {
     env: target.env,
     plugins: args.plugins,
     publishAt: args.publishAt,
   });
-  const change: BuildChange = {
-    pageIds: args.changedPageIds ?? [],
-    listIds: args.changedListIds ?? [],
-    listTypeIds: args.changedListTypeIds ?? [],
-  };
-  const incremental = isIncremental(change);
-  const previousDeps = incremental ? await readTargetRenderDeps(outDir) : null;
-  // #1454 — a page left alone keeps what it ships, so an incremental build
-  // adds to the last scan. When an earlier build is there but left no scan
-  // (it predates the headers), the CSP would name only the changed pages:
-  // every page is rendered instead. With no earlier build at all, the
-  // changed pages are the whole output, so their scan is complete.
-  const previousCsp = incremental ? await readPreviousCspScan(outDir) : null;
-  const unscannedPreviousBuild = previousDeps !== null && previousCsp === null;
-  // null = every page (full build, or no deps recorded yet for this target).
-  const pagesToBuild =
-    incremental && !unscannedPreviousBuild
-      ? incrementalPageIds(change, previousDeps, listData)
-      : null;
-  // #1604 — a Stage never stops on the site's content: a full staging build
+  // #1604 — a Stage never stops on the site's content: a staging build
   // writes every page, with a spot it could not render as the editor
   // preview shows it, and reports the failures for the run to record
-  // (Publish live refuses such a build). Every other build stops on one,
-  // and so does an incremental staging build: its report could not speak
-  // for the pages it leaves alone.
-  const reportsRenderFailures = target.env === "staging" && pagesToBuild === null;
-
-  // P13 ideas-pass — incremental whitelist filter when caller supplied
-  // changedPageIds. Empty list / undefined = full-site build.
-  // v0.2.80 — drizzle's bound-array interpolation through bun-sql
-  // produces invalid SQL (`ANY(($1)::uuid[])` with a scalar param)
-  // inside transactions, so the v0.2.79 cascade-driven Stage was
-  // failing immediately when the form action passed a non-empty
-  // changedPageIds (pre-v0.2.79 the form never did, so this code
-  // path was never exercised in production). Inline the UUID list
-  // as a literal — Zod validates each as a UUID upstream; the
-  // regex below is defense-in-depth in case a future schema
-  // relaxation removes that guard. Same workaround as
-  // packages/admin-core/src/ops/snapshots/publish_impact_pages.ts.
-  const incrementalFilter =
-    pagesToBuild !== null
-      ? pagesToBuild.length > 0
-        ? sql.raw(` AND p.id = ANY(${uuidArrayLiteral(pagesToBuild)}::uuid[])`)
-        : sql.raw(" AND false")
-      : sql.raw("");
+  // (Publish live refuses such a build). Every other build stops on one.
+  const reportsRenderFailures = target.env === "staging";
   // v0.9.9 — Stage ≡ Production: both filter to status='published'.
   // Drafts are a live-edit-only concept (visible in /edit's iframe +
   // picker so the editor sees their WIP) and MUST NOT reach either
@@ -772,15 +718,10 @@ async function buildSite(
       AND p.chat_branch_id IS NULL
       AND t.chat_branch_id IS NULL
       AND l.chat_branch_id IS NULL
-      ${incrementalFilter}
     ORDER BY p.slug ASC
   `)) as unknown as PageRow[];
 
-  const zeroPageError = zeroPageBuildError({
-    pageCount: pageRows.length,
-    env: target.env,
-    incremental: pagesToBuild !== null,
-  });
+  const zeroPageError = zeroPageBuildError({ pageCount: pageRows.length, env: target.env });
   if (zeroPageError !== null) throw new BuildRefusal(zeroPageError);
 
   // #802 — the designated 404 page ships as /404.html, not at its path.
@@ -789,7 +730,6 @@ async function buildSite(
     notFoundPageId,
     builtPageIds: pageRows.map((p) => p.page_id),
     env: target.env,
-    incremental: pagesToBuild !== null,
   });
   if (notFoundError !== null) throw new BuildRefusal(notFoundError);
   // #1604 — the page a staging build's plugin-list failure names, by path.
@@ -832,7 +772,6 @@ async function buildSite(
     outputPaths: plannedPaths,
     rootEligibleSlugs,
     env: target.env,
-    incremental: pagesToBuild !== null,
   });
   if (rootError !== null) throw new BuildRefusal(rootError);
   const templates = new Map<string, { html: string; css: string }>();
@@ -1102,7 +1041,6 @@ async function buildSite(
     (await args.plugins.hasListResolveContributors())
       ? new BuildListOverlays(args.plugins, listData, randomUUID())
       : null;
-  const renderDeps = new Map<string, ListRenderDeps>();
   const unpublishedLinkTargets: UnpublishedLinkTarget[] = [];
   const crossVariantLinks: CrossVariantLink[] = [];
   // #1257 — paginated overviews: their follow-up files, and lists cut at the cap.
@@ -1116,12 +1054,8 @@ async function buildSite(
   const contentTypeOverrides: Record<string, string> = {};
 
   // What production serves per page, to tell what this build changes
-  // (docs/dev/search-engine-feed.md). Only a full build knows which pages
-  // it no longer ships.
-  const contentStates = await ContentStates.load(tx, {
-    publishAt: args.publishAt,
-    full: pagesToBuild === null,
-  });
+  // (docs/dev/search-engine-feed.md), the pages it no longer ships included.
+  const contentStates = await ContentStates.load(tx, { publishAt: args.publishAt });
   const seo = await prepareSeoPass({
     tx,
     plugins: args.plugins,
@@ -1157,7 +1091,6 @@ async function buildSite(
   for (const asset of builtAssets) {
     if (asset.kind === "csp") csp.addPlugin(asset.pluginSlug, parsePluginCspSources(asset));
   }
-  if (pagesToBuild !== null && previousCsp !== null) csp.addPrevious(previousCsp);
   const pageScripts = new PageScripts(writeBuildFile);
   for (const asset of clientAssets) {
     if (asset.kind === "data") continue;
@@ -1241,7 +1174,6 @@ async function buildSite(
     assertPaginationRenderable(page, pagination, notFoundPageId);
     if (renders.length > 1) paginatedOverviews.push({ path: page.current_path, slug: page.slug });
 
-    renderDeps.set(page.page_id, mergeListRenderDeps(renders.map((r) => r.lists.deps())));
     const seenTargets = new Set<string>();
     const seenCrossVariant = new Set<string>();
     renders.forEach(({ composed, lists, linkResolver }, index) => {
@@ -1344,7 +1276,7 @@ async function buildSite(
     pagesDone += chunk.pageCount;
     // A render failure anywhere fails the build: the remaining pages are
     // still composed, so the error names every failure, but nothing more
-    // is written. A full staging build writes on and reports them (#1604).
+    // is written. A staging build writes on and reports them (#1604).
     if (renderFailures.length > 0 && !reportsRenderFailures) {
       args.onProgress?.({ pagesDone, pagesTotal: pageRows.length });
       return;
@@ -1398,7 +1330,7 @@ async function buildSite(
       for (const p of pages) p.html = injectPluginAssets(p.html, clientAssets, "linked");
       // #605 — a plugin list-source section that survived composition means
       // the page would ship raw `{{#source}}` markers to visitors. #1604 — a
-      // full staging build ships them as the preview shows them and reports
+      // staging build ships them as the preview shows them and reports
       // them with its render failures (Publish live refuses the build).
       if (reportsRenderFailures) {
         for (const hit of pluginMarkerHits(pages, pluginListNames)) {
@@ -1575,7 +1507,7 @@ async function buildSite(
   // docs/dev/search-engine-feed.md — what this build changes live, the feed
   // of the latest changes, and the IndexNow key file. The run that ships the
   // build to production records the changes and announces them.
-  const states = await contentStates.finish(tx);
+  const states = contentStates.finish();
   /** A search file the build writes at the root; refused when a page already ships there. */
   const writeSearchFile = async (relPath: string, body: string, contentType: string) => {
     if (servedPaths.has(relPath)) {
@@ -1701,16 +1633,6 @@ async function buildSite(
   };
   await writeBuildFile("routing-manifest.json", JSON.stringify(manifest, null, 2));
   fileCount += 1;
-  // Epic #1107 — what every page's render read, for the next incremental build.
-  await writeRenderDeps({
-    outDir,
-    write: writeBuildFile,
-    previous: previousDeps,
-    rebuilt: renderDeps,
-    data: listData,
-    full: pagesToBuild === null,
-  });
-  fileCount += 1;
 
   // #587 — the redirects table, served at the edge on every provider
   // (redirects-pass.ts writes the files once the build is complete).
@@ -1748,7 +1670,6 @@ async function buildSite(
   await writeBuildFile(SECURITY_HEADERS_BUILD_FILE, securityHeadersJson, undefined, {
     alwaysUpload: true,
   });
-  await writeCspScan(outDir, securityHeadersJson, csp);
   fileCount += 1;
 
   const assets = [...media.assets(), ...fontAssets];

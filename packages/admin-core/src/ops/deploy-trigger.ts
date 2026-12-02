@@ -188,18 +188,6 @@ import { setStagingOrigin } from "./staging_access.js";
 const triggerInput = z.object({
   targetName: z.string().optional(),
   repoRoot: z.string().optional(),
-  /** P13 ideas-pass — when supplied, the static-generator
-   *  re-bakes only these pages. Other pages keep their cached HTML.
-   *  Omitted = full-site rebuild. */
-  changedPageIds: z.array(z.string().uuid()).optional(),
-  /**
-   * Epic #1107 — shared lists and list types changed since the last
-   * build. With them (or changedPageIds) the build is incremental: the
-   * generator rebuilds the changed pages plus every page whose recorded
-   * render dependencies the change reaches (`render-deps.json`).
-   */
-  changedListIds: z.array(z.string().uuid()).optional(),
-  changedListTypeIds: z.array(z.string().uuid()).optional(),
   /**
    * #553 — a human's explicit decision to build PRODUCTION although the
    * staged build's quality check failed (no result). Recorded on the
@@ -225,7 +213,11 @@ const triggerInput = z.object({
    * Only for staging targets.
    */
   qualityAudit: stagingAuditRequestSchema.optional(),
-});
+})
+  // #1812 — strict: a build always renders every page, so an input that
+  // names pages or lists to build (the removed `changedPageIds`,
+  // `changedListIds`, `changedListTypeIds`) is refused, never ignored.
+  .strict();
 
 /** The audit request a staging build without an explicit one records. */
 const OUTSIDE_CHAT_AUDIT: StagingAuditRequest = {
@@ -1010,9 +1002,6 @@ async function runTrigger(
       target,
       repoRoot,
       publishAt: plan.publishAt,
-      changedPageIds: input.changedPageIds,
-      changedListIds: input.changedListIds,
-      changedListTypeIds: input.changedListTypeIds,
       syncCurrent: publisher.servesCurrentDir,
       retainBuilds: retainedBuildsFor(publisher),
       mediaDelivery: mediaDeliveryFor(publisher),

@@ -103,7 +103,6 @@ const RESERVED_ROOT_FILES: ReadonlySet<string> = new Set([
   "feed.xml",
   "routing-manifest.json",
   "cdn_manifest.json",
-  "render-deps.json",
 ]);
 
 /**

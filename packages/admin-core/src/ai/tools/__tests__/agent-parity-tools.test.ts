@@ -144,10 +144,12 @@ describe("deploy_staging", () => {
     expect(r2.content).toContain("no staging deploy target");
   });
 
-  it("never exposes repoRoot / changedPageIds to the model", async () => {
+  it("never exposes repoRoot or a page list to build to the model", async () => {
     const h = harness({ "deploy.list_targets": () => TARGETS });
-    const r = await run(deployStagingTool, { repoRoot: "/etc" }, h.toolCtx);
-    expect(r.ok).toBe(false);
+    for (const input of [{ repoRoot: "/etc" }, { changedPageIds: [U1] }]) {
+      const r = await run(deployStagingTool, input, h.toolCtx);
+      expect(r.ok).toBe(false);
+    }
     expect(h.calls).toHaveLength(0);
   });
 });

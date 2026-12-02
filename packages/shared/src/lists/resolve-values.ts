@@ -67,13 +67,12 @@ export interface ValueEnv {
   formatDate(iso: string): string;
   /**
    * Resolve term references to vocabulary entries. `field` names the
-   * field for markers; the vocabulary lists are recorded as deps.
+   * field for markers.
    */
   termEntries(refs: readonly string[], field: string): ScopeValue;
   /**
    * #1754 — resolve a `page` field's references to page-shaped entries,
-   * in stored order. `field` names the field for markers; the pages are
-   * recorded as deps.
+   * in stored order. `field` names the field for markers.
    */
   pageRefEntries(refs: readonly string[], field: string): ScopeValue;
 }

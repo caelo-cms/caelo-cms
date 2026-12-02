@@ -220,12 +220,6 @@ export interface GeneratorRunArgs {
   readonly runId: string;
   readonly target: DeployTarget;
   readonly repoRoot: string;
-  /** P13 ideas-pass — incremental deploy: only these pages are re-baked. */
-  readonly changedPageIds?: ReadonlyArray<string>;
-  /** Epic #1107 — changed shared lists / list types: the generator adds
-   *  every page whose render dependencies they reach. */
-  readonly changedListIds?: ReadonlyArray<string>;
-  readonly changedListTypeIds?: ReadonlyArray<string>;
   /** Epic #1107 — first-publication time of never-live pages (see generateSite). */
   readonly publishAt: string;
   /**
@@ -392,15 +386,6 @@ async function runGeneratorProcess(
         runId: args.runId,
         repoRoot: args.repoRoot,
         publishAt: args.publishAt,
-        ...(args.changedPageIds && args.changedPageIds.length > 0
-          ? { changedPageIds: [...args.changedPageIds] }
-          : {}),
-        ...(args.changedListIds && args.changedListIds.length > 0
-          ? { changedListIds: [...args.changedListIds] }
-          : {}),
-        ...(args.changedListTypeIds && args.changedListTypeIds.length > 0
-          ? { changedListTypeIds: [...args.changedListTypeIds] }
-          : {}),
         ...(args.syncCurrent === false ? { syncCurrent: false } : {}),
         ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
         mediaDelivery: args.mediaDelivery,
