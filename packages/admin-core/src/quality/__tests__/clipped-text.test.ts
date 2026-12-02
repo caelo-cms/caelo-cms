@@ -520,6 +520,25 @@ customElements.define("caelo-signup", class extends HTMLElement {
     ]);
   });
 
+  it("bounds a long component name to the schema, so the result still validates", async () => {
+    if (!browser) return;
+    const tag = `caelo-${"x".repeat(150)}`;
+    const { result } = await measure(
+      page(
+        "",
+        `<${tag}></${tag}><script>
+customElements.define("${tag}", class extends HTMLElement {
+  connectedCallback() {
+    this.attachShadow({ mode: "open" }).innerHTML = '<p style="width:120px;overflow:hidden;white-space:nowrap">A hint that is far too long</p>';
+  }
+});
+</script>`,
+      ),
+    );
+    expect(result.clipped[0]?.component).toBe(tag.slice(0, 100));
+    expect(clippedTextMeasurementSchema.safeParse(result).success).toBe(true);
+  });
+
   it("clamps a huge cut to the schema's bound, so the result still validates", async () => {
     if (!browser) return;
     const { result } = await measure(

@@ -259,7 +259,10 @@ export function measureClippedText(
   };
   const componentOf = (el: Element): string | null => {
     const root = el.getRootNode();
-    return root.nodeType === 11 ? (root as ShadowRoot).host.tagName.toLowerCase() : null;
+    // A custom element's name has no length limit; the wire schema's has.
+    return root.nodeType === 11
+      ? (root as ShadowRoot).host.tagName.toLowerCase().slice(0, 100)
+      : null;
   };
   // Text counts while it has a box. Transparent or `visibility: hidden`
   // text is measured too: a hidden dropdown shows the same cut line once
