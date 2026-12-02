@@ -137,3 +137,56 @@ describe("indexCheckedQuery", () => {
     expect("upsert" in indexCheckedQuery(manifest, "adminSchema", inner)).toBe(false);
   });
 });
+
+describe("indexCheckedQuery over format-2 tables (epic #1893)", () => {
+  const rows = [{ id: "r1" }];
+  const inner = { list: async () => rows };
+  const format2 = {
+    schema: {},
+    tables: {
+      subscribers: {
+        description: "Subscribers.",
+        columns: { email: "email", email_hash: "hash", confirmed_at: "timestamp_nullable" },
+        direction: { both: { within: "1h", checks: { email_hash: "row" } } },
+        visitors: { insert: ["email", "email_hash"] },
+        retention: { live: "forever" },
+        dailyCap: 10,
+        indexes: [
+          { columns: ["email_hash"], unique: true, outside: true },
+          { columns: ["confirmed_at"] },
+        ],
+      },
+      mappings: {
+        description: "Mappings.",
+        columns: { page_id: "ref:pages:cascade", key: "string" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [{ columns: ["key"], method: "hash" }],
+      },
+    },
+  } as const;
+
+  it("drives a read by a declared admin index, the environment, a ref column or the host columns", async () => {
+    const q = indexCheckedQuery(format2, "tables", inner);
+    expect(await q.list("subscribers", { confirmed_at: null })).toEqual(rows);
+    expect(await q.list("subscribers", { environment: "live", orderBy: "created_at" })).toEqual(
+      rows,
+    );
+    expect(await q.list("mappings", { page_id: "p" })).toEqual(rows);
+    expect(await q.list("mappings", { key: "k" })).toEqual(rows);
+  });
+
+  it("refuses a read only an outside index drives, and an order a hash index cannot give", async () => {
+    const q = indexCheckedQuery(format2, "tables", inner);
+    await expect(q.list("subscribers", { email_hash: "x" })).rejects.toThrow(
+      'plugin_storage.list: no index covers this read of "subscribers" (it filters by email_hash)',
+    );
+    await expect(q.list("mappings", { orderBy: "key" })).rejects.toThrow(
+      'no index covers this read of "mappings" (it orders by key)',
+    );
+  });
+
+  it("refuses a table tables does not declare", async () => {
+    const q = indexCheckedQuery(format2, "tables", inner);
+    await expect(q.list("nope", {})).rejects.toThrow('table "nope" is not declared in tables');
+  });
+});

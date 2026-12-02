@@ -25,6 +25,14 @@ import {
   type PluginIndexes,
   type PluginStorageZone,
 } from "./indexes.js";
+import {
+  columnKind,
+  normalizeTableIndexes,
+  type PluginTableDecl,
+  type PluginTables,
+  tableHasDraft,
+  tableHasEnvironment,
+} from "./tables.js";
 
 /** The columns one `list()` reads by. */
 export interface ListIndexAccess {
@@ -157,11 +165,42 @@ export function listIndexRefusal(args: {
   );
 }
 
+/**
+ * Epic #1893 — the first columns of the indexes the host builds on a
+ * format-2 table's admin twin (`adminTablesFromSpec`,
+ * `plugin-sandbox/src/tables-schema.ts`): `id`, every declared index that
+ * is not `outside`, `(environment, created_at)` on a table with an
+ * environment, each `ref:` column, `caelo_import_id`, and the branch
+ * column (a table with a draft) or `caelo_deleted_at` (without). The
+ * indexes of declared list sources are left out: a test that reads by a
+ * source's key alone is stricter than the host, never looser.
+ */
+export function tableIndexLeads(decl: PluginTableDecl): IndexLeads {
+  const any = new Set<string>(["id"]);
+  const ordered = new Set<string>(["id"]);
+  const add = (column: string, btree: boolean) => {
+    any.add(column);
+    if (btree) ordered.add(column);
+  };
+  for (const index of normalizeTableIndexes(decl.indexes)) {
+    const lead = index.columns[0];
+    if (lead !== undefined && !index.outside) add(lead, index.method === "btree");
+  }
+  if (tableHasEnvironment(decl)) add("environment", true);
+  for (const [column, spec] of Object.entries(decl.columns))
+    if (columnKind(spec) === "ref") add(column, true);
+  add("caelo_import_id", true);
+  add(tableHasDraft(decl) ? "caelo_chat_branch_id" : "caelo_deleted_at", true);
+  return { any, ordered };
+}
+
 /** The parts of a plugin definition the read rule needs. */
 export interface IndexedStorageManifest {
   readonly schema: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly adminSchema?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly indexes?: PluginIndexes;
+  /** Manifest format 2: the plugin's tables (zone `"tables"`). */
+  readonly tables?: PluginTables;
 }
 
 /**
@@ -172,29 +211,42 @@ export interface IndexedStorageManifest {
  * operation fails with, so a test that reaches the read fails before the
  * plugin ships (#1536). Other methods pass through.
  *
+ * A plugin of manifest format 2 passes the zone `"tables"`: its
+ * `ctx.adminQuery` reads every one of its `tables` ({@link tableIndexLeads}).
+ *
  * @example
  * ```ts
  * import plugin from "./index.js";
  * const q = indexCheckedQuery(plugin, "adminSchema", { list: async () => rows });
+ * const t = indexCheckedQuery(plugin, "tables", { list: async () => rows }); // format 2
  * ```
  */
 export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promise<unknown> }>(
   manifest: IndexedStorageManifest,
-  zone: PluginStorageZone,
+  zone: PluginStorageZone | "tables",
   inner: Q,
 ): Q {
-  const tables = zone === "schema" ? manifest.schema : (manifest.adminSchema ?? {});
   const family = zone === "schema" ? "plugin_public_storage" : "plugin_storage";
-  const check = (label: string, table: string, filter: Readonly<Record<string, unknown>>) => {
-    const columns = tables[table];
+  const leadsOf = (label: string, table: string): IndexLeads => {
+    if (zone === "tables") {
+      const decl = manifest.tables?.[table];
+      if (!decl) throw new Error(`${label}: table "${table}" is not declared in tables`);
+      return tableIndexLeads(decl);
+    }
+    const columns = (zone === "schema" ? manifest.schema : (manifest.adminSchema ?? {}))[table];
     if (!columns) throw new Error(`${label}: table "${table}" is not declared in ${zone}`);
+    return declaredIndexLeads({ zone, columns, indexes: manifest.indexes, table });
+  };
+  const check = (label: string, table: string, filter: Readonly<Record<string, unknown>>) => {
+    const leads = leadsOf(label, table);
     const access = listAccessOfFilter(filter);
     if (readsByColumn(access)) {
       const refusal = listIndexRefusal({
         label,
-        zone,
+        // The host words a format-2 refusal as its private zone's.
+        zone: zone === "tables" ? "adminSchema" : zone,
         table,
-        leads: declaredIndexLeads({ zone, columns, indexes: manifest.indexes, table }),
+        leads,
         access,
       });
       if (refusal) throw new Error(refusal);
