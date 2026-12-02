@@ -40,7 +40,21 @@ The gateway registers its sender as a visitor-write hook (`registerVisitorWriteH
 
 ## The admin sends from decided calls only
 
-`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). The sandbox wire has no `email.send` yet, so a runtime-installed plugin cannot send a declared mail itself; its insert and operation mails still go out through the hooks. It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel or an approved tool call sends. A mail declared `on` an insert the team makes in the admin goes out when the inserting code calls `ctx.email.send({ mail, row })`; a team lookup matches that row. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
+`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel, an approved tool call or a system call sends. A mail declared `on` an insert the team makes in the admin goes out when the inserting code calls `ctx.email.send({ mail, row })`; a team lookup matches that row. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
+
+## One send for every plugin (#1735)
+
+A shipped and a runtime-installed plugin send the same declared mails under the same rules (CLAUDE.md §2, one plugin model). The installed one calls `ctx.email.send({ mail, to?, row?, values?, token?, unsubscribeRecipientId? })` from the Deno sandbox; the call crosses the broker as `email.send`, one strict object checked by Zod (`sandbox-runtime.ts`): a mail name, an address, a bounded row, string slots, a token and a recipient id. Nothing of a free-form mail crosses: no subject, no HTML, no sender, no header. The host handle then holds what it holds for a shipped plugin:
+
+- **Its own mails only.** The mail must be one the plugin declares (an inherited name like `constructor` is not). The template is the reviewed one or the site's version of it, rendered under the mail HTML rules (`render.ts`); a mail that breaks them is recorded as failed and the plugin learns why in `notes`.
+- **To whom the declaration says.** A team mail takes no `to`: it goes to the team the site set for it, never to an address the plugin adds. A recipient mail needs `to`. A `field` or `request` mail takes the address from `row` or `to`, capped per recipient like any other.
+- **From a decided call.** The origin rule above, for both provenances (`NO_MAIL_ORIGINS`: render, feed, batch, chat).
+- **The `email` grant.** Without the receipt the plugin has no `ctx.email` at all.
+- **Three caps in one ledger** (`public_mail_deliveries.reserve_declared`, under the ledger's advisory lock, so parallel sends cannot overshoot): the address's daily cap, the site's hourly cap, and the plugin's own daily cap. A plugin that declares mails must declare `capabilityConstraints.email.maxDailySends` (1 to 100,000; `checkMails`). The Owner sees it on the approval card, and it binds the artifact: for a runtime-installed plugin from the `email` receipt of its running version, for a shipped plugin from its approved manifest (cms_admin 1059 indexes the count). Every mail but a test mail counts; one recorded as `not-set-up` does not. Past the cap the mail is skipped as `plugin-cap` with the next step in `notes`; a plugin whose approved version holds no cap sends nothing (`plugin-no-cap`). A higher cap is a new version the Owner approves.
+
+The gateway's mails are declared too, but no plugin code runs there (#1340): a visitor's write sends them, and the gateway's ledger caps them per address, per hour for the site and per team. The plugin's daily cap counts the admin's sends, the only ones a plugin starts itself.
+
+The free-form `send({ to, subject, html })` stays for shipped format-1 plugins until package D moves them to `mails`; a runtime-installed plugin never gets it.
 
 ## Settings → Email: the gateways' mail
 
@@ -60,5 +74,7 @@ The gateway registers its sender as a visitor-write hook (`registerVisitorWriteH
 - `admin-core/src/__tests__/mail-design.integration.test.ts`: the design ops (frame, templates on a chat's branch, preview, test mail).
 - `admin-core/src/__tests__/mail-release.integration.test.ts`: a Stage and Publish live carry the frame, templates, team rows and staging hashes; the admin's operation hook and campaign sends.
 - `admin-core/src/__tests__/gateway-mail-settings.integration.test.ts`: the settings, the proposal gate, the key store, the health line.
+- `admin-core/src/__tests__/external-plugin-declared-mail.integration.test.ts`: an installed plugin, approved and activated, sends its campaign through the sandbox in the live design; adversarial: a mail it did not declare, a recipient on its team mail, a free-form mail, a `<script>` in an HTML value, a render and a feed call, past its daily cap, parallel sends, a package without a cap (not staged), no cap approved.
+- `plugin-host/src/sandbox-ai-email.test.ts`, `capabilities-brokered-calls.test.ts`, `external-capability-parity.test.ts`: the wire carries a declared mail only; the handle's rules for both provenances.
 - `apps/admin/e2e/settings-email-gateway-mail.browser.ts`: Settings → Email.
 - `packages/plugins/{forms,comments,newsletter,auth}/src/mails.test.ts`: the plugins' declarations pass the manifest checks.
