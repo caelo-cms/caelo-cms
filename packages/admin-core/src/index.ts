@@ -171,6 +171,8 @@ export { approverPermissionsOf } from "./ops/_approver-permission.js";
 export * from "./ops/auth.js";
 // The Draft changes panel: one conversation's changes in the operator's words.
 export type { DraftSummary, DraftSummaryRow } from "./ops/chat/draft-summary.js";
+// Epic #1893 — module templates: the library's copies of plugin templates.
+export type { TemplateCopy } from "./ops/content/module-templates.js";
 // #971 — credentials an approval produced, collected by the approver in the admin.
 export {
   type CredentialHandoffRef,

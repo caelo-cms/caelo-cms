@@ -86,6 +86,7 @@ import { timedStep } from "./load-timing.js";
 import { resetLocalLoadOutcomes } from "./local-availability.js";
 import { resolveTrustRoot, unapprovedCapabilities } from "./manifest-definition.js";
 import { registerOperationHook } from "./operation-hooks.js";
+import { assertModuleTemplates } from "./page-data/module-templates.js";
 import { declarePageDataSources, registerPageDataSources } from "./page-data/registry.js";
 import { CONFIG_OPS, withHostConfigTables } from "./plugin-config.js";
 import { inactiveRequiredPlugins, requirementsMessage } from "./plugin-dependencies.js";
@@ -1729,6 +1730,9 @@ function preflightRegistration(
     pluginListSourcesRegistry.declare(def.slug, codeSources);
   }
   declarePageDataSources(def);
+  // Epic #1893 — a module template must pass as a module before the
+  // plugin runs (the checks modules.create runs, set by admin-core).
+  assertModuleTemplates(def);
 }
 
 /**

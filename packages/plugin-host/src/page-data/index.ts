@@ -7,6 +7,7 @@
 
 export * from "./declarations.js";
 export * from "./live-regions.js";
+export * from "./module-templates.js";
 export * from "./preview.js";
 export * from "./read.js";
 export * from "./regions.js";

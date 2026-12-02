@@ -80,6 +80,18 @@ export const addPluginToPageTool: ToolDefinitionWithHandler<
         content: `plugin "${input.pluginSlug}" is not loaded. Check /settings/plugins for installed plugins; the slug must match exactly.`,
       };
     }
+    // Epic #1893 — a plugin that ships module templates shows its data
+    // through a copy of one, never through a placeholder.
+    if ((loaded.definition.moduleTemplates?.length ?? 0) > 0) {
+      return {
+        ok: false,
+        content: `plugin "${loaded.slug}" ships ready-made modules instead of a placeholder. Nothing was placed. Copy one with insert_module_template (list_module_templates shows them), with target/targetRef/blockName to place it in the same call.`,
+        nextAction: {
+          tool: "list_module_templates",
+          reason: `pick a template of "${loaded.slug}" and copy it with insert_module_template`,
+        },
+      };
+    }
     // #1829 — a placeholder is filled only by a plugin's staticRender. For
     // any other plugin it stays an empty box on the built page while the
     // tool reports success, which is how a placed form showed nothing.

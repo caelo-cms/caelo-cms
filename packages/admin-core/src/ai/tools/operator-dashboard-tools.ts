@@ -15,7 +15,9 @@
  * and render only what the model needs.
  */
 
+import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
 import type { contentFeedStatusOp } from "../../ops/content_feed_pass.js";
@@ -33,7 +35,8 @@ import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_
 import { describeError, toolError } from "./_describe-error.js";
 import { makeListReadTool } from "./_list-read-tool.js";
 import { makeReadTool } from "./_make-read-tool.js";
-import type { ToolDefinitionWithHandler } from "./dispatch.js";
+import type { ToolContext, ToolDefinitionWithHandler } from "./dispatch.js";
+import { copiesLine, templateCopies } from "./list-module-templates.js";
 
 type OpValue<O extends { output: z.ZodType }> = z.infer<O["output"]>;
 
@@ -264,6 +267,29 @@ function contentFeedLine(
   }
 }
 
+/**
+ * Epic #1893 — one line per module template: its copies, and UPDATE
+ * OFFERED where a copy was made from another version than the running one.
+ * A plugin that does not run shows the names its manifest declares.
+ */
+async function moduleTemplateLines(
+  ctx: ExecutionContext,
+  toolCtx: ToolContext,
+  plugin: { readonly id: string; readonly slug: string },
+  declared: readonly unknown[],
+): Promise<string[]> {
+  const running = runningModuleTemplates(plugin.slug);
+  if (running.length === 0) {
+    return [`module templates (not running): ${names(declared).join(", ")}`];
+  }
+  const copies = await templateCopies(ctx, toolCtx, [plugin.id]);
+  if (!copies.ok) return [`module templates: copies unavailable (${copies.message})`];
+  return running.map(
+    (t) =>
+      `module template ${t.template.name}: ${copiesLine(t, copies.value.get(`${t.pluginId}/${t.template.name}`) ?? [])}`,
+  );
+}
+
 export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
   name: "get_plugin",
   description:
@@ -298,6 +324,10 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
           : "(none)"
       }${m.config ? "; has settings (get_plugin_config)" : ""}`,
     ];
+    // Epic #1893 — its ready-made modules and the library's copies of them.
+    if (Array.isArray(m.moduleTemplates) && m.moduleTemplates.length > 0) {
+      lines.push(...(await moduleTemplateLines(ctx, toolCtx, plugin, m.moduleTemplates)));
+    }
     const h = plugin.health;
     lines.push(
       `health: ${h.state} (servers: ${h.servers.loaded} loaded, ${h.servers.failing} failing)`,

@@ -79,8 +79,8 @@ export function declaredSourceSpec(source: PluginDeclaredSource): PluginListSour
   };
 }
 
-/** JSON with sorted keys, so equal declarations hash equally. */
-function stableJson(value: unknown): string {
+/** JSON with object keys sorted, so equal values give equal digests. */
+export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value !== null && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
