@@ -442,9 +442,11 @@ const PENDING_PROBE_LIMIT = 1000;
  * to {@link PENDING_PROBE_LIMIT} headers the third is one index lookup per
  * header and snapshot table, sized by what is pending; above that the
  * planner decides with the real number of headers, and the read is
- * bounded by the tables (see the two branches below). One statement that joined the snapshot tables to a
- * `pending` CTE left the count to the planner's estimate, which takes the shared
- * draft for thousands of pending headers (it multiplies "the draft's" by
+ * bounded by the tables (see the two branches below).
+ *
+ * Why not one statement: joining the snapshot tables to a `pending` CTE
+ * left the count to the planner's estimate, which takes the shared draft
+ * for thousands of pending headers (it multiplies "the draft's" by
  * "`staged_at IS NULL`", and every main-line header is that too). On
  * searchVIU (2026-12-01: 52 pending headers, 12,087 expected) the plan
  * hashed the CTE against sequential scans of four snapshot tables at a
