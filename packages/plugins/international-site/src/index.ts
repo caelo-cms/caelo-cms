@@ -38,7 +38,6 @@
 import { escapeHtml } from "@caelo-cms/plugin-component-kit";
 import {
   type AiWorkItem,
-  BULK_KEYS_MAX,
   type ContentFeedArgs,
   type ContentFeedCall,
   type ContentFeedDraftArgs,
@@ -49,7 +48,6 @@ import {
   type PageUrlStyle,
   type PluginAdminQuery,
   type PluginAi,
-  type PluginChanges,
   type PluginContextTier1,
   type PluginWrite,
   type SitemapContribution,
@@ -74,12 +72,7 @@ import {
   setChromeVariants,
   translateChrome,
 } from "./chrome-ops.js";
-import {
-  BACKFILLED_HASH,
-  judgeDraftChanges,
-  SOURCE_HASH_BACKFILL_KEY,
-  SOURCE_HASH_BACKFILL_PROGRESS_KEY,
-} from "./draft-feed.js";
+import { judgeDraftChanges } from "./draft-feed.js";
 import { languageToolbarState } from "./editor-toolbar.js";
 import { GLOSSARY_RUN_BYTES, judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
 import { hreflangSet } from "./hreflang.js";
@@ -100,12 +93,8 @@ import {
 } from "./page-prop-move.js";
 import {
   currentSourceFingerprint,
-  loadPageSources,
-  loadPageTypes,
   outcomeNextStep,
-  type PageSource,
   pageFieldStates,
-  pageSourceFingerprint,
   pageTranslationBasis,
   preparePageTranslation,
   recordCopiedFields,
@@ -239,168 +228,6 @@ function aiOf(ctx: unknown): PluginAi {
     );
   }
   return ai;
-}
-
-/**
- * Variants one backfill step checks at most. Each needs its source page's
- * content; a step is one worker tick, so a large site is filled over a few
- * ticks instead of in one long call (#1287).
- */
-const SOURCE_HASH_BACKFILL_BATCH = 100;
-
-/**
- * Per group, its source page's content and fingerprint now; null when the
- * group has no source, or its source page is deleted. Either way there is
- * nothing to compare a translation with, so callers leave the group's
- * variants as they are: a deleted source's translations are not "out of
- * date", and an undo of the delete makes them comparable again.
- *
- * #1843 — read for all the groups at once: the groups' source rows in one
- * read per 10,000 groups and their pages in one per 1000, where each group
- * took a read of its own (plus one of its page). A page's SEO texts and
- * placements are still core reads of one page each.
- */
-async function sourcesOfGroups(
-  deps: Pick<ChromeDeps, "q" | "cms" | "listTypes">,
-  groupIds: readonly string[],
-): Promise<Map<string, SourceNow | null>> {
-  const out = new Map<string, SourceNow | null>();
-  const groups = [...new Set(groupIds)];
-  for (const g of groups) out.set(g, null);
-  if (groups.length === 0) return out;
-  const sourcePage = new Map<string, string>();
-  for (let i = 0; i < groups.length; i += BULK_KEYS_MAX) {
-    const rows = (await deps.q.readByKeys(
-      "page_variants",
-      "group_id",
-      groups.slice(i, i + BULK_KEYS_MAX),
-    )) as unknown as PageVariantRow[];
-    for (const r of rows)
-      if (r.translation_status === "source") sourcePage.set(r.group_id, r.page_id);
-  }
-  if (sourcePage.size === 0) return out;
-  // #1819 — the page types decide which properties are translated.
-  const contents = await loadPageSources(
-    deps,
-    [...sourcePage.values()],
-    deps.listTypes,
-    await loadPageTypes(deps),
-  );
-  for (const [groupId, pageId] of sourcePage) {
-    const content = contents.get(pageId);
-    if (content) out.set(groupId, { hash: await pageSourceFingerprint(content), content });
-  }
-  return out;
-}
-
-/** A group source's content now and its fingerprint. */
-interface SourceNow {
-  readonly hash: string;
-  readonly content: PageSource;
-}
-
-/**
- * #1267 — the backfill of `page_variants.source_hash` (rule 3: every
- * derived structure has one). Every variant that is up to date and has no
- * hash (translated before #1267) adopts its source's current fingerprint,
- * so neither the first rebuild nor the first source change after the
- * upgrade flags a translation nobody touched. Variants already
- * `needs_update` stay as they are.
- *
- * Runs as the `source-hash-backfill` worker, one bounded step per tick, and
- * only while the plugin's change cursor is continuous (its draft feed's,
- * #1843): then every change since the variants were last checked is
- * delivered after this, and flags them (see {@link BACKFILLED_HASH}). With
- * the cursor gone (a fresh or repeated activation) the draft feed's full
- * pass decides first, and records the backfill as done
- * (./draft-feed.ts). Between steps the variants not
- * reached yet carry no hash, which any change to their source flags — the
- * same outcome a change delivered before the backfill had.
- *
- * #1287 — it used to run whole from `onActivate`. Reading every source
- * page's content in that one call passed the database's statement timeout
- * on a large site, which failed the activation, so the plugin did not run
- * at all and every Stage failed on its missing language links. A one-time
- * repair of the plugin's own rows is no precondition for running: here a
- * failing step is recorded under the plugin (#1008) and retried on the
- * next tick, with the plugin loaded.
- *
- * @returns what the step did and how many variants it gave a hash.
- */
-async function backfillSourceHashesStep(
-  ctx: unknown,
-): Promise<{ status: "done" | "waiting" | "progress" | "finished"; filled: number }> {
-  const q = adminQueryOf(ctx);
-  const done = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  if (done[0]) return { status: "done", filled: 0 };
-  const state = await changesOf(ctx).cursorState();
-  if (!state.continuous) return { status: "waiting", filled: 0 };
-  const progressRows = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_PROGRESS_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  const progressRow = progressRows[0];
-  const progress = (progressRow?.value ?? {}) as { afterId?: string; filled?: number };
-  const rows = (await q.list("page_variants", {
-    translation_status: "up_to_date",
-    source_hash: null,
-    // The store pages `afterId` by ascending id only.
-    orderBy: "id",
-    orderDir: "asc",
-    limit: SOURCE_HASH_BACKFILL_BATCH,
-    ...(progress.afterId ? { afterId: progress.afterId } : {}),
-  })) as unknown as PageVariantRow[];
-  const deps = await chromeDepsOf(ctx);
-  const sources = await sourcesOfGroups(
-    deps,
-    rows.map((r) => r.group_id),
-  );
-  let filled = 0;
-  for (const row of rows) {
-    const current = sources.get(row.group_id) ?? null;
-    // No source to compare with (none, or deleted): left as it is.
-    if (current === null) continue;
-    // A draft-feed batch or its full pass runs beside this worker and may
-    // flag the variant between the read above and this write; only a
-    // variant still up to date and without a hash adopts the baseline.
-    // (A variant translated again carries a hash, so the swap cannot
-    // match a row that went stale and came back.)
-    const adopted = await q.compareAndSwap(
-      "page_variants",
-      row.id,
-      { translation_status: "up_to_date", source_hash: null },
-      { source_hash: `${BACKFILLED_HASH}${current.hash}` },
-    );
-    if (adopted) filled += 1;
-  }
-  const total = (progress.filled ?? 0) + filled;
-  const last = rows.at(-1)?.id;
-  if (rows.length === SOURCE_HASH_BACKFILL_BATCH && last) {
-    const value = { afterId: last, filled: total };
-    if (progressRow) await q.update("settings", progressRow.id, { value });
-    else await q.insert("settings", { key: SOURCE_HASH_BACKFILL_PROGRESS_KEY, value });
-    return { status: "progress", filled };
-  }
-  // The chrome and list statuses need no re-derivation here: the draft
-  // feed's first pass ran before its cursor was continuous, and judged
-  // every page, instance and list (#1843).
-  if (progressRow) await q.delete("settings", progressRow.id);
-  await q.insert("settings", { key: SOURCE_HASH_BACKFILL_KEY, value: { filled: total } });
-  return { status: "finished", filled };
-}
-
-/** #1729 — the cursor of the plugin's draft feed (`change_journal` grant, #1843). */
-function changesOf(ctx: unknown): PluginChanges {
-  const changes = (ctx as { changes?: PluginChanges }).changes;
-  if (!changes) {
-    throw new Error(
-      "international-site: ctx.changes missing — the change_journal capability was not granted",
-    );
-  }
-  return changes;
 }
 
 function adminQueryOf(ctx: unknown): PluginAdminQuery {
@@ -2419,26 +2246,12 @@ export default definePlugin<PluginContextTier1>({
       }
       return { images };
     },
-
-    /**
-     * Worker tick — one step of the source-fingerprint backfill
-     * ({@link backfillSourceHashesStep}); a settings read once it is done.
-     */
-    backfill_source_hashes: async (ctx) => backfillSourceHashesStep(ctx),
   },
   workers: [
     {
       name: "locale-cache-refresh",
       cron: "0 * * * * *",
       operationName: "refresh_locales",
-    },
-    {
-      // #1267 / #1287 — fills translations from before the change journal
-      // with their source's fingerprint, a bounded batch per tick. The
-      // draft feed's full pass supersedes it (draft-feed.ts).
-      name: "source-hash-backfill",
-      cron: "30 * * * * *",
-      operationName: "backfill_source_hashes",
     },
   ],
   tools: [
@@ -2938,10 +2751,22 @@ export default definePlugin<PluginContextTier1>({
         items: "sharedContent",
         lines: "main",
         details: ["shownOn", "module"],
+        // An instance deleted while the plugin did not follow the journal
+        // comes to a full pass's end as gone, so its rows are orphaned.
+        goneFrom: [{ table: "list_value_translations", column: "target", prefix: "instance:" }],
       },
       // A module change re-checks the layout chrome.
       { name: "draft_modules", feed: "draft", items: "modules", lines: "main" },
-      { name: "draft_lists", feed: "draft", items: "lists", lines: "main" },
+      {
+        name: "draft_lists",
+        feed: "draft",
+        items: "lists",
+        lines: "main",
+        goneFrom: [
+          { table: "list_value_translations", column: "target", prefix: "list:" },
+          { table: "term_translations", column: "list_id" },
+        ],
+      },
       // The languages, and a language version removed: every target again.
       {
         name: "draft_own",

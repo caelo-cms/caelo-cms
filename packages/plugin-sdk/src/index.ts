@@ -878,42 +878,6 @@ export const pluginLinkLocations = z
   .object({ locations: z.array(pluginLinkLocation).max(10_000) })
   .strict();
 
-/** Most page ids in one requested fact batch (see {@link pluginAuditFindings}). */
-export const MAX_AUDIT_FACT_BATCH_PAGES = 200;
-
-/**
- * What an `auditFindingsOperation` returns.
- *
- * `factBatches` (answer to the first call only): the pages whose
- * {@link PluginAuditPageFacts} the plugin wants to read, grouped as it
- * needs them side by side (a page and its language versions in one
- * batch). Core then calls the operation once per batch with `facts`, and
- * files the findings of every call. A plugin that needs no facts omits it.
- * A sandboxed (runtime-installed) plugin gets each call as one message of
- * at most 1 MB: a batch whose facts take more arrives as consecutive calls
- * of its pages in the order asked for (with `"own"`, each with its own
- * pages), and a page whose facts alone take more is cut like the caps cut
- * it (`truncatedFacts`). Keep batches that must be read side by side small.
- *
- * `batchPages` (answer to the first call only, #1721): what `pages` the
- * batch calls carry. `"all"` (the default): every page of the build, on
- * every batch call, as the first call had them. `"own"`: only the batch's
- * own pages, plus the `auditRunId` with which the plugin reads any other
- * page of the build it needs through the core operation
- * `quality_audits.staged_pages` (by id or by path). With `"own"` a batch
- * call costs the same on a site of 500 pages and one of 50,000.
- */
-export const pluginAuditFindings = z
-  .object({
-    findings: z.array(pluginAuditFinding).max(499),
-    factBatches: z
-      .array(z.array(z.string().uuid()).min(1).max(MAX_AUDIT_FACT_BATCH_PAGES))
-      .max(5_000)
-      .optional(),
-    batchPages: z.enum(["all", "own"]).optional(),
-  })
-  .strict();
-
 /** A URL as a staged page carries it, resolved against the site. */
 export interface PluginAuditUrl {
   /** The attribute value as the page carries it (entities decoded). */
@@ -1120,35 +1084,6 @@ export interface PluginAuditPageFacts {
   readonly truncatedFacts: readonly PluginAuditFactName[];
 }
 
-/** What an `auditFindingsOperation` is called with: the staged build's pages. */
-export interface PluginAuditFindingsArgs {
-  /**
-   * The staged build's pages: every page on the first call, and on each
-   * batch call unless the first answer said `batchPages: "own"`; then the
-   * batch's own pages only (#1721, see {@link pluginAuditFindings}).
-   */
-  readonly pages: readonly { readonly pageId: string; readonly path: string }[];
-  /** #1651 — the Stage's deploy run the audit checks (its collection releases, say). */
-  readonly runId?: string;
-  /**
-   * Present on the calls that answer a `factBatches` request: the facts
-   * of one batch's pages, in the order requested.
-   */
-  readonly facts?: readonly PluginAuditPageFacts[];
-  /**
-   * #1721 — `"own"` on the batch calls of a plugin whose first answer
-   * said so: `pages` holds only the batch's pages. Absent otherwise.
-   */
-  readonly batchPages?: "own";
-  /**
-   * #1721 — with `batchPages: "own"`: the audit run whose staged pages
-   * `quality_audits.staged_pages` answers (`{auditRunId, pageIds?,
-   * paths?}`). Bound to the run: once the audit has ended, the operation
-   * refuses it.
-   */
-  readonly auditRunId?: string;
-}
-
 /** #1843 — what a `siteAuditOperation` is called with, once per Stage audit. */
 export interface PluginSiteAuditArgs {
   /** The staged build's published pages. */
@@ -1231,121 +1166,6 @@ export type PluginWrite =
 /** What a `writeHintsOperation` is called with. */
 export interface PluginWriteHintsArgs {
   readonly writes: readonly PluginWrite[];
-}
-
-/**
- * Issue #1267 — the core change-journal kinds a plugin may consume
- * (`PluginDefinition.changeConsumer`). Each needs the plugin's read grant
- * of core data (`cms_admin`); the plugin's own storage needs none.
- * `docs/dev/state-and-changes.md` lists what each kind covers.
- */
-export const PLUGIN_CHANGE_KINDS = [
-  "page",
-  "page_terms",
-  "page_seo",
-  "page_layout",
-  "page_module_content",
-  "module",
-  "template",
-  "layout",
-  "layout_module",
-  "content_instance",
-  "list",
-  "list_type",
-  "page_type",
-  "theme",
-  "media",
-  "redirect",
-  "site_defaults",
-] as const;
-
-/** One core kind a plugin consumes. */
-export type PluginChangeKind = (typeof PLUGIN_CHANGE_KINDS)[number];
-
-/**
- * Issue #1267 — what a plugin reacts to, from the change journal. The host
- * runs `operationName` with {@link PluginChangesArgs} whenever committed
- * writes changed a declared kind (woken by the journal, on one instance of
- * the site at a time), and `rebuildOperationName` when the plugin's cursor
- * fell behind the journal's retention (or on its first activation): the
- * full recompute from source. Needs the `change_journal` capability.
- */
-export const pluginChangeConsumerSpec = z
-  .object({
-    /** Operation taking {@link PluginChangesArgs}. */
-    operationName: z.string().min(1).max(120),
-    /**
-     * Operation that recomputes everything the plugin derives: called with
-     * {@link PluginRebuildArgs}, answering {@link PluginRebuildResult}
-     * (resumable chunks, #1729).
-     */
-    rebuildOperationName: z.string().min(1).max(120),
-    /** Core kinds; each needs the `cms_admin` read grant. */
-    kinds: z.array(z.enum(PLUGIN_CHANGE_KINDS)).max(PLUGIN_CHANGE_KINDS.length),
-    /** The plugin's own storage tables (`adminSchema`) it reacts to. */
-    ownTables: z
-      .array(z.string().regex(/^[a-z_][a-z0-9_]*$/))
-      .max(64)
-      .optional(),
-    /**
-     * `main`: only live changes (a chat's change arrives when its Stage
-     * lands it on main). `all`: changes on every branch too, each batch
-     * dispatched in that branch's scope so the plugin's writes land on it.
-     */
-    lines: z.enum(["main", "all"]),
-  })
-  .strict();
-
-export type PluginChangeConsumerSpec = z.infer<typeof pluginChangeConsumerSpec>;
-
-/** One committed change, as a change consumer receives it. */
-export interface PluginChange {
-  readonly kind: PluginChangeKind | "own";
-  readonly op: "insert" | "update" | "delete" | "truncate";
-  /** The entity id (`*` for a truncate). */
-  readonly rowId: string;
-  /** The entity it belongs to, when the kind has one (a placement's page, an instance's module). */
-  readonly parentId: string | null;
-  /** For `own`: the plugin's table. */
-  readonly table: string | null;
-  /** Columns an update changed; null = every column. */
-  readonly changedColumns: readonly string[] | null;
-  /** The snapshot this state was recorded in, and the one it replaced (diff the two). */
-  readonly siteSnapshotId: string | null;
-  readonly prevSnapshotId: string | null;
-}
-
-/**
- * #1729 (decision Q11) — what a `changeConsumer.rebuildOperationName` is
- * called with: nothing at the start, then the `cursor` its previous chunk
- * answered.
- */
-export interface PluginRebuildArgs {
-  readonly cursor?: string;
-}
-
-/**
- * #1729 (Q11) — what a rebuild chunk answers. Anything but `done: false`
- * means the rebuild is done (so a rebuild that recomputes everything in
- * one call needs no change). With `done: false`, `cursor` says where the
- * next chunk starts: the host keeps it on the consumer and calls again
- * with it, at the next tick if not in this one. A chunk that answers the
- * cursor it was given makes no progress and is recorded as a failure.
- */
-export interface PluginRebuildResult {
-  readonly done?: boolean;
-  readonly cursor?: string;
-}
-
-/** Longest cursor a rebuild chunk may answer. */
-export const PLUGIN_REBUILD_CURSOR_MAX = 4096;
-
-/** What a `changeConsumer.operationName` is called with. */
-export interface PluginChangesArgs {
-  /** The branch these changes are on; null = main. The call runs in that scope. */
-  readonly chatBranchId: string | null;
-  /** 1–500 changes, in commit-independent order; at least once. */
-  readonly changes: readonly PluginChange[];
 }
 
 /** What a `writeHintsOperation` returns: sentences for the AI, at most five. */
@@ -1647,13 +1467,21 @@ export const pluginManifest = z
      * `hasStructuredData`.
      */
     hasSitemapEntries: z.literal(true).optional(),
-    /** See `PluginDefinition.auditFindingsOperation` (epic #1107). Must
-     *  name one of `operations`. Needs no capability: it reads like a
-     *  render and only adds findings to the Stage audit. */
-    auditFindingsOperation: z.string().min(1).max(120).optional(),
+    /**
+     * Removed (#1843): page checks are answered from the content feed
+     * (`contentFeed`, the answer's `findings`), checks across pages in
+     * `siteAuditOperation`. Declared only so a manifest that still names it
+     * is refused with that next step instead of an unknown key.
+     */
+    auditFindingsOperation: z
+      .never({
+        error:
+          'auditFindingsOperation was removed (#1843): subscribe to the staged pages in contentFeed (details: ["audit"]) and answer each page\'s findings from that handler; put checks across pages in siteAuditOperation (one call per Stage audit)',
+      })
+      .optional(),
     /** See `PluginDefinition.siteAuditOperation` (#1843). Must name one of
-     *  `operations`; not with `auditFindingsOperation`. Needs no
-     *  capability: it reads like a render and only adds findings. */
+     *  `operations`. Needs no capability: it reads like a render and only
+     *  adds findings. */
     siteAuditOperation: z.string().min(1).max(120).optional(),
     /** See `PluginDefinition.writeHintsOperation`. Must name one of
      *  `operations`. Needs no capability: it reads like a render and only
@@ -1670,10 +1498,18 @@ export const pluginManifest = z
      *  `operations`. Needs no capability: it only switches files core
      *  builds from what the sitemap already lists. */
     agentFilesOperation: z.string().min(1).max(120).optional(),
-    /** See `PluginDefinition.changeConsumer` (#1267). Its operations must
-     *  be in `operations`; it needs `change_journal`, and each core kind
-     *  the `cms_admin` read grant. */
-    changeConsumer: pluginChangeConsumerSpec.optional(),
+    /**
+     * Removed (#1843): a plugin follows site changes through the content
+     * feed's draft subscriptions (`contentFeed`, `feed: "draft"`), which
+     * hand it the changed items with their content. Declared only so a
+     * manifest that still names it is refused with that next step.
+     */
+    changeConsumer: z
+      .never({
+        error:
+          'changeConsumer was removed (#1843): subscribe in contentFeed with feed: "draft" (items pages, modules, sharedContent, lists or ownRows) and derive your rows from the items each call hands you; the draft feed\'s full pass replaces the rebuild operation',
+      })
+      .optional(),
     /** Grants this plugin asks for. A request grants nothing: the Owner
      *  approves each one for this exact artifact (CMS_REQUIREMENTS §14.5). */
     requestedCapabilities: z.array(pluginCapability).optional(),
@@ -1835,6 +1671,27 @@ export const pluginManifest = z
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "group"],
             `contentFeed ownRows groups "${own.table}" by "${own.group}", which adminSchema.${own.table} does not declare`,
+          );
+      }
+    }
+    for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
+      for (const [j, gone] of (sub.goneFrom ?? []).entries()) {
+        const path = ["contentFeed", "subscriptions", i, "goneFrom", j];
+        const table = m.adminSchema?.[gone.table];
+        if (sub.feed !== "draft" || sub.items === "ownRows")
+          issueAt(
+            path,
+            "goneFrom names items of a draft subscription to pages, modules, sharedContent or lists",
+          );
+        else if (!table)
+          issueAt(
+            path,
+            `contentFeed goneFrom names "${gone.table}", which adminSchema does not declare`,
+          );
+        else if (!(gone.column in table))
+          issueAt(
+            path,
+            `contentFeed goneFrom reads "${gone.table}.${gone.column}", which adminSchema.${gone.table} does not declare`,
           );
       }
     }
@@ -2014,29 +1871,11 @@ export const pluginManifest = z
       }
       sourceNames.add(src.name);
     }
-    if (
-      m.auditFindingsOperation !== undefined &&
-      !m.operations.includes(m.auditFindingsOperation)
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["auditFindingsOperation"],
-        message: `auditFindingsOperation "${m.auditFindingsOperation}" is not one of the plugin's operations`,
-      });
-    }
     if (m.siteAuditOperation !== undefined && !m.operations.includes(m.siteAuditOperation)) {
       ctx.addIssue({
         code: "custom",
         path: ["siteAuditOperation"],
         message: `siteAuditOperation "${m.siteAuditOperation}" is not one of the plugin's operations`,
-      });
-    }
-    if (m.siteAuditOperation !== undefined && m.auditFindingsOperation !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["siteAuditOperation"],
-        message:
-          "declare siteAuditOperation or auditFindingsOperation, not both: page findings come from the content feed (contentFeed answers' findings), and siteAuditOperation is the one whole-site call per Stage audit",
       });
     }
     // #1155 — a plugin-data build refreshes `staticRender` output, so a
@@ -2058,41 +1897,6 @@ export const pluginManifest = z
             code: "custom",
             path: ["bakedData", "triggers", i, "operation"],
             message: `bakedData trigger "${t.operation}" is not one of the plugin's operations`,
-          });
-        }
-      }
-    }
-    if (m.changeConsumer !== undefined) {
-      const caps = new Set(m.requestedCapabilities ?? []);
-      for (const key of ["operationName", "rebuildOperationName"] as const) {
-        if (!m.operations.includes(m.changeConsumer[key])) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["changeConsumer", key],
-            message: `changeConsumer.${key} "${m.changeConsumer[key]}" is not one of the plugin's operations`,
-          });
-        }
-      }
-      if (!caps.has("change_journal")) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["changeConsumer"],
-          message: "changeConsumer needs the change_journal capability",
-        });
-      }
-      if (m.changeConsumer.kinds.length > 0 && !caps.has("cms_admin")) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["changeConsumer", "kinds"],
-          message: "consuming core kinds needs the cms_admin read grant",
-        });
-      }
-      for (const t of m.changeConsumer.ownTables ?? []) {
-        if (!m.adminSchema || !(t in m.adminSchema)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["changeConsumer", "ownTables"],
-            message: `changeConsumer.ownTables "${t}" is not a table of the plugin's adminSchema`,
           });
         }
       }
@@ -2210,8 +2014,8 @@ export interface PluginQueryFilter {
    * #1213 — rows whose column holds one of the listed values, per column
    * (AND-combined with every other filter). 1–1000 non-null scalar values
    * per column; jsonb columns are refused. One read instead of one read
-   * per value. `id` may be listed too (#1269): the rows a change of the
-   * plugin's own tables names (`PluginChange.rowId`).
+   * per value. `id` may be listed too (#1269): the rows a draft-feed item
+   * of the plugin's own tables names.
    */
   readonly anyOf?: Readonly<Record<string, ReadonlyArray<string | number | boolean>>>;
   /**
@@ -2905,12 +2709,6 @@ export interface PluginContext {
    */
   readonly chatTools?: PluginChatTools;
   /**
-   * #1729 — the plugin's own change consumer. Present on the admin side
-   * for a plugin with the `change_journal` grant that declares a
-   * `changeConsumer`; it needs no `cms_admin` grant.
-   */
-  readonly changes?: PluginChanges;
-  /**
    * #1843 — the plugin's own place in the content feed (ask for a full
    * pass). Present on the admin side for a plugin with the `page_output`
    * grant that declares `contentFeed`, outside renders and feed calls.
@@ -2922,20 +2720,6 @@ export interface PluginContext {
    * Present on the admin side for a plugin that declares such a kind.
    */
   readonly imports?: PluginImports;
-}
-
-/** #1729 — what a plugin may ask about its own change consumer (`ctx.changes`). */
-export interface PluginChanges {
-  /**
-   * Whether the consumer's cursor is continuous — its declared change
-   * consumer's, or else its draft feed's (#1843, a draft subscription's full
-   * pass is that consumer's rebuild): it exists, no rebuild is
-   * pending, and the journal's retention has not passed it. Only then has
-   * every change since the plugin's derived state was last correct been
-   * (or is about to be) delivered, so only then may a plugin adopt the
-   * current content as its baseline instead of waiting for its rebuild.
-   */
-  cursorState(): Promise<{ readonly continuous: boolean }>;
 }
 
 /** Reads a plugin's configuration (#1645). Missing stored configuration is an error, never a silent default. */
@@ -3704,49 +3488,10 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly linkLocationsOperation?: string;
   /**
-   * Epic #1107 — Stage-audit contributions: an operation in `operations`
-   * taking {@link PluginAuditFindingsArgs} (`{pages: [{pageId, path}]}`,
-   * the published pages of the staged build) and returning
-   * `{findings: PluginAuditFinding[]}` (see {@link pluginAuditFinding}).
-   * Core calls it once per Stage audit as a render (read-only) invocation
-   * on the main line — what the staged build was rendered from — and
-   * files each finding under `plugin.<slug>/<rule>` in the same report
-   * as core's checks. A finding may name only a page passed in. A
-   * failing call or a malformed answer fails the audit loudly (no
-   * silent "no findings").
-   *
-   * A plugin that checks the rendered pages asks for their facts: the
-   * first call's answer names `factBatches` (page ids, grouped), and core
-   * calls the operation again once per batch with `facts`
-   * ({@link PluginAuditPageFacts}). Findings of every call land in the
-   * report; an identical finding from two calls is filed once.
-   *
-   * Each call has its own time budget (60 s, #1632), and the check as a
-   * whole has the audit's ceiling for one check (5 minutes); core makes
-   * up to 4 batch calls at once (#1721), so a batch call must not depend
-   * on another's. Read site-wide data in the first call, and in a batch
-   * call only what its pages show: a batch then costs the same on a small
-   * and a large site, and the batches add up to the site's size, not
-   * batches × site. A plugin whose batch calls need only some pages of
-   * the build answers `batchPages: "own"` (see {@link pluginAuditFindings})
-   * and reads them through `quality_audits.staged_pages`: the page list
-   * then crosses once per audit, not with every batch.
-   *
-   * @example
-   *   audit_findings: async (_ctx, { pages }) => ({
-   *     findings: [{
-   *       rule: "translation-missing", severity: "error", pageId: pages[0].pageId,
-   *       message: "Translation missing: the German version of the menu entry \"Docs\" is empty.",
-   *       fix: { tool: "translate_variant", hint: "translate the entry, then Stage again" },
-   *     }],
-   *   }),
-   */
-  readonly auditFindingsOperation?: string;
-  /**
    * #1843 — the plugin's whole-site Stage-audit call: an operation in
    * `operations` taking {@link PluginSiteAuditArgs} (`{runId, pages}`, the
    * Stage's deploy run and its published pages) and returning
-   * `{findings: PluginAuditFinding[]}` (no `factBatches`). Core calls it
+   * `{findings: PluginAuditFinding[]}`. Core calls it
    * ONCE per Stage audit, as a render (read-only) invocation, after every
    * plugin of the content feed has caught up: for checks that span pages
    * or read the Stage's own index (test queries against a search index,
@@ -3809,28 +3554,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *   agent_files: async (ctx) => ({ llmsTxt: (await ctx.config.get()).llms_txt === true }),
    */
   readonly agentFilesOperation?: string;
-  /**
-   * Issue #1267 — what this plugin reacts to from the change journal
-   * ({@link PluginChangeConsumerSpec}). Replaces the domain-event outbox
-   * (`ctx.events`) and the module-change push: one mechanism, gated per
-   * kind by the plugin's read grants.
-   *
-   * @example
-   *   changeConsumer: {
-   *     operationName: "on_changes",
-   *     rebuildOperationName: "rescan_all",
-   *     kinds: ["module", "content_instance"],
-   *     lines: "all",
-   *   },
-   *   operations: {
-   *     on_changes: async (ctx, { changes }) => {
-   *       const moduleIds = changes.filter((c) => c.kind === "module").map((c) => c.rowId);
-   *       // … re-judge just these, in the batch's branch scope …
-   *     },
-   *     rescan_all: async (ctx) => {  … },
-   *   },
-   */
-  readonly changeConsumer?: PluginChangeConsumerSpec;
   /**
    * Epic #1107 — the I/O half of `listSources`: an operation in
    * `operations` taking `{pageIds: string[], pageUrlStyle: PageUrlStyle}`
@@ -4037,12 +3760,10 @@ export function manifestFromDefinition(def: {
   readonly shareImagesOperation?: string;
   readonly structuredDataOperation?: string;
   readonly sitemapEntriesOperation?: string;
-  readonly auditFindingsOperation?: string;
   readonly siteAuditOperation?: string;
   readonly writeHintsOperation?: string;
   readonly writeHintsKinds?: ReadonlyArray<PluginWriteKind>;
   readonly agentFilesOperation?: string;
-  readonly changeConsumer?: PluginChangeConsumerSpec;
   readonly requestedCapabilities?: ReadonlyArray<PluginCapability>;
   readonly capabilityReasons?: PluginManifest["capabilityReasons"];
   readonly capabilityConstraints?: PluginManifest["capabilityConstraints"];
@@ -4133,12 +3854,10 @@ export function manifestFromDefinition(def: {
     ...(def.structuredDataOperation ? { hasStructuredData: true as const } : {}),
     ...(def.sitemapEntriesOperation ? { hasSitemapEntries: true as const } : {}),
     hasListResolve: Boolean(def.listResolveOperation),
-    ...(def.auditFindingsOperation ? { auditFindingsOperation: def.auditFindingsOperation } : {}),
     ...(def.siteAuditOperation ? { siteAuditOperation: def.siteAuditOperation } : {}),
     ...(def.writeHintsOperation ? { writeHintsOperation: def.writeHintsOperation } : {}),
     ...(def.writeHintsKinds ? { writeHintsKinds: [...def.writeHintsKinds] } : {}),
     ...(def.agentFilesOperation ? { agentFilesOperation: def.agentFilesOperation } : {}),
-    ...(def.changeConsumer ? { changeConsumer: def.changeConsumer } : {}),
     ...(def.requestedCapabilities ? { requestedCapabilities: [...def.requestedCapabilities] } : {}),
     ...(def.capabilityReasons ? { capabilityReasons: def.capabilityReasons } : {}),
     ...(def.capabilityConstraints ? { capabilityConstraints: def.capabilityConstraints } : {}),

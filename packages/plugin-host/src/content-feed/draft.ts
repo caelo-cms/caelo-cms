@@ -78,6 +78,7 @@ import { hostAdminQueryFor } from "../capabilities.js";
 import {
   BATCH,
   CLAIM_MS,
+  changeConsumerName,
   type DrainLimits,
   type DrainReport,
   draftConsumerName,
@@ -1377,11 +1378,9 @@ export async function drainDraftFeed(
     pluginId: d.sub.plugin.pluginId,
     holder,
     leaseMs: claimMs,
-    // A plugin that moved its own consumer onto the draft feed: its old
-    // cursor goes with the new consumer's creation.
-    ...(d.sub.plugin.definition.changeConsumer
-      ? {}
-      : { retire: `plugin:${d.sub.plugin.pluginId}` }),
+    // The consumer of a plugin's `changeConsumer` before #1843: its cursor
+    // goes with the new consumer's creation.
+    retire: changeConsumerName(d.sub.plugin.pluginId),
   });
   /** Stops a subscriber's drain; records the failure unless the dispatcher did. */
   const fail = async (d: Drained, message: string, recorded: boolean) => {
@@ -1622,9 +1621,13 @@ async function beginPass(
           : s.digest !== d.digest
             ? "settings"
             : "request";
-  const { total } = await op<{ total: number }>("content_feed.draft_count", {
-    kinds: passKinds(d.sub),
-  });
+  // A plugin subscribed to its own written rows only walks no core item:
+  // its pass is its final call (wave 5 found the count refusing no kinds).
+  const kinds = passKinds(d.sub);
+  const total =
+    kinds.length === 0
+      ? 0
+      : (await op<{ total: number }>("content_feed.draft_count", { kinds })).total;
   await op("content_feed.draft_step", {
     kind: "begin",
     pluginId: d.sub.plugin.pluginId,
@@ -1705,6 +1708,15 @@ async function runPass(
   let [kind, after] = parseCursor(from, kinds);
   for (let chunk = 0; chunk < maxChunks; chunk++) {
     if (kind === null) {
+      // Items deleted while the plugin did not follow: handed over first,
+      // as their deletion would have come (an interrupted end hands them
+      // over again, which judges the same).
+      for (const [goneKind, ids] of await goneItemsOf(d.sub, query))
+        for (let i = 0; i < ids.length; i += PASS_CHUNK_ITEMS) {
+          const items: Items = { ...emptyItems(), base: "pass" };
+          items[goneKind] = ids.slice(i, i + PASS_CHUNK_ITEMS);
+          await deliver(items);
+        }
       await sweepOrphans(d.sub, query);
       await deliver(null);
       // The digest first: a finish that another instance took over leaves
@@ -1789,37 +1801,94 @@ function parseCursor(
  */
 async function sweepOrphans(sub: DraftSubscriber, query: HostAdminQuery | null): Promise<void> {
   if (!query) return;
-  const infra = hostInfra();
   for (const [kind, s] of sub.kinds) {
     for (const { table, key, keepWhenGone } of s.ownRows ?? []) {
       // The plugin keeps these rows past their item (a restored page).
       if (keepWhenGone) continue;
-      const keys = (await query.distinct(table, key))
-        .filter((v): v is string => typeof v === "string")
-        .map((v) => v.toLowerCase());
-      for (let i = 0; i < keys.length; i += BULK_KEYS_MAX) {
-        const part = keys.slice(i, i + BULK_KEYS_MAX);
-        const ids = part.filter((k) => z.string().uuid().safeParse(k).success);
-        if (ids.length === 0) continue;
-        const r = await execute(
-          infra.registry,
-          infra.adapter,
-          readCtx(null),
-          "content_feed.draft_exists",
-          { kind, ids },
+      const gone = await goneIds(query, kind, table, key, "");
+      for (let i = 0; i < gone.length; i += BULK_KEYS_MAX) {
+        const rows = await query.readByKeys<string, ContentFeedRow>(
+          table,
+          key,
+          gone.slice(i, i + BULK_KEYS_MAX),
         );
-        if (!r.ok)
-          throw new Error(
-            `content_feed.draft_exists: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
-          );
-        const exist = new Set((r.value as { ids: string[] }).ids);
-        const gone = ids.filter((k) => !exist.has(k));
-        if (gone.length === 0) continue;
-        const rows = await query.readByKeys<string, ContentFeedRow>(table, key, gone);
         const rowIds = rows.map((row) => String(row.id));
         for (let j = 0; j < rowIds.length; j += BULK_WRITE_MAX)
           await query.deleteMany(table, rowIds.slice(j, j + BULK_WRITE_MAX));
       }
     }
   }
+}
+
+/**
+ * The ids of `kind` that the distinct values of the plugin's own column
+ * name (behind `prefix`) and that no longer exist on main: one distinct
+ * read of the column, one existence read per 1,000 values.
+ */
+async function goneIds(
+  query: HostAdminQuery,
+  kind: DraftKind,
+  table: string,
+  column: string,
+  prefix: string,
+): Promise<string[]> {
+  const infra = hostInfra();
+  const named = (await query.distinct(table, column))
+    .filter((v): v is string => typeof v === "string" && v.startsWith(prefix))
+    .map((v) => v.slice(prefix.length).toLowerCase())
+    .filter((k) => z.string().uuid().safeParse(k).success);
+  const gone: string[] = [];
+  for (let i = 0; i < named.length; i += BULK_KEYS_MAX) {
+    const ids = named.slice(i, i + BULK_KEYS_MAX);
+    const r = await execute(
+      infra.registry,
+      infra.adapter,
+      readCtx(null),
+      "content_feed.draft_exists",
+      {
+        kind,
+        ids,
+      },
+    );
+    if (!r.ok)
+      throw new Error(
+        `content_feed.draft_exists: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
+      );
+    const exist = new Set((r.value as { ids: string[] }).ids);
+    gone.push(...ids.filter((k) => !exist.has(k)));
+  }
+  return gone;
+}
+
+/**
+ * #1843 (wave 5) — the items a pass hands over at its end as gone: per
+ * kind, those its `goneFrom` columns and its `keepWhenGone` own rows name
+ * that no longer exist on main. A deletion the plugin did not follow (it
+ * was not active, its cursor fell behind the journal) reaches its handler
+ * as the deletion would have in normal delivery, so the pass ends where
+ * normal delivery ends.
+ */
+async function goneItemsOf(
+  sub: DraftSubscriber,
+  query: HostAdminQuery | null,
+): Promise<Map<DraftKind, string[]>> {
+  const out = new Map<DraftKind, string[]>();
+  for (const [kind, s] of sub.kinds) {
+    const columns = [
+      ...(s.goneFrom ?? []).map((g) => ({ table: g.table, column: g.column, prefix: g.prefix })),
+      ...(s.ownRows ?? [])
+        .filter((o) => o.keepWhenGone)
+        .map((o) => ({ table: o.table, column: o.key, prefix: undefined })),
+    ];
+    if (columns.length === 0) continue;
+    if (!query)
+      throw new Error(
+        `plugin "${sub.plugin.slug}" names its own rows in goneFrom, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
+      );
+    const ids = new Set<string>();
+    for (const c of columns)
+      for (const id of await goneIds(query, kind, c.table, c.column, c.prefix ?? "")) ids.add(id);
+    if (ids.size > 0) out.set(kind, [...ids].sort());
+  }
+  return out;
 }

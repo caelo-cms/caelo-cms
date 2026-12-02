@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Issue #1267 — the wake-up loop of the plugins' journal consumers: every
- * declared change consumer (change-consumers.ts) and, since #1843, the
- * content feed's draft feed (content-feed/draft.ts), drained together on
- * every journal NOTIFY, request start (a due retry) and scheduler tick.
- * Apart from the consumer operations so the draft feed, which runs on
- * them, is not part of their module.
+ * Issue #1267 — the wake-up loop of the plugins' journal consumers: since
+ * #1843 the content feed's draft subscriptions (content-feed/draft.ts),
+ * drained together on every journal NOTIFY, request start (a due retry)
+ * and scheduler tick. Apart from the consumer operations
+ * (change-consumers.ts) so the draft feed, which runs on them, is not part
+ * of their module.
  */
 
 import type { DatabaseAdapter, ListenHandle, OperationRegistry } from "@caelo-cms/query-api";
 import { JOURNAL_CHANNEL } from "@caelo-cms/shared";
-import { type DrainLimits, type DrainReport, drainOne } from "./change-consumers.js";
+import type { DrainLimits, DrainReport } from "./change-consumers.js";
 import { drainDraftFeed } from "./content-feed/draft.js";
-import { isPluginDisabled, type LoadedPlugin, loadedPlugins } from "./dispatch.js";
+import { type LoadedPlugin, loadedPlugins } from "./dispatch.js";
 import { setConsumerBackoff } from "./plugin-runtime-stats.js";
 
 /** How long a wake-up waits for the rest of its burst before it drains. */
@@ -32,9 +32,11 @@ const FAILURE_RETRY_MIN_MS = 1_000;
 const FAILURE_RETRY_MAX_MS = 5 * 60_000;
 
 /**
- * Run every active plugin's change consumer once, to the end of what the
- * journal holds (bounded per call). Safe from any instance at any time: the
- * claim lets one instance run a consumer while the others skip it.
+ * Run every active plugin's journal consumer (its draft feed) once, to the
+ * end of what the journal holds (bounded per call). Safe from any instance
+ * at any time: the claim lets one instance run a consumer while the others
+ * skip it. The draft feed's subscribers are drained together: one read of
+ * the changed items per batch for all of them.
  *
  * @param only - limit to one plugin (tests and activation)
  * @param waiting - consumers to leave out of this drain (the wake-up loop's
@@ -46,17 +48,7 @@ export async function drainChangeConsumers(
   limits: DrainLimits = {},
   waiting?: (plugin: LoadedPlugin) => boolean,
 ): Promise<DrainReport[]> {
-  const reports: DrainReport[] = [];
-  for (const plugin of loadedPlugins.all()) {
-    if (!plugin.definition.changeConsumer || isPluginDisabled(plugin.slug)) continue;
-    if (only !== undefined && plugin.slug !== only) continue;
-    if (waiting?.(plugin)) continue;
-    reports.push(await drainOne(infra.adapter, infra.registry, plugin, limits));
-  }
-  // #1843 — the draft feed's subscribers, drained together: one read of the
-  // changed items per batch for all of them (content-feed/draft.ts).
-  reports.push(...(await drainDraftFeed(infra, limits, only, waiting)));
-  return reports;
+  return drainDraftFeed(infra, limits, only, waiting);
 }
 
 /** A running consumer loop; `stop` unlistens. */

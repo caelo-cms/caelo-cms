@@ -2,16 +2,17 @@
 
 /**
  * The shape of one Stage-audit finding a plugin contributes: through its
- * content feed answers (`ContentFeedAnswer.findings`, #1843), its
- * `siteAuditOperation`, or the older `auditFindingsOperation`. Its own file
- * so the content feed's answer and the plugin definition share it.
+ * content feed answers (`ContentFeedAnswer.findings`, #1843) or its
+ * `siteAuditOperation`. Its own file so the content feed's answer and the
+ * plugin definition share it.
  */
 
 import { z } from "zod";
 
 /**
- * Epic #1107 — one Stage-audit finding a plugin contributes through its
- * `auditFindingsOperation` (see {@link PluginDefinition.auditFindingsOperation}).
+ * Epic #1107 — one Stage-audit finding a plugin contributes: a page's
+ * finding in its content feed answer, or any finding of its
+ * `siteAuditOperation` (see {@link PluginDefinition.siteAuditOperation}).
  * Core files it under the rule `plugin.<slug>/<rule>` in the same audit
  * report as its own checks: an `error` blocks Publish live until fixed or
  * accepted by the Owner, `warning` / `info` are reported.

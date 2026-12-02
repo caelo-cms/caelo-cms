@@ -576,7 +576,7 @@ export function propertiesStillCopies(
  * change — a meta description edit included — comparable.
  *
  * @param args.storedHash the variant's `source_hash` (an exact one; a
- *   backfilled hash is no basis, see BACKFILLED_HASH in index.ts).
+ *   backfilled hash is no basis, see BACKFILLED_HASH in draft-feed.ts).
  * @param args.variantMetaDescription the version page's own meta description.
  * @returns the source's current fingerprint to store, or null.
  */
@@ -679,7 +679,7 @@ interface PageContentRead {
  * each page took two reads of its own: a change of content that many
  * pages show, and every rebuild, read twice per page.
  */
-export async function loadPageSources(
+async function loadPageSources(
   deps: Pick<TranslationDeps, "cms">,
   pageIds: readonly string[],
   listTypes: ReadonlyMap<string, ListTypeDef>,

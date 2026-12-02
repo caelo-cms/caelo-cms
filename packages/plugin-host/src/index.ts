@@ -53,14 +53,6 @@ export {
   type SkipReason,
   siteHostsOf,
 } from "./audit-facts/site-urls.js";
-export {
-  auditFindingContributors,
-  auditFindingsRelease,
-  type PluginAuditFindings,
-  type PluginSiteAuditFindings,
-  pluginAuditFindingsCall,
-  pluginSiteAuditCall,
-} from "./audit-findings.js";
 export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
 export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
@@ -85,7 +77,7 @@ export {
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
-// #1267 — plugins react to the change journal (replaces #1214's module push).
+// #1267 — plugins follow the change journal (since #1843 through the content feed's draft subscriptions).
 export {
   type ChangeConsumersHandle,
   drainChangeConsumers,
@@ -98,7 +90,7 @@ export {
   changeConsumerName,
   type DrainLimits,
   type DrainReport,
-  pluginChangeFilter,
+  draftConsumerName,
 } from "./change-consumers.js";
 export {
   collectBuildAssets,
@@ -459,6 +451,11 @@ export {
   resolveShareImages,
   SHARE_IMAGES_PAGES_PER_CALL,
 } from "./share-images.js";
+export {
+  type PluginSiteAuditFindings,
+  pluginSiteAuditCall,
+  siteAuditRelease,
+} from "./site-audit.js";
 export {
   type CollectedSitemapEntries,
   collectSitemapEntries,

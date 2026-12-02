@@ -353,8 +353,7 @@ describe("the consent-manager's reads at searchVIU's shape (#1843)", () => {
     });
     report(`one Stage (${PAGES} pages)`, staged);
 
-    const definition = consentPlugin as unknown as Record<string, unknown>;
-    const auditOp = (definition.siteAuditOperation ?? definition.auditFindingsOperation) as string;
+    const auditOp = consentPlugin.siteAuditOperation as string;
     const audit = await measure(async () => {
       const r = await runPluginOperation({
         invocation: renderInvocation(MAIN_RENDER),

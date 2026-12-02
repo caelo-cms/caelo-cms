@@ -86,7 +86,8 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   ai_provider: [],
   chat_runner_tools: ["tools"],
   background_workers: ["workers"],
-  change_journal: ["changeConsumer"],
+  // #1843 — the draft subscriptions of `contentFeed` need it, not the whole field.
+  change_journal: [],
   email: ["mailTemplates", "mailUnsubscribe"],
   head_contributions: ["contributes", "hasShareImages"],
   url_slots: ["urlContributions", "urlTables"],

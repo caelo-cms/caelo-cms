@@ -20,8 +20,8 @@
  * as it was before the feed, taken on this same site with ids replaced by
  * names. It was written by this test at commit 74295f25c, where the plugin
  * still carried the older `audit_findings` operation and the test ran the
- * check through it (`collectPluginFindings`, one call per fact batch); the
- * feed path gave the same list there, finding for finding.
+ * check through it (one call per fact batch, removed in wave 5); the feed
+ * path gave the same list there, finding for finding.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -194,17 +194,13 @@ async function auditCheck(runId: string): Promise<Finding[]> {
     );
     return answer.value as T;
   };
-  const checks = withPluginAuditChecks(
-    new CheckRegistry(),
-    { contributors: () => [], findings: async () => [], siteUrls: async () => [BASE] },
-    {
-      contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
-      storedFindings: (slug) => send<FeedFindingsAnswer>("feed-findings", { slug }),
-      call: (slug) => (args, label) =>
-        send<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
-      pageUrlStyle: "directory",
-    },
-  );
+  const checks = withPluginAuditChecks(new CheckRegistry(), {
+    contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
+    storedFindings: (slug) => send<FeedFindingsAnswer>("feed-findings", { slug }),
+    call: (slug) => (args, label) =>
+      send<PluginAuditAnswer>("plugin-findings", { slug, label, args }),
+    pageUrlStyle: "directory",
+  });
   const out = await runFindingChecks(checks.findingChecks(), pages, {
     baseUrl: "http://s.test",
     probe: async () => ({ found: true, status: 200 }),

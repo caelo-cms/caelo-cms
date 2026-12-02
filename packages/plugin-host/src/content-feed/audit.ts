@@ -32,15 +32,13 @@ export interface FeedAuditContributor {
 
 /**
  * The active plugins the audit reads feed findings from or calls once for
- * the whole site, sorted by slug. A plugin that still declares the older
- * `auditFindingsOperation` is not among them (plugin-findings.ts runs it).
+ * the whole site, sorted by slug.
  */
 export function feedAuditContributors(): FeedAuditContributor[] {
   const feed = new Set(stagePageSubscribers().map((s) => s.plugin.slug));
   return loadedPlugins
     .all()
     .filter((lp) => !isPluginDisabled(lp.slug))
-    .filter((lp) => typeof lp.definition.auditFindingsOperation !== "string")
     .map((lp) => ({
       slug: lp.slug,
       feed: feed.has(lp.slug),

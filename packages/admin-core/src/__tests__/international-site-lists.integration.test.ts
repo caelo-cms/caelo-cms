@@ -681,6 +681,47 @@ describe("international-site lists — #1269 the draft feed reconciles what a ch
     await sqlSystem((tx) => tx`DELETE FROM page_modules WHERE content_instance_id = ${ciId}::uuid`);
   });
 
+  it("#1843 — a list deleted while the plugin did not follow the journal is orphaned by its full pass, as normal delivery orphans it", async () => {
+    const list = (slug: string) => ({
+      slug,
+      name: `Menu ${slug}`,
+      purpose: "Test menu",
+      type: TYPE,
+      items: [{ id: crypto.randomUUID(), node: "entry", values: { label: `Label ${slug}` } }],
+    });
+    const rowsOf = async (listId: string) =>
+      (await rows("list_value_translations"))
+        .filter((r) => String(r.target) === `list:${listId}`)
+        .map((r) => [r.locale_code, r.status, r.orphaned_at !== null]);
+    const created = await sysOp<{ lists: { id: string; slug: string }[] }>("lists.upsert_many", {
+      lists: [list(`${PFX}-followed`), list(`${PFX}-unfollowed`)],
+    });
+    await tick();
+    const [followed, unfollowed] = created.lists.map((l) => l.id) as [string, string];
+    const fresh = await rowsOf(followed);
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(fresh.every(([, status]) => status === "missing")).toBe(true);
+    expect(await rowsOf(unfollowed)).toEqual(fresh);
+    // Normal delivery: the deletion arrives as a change and orphans the rows.
+    await sysOp("lists.delete_many", { slugs: [`${PFX}-followed`] });
+    await tick();
+    const orphaned = await rowsOf(followed);
+    expect(orphaned).toHaveLength(fresh.length);
+    expect(orphaned.every(([, status, at]) => status === "orphaned" && at === true)).toBe(true);
+    // The plugin stops following the journal (its consumer is gone, as after
+    // a deactivation or a cursor behind the journal's horizon); the list is
+    // deleted meanwhile; the next drain runs the full pass from first sight.
+    await sqlSystem(
+      (tx) => tx`
+        DELETE FROM change_consumers
+         WHERE name = 'feed:' || (SELECT id::text FROM plugins WHERE slug = 'international-site')`,
+    );
+    await sysOp("lists.delete_many", { slugs: [`${PFX}-unfollowed`] });
+    await tick();
+    // The pass ends where normal delivery ends: the gone list's rows are orphaned.
+    expect(await rowsOf(unfollowed)).toEqual(await rowsOf(followed));
+  });
+
   it("a language added gets its rows for every list, without a list change", async () => {
     const locales = [
       { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },

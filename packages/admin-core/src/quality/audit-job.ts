@@ -21,7 +21,6 @@
  * chat's card, the gate of Publish live) reads that record.
  */
 
-import type { PluginAuditFindingsArgs } from "@caelo-cms/plugin-sdk";
 import type { JobReporter } from "../reporting-jobs/job-reporter.js";
 import {
   deferAttempt,
@@ -34,6 +33,7 @@ import {
   type PageIndexWire,
   pageIndexFromWire,
   pluginCallDigest,
+  type SiteAuditCallArgs,
 } from "./audit-job-wire.js";
 import {
   type AuditReport,
@@ -43,14 +43,10 @@ import {
 } from "./audit-run.js";
 import type { LinkSources } from "./checks/links.js";
 import {
-  collectPluginFindings,
   type FeedAuditContributor,
   type FeedAuditSource,
   type FeedFindingsAnswer,
-  PLUGIN_AUDIT_BATCH_CONCURRENCY,
   type PluginAuditAnswer,
-  type PluginAuditCallOptions,
-  type PluginAuditSource,
   withPluginAuditChecks,
 } from "./checks/plugin-findings.js";
 import type { ReferenceSources } from "./checks/references.js";
@@ -124,9 +120,16 @@ export function reportedCheckSources(reporter: JobReporter): {
 }
 
 /**
+ * #1839 — how many plugin calls of one attempt are in flight at once (one
+ * whole-site call per plugin, #1843). More only queue in the admin and on
+ * the database (a db-f1-micro has a fifth of a core), next to the editors
+ * and agents a Stage does not stop.
+ */
+export const PLUGIN_CALLS_AT_ONCE = 4;
+
+/**
  * #1839 — the plugin calls of one attempt, each a `plugin-findings` report:
- * at most {@link PLUGIN_AUDIT_BATCH_CONCURRENCY} in flight, the most one
- * plugin check runs at once. A call its check stopped waiting for keeps its
+ * at most {@link PLUGIN_CALLS_AT_ONCE} in flight. A call its check stopped waiting for keeps its
  * place until the admin answers it, because the admin keeps running it: a
  * timed-out call no longer frees room for the next plugin's calls to pile
  * onto a database that is already too slow (searchVIU, 2026-12-01). A call
@@ -137,10 +140,10 @@ export interface PluginCallLane {
   call(
     slug: string,
     label: string,
-    args: PluginAuditFindingsArgs,
+    args: SiteAuditCallArgs,
     signal: AbortSignal,
   ): Promise<PluginAuditAnswer>;
-  /** The calls a check stopped waiting for (`international-site: pages`). */
+  /** The calls a check stopped waiting for (`international-site: site`). */
   abandoned(): string[];
   /** The calls sent and not answered yet. */
   inFlight(): string[];
@@ -159,7 +162,7 @@ type Recorded =
 
 /** How a lane waits before it asks about a running call again (tests shorten it). */
 export interface PluginCallLaneOptions {
-  /** Reports at once ({@link PLUGIN_AUDIT_BATCH_CONCURRENCY}). */
+  /** Reports at once ({@link PLUGIN_CALLS_AT_ONCE}). */
   readonly limit?: number;
   /** Waits `ms` or until `signal` aborts. */
   readonly wait?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -184,7 +187,7 @@ export function pluginCallLane(
   reporter: JobReporter,
   options: PluginCallLaneOptions = {},
 ): PluginCallLane {
-  const limit = options.limit ?? PLUGIN_AUDIT_BATCH_CONCURRENCY;
+  const limit = options.limit ?? PLUGIN_CALLS_AT_ONCE;
   const wait = options.wait ?? abortableWait;
   const sent = new Set<string>();
   const abandoned: string[] = [];
@@ -239,8 +242,7 @@ export function pluginCallLane(
       });
       try {
         // An earlier attempt may have left the answer: ask for it first,
-        // without the call's arguments (a batch's facts are a megabyte).
-        // While another admin process runs the call, wait on its record
+        // without the call's arguments (every staged page). While another admin process runs the call, wait on its record
         // instead of sending the arguments again. Once the check gave up,
         // stop asking: the attempt gives itself back.
         let ask = reporter.attempt > 1;
@@ -276,45 +278,24 @@ export function pluginCallLane(
 }
 
 /**
- * The active plugins' audit contributions, each call asked from the admin
- * through `lane`. `options` override the call budget and concurrency (tests).
- */
-export function reportedPluginAudit(
-  lane: PluginCallLane,
-  contributors: readonly string[],
-  siteUrls: () => Promise<readonly string[]>,
-  options: PluginAuditCallOptions = {},
-): PluginAuditSource {
-  return {
-    contributors: () => contributors,
-    findings: (slug, pages, facts) =>
-      collectPluginFindings(
-        (args, label, signal) => lane.call(slug, label, args, signal),
-        slug,
-        pages,
-        facts,
-        options,
-      ),
-    siteUrls,
-  };
-}
-
-/**
  * #1843 — the content-feed plugins' checks: each one's stored page
  * findings asked from the admin (`feed-findings`, no plugin call), and its
  * one whole-site call through `lane` (label `site`, the call ledger's).
+ * `options` shorten the call's budget (tests).
  */
 export function reportedFeedAudit(
   reporter: JobReporter,
   lane: PluginCallLane,
   contributors: readonly FeedAuditContributor[],
   pageUrlStyle: "directory" | "no-extension",
+  options: { readonly callTimeoutMs?: number } = {},
 ): FeedAuditSource {
   return {
     contributors,
     storedFindings: (slug) => reporter.call<FeedFindingsAnswer>("feed-findings", { slug }),
     call: (slug) => (args, label, signal) => lane.call(slug, label, args, signal),
     pageUrlStyle,
+    ...options,
   };
 }
 
@@ -356,7 +337,6 @@ function auditChecks(
   reporter: JobReporter,
   lane: PluginCallLane,
   run: ClaimedAuditRun,
-  contributors: readonly string[],
   feedContributors: readonly FeedAuditContributor[],
 ): CheckRegistry {
   const sources = reportedCheckSources(reporter);
@@ -369,7 +349,6 @@ function auditChecks(
   });
   return withPluginAuditChecks(
     core,
-    reportedPluginAudit(lane, contributors, sources.links.siteUrls),
     reportedFeedAudit(reporter, lane, feedContributors, run.pageUrlStyle),
   );
 }
@@ -423,15 +402,7 @@ export async function runQualityAuditJob(
     const checks =
       typeof deps.checks === "function"
         ? deps.checks(watched.reporter, lane)
-        : (deps.checks ??
-          auditChecks(
-            watched.reporter,
-            lane,
-            start.run,
-            start.pluginContributors,
-            // A start from an admin before #1843 names none.
-            start.feedContributors ?? [],
-          ));
+        : (deps.checks ?? auditChecks(watched.reporter, lane, start.run, start.feedContributors));
     report = await auditClaimedRun(start.run, {
       checks,
       ...(deps.runJob ? { runJob: deps.runJob } : {}),

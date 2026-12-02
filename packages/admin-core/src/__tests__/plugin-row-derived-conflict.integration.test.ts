@@ -14,7 +14,8 @@
  * whose own module edit the row was derived from, and although the read the
  * AI made (list_external_embeds) showed exactly that row.
  *
- * Pinned here through the real change consumer, plugin host and lock path,
+ * Pinned here through the real draft feed (#1843: the consumer moved onto
+ * it, its rows stored by Caelo from the handler's answer), plugin host and lock path,
  * on the shared draft:
  *
  *   - a row the consumer derived is no chat's change: the chat's write over
@@ -39,9 +40,9 @@ import {
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import {
+  type ContentFeedCall,
   definePlugin,
   type PluginAdminQuery,
-  type PluginChangesArgs,
   type PluginInvocation,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
@@ -95,8 +96,9 @@ async function record(ctx: unknown, moduleId: string, status: string) {
 }
 
 /**
- * consent-manager's shape in small: a verdict per module, re-derived by the
- * change consumer when a module changes (`syncGuards`), decided by a tool.
+ * consent-manager's shape in small: a verdict per module, re-derived by its
+ * draft-feed handler when a module changes (the answer's rows, stored by
+ * Caelo on the change's branch, #1843), decided by a tool.
  */
 const plugin = definePlugin({
   slug: SLUG,
@@ -105,7 +107,13 @@ const plugin = definePlugin({
   schema: {},
   adminSchema: { verdicts: { module_id: "ref:modules", status: "string" } },
   aiReadableTables: ["verdicts"],
-  requestedCapabilities: ["cms_admin_schema", "cms_admin", "change_journal", "chat_runner_tools"],
+  requestedCapabilities: [
+    "cms_admin_schema",
+    "cms_admin",
+    "change_journal",
+    "chat_runner_tools",
+    "page_output",
+  ],
   tools: [
     {
       name: "allow_test_embed",
@@ -125,21 +133,28 @@ const plugin = definePlugin({
       },
     },
   ],
-  changeConsumer: {
-    operationName: "module_changes",
-    rebuildOperationName: "rebuild",
-    kinds: ["module"],
-    lines: "all",
+  contentFeed: {
+    operation: "feed",
+    subscriptions: [{ name: "modules", feed: "draft", items: "modules", lines: "all" }],
   },
   operations: {
-    module_changes: async (ctx, args) => {
-      const { changes } = args as PluginChangesArgs;
-      for (const c of changes) {
-        if (c.kind === "module" && c.op !== "delete") await record(ctx, c.rowId, "pending");
-      }
-      return {};
+    // A module that changed is pending again; a full pass leaves verdicts as they are.
+    feed: async (_ctx, args) => {
+      const call = args as ContentFeedCall;
+      if (call.feed !== "draft" || call.pass) return undefined;
+      const changed = call.modules.filter((m) => m.content !== null).map((m) => m.id);
+      if (changed.length === 0) return undefined;
+      return {
+        rows: {
+          verdicts: {
+            upsert: changed.map((id) => ({
+              key: { module_id: id },
+              values: { status: "pending" },
+            })),
+          },
+        },
+      };
     },
-    rebuild: async () => ({}),
     decide: async (ctx, args) => {
       const a = args as { moduleId: string; status: string };
       return record(ctx, a.moduleId, a.status);

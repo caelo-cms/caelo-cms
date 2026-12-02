@@ -42,7 +42,12 @@ import { setDeployBridge } from "../ops/deploy.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import type { Finding, StagedPage } from "../quality/checks/check.js";
-import * as pluginChecks from "../quality/checks/plugin-findings.js";
+import {
+  type FeedAuditSource,
+  type FeedFindingsAnswer,
+  type PluginAuditAnswer,
+  withPluginAuditChecks,
+} from "../quality/checks/plugin-findings.js";
 import { CheckRegistry } from "../quality/checks/registry.js";
 import { runFindingChecks } from "../quality/checks/runner.js";
 import { registerAdminOps } from "../register.js";
@@ -226,9 +231,8 @@ async function stagedPages(runId: string): Promise<{ pages: StagedPage[]; dir: s
 
 /**
  * The Stage audit's check of the plugin over `runId`'s build, its reports
- * answered by the admin's own handlers: the older page calls on a tree
- * where the plugin declares `auditFindingsOperation`, its stored findings
- * and its whole-site call where it is on the content feed.
+ * answered by the admin's own handlers: its stored findings and its
+ * whole-site call.
  */
 async function auditCheck(runId: string): Promise<Finding[]> {
   const auditRunId = await sqlSystem(async (tx) => {
@@ -257,9 +261,7 @@ async function auditCheck(runId: string): Promise<Finding[]> {
     return answer.value;
   };
   const call = (slug: string) => async (args: unknown, label: string) => {
-    const r = (await send("plugin-findings", { slug, label, args })) as {
-      findings: { rule: string }[];
-    };
+    const r = (await send("plugin-findings", { slug, label, args })) as PluginAuditAnswer;
     if (process.env.CAELO_DEBUG_AUDIT) {
       const by: Record<string, number> = {};
       for (const f of r.findings) by[f.rule] = (by[f.rule] ?? 0) + 1;
@@ -267,44 +269,18 @@ async function auditCheck(runId: string): Promise<Finding[]> {
     }
     return r;
   };
-  const definition = intlPlugin as unknown as Record<string, unknown>;
-  const checks = pluginChecks as unknown as Record<string, (...a: unknown[]) => unknown>;
-  const onFeed = definition.siteAuditOperation !== undefined;
-  const source = {
-    contributors: () => (onFeed ? [] : ["international-site"]),
-    findings: (slug: string, list: unknown, facts: unknown) =>
-      (checks.collectPluginFindings as (...a: unknown[]) => unknown)(
-        call(slug),
-        slug,
-        list,
-        facts,
-        {
-          concurrency: 1,
-        },
-      ),
-    siteUrls: async () => [BASE],
+  const feed: FeedAuditSource = {
+    contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
+    storedFindings: async (slug) => {
+      const r = (await send("feed-findings", { slug })) as FeedFindingsAnswer;
+      if (process.env.CAELO_DEBUG_AUDIT && r.state === "ready")
+        console.log("[debug] feed-findings", r.total, r.findings.length);
+      return r;
+    },
+    call,
+    pageUrlStyle: "directory",
   };
-  const feed = onFeed
-    ? {
-        contributors: [{ slug: "international-site", feed: true, siteAudit: true }],
-        storedFindings: async (slug: string) => {
-          const r = (await send("feed-findings", { slug })) as {
-            total?: number;
-            findings?: unknown[];
-          };
-          if (process.env.CAELO_DEBUG_AUDIT)
-            console.log("[debug] feed-findings", r.total, r.findings?.length);
-          return r;
-        },
-        call,
-        pageUrlStyle: "directory",
-      }
-    : null;
-  const registryOfChecks = (checks.withPluginAuditChecks as (...a: unknown[]) => CheckRegistry)(
-    new CheckRegistry(),
-    source,
-    feed,
-  );
+  const registryOfChecks = withPluginAuditChecks(new CheckRegistry(), feed);
   const out = await runFindingChecks(registryOfChecks.findingChecks(), pages, {
     baseUrl: "http://s.test",
     probe: async () => ({ found: true, status: 200 }),

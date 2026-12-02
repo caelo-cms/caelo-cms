@@ -53,10 +53,8 @@ const ALLOWED: Record<string, string> = {
     "a carried build's look for the operator's Stop on its order (#1574), cleared when the build ends",
   "packages/plugin-host/src/activation-lock.ts":
     "a plugin activation's lock renewal while the activation runs",
-  "packages/plugin-host/src/change-consumers.ts":
-    "a change consumer's claim renewal while its drain runs (a hint: the commit takes the claim back, #1361)",
   "packages/plugin-host/src/content-feed/draft.ts":
-    "the draft feed's consumers' claim renewal while their drain runs (#1843; a hint, as a change consumer's: the commit takes the claim back)",
+    "the draft feed's consumers' claim renewal while their drain runs (#1843; a hint: the commit takes the claim back, #1361)",
   "packages/plugin-host/src/runtime-health.ts":
     "the plugin runtime heartbeat's renewal while an admin request is in flight (a chat turn, a Stage, a tick), stopped with the last one (#1361)",
   // Dev and test runs only: no scheduler calls them.

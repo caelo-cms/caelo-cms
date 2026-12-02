@@ -32,6 +32,7 @@ import {
   execute,
   joinHeldTransaction,
   type OperationRegistry,
+  withCancellation,
 } from "@caelo-cms/query-api";
 import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -351,6 +352,13 @@ export interface RunPluginOperationOpts {
    * checked against the same number by the point. Default: one line (1 MB).
    */
   readonly maxAnswerBytes?: number;
+  /**
+   * #1843 — the caller's cancellation: when it aborts (the request ended,
+   * the Stage was stopped, the audit was superseded), the plugin's running
+   * SQL is cancelled down to the statement and it starts no new
+   * transaction (query-api cancellation.ts). The call then fails.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -893,10 +901,9 @@ async function runPluginOperationNow(
     ctx = Object.assign({}, ctx, marked);
   }
   try {
-    const value = await handler(
-      opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext),
-      args,
-    );
+    // #1843 — every transaction the handler's calls open stops with the caller.
+    const handlerCtx = opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext);
+    const value = await withCancellation(opts.signal, async () => handler(handlerCtx, args));
     if (opts.readOnlyPreview) return { ok: true, value };
     // #1212 — a render call only reads (its storage writes are refused,
     // capabilities.ts), and the preview makes several per view of a page:

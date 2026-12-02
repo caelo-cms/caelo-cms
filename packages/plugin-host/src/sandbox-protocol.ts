@@ -63,8 +63,6 @@ export const sandboxMethod = z.enum([
   "adminQuery.deleteMany",
   // #1843 — the plugin asks for its own content-feed full pass.
   "feed.requestFullPass",
-  // #1729 — the plugin's own change consumer (change_journal grant).
-  "changes.cursorState",
   // #1729 — core operations through the cms_admin broker (§7.1).
   "cms.call",
   "query.insert",

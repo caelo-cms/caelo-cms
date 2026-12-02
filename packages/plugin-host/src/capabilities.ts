@@ -18,7 +18,6 @@ import type {
   PluginBulkFilter,
   PluginCapability,
   PluginCaptcha,
-  PluginChanges,
   PluginCms,
   PluginContext,
   PluginContextTier1,
@@ -183,23 +182,6 @@ export async function makePluginContext(
     invocation.origin !== "visitor"
       ? { chatTools: makePluginChatTools(plugin, infra) }
       : {};
-  // #1729 — the plugin's own change consumer: its cursor state needs only
-  // the change_journal grant, never cms_admin, and no visitor call asks it.
-  // #1843 — a draft-feed subscription follows the journal too.
-  const changeJournalGranted =
-    plugin.provenance === "runtime-authored"
-      ? (plugin.externalApproval?.capabilities.includes("change_journal") ?? false)
-      : requested.has("change_journal");
-  const followsJournal =
-    plugin.definition.changeConsumer !== undefined ||
-    (plugin.definition.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft");
-  const changesHandle =
-    changeJournalGranted &&
-    followsJournal &&
-    !isPublicSideHost(infra) &&
-    invocation.origin !== "visitor"
-      ? { changes: makePluginChanges(plugin, infra) }
-      : {};
   // #1843 — the plugin's own place in the content feed. Not on a render (it
   // only reads) and not in a feed call (a pass asking for a pass would
   // never end).
@@ -233,7 +215,6 @@ export async function makePluginContext(
     ...configHandle,
     ...collectionsHandle,
     ...chatToolsHandle,
-    ...changesHandle,
     ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
       ? importsHandle(plugin, infra, importViewOf(invocation, opts.publicTarget))
@@ -1240,10 +1221,6 @@ function makePluginTheme(): PluginTheme {
 // ---------------------------------------------------------------------------
 
 /**
- * #1729 — `ctx.changes`: the plugin's own change consumer, asked as the
- * plugin actor (the op answers only about the caller's consumer).
- */
-/**
  * `ctx.imports` (docs/data-imports.md): a shipped plugin that declares
  * import kinds reads their rows. Its own rows, nothing to grant.
  */
@@ -1266,31 +1243,6 @@ function importsHandle(
       view,
     ),
   };
-}
-
-function makePluginChanges(plugin: LoadedPlugin, infra: PluginHostInfra): PluginChanges {
-  return Object.freeze({
-    cursorState: async () => {
-      registerPluginChangeOps(infra.registry);
-      const r = await execute(
-        infra.registry,
-        infra.adapter,
-        {
-          actorId: plugin.pluginActorId,
-          actorKind: "plugin",
-          requestId: `plugin-${plugin.slug}`,
-          pluginId: plugin.pluginId,
-        },
-        "plugin_changes.cursor_state",
-        {},
-      );
-      if (!r.ok) {
-        const reason = "message" in r.error ? String(r.error.message) : r.error.kind;
-        throw new Error(`ctx.changes.cursorState() failed: ${reason}`);
-      }
-      return r.value as { readonly continuous: boolean };
-    },
-  });
 }
 
 /** #1843 — `ctx.feed`: the plugin asks for its own full pass (`content_feed.request_pass`). */
@@ -1366,7 +1318,7 @@ export function pluginCmsRefusal(
     return `${call}: the operation declares no pluginAccess, so no plugin may call it — this is a fault in Caelo; report it with bug_report`;
   }
   if (access === "handle") {
-    return `${call}: this operation backs one of the plugin's own handles (ctx.adminQuery, ctx.privateFiles, ctx.config, ctx.changes, ctx.email, …); call it through that handle`;
+    return `${call}: this operation backs one of the plugin's own handles (ctx.adminQuery, ctx.privateFiles, ctx.config, ctx.feed, ctx.email, …); call it through that handle`;
   }
   // #1843 — a feed handler receives what it subscribed to; Caelo reads it
   // once for every plugin of the chunk. A read of its own would make the

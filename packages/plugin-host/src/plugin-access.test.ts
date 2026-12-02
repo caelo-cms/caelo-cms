@@ -48,11 +48,7 @@ describe("pluginAccess on the plugin host's operations (#1729)", () => {
 
   it("marks the operations behind a plugin's own handles as handle-only", () => {
     const registry = hostRegistry();
-    for (const name of [
-      "plugin_storage.insert",
-      "plugin_changes.cursor_state",
-      "plugin_mail.queue",
-    ]) {
+    for (const name of ["plugin_storage.insert", "plugin_mail.queue"]) {
       const found = registry.lookup(name);
       if (!found.ok) throw new Error(`${name} is not registered`);
       expect(pluginAccessOf(found.value)).toBe("handle");

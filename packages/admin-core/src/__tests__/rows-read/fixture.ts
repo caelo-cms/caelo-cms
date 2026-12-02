@@ -71,8 +71,6 @@ export interface FixtureRefs {
   readonly chatSessionId: string;
   readonly chatBranchId: string;
   readonly chat: ExecutionContext;
-  /** #1721 — a running Stage audit (a plugin's batch calls read pages by it). */
-  readonly auditRunId: string;
   /**
    * #1852 — the chat of the isolated branch that holds a change consumer's
    * pending plugin rows; only the history phases have one.
@@ -498,44 +496,7 @@ export async function growFixture(
         FROM child
        WHERE ci.id = '${r.instance_id}'`),
   );
-  // #1721 — one running audit of a staging build, added once: both sizes
-  // ask the same run about the same pages.
-  const audit = await asSystem(
-    url,
-    (tx) =>
-      tx.unsafe(`
-        WITH new_target AS (
-          INSERT INTO deploy_targets (name, env, out_dir)
-          SELECT '${RR_PREFIX}audit-staging', 'staging', '/tmp/rr-audit'
-           WHERE NOT EXISTS (SELECT 1 FROM deploy_targets WHERE name = '${RR_PREFIX}audit-staging')
-          RETURNING id),
-        -- The target may outlive its runs (a test reset keeps the targets).
-        target AS (
-          SELECT id FROM new_target
-          UNION ALL
-          SELECT id FROM deploy_targets WHERE name = '${RR_PREFIX}audit-staging'),
-        have AS (
-          SELECT q.id FROM quality_audit_runs q
-            JOIN deploy_runs d ON d.id = q.deploy_run_id
-           WHERE d.target_id IN (SELECT id FROM target)
-           LIMIT 1),
-        run AS (
-          INSERT INTO deploy_runs (target_id, actor_id, status)
-          SELECT (SELECT id FROM target LIMIT 1), '${ACTOR}', 'succeeded'
-           WHERE NOT EXISTS (SELECT 1 FROM have)
-          RETURNING id),
-        audit AS (
-          INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification, started_at)
-          SELECT id, '${ACTOR}', 'running', '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now()
-            FROM run RETURNING id)
-        SELECT id::text AS id FROM audit
-        UNION ALL
-        SELECT id::text FROM have`) as Promise<{ id: string }[]>,
-  );
-  const auditRunId = audit[0]?.id;
-  if (!auditRunId) throw new Error("rows-read fixture: audit run missing");
   return {
-    auditRunId,
     moduleId,
     pageId: r.page_id,
     instanceId: r.instance_id,

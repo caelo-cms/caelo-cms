@@ -39,15 +39,13 @@ export const SHIPPED_PLUGINS = [
 export const SHIPPED_PLUGIN_SLUGS: readonly string[] = SHIPPED_PLUGINS.map((p) => p.slug);
 
 /**
- * The slugs of the plugins that follow the change journal: a declared
- * change consumer (#1267), or a subscription to the content feed's draft
- * (#1843: its consumer `feed:<plugin id>` is a journal consumer too).
+ * The slugs of the plugins that follow the change journal: a subscription to
+ * the content feed's draft (#1843: its consumer `feed:<plugin id>`).
  */
 export const CHANGE_CONSUMER_SLUGS: readonly string[] = SHIPPED_PLUGINS.filter(
   (p) =>
-    ("changeConsumer" in p && p.changeConsumer !== undefined) ||
-    ("contentFeed" in p &&
-      (p.contentFeed?.subscriptions ?? []).some((s: { feed: string }) => s.feed === "draft")),
+    "contentFeed" in p &&
+    (p.contentFeed?.subscriptions ?? []).some((s: { feed: string }) => s.feed === "draft"),
 ).map((p) => p.slug);
 
 /** Plugins whose component the fixture places on pages (`data-caelo-plugin` placeholders). */

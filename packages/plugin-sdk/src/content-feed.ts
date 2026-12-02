@@ -224,6 +224,33 @@ const subscription = z
       .max(4)
       .optional(),
     /**
+     * The draft feed only: own columns that name items of this kind, as
+     * they are or behind a `prefix` (`target` = `list:<id>`). At the end of
+     * a full pass Caelo reads each column's distinct values once and hands
+     * every item they name that no longer exists to the handler with no
+     * content, as the item's deletion would have come in normal delivery.
+     * So a pass ends where normal delivery ends, also for an item deleted
+     * while the plugin did not follow the journal (it was not active, or
+     * its cursor fell behind). Rows of `ownRows` tables declared
+     * `keepWhenGone` are handled the same way; other own rows of a gone
+     * item are removed by Caelo. The column must lead a declared index.
+     */
+    goneFrom: z
+      .array(
+        z
+          .object({
+            table: ident,
+            column: ident,
+            prefix: z
+              .string()
+              .regex(/^[a-z][a-z0-9_]{0,30}:$/)
+              .optional(),
+          })
+          .strict(),
+      )
+      .max(4)
+      .optional(),
+    /**
      * Placement steps: the plugin treats a module by how many pages it is
      * on (a footer on every page counts differently from a block on
      * three). The thresholds are int fields of the plugin's configuration,

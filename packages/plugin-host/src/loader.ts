@@ -1462,35 +1462,6 @@ function preflightRegistration(
       `plugin "${def.slug}" declares workers without the background_workers capability — registration refused`,
     );
   }
-  // #1267 — the change journal is gated per kind: the consumer needs the
-  // journal capability, and every core kind the read grant of core data.
-  const consumer = def.changeConsumer;
-  if (consumer) {
-    if (!grantedCaps.has("change_journal")) {
-      throw new Error(
-        `plugin "${def.slug}" declares a changeConsumer without the change_journal capability — registration refused`,
-      );
-    }
-    if (consumer.kinds.length > 0 && !grantedCaps.has("cms_admin")) {
-      throw new Error(
-        `plugin "${def.slug}" consumes core changes (${consumer.kinds.join(", ")}) without the cms_admin read grant — registration refused`,
-      );
-    }
-    for (const name of [consumer.operationName, consumer.rebuildOperationName]) {
-      if (!def.operations[name]) {
-        throw new Error(
-          `plugin "${def.slug}" names "${name}" in changeConsumer, which is not one of its operations`,
-        );
-      }
-    }
-    for (const t of consumer.ownTables ?? []) {
-      if (!def.adminSchema || !(t in def.adminSchema)) {
-        throw new Error(
-          `plugin "${def.slug}" consumes changes of "${t}", which is not a table of its adminSchema`,
-        );
-      }
-    }
-  }
   // #1340 — a public operation runs its declaration, never plugin code: an
   // entry that is also a code operation would read as "this code answers
   // visitors" while the code never runs. The manifest lint refuses it; the

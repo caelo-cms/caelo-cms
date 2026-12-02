@@ -9,13 +9,11 @@
  *   - `ctx.cms.call` runs only the operations the receipt names; a chat's
  *     core write lands on the chat's branch, a render's is refused, and an
  *     operation behind a plugin handle is refused for every plugin;
- *   - a change consumer of the plugin's own table gets a batch for a main
- *     write on main and for a chat write in that chat's branch scope (its
- *     writes land on the branch);
- *   - a rebuild runs in resumable chunks across drains, the consumer stays
- *     "rebuilding" (shown in plugin health) and receives no batch until it
- *     is done; a rebuild that never ends does not hold up another consumer;
- *   - a consumer of core kinds without the cms_admin receipt is refused.
+ *   - #1843: a draft-feed subscription to the plugin's own table gets an
+ *     item for a main write on main and for a chat write on that chat's
+ *     branch (its answer lands on the branch);
+ *   - a draft subscription without the cms_admin receipt is refused, and so
+ *     is a manifest that still declares the removed `changeConsumer`.
  *
  * Integration tier against a throwaway Postgres (never the dev DB).
  */
@@ -51,7 +49,7 @@ const PFX = "b1-";
 /** Templates survive the per-file reset: a run's fixtures get their own slugs. */
 const RUN = crypto.randomUUID().slice(0, 8);
 /** Every plugin this file installs: their schemas outlive the per-file reset. */
-const SCHEMAS = ["b1-cms", "b1-journal", "b1-endless", "b1-core-kinds"].map(
+const SCHEMAS = ["b1-cms", "b1-journal", "b1-no-read", "b1-old-consumer"].map(
   (slug) => `plugin_${slug.replaceAll("-", "_")}`,
 );
 const dropSchemas = () =>
@@ -263,14 +261,11 @@ describe("cms_admin through the broker (#1729 §7.1)", () => {
   });
 });
 
-describe("change_journal through the broker (#1729 §5.2)", () => {
+describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
   const SLUG = "b1-journal";
-  let pluginId = "";
-  /** Chunks the rebuild needs; each drain below runs one. */
-  const CHUNKS = 3;
 
   beforeAll(async () => {
-    ({ pluginId } = await installExternal(
+    await installExternal(
       {
         slug: SLUG,
         version: "1.0.0",
@@ -279,174 +274,118 @@ describe("change_journal through the broker (#1729 §5.2)", () => {
         adminSchema: {
           notes: { body: "text" },
           seen: { note_id: "text", branch: "text" },
-          rebuilds: { chunk: "text" },
         },
-        operations: ["add", "onChanges", "rebuild", "seen"],
-        requestedCapabilities: ["cms_admin_schema", "change_journal"],
+        indexes: { adminSchema: { seen: [["note_id"]] } },
+        operations: ["add", "feed", "seen"],
+        requestedCapabilities: ["cms_admin", "cms_admin_schema", "change_journal", "page_output"],
         capabilityReasons: {
+          cms_admin: "The draft feed reads through it",
           cms_admin_schema: "Keep notes and what it saw",
-          change_journal: "React to its own notes",
+          change_journal: "Follow its own notes",
+          page_output: "Receive them through the content feed",
         },
-        changeConsumer: {
-          operationName: "onChanges",
-          rebuildOperationName: "rebuild",
-          kinds: [],
-          ownTables: ["notes"],
-          lines: "all",
+        capabilityConstraints: { cms_admin: { operations: ["modules.list"] } },
+        contentFeed: {
+          operation: "feed",
+          subscriptions: [
+            { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
+          ],
         },
       },
       `export default {slug:"${SLUG}",version:"1.0.0",tier:2,operations:{
         add: async (ctx, args) => ctx.adminQuery.insert("notes", { body: args.body }),
-        onChanges: async (ctx, args) => {
-          // At least once: one insert arrives as its row and its snapshot.
-          const notes = new Set(args.changes.filter((c) => c.table === "notes" && c.op === "insert").map((c) => c.rowId));
-          for (const id of notes)
-            await ctx.adminQuery.insert("seen", { note_id: id, branch: args.chatBranchId ?? "main" });
-          return {};
+        // A pure function of the call: what it saw is its answer, stored by Caelo
+        // on the call's branch.
+        feed: async (_ctx, args) => {
+          if (args.feed !== "draft") return undefined;
+          const ids = args.ownRowChanges.filter((c) => c.table === "notes" && c.row).map((c) => c.id);
+          if (ids.length === 0) return undefined;
+          const branch = args.branchId ?? "main";
+          return { rows: { seen: { upsert: ids.map((id) => ({ key: { note_id: id }, values: { branch } })) } } };
         },
-        rebuild: async (ctx, args) => {
-          const n = args.cursor ? Number(args.cursor) : 0;
-          await ctx.adminQuery.insert("rebuilds", { chunk: String(n) });
-          return n < ${CHUNKS - 1} ? { done: false, cursor: String(n + 1) } : { done: true };
-        },
-        seen: async (ctx) => ({
-          seen: await ctx.adminQuery.list("seen", { limit: 100 }),
-          rebuilds: await ctx.adminQuery.list("rebuilds", { limit: 100 }),
-        }),
+        seen: async (ctx) => ({ seen: await ctx.adminQuery.list("seen", { limit: 100 }) }),
       }};`,
-    ));
+    );
   });
 
   const main: PluginInvocation = { origin: "worker", actorId: system.actorId };
-  const consumerRow = () =>
-    adapter.withAdminTransaction(system, async (tx) => {
-      const rows = (await tx.execute(sql`
-        SELECT rebuild_pending, rebuild_cursor FROM change_consumers
-        WHERE plugin_id = ${pluginId}::uuid`)) as unknown as {
-        rebuild_pending: boolean;
-        rebuild_cursor: string | null;
-      }[];
-      return rows[0];
-    });
-  const health = async () => {
-    const r = (await call("plugins.list", {}, ownerCtx)) as {
-      plugins: { slug: string; health: { consumerRebuild: unknown } }[];
-    };
-    return r.plugins.find((p) => p.slug === SLUG)?.health.consumerRebuild;
+  const drain = async () => {
+    const reports = await drainChangeConsumers({ adapter, registry }, SLUG);
+    for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    return reports;
   };
 
-  it("resumes its rebuild across drains, delivering no batch until it is done", async () => {
-    const cursors: (string | null)[] = [];
-    for (let drain = 1; drain < CHUNKS; drain++) {
-      const [report] = await drainChangeConsumers({ adapter, registry }, SLUG, {
-        maxRebuildChunks: 1,
-      });
-      expect(report).toMatchObject({ slug: SLUG, rebuilding: true, changes: 0 });
-      const row = await consumerRow();
-      expect(row?.rebuild_pending).toBe(true);
-      cursors.push(row?.rebuild_cursor ?? null);
-      expect(await health()).toMatchObject({ resumable: true });
-      // Written while the rebuild runs (after the consumer's cursor was
-      // taken): delivered only once the rebuild is done.
-      if (drain === 1) await run(SLUG, "add", { body: "during the rebuild" }, main);
-    }
-    expect(cursors).toEqual(["1", "2"]);
-    expect((await run<{ seen: unknown[] }>(SLUG, "seen", {}, main)).seen).toEqual([]);
-
-    const [done] = await drainChangeConsumers({ adapter, registry }, SLUG, { maxRebuildChunks: 1 });
-    expect(done).toMatchObject({ rebuilt: true });
-    expect(await consumerRow()).toEqual({ rebuild_pending: false, rebuild_cursor: null });
-    expect(await health()).toBeNull();
-    const after = await run<{ seen: { branch: string }[]; rebuilds: { chunk: string }[] }>(
-      SLUG,
-      "seen",
-      {},
-      main,
-    );
-    expect(after.rebuilds.map((r) => r.chunk).sort()).toEqual(["0", "1", "2"]);
-    expect(after.seen.map((s) => s.branch)).toEqual(["main"]);
+  it("runs its full pass first, then hands a main write over as an item; the answer lands on main", async () => {
+    const [first] = await drain();
+    expect(first).toMatchObject({ slug: SLUG, rebuilt: true });
+    await run(SLUG, "add", { body: "on main" }, main);
+    const [batch] = await drain();
+    expect(batch?.changes).toBeGreaterThan(0);
+    const seen = await run<{ seen: { branch: string }[] }>(SLUG, "seen", {}, main);
+    expect(seen.seen.map((r) => r.branch)).toEqual(["main"]);
   });
 
-  it("delivers a chat's write in that chat's branch scope, and its writes land on the branch", async () => {
+  it("hands a chat's write over on that chat's branch, and the answer lands there", async () => {
     const c = await chat("journal-write");
     await run(SLUG, "add", { body: "from the chat" }, c);
-    await drainChangeConsumers({ adapter, registry }, SLUG);
+    await drain();
     const inChat = await run<{ seen: { branch: string }[] }>(SLUG, "seen", {}, c);
-    expect(inChat.seen.map((s) => s.branch).sort()).toEqual(
+    expect(inChat.seen.map((r) => r.branch).sort()).toEqual(
       [c.chatBranchId as string, "main"].sort(),
     );
-    // On main only the main write was seen: the branch batch wrote on the branch.
+    // On main only the main write was seen: the branch's answer went to the branch.
     const onMain = await run<{ seen: { branch: string }[] }>(SLUG, "seen", {}, main);
-    expect(onMain.seen.map((s) => s.branch)).toEqual(["main"]);
+    expect(onMain.seen.map((r) => r.branch)).toEqual(["main"]);
   });
 
-  it("a rebuild that never ends stays rebuilding without holding up another consumer", async () => {
-    await installExternal(
-      {
-        slug: "b1-endless",
-        version: "1.0.0",
-        tier: 2,
-        schema: {},
-        adminSchema: { notes: { body: "text" } },
-        operations: ["onChanges", "rebuild"],
-        requestedCapabilities: ["cms_admin_schema", "change_journal"],
-        capabilityReasons: {
-          cms_admin_schema: "Keep notes",
-          change_journal: "React to its notes",
-        },
-        changeConsumer: {
-          operationName: "onChanges",
-          rebuildOperationName: "rebuild",
-          kinds: [],
-          ownTables: ["notes"],
-          lines: "main",
-        },
-      },
-      `export default {slug:"b1-endless",version:"1.0.0",tier:2,operations:{
-        onChanges: async () => ({}),
-        rebuild: async (ctx, args) => ({ done: false, cursor: String(Number(args.cursor ?? 0) + 1) }),
-      }};`,
-    );
-    await run(SLUG, "add", { body: "next to an endless rebuild" }, main);
-    const reports = await drainChangeConsumers({ adapter, registry }, undefined, {
-      maxRebuildChunks: 2,
-    });
-    expect(reports.find((r) => r.slug === "b1-endless")).toMatchObject({ rebuilding: true });
-    expect(reports.find((r) => r.slug === SLUG)?.changes).toBeGreaterThan(0);
-    const r = (await call("plugins.list", {}, ownerCtx)) as {
-      plugins: { slug: string; health: { consumerRebuild: unknown } }[];
-    };
-    expect(r.plugins.find((p) => p.slug === "b1-endless")?.health.consumerRebuild).toMatchObject({
-      resumable: true,
-    });
-  });
-
-  it("refuses a consumer of core kinds without the cms_admin grant, at staging", async () => {
+  it("refuses a draft subscription without the cms_admin read grant, at staging", async () => {
     await expect(
       installExternal(
         {
-          slug: "b1-core-kinds",
+          slug: "b1-no-read",
           version: "1.0.0",
           tier: 2,
           schema: {},
           adminSchema: { notes: { body: "text" } },
-          operations: ["onChanges", "rebuild"],
-          requestedCapabilities: ["cms_admin_schema", "change_journal"],
+          operations: ["feed"],
+          requestedCapabilities: ["cms_admin_schema", "change_journal", "page_output"],
           capabilityReasons: {
             cms_admin_schema: "Keep notes",
-            change_journal: "React to page changes",
+            change_journal: "Follow page changes",
+            page_output: "Receive them through the content feed",
           },
+          contentFeed: {
+            operation: "feed",
+            subscriptions: [{ name: "pages", feed: "draft", items: "pages", lines: "main" }],
+          },
+        },
+        `export default {slug:"b1-no-read",version:"1.0.0",tier:2,operations:{ feed: async () => undefined }};`,
+      ),
+    ).rejects.toThrow("a draft-feed subscription needs the cms_admin read grant");
+  });
+
+  it("refuses a manifest that still declares changeConsumer, with the next step", async () => {
+    await expect(
+      installExternal(
+        {
+          slug: "b1-old-consumer",
+          version: "1.0.0",
+          tier: 2,
+          schema: {},
+          operations: ["onChanges", "rebuild"],
+          requestedCapabilities: ["change_journal"],
+          capabilityReasons: { change_journal: "React to page changes" },
           changeConsumer: {
             operationName: "onChanges",
             rebuildOperationName: "rebuild",
-            kinds: ["page"],
+            kinds: [],
             lines: "main",
           },
         },
-        `export default {slug:"b1-core-kinds",version:"1.0.0",tier:2,operations:{
+        `export default {slug:"b1-old-consumer",version:"1.0.0",tier:2,operations:{
           onChanges: async () => ({}), rebuild: async () => ({}),
         }};`,
       ),
-    ).rejects.toThrow("consuming core kinds needs the cms");
+    ).rejects.toThrow("changeConsumer was removed (#1843): subscribe in contentFeed");
   });
 });

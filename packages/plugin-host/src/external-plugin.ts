@@ -218,18 +218,14 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.editorToolbar ? { editorToolbar: manifest.editorToolbar } : {}),
     requiresPlugins: manifest.requiresPlugins,
     consentPurposes: manifest.consentPurposes,
-    // Epic #1107 — the Stage-audit hook is a manifest field, so a
+    // The Stage audit's whole-site call is a manifest field, so a
     // runtime-installed plugin contributes findings like a shipped one.
-    ...(manifest.auditFindingsOperation
-      ? { auditFindingsOperation: manifest.auditFindingsOperation }
-      : {}),
     ...(manifest.siteAuditOperation ? { siteAuditOperation: manifest.siteAuditOperation } : {}),
     // #1155 — reviewed manifest data, carried like the panels.
     ...(manifest.bakedData ? { bakedData: manifest.bakedData } : {}),
     ...(manifest.writeHintsOperation ? { writeHintsOperation: manifest.writeHintsOperation } : {}),
     ...(manifest.writeHintsKinds ? { writeHintsKinds: manifest.writeHintsKinds } : {}),
     ...(manifest.agentFilesOperation ? { agentFilesOperation: manifest.agentFilesOperation } : {}),
-    ...(manifest.changeConsumer ? { changeConsumer: manifest.changeConsumer } : {}),
     // Epic #1644 — reviewed manifest data: an installed plugin keeps
     // configuration, collections, the content feed and batch jobs like a
     // shipped one (one plugin model); its feed and batch code run in the sandbox.

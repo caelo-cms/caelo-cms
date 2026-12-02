@@ -148,15 +148,6 @@ async function fixtureManifest(): Promise<PluginManifest> {
     deferralPlaceholders: consent.deferralPlaceholders,
     linkResolveReads: international.linkResolveReads,
     aiChatOperations: assistant.aiChatOperations,
-    // #1843 — no shipped plugin declares a change consumer since
-    // international-site follows the draft feed; the field is still brokered.
-    changeConsumer: {
-      operationName: "tools_list",
-      rebuildOperationName: "tools_list",
-      kinds: ["page"],
-      ownTables: ["documents"],
-      lines: "main",
-    },
     // #1843 — the render hooks' own rows: consent-manager's.
     renderOwnRows: consent.renderOwnRows,
     contributes: international.contributes,
@@ -226,24 +217,19 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     });
     expect(calls).toEqual([["pages.list", { limit: 1 }]]);
   },
-  // #1729 — batches and rebuild chunks are host-initiated runs of the
-  // declared operations; the plugin asks about its consumer through ctx.changes.
+  // #1843 — the journal is followed through the content feed's draft
+  // subscriptions: host-initiated calls of the declared handler, carried
+  // like a shipped plugin's.
   change_journal: async () => {
-    const changeConsumer = {
-      operationName: "run",
-      rebuildOperationName: "run",
-      kinds: [],
-      ownTables: ["notes"],
-      lines: "all" as const,
+    const contentFeed = {
+      operation: "run",
+      subscriptions: [
+        { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
+      ],
     };
-    expect(externalDeclarations({ ...probe, changeConsumer }).changeConsumer).toEqual(
-      changeConsumer,
+    expect(externalDeclarations({ ...probe, contentFeed } as never).contentFeed).toEqual(
+      contentFeed,
     );
-    const fake = fakeHandle(["cursorState"], { continuous: true });
-    expect(await sandboxed(`return ctx.changes.cursorState()`, { changes: fake.handle })).toEqual({
-      continuous: true,
-    });
-    expect(fake.calls).toEqual(["cursorState"]);
   },
   cms_admin_schema: async () => {
     const fake = fakeHandle(["list"], [{ id: ID }]);

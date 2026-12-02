@@ -47,7 +47,6 @@ import type {
   ContentFeedDraftList,
   ContentFeedDraftPage,
   ContentFeedListEntry,
-  ContentFeedRow,
   ContentFeedSharedContent,
   ListResolveSource,
   ListTypeDef,
@@ -79,12 +78,13 @@ import {
 } from "./page-translation.js";
 
 /**
- * #1267 — prefix of a `source_hash` the backfill adopted (the source's
- * content when the backfill ran) rather than one a translation recorded.
- * The backfill cannot know whether a change committed just before it read
- * the source was already delivered, so a variant carrying one is flagged by
- * any change to its source; a full pass compares the fingerprint, so an
- * unchanged source stays up to date.
+ * #1267 — prefix of a `source_hash` the backfill of releases before #1843
+ * adopted (the source's content when the backfill ran) rather than one a
+ * translation recorded; installs keep such rows. The backfill could not
+ * know whether a change committed just before it read the source was
+ * already delivered, so a variant carrying one is flagged by any change to
+ * its source; a full pass compares the fingerprint, so an unchanged source
+ * stays up to date.
  */
 export const BACKFILLED_HASH = "backfill:";
 
@@ -172,7 +172,6 @@ export async function judgeDraftChanges(
       { lists: new Set(), instances: new Set() },
       sourcesOf([], [], run.pluginSources),
     );
-    await supersedeSourceHashBackfill(q);
     return undefined;
   }
   await markPagesStale(run, args.pages, inPass);
@@ -371,39 +370,4 @@ async function judgeVersion(
     now.content,
   );
   return copies ? "stale" : { source_hash: now.hash };
-}
-
-/** `settings` key recording that the source-hash backfill ran (index.ts). */
-export const SOURCE_HASH_BACKFILL_KEY = "source_hash_backfill";
-
-/** `settings` key holding where an unfinished backfill stopped. */
-export const SOURCE_HASH_BACKFILL_PROGRESS_KEY = "source_hash_backfill_progress";
-
-/** A settings row. */
-interface SettingRow extends ContentFeedRow {
-  readonly id: string;
-}
-
-/**
- * A finished full pass leaves the backfill nothing to do: it compared every
- * up-to-date version with its source (one without a fingerprint is
- * flagged) and re-derived the chrome and list statuses. Record the backfill
- * as done, so the worker does not repeat that work after it.
- */
-export async function supersedeSourceHashBackfill(q: PluginAdminQuery): Promise<void> {
-  const progress = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_PROGRESS_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  if (progress[0]) await q.delete("settings", progress[0].id);
-  const done = (await q.list("settings", {
-    key: SOURCE_HASH_BACKFILL_KEY,
-    limit: 1,
-  })) as unknown as SettingRow[];
-  if (!done[0]) {
-    await q.insert("settings", {
-      key: SOURCE_HASH_BACKFILL_KEY,
-      value: { supersededBy: "pass" },
-    });
-  }
 }

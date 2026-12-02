@@ -19,19 +19,19 @@
  *    page (what activation costs, once);
  * 2. `stage` — a Stage that changed `--changed` pages: what each later
  *    Stage's delivery costs;
- * 3. `audit` — one full audit through its job, as audit-attempts.ts runs
- *    it: the feed plugins' stored findings and whole-site calls, the older
- *    plugins' calls as before, core's checks and a Lighthouse stand-in.
+ * 3. `audit` — one full audit through its job: the plugins' stored
+ *    findings and whole-site calls, core's checks and a Lighthouse
+ *    stand-in.
  *
  *   CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://… \
  *     bun scripts/scale-gate/audit-feed.ts --changed 5 --out audit-feed.json
  *
- * Compare step 3 with audit-attempts.ts on a tree from before #1843.
+ * Compare step 3 with `audit-attempts.ts` on a tree from before #1843
+ * (it was removed with the plugins' page calls).
  */
 
 import { writeFileSync } from "node:fs";
 import {
-  auditFindingContributors,
   bootstrap,
   feedAuditContributors,
   localBuildPluginServices,
@@ -53,7 +53,6 @@ import {
   type PluginCallLane,
   reportedCheckSources,
   reportedFeedAudit,
-  reportedPluginAudit,
   runQualityAuditJob,
 } from "../../packages/admin-core/src/quality/audit-job.ts";
 import { qualityAuditJobKind } from "../../packages/admin-core/src/quality/audit-job-kind.ts";
@@ -117,7 +116,7 @@ async function main(): Promise<void> {
   });
   if (report.failed.length > 0)
     throw new Error(`plugin bootstrap: ${JSON.stringify(report.failed)}`);
-  // searchVIU's shape, as audit-attempts.ts: a page type mapped to a schema type.
+  // searchVIU's shape: a page type mapped to a schema type.
   const mapped = await runPluginOperation({
     invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
     pluginSlug: "seo",
@@ -255,7 +254,7 @@ async function main(): Promise<void> {
     stage(new Set(rows.slice(1, 1 + changed).map((r) => r.id))),
   );
 
-  // The audit, as audit-attempts.ts runs it (no added load).
+  // The audit through its job (no added load).
   const links = await adapter.withAdminTransaction(SYS, (tx) => buildReferenceGate(tx, "staging"));
   if (!links.ok || links.audit === null) throw new Error("the link check of the build");
   await admin.begin(async (tx) => {
@@ -309,7 +308,6 @@ async function main(): Promise<void> {
         references: sources.references,
         render: { failures: async () => ({ failures: [], total: 0 }) },
       }),
-      reportedPluginAudit(lane, auditFindingContributors(), sources.links.siteUrls),
       reportedFeedAudit(reporter, lane, feedAuditContributors(), "directory"),
     );
   };
@@ -338,7 +336,6 @@ async function main(): Promise<void> {
     pages: rows.length,
     changed,
     feedContributors: feedAuditContributors(),
-    olderContributors: auditFindingContributors(),
     status: final.run?.status ?? null,
     errorMessage: final.run?.errorMessage ?? null,
     steps,

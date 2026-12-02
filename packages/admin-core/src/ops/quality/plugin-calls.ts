@@ -160,7 +160,15 @@ export const finishPluginCallOp = defineOperation({
       answer: z.unknown().nullable(),
     })
     .strict(),
-  output: z.object({ recorded: z.boolean() }),
+  output: z.object({
+    recorded: z.boolean(),
+    /**
+     * #1843 — the audit's status when it is no longer running (a newer
+     * Stage superseded it while the plugin ran, or it ended): the answer
+     * serves nobody, and the job stops instead of running the rest.
+     */
+    endedAs: z.string().nullable(),
+  }),
   handler: async (_ctx, input, tx) => {
     const where = sql`audit_run_id = ${input.auditRunId}::uuid AND plugin_slug = ${input.pluginSlug}
          AND call_key = ${input.callKey} AND state = 'running' AND runner = ${input.runner}`;
@@ -177,7 +185,14 @@ export const finishPluginCallOp = defineOperation({
              WHERE ${where}
             RETURNING 1 AS done
           `)) as unknown as { done: number }[]);
-    return ok({ recorded: rows.length > 0 && input.answer !== null });
+    const audit = (await tx.execute(sql`
+      SELECT status FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid
+    `)) as unknown as { status: string }[];
+    const status = audit[0]?.status ?? "gone";
+    return ok({
+      recorded: rows.length > 0 && input.answer !== null,
+      endedAs: status === "running" ? null : status,
+    });
   },
 });
 

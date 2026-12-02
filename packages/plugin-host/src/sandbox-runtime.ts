@@ -413,13 +413,6 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
     }
     return answer;
   }
-  if (method === "changes.cursorState") {
-    // #1729 — about the plugin's own consumer; it takes nothing.
-    const changes = ctx.changes;
-    if (!changes) throw new Error("SandboxCapabilityDenied: change_journal");
-    if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
-    return changes.cursorState();
-  }
   if (method === "consentPurposes.list") {
     const purposes = (ctx as PluginContextTier1).consentPurposes;
     if (!purposes) throw new Error("SandboxCapabilityDenied: consent_provider");
@@ -850,7 +843,6 @@ export async function runSandboxWithBundler(
       hasConfig: Boolean(context.config),
       collections: Object.keys(context.collections ?? {}),
       hasChatTools: Boolean(context.chatTools),
-      hasChanges: Boolean(context.changes),
       hasFeed: Boolean(context.feed),
       hasCms: Boolean((context as PluginContextTier1).cms),
       hasAi: Boolean((context as PluginContextTier1).ai),
