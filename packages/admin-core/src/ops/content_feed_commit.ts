@@ -8,6 +8,7 @@
  * planning and the full pass's end can both reach it.
  */
 
+import { loadedPlugins } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
@@ -293,7 +294,11 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
   }).length;
   const inStore = new Set(store.map((p) => p.page_id));
   const removed = received.filter((r) => !inStore.has(r.item_id)).length;
-  if (owed === 0 && removed === 0) return false;
+  // A page's own settings may have changed after the pass walked it: the
+  // hashes here cannot see that, the pass's sweep offers those pages again
+  // (Codex on #1845). So a plugin that keeps page settings sweeps once.
+  const pageSettings = loadedPlugins.byId(pluginId)?.definition.entityConfig?.page !== undefined;
+  if (owed === 0 && removed === 0 && !pageSettings) return false;
   await tx.execute(sql`
     UPDATE plugin_feed_states SET pass_digest = digest, pass_version = version, pass_reason = 'stage',
       pass_phase = 'sweep', pass_cursor = NULL, pass_done = 0, pass_total = ${owed},

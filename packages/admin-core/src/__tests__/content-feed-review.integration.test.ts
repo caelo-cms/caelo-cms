@@ -91,6 +91,17 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
       glossary: { id: "uuid", term: "text" },
     },
     indexes: { adminSchema: { notes: [["page_id"]] } },
+    entityConfig: {
+      page: {
+        flagged: {
+          type: "bool",
+          label: "Flagged",
+          description: "The page is flagged for the test check.",
+          effect: "pages",
+          default: false,
+        },
+      },
+    },
     requestedCapabilities: ["page_output", "cms_admin_schema"],
     contentFeed: {
       operation: "feed",
@@ -99,7 +110,7 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
           name: "pages",
           feed: "stage",
           items: "pages",
-          details: ["output", "audit"],
+          details: ["output", "audit", "settings"],
           ownRows: [{ table: "notes", key: "page_id" }],
         },
       ],
@@ -140,6 +151,13 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
               rule: "bad-title",
               severity: "error",
               message: `Bad: ${title}.`,
+            });
+          if (p.settings?.page?.flagged === true)
+            findings.push({
+              pageId: p.pageId,
+              rule: "flagged",
+              severity: "error",
+              message: `Flagged: ${title}.`,
             });
           if (strict && title.includes("strict"))
             findings.push({
@@ -664,6 +682,31 @@ describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
     expect((await pass()).finished).toEqual([SLUG]);
     expect((await pass()).finished).toEqual([SLUG]);
     expect((await statusOf()).state).toBe("caught_up");
+  });
+
+  it("a page whose settings change after the walk passed it comes again before the pass ends (Codex on #1845)", async () => {
+    const titles = Array.from({ length: 150 }, (_, i) => `s${String(i).padStart(3, "0")}`);
+    await fresh(titles);
+    const p0 = ids[0] as string;
+    await runPluginOperation({
+      pluginSlug: SLUG,
+      operationName: "ask",
+      args: {},
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    });
+    let n = 0;
+    await pass(1, () => (n++ === 0 ? 0 : 2));
+    expect((await statusOf()).done).toBe(100);
+    await op("plugin_config.set_entities", {
+      pluginSlug: SLUG,
+      items: [{ kind: "page", id: p0, values: { flagged: true } }],
+    });
+    expect((await pass()).finished).toEqual([SLUG]);
+    expect((await stored()).get(p0)).toEqual(["flagged"]);
+    await op("plugin_config.set_entities", {
+      pluginSlug: SLUG,
+      items: [{ kind: "page", id: p0, values: { flagged: null } }],
+    });
   });
 
   it("run inputs that change during a pass bring one more pass", async () => {

@@ -21,6 +21,7 @@ import {
   drainChangeConsumers,
   resetPluginHost,
   resetPluginHostSync,
+  runPluginOperation,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
 import {
@@ -48,6 +49,8 @@ const SYS: ExecutionContext = {
 const PFX = "t1845y-";
 const AUDITED = "t1845y-audited";
 const GREEDY = "t1845y-greedy";
+const CLEANUP = "t1845y-cleanup";
+const LISTS = "t1845y-lists";
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -90,6 +93,55 @@ function subscriber(
   });
 }
 
+/** A subscriber whose own rows name modules (`goneFrom`): its pass's end checks every named one. */
+const cleanupPlugin = definePlugin<PluginContextTier1>({
+  slug: CLEANUP,
+  version: "1.0.0",
+  tier: 1,
+  schema: {},
+  adminSchema: { refs: { id: "uuid", module_id: "uuid" } },
+  indexes: { adminSchema: { refs: [["module_id"]] } },
+  requestedCapabilities: ["page_output", "change_journal", "cms_admin", "cms_admin_schema"],
+  contentFeed: {
+    operation: "feed",
+    subscriptions: [
+      {
+        name: "modules",
+        feed: "draft",
+        items: "modules",
+        lines: "main",
+        goneFrom: [{ table: "refs", column: "module_id" }],
+      },
+    ],
+  },
+  operations: {
+    seed: async (ctx, args) => {
+      const a = args as { rows: Record<string, unknown>[] };
+      return ctx.adminQuery?.insertMany("refs", a.rows);
+    },
+    feed: async (_ctx, args) => {
+      const a = args as ContentFeedDraftArgs;
+      gone += a.modules.filter((m) => m.content === null).length;
+      return undefined;
+    },
+  },
+});
+let gone = 0;
+
+/** A subscriber to the lists (their reads by id are what this checks). */
+const listsPlugin = definePlugin<PluginContextTier1>({
+  slug: LISTS,
+  version: "1.0.0",
+  tier: 1,
+  schema: {},
+  requestedCapabilities: ["page_output", "change_journal", "cms_admin"],
+  contentFeed: {
+    operation: "feed",
+    subscriptions: [{ name: "lists", feed: "draft", items: "lists", lines: "main" }],
+  },
+  operations: { feed: async () => undefined },
+});
+
 async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(ADMIN_URL as string);
   try {
@@ -117,10 +169,11 @@ async function wipe(): Promise<void> {
   resetPluginHost();
   resetPluginHostSync();
   await sqlSystem(async (tx) => {
-    for (const slug of [AUDITED, GREEDY]) {
+    for (const slug of [AUDITED, GREEDY, CLEANUP, LISTS]) {
       const plugin = "SELECT id FROM plugins WHERE slug = $1";
       const actors = `SELECT id FROM actors WHERE plugin_id IN (${plugin})`;
       await tx.unsafe(`DELETE FROM audit_events WHERE actor_id IN (${actors})`, [slug]);
+      await tx.unsafe(`DELETE FROM plugin_row_snapshots WHERE plugin_id IN (${plugin})`, [slug]);
       await tx.unsafe(`DELETE FROM site_snapshots WHERE actor_id IN (${actors})`, [slug]);
       await tx.unsafe(`DELETE FROM actors WHERE plugin_id IN (${plugin})`, [slug]);
       await tx.unsafe("DELETE FROM plugins WHERE slug = $1", [slug]);
@@ -128,6 +181,8 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM quality_audit_runs WHERE requested_by = ${SYSTEM_ACTOR_ID}::uuid AND classification->>'t1845y' = 'yes'`;
     await tx`DELETE FROM chat_sessions WHERE title LIKE ${`${PFX}%`}`;
     await tx`DELETE FROM modules WHERE slug LIKE ${`${PFX}%`}`;
+    await tx`DELETE FROM lists WHERE slug LIKE ${`${PFX}%`}`;
+    await tx.unsafe(`DROP SCHEMA IF EXISTS "plugin_${CLEANUP.replace(/-/g, "_")}" CASCADE`);
   });
 }
 
@@ -173,6 +228,8 @@ beforeAll(async () => {
     testPlugins: [
       { definition: subscriber(AUDITED, { cmsAdmin: true, audit: true }) },
       { definition: subscriber(GREEDY, { cmsAdmin: true, greedy: true }) },
+      { definition: cleanupPlugin },
+      { definition: listsPlugin },
     ],
   });
   expect(report.failed).toEqual([]);
@@ -245,5 +302,73 @@ describe("a pass over the draft of a subscriber that follows branches (#1845 rev
     const firstPass = calls.findIndex((c) => c.pass !== null);
     expect(firstPass).toBeGreaterThan(calls.indexOf(onBranch[0] as ContentFeedDraftArgs));
     expect(calls.some((c) => c.pass !== null && c.final)).toBe(true);
+  });
+});
+
+describe("a draft pass at a large site (Codex on #1845)", () => {
+  it("ends although its own rows name more items than one distinct read answers", async () => {
+    await drain();
+    const rows = Array.from({ length: 10_001 }, () => ({ module_id: crypto.randomUUID() }));
+    for (let i = 0; i < rows.length; i += 1000) {
+      const r = await runPluginOperation({
+        pluginSlug: CLEANUP,
+        operationName: "seed",
+        args: { rows: rows.slice(i, i + 1000) },
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      });
+      expect(r.ok).toBe(true);
+    }
+    const [plugin] = (await sqlSystem(
+      async (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = ${CLEANUP}`,
+    )) as { id: string }[];
+    await ok("content_feed.draft_step", { kind: "request", pluginId: plugin?.id });
+    gone = 0;
+    let report = (await drain()).get(CLEANUP);
+    for (let i = 0; i < 20 && report?.rebuilding; i++) report = (await drain()).get(CLEANUP);
+    expect(report?.error).toBeUndefined();
+    // Every named module is gone, and each came as its deletion would.
+    expect(gone).toBe(10_001);
+  });
+
+  it("reads only the lists a batch names", async () => {
+    await drain();
+    const created = await ok<{ lists: { id: string }[] }>("lists.upsert_many", {
+      lists: ["a", "b", "c"].map((x) => ({
+        slug: `${PFX}l-${x}`,
+        name: `List ${x}`,
+        purpose: "A test list.",
+        type: "texts",
+        items: [{ id: crypto.randomUUID(), node: "text", values: { text: x } }],
+      })),
+    });
+    await drain();
+    const changed = created.lists[0]?.id as string;
+    await ok("lists.upsert_many", {
+      lists: [
+        {
+          slug: `${PFX}l-a`,
+          name: "List a",
+          purpose: "A test list.",
+          type: "texts",
+          items: [{ id: crypto.randomUUID(), node: "text", values: { text: "changed" } }],
+        },
+      ],
+    });
+    const found = registry.lookup("lists.list");
+    if (!found.ok) throw new Error("lists.list is not registered");
+    const listOp = found.value as unknown as { handler: (...a: unknown[]) => Promise<unknown> };
+    const handler = listOp.handler;
+    const asked: unknown[] = [];
+    listOp.handler = async (...a: unknown[]) => {
+      asked.push(a[1]);
+      return handler(...a);
+    };
+    try {
+      await drain();
+    } finally {
+      listOp.handler = handler;
+    }
+    expect(asked.length).toBeGreaterThan(0);
+    for (const input of asked) expect((input as { ids?: string[] }).ids).toEqual([changed]);
   });
 });

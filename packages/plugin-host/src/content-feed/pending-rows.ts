@@ -14,16 +14,15 @@
  * answer on its change's branch, as before.
  */
 
-import { BULK_WRITE_MAX, type ContentFeedRow } from "@caelo-cms/plugin-sdk";
+import { BULK_WRITE_MAX, type ContentFeedAnswer, type ContentFeedRow } from "@caelo-cms/plugin-sdk";
 import { execute, joinHeldTransaction } from "@caelo-cms/query-api";
 import { hostInfra, hostSystemActorId, type LoadedPlugin, loadedPlugins } from "../dispatch.js";
 import { urlTableRole } from "../url-tables.js";
-import type { FeedAnswer } from "./answers.js";
-import { matching } from "./answers.js";
 import { feedAdminQuery } from "./reader.js";
+import { matching } from "./row-keys.js";
 
 /** One table's writes of one answer: upserts by key, deletes by key. */
-export type TableWrites = NonNullable<FeedAnswer["rows"]>[string];
+export type TableWrites = NonNullable<ContentFeedAnswer["rows"]>[string];
 
 /** Why a table may not take an answer's rows, or null. */
 function tableRefusal(plugin: LoadedPlugin, table: string, write: TableWrites): string | null {
@@ -49,7 +48,7 @@ function tableRefusal(plugin: LoadedPlugin, table: string, write: TableWrites): 
 export async function recordStageRows(
   plugin: LoadedPlugin,
   runId: string,
-  rows: NonNullable<FeedAnswer["rows"]>,
+  rows: NonNullable<ContentFeedAnswer["rows"]>,
 ): Promise<void> {
   const tables = Object.entries(rows).filter(
     ([, w]) => (w.upsert ?? []).length > 0 || (w.delete ?? []).length > 0,
