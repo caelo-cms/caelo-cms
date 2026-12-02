@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * P12 review pass — email transport factory.
+ * The mail transports (P12; moved here from admin-core for epic #1893 part
+ * C, so the gateway sends with the same code as the admin).
  *
- * Constructs an `EmailTransport` (the shape consumed by @caelo-cms/plugin-host's
- * `ctx.email.send`) from the singleton `email_config` row:
- *   - `resend` — single fetch call to api.resend.com; zero deps.
+ * Builds an `EmailTransport` from a transport row: the admin's singleton
+ * `email_config` row, or a gateway's own key file with its published
+ * sender (docs/dev/mail.md):
+ *   - `resend` — one fetch to api.resend.com; zero deps.
  *   - `smtp`   — any mail provider's SMTP submission port, through
- *                nodemailer (#1836, `smtp-transport.ts`).
+ *                nodemailer (#1836, `smtp.ts`).
  *   - `none`   — no transport; the caller says no mail goes out.
  *
- * `ses` is accepted by the table but not implemented: every write path
- * refuses it (`email_config.set`, `email_config.propose_set`, the panel) and
- * points at SES's SMTP interface, which the `smtp` transport speaks.
+ * `ses` is accepted by the admin's table but not implemented: every write
+ * path refuses it (`email_config.set`, `email_config.propose_set`, the
+ * panel) and points at SES's SMTP interface, which the `smtp` transport
+ * speaks.
+ *
+ * Every send carries a text part next to the HTML, and an optional abort
+ * signal: the gateway sends inside the visitor's request and gives up
+ * after its bound, so a slow provider never holds the answer.
  */
 
-import type { EmailTransport } from "@caelo-cms/plugin-host";
+import type { EmailTransport } from "../../dispatch.js";
+import { makeSmtpTransport } from "./smtp.js";
 import { checkSmtpConfig } from "./smtp-config.js";
-import { makeSmtpTransport } from "./smtp-transport.js";
 
+/** A transport's settings: which transport, the sender, and its config (key or SMTP settings). */
 export interface EmailConfigRow {
   readonly transport: "none" | "smtp" | "resend" | "ses";
   readonly fromAddress: string;
@@ -77,7 +85,7 @@ function makeResendTransport(cfg: EmailConfigRow): EmailTransport {
     return makeRefusingTransport("the Resend transport has no API key; add it at Settings → Email");
   }
   return {
-    send: async ({ to, subject, html, replyTo, headers }) => {
+    send: async ({ to, subject, html, text, replyTo, headers, signal }) => {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
@@ -89,9 +97,11 @@ function makeResendTransport(cfg: EmailConfigRow): EmailTransport {
           to: [to],
           subject,
           html,
+          ...(text !== undefined ? { text } : {}),
           ...(replyTo ? { reply_to: replyTo } : {}),
           ...(headers ? { headers } : {}),
         }),
+        ...(signal ? { signal } : {}),
       });
       if (!res.ok) {
         const body = await res.text().catch(() => "");

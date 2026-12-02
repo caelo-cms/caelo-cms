@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { validateSource } from "@caelo-cms/plugin-sandbox";
 import {
   CONFIG_ENTITY_KINDS,
+  MAIL_HTML_MAX_BYTES,
+  MAIL_TEMPLATE_NAME_RE,
+  MAIL_TOKEN_RE,
   type PluginContext,
   type PluginContextTier1,
   type PluginManifest,
@@ -173,6 +176,18 @@ const entityKind = z.enum(CONFIG_ENTITY_KINDS);
 const record = z.record(z.string(), z.unknown());
 const id = z.string().uuid();
 
+/** A declared mail as the sandbox may ask for one (`ctx.email.send({ mail, … })`). */
+const declaredMailSendInput = z
+  .object({
+    mail: z.string().regex(MAIL_TEMPLATE_NAME_RE),
+    to: z.string().max(320).optional(),
+    row: z.record(z.string().max(64), z.unknown()).optional(),
+    values: z.record(z.string().max(64), z.string().max(MAIL_HTML_MAX_BYTES)).optional(),
+    token: z.string().regex(MAIL_TOKEN_RE).optional(),
+    unsubscribeRecipientId: id.optional(),
+  })
+  .strict();
+
 /**
  * Run one SDK call a sandboxed plugin made, on the host's context for it.
  * Exported for the batch job's remote broker (#1646): a call the plugin
@@ -306,9 +321,19 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
       ? ai.complete(opts as Parameters<typeof ai.complete>[0])
       : ai.generateObject(opts as Parameters<typeof ai.generateObject>[0]);
   }
-  if (method === "email.queue" || method === "email.unsubscribeLink") {
+  if (method === "email.queue" || method === "email.unsubscribeLink" || method === "email.send") {
     const email = (ctx as PluginContextTier1).email;
     if (!email) throw new Error("SandboxCapabilityDenied: email");
+    if (method === "email.send") {
+      // Epic #1893 part C (#1735) — only a declared mail crosses: `mail` is
+      // required and nothing of a free-form mail (`html`, `subject`) is
+      // accepted. The host handle checks the mail is the plugin's own, who
+      // it goes to and the call's origin; the sender renders it under the
+      // mail rules and books it against every cap, the plugin's own daily
+      // cap included.
+      const [input] = z.tuple([declaredMailSendInput]).parse(args);
+      return email.send(input);
+    }
     if (method === "email.unsubscribeLink") {
       const [input] = z.tuple([z.object({ recipientId: id }).strict()]).parse(args);
       return email.unsubscribeLink(input);

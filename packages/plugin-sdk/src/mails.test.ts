@@ -9,7 +9,12 @@ import { describe, expect, it } from "bun:test";
 import { type PluginConfigSchema, pluginConfigSchema } from "./config.js";
 import {
   checkMails,
+  mailCarriesRow,
+  mailLinkOperation,
   mailPlaceholders,
+  mailRecipientKind,
+  mailTemplateProblems,
+  type PluginMailDecl,
   type PluginMails,
   pluginMailDecl,
   pluginMails,
@@ -131,6 +136,7 @@ function problems(mails: Record<string, unknown>, extra: Record<string, unknown>
       publicOperations,
       requires: ["email"],
       requestedCapabilities: ["email"],
+      capabilityConstraints: { email: { maxDailySends: 500 } },
       ...extra,
     },
     (path, message) => out.push(`${path.join(".")}: ${message}`),
@@ -163,7 +169,7 @@ describe("mails: the schema", () => {
             template: { subject: "News", text: ["{{values.body}}", "{{mail.unsubscribe_url}}"] },
           },
         },
-        { mailUnsubscribe: { operation: "confirm" } },
+        { mailUnsubscribe: { operation: "loose" } },
       ),
     ).toEqual([]);
   });
@@ -199,6 +205,14 @@ describe("checkMails", () => {
     const out = problems({ receipt }, { requires: [], requestedCapabilities: [] });
     expect(out).toHaveLength(2);
     expect(out.every((p) => p.startsWith("mails:"))).toBe(true);
+  });
+
+  it("needs a daily mail cap (#1735)", () => {
+    expect(problems({ receipt }, { capabilityConstraints: {} })).toEqual([
+      expect.stringContaining(
+        "capabilityConstraints.email.maxDailySends: a plugin that declares mails",
+      ),
+    ]);
   });
 
   it("checks the trigger", () => {
@@ -370,5 +384,105 @@ describe("checkMails", () => {
       big: { ...receipt, template: { ...receipt.template, html: "x".repeat(102_401) } },
     });
     expect(out[0]).toStartWith("mails.big.template.html:");
+  });
+});
+
+describe("checkMails: links and subjects (part C)", () => {
+  it("takes a link as an operation name or as a button with a done text", () => {
+    const out = problems({
+      named: {
+        ...receipt,
+        link: { operation: "confirm", label: "Confirm", done: "Confirmed." },
+        template: { subject: "x", text: ["Open {{link.url}}"] },
+      },
+    });
+    expect(out).toEqual([]);
+  });
+
+  it("needs {{link.url}} in the text of a linking mail", () => {
+    const out = problems({
+      htmlonly: {
+        ...receipt,
+        link: "confirm",
+        template: { subject: "x", text: ["Hello"], html: '<a href="{{link.url}}">Go</a>' },
+      },
+    });
+    expect(out.some((p) => p.startsWith("mails.htmlonly.template.text:"))).toBe(true);
+  });
+
+  it("refuses the unsubscribe operation as a link", () => {
+    const out = problems(
+      { both: { ...receipt, link: "confirm", template: { subject: "x", text: ["{{link.url}}"] } } },
+      { mailUnsubscribe: { operation: "confirm" } },
+    );
+    expect(out.some((p) => p.startsWith("mails.both.link:") && p.includes("mailUnsubscribe"))).toBe(
+      true,
+    );
+  });
+
+  it("keeps visitor text out of every subject, team mails included", () => {
+    const out = problems({
+      subj: {
+        ...teamMail,
+        template: { subject: "From {{row.contact}}", text: ["{{visitor_input}}"] },
+      },
+    });
+    expect(out.some((p) => p.startsWith("mails.subj.template.subject:"))).toBe(true);
+  });
+
+  it("applies the mail HTML rules to the template's html", () => {
+    const out = problems({
+      script: {
+        ...receipt,
+        template: { ...receipt.template, html: "<p onclick='x()'>Hi</p><script>1</script>" },
+      },
+    });
+    expect(out.filter((p) => p.startsWith("mails.script.template.html:"))).toHaveLength(2);
+  });
+
+  it("refuses values on a mail that is not sent by code", () => {
+    const out = problems({
+      v: { ...receipt, values: { body: { label: "Body", maxLength: 10 } } },
+    });
+    expect(out.some((p) => p.startsWith("mails.v.values:"))).toBe(true);
+  });
+});
+
+describe("mail helpers", () => {
+  const team = pluginMailDecl.parse(teamMail) as PluginMailDecl;
+  const field = pluginMailDecl.parse(receipt) as PluginMailDecl;
+
+  it("names the recipient kind, the link operation and whether the row rides along", () => {
+    expect(mailRecipientKind(team)).toBe("team");
+    expect(mailRecipientKind(field)).toBe("field");
+    expect(mailCarriesRow(team)).toBe(true);
+    expect(mailCarriesRow(field)).toBe(false);
+    expect(mailLinkOperation(field)).toBeNull();
+    expect(mailLinkOperation({ link: "confirm" })).toBe("confirm");
+    expect(mailLinkOperation({ link: { operation: "reset", label: "Set", done: "Done." } })).toBe(
+      "reset",
+    );
+  });
+
+  it("checks a site's override with the declaration's rules", () => {
+    const ok = mailTemplateProblems(
+      team,
+      { tables },
+      {
+        subject: "New on {{site.name}}",
+        text: ["{{visitor_input}}"],
+      },
+    );
+    expect(ok).toEqual([]);
+    const bad = mailTemplateProblems(
+      field,
+      { tables },
+      {
+        subject: "Hi",
+        text: ["You wrote {{row.contact}}"],
+      },
+    );
+    expect(bad).toHaveLength(1);
+    expect(bad[0]?.message).toContain("carries no visitor text");
   });
 });

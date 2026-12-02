@@ -50,6 +50,20 @@
       "import": "./dist/plugin-tables.js",
       "default": "./dist/plugin-tables.js"
     },
+    "./mail-release": {
+      "types": "./dist/mail-release.d.ts",
+      "bun": "./src/mail-release.ts",
+      "development": "./src/mail-release.ts",
+      "import": "./dist/mail-release.js",
+      "default": "./dist/mail-release.js"
+    },
+    "./mail-html": {
+      "types": "./dist/mail-html.d.ts",
+      "bun": "./src/mail-html.ts",
+      "development": "./src/mail-html.ts",
+      "import": "./dist/mail-html.js",
+      "default": "./dist/mail-html.js"
+    },
     "./content": {
       "types": "./dist/content.d.ts",
       "bun": "./src/content.ts",

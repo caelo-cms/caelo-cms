@@ -341,12 +341,12 @@ const ANY_WRITE =
  * #1328 — the only writes allowed before the backup: the gateway's account
  * and the CLI-generated secrets an older install lacks (#1682), the
  * MCP-Auth-Proxy's account, its secretAccessor on its two secrets, and the
- * services an older install lacks (mcp-auth-proxy-setup.ts), with (#1654)
- * the staging gateway's read of its own visitor-AI key. Additive; nothing
- * serves on them.
+ * services an older install lacks (mcp-auth-proxy-setup.ts), with the
+ * staging gateway's read of its own visitor-AI (#1654) and mail key (#1896).
+ * Additive; nothing serves on them.
  */
 const PRE_PLAN_WRITE =
-  /^(iam service-accounts create caelo-production-(gateway-sa|mcp-proxy-sa|stg-gw-sa) |secrets (create|versions add) caelo-production-\S+ |secrets add-iam-policy-binding caelo-production-(mcp-oauth-seal-key|operator-oauth-client) .*--member=serviceAccount:caelo-production-mcp-proxy-sa@|secrets add-iam-policy-binding caelo-production-(public-staging-role-password|visitor-ai-staging-key) .*--member=serviceAccount:caelo-production-stg-gw-sa@|storage buckets (create|add-iam-policy-binding) gs:\/\/acme-caelo-production-staging |run services replace |run deploy caelo-production-(mcp-auth-proxy|staging-gateway) |run services add-iam-policy-binding caelo-production-staging-gateway .*--member=allUsers )/;
+  /^(iam service-accounts create caelo-production-(gateway-sa|mcp-proxy-sa|stg-gw-sa) |secrets (create|versions add) caelo-production-\S+ |secrets add-iam-policy-binding caelo-production-(mcp-oauth-seal-key|operator-oauth-client) .*--member=serviceAccount:caelo-production-mcp-proxy-sa@|secrets add-iam-policy-binding caelo-production-(public-staging-role-password|visitor-ai-staging-key|gateway-mail-staging-key) .*--member=serviceAccount:caelo-production-stg-gw-sa@|storage buckets (create|add-iam-policy-binding) gs:\/\/acme-caelo-production-staging |run services replace |run deploy caelo-production-(mcp-auth-proxy|staging-gateway) |run services add-iam-policy-binding caelo-production-staging-gateway .*--member=allUsers )/;
 
 const indexOf = (events: string[], pattern: RegExp): number => {
   const i = events.findIndex((e) => pattern.test(e));
@@ -425,8 +425,14 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
   it("an install without the secrets a release adds gets them before anything is granted on them (#1682)", async () => {
     // caelo-cms.com updating 0.12.6 → 0.12.11: the staging gateway's grant
     // on its visitor-AI key ran in the pre-flight, the key was created after
-    // the backup, and every update stopped on a 404.
-    const added = ["visitor-ai-key", "visitor-ai-staging-key"];
+    // the backup, and every update stopped on a 404. #1896's gateway mail
+    // keys are added the same way.
+    const added = [
+      "visitor-ai-key",
+      "visitor-ai-staging-key",
+      "gateway-mail-key",
+      "gateway-mail-staging-key",
+    ];
     for (const target of [TARGET, GCP_TARGET]) {
       const events: string[] = [];
       const { deps } = upgradeDeps(events, { overrides: secretsMissing(added) });

@@ -10,13 +10,9 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { createTransport, type NodemailerError } from "nodemailer";
-import {
-  type FakeSmtpOptions,
-  type FakeSmtpServer,
-  startFakeSmtp,
-} from "../__tests__/_fake-smtp-server.js";
+import { type FakeSmtpOptions, type FakeSmtpServer, startFakeSmtp } from "./_fake-smtp-server.js";
+import { describeSmtpFailure, makeSmtpTransport, smtpTransportOptions } from "./smtp.js";
 import type { SmtpConfig } from "./smtp-config.js";
-import { describeSmtpFailure, makeSmtpTransport, smtpTransportOptions } from "./smtp-transport.js";
 
 const servers: FakeSmtpServer[] = [];
 afterEach(async () => {

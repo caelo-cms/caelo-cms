@@ -107,6 +107,10 @@ describe("adminEnvContract", () => {
       CAELO_VISITOR_AI_KEY_STORE: "projects/acme/secrets/caelo-production-visitor-ai-key",
       CAELO_VISITOR_AI_STAGING_KEY_STORE:
         "projects/acme/secrets/caelo-production-visitor-ai-staging-key",
+      // #1896 — where the Owner's gateway mail keys are added; never read.
+      CAELO_GATEWAY_MAIL_KEY_STORE: "projects/acme/secrets/caelo-production-gateway-mail-key",
+      CAELO_GATEWAY_MAIL_STAGING_KEY_STORE:
+        "projects/acme/secrets/caelo-production-gateway-mail-staging-key",
       CAELO_CONVERGE_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-converge",
       CAELO_AUDIT_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-audit",
       CAELO_AUDIT_RESULTS_BUCKET: "acme-caelo-production-audit-results",
@@ -184,6 +188,10 @@ describe("adminEnvContract", () => {
       CAELO_VISITOR_AI_KEY_STORE: "projects/acme/secrets/caelo-production-visitor-ai-key",
       CAELO_VISITOR_AI_STAGING_KEY_STORE:
         "projects/acme/secrets/caelo-production-visitor-ai-staging-key",
+      // #1896 — where the Owner's gateway mail keys are added; never read.
+      CAELO_GATEWAY_MAIL_KEY_STORE: "projects/acme/secrets/caelo-production-gateway-mail-key",
+      CAELO_GATEWAY_MAIL_STAGING_KEY_STORE:
+        "projects/acme/secrets/caelo-production-gateway-mail-staging-key",
       CAELO_CONVERGE_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-converge",
       CAELO_AUDIT_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-audit",
       CAELO_AUDIT_RESULTS_BUCKET: "acme-caelo-production-audit-results",
@@ -281,6 +289,8 @@ describe("gatewayEnvContract", () => {
       CAELO_GATEWAY_REFRESH_ACCOUNT: "caelo-production-run-sa@acme.iam.gserviceaccount.com",
       // #1654 — the live site's visitor-AI key, a file only this gateway mounts.
       CAELO_VISITOR_AI_KEY_FILE: "/secrets/visitor-ai/key.json",
+      // #1896 — the live site's mail key, a file only this gateway mounts.
+      CAELO_GATEWAY_MAIL_KEY_FILE: "/secrets/gateway-mail/key.json",
       PUBLIC_DATABASE_PASSWORD: "secret:caelo-production-public-role-password:latest",
       // No remote-MCP env: the broker is the MCP-Auth-Proxy's (#1328); no
       // staging gate key: the staging gateway's, through its projection (#1330).
@@ -316,6 +326,8 @@ describe("gatewayEnvContract", () => {
         CAELO_GATEWAY_REFRESH_ACCOUNT: "caelo-production-run-sa@acme.iam.gserviceaccount.com",
         // #1654 — staging's own key file (its own secret), at the same path.
         CAELO_VISITOR_AI_KEY_FILE: "/secrets/visitor-ai/key.json",
+        // #1896 — and its own mail key file, likewise.
+        CAELO_GATEWAY_MAIL_KEY_FILE: "/secrets/gateway-mail/key.json",
         PUBLIC_DATABASE_PASSWORD: "secret:caelo-production-public-staging-role-password:latest",
       });
     }
@@ -336,6 +348,8 @@ describe("gatewayEnvContract", () => {
       "public-staging-role-password",
       // #1654 — staging's own visitor-AI key: never the live one's secret.
       "visitor-ai-staging-key",
+      // #1896 — and its own mail key: never the live one's secret either.
+      "gateway-mail-staging-key",
     ]);
     const live = new Set(serviceSecrets("gateway"));
     expect(serviceSecrets("staging-gateway").some((x) => live.has(x))).toBe(false);
@@ -368,8 +382,13 @@ describe("gatewayEnvContract", () => {
   });
 
   it("the gateway's run SA reads no admin-only secret (admin password, KEK, internal, tool approval)", () => {
-    // #1654 — plus the live site's visitor-AI key, which no admin reads.
-    expect(serviceSecrets("gateway")).toEqual(["public-role-password", "visitor-ai-key"]);
+    // #1654 — plus the live site's visitor-AI key and (#1896) mail key,
+    // which no admin reads.
+    expect(serviceSecrets("gateway")).toEqual([
+      "public-role-password",
+      "visitor-ai-key",
+      "gateway-mail-key",
+    ]);
     for (const v of gateway) {
       expect(v.name).not.toMatch(/KEK|INTERNAL|TOOL_APPROVAL|PUBLIC_ADMIN/);
     }
@@ -468,6 +487,12 @@ describe("runtime secrets", () => {
         secret: "visitor-ai-key",
         stackResource: "gateway-visitor-ai-key-binding",
       },
+      // #1896 — the live site's mail key (a file), the live gateway only.
+      {
+        service: "gateway",
+        secret: "gateway-mail-key",
+        stackResource: "gateway-gateway-mail-key-binding",
+      },
       // #1330 — the staging gateway: its own login only.
       {
         service: "staging-gateway",
@@ -479,6 +504,12 @@ describe("runtime secrets", () => {
         service: "staging-gateway",
         secret: "visitor-ai-staging-key",
         stackResource: "staging-gateway-visitor-ai-staging-key-binding",
+      },
+      // #1896 — and its own mail key, never the live one's.
+      {
+        service: "staging-gateway",
+        secret: "gateway-mail-staging-key",
+        stackResource: "staging-gateway-gateway-mail-staging-key-binding",
       },
       // #1328 — the broker's seal key (env) and Google sign-in client (a
       // file, which counts like an env secret: the SA reads it).
@@ -565,12 +596,13 @@ describe("stackIamInvariants", () => {
     }
   });
 
-  it("grants the gateway SA only its own role password, its visitor-AI key + telemetry roles (#1330: no staging gate key)", () => {
+  it("grants the gateway SA only its own role password, its visitor-AI and mail keys + telemetry roles (#1330: no staging gate key)", () => {
     for (const provider of ["gcp", "gcp-firebase"] as const) {
       const gateway = stackIamInvariants(provider).filter((i) => i.member === "gateway-sa");
       expect(gateway.map((i) => `${i.role} ${JSON.stringify(i.target)}`).sort()).toEqual([
         'roles/logging.logWriter {"kind":"project"}',
         'roles/monitoring.metricWriter {"kind":"project"}',
+        'roles/secretmanager.secretAccessor {"kind":"secret","name":"gateway-mail-key"}',
         'roles/secretmanager.secretAccessor {"kind":"secret","name":"public-role-password"}',
         'roles/secretmanager.secretAccessor {"kind":"secret","name":"visitor-ai-key"}',
       ]);
@@ -578,6 +610,7 @@ describe("stackIamInvariants", () => {
       expect(staging.map((i) => `${i.role} ${JSON.stringify(i.target)}`).sort()).toEqual([
         'roles/logging.logWriter {"kind":"project"}',
         'roles/monitoring.metricWriter {"kind":"project"}',
+        'roles/secretmanager.secretAccessor {"kind":"secret","name":"gateway-mail-staging-key"}',
         'roles/secretmanager.secretAccessor {"kind":"secret","name":"public-staging-role-password"}',
         'roles/secretmanager.secretAccessor {"kind":"secret","name":"visitor-ai-staging-key"}',
       ]);
@@ -677,8 +710,12 @@ describe("MCP-Auth-Proxy contract (#1328)", () => {
     }
     expect(SERVICE_VPC_EGRESS["mcp-auth-proxy"]).toBe(false);
     expect(SERVICE_SECRET_FILES["mcp-auth-proxy"]).toHaveLength(1);
-    // #1654 — the gateways hold their visitor-AI key, never the sign-in client.
-    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual(["visitor-ai-key"]);
+    // #1654, #1896 — the gateways hold their visitor-AI and mail keys, never
+    // the sign-in client.
+    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual([
+      "visitor-ai-key",
+      "gateway-mail-key",
+    ]);
   });
 
   it("retires the broker's env, file and secret access on the gateway", () => {

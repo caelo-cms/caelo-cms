@@ -324,8 +324,11 @@ offered, never forced. A template must also pass the checks
 
 ## 5. Mails
 
-`mails` declares every mail a plugin sends. The `email` capability and
-`requires: ["email"]` are needed.
+`mails` declares every mail a plugin sends. The `email` capability,
+`requires: ["email"]` and a daily cap,
+`capabilityConstraints.email.maxDailySends` (1 to 100,000, #1735), are
+needed: the Owner approves the cap with the artifact and the admin's
+ledger holds the plugin to it ([dev/mail.md](./dev/mail.md)).
 
 - `on`: `{ insert: table, unless? }`, `{ operation }` or `{ send: true }`.
 - `to`: `{ team: leaf }` (a config leaf of type `emails`, or a table lookup), `{ field }`, `{ request }` or `{ recipient: true }` (only with `send`). A team lookup never reads a collect or both table: a visitor would choose the recipients.
@@ -344,14 +347,19 @@ address. `link.url` needs `link`; `mail.unsubscribe_url` needs the plugin's
 The config leaf `type: "emails"` holds up to 10 addresses, unique ignoring
 case. It must have `scope: "release"` and is never visitor-visible.
 
+Who sends which mail, how the site's frame and templates are released,
+the caps and the gateways' keys: [dev/mail.md](./dev/mail.md). The
+shipped plugins' declarations are in `packages/plugins/<slug>/src/mails.ts`
+(forms, comments, newsletter, auth).
+
 ## 6. Hooks
 
 Two registries keep the after-success work out of the dispatcher. Each
 name has one owner: registering another function under a taken name
 throws; registering the same function again does nothing.
 
-- **`plugin-host/src/operation-hooks.ts`** runs after a plugin operation succeeded in the admin (`dispatch.ts`). A failed hook is recorded under the plugin (`plugin_errors`) with the text it threw; the caller still gets the success. The baked-data re-bake marks moved here (`baked-data-operation-hook.ts`, registered in `bootstrap()`). Package B replaces them with the page-data marks; package C adds admin-side mails.
-- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. Package C registers the mail sender here and bounds its own time. The event carries `blockMails`: the mails a format-2 block asked for, each with its address and the token its link carries. The sender signs the link over the token.
+- **`plugin-host/src/operation-hooks.ts`** runs after a plugin operation succeeded in the admin (`dispatch.ts`). A failed hook is recorded under the plugin (`plugin_errors`) with the text it threw; the caller still gets the success. The baked-data re-bake marks moved here (`baked-data-operation-hook.ts`, registered in `bootstrap()`). Package B replaces them with the page-data marks. Package C registers the admin's mail sender as the `mail` hook: it sends the team mails declared `on` the operation, never for a render, feed, batch or chat call ([dev/mail.md](./dev/mail.md)).
+- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. Package C registers the gateway's mail sender here; its sends share a 5-second bound. The event carries `blockMails`: the mails a format-2 block asked for, each with its address and the token its link carries. The sender sends exactly these and signs each link over the token, the operation and the environment ([dev/mail.md](./dev/mail.md)).
 
 ## 7. AI tool inputs
 

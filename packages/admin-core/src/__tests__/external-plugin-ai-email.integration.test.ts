@@ -15,9 +15,10 @@
  * Email (decision Q5 A): the plugin queues its reviewed templates (worker,
  * Owner panel, its declared double opt-in) and the drain delivers them
  * within the per-recipient cap; it cannot queue another plugin's template,
- * mail from a chat, use a link token minted for another plugin, or reach a
- * free-form `send`. An installation that needs mail is not approved while
- * the site has no working transport.
+ * mail from a chat, or use a link token minted for another plugin. An
+ * installation that needs mail is not approved while the site has no
+ * working transport. Declared mails (`ctx.email.send({ mail })`, #1735):
+ * external-plugin-declared-mail.integration.test.ts.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -202,7 +203,7 @@ beforeAll(async () => {
       registry,
       lockPluginRow,
       stagingAdapter: stagingPublicAdapter(STAGING_ADMIN_URL as string),
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32), environment: "live" }),
       aiProvider: {
         resolve: async () => ({ provider: PROVIDER, model: MODEL }),
         complete: async () => {
@@ -541,8 +542,8 @@ describe("#1729 email — an installed plugin queues its reviewed templates (Q5 
     const worker = { origin: "worker" as const, actorId: system.actorId };
     const r = await run("ext-mail", "notify", worker, { to: "Reader@Example.test" });
     if (!r.ok) throw new Error(JSON.stringify(r.error));
-    // There is no free-form send in the sandbox.
-    expect(r.value).toBe("undefined");
+    // `send` takes a declared mail only (#1735): external-plugin-declared-mail.integration.test.ts.
+    expect(r.value).toBe("function");
     const rows = await onDb(
       PUBLIC_ADMIN_URL as string,
       (tx) => tx`SELECT plugin_id::text AS plugin_id, template, recipient FROM mail_outbox`,
@@ -603,7 +604,7 @@ describe("#1729 email — an installed plugin queues its reviewed templates (Q5 
     const infra = {
       adapter,
       registry,
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32), environment: "live" }),
     };
     const own = loadedPlugins.bySlug("ext-mail") as LoadedPlugin;
     expect(await verifyMailUnsubscribeToken(own, infra, token)).toBe(true);

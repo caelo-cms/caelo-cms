@@ -25,6 +25,8 @@
 import {
   activeDependentsOf,
   dependentsMessage,
+  type EmailConfigRow,
+  emailDeliveryProblem,
   inactiveRequiredPlugins,
   loadedPlugins,
   requiredPluginsOf,
@@ -45,7 +47,6 @@ import { err, installNamesFromEnv, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../../audit.js";
-import { type EmailConfigRow, emailDeliveryProblem } from "../../email/transport.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { mapRowToOutput, toIso, toIsoRequired } from "../_helpers.js";
 import { readVisitorAi, visitorAiBlocked } from "../visitor_ai.js";

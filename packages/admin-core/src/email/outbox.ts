@@ -32,7 +32,13 @@
  */
 
 import { createHash } from "node:crypto";
-import { isPluginDisabled, loadedPlugins } from "@caelo-cms/plugin-host";
+import {
+  buildEmailTransport,
+  type EmailConfigRow,
+  emailDeliveryProblem,
+  isPluginDisabled,
+  loadedPlugins,
+} from "@caelo-cms/plugin-host";
 import {
   MAIL_RECIPIENT_MAX,
   MAIL_RECIPIENT_RE,
@@ -46,7 +52,6 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import { MAIL_OUTBOX_CLAIM_MAX } from "../ops/mail_outbox.js";
 import { parseUntrustedRows, untrustedTimestamp } from "../untrusted/public-data.js";
-import { buildEmailTransport, type EmailConfigRow, emailDeliveryProblem } from "./transport.js";
 
 /** A queued mail older than this is dropped instead of sent. */
 export const MAIL_OUTBOX_TTL_MINUTES = 60;

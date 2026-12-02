@@ -216,6 +216,7 @@ export {
 } from "./dev-signing.js";
 export {
   assertInvocationConsistent,
+  type DeclaredMailSender,
   type EmailTransport,
   hostInfra,
   hostSystemActorId,
@@ -348,7 +349,9 @@ export {
   pluginFailedHereReason,
   pluginRunsHere,
 } from "./local-availability.js";
-export { verifyMailUnsubscribeToken } from "./mail-link-token.js";
+// Epic #1893 part C — the mail framework: renderer, signed links, transports, sending.
+export * from "./mail/index.js";
+export { signMailUnsubscribeToken, verifyMailUnsubscribeToken } from "./mail-link-token.js";
 // #1340 — a plugin as its manifest alone (the gateway's view).
 export {
   declarativeDefinition,

@@ -108,7 +108,14 @@ import {
   type PluginMailUnsubscribe,
   pluginMailTemplates,
 } from "./mail-templates.js";
-import { checkMails, type PluginMails, pluginMails } from "./mails.js";
+import {
+  checkMails,
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
+  MAIL_MAX_DAILY_SENDS,
+  type PluginMails,
+  pluginMails,
+} from "./mails.js";
 import {
   checkDeclaredSources,
   checkModuleTemplates,
@@ -1578,6 +1585,11 @@ export const pluginManifest = z
               .max(100)
               .optional(),
             maxDailyCostMicrocents: z.number().int().positive().optional(),
+            /** Epic #1893 part C (#1735) — `email`: how many declared mails
+             *  the plugin may send from the admin in any 24 hours. Required
+             *  with `mails`; shown on the approval card, kept in the
+             *  receipt (docs/dev/mail.md). */
+            maxDailySends: z.number().int().positive().max(MAIL_MAX_DAILY_SENDS).optional(),
             /** #1729 — `client_assets`: the third-party origins the client
              *  files may reach, per CSP kind. Shown on the approval card;
              *  the site's CSP allows nothing else of the plugin. */
@@ -1696,6 +1708,13 @@ export const pluginManifest = z
     checkDeclaredSources(m, issueAt);
     checkModuleTemplates(m, issueAt);
     checkMails(m, issueAt);
+    for (const [capability, constraint] of Object.entries(m.capabilityConstraints ?? {})) {
+      if (constraint?.maxDailySends !== undefined && capability !== "email")
+        issueAt(
+          ["capabilityConstraints", capability, "maxDailySends"],
+          "a daily mail cap limits `email` only",
+        );
+    }
     // Run references name the plugin's admin-side tables: `tables` in
     // format 2, `adminSchema` before (epic #1893).
     const own = adminTablesOf(m);
@@ -2526,10 +2545,36 @@ export interface PluginCaptcha {
  */
 export interface PluginEmail {
   /**
-   * Send a mail now. Admin side only (a campaign the Owner approved, sent
+   * Epic #1893 part C (#1735) — send one of the plugin's declared `mails`
+   * (format 2), the same for a shipped and a runtime-installed plugin
+   * (through the sandbox). The plugin names the mail and its data; the
+   * framework renders the reviewed template (or the site's version of it)
+   * in the site's frame under the mail HTML rules and sends it within the
+   * per-recipient, site-wide and the plugin's own daily cap
+   * (`capabilityConstraints.email.maxDailySends`). Only from a worker, the
+   * Owner panel, an approved tool call or a system call; a render, a
+   * content-feed call, a batch or a chat throws. A team mail takes no
+   * `to`; a recipient mail needs one. Resolves with how many mails left
+   * and why the others did not (`skipped`, `notes`); a capped or failed
+   * mail never throws (the ledger records it). See `./mails.ts` and
+   * docs/dev/mail.md.
+   *
+   * @example
+   * // A worker sends the approved campaign to one subscriber.
+   * const r = await ctx.email.send({
+   *   mail: "campaign",
+   *   to: subscriber.email,
+   *   values: { subject: run.subject, body: run.html },
+   *   unsubscribeRecipientId: subscriber.id,
+   * });
+   * if (r.sent === 0) console.warn(r.notes?.join("; "));
+   */
+  send(args: DeclaredMailSend): Promise<DeclaredMailSendResult>;
+  /**
+   * Send a free-form mail now: shipped format-1 plugins only, until they
+   * move to `mails`. Admin side only (a campaign the Owner approved, sent
    * by a worker); a visitor call has no transport and throws: it queues.
-   * Not available to runtime-installed plugins yet (#1735, a capped send
-   * for every plugin): they queue their `mailTemplates`.
+   * A runtime-installed plugin never gets it: it declares its mails.
    */
   send(args: {
     to: string;

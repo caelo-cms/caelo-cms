@@ -21,13 +21,21 @@
  * A failure becomes an error that names the next step (wrong login, host
  * unreachable, TLS) and starts with `smtp send failed (<code>)`: the SMTP
  * reply code, or nodemailer's error code when there was no reply. The mail
- * outbox logs only that code. The password never appears in it.
+ * mail ledgers log only that code. The password never appears in it.
  */
 
-import type { EmailTransport } from "@caelo-cms/plugin-host";
 import { createTransport, type NodemailerError, type SMTPTransportOptions } from "nodemailer";
-import { senderDomainOf } from "./sender-domain.js";
+import type { EmailTransport } from "../../dispatch.js";
 import { isLoopbackHost, type SmtpConfig } from "./smtp-config.js";
+
+/** The domain of a from-address (`Name <a@b.c>` and `a@b.c` both give `b.c`). */
+export function senderDomainOf(fromAddress: string): string {
+  const bare = fromAddress.match(/<([^>]+)>/)?.[1] ?? fromAddress;
+  return bare
+    .slice(bare.lastIndexOf("@") + 1)
+    .trim()
+    .toLowerCase();
+}
 
 /** A DNS name usable as the EHLO name. */
 const EHLO_NAME_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+$/i;
@@ -68,23 +76,31 @@ export function smtpTransportOptions(cfg: SmtpConfig, fromAddress: string): SMTP
 /** Build the transport for complete, checked settings (`checkSmtpConfig`). */
 export function makeSmtpTransport(cfg: SmtpConfig, fromAddress: string): EmailTransport {
   return {
-    send: async ({ to, subject, html, replyTo, headers }) => {
+    send: async ({ to, subject, html, text, replyTo, headers, signal }) => {
       const transporter = createTransport(smtpTransportOptions(cfg, fromAddress));
+      // Closing the transporter ends its socket, so a send the caller gave
+      // up on stops instead of finishing after the caller's answer.
+      const abort = () => transporter.close();
+      signal?.addEventListener("abort", abort, { once: true });
       try {
+        if (signal?.aborted) throw new Error("smtp send failed (EABORT): the send was cut off");
         const info = await transporter.sendMail({
           from: fromAddress,
           to,
           subject,
           html,
+          ...(text !== undefined ? { text } : {}),
           ...(replyTo ? { replyTo } : {}),
           ...(headers ? { headers: { ...headers } } : {}),
         });
         return { messageId: info.messageId };
       } catch (e) {
+        if (signal?.aborted) throw new Error("smtp send failed (EABORT): the send was cut off");
         // A new error on purpose: the original carries the whole server
         // exchange, which a caller might log.
         throw new Error(describeSmtpFailure(e, cfg));
       } finally {
+        signal?.removeEventListener("abort", abort);
         transporter.close();
       }
     },

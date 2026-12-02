@@ -125,12 +125,16 @@
               <ul class="space-y-2">
                 {#each item.mails as mail (mail.name)}
                   <li class="rounded border p-2">
+                    {#if mail.to}<p class="text-xs">To {mail.to}</p>{/if}
                     <p class="font-semibold">{mail.subject}</p>
                     {#each mail.body as paragraph, i (i)}<p class="whitespace-pre-wrap text-sm">{paragraph}</p>{/each}
                     {#if mail.linkLabel}<p class="text-sm">Button: "{mail.linkLabel}"</p>{/if}
                   </li>
                 {/each}
               </ul>
+              {#if item.mailDailyCap !== null}
+                <p class="text-sm" data-testid="installation-mail-cap-{item.slug}">It can send at most <strong>{item.mailDailyCap}</strong> of these emails in any 24 hours; past that its emails are not sent. A higher limit needs a new version you approve.</p>
+              {/if}
             </section>
           {/if}
           <fieldset class="space-y-2"><legend class="font-semibold">Requested access</legend>

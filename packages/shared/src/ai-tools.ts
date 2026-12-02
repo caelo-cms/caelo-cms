@@ -1309,9 +1309,9 @@ const mailTemplateItem = z
       .describe("true: drop the site's version and use the plugin's again. Send nothing else."),
     subject: z.string().min(1).max(200).optional().describe("Required unless `reset`."),
     text: z
-      .array(z.string().max(4000))
+      .array(z.string().max(2000))
       .min(1)
-      .max(50)
+      .max(20)
       .optional()
       .describe("The plain-text body, one paragraph per entry. Required unless `reset`."),
     html: sourceTextArg(z.string().min(1).max(MAIL_HTML_MAX_BYTES), "html")

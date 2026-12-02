@@ -89,6 +89,7 @@ import {
   markDispatchRegistryStale,
   pluginDeclaresConsentPurpose,
   registerGatewayOperations,
+  registerVisitorWriteHook,
   runPluginOperation,
   servesVisitorOperations,
   setPublishedVisitorConfigReader,
@@ -134,6 +135,7 @@ import {
 import { gatewayStateGc } from "./gc.js";
 import { GATEWAY_HEALTH_PATH, gatewayHealth } from "./health.js";
 import { type IpHashKeys, ipHashKeys } from "./ip-hash-key.js";
+import { createGatewayMailSender } from "./mail/sender.js";
 import {
   isOneClickBody,
   MAIL_ONE_CLICK_MAX_BYTES,
@@ -759,9 +761,17 @@ export function setGatewayAdapter(adapter: DatabaseAdapter): void {
  * What the plugin host needs to check an unsubscribe link here: the key as
  * the admin published it. No origin, because a gateway never makes a link.
  */
-export async function gatewayMailLinks(): Promise<{ origin: null; key: string | null }> {
+export async function gatewayMailLinks(): Promise<{
+  origin: null;
+  key: string | null;
+  environment: "live" | "staging";
+}> {
   if (!cachedAdapter) throw new Error("gateway not bootstrapped");
-  return { origin: null, key: (await loadSettings(cachedAdapter)).mailLinkKey };
+  return {
+    origin: null,
+    key: (await loadSettings(cachedAdapter)).mailLinkKey,
+    environment: gatewayEnvironment(),
+  };
 }
 
 /**
@@ -2019,8 +2029,16 @@ if (import.meta.main) {
   // generates (the gateway never imports a dist, so it signs nothing).
   // Dispatch-only: verify what this image ships, attach what the admin's
   // registry marks active, write nothing (#613).
+  // Epic #1893 part C — the mails a visitor's write triggers are sent here,
+  // inside the request, with this environment's own key (mail/sender.ts).
+  const mail = createGatewayMailSender({
+    adapter,
+    environment: urls.environment,
+    pluginOf: (slug) => loadedPlugins.bySlug(slug),
+  });
+  registerVisitorWriteHook("mail", mail.hook);
   const report = await bootstrapDispatchOnly({
-    infra: { adapter, registry, mailLinks: gatewayMailLinks },
+    infra: { adapter, registry, mailLinks: gatewayMailLinks, mailSender: mail.sender },
     pluginsRoot: PLUGINS_ROOT,
     systemActorId: SYSTEM_ACTOR_ID,
   });

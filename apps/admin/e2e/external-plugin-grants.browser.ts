@@ -188,3 +188,50 @@ test("the review shows the AI spending cap and every mail a package can send (#1
   await expect(mails).toContainText(`Your weekly note ${slug}`);
   await expect(mails).toContainText("Here is what changed.");
 });
+
+test("the review shows a package's declared mails, who gets them and its daily mail cap (#1735)", async ({
+  page,
+}) => {
+  const slug = `e2e-decl-mail-${Date.now()}`;
+  const manifest = {
+    slug,
+    version: "1.0.0",
+    tier: 2,
+    manifestFormat: 2,
+    schema: {},
+    operations: ["noop"],
+    requires: ["email"],
+    requestedCapabilities: ["email"],
+    capabilityReasons: { email: "Send the approved campaign" },
+    capabilityConstraints: { email: { maxDailySends: 250 } },
+    mails: {
+      campaign: {
+        description: "One approved campaign to one subscriber.",
+        on: { send: true },
+        to: { recipient: true },
+        values: { body: { label: "Body", maxLength: 5000, html: true } },
+        template: { subject: `News ${slug}`, text: ["{{values.body}}"] },
+      },
+    },
+  };
+  const source = `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{noop:async()=>null}};`;
+  await page.goto("/login");
+  await page.getByLabel("Email").fill("dev-owner@example.com");
+  await page.getByLabel("Password").fill("dev owner password");
+  await page.getByRole("button", { name: /sign in/i }).click();
+  await expect(page).toHaveURL(/\/edit/, { timeout: 15_000 });
+  await page.goto("/settings/plugins/installations");
+  await page.getByLabel("Plugin package (.json, .json.gz or .json.br)").setInputFiles({
+    name: "declared-mail.caelo-plugin.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ manifest, source })),
+  });
+  await page.getByRole("button", { name: "Submit package for review" }).click();
+  const review = page.getByTestId(`installation-${slug}`);
+  await expect(review).toContainText("Review: pending");
+  const mails = review.getByTestId(`installation-mails-${slug}`);
+  await expect(mails).toContainText(`News ${slug}`);
+  await expect(mails).toContainText("To each person on a list the plugin keeps");
+  // The cap the Owner approves with this exact package; the ledger holds it.
+  await expect(review.getByTestId(`installation-mail-cap-${slug}`)).toContainText("250");
+});

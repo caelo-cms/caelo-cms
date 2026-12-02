@@ -128,6 +128,12 @@ async function fixtureManifest(): Promise<PluginManifest> {
     ...assistant,
     mailTemplates: newsletter.mailTemplates,
     mailUnsubscribe: newsletter.mailUnsubscribe,
+    // Epic #1893 part C — the newsletter's declared mails (format 2).
+    mails: (
+      (await import(resolve(PLUGINS_ROOT, "newsletter", "src/mails.ts"))) as {
+        newsletterMails: PluginManifest["mails"];
+      }
+    ).newsletterMails,
     collections: search.collections,
     collectionOperations: search.collectionOperations,
     contentFeed: search.contentFeed,
@@ -339,21 +345,29 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(fake.calls).toEqual(["complete"]);
   },
   email: async () => {
-    const fake = fakeHandle(["queue", "unsubscribeLink"], null);
+    const fake = fakeHandle(["queue", "unsubscribeLink", "send"], { sent: 1, skipped: {} });
     expect(
       await sandboxed(
         `await ctx.email.queue({ template: "confirm_subscription", to: "a@example.com" });
-         return typeof ctx.email.send;`,
-        { email: { ...fake.handle, send: async () => ({ messageId: "never" }) } },
+         return ctx.email.send({ mail: "campaign", to: "a@example.com", values: { subject: "Hi", body: "<p>Hi</p>" }, unsubscribeRecipientId: "${ID}" });`,
+        { email: fake.handle },
         { origin: "worker", actorId: ID },
       ),
-    ).toBe("undefined");
-    expect(fake.calls).toEqual(["queue"]);
-    const { mailTemplates, mailUnsubscribe } = await fixtureManifest();
-    expect(externalDeclarations({ ...probe, mailTemplates, mailUnsubscribe })).toMatchObject({
-      mailTemplates,
-      mailUnsubscribe,
-    });
+    ).toEqual({ sent: 1, skipped: {} });
+    expect(fake.calls).toEqual(["queue", "send"]);
+    // #1735 — a free-form mail never crosses the wire: `send` takes a declared mail only.
+    await expect(
+      sandboxed(
+        `return ctx.email.send({ to: "a@example.com", subject: "x", html: "<p>x</p>", text: "x" });`,
+        { email: fake.handle },
+        { origin: "worker", actorId: ID },
+      ),
+    ).rejects.toThrow();
+    expect(fake.calls).toEqual(["queue", "send"]);
+    const { mailTemplates, mailUnsubscribe, mails } = await fixtureManifest();
+    expect(externalDeclarations({ ...probe, mailTemplates, mailUnsubscribe, mails })).toMatchObject(
+      { mailTemplates, mailUnsubscribe, mails },
+    );
   },
   list_sources: async () => {
     const listSources = (await fixtureManifest()).listSources;

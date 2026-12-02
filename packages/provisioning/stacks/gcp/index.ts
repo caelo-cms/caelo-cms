@@ -310,6 +310,9 @@ const runtimeSecretIds: Record<RuntimeSecret, pulumi.Input<string>> = {
   // #1654 — the visitor AI's key per environment, CLI-generated as `{}`.
   "visitor-ai-key": gcpSecretId(env, "visitor-ai-key"),
   "visitor-ai-staging-key": gcpSecretId(env, "visitor-ai-staging-key"),
+  // #1896 — the gateways' mail key per environment, CLI-generated as `{}`.
+  "gateway-mail-key": gcpSecretId(env, "gateway-mail-key"),
+  "gateway-mail-staging-key": gcpSecretId(env, "gateway-mail-staging-key"),
   "mcp-oauth-seal-key": gcpSecretId(env, "mcp-oauth-seal-key"),
 };
 
@@ -661,6 +664,28 @@ new gcp.secretmanager.SecretIamMember(
   `${namePrefix}-admin-visitor-ai-staging-key-version-adder`,
   {
     secretId: runtimeSecretIds["visitor-ai-staging-key"],
+    role: "roles/secretmanager.secretVersionAdder",
+    member: pulumi.interpolate`serviceAccount:${runSa.email}`,
+  },
+  opts,
+);
+
+// #1896 — the Owner's gateway mail keys, one secret per environment, the
+// same add-version-only grant: the admin stores or removes a key, never
+// reads one; each gateway reads only its own (stack-contract.ts GCP_COMMON).
+new gcp.secretmanager.SecretIamMember(
+  `${namePrefix}-admin-gateway-mail-key-version-adder`,
+  {
+    secretId: runtimeSecretIds["gateway-mail-key"],
+    role: "roles/secretmanager.secretVersionAdder",
+    member: pulumi.interpolate`serviceAccount:${runSa.email}`,
+  },
+  opts,
+);
+new gcp.secretmanager.SecretIamMember(
+  `${namePrefix}-admin-gateway-mail-staging-key-version-adder`,
+  {
+    secretId: runtimeSecretIds["gateway-mail-staging-key"],
     role: "roles/secretmanager.secretVersionAdder",
     member: pulumi.interpolate`serviceAccount:${runSa.email}`,
   },

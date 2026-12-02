@@ -173,6 +173,7 @@ export const reserveMailDeliveriesOp = defineOperation({
     const siteRows = (await tx.execute(sql`
       SELECT count(*)::int AS n FROM public_mail_deliveries
       WHERE environment = ${input.environment} AND created_at > now() - interval '1 hour'
+        AND outcome <> 'not-set-up'
     `)) as unknown as { n: number }[];
     let siteUsed = siteRows[0]?.n ?? 0;
     // The Owner's caps (#1337, migration 0611): stored, never defaulted here.
@@ -187,6 +188,7 @@ export const reserveMailDeliveriesOp = defineOperation({
         WHERE environment = ${input.environment}
           AND recipient_hash = ANY(${textArray(hashes)})
           AND created_at > now() - make_interval(hours => ${RECIPIENT_WINDOW_HOURS})
+          AND outcome <> 'not-set-up'
         GROUP BY recipient_hash
       `)) as unknown as { recipient_hash: string; n: number }[];
       for (const r of counted) perRecipient.set(r.recipient_hash, r.n);

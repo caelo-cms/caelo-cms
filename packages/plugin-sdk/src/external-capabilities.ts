@@ -88,7 +88,7 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   background_workers: ["workers"],
   // #1843 — the draft subscriptions of `contentFeed` need it, not the whole field.
   change_journal: [],
-  email: ["mailTemplates", "mailUnsubscribe"],
+  email: ["mailTemplates", "mailUnsubscribe", "mails"],
   head_contributions: ["contributes", "hasShareImages"],
   url_slots: ["urlContributions", "urlTables"],
   client_assets: ["clientFiles", "hasBuildData", "hasDeferrals", "deferralPlaceholders"],

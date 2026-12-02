@@ -22,7 +22,7 @@
  * whose app-roll references infrastructure an install does not have yet fails
  * at roll time, after migrations ran.
  */
-export const INFRA_CONTRACT_VERSION = 32;
+export const INFRA_CONTRACT_VERSION = 33;
 
 // History (why each bump happened — an install below a number needs the
 // converge that introduced it):
@@ -294,6 +294,22 @@ export const INFRA_CONTRACT_VERSION = 32;
 //       env (CAELO_PLUGIN_BATCH_JOB_M / _L). Job creation the in-cloud
 //       upgrader may not do; without them a batch of size M or L is given
 //       up with the step.
+//  33 — #1896: the gateways' mail keys, for the mails a visitor triggers,
+//       which each gateway sends itself. Two CLI-generated secrets,
+//       `gateway-mail-key` (live) and `gateway-mail-staging-key` (staging),
+//       each created as `{}` (no key); the admin's run SA holds
+//       secretVersionAdder on both (stack-contract.ts GCP_COMMON: it adds a
+//       send-only key the Owner stored or removes one, never reads one); the
+//       live gateway's SA holds secretAccessor on `gateway-mail-key` only and
+//       mounts it at /secrets/gateway-mail/key.json, the staging gateway's on
+//       `gateway-mail-staging-key` only, at the same path
+//       (SERVICE_SECRET_FILES); CAELO_GATEWAY_MAIL_KEY_FILE on both gateways,
+//       CAELO_GATEWAY_MAIL_KEY_STORE / CAELO_GATEWAY_MAIL_STAGING_KEY_STORE
+//       on the admin. The new gateways mount the secret and the new admin
+//       writes to it, so an in-cloud upgrader must not roll an install onto
+//       them before the secrets exist (Cloud Run refuses a revision whose
+//       secret volume has no version). AWS and Azure have no store until
+//       #749 / #750.
 //
 // #1029 is deliberately NOT a bump. The upgrader job's stage 1 moves the job
 // onto the target's ops image with rights it has held on itself since
@@ -340,6 +356,7 @@ export const INFRA_CONTRACT_STEPS: Readonly<Record<number, string>> = {
   30: "the visitor AI's own keys: one secret for the live site and one for staging, which the admin can store a key in but never read, each mounted only in its own gateway (#1654)",
   31: "the admin's read of the project's Cloud Run CPU quota, which sizes the quality check and search index jobs, and those jobs without a fixed width (#1764)",
   32: "two larger machines for plugin batch jobs (2 vCPU and 4 vCPU), which a plugin's batch may name, under the same account and grants as the plugin batch job (#1776)",
+  33: "the gateway mail keys: one secret per environment, readable only by that environment's gateway; the admin can only add versions (#1896)",
 };
 
 /**

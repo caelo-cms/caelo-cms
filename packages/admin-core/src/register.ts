@@ -405,6 +405,7 @@ import {
 } from "./ops/links.js";
 import { resolveImportLinksOp } from "./ops/links-import.js";
 import { registerListOps } from "./ops/lists/index.js";
+import { registerMailOps } from "./ops/mail/register.js";
 import { getMailCapsOp, proposeSetMailCapsOp, setMailCapsOp } from "./ops/mail_caps.js";
 import {
   claimMailOutboxOp,
@@ -1652,6 +1653,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);
   registry.register(proposeSetMailCapsOp);
+  // Epic #1893 part C — mail design, the admin's declared mails, gateway mail.
+  registerMailOps(registry);
   // #1654 — the visitor AI's settings, its key record and the gateway's ledger.
   registry.register(getVisitorAiOp);
   registry.register(setVisitorAiOp);

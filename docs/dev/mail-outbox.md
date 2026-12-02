@@ -2,6 +2,8 @@
 
 How a public operation mails a visitor (a double opt-in, a sign-up verification, a password reset) without the public side holding a mail transport (issue #1337, epic #763 M7, E12). The auth core's use of it is #1334.
 
+This is the path of plugins on manifest format 1 (`mailTemplates`). A plugin on format 2 declares `mails` instead, which the gateway sends itself inside the visitor's request with a key of its own: [mail.md](./mail.md).
+
 ## The path
 
 1. A plugin declares the mails it may send as `mailTemplates` in its manifest (plugin SDK `mail-templates.ts`): a subject, plain-text paragraphs and at most one link, whose target is one of its public write operations. The plugin also declares `requires: ["email"]` and the `email` capability; the manifest lint refuses templates without them.
@@ -32,7 +34,7 @@ The public side is assumed compromised ([public-admin-boundary.md](./public-admi
 
 A mail reaches a person and cannot be taken back, so `ctx.email.queue` and `ctx.email.send` work only from a call someone decided on: a worker or system call, the Owner panel, an approved tool call, or a visitor's own request on the gateway. They throw on a render (it runs on every preview), a content-feed call and a batch job (staged work, before Publish live) and a chat (its work waits on its branch); a plugin tool that mails declares `approvalMode: "user-approval"`. A render never mints an unsubscribe link either. The rules are in the handle (`plugin-host` `mail-queue.ts`) and bind shipped and installed plugins alike.
 
-A runtime-installed plugin granted `email` gets `queue` and `unsubscribeLink` only (decision Q5 A): its mail is its reviewed templates, which the Owner reads on the approval card. There is no `email.send` on the sandbox wire, and the host handle refuses one. A capped `send` for every plugin (a send ledger per recipient, site-wide and per plugin, worker and approved origins only, HTML held to mail rules) is #1735. On the gateway an installed plugin's declared mail blocks (double opt-in) get the same queue-only handle as a shipped plugin's.
+A runtime-installed plugin granted `email` gets `queue`, `unsubscribeLink` and the declared-mail `send({ mail, … })`, never a free-form one (decision Q5 A): its mail is its reviewed templates and declared mails, which the Owner reads on the approval card. The sandbox wire carries a declared mail only, under the per-recipient, site-wide and the plugin's own daily cap (#1735, [mail.md](./mail.md) "One send for every plugin"). On the gateway an installed plugin's declared mail blocks (double opt-in) get the same queue-only handle as a shipped plugin's.
 
 ## Unsubscribe links (mail the admin sends directly)
 
@@ -55,10 +57,10 @@ Every other mail a plugin sends goes through the outbox (the auth plugin's verif
 
 A provider delivers for a domain only once its DNS says so (SPF, DKIM, a return-path MX). `email_config.sender_domain` (Settings → Email "Sending domain", the AI's `check_email_domain`) lists the records Resend asks for with their status, and with `verify` asks Resend to check again; with SMTP the mail provider's own panel lists them.
 
-Two transports are implemented (`packages/admin-core/src/email/`):
+Two transports are implemented (`packages/plugin-host/src/mail/transports/`, shared with the declared mails of [mail.md](./mail.md)):
 
-- **Resend** (`transport.ts`), one HTTPS call per mail. Its free plan sends 3,000 mails a month and 100 a day, its paid plans start at 50,000 a month (pricing checked 2026-11-04 at resend.com/pricing).
-- **SMTP** (`smtp-transport.ts`, #1836), any mail provider's submission port through nodemailer, one connection per mail and none kept open between requests. Settings: `{ host, port, secure, auth?: { user, pass } }` (`smtp-config.ts`). Mail leaves the admin only encrypted: `secure: true` speaks TLS from the first byte (465), `secure: false` must upgrade with STARTTLS (587) or the send fails, because reset and confirmation links are credentials. The exception is a relay at a loopback address (a sidecar, a local Postfix), where nothing leaves the machine. Certificates are always verified. Port 25 is refused on Google Cloud, which blocks it; elsewhere a failed connection to it names the submission ports. A failed send names the next step (login refused, host unreachable or unresolvable, TLS) and starts with `smtp send failed (<code>)`; the password never appears in it.
+- **Resend** (`index.ts`), one HTTPS call per mail. Its free plan sends 3,000 mails a month and 100 a day, its paid plans start at 50,000 a month (pricing checked 2026-11-04 at resend.com/pricing).
+- **SMTP** (`smtp.ts`, #1836), any mail provider's submission port through nodemailer, one connection per mail and none kept open between requests. Settings: `{ host, port, secure, auth?: { user, pass } }` (`smtp-config.ts`). Mail leaves the admin only encrypted: `secure: true` speaks TLS from the first byte (465), `secure: false` must upgrade with STARTTLS (587) or the send fails, because reset and confirmation links are credentials. The exception is a relay at a loopback address (a sidecar, a local Postfix), where nothing leaves the machine. Certificates are always verified. Port 25 is refused on Google Cloud, which blocks it; elsewhere a failed connection to it names the submission ports. A failed send names the next step (login refused, host unreachable or unresolvable, TLS) and starts with `smtp send failed (<code>)`; the password never appears in it.
 
 SES is not implemented: every write path refuses it and points at SES's SMTP interface, which the SMTP transport speaks. The recommendation per provider (E12) is SES on aws and Communication Services on azure, which do not have transports of their own yet.
 
@@ -70,6 +72,6 @@ SES is not implemented: every write path refuses it and points at SES's SMTP int
 
 - `packages/admin-core/src/__tests__/mail-outbox.integration.test.ts`: the visitor roles' privileges on both public databases, a forged row against template, host and caps, the site-wide cap, expiry, the staging team rule, the transport guard, the sending-domain records.
 - `packages/plugin-sdk/src/mail-templates.test.ts`, `apps/api-gateway/src/mail-link.test.ts`: the manifest checks and the confirmation page.
-- `packages/admin-core/src/email/smtp-transport.test.ts`, `smtp-config.test.ts` and `packages/admin-core/src/__tests__/email-config-smtp.integration.test.ts`: the SMTP transport against an in-process SMTP server (login, envelope, headers, refused login and sender, unreachable host, STARTTLS required off loopback), the settings checks, and the set, propose, approve and test-send ops with SMTP.
+- `packages/plugin-host/src/mail/transports/smtp.test.ts`, `smtp-config.test.ts` and `packages/admin-core/src/__tests__/email-config-smtp.integration.test.ts`: the SMTP transport against an in-process SMTP server (login, envelope, headers, refused login and sender, unreachable host, STARTTLS required off loopback), the settings checks, and the set, propose, approve and test-send ops with SMTP.
 - `packages/admin-core/src/__tests__/external-plugin-ai-email.integration.test.ts`, `apps/api-gateway/src/external-plugin-mail.integration.test.ts`: an installed plugin's templates from a worker and a visitor's double opt-in through the gateway, the per-recipient cap, the activation check, a foreign template, a chat call and a link token for another plugin refused.
 - `apps/api-gateway/src/mail-unsubscribe.integration.test.ts`: a link from the admin's mail through the gateway with its real identity: the headers, opening changes nothing, one-click in both encodings, forged and transplanted tokens, the budget per recipient, the proof-of-work still required of a browser call, the key's one-way publication to both public databases.

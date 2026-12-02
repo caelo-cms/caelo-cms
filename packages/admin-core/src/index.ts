@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// P12 review pass — email transport factory (consumed by hooks.server.ts).
+export {
+  buildEmailTransport,
+  type EmailConfigRow,
+  emailDeliveryProblem,
+} from "@caelo-cms/plugin-host";
 // issue #150 — theme web-font resolver. Canonical implementation lives
 // in the static-generator (admin-core already depends on that app for
 // deploy publishing; hosting it here would close a module cycle).
@@ -112,18 +118,23 @@ export {
   describeUnpublishedLinks,
   type UnpublishedLinkTarget,
 } from "./deploy/unpublished-links.js";
+// Epic #1893 part C — the declared mails the admin sends itself.
+export {
+  ADMIN_MAIL_SEND_BOUND_MS,
+  type AdminMailSenderDeps,
+  createAdminMailSender,
+} from "./email/declared-send.js";
+export {
+  type GatewayMailKeyResult,
+  removeGatewayMailKey,
+  storeGatewayMailKey,
+} from "./email/gateway-mail-key.js";
 export {
   type DeliverResetEmailArgs,
   deliverPasswordResetEmail,
   passwordResetEmailProblem,
   type ResetEmailContext,
 } from "./email/password-reset.js";
-// P12 review pass — email transport factory (consumed by hooks.server.ts).
-export {
-  buildEmailTransport,
-  type EmailConfigRow,
-  emailDeliveryProblem,
-} from "./email/transport.js";
 export {
   createGatewayRefresher,
   GATEWAY_REFRESH_TIMEOUT_MS,

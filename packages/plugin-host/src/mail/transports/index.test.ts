@@ -7,7 +7,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { buildEmailTransport, emailDeliveryProblem } from "./transport.js";
+import { buildEmailTransport, emailDeliveryProblem } from "./index.js";
 
 const SMTP = {
   host: "smtp.artfiles.de",

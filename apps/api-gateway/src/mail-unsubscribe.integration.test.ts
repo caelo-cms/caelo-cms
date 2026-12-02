@@ -208,7 +208,7 @@ async function adminHost(origin: string | null = LIVE_HOST): Promise<void> {
     infra: {
       adapter: adminAdapter,
       registry: new OperationRegistry(),
-      mailLinks: async () => ({ origin, key: await adminKey() }),
+      mailLinks: async () => ({ origin, key: await adminKey(), environment: "live" }),
       emailTransport: {
         send: async (m) => {
           sent.push(m);
@@ -557,7 +557,7 @@ describe("the signing key (#1432)", () => {
       infra: {
         adapter: gatewayAdapter,
         registry: new OperationRegistry(),
-        mailLinks: async () => ({ origin: null, key: "0".repeat(64) }),
+        mailLinks: async () => ({ origin: null, key: "0".repeat(64), environment: "live" }),
       },
       pluginsRoot: "/dev/null/unused",
       systemActorId: SYSTEM_ACTOR_ID,

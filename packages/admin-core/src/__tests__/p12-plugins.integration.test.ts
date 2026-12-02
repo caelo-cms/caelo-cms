@@ -190,7 +190,11 @@ async function bootstrapAll(): Promise<void> {
           return { messageId: `test-${transportSent.length}` };
         },
       },
-      mailLinks: async () => ({ origin: "https://www.example.com", key: "ab".repeat(32) }),
+      mailLinks: async () => ({
+        origin: "https://www.example.com",
+        key: "ab".repeat(32),
+        environment: "live",
+      }),
     },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,

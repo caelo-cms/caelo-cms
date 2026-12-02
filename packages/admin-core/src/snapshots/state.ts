@@ -270,6 +270,11 @@ export interface ThemeState {
     readonly favicon: string | null;
     readonly socialShare: string | null;
   };
+  /**
+   * Epic #1893 part C — the mail frame, in the snapshots of a write that
+   * set it (`mail_design.set_frame`); absent in every other theme write.
+   */
+  readonly mailFrame?: string | null;
   readonly deletedAt: string | null;
 }
 
