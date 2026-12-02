@@ -91,10 +91,13 @@ export const contentFeedEnsurePassesOp = defineOperation({
             ? "version"
             : "settings";
       // A pass the plugin asked for delivers every page again, also under
-      // an unchanged digest: what it received counts for nothing.
+      // an unchanged digest: what it received counts for nothing. The rows
+      // stay (under a digest no plugin has), so a page a Stage removes
+      // before the walk reaches it is still reported gone at the pass's end
+      // (Codex on #1845: deleting them lost that record).
       if (reason === "request")
         await tx.execute(
-          sql`DELETE FROM plugin_feed_deliveries WHERE plugin_id = ${p.pluginId}::uuid`,
+          sql`UPDATE plugin_feed_deliveries SET digest = '' WHERE plugin_id = ${p.pluginId}::uuid`,
         );
       await tx.execute(sql`
         UPDATE plugin_feed_states SET pass_digest = ${p.digest}, pass_version = ${p.version},

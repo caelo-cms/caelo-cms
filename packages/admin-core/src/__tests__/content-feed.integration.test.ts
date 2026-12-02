@@ -496,6 +496,30 @@ describe("the full pass (#1843)", () => {
     expect(rows.find((r) => r.page_id === changed)?.title).toBe("p0-new");
     expect(rows.find((r) => r.page_id === gone)).toBeUndefined();
   });
+  it("reports a page as gone when a Stage removes it before a requested pass reaches it", async () => {
+    // Caught up; then the plugin asks for every page again.
+    await pass();
+    await sqlSystem(
+      (tx) => tx`UPDATE plugin_feed_states SET pass_requested_at = now()
+                 WHERE plugin_id = (SELECT id FROM plugins WHERE slug = ${OWN})`,
+    );
+    let checks = 0;
+    await pass(1, () => (checks++ === 0 ? 0 : Number.MAX_SAFE_INTEGER));
+    // A Stage takes away a page the walk has not reached.
+    const remaining = await sqlSystem(
+      async (tx) =>
+        (await tx`SELECT page_id::text AS id FROM stage_page_facts ORDER BY page_id DESC LIMIT 1`) as {
+          id: string;
+        }[],
+    );
+    const gone = remaining[0]?.id as string;
+    await sqlSystem((tx) => tx`DELETE FROM stage_page_facts WHERE page_id = ${gone}::uuid`);
+    ownCalls.length = 0;
+    const slice = await pass();
+    expect(slice.finished).toEqual([OWN]);
+    expect(pagesOf(ownCalls).map((p) => p.pageId)).not.toContain(gone);
+    expect(ownCalls.at(-1)?.removed).toContain(gone);
+  });
 });
 
 describe("the content feed at a Stage (#1843)", () => {
