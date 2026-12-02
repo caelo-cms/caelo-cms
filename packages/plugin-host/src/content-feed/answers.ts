@@ -21,7 +21,10 @@ import { makePluginCollections } from "../collections-host.js";
 import { hostInfra, type LoadedPlugin } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { recordStageRows } from "./pending-rows.js";
+import { matching } from "./row-keys.js";
 import { feedReadInvocation, hasGrantedCapability } from "./subscribers.js";
+
+export { matching } from "./row-keys.js";
 
 /** A checked answer. */
 export type FeedAnswer = z.output<typeof contentFeedAnswer>;
@@ -61,26 +64,6 @@ export function needsOf(slug: string, answer: FeedAnswer): FeedNeeds | null | st
       return `plugin "${slug}": its content-feed handler asked for ${want.values.length} values of its table "${table}"; at most ${FEED_NEEDS_KEYS_MAX} come per chunk — key the rows to pages (contentFeed ownRows) or read the table once per run (runInputs.ownTables)`;
   if (pages.length === 0 && Object.keys(needs.ownRows ?? {}).length === 0) return null;
   return { pages, ownRows: needs.ownRows ?? {} };
-}
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** A key value as storage compares it: exactly, a uuid in any case alike. */
-function keyValue(v: unknown): string {
-  const text = String(v ?? "");
-  return UUID.test(text) ? text.toLowerCase() : text;
-}
-
-/**
- * Rows of `rows` whose columns equal every value of `key`, as SQL equality
- * does: `/Author` and `/author` are different keys (a lowercased compare
- * deleted both, Codex on #1845). Exported for its unit test.
- */
-export function matching(
-  rows: readonly ContentFeedRow[],
-  key: Readonly<Record<string, unknown>>,
-): ContentFeedRow[] {
-  return rows.filter((r) => Object.entries(key).every(([c, v]) => keyValue(r[c]) === keyValue(v)));
 }
 
 /**
