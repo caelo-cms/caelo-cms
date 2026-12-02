@@ -12,6 +12,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
+  aiChatOperationManifest,
   definePlugin,
   type PluginContextTier1,
   type PluginTables,
@@ -25,6 +26,7 @@ import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { type PluginHostInfra, setHostInfra } from "../dispatch.js";
 import { bootstrap, loadedPlugins, resetPluginHost, runPluginOperation } from "../index.js";
+import { setPublishedVisitorConfigReader } from "../published-visitor-config.js";
 import {
   registerVisitorWriteHook,
   unregisterVisitorWriteHook,
@@ -32,6 +34,7 @@ import {
 } from "../visitor-write-hooks.js";
 import { collectSources, drainTable } from "./collect.js";
 import { registerCollectOps } from "./collect-ops.js";
+import { recordVisitorQuestion } from "./visitor-question.js";
 
 const SLUG = "t1893-gate";
 const SCHEMA = "plugin_t1893_gate";
@@ -195,6 +198,14 @@ const TABLES = {
     description: "Notices shown at once.",
     columns: { title: "string", body: "text" },
     direction: { publish: { when: "now", columns: ["title"] } },
+  },
+  questions: {
+    description: "What visitors ask the site assistant.",
+    columns: { question: "text", lang: "string" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["question", "lang"] },
+    retention: { live: "30d" },
+    dailyCap: 3,
   },
 } as const satisfies PluginTables;
 
@@ -706,5 +717,60 @@ describe("runs over tables (#1893)", () => {
     await ctx.adminQuery?.insert("notices", { title: "Open Sunday", body: "internal" });
     const { result } = await call("notices", {});
     expect(result).toEqual({ ok: true, value: { notices: [{ title: "Open Sunday" }] } });
+  });
+});
+
+describe("site-assistant questions (#1893)", () => {
+  const op = aiChatOperationManifest.parse({
+    name: "ask",
+    kind: "ai-chat",
+    description: "Answers visitors.",
+    prompt: { fields: ["assistant.persona"] },
+    tools: [{ plugin: "site-search", operation: "search" }],
+    questions: {
+      table: "questions",
+      onlyIf: { config: "assistant.keep_questions", equals: true },
+      drop: { patterns: ["email", "phone"] },
+    },
+  });
+  /** As the gateway asks: on its public_role host. */
+  const ask = async (question: string, asked = op) => {
+    setHostInfra({ adapter: gateway, registry });
+    try {
+      return await recordVisitorQuestion({ slug: SLUG, op: asked, question, lang: "de" });
+    } finally {
+      setHostInfra(adminInfra);
+    }
+  };
+  const kept = async () =>
+    (await outside((tx) =>
+      tx.unsafe(`SELECT question, lang FROM ${SCHEMA}.questions ORDER BY created_at`),
+    )) as { question: string; lang: string }[];
+
+  it("keeps a question only while the Owner's released switch is on", async () => {
+    let keep = false;
+    setPublishedVisitorConfigReader(async () => ({ "assistant.keep_questions": keep }));
+    try {
+      expect(await ask("Wann habt ihr offen?")).toBe("done");
+      expect(await kept()).toEqual([]);
+      keep = true;
+      expect(await ask("Wann habt ihr offen?")).toBe("done");
+      expect(await kept()).toEqual([{ question: "Wann habt ihr offen?", lang: "de" }]);
+      // A question that looks like personal data stores nothing.
+      expect(await ask("Ruft mich an: +49 170 1234567")).toBe("done");
+      expect(await ask("schreibt an kim@example.com")).toBe("done");
+      expect((await kept()).length).toBe(1);
+      expect(await ask("Zweite Frage")).toBe("done");
+      expect(await ask("Dritte Frage")).toBe("done");
+      expect(await ask("Vierte Frage")).toBe("too-many-today");
+      expect((await kept()).length).toBe(3);
+    } finally {
+      setPublishedVisitorConfigReader(null);
+    }
+  });
+
+  it("does nothing for a conversation that keeps no questions", async () => {
+    const { questions: _none, ...plain } = op;
+    expect(await ask("x", plain)).toBe("not-kept");
   });
 });

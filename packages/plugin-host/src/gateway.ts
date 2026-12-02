@@ -54,6 +54,8 @@ export {
   publishedVisitorConfig,
   setPublishedVisitorConfigReader,
 } from "./published-visitor-config.js";
+// Epic #1893 — a site-assistant question kept as plugin data.
+export { recordVisitorQuestion, type VisitorQuestionOutcome } from "./tables/visitor-question.js";
 export {
   resolveVisitorConsentRule,
   VISITOR_CONSENT_HEADER,
