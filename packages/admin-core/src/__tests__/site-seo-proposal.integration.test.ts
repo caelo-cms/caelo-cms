@@ -122,6 +122,14 @@ async function seedPublishedPage(): Promise<void> {
     (tx) => tx`SELECT current_path FROM pages WHERE id = ${page.pageId}::uuid`,
   )) as { current_path: string }[];
   pagePath = rows[0]?.current_path ?? "";
+  // issue #302 — a production build needs a page at the root.
+  const home = (await run("pages.create", {
+    slug: `${PREFIX}-home`,
+    title: "Site SEO proposal home",
+    templateId: tpl.templateId,
+  })) as { pageId: string };
+  await run("pages.set_status", { pageId: home.pageId, status: "published" });
+  await run("pages.set_home_page", { pageId: home.pageId });
 }
 
 async function asSystem<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
@@ -159,9 +167,6 @@ function build(runId: string) {
       plugins: localBuildPluginServices,
       runId,
       repoRoot,
-      // Incremental: the fixture site has no homepage, which a full build
-      // (rightly) refuses; the SEO settings gate runs either way.
-      changedPageIds: [pageId],
       target: {
         id: crypto.randomUUID(),
         name: "production",

@@ -1382,7 +1382,7 @@ export const mergeChatToMainOp = defineOperation({
         mergedAt,
       );
       // v0.10.8 — stamp `last_staged_at` so chat.branch_change_count /
-      // branch_edited_entities / list_pending_changes can filter out
+      // list_pending_changes can filter out
       // already-merged snapshots. Without this, the toolbar's pending-
       // changes pill stays at the chat's lifetime total after Stage
       // instead of resetting to 0.

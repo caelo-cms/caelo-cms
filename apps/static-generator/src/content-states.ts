@@ -13,7 +13,7 @@
  *    start, the same instant `first_published_at` uses, so the dates in the
  *    feed, the sitemap and the database agree);
  *  - a page live before but not among them (unpublished, deleted, noindex)
- *    is `removed` — known only to a full build;
+ *    is `removed`: a build renders every page of its target (#1812);
  *  - while the record is still empty (the first builds after the feed
  *    shipped), a page that was live already is the `baseline`: it keeps
  *    `pages.updated_at` as its date and is not announced.
@@ -28,13 +28,10 @@ import { FEED_ENTRY_LIMIT, type PageChange } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
 /** A page's live state: `url` null when it is no longer live. */
-interface LiveState {
+export interface LiveState {
   readonly url: string | null;
   readonly fingerprint: string | null;
   readonly pluginFingerprint: string | null;
-  /** What its feed entry shows, as published; null when not live. */
-  readonly title: string | null;
-  readonly summary: string | null;
   readonly changedAt: string;
 }
 
@@ -87,19 +84,15 @@ export class ContentStates {
     private readonly live: ReadonlyMap<string, LiveState>,
     /** The run's start: the date of every page this build changes (and first publishes). */
     readonly publishAt: string,
-    private readonly full: boolean,
   ) {}
 
   /**
    * Read the live record as it stands now (one statement over the log, its
    * newest row per page).
-   *
-   * @param full - true when the build renders every published page: only
-   *   then does a page missing from it count as removed.
    */
   static async load(
     tx: TransactionRunner,
-    args: { readonly publishAt: string; readonly full: boolean },
+    args: { readonly publishAt: string },
   ): Promise<ContentStates> {
     const head = (
       (await tx.execute(sql`SELECT max(id)::text AS head FROM live_page_versions`)) as unknown as {
@@ -111,7 +104,7 @@ export class ContentStates {
     if (base !== null) {
       const rows = (await tx.execute(sql`
         SELECT DISTINCT ON (page_id) page_id::text AS page_id, url, fingerprint,
-               plugin_fingerprint, title, summary, changed_at
+               plugin_fingerprint, changed_at
         FROM live_page_versions
         WHERE id <= ${base}
         ORDER BY page_id, id DESC
@@ -120,8 +113,6 @@ export class ContentStates {
         url: string | null;
         fingerprint: string | null;
         plugin_fingerprint: string | null;
-        title: string | null;
-        summary: string | null;
         changed_at: string | Date;
       }[];
       for (const r of rows) {
@@ -129,13 +120,11 @@ export class ContentStates {
           url: r.url,
           fingerprint: r.fingerprint,
           pluginFingerprint: r.plugin_fingerprint,
-          title: r.title,
-          summary: r.summary,
           changedAt: iso(r.changed_at),
         });
       }
     }
-    return ContentStates.fromRecord({ base, live, publishAt: args.publishAt, full: args.full });
+    return ContentStates.fromRecord({ base, live, publishAt: args.publishAt });
   }
 
   /**
@@ -144,21 +133,10 @@ export class ContentStates {
    */
   static fromRecord(args: {
     readonly base: number | null;
-    readonly live: ReadonlyMap<
-      string,
-      {
-        readonly url: string | null;
-        readonly fingerprint: string | null;
-        readonly pluginFingerprint: string | null;
-        readonly title: string | null;
-        readonly summary: string | null;
-        readonly changedAt: string;
-      }
-    >;
+    readonly live: ReadonlyMap<string, LiveState>;
     readonly publishAt: string;
-    readonly full: boolean;
   }): ContentStates {
-    return new ContentStates(args.base, args.live, iso(args.publishAt), args.full);
+    return new ContentStates(args.base, args.live, iso(args.publishAt));
   }
 
   /** Record one indexable page (page 1 of a paginated overview). */
@@ -227,23 +205,21 @@ export class ContentStates {
   }
 
   /** After the last batch: the removed pages, and the feed. */
-  async finish(tx: TransactionRunner): Promise<ContentStatesResult> {
+  finish(): ContentStatesResult {
     const changes = [...this.changes];
-    if (this.full) {
-      for (const [pageId, live] of this.live) {
-        if (live.url === null || this.recorded.has(pageId)) continue;
-        changes.push({
-          pageId,
-          kind: "removed",
-          url: null,
-          fingerprint: null,
-          pluginFingerprint: null,
-          title: null,
-          summary: null,
-          prevUrl: live.url,
-          changedAt: this.publishAt,
-        });
-      }
+    for (const [pageId, live] of this.live) {
+      if (live.url === null || this.recorded.has(pageId)) continue;
+      changes.push({
+        pageId,
+        kind: "removed",
+        url: null,
+        fingerprint: null,
+        pluginFingerprint: null,
+        title: null,
+        summary: null,
+        prevUrl: live.url,
+        changedAt: this.publishAt,
+      });
     }
     const feed: FeedEntry[] = [...this.recorded.values()].map(({ page, changedAt }) => ({
       pageId: page.pageId,
@@ -253,44 +229,8 @@ export class ContentStates {
       changedAt,
       publishedAt: page.firstPublishedAt === null ? this.publishAt : iso(page.firstPublishedAt),
     }));
-    // An incremental build renders only the pages a change reached; the
-    // rest stay live as recorded and keep their place in the feed.
-    if (!this.full) feed.push(...(await this.liveFeedEntriesNotRecorded(tx)));
     feed.sort(byChangeDesc);
     return { base: this.base, changes, feed: feed.slice(0, FEED_ENTRY_LIMIT) };
-  }
-
-  /** The newest live pages this build did not render, as feed entries. */
-  private async liveFeedEntriesNotRecorded(tx: TransactionRunner): Promise<FeedEntry[]> {
-    const candidates = [...this.live]
-      .filter(([pageId, s]) => s.url !== null && !this.recorded.has(pageId))
-      .sort(([, a], [, b]) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : 0))
-      .slice(0, FEED_ENTRY_LIMIT);
-    if (candidates.length === 0) return [];
-    // Title and summary as the record has them — what was published, never
-    // a page row that may hold unpublished edits. The first publication is
-    // a fact Publish live stamped.
-    const rows = (await tx.execute(sql`
-      SELECT id::text AS id, first_published_at FROM pages
-      WHERE id IN (
-        SELECT jsonb_array_elements_text((${JSON.stringify(candidates.map(([id]) => id))}::text)::jsonb)::uuid
-      )
-    `)) as unknown as { id: string; first_published_at: string | Date | null }[];
-    const published = new Map(rows.map((r) => [r.id, r.first_published_at]));
-    return candidates.flatMap(([pageId, s]) => {
-      const at = published.get(pageId);
-      if (at === undefined || s.url === null || s.title === null || s.summary === null) return [];
-      return [
-        {
-          pageId,
-          url: s.url,
-          title: s.title,
-          summary: s.summary,
-          changedAt: s.changedAt,
-          publishedAt: at === null ? this.publishAt : iso(at),
-        },
-      ];
-    });
   }
 }
 

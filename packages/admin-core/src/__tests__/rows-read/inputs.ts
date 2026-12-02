@@ -128,11 +128,6 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   // The chats of the page being edited (the list without a page is capped, not flat).
   { op: "chat.list_sessions", ctx: "system", input: (r) => ({ pageId: r.pageId }) },
   { op: "chat.list_active_pages", ctx: "system", input: () => ({}) },
-  {
-    op: "chat.branch_edited_entities",
-    ctx: "system",
-    input: (r) => ({ chatSessionId: r.chatSessionId }),
-  },
   { op: "deploy.list_runs", ctx: "system", input: () => ({ limit: 50 }) },
   {
     op: "quality_audits.chat_status",
