@@ -41,6 +41,7 @@ import {
   pluginToolSurfaceGeneration,
   pluginToolsRegistry,
   runPluginOperation,
+  withChangeConsumersHeld,
 } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry, QueryError } from "@caelo-cms/query-api";
 import { defineOperation, execute } from "@caelo-cms/query-api";
@@ -827,7 +828,10 @@ export async function powerExecuteTool(
   }, POWER_MCP_PRESENCE_RENEW_MS);
   let raw: ToolResult;
   try {
-    raw = await withToolCallVersion({ callId: requestId, snapshot }, dispatch);
+    // #1853 — the call's writes wake the change consumers once, after it.
+    raw = await withChangeConsumersHeld(() =>
+      withToolCallVersion({ callId: requestId, snapshot }, dispatch),
+    );
   } catch (e) {
     // Recorded like any failed result, so the reserved key holds the
     // outcome and a repeat does not run the tool again.

@@ -955,6 +955,98 @@ interface ConsumerBackoff {
 
 /** This process's wake-up loop ({@link startChangeConsumers}); null until it started. */
 let activeLoop: ChangeConsumersHandle | null = null;
+
+/**
+ * #1853 — how long a tool call may hold the wake-ups ({@link withChangeConsumersHeld})
+ * before they run anyway: under twenty agents' overlapping tool calls the
+ * holds rarely all end at once, and the consumers must not wait for that.
+ */
+export const CHANGE_CONSUMER_HOLD_MAX_MS = 10_000;
+
+/**
+ * The holds of this process's wake-ups: how many are open, and since when
+ * a wake-up waits for them (null: none waits).
+ */
+export class ChangeConsumerHolds {
+  #open = 0;
+  #waitingSince: number | null = null;
+
+  constructor(private readonly maxMs: number = CHANGE_CONSUMER_HOLD_MAX_MS) {}
+
+  /** A hold starts. */
+  open(): void {
+    this.#open += 1;
+  }
+
+  /**
+   * A hold ends.
+   *
+   * @returns true when it was the last one and a wake-up waited for it:
+   *   the caller runs that drain now.
+   */
+  close(): boolean {
+    this.#open -= 1;
+    if (this.#open > 0 || this.#waitingSince === null) return false;
+    this.#waitingSince = null;
+    return true;
+  }
+
+  /**
+   * A wake-up arrives at `now`. While a hold is open it waits, at most
+   * `maxMs` from the first wake-up that waited.
+   *
+   * @returns when the waiting wake-up is due at the latest (the loop's next
+   *   retry time), or null when it runs now
+   */
+  defer(now: number): number | null {
+    if (this.#open > 0) {
+      this.#waitingSince ??= now;
+      const due = this.#waitingSince + this.maxMs;
+      if (now < due) return due;
+    }
+    this.#waitingSince = null;
+    return null;
+  }
+}
+
+const holds = new ChangeConsumerHolds();
+
+/**
+ * #1853 — run one tool call with this process's change-consumer wake-ups
+ * held, and start one drain when the last hold ends.
+ *
+ * A tool that writes in many transactions (`create_variant`: 72 plugin row
+ * writes) woke the consumers after every commit, and how many drain rounds
+ * ran meanwhile followed the timing of commits and drains (one round is
+ * about 336 statements for the shipped plugins): the same call cost 4,000
+ * or 5,000 statements, and main's flow budget failed on it. Held, the
+ * call's changes are drained in one burst after it, so it costs the same
+ * every time, and fewer rounds run.
+ *
+ * Not throttling (#1253): the work is the same, only its drain waits for
+ * the end of the call that caused it, and never longer than
+ * {@link CHANGE_CONSUMER_HOLD_MAX_MS}: a call that runs longer (a Stage,
+ * an image) ends its hold then, by a timer that lives only as long as the
+ * call; and while other calls' holds stay open, a wake-up that waited that
+ * long runs at the next wake-up, request start or tick. The drain is not
+ * waited for: the call answers as before.
+ */
+export async function withChangeConsumersHeld<T>(work: () => Promise<T>): Promise<T> {
+  holds.open();
+  let closed = false;
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    if (holds.close()) void activeLoop?.drain();
+  };
+  const cap = setTimeout(close, CHANGE_CONSUMER_HOLD_MAX_MS);
+  try {
+    return await work();
+  } finally {
+    clearTimeout(cap);
+    close();
+  }
+}
 let startingLoop: Promise<ChangeConsumersHandle> | null = null;
 
 /**
@@ -1047,6 +1139,12 @@ export async function startChangeConsumers(
     scheduleRetry(earliest - Date.now());
   }
   function wake(): Promise<void> {
+    // #1853 — a tool call holds the wake-ups; its end drains (withChangeConsumersHeld).
+    const heldUntil = holds.defer(Date.now());
+    if (heldUntil !== null) {
+      if (retryAt === null || heldUntil < retryAt) retryAt = heldUntil;
+      return Promise.resolve();
+    }
     if (running) {
       again = true;
       return running;

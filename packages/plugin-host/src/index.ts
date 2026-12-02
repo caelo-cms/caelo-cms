@@ -75,6 +75,7 @@ export {
   pluginChangeFilter,
   resumeDueChangeConsumers,
   startChangeConsumers,
+  withChangeConsumersHeld,
 } from "./change-consumers.js";
 export {
   collectBuildAssets,
