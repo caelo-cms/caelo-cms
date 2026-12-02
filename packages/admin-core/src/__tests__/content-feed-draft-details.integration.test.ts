@@ -336,7 +336,7 @@ describe("what a draft subscription asks for (#1843 wave 4c)", () => {
     expect(three?.content?.placements?.[0]?.nested.map((n) => n.values)).toEqual([
       { title: "Nested" },
     ]);
-    // A group's rows come with the item; the item comes alone.
+    // A group's rows come with the item (its group's pages are in this chunk too).
     expect(one?.ownRows.page_rows?.map((r) => r.label).sort()).toEqual(["one", "two"]);
     expect(three?.ownRows.page_rows?.map((r) => r.label)).toEqual(["three"]);
 

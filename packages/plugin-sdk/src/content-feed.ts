@@ -195,8 +195,10 @@ const subscription = z
      * its own. On the stage feed the pages of one group also come
      * together: when one is given to the plugin, the others the build
      * ships are given in the same call, so a finding about the group is
-     * replaced for all of them at once. A draft item brings its group's
-     * rows and comes alone. The column must lead a declared index too.
+     * replaced for all of them at once. A draft page brings its group's
+     * rows and the group's other pages, in the same call (`reason:
+     * "group"`); a call never splits a group. The column must lead a
+     * declared index too.
      *
      * `keepWhenGone` (draft items): the end of a full pass removes the
      * rows keyed to an item that no longer exists. A table whose rows
