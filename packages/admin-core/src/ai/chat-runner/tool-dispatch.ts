@@ -16,17 +16,14 @@
  */
 
 import { createHash } from "node:crypto";
-import {
-  pluginToolsRegistry,
-  runPluginOperation,
-  withChangeConsumersHeld,
-} from "@caelo-cms/plugin-host";
+import { pluginToolsRegistry, runPluginOperation } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { execute } from "@caelo-cms/query-api";
 import type { ChatAttachment, ExecutionContext } from "@caelo-cms/shared";
 import { buildChatImageKey, untrustedToolResult } from "@caelo-cms/shared";
 import { getMediaStorage } from "../../media/storage.js";
 import { tryAutoRecover } from "../auto-recovery.js";
+import { runToolCallHeld } from "../consumer-hold.js";
 import { chatPluginInvocation } from "../plugin-invocation.js";
 import type { AIProvider, ChatMessageInput, ProviderResponseMessage } from "../provider.js";
 import { keptCallArgs, withKeptCallNotice } from "../tools/_retry-keep.js";
@@ -55,10 +52,6 @@ import type {
  * Guarded by `isE2eAutoApproveEnabled()` at the call site; NEVER runs
  * under NODE_ENV=production.
  */
-
-/** #1853 — tools whose call runs child turns: not held (see the dispatch below). */
-const SUBAGENT_SPAWN_TOOLS: ReadonlySet<string> = new Set(["spawn_subagent", "spawn_subagents"]);
-
 export async function autoApproveChatProposals(
   registry: OperationRegistry,
   adapter: DatabaseAdapter,
@@ -332,14 +325,9 @@ export async function dispatchToolCall(
     // P11.5 commit 2 — Tier-1 plugin tools route through plugin-host's
     // runPluginOperation. Built-in tools fall through to tools.dispatch.
     const pluginTool = pluginToolsRegistry.resolve(call.name);
-    // #1853 — the call's writes wake the change consumers once, after it.
-    // A subagent spawn is not held: its child turns are tool calls of their
-    // own (each held), and a hold around them would delay the consumers for
-    // the whole child run.
-    const hold = SUBAGENT_SPAWN_TOOLS.has(call.name)
-      ? <T>(work: () => Promise<T>) => work()
-      : withChangeConsumersHeld;
-    const dispatchPromise: Promise<ToolDispatchResult> = hold(() =>
+    // #1853 — the call's writes wake the change consumers once, after it
+    // (not for a subagent spawn or a Stage: ai/consumer-hold.ts).
+    const dispatchPromise: Promise<ToolDispatchResult> = runToolCallHeld(call.name, () =>
       pluginTool
         ? runPluginOperation({
             pluginSlug: pluginTool.pluginSlug,

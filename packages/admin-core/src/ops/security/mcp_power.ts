@@ -41,7 +41,6 @@ import {
   pluginToolSurfaceGeneration,
   pluginToolsRegistry,
   runPluginOperation,
-  withChangeConsumersHeld,
 } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry, QueryError } from "@caelo-cms/query-api";
 import { defineOperation, execute } from "@caelo-cms/query-api";
@@ -57,6 +56,7 @@ import { buildSkillsContext } from "../../ai/chat-runner/context/skills.js";
 import { buildStatusLine } from "../../ai/chat-runner/context-blocks.js";
 import { loadMemory } from "../../ai/chat-runner/persistence.js";
 import { isWriteTool } from "../../ai/chat-runner/write-tools.js";
+import { runToolCallHeld } from "../../ai/consumer-hold.js";
 import { delegatedProvider } from "../../ai/delegated-provider.js";
 import { chatPluginInvocation } from "../../ai/plugin-invocation.js";
 import { queuePluginToolApproval } from "../../ai/queued-tool-approval.js";
@@ -828,8 +828,9 @@ export async function powerExecuteTool(
   }, POWER_MCP_PRESENCE_RENEW_MS);
   let raw: ToolResult;
   try {
-    // #1853 — the call's writes wake the change consumers once, after it.
-    raw = await withChangeConsumersHeld(() =>
+    // #1853 — the call's writes wake the change consumers once, after it
+    // (not for a Stage: ai/consumer-hold.ts).
+    raw = await runToolCallHeld(input.toolName, () =>
       withToolCallVersion({ callId: requestId, snapshot }, dispatch),
     );
   } catch (e) {
