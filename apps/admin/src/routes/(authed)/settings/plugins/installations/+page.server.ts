@@ -37,6 +37,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         source: string;
         currentManifest: unknown;
         currentStatus: string;
+        feedCost: string[] | null;
       }[];
     }
   ).installations;
@@ -142,6 +143,18 @@ export const actions: Actions = {
       artifact,
     );
     if (!staged.ok) return fail(400, { error: message(staged.error) });
+    // #1845 — the measurement before activation ran with the upload.
+    const { refusal, unfinished } = staged.value as {
+      refusal: string | null;
+      unfinished: string | null;
+    };
+    if (refusal !== null || unfinished !== null)
+      return fail(409, {
+        error:
+          refusal !== null
+            ? `Package submitted, but it cannot be approved: ${refusal}`
+            : `Package submitted, but its measurement could not finish: ${unfinished}`,
+      });
     return {
       ok: true,
       message: "Package submitted. Review its source and requested access below.",

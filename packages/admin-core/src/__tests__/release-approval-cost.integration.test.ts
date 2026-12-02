@@ -3,12 +3,25 @@
 /**
  * #1843 (decision 5) — a shipped plugin's release that waits for the Owner
  * (#1420) shows on its approval card what its content-feed handlers cost
- * per page, measured on generated sites of 50 and 5,000 pages before it
- * runs: the preview the AI's card shows, and the proposal's preview.
+ * per page on generated sites of 50 and 5,000 pages: the preview the AI's
+ * card shows, and the proposal's preview.
+ *
+ * #1845 — the measurement is the one CI took of exactly this release, which
+ * its package carries (`feed-cost.json`). Nothing of the waiting release
+ * runs in the admin to show it (activation is a hard state, CLAUDE.md §2);
+ * a package whose file measured another release says it is not measured.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  bootstrap,
+  measureShippedRelease,
+  resetPluginHost,
+  SHIPPED_FEED_COST_FILE,
+} from "@caelo-cms/plugin-host";
 import { type ContentFeedArgs, definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -49,6 +62,7 @@ const plugin = definePlugin({
   },
   operations: {
     feed: async (_ctx, raw) => {
+      ran.feed += 1;
       const args = raw as ContentFeedArgs;
       return {
         rows: {
@@ -66,6 +80,10 @@ const plugin = definePlugin({
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
+/** The release's package directory: it carries the measurement CI took. */
+let packageDir = "";
+/** How often the plugin's feed handler ran in this process. */
+const ran = { feed: 0 };
 
 async function asSystem<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(ADMIN_URL as string);
@@ -98,7 +116,7 @@ const boot = () =>
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: plugin }],
+    testPlugins: [{ definition: plugin, sourcePath: packageDir }],
   });
 
 beforeAll(async () => {
@@ -106,15 +124,21 @@ beforeAll(async () => {
   registry = new OperationRegistry();
   registerAdminOps(registry);
   await cleanup();
+  // What CI writes into the package (shipped-feed-cost.test.ts).
+  packageDir = await mkdtemp(join(tmpdir(), "caelo-t1843-cost-"));
+  const measured = await measureShippedRelease(plugin as never);
+  await writeFile(join(packageDir, SHIPPED_FEED_COST_FILE), JSON.stringify(measured));
+  ran.feed = 0;
 });
 
 afterAll(async () => {
   await cleanup();
+  await rm(packageDir, { recursive: true, force: true });
   await adapter.close();
 });
 
 describe("#1843 — the approval card shows the measured cost per page", () => {
-  it("measures a waiting shipped release and puts its cost per page on the card", async () => {
+  it("puts the cost per page its package carries on the card, running nothing of the waiting release", async () => {
     expect((await boot()).loaded.map((l) => l.slug)).toEqual([SLUG]);
     resetPluginHost();
     // An upgrade: the approved manifest is an older one, so the release waits.
@@ -147,5 +171,37 @@ describe("#1843 — the approval card shows the measured cost per page", () => {
     expect(
       (proposed.value as { preview: { costPerPage: string[] } }).preview.costPerPage[0],
     ).toContain("does not grow with the site");
+    // The card read the release's measurement: its handler never ran here.
+    expect(ran.feed).toBe(0);
+  }, 60_000);
+
+  it("says a release is not measured when its package measured another release", async () => {
+    // The file of an older release (another manifest digest) beside this one.
+    const measured = await measureShippedRelease(plugin as never);
+    await writeFile(
+      join(packageDir, SHIPPED_FEED_COST_FILE),
+      JSON.stringify({ ...measured, version: "0.2.0", manifestDigest: "a".repeat(64) }),
+    );
+    ran.feed = 0;
+    resetPluginHost();
+    expect((await boot()).loaded.map((l) => l.slug)).toEqual([]);
+    const listed = await execute(registry, adapter, OWNER, "plugins.list_approvals", {});
+    if (!listed.ok) throw new Error(JSON.stringify(listed.error));
+    const release = (
+      listed.value as { releases: { slug: string; manifestDigest: string }[] }
+    ).releases.find((r) => r.slug === SLUG);
+    if (!release) throw new Error("the release does not wait");
+    const preview = await execute(
+      registry,
+      adapter,
+      { ...OWNER, actorKind: "ai" },
+      "plugins.preview_approve_release",
+      { slug: SLUG, manifestDigest: release.manifestDigest },
+    );
+    if (!preview.ok) throw new Error(JSON.stringify(preview.error));
+    const text = (preview.value as { preview: string }).preview;
+    expect(text).toContain("Not measured: its feed-cost.json measured another release");
+    expect(text).toContain("bug_report");
+    expect(ran.feed).toBe(0);
   }, 60_000);
 });

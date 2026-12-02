@@ -1,0 +1,30 @@
+{
+  "slug": "site-search",
+  "version": "1.1.0",
+  "manifestDigest": "369c85fb9a9b204a1bb448fec2a1924f05dcce6d779953c4c28fa04b8b7d6615",
+  "handlers": [
+    {
+      "handler": "observe (pages)",
+      "small": {
+        "pages": 50,
+        "calls": 7,
+        "rows": 7,
+        "largest": {
+          "call": "list module_counting",
+          "rows": 5
+        }
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 55,
+        "rows": 5002,
+        "largest": {
+          "call": "list module_counting",
+          "rows": 200
+        }
+      },
+      "grew": null
+    }
+  ],
+  "refusal": null
+}

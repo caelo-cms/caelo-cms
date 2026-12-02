@@ -514,8 +514,10 @@ import {
   finalizePluginInstallationOp,
   getApprovedPluginInstallationOp,
   listPluginInstallationsOp,
+  recordInstallationCostOp,
   revokePluginCapabilityOp,
   stagePluginInstallationOp,
+  stagePluginInstallationVersionOp,
 } from "./ops/plugins/installations.js";
 import { listPluginPendingActionsOp, rejectPluginProposalOp } from "./ops/plugins/pending_queue.js";
 import {
@@ -852,7 +854,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(inspectFontOp);
   registry.register(resolveFontOp);
   registry.register(readFontOp);
-  registry.register(stagePluginInstallationOp(registry));
+  registry.register(stagePluginInstallationOp);
+  registry.register(stagePluginInstallationVersionOp(registry));
+  registry.register(recordInstallationCostOp);
   registry.register(approvePluginInstallationOp(registry));
   registry.register(getApprovedPluginInstallationOp);
   registry.register(finalizePluginInstallationOp(registry));

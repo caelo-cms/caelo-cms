@@ -43,14 +43,61 @@ function matches(row: MemoryRow, filter: Readonly<Record<string, unknown>> | und
 }
 
 /**
+ * #1845 — the most a measured plugin's rows may take in memory, per
+ * generated site: 128 MB, about 26 KB of own rows per page of the large
+ * site. In production the same writes go to Postgres; here they are the
+ * admin's memory, which a handler must not be able to fill.
+ */
+export const MEMORY_STORE_BYTES = 128 * 1024 * 1024;
+
+/** The store reached {@link MEMORY_STORE_BYTES}; the measurement stops there. */
+export class MemoryStoreFull extends Error {
+  constructor(readonly table: string) {
+    super(
+      `its own rows passed ${MEMORY_STORE_BYTES / 1024 / 1024} MB on a generated site (table "${table}")`,
+    );
+  }
+}
+
+/** Bytes a row takes, as its JSON. */
+const sizeOf = (row: Readonly<Record<string, unknown>>): number => JSON.stringify(row).length;
+
+/**
  * The plugin's tables in memory and the `ctx.adminQuery` over them. Writes
  * are not metered: they cost the same per page at every size by their
  * nature (a write names its rows), and the feed's own writes of an answer
- * are Caelo's.
+ * are Caelo's. What the rows take is bounded ({@link MEMORY_STORE_BYTES}).
  */
 export class MemoryStore {
   readonly #tables = new Map<string, MemoryRow[]>();
   #next = 0;
+  #bytes = 0;
+
+  /** Adds a row's bytes (and takes `before`'s back); throws past the bound. */
+  #account(table: string, row: Readonly<Record<string, unknown>>, before = 0): void {
+    this.#bytes += sizeOf(row) - before;
+    if (this.#bytes > MEMORY_STORE_BYTES) throw new MemoryStoreFull(table);
+  }
+
+  /** Adds a new row to `table`, accounted. */
+  #push(table: string, row: MemoryRow): void {
+    this.#account(table, row);
+    this.rows(table).push(row);
+  }
+
+  /** Applies `values` to `row`, accounted. */
+  #assign(table: string, row: MemoryRow, values: Record<string, unknown>): void {
+    const before = sizeOf(row);
+    Object.assign(row, values);
+    this.#account(table, row, before);
+  }
+
+  /** Removes the rows of `table` that `keep` rejects, accounted. */
+  #remove(table: string, keep: (r: MemoryRow) => boolean): void {
+    const rows = this.rows(table);
+    for (const r of rows) if (!keep(r)) this.#bytes -= sizeOf(r);
+    this.#tables.set(table, rows.filter(keep));
+  }
 
   /** The rows of `table` (the feed reads own rows and run inputs from here, unmetered). */
   rows(table: string): MemoryRow[] {
@@ -67,22 +114,18 @@ export class MemoryStore {
     const rows = this.rows(table);
     const found = rows.find((r) => Object.entries(key).every(([c, v]) => r[c] === v));
     if (found) {
-      Object.assign(found, values);
+      this.#assign(table, found, values);
       return found.id;
     }
     this.#next += 1;
     const id = `00000000-0000-4000-9000-${this.#next.toString(16).padStart(12, "0")}`;
-    rows.push({ ...key, ...values, id });
+    this.#push(table, { ...key, ...values, id });
     return id;
   }
 
   /** Delete the rows of `table` whose `key` columns hold these values. */
   deleteWhere(table: string, key: Record<string, unknown>): void {
-    const rows = this.rows(table);
-    this.#tables.set(
-      table,
-      rows.filter((r) => !Object.entries(key).every(([c, v]) => String(r[c]) === String(v))),
-    );
+    this.#remove(table, (r) => !Object.entries(key).every(([c, v]) => String(r[c]) === String(v)));
   }
 
   /** `ctx.adminQuery` over these tables, metered into `meter`. */
@@ -163,7 +206,7 @@ export class MemoryStore {
         write();
         this.#next += 1;
         const id = `00000000-0000-4000-9000-${this.#next.toString(16).padStart(12, "0")}`;
-        this.rows(table).push({ ...values, id });
+        this.#push(table, { ...values, id });
         return { id };
       },
       insertMany: async (table: string, rows: readonly Record<string, unknown>[]) => {
@@ -172,7 +215,7 @@ export class MemoryStore {
         for (const values of rows) {
           this.#next += 1;
           const id = `00000000-0000-4000-9000-${this.#next.toString(16).padStart(12, "0")}`;
-          this.rows(table).push({ ...values, id });
+          this.#push(table, { ...values, id });
           ids.push(id);
         }
         return { ids };
@@ -198,7 +241,7 @@ export class MemoryStore {
       update: async (table: string, id: string, values: Record<string, unknown>) => {
         write();
         const row = this.rows(table).find((r) => r.id === id);
-        if (row) Object.assign(row, values);
+        if (row) this.#assign(table, row, values);
         return { id };
       },
       updateMany: async (
@@ -208,7 +251,8 @@ export class MemoryStore {
       ) => {
         write();
         const wanted = new Set(ids);
-        for (const row of this.rows(table)) if (wanted.has(row.id)) Object.assign(row, values);
+        for (const row of this.rows(table))
+          if (wanted.has(row.id)) this.#assign(table, row, values);
         return { updated: ids.length };
       },
       compareAndSwap: async (
@@ -222,23 +266,17 @@ export class MemoryStore {
         if (!row || !Object.entries(expected).every(([c, v]) => (row[c] ?? null) === v)) {
           return false;
         }
-        Object.assign(row, values);
+        this.#assign(table, row, values);
         return true;
       },
       delete: async (table: string, id: string) => {
         write();
-        this.#tables.set(
-          table,
-          this.rows(table).filter((r) => r.id !== id),
-        );
+        this.#remove(table, (r) => r.id !== id);
       },
       deleteMany: async (table: string, ids: readonly string[]) => {
         write();
         const gone = new Set(ids);
-        this.#tables.set(
-          table,
-          this.rows(table).filter((r) => !gone.has(r.id)),
-        );
+        this.#remove(table, (r) => !gone.has(r.id));
       },
     };
     return api as unknown as PluginAdminQuery;

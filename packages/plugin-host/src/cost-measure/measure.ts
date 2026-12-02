@@ -18,8 +18,23 @@
  * handler, what grew and the next step.
  *
  * The same measurement for every plugin (CLAUDE.md §2 one plugin model):
- * a shipped plugin's handler is called in-process, a runtime-installed
- * plugin's in the sandbox, with the same context (`run`).
+ * a shipped plugin's handler is called in-process by CI, a runtime-installed
+ * plugin's in the sandbox when it is submitted, with the same context.
+ *
+ * #1845 — the context is a production feed call's (origin `feed`, the
+ * call's feed named, the handles the plugin's grants would give it), so a
+ * handler cannot tell it is measured by what it holds. A handle that would
+ * reach outside the plugin (`ctx.ai`, `ctx.imports`, chat tools, consent
+ * purposes, the public API) answers with an empty result and counts as a
+ * call; what a production feed call refuses (a core read, a public-table
+ * write, a mail) is refused with the host's words. A handler that asks for
+ * every page again on a Stage or a change whose inputs did not change is
+ * measured too: each such pass re-reads the whole site.
+ *
+ * Bounded (#1845): the memory the plugin's rows take
+ * (./memory-store.ts) and the whole measurement's time
+ * ({@link MEASURE_TIME_MS}). A full sandbox pool or the time bound leaves
+ * the plugin `unfinished` (try again), never refused.
  */
 
 import {
@@ -39,7 +54,7 @@ import {
   type PluginManifest,
   runInputTables,
 } from "@caelo-cms/plugin-sdk";
-import { MemoryStore, newMeter, type StorageMeter } from "./memory-store.js";
+import { MemoryStore, MemoryStoreFull, newMeter, type StorageMeter } from "./memory-store.js";
 import { type SiteModel, siteModel } from "./site-model.js";
 
 /** The two site sizes of the decision. */
@@ -65,6 +80,12 @@ const GROWTH_FACTOR = 2;
  */
 const ALLOWANCE_PER_PAGE = { rows: 1.5, calls: 0.5 } as const;
 
+/**
+ * #1845 — how long a whole measurement may take: every handler, both
+ * sites, both passes. Each call keeps its own budget (the sandbox's).
+ */
+export const MEASURE_TIME_MS = 10 * 60 * 1000;
+
 /** What one subscription's handler asked for on one site. */
 export interface CostSample {
   readonly pages: number;
@@ -79,9 +100,13 @@ export interface HandlerCost {
   readonly handler: string;
   readonly small: CostSample;
   readonly large: CostSample;
-  /** Set when the cost per page grew with the site. */
+  /**
+   * Set when the cost per page grew with the site. `full passes asked
+   * for`: the handler asks for every page again on a Stage or a change
+   * whose inputs did not change, so every Stage re-reads the whole site.
+   */
   readonly grew: {
-    readonly what: "storage calls" | "rows read";
+    readonly what: "storage calls" | "rows read" | "full passes asked for";
     readonly smallPerPage: number;
     readonly largePerPage: number;
     readonly largest: string | null;
@@ -93,6 +118,13 @@ export interface CostMeasurement {
   readonly handlers: readonly HandlerCost[];
   /** Why activation is refused, with the next step; null when it may run. */
   readonly refusal: string | null;
+  /**
+   * #1845 — why the measurement could not finish for a reason that is not
+   * the plugin's (every sandbox slot taken, the time bound), with the next
+   * step: measure again. Until a measurement finishes the plugin is not
+   * activated. Absent (null) when it finished.
+   */
+  readonly unfinished?: string | null;
 }
 
 /** Runs one operation of the plugin with a context (in-process, or in the sandbox). */
@@ -101,37 +133,130 @@ export type OperationRunner = (operation: string, ctx: unknown, args: unknown) =
 /** A handler's call broke a feed rule: the measurement names it like the host's refusal. */
 class FeedRuleBroken extends Error {}
 
+/** The measurement could not finish for a reason that is not the plugin's. */
+class MeasurementUnfinished extends Error {}
+
 const READ_CORE_REFUSAL =
   "a content-feed handler reads no core content: subscribe to it (contentFeed subscriptions, their details or runInputs), or name it in your answer's `needs`";
 
-/** A context as a feed call gets it: its own storage, its settings, no core reads. */
-function feedContext(manifest: PluginManifest, store: MemoryStore, meter: StorageMeter): unknown {
+/** The system actor a feed call acts as. */
+const FEED_ACTOR = "00000000-0000-0000-0000-00000000ffff";
+
+/** Counts one call of a handle that reaches outside the plugin, and answers `value`. */
+function counted<T>(meter: StorageMeter, value: () => T): () => Promise<T> {
+  return async () => {
+    meter.calls += 1;
+    return value();
+  };
+}
+
+/**
+ * A context as a production feed call of `feed` gets it (#1845): origin
+ * `feed`, the handles the plugin's requested grants give a feed call, its
+ * own storage and collections in memory, everything that reaches outside
+ * the plugin a counted stub, and what a feed call refuses refused with the
+ * host's words.
+ */
+function feedContext(
+  manifest: PluginManifest,
+  store: MemoryStore,
+  meter: StorageMeter,
+  feed: "stage" | "draft",
+): unknown {
+  const granted = new Set(manifest.requestedCapabilities ?? []);
   const defaults = manifest.config ? configDefaults(manifest.config) : {};
+  const refuse = (what: string) => async () => {
+    throw new FeedRuleBroken(what);
+  };
+  const publicWrite = refuse(
+    `ctx.query: plugin "${manifest.slug}" cannot write its public tables from a content-feed call — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
+  );
   return {
-    invocation: { origin: "system", actorId: "00000000-0000-0000-0000-00000000ffff" },
-    // What every context carries; a feed call has no visitor and no theme.
+    invocation: { origin: "feed", feed, actorId: FEED_ACTOR },
+    // What every context carries; a feed call has no visitor.
     visitor: { id: null, ipHash: null, publicUserId: null },
     theme: { tokens: {} },
-    adminQuery: store.query(meter),
-    config: {
-      get: async () => defaults,
-      entity: async () => ({}),
-      entities: async () => new Map(),
-      configured: async () => [],
+    query: {
+      list: counted(meter, () => []),
+      insert: publicWrite,
+      update: publicWrite,
+      updateMany: publicWrite,
+      delete: publicWrite,
+      compareAndSwap: publicWrite,
     },
-    cms: {
-      call: async (op: string) => {
-        throw new FeedRuleBroken(`ctx.cms.call("${op}"): ${READ_CORE_REFUSAL}`);
-      },
+    api: { list: counted(meter, () => []), get: counted(meter, () => null) },
+    captcha: {
+      requireProof: refuse(
+        `ctx.captcha: plugin "${manifest.slug}" has no visitor to ask for proof in a content-feed call`,
+      ),
     },
+    ...(granted.has("cms_admin_schema") ? { adminQuery: store.query(meter) } : {}),
+    ...(manifest.config
+      ? {
+          config: {
+            get: async () => defaults,
+            entity: async () => ({}),
+            entities: async () => new Map(),
+            configured: async () => [],
+          },
+        }
+      : {}),
+    ...(granted.has("cms_admin")
+      ? {
+          cms: {
+            call: async (op: string) => {
+              throw new FeedRuleBroken(`ctx.cms.call("${op}"): ${READ_CORE_REFUSAL}`);
+            },
+          },
+        }
+      : {}),
     // Its search collections, as the next index holds them: what its own
     // answers put there, read back metered like its tables.
-    collections: Object.fromEntries(
-      Object.keys(manifest.collections ?? {}).map((name) => [
-        name,
-        collectionHandle(store, meter, name),
-      ]),
-    ),
+    ...(granted.has("collections") && Object.keys(manifest.collections ?? {}).length > 0
+      ? {
+          collections: Object.fromEntries(
+            Object.keys(manifest.collections ?? {}).map((name) => [
+              name,
+              collectionHandle(store, meter, name),
+            ]),
+          ),
+        }
+      : {}),
+    ...(granted.has("visitor_ai") && (manifest.aiChatOperations ?? []).length > 0
+      ? {
+          chatTools: {
+            run: counted(meter, () => ({ state: "none", error: null, hits: [] })),
+          },
+        }
+      : {}),
+    ...(granted.has("ai_provider")
+      ? {
+          ai: {
+            complete: counted(meter, () => ({ text: "", inputTokens: 0, outputTokens: 0 })),
+            generateObject: counted(meter, () => ({
+              object: undefined,
+              inputTokens: 0,
+              outputTokens: 0,
+            })),
+          },
+        }
+      : {}),
+    ...(granted.has("email")
+      ? {
+          email: {
+            queue: refuse(
+              `ctx.email.queue: plugin "${manifest.slug}" cannot mail from a feed call — send it from a worker, the Owner panel or an approved tool call`,
+            ),
+            unsubscribeLink: refuse(
+              `ctx.email.unsubscribeLink: plugin "${manifest.slug}" cannot mail from a feed call`,
+            ),
+          },
+        }
+      : {}),
+    ...(granted.has("consent_provider")
+      ? { consentPurposes: { list: counted(meter, () => []) } }
+      : {}),
+    ...((manifest.imports ?? []).length > 0 ? { imports: { rows: counted(meter, () => []) } } : {}),
   };
 }
 
@@ -241,7 +366,25 @@ function applyAnswer(store: MemoryStore, raw: unknown, handler: string) {
   return needs;
 }
 
-/** One full pass of a stage-feed subscription over `model`. */
+/** A run's deadline: every call checks it first. */
+interface Clock {
+  readonly deadline: number;
+}
+
+/** Throws {@link MeasurementUnfinished} once the measurement is past its time. */
+function inTime(clock: Clock): void {
+  if (Date.now() > clock.deadline)
+    throw new MeasurementUnfinished(
+      `the measurement took longer than ${MEASURE_TIME_MS / 60_000} minutes`,
+    );
+}
+
+/**
+ * One full pass of a stage-feed subscription over `model`, or (`stage`) an
+ * ordinary Stage of the model's first chunk after a pass: the pages came
+ * again although nothing they are judged by changed. Returns whether an
+ * answer asked for a full pass.
+ */
 async function stagePass(
   manifest: PluginManifest,
   sub: ContentFeedSubscription,
@@ -250,7 +393,9 @@ async function stagePass(
   store: MemoryStore,
   model: SiteModel,
   meter: StorageMeter,
-): Promise<void> {
+  clock: Clock,
+  stage = false,
+): Promise<boolean> {
   const details = new Set(sub.details ?? []);
   const pageOf = (i: number): ContentFeedPage => {
     const p = model.pages[i] as SiteModel["pages"][number];
@@ -266,18 +411,22 @@ async function stagePass(
   };
   const handler = `${operation} (${sub.name})`;
   const inputs = runInputs(manifest, store, model, "stage");
-  const total = model.pages.length;
+  const total = stage ? Math.min(FEED_CALL_PAGES, model.pages.length) : model.pages.length;
+  let askedForPass = false;
   const call = async (
     pages: ContentFeedPage[],
     done: number,
     final: boolean,
     more: ContentFeedArgs["more"],
   ) => {
+    inTime(clock);
     const args: ContentFeedArgs = {
       feed: "stage",
       subscription: sub.name,
-      runId: null,
-      pass: { id: "measure", reason: "new", done, total },
+      // A Stage names its run; a full pass has none (its writes go to the
+      // next Stage's index), as in production.
+      runId: stage ? MEASURE_STAGE_RUN : null,
+      pass: stage ? null : { id: "measure", reason: "new", done, total },
       pages,
       linkedRows: {},
       removed: [],
@@ -287,7 +436,9 @@ async function stagePass(
       run: inputs,
       more,
     };
-    return run(operation, feedContext(manifest, store, meter), args);
+    const answer = await run(operation, feedContext(manifest, store, meter, "stage"), args);
+    askedForPass ||= asksForPass(answer);
+    return answer;
   };
   for (let i = 0; i < total; i += FEED_CALL_PAGES) {
     const pages = Array.from({ length: Math.min(FEED_CALL_PAGES, total - i) }, (_, j) =>
@@ -317,11 +468,29 @@ async function stagePass(
     }
   }
   applyAnswer(store, await call([], total, true, null), handler);
+  return askedForPass;
+}
+
+/** The run id a measured Stage names (no index is built from it). */
+const MEASURE_STAGE_RUN = "00000000-0000-4000-8000-00000000c057";
+
+/** Whether an answer asks for a full pass. */
+function asksForPass(answer: unknown): boolean {
+  return (
+    typeof answer === "object" &&
+    answer !== null &&
+    (answer as { requestFullPass?: unknown }).requestFullPass === true
+  );
 }
 
 type DraftKind = "modules" | "sharedContent" | "lists" | "pages";
 
-/** One full pass of a draft-feed subscription over `model` (main's items, in chunks). */
+/**
+ * One full pass of a draft-feed subscription over `model` (main's items,
+ * in chunks), or (`change`) an ordinary batch of the first chunk's items
+ * after a pass: they changed, nothing else did. Returns whether an answer
+ * asked for a full pass.
+ */
 async function draftPass(
   manifest: PluginManifest,
   sub: ContentFeedSubscription,
@@ -330,18 +499,23 @@ async function draftPass(
   store: MemoryStore,
   model: SiteModel,
   meter: StorageMeter,
-): Promise<void> {
+  clock: Clock,
+  change = false,
+): Promise<boolean> {
   const handler = `${operation} (${sub.name})`;
   const kind = sub.items as DraftKind | "ownRows";
-  const contents: { id: string; content: unknown }[] =
+  const all: { id: string; content: unknown }[] =
     kind === "ownRows"
       ? []
       : kind === "pages"
         ? model.pages.map((p) => ({ id: p.pageId, content: p.draft }))
         : (model[kind] as readonly { id: string }[]).map((c) => ({ id: c.id, content: c }));
+  const contents = change ? all.slice(0, FEED_CALL_PAGES) : all;
+  let askedForPass = false;
   const inputs = runInputs(manifest, store, model, "draft");
   const empty = { modules: [], sharedContent: [], lists: [], pages: [], ownRowChanges: [] };
-  const call = (items: typeof contents, done: number, final: boolean) => {
+  const call = async (items: typeof contents, done: number, final: boolean) => {
+    inTime(clock);
     const args = {
       ...empty,
       ...(kind === "ownRows"
@@ -350,7 +524,7 @@ async function draftPass(
             [kind]: items.map(
               (it): ContentFeedDraftItem<unknown> => ({
                 id: it.id,
-                reason: "pass",
+                reason: change ? "changed" : "pass",
                 content: it.content,
                 ownRows: ownRowsOf(sub, store, it.id),
               }),
@@ -358,12 +532,14 @@ async function draftPass(
           }),
       feed: "draft",
       branchId: null,
-      pass: { id: "measure", reason: "new", done, total: contents.length },
-      final,
+      pass: change ? null : { id: "measure", reason: "new", done, total: contents.length },
+      final: change ? false : final,
       run: inputs,
       more: null,
     } as unknown as ContentFeedDraftArgs;
-    return run(operation, feedContext(manifest, store, meter), args);
+    const answer = await run(operation, feedContext(manifest, store, meter, "draft"), args);
+    askedForPass ||= asksForPass(answer);
+    return answer;
   };
   for (let i = 0; i < contents.length; i += FEED_CALL_PAGES) {
     const items = contents.slice(i, i + FEED_CALL_PAGES);
@@ -371,24 +547,42 @@ async function draftPass(
     // what counts is that the handler asked within the limits.
     applyAnswer(store, await call(items, i, false), handler);
   }
-  applyAnswer(store, await call([], contents.length, true), handler);
+  // A change batch has no last call; a pass ends with one.
+  if (!change) applyAnswer(store, await call([], contents.length, true), handler);
+  return askedForPass;
 }
 
-/** Measure one subscription on one site: a warm-up pass, then the measured one. */
+/**
+ * Measure one subscription on one site: a warm-up pass, then the measured
+ * one, then an ordinary Stage (or change batch) of one chunk with nothing
+ * else changed, which must not ask for every page again.
+ */
 async function sample(
   manifest: PluginManifest,
   sub: ContentFeedSubscription,
   run: OperationRunner,
   pages: number,
-): Promise<CostSample> {
+  clock: Clock,
+): Promise<CostSample & { readonly asksForPass: boolean }> {
   const operation = manifest.contentFeed?.operation as string;
   const model = siteModel(pages);
   const store = new MemoryStore();
   const pass = sub.feed === "stage" ? stagePass : draftPass;
-  await pass(manifest, sub, run, operation, store, model, newMeter());
+  await pass(manifest, sub, run, operation, store, model, newMeter(), clock);
   const meter = newMeter();
-  await pass(manifest, sub, run, operation, store, model, meter);
-  return { pages, calls: meter.calls, rows: meter.rows, largest: meter.largest };
+  await pass(manifest, sub, run, operation, store, model, meter, clock);
+  const asksForPass = await pass(
+    manifest,
+    sub,
+    run,
+    operation,
+    store,
+    model,
+    newMeter(),
+    clock,
+    true,
+  );
+  return { pages, calls: meter.calls, rows: meter.rows, largest: meter.largest, asksForPass };
 }
 
 /** The cost per page of a metric grew from the small site to the large one. */
@@ -413,24 +607,37 @@ function grewBy(
 export async function measureFeedCost(
   manifest: PluginManifest,
   run: OperationRunner,
+  opts: { readonly timeMs?: number } = {},
 ): Promise<CostMeasurement> {
   const handlers: HandlerCost[] = [];
   const [smallSize, largeSize] = MEASURE_SIZES;
+  const clock: Clock = { deadline: Date.now() + (opts.timeMs ?? MEASURE_TIME_MS) };
   for (const sub of manifest.contentFeed?.subscriptions ?? []) {
     const handler = `${manifest.contentFeed?.operation} (${sub.name})`;
-    let small: CostSample;
-    let large: CostSample;
+    let small: CostSample & { readonly asksForPass: boolean };
+    let large: CostSample & { readonly asksForPass: boolean };
+    let size: number = smallSize;
     try {
-      small = await sample(manifest, sub, run, smallSize);
-      large = await sample(manifest, sub, run, largeSize);
+      small = await sample(manifest, sub, run, smallSize, clock);
+      size = largeSize;
+      large = await sample(manifest, sub, run, largeSize, clock);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
+      if (e instanceof MeasurementUnfinished || message.includes("SandboxBusy"))
+        return {
+          handlers,
+          refusal: null,
+          unfinished: `${manifest.slug}: the measurement of ${handler} could not finish: ${message} — this is no fault of the plugin; measure it again (submit the same package again, or revalidate it) once the server is less busy`,
+        };
       return {
         handlers,
         refusal:
           e instanceof FeedRuleBroken
             ? `${manifest.slug}: ${message}`
-            : `${manifest.slug}: ${handler} failed on a generated site of ${smallSize} pages before it could be measured: ${message} — fix the handler (it must work on any site) and submit a new version`,
+            : e instanceof MemoryStoreFull
+              ? `${manifest.slug}: ${handler} ${message}, more than its pages need — keep per page only what a page's checks or index need, and submit a new version`
+              : `${manifest.slug}: ${handler} failed on a generated site of ${size.toLocaleString("en")} pages before it could be measured: ${message} — fix the handler (it must work on any site) and submit a new version`,
+        unfinished: null,
       };
     }
     const rows = grewBy(small.rows, large.rows, small.pages, large.pages, ALLOWANCE_PER_PAGE.rows);
@@ -442,33 +649,49 @@ export async function measureFeedCost(
       ALLOWANCE_PER_PAGE.calls,
     );
     const worst = rows ?? calls;
+    // A pass on every Stage (or change) re-reads every page of the site
+    // each time: a cost per Stage that grows with the site.
+    const passes = small.asksForPass || large.asksForPass;
     handlers.push({
       handler,
-      small,
-      large,
-      grew: worst
+      small: sampleOf(small),
+      large: sampleOf(large),
+      grew: passes
         ? {
-            what: rows ? "rows read" : "storage calls",
-            smallPerPage: worst.s,
-            largePerPage: worst.l,
-            largest: large.largest?.call ?? null,
+            what: "full passes asked for",
+            smallPerPage: small.asksForPass ? 1 : 0,
+            largePerPage: large.asksForPass ? 1 : 0,
+            largest: null,
           }
-        : null,
+        : worst
+          ? {
+              what: rows ? "rows read" : "storage calls",
+              smallPerPage: worst.s,
+              largePerPage: worst.l,
+              largest: large.largest?.call ?? null,
+            }
+          : null,
     });
   }
   const grown = handlers.filter((h) => h.grew !== null);
   return {
     handlers,
-    refusal:
-      grown.length === 0
-        ? null
-        : grown
-            .map(
-              (h) =>
-                `${manifest.slug}: the cost per page of ${h.handler} grows with the site: ${h.grew?.what} per page rose from ${round(h.grew?.smallPerPage ?? 0)} on ${smallSize} pages to ${round(h.grew?.largePerPage ?? 0)} on ${largeSize} pages${h.grew?.largest ? ` (most in one call: ${h.grew.largest})` : ""}. It reads more than its pages need on every call — read rows by the keys of the call's pages (readByKeys, or contentFeed ownRows), and a table every page needs once per run (contentFeed runInputs.ownTables), then submit a new version`,
-            )
-            .join("; "),
+    refusal: grown.length === 0 ? null : grown.map((h) => growthRefusal(manifest, h)).join("; "),
+    unfinished: null,
   };
+}
+
+/** A sample as reported (without the pass flag, which `grew` carries). */
+function sampleOf(s: CostSample): CostSample {
+  return { pages: s.pages, calls: s.calls, rows: s.rows, largest: s.largest };
+}
+
+/** Why a handler whose cost grew may not run, with the next step. */
+function growthRefusal(manifest: PluginManifest, h: HandlerCost): string {
+  const [smallSize, largeSize] = MEASURE_SIZES;
+  if (h.grew?.what === "full passes asked for")
+    return `${manifest.slug}: ${h.handler} asks for every page again (requestFullPass) on an ordinary Stage or change whose inputs did not change, so every one of them re-reads the whole site — ask for a full pass only when what every page is judged by changed (keep a digest of those inputs in your own rows and compare it), then submit a new version`;
+  return `${manifest.slug}: the cost per page of ${h.handler} grows with the site: ${h.grew?.what} per page rose from ${round(h.grew?.smallPerPage ?? 0)} on ${smallSize} pages to ${round(h.grew?.largePerPage ?? 0)} on ${largeSize} pages${h.grew?.largest ? ` (most in one call: ${h.grew.largest})` : ""}. It reads more than its pages need on every call — read rows by the keys of the call's pages (readByKeys, or contentFeed ownRows), and a table every page needs once per run (contentFeed runInputs.ownTables), then submit a new version`;
 }
 
 function round(n: number): string {
@@ -480,11 +703,15 @@ function round(n: number): string {
  * plugin's handlers read per page on a small and a large site.
  */
 export function describeCost(m: CostMeasurement): string[] {
+  if (m.unfinished) return [`Not measured yet, so it cannot be activated: ${m.unfinished}`];
+  const grown = m.handlers.some((h) => h.grew !== null);
+  if (m.refusal !== null && !grown)
+    return [`Measured before activation: it cannot be activated: ${m.refusal}`];
   if (m.handlers.length === 0) return [];
   const [smallSize, largeSize] = MEASURE_SIZES;
   const lines = m.handlers.map(
     (h) =>
-      `${h.handler}: ${round(h.small.rows / h.small.pages)} of its own rows read per page on a site of ${smallSize} pages, ${round(h.large.rows / h.large.pages)} on ${largeSize.toLocaleString("en")} pages${h.grew ? " — grows with the site" : ""}`,
+      `${h.handler}: ${round(h.small.rows / h.small.pages)} of its own rows read per page on a site of ${smallSize} pages, ${round(h.large.rows / h.large.pages)} on ${largeSize.toLocaleString("en")} pages${h.grew?.what === "full passes asked for" ? " — asks for every page again on every Stage" : h.grew ? " — grows with the site" : ""}`,
   );
   return [
     m.refusal === null

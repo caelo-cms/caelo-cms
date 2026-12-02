@@ -181,9 +181,20 @@ export {
   describeCost,
   type HandlerCost,
   MEASURE_SIZES,
+  MEASURE_TIME_MS,
   measureFeedCost,
   type OperationRunner,
 } from "./cost-measure/measure.js";
+export { MEMORY_STORE_BYTES } from "./cost-measure/memory-store.js";
+export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
+export {
+  costMeasurement,
+  measureShippedRelease,
+  readShippedFeedCost,
+  SHIPPED_FEED_COST_FILE,
+  type ShippedFeedCost,
+  shippedFeedCost,
+} from "./cost-measure/shipped.js";
 export { waitingReleaseCost } from "./cost-measure/waiting-release.js";
 export {
   hasDeferralContributors,

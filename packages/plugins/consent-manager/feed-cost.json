@@ -1,0 +1,40 @@
+{
+  "slug": "consent-manager",
+  "version": "0.3.0",
+  "manifestDigest": "843b76c11575a3ff8750b95f5010bb860b896808e21158e4ced0e7c858adcac5",
+  "handlers": [
+    {
+      "handler": "consent_feed (modules)",
+      "small": {
+        "pages": 50,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "grew": null
+    },
+    {
+      "handler": "consent_feed (shared_content)",
+      "small": {
+        "pages": 50,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "grew": null
+    }
+  ],
+  "refusal": null
+}

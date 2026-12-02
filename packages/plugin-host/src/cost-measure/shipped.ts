@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1845 (review of #1843, decision 5) — a shipped plugin's measurement
+ * travels with its release. CI measures every shipped plugin's content-feed
+ * handlers (admin-core `shipped-feed-cost.test.ts`) and checks that the
+ * plugin package carries exactly that result in `feed-cost.json`, bound to
+ * the release it measured (its slug, version and manifest digest). The
+ * image ships the file beside the plugin's dist; the approval card of a
+ * release that waits for the Owner reads it ({@link readShippedFeedCost}).
+ *
+ * Nothing of a release that waits for approval runs in the admin to show
+ * its cost: activation is a hard state (CLAUDE.md §2), and measuring there
+ * ran the release's handlers in the admin process, unsandboxed, while the
+ * approval op held its transaction.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
+import {
+  manifestFromDefinition,
+  type PluginDefinition,
+  type PluginManifest,
+} from "@caelo-cms/plugin-sdk";
+import { z } from "zod";
+import { type CostMeasurement, measureFeedCost, type OperationRunner } from "./measure.js";
+
+/** The file a shipped plugin's package carries its measurement in. */
+export const SHIPPED_FEED_COST_FILE = "feed-cost.json";
+
+const sample = z
+  .object({
+    pages: z.number().int().positive(),
+    calls: z.number().int().nonnegative(),
+    rows: z.number().int().nonnegative(),
+    largest: z.object({ call: z.string(), rows: z.number().int().nonnegative() }).nullable(),
+  })
+  .strict();
+
+/** One handler's cost, as {@link measureFeedCost} reports it. */
+const handlerCost = z
+  .object({
+    handler: z.string().min(1),
+    small: sample,
+    large: sample,
+    grew: z
+      .object({
+        what: z.enum(["storage calls", "rows read", "full passes asked for"]),
+        smallPerPage: z.number(),
+        largePerPage: z.number(),
+        largest: z.string().nullable(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+/** A {@link CostMeasurement} as stored (a release's file, a submission's row). */
+export const costMeasurement = z
+  .object({
+    handlers: z.array(handlerCost),
+    refusal: z.string().nullable(),
+    unfinished: z.string().nullable().optional(),
+  })
+  .strict();
+
+/** `feed-cost.json`: one release's measurement, and the release it measured. */
+export const shippedFeedCost = z
+  .object({
+    slug: z.string().min(1),
+    version: z.string().min(1),
+    /** `releaseManifestDigest` of the release's manifest. */
+    manifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    handlers: z.array(handlerCost),
+    refusal: z.string().nullable(),
+  })
+  .strict();
+
+export type ShippedFeedCost = z.infer<typeof shippedFeedCost>;
+
+/**
+ * Measure a shipped plugin's release as CI does, into the record its
+ * package carries. In-process: for CI and for writing the file, never for
+ * an admin (see the file header).
+ *
+ * @returns null for a plugin without a content feed (it carries no file).
+ */
+export async function measureShippedRelease(
+  def: PluginDefinition<never>,
+): Promise<ShippedFeedCost | null> {
+  if (!def.contentFeed) return null;
+  const manifest: PluginManifest = manifestFromDefinition(def);
+  const run: OperationRunner = async (op, ctx, args) =>
+    (def.operations[op] as (c: unknown, a: unknown) => Promise<unknown>)(ctx, args);
+  const m: CostMeasurement = await measureFeedCost(manifest, run);
+  return {
+    slug: manifest.slug,
+    version: manifest.version,
+    manifestDigest: releaseManifestDigest(manifest),
+    handlers: m.handlers.map((h) => ({ ...h })),
+    refusal: m.refusal,
+  };
+}
+
+/** What a waiting release's package says about its cost. */
+export type ShippedCostReading =
+  | { readonly kind: "measured"; readonly cost: CostMeasurement }
+  | { readonly kind: "missing"; readonly why: string };
+
+/**
+ * The measurement `pluginDir` carries for the release `slug`@`version`
+ * with manifest digest `manifestDigest`.
+ *
+ * @param pluginDir the plugin's package directory; null when the plugin
+ *   was handed to the host as a definition (tests), which carries no file.
+ */
+export function readShippedFeedCost(
+  pluginDir: string | null,
+  release: { readonly slug: string; readonly version: string; readonly manifestDigest: string },
+): ShippedCostReading {
+  const path = pluginDir === null ? null : join(pluginDir, SHIPPED_FEED_COST_FILE);
+  if (path === null || !existsSync(path))
+    return { kind: "missing", why: `the release carries no ${SHIPPED_FEED_COST_FILE}` };
+  let parsed: ShippedFeedCost;
+  try {
+    parsed = shippedFeedCost.parse(JSON.parse(readFileSync(path, "utf8")));
+  } catch (e) {
+    return {
+      kind: "missing",
+      why: `its ${SHIPPED_FEED_COST_FILE} is unreadable (${e instanceof Error ? e.message.slice(0, 200) : String(e)})`,
+    };
+  }
+  if (
+    parsed.slug !== release.slug ||
+    parsed.version !== release.version ||
+    parsed.manifestDigest !== release.manifestDigest
+  )
+    return {
+      kind: "missing",
+      why: `its ${SHIPPED_FEED_COST_FILE} measured another release (${parsed.slug} ${parsed.version}, manifest ${parsed.manifestDigest.slice(0, 12)}), not this one (${release.version}, manifest ${release.manifestDigest.slice(0, 12)})`,
+    };
+  return { kind: "measured", cost: { handlers: parsed.handlers, refusal: parsed.refusal } };
+}
