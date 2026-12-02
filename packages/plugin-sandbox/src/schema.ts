@@ -49,7 +49,12 @@ export interface EmittedSchema {
 
 const PLUGIN_UUID_RE = /^[0-9a-f-]{36}$/i;
 
-function assertValidPluginId(pluginId: string, caller: string): void {
+/**
+ * Refuse a plugin id that is not a UUID: it is spliced into the RLS policy.
+ *
+ * @throws naming `caller` when `pluginId` is not a UUID.
+ */
+export function assertValidPluginId(pluginId: string, caller: string): void {
   if (!PLUGIN_UUID_RE.test(pluginId)) {
     throw new Error(`${caller}: plugin id "${pluginId}" is not a valid UUID`);
   }
@@ -302,7 +307,7 @@ export function publicTableGrants(
  * to a NullTest the planner estimates at 99.5 %, with the same truth
  * table (a missing setting matches nothing).
  */
-function pluginScopePolicy(fqTable: string, policyName: string, pluginId: string): string {
+export function pluginScopePolicy(fqTable: string, policyName: string, pluginId: string): string {
   const scope = `caelo_setting_is('caelo.plugin_id', '${pluginId}')`;
   return [
     `DROP POLICY IF EXISTS ${quoteIdent(policyName)} ON ${fqTable};`,
@@ -330,7 +335,11 @@ export const DROPPED_COLUMNS_SETTING = "caelo.plugin_dropped_columns";
  * dropped column is recorded in {@link DROPPED_COLUMNS_SETTING} for the
  * audit row.
  */
-function dropUndeclaredColumns(schemaName: string, tableName: string, declared: string[]): string {
+export function dropUndeclaredColumns(
+  schemaName: string,
+  tableName: string,
+  declared: string[],
+): string {
   const keep = [...new Set(["id", ...declared])].map((c) => `'${quoteIdent(c).slice(1, -1)}'`);
   const schema = `'${quoteIdent(schemaName).slice(1, -1)}'`;
   const table = `'${quoteIdent(tableName).slice(1, -1)}'`;
@@ -506,7 +515,13 @@ function assertIndexable(
   }
 }
 
-function emitColumnDef(name: string, spec: string): string {
+/**
+ * The column definition of a format-1 column type (see the file comment
+ * for the mapping); `tables-schema.ts` builds on it for the base types.
+ *
+ * @throws for a type this emitter does not know.
+ */
+export function emitColumnDef(name: string, spec: string): string {
   const ident = quoteIdent(name);
   if (spec.startsWith("enum:")) {
     const values = spec
@@ -549,7 +564,7 @@ export type PluginSchemaDatabase = "cms_admin" | "cms_public" | "cms_public_stag
  * set as {@link grantStatement}: the emitters never touch the privileges
  * of a role they may not grant to.
  */
-function revokeStatement(target: PublicGrantTarget, object: string, role: string): string {
+export function revokeStatement(target: PublicGrantTarget, object: string, role: string): string {
   const grantees = targetGrantees(target);
   if (!grantees.has(role)) {
     throw new Error(
@@ -618,8 +633,10 @@ export function grantStatement(
 
 /** Defensive identifier quoting. Plugin slugs + table names are
  *  already validated against `[a-z][a-z0-9-_]*` by the manifest +
- *  source schemas, so this is belt-and-suspenders. */
-function quoteIdent(s: string): string {
+ *  source schemas, so this is belt-and-suspenders.
+ *
+ * @throws for anything but a lower-case identifier of at most 63 bytes. */
+export function quoteIdent(s: string): string {
   if (!/^[a-z_][a-z0-9_]*$/.test(s)) {
     throw new Error(`schemaFromSpec: refusing to quote identifier "${s}"`);
   }
@@ -664,7 +681,7 @@ export const ADMIN_REF_ALLOWLIST: ReadonlySet<string> = new Set([
  * Same per-plugin RLS shape: FORCE + policy on caelo.plugin_id.
  */
 /** Host-owned columns every private-zone plugin table carries. */
-const PRIVATE_HOST_COLUMN_DEFS = [
+export const PRIVATE_HOST_COLUMN_DEFS = [
   "caelo_chat_branch_id uuid NULL",
   "caelo_deleted_at timestamptz NULL",
   "caelo_version integer NOT NULL DEFAULT 1",
@@ -779,7 +796,7 @@ export function privateReadColumns(columns: Readonly<Record<string, string>>): s
  * revoke them on every provisioning. Guarded on the role existing; the
  * install's own former login (#1689), never another install's.
  */
-function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string): string {
+export function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string): string {
   const schema = quoteIdent(schemaName);
   const role = roleIdent(formerGatewayRole);
   return [
@@ -802,10 +819,10 @@ function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string
  * trigger function existing, so a database older than migration 0281
  * still provisions.
  */
-function projectionTriggers(
+export function projectionTriggers(
   schemaName: string,
   pluginId: string,
-  adminSchema: PluginSchemaMap,
+  adminSchema: Readonly<Record<string, unknown>>,
   projectedTables: ReadonlyArray<string> | undefined,
 ): string {
   if (!/^[0-9a-f-]{36}$/i.test(pluginId)) {
@@ -839,7 +856,14 @@ function projectionTriggers(
   ].join("\n");
 }
 
-function emitAdminColumnDef(name: string, spec: string): string {
+/**
+ * The cms_admin column definition of a format-1 type: a `ref:` column
+ * becomes a uuid FK onto an allowlisted core table, everything else as in
+ * {@link emitColumnDef}.
+ *
+ * @throws for a ref target outside {@link ADMIN_REF_ALLOWLIST} or an unknown action.
+ */
+export function emitAdminColumnDef(name: string, spec: string): string {
   if (spec.startsWith("ref:")) {
     const [, table, action] = spec.split(":");
     if (!table || !ADMIN_REF_ALLOWLIST.has(table)) {
