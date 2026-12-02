@@ -23,10 +23,14 @@ import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 
-/** The shape of a due-table key (mirrors migration 0550's CHECK). */
+/**
+ * The shape of a due-table key (mirrors the CHECK of migration 1020, which
+ * replaced 0550's): `core:<task>`, `plugin:<slug>/<worker>` or
+ * `plugin-batch:<slug>/<operation>`.
+ */
 export const SCHEDULED_TASK_KEY =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: the class EXCLUDES control characters, as the migration's CHECK does.
-  /^(core:[a-z0-9_-]{1,80}|plugin:[a-z][a-z0-9-]{0,119}\/[^\x00-\x1f\x7f/]{1,120})$/;
+  /^(core:[a-z0-9_-]{1,80}|plugin(?:-batch)?:[a-z][a-z0-9-]{0,119}\/[^\x00-\x1f\x7f/]{1,120})$/;
 
 const taskKey = z.string().regex(SCHEDULED_TASK_KEY);
 const holder = z.string().min(1).max(200);

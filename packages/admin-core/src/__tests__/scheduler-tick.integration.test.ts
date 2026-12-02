@@ -18,6 +18,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
+import { pluginBatchTaskKey } from "../plugin-batches/triggers.js";
 import { registerAdminOps } from "../register.js";
 import type { ScheduledTask } from "../scheduler/task.js";
 import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
@@ -269,13 +270,27 @@ describe("runSchedulerTick (#1140)", () => {
     }
   });
 
-  it("refuses keys that are not core: or plugin: keys", async () => {
+  it("refuses keys that are not core:, plugin: or plugin-batch: keys", async () => {
     const r = await execute(registry, adapter, SYSTEM, "scheduled_tasks.claim", {
       taskKey: "anything",
       holder: "h/1",
       leaseSeconds: 10,
     });
     expect(r.ok).toBe(false);
+  });
+
+  // Migration 1020: before it, the table's CHECK refused every scheduled
+  // batch key, so no scheduled plugin batch ever ran.
+  it("runs a scheduled plugin batch's task under its plugin-batch: key", async () => {
+    const key = pluginBatchTaskKey("t1140-batch", "learn");
+    try {
+      const t = counting(key, { everySeconds: 3600 });
+      await tick([t]);
+      expect(t.runs()).toBe(1);
+      expect((await row(key))?.last_outcome).toBe("ok");
+    } finally {
+      await asSystem((tx) => tx`DELETE FROM scheduled_tasks WHERE task_key = ${key}`);
+    }
   });
 
   it("only the system actor runs the due-table ops", async () => {
