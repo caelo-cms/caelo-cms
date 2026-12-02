@@ -58,6 +58,14 @@ export async function readOwnDraftChats(ctx: ExecutionContext): Promise<DraftCha
     return r.value as OpenChangesPage<DraftChat>;
   });
   // A conversation that only holds locks has nothing to stage.
+  return ownDraftChatsFrom(chats);
+}
+
+/**
+ * The chats with draft changes, as the Draft changes panel lists them, from
+ * the rows of `chat.list_open_changes` (`mineOnly`).
+ */
+export function ownDraftChatsFrom(chats: readonly DraftChat[]): DraftChat[] {
   return chats
     .filter((c) => c.pendingCount > 0)
     .map((c) => ({

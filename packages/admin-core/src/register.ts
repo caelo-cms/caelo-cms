@@ -12,7 +12,7 @@ import { commentArchiveListForPageOp, registerImportRowOps } from "@caelo-cms/pl
 import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
 import { COLLECTION_INDEX_OPS } from "./collections/ops.js";
-import { readAdminShellOp, readEditorOpenOp } from "./editor/editor-reads.js";
+import { readAdminShellOp, readEditorOpenOp, readEditorPartsOp } from "./editor/editor-reads.js";
 import {
   bugClustersToRefreshOp,
   bugForwardingIdentityOp,
@@ -1170,6 +1170,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #1853 — the editor's loads as composed reads (editor/editor-reads.ts).
   registry.register(readAdminShellOp);
   registry.register(readEditorOpenOp);
+  registry.register(readEditorPartsOp);
   // v0.2.40 — per-domain AI activity attribution. Counts AI-attributed
   // audit_events per op-prefix so the operator can see where the AI
   // is spending its time (and which domains have high failure rates,

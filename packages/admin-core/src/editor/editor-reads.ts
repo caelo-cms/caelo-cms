@@ -15,7 +15,12 @@
  * - `editor.read_open`: Live Edit's first paint — the page in main's view,
  *   the overlay preference, the operator's chats, the chat to open, the
  *   page again in that chat's view, the chat's newest transcript page, the
- *   AI mode, the workflow chips and the site identity a first run needs.
+ *   AI mode, the workflow chips and the site identity a first run needs;
+ * - `editor.read_parts`: what streams in after first paint — the change
+ *   count, the deploy state, the live links' and the page SEO's reads,
+ *   the page search's first and recent pages, the root page, the modules
+ *   and the operator's own draft chats (#1268), raw: the loader derives
+ *   each part as it did.
  *
  * Writes stay with the loader: when no chat can be opened the answer says
  * so (`activeChat: null`) and the loader creates one, then reads again.
@@ -32,14 +37,21 @@ import {
 import type { ExecutionContext, Result } from "@caelo-cms/shared";
 import { err, ok } from "@caelo-cms/shared";
 import { z } from "zod";
+import { listOpenChangesOp } from "../ops/chat/open-changes.js";
 import {
+  countBranchChangesOp,
   getChatSessionOp,
+  listBranchEditedModulesOp,
   listChatSessionsOp,
   resolveChatSessionOp,
 } from "../ops/chat/sessions.js";
+import { listModulesOp } from "../ops/content/modules.js";
 import { listPagesOp } from "../ops/content/pages.js";
+import { listRecentlyEditedPagesOp } from "../ops/content/pages-recently-edited.js";
+import { listDeployRunsOp, listDeployTargetsOp } from "../ops/deploy.js";
 import { spendWindowOp } from "../ops/security/ai_calls.js";
 import { getInstallAiModeOp } from "../ops/security/ai_providers.js";
+import { pagesSeoGetOp, pagesSeoShareImagesOp, siteDefaultsGetSeoOp } from "../ops/seo.js";
 import { getSiteDefaultsOp } from "../ops/site_defaults.js";
 import { listSkillsOp } from "../ops/skills/skills.js";
 import { skillsLoadedInChatsOp } from "../ops/skills/usage.js";
@@ -351,4 +363,157 @@ export const readEditorOpenOp = defineOperation({
         opened: { branch, transcript, queriedChat, aiMode, workflowSuggestions, identity },
       };
     }),
+});
+
+// ─── editor.read_parts ───────────────────────────────────────────────
+
+/** A part's raw answer: the operation's value, or why it failed. */
+type Part = Result<unknown, QueryError>;
+
+/** What `editor.read_parts` answers: the raw answers the streamed parts derive from. */
+export interface EditorPartsRead {
+  /** `chat.branch_change_count` of the chat. */
+  readonly changeCount: Part;
+  /** `deploy.list_runs` (site builds, newest 20). */
+  readonly deployRuns: Part;
+  /** `site_defaults.get_seo`. */
+  readonly siteSeo: Part;
+  /** `deploy.list_targets`. */
+  readonly deployTargets: Part;
+  /** Main's version of the shown page, when first paint did not have it (`pages.list`); null when not asked. */
+  readonly mainPage: Part | null;
+  /** `pages_seo.get` and `pages_seo.share_images` of the shown page in the chat's view; null without a page. */
+  readonly pageSeo: Part | null;
+  readonly shareImages: Part | null;
+  /** The pages changed last, newest first, as `pages.list` rows in the chat's view. */
+  readonly recentPages: Result<unknown[], QueryError>;
+  /** `pages.list` with the first-pages limit, in the chat's view. */
+  readonly firstPages: Part;
+  /** `site_defaults.get` in the chat's view. */
+  readonly siteDefaults: Part;
+  /** `modules.list` in the chat's view. */
+  readonly modules: Part;
+  /** `chat.branch_edited_modules` of the chat. */
+  readonly editedModules: Part;
+  /** Every page of `chat.list_open_changes` (the operator's own), or why one failed. */
+  readonly openChanges: Result<unknown[], QueryError>;
+}
+
+/** How many pages the editor's search box lists before anything is typed. */
+export const EDITOR_FIRST_PAGES = 50;
+/** The pages changed last that the search offers before typing. */
+const RECENT_PAGES = 8;
+
+/**
+ * What Live Edit streams in after first paint, in one transaction. Not
+ * declared read-only: `deploy.list_runs` settles a build run whose owner
+ * died (#1307), which is a write. Each part fails on its own as before,
+ * except a failed statement, which fails them all (one transaction).
+ */
+export const readEditorPartsOp = defineOperation({
+  name: "editor.read_parts",
+  readScope: "request",
+  // Why human-only: Live Edit's own streamed reads; an agent reads the
+  // site through its tools.
+  actorScope: ["human"],
+  database: "cms_admin",
+  input: z
+    .object({
+      chatSessionId: z.string().uuid(),
+      /** The chat's branch: the view of the page reads. */
+      chatBranchId: z.string().uuid(),
+      /** The shown page in the chat's view; null on an empty site. */
+      pageId: z.string().uuid().nullable(),
+      /** Read main's version of the page (first paint did not have it). */
+      readMainPage: z.boolean(),
+    })
+    .strict(),
+  output: z.custom<EditorPartsRead>(),
+  handler: async (ctx, input, tx) => {
+    const branchCtx: ExecutionContext = { ...ctx, chatBranchId: input.chatBranchId };
+    const chat = { chatSessionId: input.chatSessionId };
+    const changeCount = await callWithin(tx, countBranchChangesOp, ctx, chat);
+    const deployRuns = await callWithin(tx, listDeployRunsOp, ctx, {
+      limit: 20,
+      buildKind: "site",
+    });
+    const siteSeo = await callWithin(tx, siteDefaultsGetSeoOp, ctx, {});
+    const deployTargets = await callWithin(tx, listDeployTargetsOp, ctx, {});
+    const mainPage =
+      input.pageId !== null && input.readMainPage
+        ? await callWithin(tx, listPagesOp, ctx, { pageIds: [input.pageId] })
+        : null;
+    const pageSeo =
+      input.pageId === null
+        ? null
+        : await callWithin(tx, pagesSeoGetOp, branchCtx, { pageId: input.pageId });
+    const shareImages =
+      input.pageId === null
+        ? null
+        : await callWithin(tx, pagesSeoShareImagesOp, branchCtx, { pageIds: [input.pageId] });
+    const recent = await callWithin(tx, listRecentlyEditedPagesOp, branchCtx, {
+      limit: RECENT_PAGES,
+    });
+    let recentPages: Result<unknown[], QueryError>;
+    if (!recent.ok) recentPages = err(recent.error);
+    else {
+      const ids = (recent.value as { pages: { pageId: string }[] }).pages.map((p) => p.pageId);
+      if (ids.length === 0) recentPages = ok([]);
+      else {
+        const listed = await callWithin(tx, listPagesOp, branchCtx, { pageIds: ids });
+        if (!listed.ok) recentPages = err(listed.error);
+        else {
+          const byId = new Map(
+            (listed.value as { pages: { id: string }[] }).pages.map((p) => [p.id, p]),
+          );
+          // Newest first, as edited; a page deleted since is skipped.
+          recentPages = ok(ids.flatMap((id) => byId.get(id) ?? []));
+        }
+      }
+    }
+    const firstPages = await callWithin(tx, listPagesOp, branchCtx, { limit: EDITOR_FIRST_PAGES });
+    const siteDefaults = await callWithin(tx, getSiteDefaultsOp, branchCtx, {});
+    const modules = await callWithin(tx, listModulesOp, branchCtx, {});
+    const editedModules = await callWithin(tx, listBranchEditedModulesOp, ctx, chat);
+    let openChanges: Result<unknown[], QueryError> = ok([]);
+    const chats: unknown[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await callWithin(tx, listOpenChangesOp, ctx, {
+        mineOnly: true,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!page.ok) {
+        openChanges = err(page.error);
+        break;
+      }
+      const v = page.value as { chats: unknown[]; nextCursor: string | null };
+      chats.push(...v.chats);
+      if (v.nextCursor === null) {
+        openChanges = ok(chats);
+        break;
+      }
+      if (seen.has(v.nextCursor)) {
+        throw new Error("chat.list_open_changes returned the same page cursor twice");
+      }
+      seen.add(v.nextCursor);
+      cursor = v.nextCursor;
+    }
+    return ok({
+      changeCount,
+      deployRuns,
+      siteSeo,
+      deployTargets,
+      mainPage,
+      pageSeo,
+      shareImages,
+      recentPages,
+      firstPages,
+      siteDefaults,
+      modules,
+      editedModules,
+      openChanges,
+    });
+  },
 });

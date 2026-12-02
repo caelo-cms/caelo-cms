@@ -43,20 +43,3 @@ export async function settle<T>(
     return { ok: false, error: `${what} could not be loaded: ${reason}` };
   }
 }
-
-/**
- * A queue that runs its steps one after another, each with a promise of
- * its own. The streamed reads of one load share a few lanes instead of
- * all opening a database connection at once: a load then holds as many
- * pooled connections as it has lanes (#1254's connection budget), and a
- * slow step delays only the steps in its own lane.
- */
-export function createLane(): <T>(step: () => Promise<T>) => Promise<T> {
-  let tail: Promise<unknown> = Promise.resolve();
-  return <T>(step: () => Promise<T>): Promise<T> => {
-    const next = tail.then(step);
-    // The next step waits for this one to settle, not to succeed.
-    tail = next.catch(() => undefined);
-    return next;
-  };
-}

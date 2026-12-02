@@ -71,6 +71,23 @@ export const WRITES_ON_OTHER_CALLS: Readonly<Record<string, string>> = {
   "chat.observe_draft_reads": "records which draft states the chat read, when they are new",
   "mcp.begin_tool_call": "opens the MCP tool call's record",
   "mcp.finish_tool_call": "closes the MCP tool call's record",
+  "deploy.list_runs": "settles a build run whose owner died (#1307)",
+  "editor.read_parts": "runs deploy.list_runs, which settles a build run whose owner died",
+  "pages_seo.get": "records the draft states an AI chat on the shared draft read (#1260)",
+  "page_module_content.list_for_page":
+    "records the draft states an AI chat on the shared draft read (#1260)",
+  "job_capacity.admit": "starts the executions the CPU budget admits (#1776)",
+  "job_capacity.sweep": "deletes the bookings of executions that ended (#1776)",
+  "quality_audits.sweep_unstarted": "supersedes outdated audit runs",
+  "scheduled_tasks.due":
+    "registers task keys the due-table has not seen (an INSERT that may insert nothing)",
+  "search_notify.claim": "claims the search engine notifications that are due",
+  // FIXME(#1845) the plugin host's storage, grant and change-consumer calls:
+  // PR #1845 rewrites them, and declares what of them only reads.
+  "plugin_changes.check_mark": "FIXME(#1845) the plugin host's change consumers",
+  "plugin_changes.poll": "FIXME(#1845) the plugin host's change consumers",
+  "plugin_storage.list": "FIXME(#1845) the plugin host's private storage",
+  "plugin_external.operator_has_permission": "FIXME(#1845) the plugin host's brokers",
 };
 
 /** One flow's budget. */

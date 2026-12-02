@@ -26,6 +26,7 @@ import {
 import {
   EDITOR_TRANSCRIPT_PAGE,
   type EditorOpenRead,
+  type EditorPartsRead,
   pickActiveChat,
 } from "../editor/editor-reads.js";
 import { registerAdminOps } from "../register.js";
@@ -296,5 +297,57 @@ describe("#1853 — the editor's composed reads equal the reads they replace", (
       archivedAt: resolved.session.archivedAt,
     });
     expect(composed.opened?.queriedChat?.archivedAt).not.toBeNull();
+  });
+
+  it("editor.read_parts: every streamed part equals its read on its own", async () => {
+    const chatBranchId = branchCtx.chatBranchId as string;
+    const ownerBranch: ExecutionContext = { ...OWNER, chatBranchId };
+    const parts = await op<EditorPartsRead>(OWNER, "editor.read_parts", {
+      chatSessionId: chatId,
+      chatBranchId,
+      pageId: aboutId,
+      readMainPage: true,
+    });
+    const alone = async (ctx: ExecutionContext, name: string, input: unknown) =>
+      execute(registry, adapter, ctx, name, input);
+    const chat = { chatSessionId: chatId };
+    expect(parts.changeCount).toEqual(await alone(OWNER, "chat.branch_change_count", chat));
+    expect(parts.deployRuns).toEqual(
+      await alone(OWNER, "deploy.list_runs", { limit: 20, buildKind: "site" }),
+    );
+    expect(parts.siteSeo).toEqual(await alone(OWNER, "site_defaults.get_seo", {}));
+    expect(parts.deployTargets).toEqual(await alone(OWNER, "deploy.list_targets", {}));
+    expect(parts.mainPage).toEqual(await alone(OWNER, "pages.list", { pageIds: [aboutId] }));
+    expect(parts.pageSeo).toEqual(await alone(ownerBranch, "pages_seo.get", { pageId: aboutId }));
+    expect(parts.shareImages).toEqual(
+      await alone(ownerBranch, "pages_seo.share_images", { pageIds: [aboutId] }),
+    );
+    const recent = await op<{ pages: { pageId: string }[] }>(
+      ownerBranch,
+      "pages.list_recently_edited",
+      { limit: 8 },
+    );
+    const ids = recent.pages.map((p) => p.pageId);
+    expect(ids.length).toBeGreaterThan(0);
+    const listed = await op<{ pages: { id: string }[] }>(ownerBranch, "pages.list", {
+      pageIds: ids,
+    });
+    const byId = new Map(listed.pages.map((p) => [p.id, p]));
+    expect(parts.recentPages).toEqual({ ok: true, value: ids.flatMap((id) => byId.get(id) ?? []) });
+    expect(parts.firstPages).toEqual(await alone(ownerBranch, "pages.list", { limit: 50 }));
+    expect(parts.siteDefaults).toEqual(await alone(ownerBranch, "site_defaults.get", {}));
+    expect(parts.modules).toEqual(await alone(ownerBranch, "modules.list", {}));
+    expect(parts.editedModules).toEqual(await alone(OWNER, "chat.branch_edited_modules", chat));
+    const open = await op<{ chats: unknown[]; nextCursor: string | null }>(
+      OWNER,
+      "chat.list_open_changes",
+      { mineOnly: true },
+    );
+    expect(open.nextCursor).toBeNull();
+    expect(parts.openChanges).toEqual({ ok: true, value: open.chats });
+    // The chat's pending changes show: its rename, the page only it has.
+    expect(
+      (parts.changeCount as { ok: true; value: { count: number } }).value.count,
+    ).toBeGreaterThan(0);
   });
 });
