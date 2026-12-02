@@ -1,67 +1,57 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Approved sends of the newsletter (#635).
+ * Approved sends of the newsletter (#635, epic #1893).
  *
- * Campaigns, subscribers and the `sends` log live in cms_public, which a
- * compromised public side can rewrite. An email that went out cannot be
- * recalled and comes from the site's domain, so nothing public decides
- * what is sent or to whom:
+ * An email that went out cannot be recalled and comes from the site's
+ * domain, so a send is exactly what the operator approved:
  *
  *   - `send_campaign` is approval-gated, and its arguments ARE the
  *     approval: the subject, the body and the recipient bound the operator
  *     saw on the card. The operation snapshots exactly that, plus the
- *     recipient list as of the approval, into one `send_runs` row in the
- *     plugin's private storage (cms_admin). That single insert is the only
- *     write, so an approval either fully exists or does not.
+ *     confirmed live subscribers as of the approval, into one `send_runs`
+ *     row. That single insert is the only write, so an approval either
+ *     fully exists or does not.
  *   - The worker sends only from `send_runs`: one row per approval, sent
  *     once, in order, to the snapshot's addresses, deduplicated. It claims
- *     each batch by advancing the run's cursor (`send_progress`, one small
- *     row per run, keyed by the run's id) with a compare-and-swap BEFORE
- *     mailing it, so two workers (or a crash and a retry) never mail an
- *     address twice; a crash mid-batch leaves those addresses unsent, never
- *     duplicated. The cursor lives apart from the run because every
- *     private-storage write snapshots the whole row: advancing it on the
- *     run would copy the body and the recipient list on every tick.
+ *     each batch by advancing the run's `cursor` with a compare-and-swap
+ *     BEFORE mailing it, so two workers (or a crash and a retry) never
+ *     mail an address twice; a crash mid-batch leaves those addresses
+ *     unsent, never duplicated. The tables have no draft, so the cursor
+ *     write is one audited change, without a snapshot of the run.
  *   - Two approvals of one campaign (a double click, two chats) produce two
  *     runs; only the oldest sends, the other is marked `superseded`.
- *   - The public side can only suppress: a recipient whose subscriber row
- *     is gone or unsubscribed is skipped. `sends` rows are an outcome log
- *     the worker writes; a `pending` row there is not a queue entry and is
- *     marked failed (forged, or left over from before #635).
- *   - Every mail carries the recipient's unsubscribe link (#1432), absolute
- *     on the live site's host, in the footer and in the `List-Unsubscribe`
- *     headers, signed by the host for that recipient. The links are made
- *     before a batch is claimed: a site without a base URL fails the tick
- *     with nothing claimed, instead of using up the run on mails that
- *     cannot go out. The token names the `subscriberId` of the approval's
- *     snapshot, which a rewritten public row cannot change.
+ *   - Before each batch the worker collects the subscribers still outside
+ *     (`collectNow`): a visitor who unsubscribed a minute ago is skipped,
+ *     and so is one whose row is gone.
+ *   - Each mail is the declared `campaign` mail (mails.ts): the framework
+ *     renders the approved subject and body in the site's frame, adds the
+ *     recipient's signed unsubscribe link in the footer and the one-click
+ *     headers (#1432), makes root-relative links absolute, and keeps the
+ *     plugin's daily cap. `sends` records each outcome.
  */
 
 import {
+  checkMailHtml,
+  describeMailHtmlFindings,
+  type PluginAdminQuery,
   type PluginContextTier1,
   type PluginEmail,
-  type PluginQuery,
   z,
 } from "@caelo-cms/plugin-sdk";
 
 /** Most emails one worker tick sends, across all runs. */
 export const SENDS_PER_TICK = 10;
 
-/** Most stray `pending` rows of the public `sends` log one tick marks failed. */
-const STRAY_SENDS_PER_TICK = 100;
-
 /** A recipient the worker may mail: one plain address, no header tricks. */
 const RECIPIENT = z.string().max(254).email();
 
-/** One address of an approved run, as snapshotted at approval. */
-const runRecipient = z
-  .object({
-    subscriberId: z.string().uuid(),
-    email: RECIPIENT,
-    unsubToken: z.string().min(1).max(200),
-  })
-  .strict();
+/**
+ * One address of an approved run, as snapshotted at approval. Not strict:
+ * a run approved before manifest format 2 also carries the subscriber's
+ * old unsubscribe token, which the signed link replaced.
+ */
+const runRecipient = z.object({ subscriberId: z.string().uuid(), email: RECIPIENT });
 
 type RunRecipient = z.infer<typeof runRecipient>;
 
@@ -73,68 +63,47 @@ const sendRun = z.object({
   body_html: z.string().min(1),
   recipients: z.array(runRecipient),
   status: z.enum(["approved", "done", "superseded"]),
+  cursor: z.number().int().min(0).nullable(),
 });
 
 type SendRun = z.infer<typeof sendRun>;
 
-/** The `send_runs` table of the plugin's private storage. */
-export const SEND_RUNS_TABLE = {
-  campaign_id: "string",
-  subject: "string",
-  body_html: "text",
-  recipients: "jsonb",
-  recipient_count: "int",
-  status: "enum:approved,done,superseded",
-  approved_by: "string",
-  created_at: "timestamp",
-} as const;
-
-/**
- * The `send_progress` table: how many of a run's recipients are claimed.
- * Its `id` is the run's id, so a run has at most one progress row even
- * when two workers create it at once.
- */
-export const SEND_PROGRESS_TABLE = {
-  id: "uuid",
-  cursor: "int",
-  created_at: "timestamp",
-} as const;
-
-/** The plugin's private storage, or a loud error before anything is read or written. */
-export function adminQueryOf(ctx: PluginContextTier1): PluginQuery {
+/** The plugin's tables; the host attaches them to every admin-side call. */
+export function tablesOf(ctx: PluginContextTier1, op: string): PluginAdminQuery {
   const q = ctx.adminQuery;
   if (!q) {
     throw new Error(
-      "newsletter: ctx.adminQuery missing — the cms_admin_schema capability was not granted, so no send can be approved or delivered",
+      `${op}: the newsletter's tables are not attached to this call, so no send can be approved or delivered`,
     );
   }
   return q;
 }
 
+/** A subscriber row as the admin holds it after the collect. */
+export interface SubscriberRow {
+  readonly id: string;
+  readonly email: string | null;
+  readonly confirmed_at: string | null;
+  readonly unsubscribed_at: string | null;
+  readonly environment: "live" | "staging";
+}
+
 /**
- * The subscribers a send reaches: confirmed, not unsubscribed, with a
- * mailable address; one entry per address (case-insensitive), so a
- * duplicated subscriber row cannot double a recipient.
+ * The subscribers a send reaches: on the live site, confirmed, not
+ * unsubscribed, with a mailable address; one entry per address
+ * (case-insensitive). What visitors sent the staging site is test data
+ * and never gets a campaign.
  */
-export function eligibleRecipients(
-  subscribers: ReadonlyArray<{
-    id: string;
-    email: string;
-    unsub_token: string;
-    confirmed_at: string | null;
-    unsubscribed_at: string | null;
-  }>,
-): { recipients: RunRecipient[]; invalid: number } {
+export function eligibleRecipients(subscribers: ReadonlyArray<SubscriberRow>): {
+  recipients: RunRecipient[];
+  invalid: number;
+} {
   const seen = new Set<string>();
   const recipients: RunRecipient[] = [];
   let invalid = 0;
   for (const s of subscribers) {
-    if (!s.confirmed_at || s.unsubscribed_at) continue;
-    const parsed = runRecipient.safeParse({
-      subscriberId: s.id,
-      email: s.email,
-      unsubToken: s.unsub_token,
-    });
+    if (s.environment !== "live" || !s.confirmed_at || s.unsubscribed_at) continue;
+    const parsed = runRecipient.safeParse({ subscriberId: s.id, email: s.email });
     if (!parsed.success) {
       invalid += 1;
       continue;
@@ -147,43 +116,33 @@ export function eligibleRecipients(
   return { recipients, invalid };
 }
 
-/** The footer of a mail; the link is the host's, so it needs no escaping. */
-function unsubscribeFooter(url: string): string {
-  return `<hr/><p style="font-size:12px"><a href="${url}">Unsubscribe</a></p>`;
+/**
+ * Every live subscriber, after collecting the rows still outside: a
+ * recipient count or snapshot must see the unsubscribe of a minute ago.
+ */
+export async function liveSubscribers(q: PluginAdminQuery): Promise<SubscriberRow[]> {
+  await q.collectNow("subscribers");
+  return q.readAll<"subscribers", SubscriberRow>("subscribers", { environment: "live" });
 }
 
 /**
- * `html` with root-relative `href` and `src` values on `origin`: a mail
- * has no host of its own, so `/pricing` would open nothing. Only adds the
- * host the links already mean; `//host/x` is a full address and stays.
+ * Refuses a campaign body the `campaign` mail would refuse for every
+ * recipient (the mail HTML rules: inline styles only, no script, no form,
+ * https images). Checked when a draft is saved and when a send is
+ * approved, so a broken body never reaches the approval card.
  */
-function withAbsoluteLinks(html: string, origin: string): string {
-  return html.replace(
-    /(\s(?:href|src)\s*=\s*["']?)\/(?!\/)/gi,
-    (_match, attribute: string) => `${attribute}${origin}/`,
-  );
-}
-
-/** Mark stray `pending` rows of the public `sends` log failed: never a queue. */
-async function quarantineStraySends(ctx: PluginContextTier1): Promise<number> {
-  const stray = await ctx.query.list<"sends", { id: string }>("sends", {
-    status: "pending",
-    orderBy: "created_at",
-    orderDir: "asc",
-    limit: STRAY_SENDS_PER_TICK,
-  });
-  for (const row of stray) {
-    await ctx.query.update("sends", row.id, {
-      status: "failed",
-      error: "not part of an approved send run — never sent",
-    });
+export function assertMailableBody(op: string, html: string): void {
+  const findings = checkMailHtml(html);
+  if (findings.length > 0) {
+    throw new Error(
+      `${op}: the campaign body breaks the mail HTML rules (${describeMailHtmlFindings(findings)}) — nothing was saved or queued. Fix the HTML and call again.`,
+    );
   }
-  return stray.length;
 }
 
 /** Whether `run` is the oldest run of its campaign — the one that sends. */
-async function isFirstRunOfCampaign(admin: PluginQuery, run: SendRun): Promise<boolean> {
-  const runs = await admin.list<"send_runs", { id: string }>("send_runs", {
+async function isFirstRunOfCampaign(q: PluginAdminQuery, run: SendRun): Promise<boolean> {
+  const runs = await q.list<"send_runs", { id: string }>("send_runs", {
     campaign_id: run.campaign_id,
     orderBy: "created_at",
     orderDir: "asc",
@@ -192,52 +151,43 @@ async function isFirstRunOfCampaign(admin: PluginQuery, run: SendRun): Promise<b
   return runs[0]?.id === run.id;
 }
 
-/** The run's progress row, created on first use (a lost race re-reads it). */
-async function progressOf(admin: PluginQuery, runId: string): Promise<number> {
-  const read = async () =>
-    (
-      await admin.list<"send_progress", { cursor: number }>("send_progress", {
-        id: runId,
-        limit: 1,
-      })
-    )[0];
-  const existing = await read();
-  if (existing) return existing.cursor;
-  try {
-    await admin.insert("send_progress", { id: runId, cursor: 0 });
-  } catch (e) {
-    const raced = await read();
-    if (raced) return raced.cursor;
-    throw e;
-  }
-  return 0;
+/**
+ * The run's cursor. A run approved before manifest format 2 has none: its
+ * progress is the `send_progress` row under the run's own id (format 1
+ * chose that id), taken over once by a compare-and-swap from null, so a
+ * worker never restarts it at zero and mails a recipient twice.
+ */
+async function cursorOf(q: PluginAdminQuery, run: SendRun): Promise<number> {
+  if (run.cursor !== null) return run.cursor;
+  const legacy = (
+    await q.list<"send_progress", { cursor: number }>("send_progress", { id: run.id, limit: 1 })
+  )[0];
+  const cursor = legacy?.cursor ?? 0;
+  if (await q.compareAndSwap("send_runs", run.id, { cursor: null }, { cursor })) return cursor;
+  // Another worker took it over first: its value counts.
+  const taken = (
+    await q.list<"send_runs", { cursor: number | null }>("send_runs", { id: run.id, limit: 1 })
+  )[0];
+  if (taken?.cursor == null) throw new Error(`newsletter: send run ${run.id} lost its cursor`);
+  return taken.cursor;
 }
 
-/** Mark a fully claimed run done and its public campaign sent. */
-async function finishRun(ctx: PluginContextTier1, admin: PluginQuery, run: SendRun): Promise<void> {
-  await admin.compareAndSwap("send_runs", run.id, { status: "approved" }, { status: "done" });
-  await ctx.query.update("campaigns", run.campaign_id, {
+/** Mark a fully claimed run done and its campaign sent. */
+async function finishRun(q: PluginAdminQuery, run: SendRun): Promise<void> {
+  await q.compareAndSwap("send_runs", run.id, { status: "approved" }, { status: "done" });
+  await q.update("campaigns", run.campaign_id, {
     status: "sent",
     sent_at: new Date().toISOString(),
   });
 }
 
-/** Whether the public side still lists the recipient as subscribed. */
-async function stillSubscribed(ctx: PluginContextTier1, r: RunRecipient): Promise<boolean> {
-  const rows = await ctx.query.list<"subscribers", { unsubscribed_at: string | null }>(
-    "subscribers",
-    { id: r.subscriberId, limit: 1 },
-  );
-  return rows[0] !== undefined && !rows[0].unsubscribed_at;
-}
-
 async function logSend(
-  ctx: PluginContextTier1,
+  q: PluginAdminQuery,
   run: SendRun,
   r: RunRecipient,
   outcome: { status: "sent" } | { status: "failed"; error: string },
 ): Promise<void> {
-  await ctx.query.insert("sends", {
+  await q.insert("sends", {
     run_id: run.id,
     campaign_id: run.campaign_id,
     subscriber_id: r.subscriberId,
@@ -250,43 +200,54 @@ async function logSend(
 
 /** Mail one claimed recipient; true when it went out. */
 async function deliver(
-  ctx: PluginContextTier1,
+  q: PluginAdminQuery,
   email: PluginEmail,
   run: SendRun,
   r: RunRecipient,
-  unsubscribeUrl: string,
+  subscribed: ReadonlySet<string>,
 ): Promise<boolean> {
-  if (!(await stillSubscribed(ctx, r))) {
-    await logSend(ctx, run, r, { status: "failed", error: "unsubscribed before the send" });
+  if (!subscribed.has(r.subscriberId)) {
+    await logSend(q, run, r, { status: "failed", error: "unsubscribed before the send" });
     return false;
   }
-  try {
-    await email.send({
-      to: r.email,
-      subject: run.subject,
-      html: `${withAbsoluteLinks(run.body_html, new URL(unsubscribeUrl).origin)}${unsubscribeFooter(unsubscribeUrl)}`,
-      unsubscribeUrl,
-    });
-  } catch (e) {
-    await logSend(ctx, run, r, { status: "failed", error: (e as Error).message });
+  const result = await email.send({
+    mail: "campaign",
+    to: r.email,
+    values: { subject: run.subject, body: run.body_html },
+    unsubscribeRecipientId: r.subscriberId,
+  });
+  if (result.sent === 0) {
+    const why =
+      [...(result.notes ?? [])].join("; ") || Object.keys(result.skipped).join(", ") || "not sent";
+    await logSend(q, run, r, { status: "failed", error: why });
     return false;
   }
-  await logSend(ctx, run, r, { status: "sent" });
+  await logSend(q, run, r, { status: "sent" });
   return true;
 }
 
-/**
- * Worker tick: send up to {@link SENDS_PER_TICK} emails from approved runs,
- * oldest first, and mark stray public queue rows failed.
- */
+/** Which of a batch's recipients are still subscribed, after collecting the rows outside. */
+async function stillSubscribed(
+  q: PluginAdminQuery,
+  batch: readonly RunRecipient[],
+): Promise<Set<string>> {
+  await q.collectNow("subscribers");
+  const rows = await q.readByKeys<"subscribers", SubscriberRow>(
+    "subscribers",
+    "id",
+    batch.map((r) => r.subscriberId),
+  );
+  return new Set(rows.filter((s) => !s.unsubscribed_at).map((s) => s.id));
+}
+
+/** Worker tick: send up to {@link SENDS_PER_TICK} emails from approved runs, oldest first. */
 export async function drainSends(
   ctx: PluginContextTier1,
-): Promise<{ sent: number; attempted: number; superseded: number; quarantined: number }> {
-  const admin = adminQueryOf(ctx);
+): Promise<{ sent: number; attempted: number; superseded: number }> {
+  const q = tablesOf(ctx, "_drain_sends");
   const email = ctx.email;
   if (!email) throw new Error("newsletter: the email capability is not attached");
-  const quarantined = await quarantineStraySends(ctx);
-  const rows = await admin.list("send_runs", {
+  const rows = await q.list("send_runs", {
     status: "approved",
     orderBy: "created_at",
     orderDir: "asc",
@@ -298,11 +259,11 @@ export async function drainSends(
   let superseded = 0;
   for (const row of rows) {
     if (budget === 0) break;
-    // Our own private storage, but parsed all the same: a malformed run
-    // must stop loudly rather than mail something half-understood.
+    // Our own table, but parsed all the same: a malformed run must stop
+    // loudly rather than mail something half-understood.
     const run = sendRun.parse(row);
-    if (!(await isFirstRunOfCampaign(admin, run))) {
-      const swapped = await admin.compareAndSwap(
+    if (!(await isFirstRunOfCampaign(q, run))) {
+      const swapped = await q.compareAndSwap(
         "send_runs",
         run.id,
         { status: "approved" },
@@ -311,35 +272,24 @@ export async function drainSends(
       if (swapped) superseded += 1;
       continue;
     }
-    const cursor = await progressOf(admin, run.id);
+    const cursor = await cursorOf(q, run);
     const batch = run.recipients.slice(cursor, cursor + budget);
     const next = cursor + batch.length;
     if (batch.length > 0) {
-      // The public status is display only, but written before the claim:
-      // if it fails, the tick fails loudly with nothing claimed or lost.
-      if (cursor === 0) {
-        await ctx.query.update("campaigns", run.campaign_id, { status: "sending" });
-      }
-      // Before the claim: without its links a batch must stay unclaimed.
-      const links = await Promise.all(
-        batch.map((r) => email.unsubscribeLink({ recipientId: r.subscriberId })),
-      );
+      if (cursor === 0) await q.update("campaigns", run.campaign_id, { status: "sending" });
+      // Before the claim: a failed collect leaves the batch unclaimed.
+      const subscribed = await stillSubscribed(q, batch);
       // Claim before mailing: whoever advances the cursor owns the batch.
-      const claimed = await admin.compareAndSwap(
-        "send_progress",
-        run.id,
-        { cursor },
-        { cursor: next },
-      );
+      const claimed = await q.compareAndSwap("send_runs", run.id, { cursor }, { cursor: next });
       if (!claimed) continue;
-      for (const [i, r] of batch.entries()) {
+      for (const r of batch) {
         budget -= 1;
         attempted += 1;
-        if (await deliver(ctx, email, run, r, links[i] as string)) sent += 1;
+        if (await deliver(q, email, run, r, subscribed)) sent += 1;
       }
     }
     // Also reached by a tick after a crash between the last claim and here.
-    if (next >= run.recipients.length) await finishRun(ctx, admin, run);
+    if (next >= run.recipients.length) await finishRun(q, run);
   }
-  return { sent, attempted, superseded, quarantined };
+  return { sent, attempted, superseded };
 }

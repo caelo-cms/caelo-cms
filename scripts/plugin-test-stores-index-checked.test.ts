@@ -36,10 +36,6 @@ const PLUGINS = resolve(REPO_ROOT, "packages/plugins");
 const ALLOWED: Record<string, string> = {
   "packages/plugins/consent-manager/src/render-hooks.test.ts: { list: async () => [] }":
     "the visitor's consent purposes (ctx.consentPurposes), not a store",
-  "packages/plugins/newsletter/src/send-runs.test.ts: {":
-    "FakeStore.handle(): every handle it gives out is wrapped where the harness hands it to the plugin (query, adminQuery)",
-  "packages/plugins/newsletter/src/send-runs.test.ts: {\n      ...admin,":
-    "overrides list() of a handle wrapped in indexCheckedQuery and delegates to it",
 };
 
 function testFiles(dir: string, out: string[] = []): string[] {
