@@ -16,6 +16,8 @@ const SHIPPED = "11111111-1111-4111-8111-111111111111";
 const AUTHORED = "22222222-2222-4222-8222-222222222222";
 const BEFORE_UPDATE = "a".repeat(64);
 const AFTER_UPDATE = "b".repeat(64);
+/** #1894 — a release the Owner approved on Settings → Updates before installing it. */
+const PREAPPROVED = "d".repeat(64);
 
 const frozen: ReleaseState = {
   version: 1,
@@ -53,7 +55,14 @@ function now(overrides: Partial<CurrentNarrowing> = {}): CurrentNarrowing {
     activePluginIds: new Set([SHIPPED, AUTHORED]),
     liveGrantIds: new Set(["7"]),
     releaseSignedApprovals: new Map([
-      [SHIPPED, { capabilities: ["ai_provider"], manifestDigest: AFTER_UPDATE }],
+      [
+        SHIPPED,
+        {
+          capabilities: ["ai_provider"],
+          manifestDigest: AFTER_UPDATE,
+          preapprovedDigests: [PREAPPROVED],
+        },
+      ],
     ]),
     pluginActorIds: new Map([
       [SHIPPED, "33333333-3333-4333-8333-333333333333"],
@@ -70,6 +79,8 @@ describe("narrowRelease", () => {
       id: SHIPPED,
       approved_capabilities: ["ai_provider"],
       approved_manifest_digest: AFTER_UPDATE,
+      // #1894 — and what else the Owner approved of it.
+      preapproved_manifest_digests: [PREAPPROVED],
     });
     // Everything else of the release stays as it was frozen.
     expect(published.plugins[1]).toEqual(frozen.plugins[1] as Record<string, unknown>);
@@ -81,7 +92,9 @@ describe("narrowRelease", () => {
     const published = narrowRelease(
       frozen,
       now({
-        releaseSignedApprovals: new Map([[SHIPPED, { capabilities: null, manifestDigest: null }]]),
+        releaseSignedApprovals: new Map([
+          [SHIPPED, { capabilities: null, manifestDigest: null, preapprovedDigests: [] }],
+        ]),
       }),
     );
     expect(published.plugins[0]).toMatchObject({
@@ -92,6 +105,7 @@ describe("narrowRelease", () => {
     expect(missing.plugins[0]).toMatchObject({
       approved_capabilities: null,
       approved_manifest_digest: null,
+      preapproved_manifest_digests: [],
     });
   });
 

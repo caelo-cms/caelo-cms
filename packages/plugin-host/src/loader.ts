@@ -88,6 +88,7 @@ import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
 import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
 import { provisionPluginPublicSchemas } from "./public-schemas.js";
+import { applyReleasePreapproval } from "./release-preapproval.js";
 import {
   configureRuntimeHeartbeat,
   inPhase,
@@ -1211,12 +1212,25 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
           )[0];
           const row = current?.unchanged === true ? current : await upsertPluginRow();
           if (!row) throw new Error("plugins upsert returned no id");
-          const {
-            id,
-            status: persistedStatus,
-            approved_capabilities: approvedCapabilities,
-            approved_manifest_digest: approvedDigest,
-          } = row;
+          const { id, status: persistedStatus } = row;
+          let approvedCapabilities = row.approved_capabilities;
+          let approvedDigest = row.approved_manifest_digest;
+          // #1894 — the Owner may have approved this exact manifest on
+          // Settings → Updates before the update installed it: it becomes
+          // the plugin's approval now.
+          if (def.tier === 1 && approvedDigest !== manifestDigest) {
+            const applied = await applyReleasePreapproval(tx, {
+              slug: def.slug,
+              manifestDigest,
+              manifestJson,
+              requestedCapabilities: requestedCaps,
+              systemActorId: opts.systemActorId,
+            });
+            if (applied) {
+              approvedCapabilities = applied.approvedCapabilities;
+              approvedDigest = applied.approvedDigest;
+            }
+          }
 
           const actorId = await ensurePluginActor(tx, id, def.slug);
           return {
