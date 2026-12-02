@@ -73,10 +73,12 @@ const CLIPPED_AT_1280: ClippedTextMeasurement = {
     {
       selector: ".feature-card__code code",
       moduleId: "23d8a45e-c17f-4861-9b48-f8f41091490b",
+      component: null,
       px: 19,
       count: 2,
       text: "$ caelo branch create pricing-refresh",
       severity: "error",
+      axis: "x",
       overflow: "auto",
     },
   ],
@@ -224,7 +226,7 @@ describe("server-side backend selection", () => {
       "Cut off at 1280px (a Stage blocks this as layout/clipped-text",
     );
     expect(result.content).toContain(
-      '- clipped text: `.feature-card__code code` in module 23d8a45e-c17f-4861-9b48-f8f41091490b, 19px at 1280 (2 boxes): "$ caelo branch create pricing-refresh"',
+      '- clipped text: `.feature-card__code code` in module 23d8a45e-c17f-4861-9b48-f8f41091490b, 19px at 1280 (2 boxes): <site-data>"$ caelo branch create pricing-refresh"</site-data>',
     );
   });
 

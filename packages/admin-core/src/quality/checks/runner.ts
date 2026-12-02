@@ -176,8 +176,11 @@ export interface MeasuredPage {
  * audit fails loudly, never "no findings"), and the check runs on the rest.
  *
  * @returns the part of {@link ChecksOutcome} the rendered checks add: each
- *   ran entry names the pages it measured (`pageIds`), so the acceptance
- *   ratchet never tightens a rule on a page it did not look at.
+ *   ran entry names the pages whose measurement may move an acceptance
+ *   (`pageIds`): measured, and settled at every width
+ *   (layout-measure.ts). The ratchet never tightens a rule on a page the
+ *   check did not look at, nor on a measurement that may depend on how far
+ *   an animation got.
  */
 export async function runRenderedChecks(
   checks: readonly RenderedEntry[],
@@ -190,6 +193,9 @@ export async function runRenderedChecks(
     else unmeasured.push(p);
   }
   const pageIds = new Set(measured.map((p) => p.pageId));
+  const settledPageIds = measured
+    .filter((p) => p.layout.widths.every((w) => w.settled))
+    .map((p) => p.pageId);
   const ran: ChecksOutcome["ran"] = [];
   const findings: Finding[] = [];
   const errors: ChecksOutcome["errors"] = [];
@@ -199,7 +205,7 @@ export async function runRenderedChecks(
       title: entry.title,
       scope: "rendered",
       source: entry.source,
-      pageIds: [...pageIds],
+      pageIds: settledPageIds,
     });
     for (const p of unmeasured) {
       errors.push({

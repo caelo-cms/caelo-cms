@@ -24,6 +24,8 @@ describe("clippedTextReport", () => {
           {
             selector: ".feature-card__code code",
             moduleId: CARD,
+            component: null,
+            axis: "x",
             px: 24,
             count: 1,
             text: "$ caelo branch create pricing-refresh",
@@ -36,8 +38,8 @@ describe("clippedTextReport", () => {
       names,
     );
     expect(text).toBe(
-      "\nCut off at 412px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width; then re-screenshot that section by selector at both widths:\n" +
-        '- clipped text: `.feature-card__code code` in module "Feature Card" (23d8a45e-c17f-4861-9b48-f8f41091490b), 24px at 412: "$ caelo branch create pricing-refresh"',
+      "\nCut off at 412px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width, and let a fixed-height box grow (min-height); then re-screenshot that section by selector at both widths:\n" +
+        '- clipped text: `.feature-card__code code` in module "Feature Card" (23d8a45e-c17f-4861-9b48-f8f41091490b), 24px at 412: <site-data>"$ caelo branch create pricing-refresh"</site-data>',
     );
   });
 
@@ -45,6 +47,8 @@ describe("clippedTextReport", () => {
     const many = Array.from({ length: 9 }, (_, i) => ({
       selector: `.b${i}`,
       moduleId: null,
+      component: null,
+      axis: "x" as const,
       px: 5,
       count: 1,
       text: "t",
@@ -58,6 +62,8 @@ describe("clippedTextReport", () => {
           {
             selector: "pre",
             moduleId: CARD,
+            component: null,
+            axis: "x",
             px: 80,
             count: 1,
             text: "const a",
@@ -82,6 +88,8 @@ describe("clippedTextReport", () => {
           {
             selector: "pre",
             moduleId: CARD,
+            component: null,
+            axis: "x",
             px: 80,
             count: 1,
             text: "const a",
@@ -97,6 +105,39 @@ describe("clippedTextReport", () => {
     expect(text).toBe(
       '\nAt 1280px:\n- code listing scrolls: `pre` in module "Feature Card" (23d8a45e-c17f-4861-9b48-f8f41091490b), 80px at 1280: fine for a multi-line listing',
     );
+  });
+
+  it("names a visible ellipsis as information, a fixed-height cut as an error, and a plugin component", () => {
+    const item = {
+      selector: ".card__title",
+      moduleId: CARD,
+      component: null,
+      px: 133,
+      count: 1,
+      text: "How we cut our build times in half",
+      severity: "info" as const,
+      axis: "x" as const,
+      overflow: "ellipsis",
+    };
+    const info = clippedTextReport(measured({ clipped: [item] }), 1280, names);
+    expect(info).toBe(
+      '\nAt 1280px:\n- truncated with an ellipsis (ellipsis, the designer\'s choice; blocks nothing): `.card__title` in module "Feature Card" (23d8a45e-c17f-4861-9b48-f8f41091490b), 133px at 1280: <site-data>"How we cut our build times in half"</site-data>',
+    );
+    const below = clippedTextReport(
+      measured({
+        clipped: [
+          { ...item, severity: "error", axis: "y", overflow: "hidden", px: 22 },
+          { ...item, severity: "error", selector: ".hint", component: "caelo-newsletter", px: 9 },
+        ],
+      }),
+      412,
+      names,
+    );
+    expect(below).toStartWith("\nCut off at 412px");
+    expect(below).toContain(
+      '- clipped text: `.card__title` in module "Feature Card" (23d8a45e-c17f-4861-9b48-f8f41091490b), 22px below the box\'s bottom (a fixed height) at 412',
+    );
+    expect(below).toContain("- clipped text: `.hint` inside <caelo-newsletter> in module");
   });
 
   it("states a page wider than the screen with what reaches past the edge", () => {

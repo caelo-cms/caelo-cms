@@ -810,6 +810,7 @@ describe("worker drain", () => {
                           pageOverflow: null,
                           truncated: false,
                         },
+                        settled: true,
                       },
                     ],
                   },
@@ -1574,5 +1575,91 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
     // The next tick tries again (and leaves no released work for the tests after).
     await runReportingJobBackstop(ADMIN(), refused);
     expect(refused.orders.filter((o) => o.subjectId === second).map((o) => o.attempt)).toEqual([1]);
+  });
+});
+
+describe("an open layout problem stays in the next Stage's sample (#1906)", () => {
+  it("measures the page with the problem first, before newly touched pages fill the cap", async () => {
+    // The layout check measures only the pages Lighthouse loads, and the
+    // gate reads the newest audit: a page that drops out of the sample
+    // drops its problem from the gate unfixed.
+    const extras: string[] = [];
+    for (const n of [1, 2, 3, 4, 5]) {
+      extras.push(
+        (
+          await op<{ pageId: string }>(SYS, "pages.create", {
+            slug: `${PFX}extra-${n}`,
+            title: `Extra ${n}`,
+            templateId,
+            status: "published",
+          })
+        ).pageId,
+      );
+    }
+    const moduleCode = (touchedPageIds: string[]) => ({
+      classification: {
+        auditNeeded: true,
+        reasons: [{ rule: "module_code", entityId: moduleId, label: "Card" }],
+        skipped: [],
+      },
+      touchedPageIds,
+    });
+    const chat = (await newChat("layout-sample")).chatSessionId;
+    const first = await deployRun("staging", 2000);
+    const queued = await op<{ targetPageIds: string[] }>(SYS, "quality_audits.enqueue", {
+      deployRunId: first,
+      chatSessionId: chat,
+      branch: moduleCode([aboutId]),
+    });
+    // Earlier tests left pages and audits behind; the Stage samples the page.
+    expect(queued.targetPageIds).toContain(aboutId);
+    const run = await claim();
+    expect(run?.deployRunId).toBe(first);
+    const recorded = await op<{ status: string }>(SYS, "quality_audits.record_result", {
+      auditRunId: run?.auditRunId,
+      baseUrl: "http://staging.test",
+      outcome: {
+        kind: "completed",
+        pages: queued.targetPageIds.map((id) => pageResult(id, {})),
+        pageErrors: [],
+        checks: {
+          ran: [
+            {
+              id: "layout",
+              title: "Layout",
+              scope: "rendered",
+              source: { kind: "core" },
+              pageIds: queued.targetPageIds,
+            },
+          ],
+          pages: [],
+          findings: [
+            {
+              ruleId: "layout/clipped-text",
+              severity: "error",
+              pageId: aboutId,
+              message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
+            },
+          ],
+          errors: [],
+        },
+      },
+    });
+    expect(recorded.status).toBe("problems");
+
+    // The next Stage changes a module on five other pages.
+    const next = await op<{
+      classification: Classified["classification"];
+      targetPageIds: string[];
+    }>(SYS, "quality_audits.enqueue", {
+      deployRunId: await deployRun("staging", 2001),
+      chatSessionId: chat,
+      branch: moduleCode(extras),
+    });
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    // First, though five touched pages alone would fill the cap.
+    expect(next.targetPageIds[0]).toBe(aboutId);
+    expect(next.targetPageIds).toHaveLength(5);
+    expect(next.targetPageIds).toContain(extras[0]);
   });
 });

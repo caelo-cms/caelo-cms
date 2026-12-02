@@ -71,8 +71,8 @@ export function formatChecksSummary(
       : `page checks (every page, every Stage): ${everyPage.map((r) => r.id).join(", ")} — ${checks.pagesChecked} page(s) read; ${c.error} error(s), ${c.warning} warning(s), ${c.info} hint(s)`,
     ...(rendered.length > 0
       ? [
-          `rendered checks (the pages Lighthouse loaded, at 412 and 1280px): ${rendered
-            .map((r) => `${r.id} on ${r.pageIds?.length ?? 0} page(s)`)
+          `rendered checks (on the pages Lighthouse audited, at 412 and 1280px): ${rendered
+            .map((r) => r.id)
             .join(", ")}`,
         ]
       : []),

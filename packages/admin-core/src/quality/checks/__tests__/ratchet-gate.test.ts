@@ -175,7 +175,7 @@ describe("the gate with page-check problems", () => {
     expect(summary[1]).toBe("- CHECK FAILED: staging answered 404 for /x");
   });
 
-  it("names a rendered check apart, with the pages it measured, never as every page", () => {
+  it("names a rendered check apart, never as a check of every page", () => {
     const summary = formatChecksSummary({
       ran: [
         { id: "img", title: "Images", scope: "page", source: { kind: "core" } },
@@ -195,7 +195,7 @@ describe("the gate with page-check problems", () => {
     });
     expect(summary[0]).toContain("page checks (every page, every Stage): img — 4 page(s) read");
     expect(summary[1]).toBe(
-      "rendered checks (the pages Lighthouse loaded, at 412 and 1280px): layout on 1 page(s)",
+      "rendered checks (on the pages Lighthouse audited, at 412 and 1280px): layout",
     );
   });
 

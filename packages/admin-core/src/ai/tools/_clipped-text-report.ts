@@ -4,13 +4,20 @@
  * The clipped-text part of a `screenshot_page` result: one line per box
  * that cuts a text line, at the captured width, so the AI sees what the
  * Stage's `layout` check would block (quality/checks/layout.ts) before it
- * stages. A one-line pill cut by 19px is easy to miss in a picture,
+ * stages. A one-line pill cut by a few pixels is easy to miss in a picture,
  * especially in a viewport capture that does not show the section
- * (real-AI suite, 2026-12-02); a sentence naming it is not.
+ * (real-AI suite, 2026-12-02); a sentence naming it is not. A truncation
+ * the visitor sees (an ellipsis) is named as information: it blocks
+ * nothing. Quoted page text is marked as untrusted site data.
  */
 
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
-import type { ClippedTextMeasurement, ExecutionContext } from "@caelo-cms/shared";
+import {
+  type ClippedTextItem,
+  type ClippedTextMeasurement,
+  type ExecutionContext,
+  siteData,
+} from "@caelo-cms/shared";
 
 /** A capture's measurement, or why there is none. */
 export type ClippedTextResult =
@@ -24,6 +31,29 @@ function moduleName(id: string | null, names: ReadonlyMap<string, string>): stri
   if (id === null) return "layout/template markup";
   const name = names.get(id);
   return name ? `module "${name}" (${id})` : `module ${id}`;
+}
+
+function boxName(item: ClippedTextItem, names: ReadonlyMap<string, string>): string {
+  const inside = item.component ? ` inside <${item.component}>` : "";
+  return `\`${item.selector}\`${inside} in ${moduleName(item.moduleId, names)}`;
+}
+
+function itemLine(
+  item: ClippedTextItem,
+  width: number,
+  names: ReadonlyMap<string, string>,
+): string {
+  const boxes = item.count > 1 ? ` (${item.count} boxes)` : "";
+  const where = boxName(item, names);
+  const text = siteData(`"${item.text}"`);
+  if (item.severity === "info") {
+    return `- truncated with an ellipsis (${item.overflow}, the designer's choice; blocks nothing): ${where}, ${item.px}px at ${width}${boxes}: ${text}`;
+  }
+  if (item.severity === "warning") {
+    return `- code listing scrolls: ${where}, ${item.px}px at ${width}${boxes}: fine for a multi-line listing`;
+  }
+  const edge = item.axis === "y" ? " below the box's bottom (a fixed height)" : "";
+  return `- clipped text: ${where}, ${item.px}px${edge} at ${width}${boxes}: ${text}`;
 }
 
 /**
@@ -58,21 +88,14 @@ export function clippedTextReport(
       `- page wider than the screen by ${pageOverflow.px}px at ${width}${what ? `: ${what} reach past the edge` : ""}`,
     );
   }
-  for (const item of clipped) {
-    const boxes = item.count > 1 ? ` (${item.count} boxes)` : "";
-    lines.push(
-      item.severity === "warning"
-        ? `- code listing scrolls: \`${item.selector}\` in ${moduleName(item.moduleId, names)}, ${item.px}px at ${width}${boxes}: fine for a multi-line listing`
-        : `- clipped text: \`${item.selector}\` in ${moduleName(item.moduleId, names)}, ${item.px}px at ${width}${boxes}: "${item.text}"`,
-    );
-  }
+  for (const item of clipped) lines.push(itemLine(item, width, names));
   const errors = clipped.some((c) => c.severity === "error") || pageOverflow !== null;
   if (lines.length === 0)
     return `\nText fits its boxes at ${width}px (nothing clipped, no sideways scroll).`;
   const shown = lines.slice(0, MAX_LINES);
   const more = lines.length > MAX_LINES ? `\n- and ${lines.length - MAX_LINES} more` : "";
   const head = errors
-    ? `\nCut off at ${width}px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width; then re-screenshot that section by selector at both widths:`
+    ? `\nCut off at ${width}px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width, and let a fixed-height box grow (min-height); then re-screenshot that section by selector at both widths:`
     : `\nAt ${width}px:`;
   return `${head}\n${shown.join("\n")}${more}`;
 }

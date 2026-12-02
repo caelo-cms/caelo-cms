@@ -138,7 +138,7 @@ describe("served preview capture (live Chromium)", () => {
     if (r.kind !== "capture") return;
     expect(r.clippedText?.viewportWidth).toBe(1280);
     expect(r.clippedText?.clipped.map((c) => [c.selector, c.count, c.severity])).toEqual([
-      [".feature-card__code code", 2, "error"],
+      [".feature-card__code code", 1, "error"],
     ]);
   });
 });

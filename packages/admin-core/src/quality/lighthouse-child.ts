@@ -22,6 +22,7 @@
  * check (layout-measure.ts).
  */
 
+import { cappedLayout } from "./layout-measure.js";
 import {
   combineRuns,
   LighthouseRunError,
@@ -56,8 +57,12 @@ async function main(): Promise<void> {
   const browser = job.browserOrigin;
   const loadUrl = (url: string) =>
     browser ? onOrigin(url, browser.servedAt, browser.baseUrl) : url;
-  const report = (event: ChildEvent) =>
-    emit(browser ? readdressed(event, browser.baseUrl, browser.servedAt) : event);
+  const report = (event: ChildEvent) => {
+    if (!browser) return emit(event);
+    const moved = readdressed(event, browser.baseUrl, browser.servedAt);
+    // A failed layout message names the URL and grows with the origin.
+    emit(moved.kind === "page" ? { ...moved, layout: cappedLayout(moved.layout) } : moved);
+  };
   const started = await startLighthouseSession(browser ? { trustSpki: browser.trustSpki } : {});
   if (!started.ok) {
     emit({ kind: "fatal", code: started.code, message: started.message });

@@ -75,6 +75,8 @@ describe("design-quality skill (issue #154)", () => {
     expect(skill?.body).toContain("TEXT FITS ITS BOX");
     expect(skill?.body).toContain("white-space: normal; overflow-wrap: anywhere");
     expect(skill?.body).toContain("Only a multi-line `<pre>` listing may scroll sideways.");
+    // A fixed height hides the second line once the text wraps.
+    expect(skill?.body).toContain("no fixed `height` the wrapped text outgrows");
     expect(skill?.body).toContain(
       "re-screenshot the changed section by `selector` at BOTH desktop and mobile",
     );

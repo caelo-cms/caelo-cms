@@ -26,7 +26,7 @@ SET body = replace(
   $old$RESPONSIVE — author module CSS mobile-first; grids collapse to one column; tap targets ≥ 44px; test copy length at 375px width mentally before shipping.$old$,
   $new$RESPONSIVE — author module CSS mobile-first; grids collapse to one column; tap targets ≥ 44px; test copy length at 375px width mentally before shipping.
 
-TEXT FITS ITS BOX — short snippets, badges, pills, buttons and one-line code samples wrap (`white-space: normal; overflow-wrap: anywhere`) or get room at every width; never `white-space: nowrap` with `overflow: hidden | auto` on them. Only a multi-line `<pre>` listing may scroll sideways. A Stage blocks text cut off in its box (layout/clipped-text), and `screenshot_page` names each clipped element. After a CSS fix, re-screenshot the changed section by `selector` at BOTH desktop and mobile, not the viewport.$new$
+TEXT FITS ITS BOX — short snippets, badges, pills, buttons and one-line code samples wrap (`white-space: normal; overflow-wrap: anywhere`) or get room at every width; never `white-space: nowrap` with `overflow: hidden | auto` on them, and no fixed `height` the wrapped text outgrows (`min-height` instead). Only a multi-line `<pre>` listing may scroll sideways. A Stage blocks text cut off in its box (layout/clipped-text), and `screenshot_page` names each clipped element. After a CSS fix, re-screenshot the changed section by `selector` at BOTH desktop and mobile, not the viewport.$new$
 )
 WHERE slug = 'design-quality'
   AND plugin_id IS NULL

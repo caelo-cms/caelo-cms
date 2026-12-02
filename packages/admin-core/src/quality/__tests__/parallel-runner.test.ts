@@ -2,8 +2,13 @@
 
 import { describe, expect, it } from "bun:test";
 import { pickOrders, readdress } from "../audit-task.js";
-import type { AuditTaskBatch, AuditTaskOrder, AuditTaskResult } from "../audit-task-protocol.js";
-import type { PageLayout } from "../layout-measure.js";
+import {
+  type AuditTaskBatch,
+  type AuditTaskOrder,
+  type AuditTaskResult,
+  auditTaskResultSchema,
+} from "../audit-task-protocol.js";
+import { LAYOUT_MESSAGE_MAX, layoutFailure, type PageLayout } from "../layout-measure.js";
 import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
 import {
@@ -37,6 +42,7 @@ const LAYOUT: PageLayout = {
     {
       width: 1280,
       measurement: { viewportWidth: 1280, clipped: [], pageOverflow: null, truncated: false },
+      settled: true,
     },
   ],
 };
@@ -516,5 +522,24 @@ describe("readdress", () => {
       ...result,
       message: "http://127.0.0.1:4000/about/ failed, see http://127.0.0.1:4000/_assets/a.css",
     });
+  });
+
+  it("keeps a failed layout message within the wire bound after it grew with a longer origin", () => {
+    const from = "https://127.0.0.1:5555";
+    const to = "https://caelo-staging-abcdefghij-ew.a.run.app";
+    // The longest message a task builds, naming its URL a dozen times.
+    const message = layoutFailure(`could not measure: ${`${from}/a `.repeat(400)}`).message;
+    expect(message.length).toBe(LAYOUT_MESSAGE_MAX);
+    const result: AuditTaskResult = {
+      kind: "run",
+      taskId: "p0-r0",
+      run: wire(true, 90),
+      layout: { kind: "failed", message },
+    };
+    const moved = readdress(result, from, to);
+    expect(auditTaskResultSchema.safeParse(moved).success).toBe(true);
+    expect(
+      moved.kind === "run" && moved.layout?.kind === "failed" && moved.layout.message,
+    ).toStartWith(`could not measure: ${to}/a `);
   });
 });

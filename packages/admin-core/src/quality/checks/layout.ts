@@ -6,22 +6,30 @@
  * check (check.ts `RenderedCheck`): the measurement is the audit browser's
  * (quality/layout-measure.ts, `measureClippedText` in @caelo-cms/shared),
  * taken at Lighthouse's mobile width and at 1280px after each page's
- * Lighthouse runs; this file only turns it into findings.
+ * Lighthouse runs, once the page settled; this file only turns it into
+ * findings.
  *
  * Rules:
  *   - `layout/clipped-text`  a text line runs past the edge of a box that
- *     hides or scrolls it (error); a multi-line `<pre>` listing the visitor
- *     can scroll is a warning
+ *     hides or scrolls it, or below a fixed-height box that hides it
+ *     (error); a multi-line `<pre>` listing the visitor can scroll is a
+ *     warning. A truncation the visitor sees (`text-overflow: ellipsis`,
+ *     `line-clamp`) is the designer's choice and no finding:
+ *     `screenshot_page` names it as information.
  *   - `layout/page-wider-than-screen`  the page scrolls sideways (error)
  *
- * One finding per page, module and selector (the three cards of a grid
- * are one finding), with the pixels cut at each width: the fix is one CSS
- * change in that module.
+ * One finding per page, module, selector and edge (the three cards of a
+ * grid are one finding), with the pixels cut at each width: the fix is one
+ * CSS change in that module. A page's findings are capped so the audit
+ * stays inside the runner's bound (runner.ts `MAX_FINDINGS_PER_CALL`); the
+ * last one counts the rest. The quoted page text is marked as untrusted
+ * site data (`<site-data>`): a page can carry text a visitor wrote.
  */
 
-import type { ClippedTextItem, PageOverflowItem } from "@caelo-cms/shared";
+import { type ClippedTextItem, type PageOverflowItem, siteData } from "@caelo-cms/shared";
 import type { RenderedCheck, RenderedPage } from "./check.js";
 import type { Finding } from "./findings.js";
+import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 
 export const LAYOUT_CHECK_ID = "layout";
 
@@ -52,11 +60,20 @@ function cap(text: string, max: number): string {
 
 const WRAP_HINT =
   "let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width (no fixed width, min-width: 0 on grid and flex children); only a multi-line <pre> listing may scroll";
+const HEIGHT_HINT =
+  "let the box grow with its text (min-height instead of a fixed height or max-height); if the cut is a deliberate excerpt, truncate with line-clamp, which shows an ellipsis";
 
 function overflowNote(item: ClippedTextItem): string {
   if (item.overflow === "page") return "<html> or <body> hide what runs past the screen's edge";
-  if (item.overflow === "ellipsis") return "text-overflow: ellipsis";
-  return `overflow-x: ${item.overflow}`;
+  return `overflow-${item.axis}: ${item.overflow}`;
+}
+
+/** Where the box sits: its selector, the plugin component holding it, its module. */
+function whereOf(item: ClippedTextItem, names: ReadonlyMap<string, string>): string {
+  const inComponent = item.component
+    ? ` inside the plugin component <${item.component}> (its own CSS; give the component room in the module's css instead)`
+    : "";
+  return `\`${item.selector}\`${inComponent} in ${moduleLabel(item.moduleId, names)}`;
 }
 
 interface ClipGroup {
@@ -69,7 +86,16 @@ function clippedFindings(page: RenderedPage, names: ReadonlyMap<string, string>)
   const groups = new Map<string, ClipGroup>();
   for (const { width, measurement } of page.layout.widths) {
     for (const item of measurement.clipped) {
-      const key = `${item.moduleId ?? ""}|${item.selector}|${item.severity}|${item.overflow}`;
+      // A visible ellipsis is the designer's truncation, not a gate finding.
+      if (item.severity === "info") continue;
+      const key = [
+        item.moduleId,
+        item.component,
+        item.selector,
+        item.axis,
+        item.severity,
+        item.overflow,
+      ].join("|");
       const known = groups.get(key);
       if (known) {
         known.cuts.push({ width, px: item.px });
@@ -80,18 +106,17 @@ function clippedFindings(page: RenderedPage, names: ReadonlyMap<string, string>)
     }
   }
   return [...groups.values()].map(({ item, cuts, count }) => {
-    const where = `\`${item.selector}\` in ${moduleLabel(item.moduleId, names)}`;
+    const where = whereOf(item, names);
     const boxes = count > 1 ? `, ${count} boxes` : "";
+    const hint = item.axis === "y" ? HEIGHT_HINT : WRAP_HINT;
+    const quoted = siteData(`"${item.text}"`);
     const fix =
       item.moduleId === null
         ? {
             tool: "grep_content",
-            hint: cap(
-              `find \`${item.selector}\` in the layout or template CSS, then ${WRAP_HINT}`,
-              500,
-            ),
+            hint: cap(`find \`${item.selector}\` in the layout or template CSS, then ${hint}`, 500),
           }
-        : { tool: "edit_content", hint: `edit the module's css: ${WRAP_HINT}` };
+        : { tool: "edit_content", hint: cap(`edit the module's css: ${hint}`, 500) };
     const nextStep =
       item.moduleId === null
         ? "grep_content for that selector in the layout or template CSS"
@@ -102,25 +127,40 @@ function clippedFindings(page: RenderedPage, names: ReadonlyMap<string, string>)
         severity: "warning" as const,
         pageId: page.pageId,
         message: cap(
-          `Code listing scrolls sideways: ${where} cuts its lines by ${atWidths(cuts)} (${overflowNote(item)}${boxes}), "${item.text}". ` +
+          `Code listing scrolls sideways: ${where} cuts its lines by ${atWidths(cuts)} (${overflowNote(item)}${boxes}), ${quoted}. ` +
             "A multi-line listing may scroll; if visitors should read it without scrolling, let its lines wrap (white-space: pre-wrap).",
           1000,
         ),
         fix,
       };
     }
+    const how = item.axis === "y" ? "hides the end of" : "cuts";
+    const edge = item.axis === "y" ? " below its bottom edge" : "";
     return {
       ruleId: `${LAYOUT_CHECK_ID}/clipped-text`,
       severity: "error" as const,
       pageId: page.pageId,
       message: cap(
-        `Clipped text: ${where} cuts "${item.text}" by ${atWidths(cuts)} (${overflowNote(item)}${boxes}). ` +
-          `Next step: ${nextStep}: ${WRAP_HINT}; then screenshot_page that section by selector at 412 and 1280 to see it fit.`,
+        `Clipped text: ${where} ${how} ${quoted} by ${atWidths(cuts)}${edge} (${overflowNote(item)}${boxes}). ` +
+          `Next step: ${nextStep}: ${hint}; then screenshot_page that section by selector at 412 and 1280 to see it fit.`,
         1000,
       ),
       fix,
     };
   });
+}
+
+/**
+ * At most `limit` findings for one page: the last one kept counts the rest,
+ * so nothing goes missing and the audit never trips the runner's bound.
+ */
+function capped(findings: Finding[], limit: number): Finding[] {
+  if (findings.length <= limit) return findings;
+  const kept = findings.slice(0, limit);
+  const last = kept[limit - 1] as Finding;
+  const note = ` (And ${findings.length - limit} more clipped boxes on this page: fix these first, then the next Stage names the rest.)`;
+  kept[limit - 1] = { ...last, message: `${cap(last.message, 1000 - note.length)}${note}` };
+  return kept;
 }
 
 function pageWiderFinding(page: RenderedPage, names: ReadonlyMap<string, string>): Finding[] {
@@ -181,8 +221,14 @@ export function createLayoutCheck(sources: LayoutSources): RenderedCheck {
     scope: "rendered",
     async run({ pages }) {
       const names = new Map((await sources.modules()).map((m) => [m.id, m.displayName]));
+      // Every page keeps room for its page-width finding; together they
+      // stay under the runner's bound however many pages were measured.
+      const perPage = Math.max(
+        2,
+        Math.floor(MAX_FINDINGS_PER_CALL / Math.max(1, pages.length)) - 1,
+      );
       return pages.flatMap((page) => [
-        ...clippedFindings(page, names),
+        ...capped(clippedFindings(page, names), perPage - 1),
         ...pageWiderFinding(page, names),
       ]);
     },

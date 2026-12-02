@@ -33,6 +33,7 @@ import {
   TASK_COUNT_ENV_VAR,
   TASK_INDEX_ENV_VAR,
 } from "./audit-task-protocol.js";
+import { cappedLayout } from "./layout-measure.js";
 import { LighthouseRunError, type RunMeasurement } from "./lighthouse-extract.js";
 import { startLighthouseSession } from "./lighthouse-session.js";
 import { createLoopbackTls } from "./loopback-tls.js";
@@ -47,7 +48,11 @@ import { serveStagedBuild, stagingSlotSource } from "./staged-origin.js";
  * its own loopback port reports as if it had used the admin's.
  */
 export function readdress(result: AuditTaskResult, from: string, to: string): AuditTaskResult {
-  return readdressed(result, from, to);
+  const moved = readdressed(result, from, to);
+  // A failed layout message names the URL and grows with the origin.
+  return moved.kind === "run" && moved.layout
+    ? { ...moved, layout: cappedLayout(moved.layout) }
+    : moved;
 }
 
 async function measure(order: AuditTaskOrder): Promise<AuditTaskResult> {

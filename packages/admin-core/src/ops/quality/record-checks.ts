@@ -11,10 +11,11 @@ import { type defineOperation, uuidArray } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import { type CheckRuleProblem, tightenedAcceptances } from "../../quality/checks/evaluate.js";
 import type { Finding } from "../../quality/checks/findings.js";
-import type {
-  CheckRunErrorRecord,
-  ChecksOutcome,
-  RunChecksSummary,
+import {
+  type CheckRunErrorRecord,
+  type ChecksOutcome,
+  type RunChecksSummary,
+  storedRan,
 } from "../../quality/checks/outcome.js";
 
 type Tx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
@@ -128,7 +129,10 @@ export async function applyAcceptanceTightening(
   }
 }
 
-/** The run-level summary stored in `quality_audit_runs.checks`. */
+/**
+ * The run-level summary stored in `quality_audit_runs.checks`, its ran
+ * entries in the shape the previous release reads (`storedRan`).
+ */
 export function summarizeChecks(
   checks: ChecksOutcome,
   args: {
@@ -142,7 +146,7 @@ export function summarizeChecks(
   const findingCounts = { error: 0, warning: 0, info: 0 };
   for (const f of args.findings) findingCounts[f.severity] += 1;
   return {
-    ran: checks.ran,
+    ran: checks.ran.map(storedRan),
     pagesChecked: args.pagesChecked,
     findingCounts,
     siteFindings: [...args.siteFindings],

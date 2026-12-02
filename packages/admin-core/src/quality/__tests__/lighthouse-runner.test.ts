@@ -36,6 +36,7 @@ const LAYOUT = {
     {
       width: 412,
       measurement: { viewportWidth: 412, clipped: [], pageOverflow: null, truncated: false },
+      settled: true,
     },
   ],
 } as const;

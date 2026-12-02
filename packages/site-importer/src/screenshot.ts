@@ -27,6 +27,7 @@ import {
 } from "./browser-egress.js";
 import { COLLECT_STYLE_SAMPLES_SCRIPT, type ElementStyleSample } from "./design-tokens.js";
 import { REMOVE_HIDDEN_ELEMENTS_SCRIPT } from "./hidden-elements.js";
+import { openIsolatedWorld } from "./isolated-world.js";
 import {
   assertPublicHttpUrl,
   type SafeFetchOptions,
@@ -171,10 +172,11 @@ export interface Screenshotter {
        *  staging token), never to any other host the page embeds. */
       originHeaders?: OriginHeaders;
       /** A page function run in the rendered page right after the
-       *  screenshot (`page.evaluate`, so it must reference nothing outside
-       *  its body), e.g. `measureClippedText`: what the image shows is what
-       *  it measures. Its JSON result comes back as `measured`; a throw
-       *  fails the capture. */
+       *  screenshot, in an isolated world (isolated-world.ts: its source is
+       *  evaluated, so it must reference nothing outside its body), e.g.
+       *  `measureClippedText`: what the image shows is what it measures.
+       *  Its JSON result comes back as `measured`; a throw fails the
+       *  capture. */
       measure?: () => unknown;
     },
   ): Promise<Screenshot>;
@@ -734,8 +736,17 @@ export async function createPlaywrightScreenshotter(guardOpts?: {
             png = await page.screenshot({ fullPage: opts?.fullPage ?? true, type: "png" });
           }
           // Measured on the render the pixels show, before any pass below
-          // changes the DOM.
-          const measured: unknown = opts?.measure ? await page.evaluate(opts.measure) : undefined;
+          // changes the DOM, in an isolated world: the page's own scripts
+          // cannot replace what the measurement calls.
+          let measured: unknown;
+          if (opts?.measure) {
+            const world = await openIsolatedWorld(page);
+            try {
+              measured = await world.evaluate(opts.measure);
+            } finally {
+              await world.close();
+            }
+          }
           // issue #247 — sample AFTER the screenshot so the pixels are
           // captured even if the evaluate throws mid-flight; the throw still
           // fails this capture attempt (loud, retried upstream).

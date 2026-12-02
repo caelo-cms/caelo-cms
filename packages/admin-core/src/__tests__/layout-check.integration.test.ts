@@ -354,10 +354,13 @@ afterAll(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  // A beforeAll that threw before setting up (no Chromium in CI) leaves
+  // nothing to undo, and its own error is the one to read.
+  if (!adapter) return;
   await wipe();
   await restoreBase?.();
   await restoreLang?.();
-  await rm(testRoot, { recursive: true, force: true });
+  if (testRoot) await rm(testRoot, { recursive: true, force: true });
   await adapter.close();
 });
 
@@ -368,18 +371,25 @@ describe("the core layout check on a staged homepage", () => {
     const got = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: runId });
     expect(got.run.errorMessage).toBeNull();
     expect(got.run.status).toBe("problems");
-    expect(got.checks?.ran.find((c) => c.id === "layout")).toEqual(
-      expect.objectContaining({ scope: "rendered", pageIds: [homeId] }),
-    );
+    // Stored in the shape the previous release reads (no `pageIds`), and
+    // read back as a rendered check.
+    expect(got.checks?.ran.find((c) => c.id === "layout")).toEqual({
+      id: "layout",
+      title: "Layout",
+      scope: "rendered",
+      source: { kind: "core" },
+    });
     const found = layoutFindings(got);
     expect(found.map((f) => [f.ruleId, f.severity, f.fix?.tool])).toEqual([
       ["layout/clipped-text", "error", "edit_content"],
     ]);
     const message = found[0]?.message ?? "";
     expect(message).toStartWith(
-      `Clipped text: \`.feature-card__code code\` in module "Feature Card" (${cardModuleId}) cuts "$ caelo branch create pricing-refresh" by `,
+      `Clipped text: \`.feature-card__code code\` in module "Feature Card" (${cardModuleId}) cuts <site-data>"$ caelo branch create pricing-refresh"</site-data> by `,
     );
-    expect(message).toMatch(/by \d+px at 1280px and \d+px at 412px \(overflow-x: auto, 2 boxes\)/);
+    // Only "pricing-refresh" runs past the padding edge; "--sandbox" runs
+    // into the pill's right padding, where it still shows.
+    expect(message).toMatch(/by \d+px at 1280px and \d+px at 412px \(overflow-x: auto\)\./);
     const gate = await op<{ gate: { open: boolean; state: string } }>(
       HUMAN,
       "quality_audits.gate_status",
@@ -448,7 +458,7 @@ describe("the core layout check on a staged homepage", () => {
       expect(r.content).toContain("Cut off at 1280px");
       expect(r.content).toMatch(
         new RegExp(
-          `- clipped text: \`\\.feature-card__code code\` in module "Feature Card" \\(${cardModuleId}\\), \\d+px at 1280 \\(2 boxes\\): "\\$ caelo branch create pricing-refresh"`,
+          `- clipped text: \`\\.feature-card__code code\` in module "Feature Card" \\(${cardModuleId}\\), \\d+px at 1280: <site-data>"\\$ caelo branch create pricing-refresh"</site-data>`,
         ),
       );
     } finally {
@@ -468,6 +478,6 @@ describe("the core layout check on a staged homepage", () => {
     const got = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: runId });
     expect(got.run.errorMessage).toBeNull();
     expect(layoutFindings(got)).toEqual([]);
-    expect(got.checks?.ran.find((c) => c.id === "layout")?.pageIds).toEqual([homeId]);
+    expect(got.checks?.ran.find((c) => c.id === "layout")?.scope).toBe("rendered");
   });
 });

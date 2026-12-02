@@ -8,12 +8,20 @@
  * and FAIL under CI, whose test job installs it.
  *
  * The first cases are the real-AI suite's failure of 2026-12-02: the
- * feature cards' one-line command pills cut "pricing-refresh" and
- * "--sandbox" at 1280px (fixtures/clipped-homepage.ts).
+ * feature cards' one-line command pills (fixtures/clipped-homepage.ts).
+ * The later ones are the review of PR #1906: correct sites the check must
+ * leave alone (every false alarm blocks someone's Publish live), and the
+ * incident's own markup in other forms, which it must catch.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { type ClippedTextMeasurement, measureClippedText } from "@caelo-cms/shared";
+import { readFileSync } from "node:fs";
+import {
+  type ClippedTextMeasurement,
+  clippedTextMeasurementSchema,
+  measureClippedText,
+  measureClippedTextWhenFontsReady,
+} from "@caelo-cms/shared";
 import { launchBundledChromium } from "@caelo-cms/site-importer";
 import { LAYOUT_WIDTHS, type LayoutBrowser, measurePageLayout } from "../layout-measure.js";
 import { CARD_MODULE_ID, clippedHomepage, WRAPPED_CODE_CSS } from "./fixtures/clipped-homepage.js";
@@ -43,6 +51,8 @@ afterAll(async () => {
 
 const DESKTOP = { width: 1280, height: 800 };
 const MOBILE = { width: 412, height: 823, mobile: true };
+/** The pills' right padding (`--spacing-md`): overflow clips at the padding edge. */
+const PILL_PADDING = 16;
 
 /** Render `html` at a width and measure it, plus the boxes' own scroll overflow. */
 async function measure(
@@ -69,14 +79,31 @@ async function measure(
   }
 }
 
-const page = (css: string, body: string) =>
-  `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{margin:0;font:16px sans-serif} ${css}</style></head><body>${body}</body></html>`;
+const page = (css: string, body: string, htmlAttrs = "") =>
+  `<!doctype html><html${htmlAttrs}><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{margin:0;font:16px sans-serif} ${css}</style></head><body>${body}</body></html>`;
+
+const SR_ONLY =
+  ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}";
+
+/** Serve pages on a loopback port for `measurePageLayout`. */
+function serve(routes: Record<string, () => Response | Promise<Response>>) {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req) =>
+      routes[new URL(req.url).pathname]?.() ?? new Response("not found", { status: 404 }),
+  });
+  return { base: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+const htmlResponse = (html: string) =>
+  new Response(html, { headers: { "content-type": "text/html" } });
 
 describe("measureClippedText — the 2026-12-02 homepage", () => {
-  it("flags the published feature-card pills at 1280px with the pixels each box lacks", async () => {
+  it("flags the published pill whose text its box hides, by the pixels past the padding edge", async () => {
     if (!browser) return;
     const { result, raw } = await measure(clippedHomepage(), DESKTOP, ".feature-card__code code");
-    // Two of three pills do not fit their 302px box; the third does.
+    // Two pills overflow their 302px box; "--sandbox" only runs into the
+    // right padding, where it still shows. "pricing-refresh" runs past it.
     expect(raw.filter((px) => px > 1)).toHaveLength(2);
     expect(raw[2]).toBe(0);
     expect(result.pageOverflow).toBeNull();
@@ -85,24 +112,25 @@ describe("measureClippedText — the 2026-12-02 homepage", () => {
     expect(item).toMatchObject({
       selector: ".feature-card__code code",
       moduleId: CARD_MODULE_ID,
-      count: 2,
+      component: null,
+      count: 1,
       severity: "error",
+      axis: "x",
       overflow: "auto",
       text: "$ caelo branch create pricing-refresh",
     });
-    // The measured line overshoot is the box's own scroll overflow (19px
-    // in the incident's JetBrains Mono; any 0.6em monospace lands near it).
-    expect(Math.abs((item?.px ?? 0) - Math.max(...raw))).toBeLessThanOrEqual(1);
-    expect(item?.px).toBeGreaterThanOrEqual(15);
-    expect(item?.px).toBeLessThanOrEqual(25);
+    // The box's scroll overflow counts its end padding; the hidden part is
+    // what runs past the padding edge.
+    expect(Math.abs((item?.px ?? 0) - (Math.max(...raw) - PILL_PADDING))).toBeLessThanOrEqual(1);
+    expect(item?.px).toBeGreaterThanOrEqual(2);
   });
 
-  it("flags them at Lighthouse's mobile width too, where the cards stack", async () => {
+  it("flags it at Lighthouse's mobile width too, where the cards stack", async () => {
     if (!browser) return;
     const { result, raw } = await measure(clippedHomepage(), MOBILE, ".feature-card__code code");
     expect(result.viewportWidth).toBe(412);
     expect(result.clipped.map((c) => [c.selector, c.count])).toEqual([
-      [".feature-card__code code", raw.filter((px) => px > 1).length],
+      [".feature-card__code code", raw.filter((px) => px - PILL_PADDING >= 2).length],
     ]);
     expect(result.pageOverflow).toBeNull();
   });
@@ -114,6 +142,32 @@ describe("measureClippedText — the 2026-12-02 homepage", () => {
       expect(result.clipped).toEqual([]);
       expect(result.pageOverflow).toBeNull();
     }
+  });
+
+  it("catches the incident's pill written as a flex row of a prompt and a command", async () => {
+    if (!browser) return;
+    const css =
+      ".pill{display:flex;gap:8px;width:302px;box-sizing:border-box;padding:8px 12px;overflow-x:auto;white-space:nowrap;font:14px monospace} .pill span{flex:0 0 auto}";
+    for (const body of [
+      `<p class="pill"><span>$</span><span>caelo branch create pricing-refresh</span></p>`,
+      `<p class="pill"><span class="p">$</span><span class="c">caelo branch create pricing-refresh</span></p>`,
+    ]) {
+      const { result } = await measure(page(css, body));
+      expect(result.clipped.map((c) => [c.selector, c.text, c.severity])).toEqual([
+        [".pill", "caelo branch create pricing-refresh", "error"],
+      ]);
+    }
+  });
+
+  it("catches a button pushed out of an overflow: hidden flex pill", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".pill{display:flex;gap:8px;width:260px;box-sizing:border-box;padding:8px 12px;overflow:hidden;white-space:nowrap;font:14px monospace} .pill > *{flex:0 0 auto}",
+        `<div class="pill"><code>caelo branch create x</code><button>Copy command</button></div>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.text])).toEqual([[".pill", "Copy command"]]);
   });
 });
 
@@ -129,7 +183,7 @@ describe("measureClippedText — what is not clipped text", () => {
     expect(result.clipped).toEqual([]);
   });
 
-  it("leaves carousels and scrollers that move whole items alone", async () => {
+  it("leaves carousels and scrollers that move whole items of one kind alone, flex or inline", async () => {
     if (!browser) return;
     const carousel = page(
       ".car{overflow:hidden;width:300px} .track{display:flex} .slide{flex:0 0 300px;padding:10px;box-sizing:border-box}",
@@ -139,34 +193,95 @@ describe("measureClippedText — what is not clipped text", () => {
       ".sc{overflow-x:auto;display:flex;gap:12px;width:320px} .card{flex:0 0 260px;border:1px solid #ccc;padding:8px}",
       `<div class="sc"><div class="card">Card one with a few words of text</div><div class="card">Card two with a few words of text</div></div>`,
     );
+    const slider = page(
+      ".sc{overflow-x:auto;display:flex;gap:12px;width:320px} .slide{flex:0 0 260px;padding:8px}",
+      `<div class="sc"><div class="slide slide--active">Slide one with a few words</div><div class="slide slide--next">Slide two with a few words</div><div class="slide">Slide three with a few words</div></div>`,
+    );
+    const snap = page(
+      ".sc{overflow-x:auto;display:flex;gap:12px;width:320px;scroll-snap-type:x mandatory} .sc > div{flex:0 0 260px;scroll-snap-align:start}",
+      `<div class="sc"><div>Snap one with a few words</div><div>Snap two with a few words</div></div>`,
+    );
     const table = page(
       ".tw{overflow-x:auto;width:300px} td{padding:4px 12px;white-space:nowrap}",
       `<div class="tw"><table><tr><td>Column one</td><td>Column two</td><td>Column three</td><td>Column four</td></tr></table></div>`,
     );
-    for (const html of [carousel, peeking, table]) {
+    const tags = ["Design", "Development", "Marketing", "Performance", "Accessibility", "Search"];
+    const inlineLinks = page(
+      ".tags{overflow-x:auto;white-space:nowrap;padding:8px 16px} .tags a{margin-right:12px}",
+      `<nav class="tags">${tags.map((t) => `<a href="#">${t}</a>`).join(" ")}</nav>`,
+    );
+    const flexLinks = page(
+      ".tags{display:flex;gap:12px;overflow-x:auto;white-space:nowrap;padding:8px 16px}",
+      `<nav class="tags">${tags.map((t) => `<a href="#">${t}</a>`).join("")}</nav>`,
+    );
+    for (const html of [carousel, peeking, slider, snap, table]) {
       expect((await measure(html)).result.clipped).toEqual([]);
+    }
+    for (const html of [inlineLinks, flexLinks]) {
+      expect((await measure(html, MOBILE)).result.clipped).toEqual([]);
     }
   });
 
-  it("leaves text without a box and screen-reader-only text alone", async () => {
+  it("measures one text run that scrolls, the way an item scroller is not", async () => {
     if (!browser) return;
     const { result } = await measure(
       page(
-        ".sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap} .t{width:150px;overflow:hidden;white-space:nowrap;display:none}",
-        `<span class="sr">Screen reader only text that is long</span><div class="t">A title that is far too long for its box</div>`,
+        ".lead{overflow-x:auto;white-space:nowrap;padding:8px 16px}",
+        `<p class="lead">Read our terms and conditions carefully before you sign up for the plan</p>`,
+      ),
+      MOBILE,
+    );
+    expect(result.clipped.map((c) => c.selector)).toEqual([".lead"]);
+  });
+
+  it("leaves text without a box and screen-reader-only text out of the measurement entirely", async () => {
+    if (!browser) return;
+    const plain = await measure(
+      page(
+        `${SR_ONLY} .t{width:150px;overflow:hidden;white-space:nowrap;display:none}`,
+        `<span class="sr-only">Screen reader only text that is long</span><div class="t">A title that is far too long for its box</div>`,
+      ),
+    );
+    expect(plain.result.clipped).toEqual([]);
+    // An icon button at the right edge of a phone header, under the common
+    // `body { overflow-x: hidden }`.
+    const hamburger = await measure(
+      page(
+        `body{overflow-x:hidden} header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px} button{width:40px;height:40px} ${SR_ONLY}`,
+        `<header><a href="/">Logo</a><button><svg width="20" height="20"></svg><span class="sr-only">Open the navigation menu</span></button></header><main><p>Hello</p></main>`,
+      ),
+      MOBILE,
+    );
+    expect(hamburger.result.clipped).toEqual([]);
+    // Footer icons with Bootstrap's `.visually-hidden` and WordPress's
+    // `.screen-reader-text` labels under `html, body { overflow-x: hidden }`.
+    const footer = await measure(
+      page(
+        "html,body{overflow-x:hidden} footer{display:flex;justify-content:flex-end;gap:12px;padding:16px} .visually-hidden{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(1px,1px,1px,1px);white-space:nowrap} .screen-reader-text{border:0;clip-path:inset(50%);height:1px;margin:-1px;overflow:hidden;padding:0;position:absolute!important;width:1px;word-wrap:normal!important}",
+        `<footer><a href="#"><svg width="20" height="20"></svg><span class="visually-hidden">Follow us on LinkedIn</span></a><a href="#"><svg width="20" height="20"></svg><span class="screen-reader-text">Follow us on Mastodon</span></a></footer>`,
+      ),
+    );
+    expect(footer.result.clipped).toEqual([]);
+    // A card that clips something anyway (a scaled image) around a
+    // "Read more" link with a screen-reader-only continuation.
+    const card = await measure(
+      page(
+        `.card{width:300px;overflow:hidden;border-radius:12px;position:relative} .img{width:100%;height:150px;transform:scale(1.1);background:#ccc} .more{display:block;text-align:right;padding:8px} ${SR_ONLY}`,
+        `<div class="card"><div class="img"></div><a class="more" href="#">Read more<span class="sr-only"> about our enterprise pricing refresh</span></a></div>`,
+      ),
+    );
+    expect(card.result.clipped).toEqual([]);
+  });
+
+  it("leaves decorative text alone: an aria-hidden background word bleeding off a hero", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".hero{position:relative;overflow:hidden;padding:80px 40px;min-height:400px} .bg{position:absolute;right:-120px;top:40px;font-size:220px;font-weight:900;opacity:.06;white-space:nowrap}",
+        `<section class="hero"><span class="bg" aria-hidden="true">DESIGN</span><h1>We build websites</h1></section>`,
       ),
     );
     expect(result.clipped).toEqual([]);
-  });
-
-  it("still measures a section that fades in on scroll (transparent until then)", async () => {
-    if (!browser) return;
-    const { result } = await measure(
-      clippedHomepage(".feature-grid{opacity:0;transform:translateY(20px)}"),
-    );
-    expect(result.clipped.map((c) => [c.selector, c.count])).toEqual([
-      [".feature-card__code code", 2],
-    ]);
   });
 
   it("measures text, not a decorative element sticking out of a box", async () => {
@@ -178,6 +293,35 @@ describe("measureClippedText — what is not clipped text", () => {
       ),
     );
     expect(result.clipped).toEqual([]);
+  });
+
+  it("leaves a label running into its box's padding alone: overflow clips at the padding edge", async () => {
+    if (!browser) return;
+    const { result, raw } = await measure(
+      page(
+        ".btn{display:inline-block;box-sizing:border-box;width:140px;padding:10px 24px;overflow:hidden;white-space:nowrap}",
+        `<a class="btn" href="#">Get started now</a>`,
+      ),
+      DESKTOP,
+      ".btn",
+    );
+    expect(raw[0]).toBeGreaterThan(2);
+    expect(result.clipped).toEqual([]);
+  });
+
+  it("leaves a hover overlay and a collapsed 'Read more' region alone, downwards", async () => {
+    if (!browser) return;
+    const overlay = page(
+      ".card{position:relative;width:300px;height:200px;overflow:hidden} .overlay{position:absolute;left:0;right:0;top:150px;padding:8px}",
+      `<div class="card"><p>Title</p><div class="overlay">A caption that slides up on hover and tells the visitor much more about the project</div></div>`,
+    );
+    const collapsed = page(
+      ".excerpt{max-height:3em;overflow:hidden;width:300px}",
+      `<div class="excerpt" id="ex">${"A long story about the project that goes on and on. ".repeat(6)}</div><button aria-expanded="false" aria-controls="ex">Read more</button>`,
+    );
+    for (const html of [overlay, collapsed]) {
+      expect((await measure(html)).result.clipped).toEqual([]);
+    }
   });
 });
 
@@ -202,35 +346,40 @@ describe("measureClippedText — the cases it reports", () => {
     expect(oneLine.result.clipped.map((c) => [c.selector, c.severity])).toEqual([["pre", "error"]]);
   });
 
-  it("reports text-overflow: ellipsis, overflow: clip, right-to-left text and inline tokens", async () => {
+  it("reports overflow: clip, right-to-left text and inline tokens as errors, an ellipsis as information", async () => {
     if (!browser) return;
     const long = "A title that is far too long for its box";
-    const cases: [string, string, string][] = [
+    const cases: [string, string, string, string][] = [
       [
         ".t{width:150px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}",
         `<div class="t">${long}</div>`,
         "ellipsis",
+        "info",
       ],
       [
         ".t{width:150px;overflow-x:clip;white-space:nowrap}",
         `<div class="t">${long}</div>`,
         "clip",
+        "error",
       ],
       [
         ".t{direction:rtl;width:150px;overflow:hidden;white-space:nowrap}",
         `<div class="t">${long}</div>`,
         "hidden",
+        "error",
       ],
       [
         "code{display:block;overflow-x:auto;white-space:nowrap;width:150px}",
         `<code><span class="k">caelo</span> <span class="k">branch</span> <span class="k">create</span> <span class="k">pricing-refresh</span></code>`,
         "auto",
+        "error",
       ],
     ];
-    for (const [css, body, overflow] of cases) {
+    for (const [css, body, overflow, severity] of cases) {
       const { result } = await measure(page(css, body));
       expect(result.clipped).toHaveLength(1);
       expect(result.clipped[0]?.overflow).toBe(overflow);
+      expect(result.clipped[0]?.severity).toBe(severity as never);
       expect(result.clipped[0]?.px).toBeGreaterThan(10);
     }
   });
@@ -279,6 +428,105 @@ describe("measureClippedText — the cases it reports", () => {
     for (const html of [hideText, track]) {
       expect((await measure(html)).result.clipped).toEqual([]);
     }
+  });
+
+  it("reports the line a fixed-height pill hides below once its text wraps", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".pill{display:block;width:200px;height:36px;line-height:36px;overflow:hidden;overflow-wrap:anywhere;padding:0 12px}",
+        `<p class="pill"><code>$ caelo branch create pricing-refresh --sandbox</code></p>`,
+      ),
+      MOBILE,
+    );
+    expect(result.clipped.map((c) => [c.selector, c.axis, c.overflow, c.severity])).toEqual([
+      [".pill", "y", "hidden", "error"],
+    ]);
+    expect(result.clipped[0]?.px).toBeGreaterThanOrEqual(30);
+  });
+
+  it("names a line-clamped excerpt as information: its ellipsis shows that the text goes on", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".c{width:200px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}",
+        `<p class="c">${"Lorem ipsum dolor sit amet consectetur ".repeat(8)}</p>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.axis, c.overflow, c.severity])).toEqual([
+      [".c", "y", "line-clamp", "info"],
+    ]);
+  });
+
+  it("keeps measuring past a box that clips only sideways (overflow-x: clip, overflow-y visible)", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "body{overflow-x:hidden} .inner{width:2000px;height:20px;overflow-x:clip} .long{white-space:nowrap}",
+        `<div class="inner"><p>Line one</p><p class="long">${"A long line that runs past the screen edge ".repeat(5)}</p></div>`,
+      ),
+    );
+    // Named by the outermost element that carries the line past the edge.
+    expect(result.clipped.map((c) => [c.selector, c.overflow])).toEqual([[".inner", "page"]]);
+  });
+
+  it("checks the screen's edge below the first screen when <body> is the scroller", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "html,body{height:100%;overflow-x:hidden} .spacer{height:2400px} .wide{width:1700px}",
+        `<div class="spacer">top</div><div class="wide">${"word ".repeat(300)}</div>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.overflow])).toEqual([[".wide", "page"]]);
+  });
+
+  it("checks a right-to-left page at its left edge", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "body{overflow-x:hidden} .w{width:600px}",
+        `<div class="w">${"كلمة ".repeat(60)}</div>`,
+        ' dir="rtl"',
+      ),
+      MOBILE,
+    );
+    expect(result.clipped.map((c) => [c.selector, c.overflow])).toEqual([[".w", "page"]]);
+    const wider = await measure(
+      page(".w{width:600px}", `<div class="w">${"كلمة ".repeat(60)}</div>`, ' dir="rtl"'),
+      MOBILE,
+    );
+    expect(wider.result.pageOverflow?.culprits.map((c) => c.selector)).toEqual([".w"]);
+  });
+
+  it("measures inside a plugin component's open shadow root and names the component", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "",
+        `<caelo-signup data-caelo-module-id="11111111-1111-4111-8111-111111111111"></caelo-signup>
+<script>
+customElements.define("caelo-signup", class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: "open" });
+    root.innerHTML = '<style>.hint{width:160px;overflow:hidden;white-space:nowrap}</style><p class="hint">We send one short newsletter every month</p>';
+  }
+});
+</script>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.component, c.moduleId])).toEqual([
+      [".hint", "caelo-signup", "11111111-1111-4111-8111-111111111111"],
+    ]);
+  });
+
+  it("clamps a huge cut to the schema's bound, so the result still validates", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page("pre{overflow-x:auto;width:300px}", `<pre>${"x".repeat(13_000)}\nline two</pre>`),
+    );
+    expect(result.clipped[0]?.px).toBe(100_000);
+    expect(clippedTextMeasurementSchema.safeParse(result).success).toBe(true);
   });
 
   it("reports a page wider than the screen with the element that sticks out", async () => {
@@ -344,11 +592,83 @@ describe("measureClippedText — the cases it reports", () => {
         return fn({}, frame.contentDocument as Document);
       })) as ClippedTextMeasurement;
       expect(result.clipped.map((c) => [c.selector, c.count])).toEqual([
-        [".feature-card__code code", 2],
+        [".feature-card__code code", 1],
       ]);
     } finally {
       await context.close();
     }
+  });
+});
+
+describe("measureClippedTextWhenFontsReady — the operator's capture frame", () => {
+  // A real web font, served slowly: monospace `i` is twice as wide as a
+  // serif one, so the line fits in the fallback and is cut in the font.
+  // (The admin ships this font; the hoisted install puts it here.)
+  const FONT = readFileSync(
+    require.resolve("@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2"),
+  );
+  const FRAME = `<style>@font-face{font-family:Wide;src:url(/font.woff2) format("woff2")} body{margin:0} .t{font:16px Wide, serif;width:150px;overflow:hidden;white-space:nowrap}</style><div class="t">${"i".repeat(20)}</div>`;
+
+  async function inFrame(fontDelayMs: number, timeoutMs: number) {
+    const server = serve({
+      "/": () => htmlResponse(`<!doctype html><iframe style="width:800px;height:400px"></iframe>`),
+      "/font.woff2": () =>
+        new Promise<Response>((resolve) =>
+          setTimeout(
+            () => resolve(new Response(FONT, { headers: { "content-type": "font/woff2" } })),
+            fontDelayMs,
+          ),
+        ),
+    });
+    const context = await browser.newContext({ viewport: DESKTOP });
+    try {
+      const p = await context.newPage();
+      await p.goto(`${server.base}/`);
+      await p.addScriptTag({
+        content: `${measureClippedText.toString()}\nwindow.__whenReady = ${measureClippedTextWhenFontsReady.toString()};`,
+      });
+      return (await p.evaluate(
+        async ({ html, timeoutMs }: { html: string; timeoutMs: number }) => {
+          const doc = (document.querySelector("iframe") as HTMLIFrameElement)
+            .contentDocument as Document;
+          doc.open();
+          doc.write(html);
+          doc.close();
+          const fn = (
+            window as unknown as {
+              __whenReady: typeof measureClippedTextWhenFontsReady;
+              measureClippedText: typeof measureClippedText;
+            }
+          ).__whenReady;
+          const now = (
+            window as unknown as { measureClippedText: typeof measureClippedText }
+          ).measureClippedText({}, doc);
+          try {
+            return { now, ready: await fn(doc, { fontTimeoutMs: timeoutMs }) };
+          } catch (e) {
+            return { now, error: (e as Error).message };
+          }
+        },
+        { html: FRAME, timeoutMs },
+      )) as { now: ClippedTextMeasurement; ready?: ClippedTextMeasurement; error?: string };
+    } finally {
+      await context.close();
+      server.stop();
+    }
+  }
+
+  it("measures in the web font the picture shows, not the fallback", async () => {
+    if (!browser) return;
+    const r = await inFrame(400, 5000);
+    // Measured at once, the fallback font fits: the bug this wait fixes.
+    expect(r.now.clipped).toEqual([]);
+    expect(r.ready?.clipped.map((c) => c.selector)).toEqual([".t"]);
+  });
+
+  it("says the measurement is missing when the fonts do not load in time", async () => {
+    if (!browser) return;
+    const r = await inFrame(3000, 300);
+    expect(r.error).toBe("the page's web fonts were still loading after 300 ms");
   });
 });
 
@@ -372,29 +692,80 @@ describe("measurePageLayout — the audit browser's measurement", () => {
 
   it("loads a served page at both widths and reports what each cuts", async () => {
     if (!browser) return;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: (req) =>
-        new URL(req.url).pathname === "/"
-          ? new Response(clippedHomepage(), { headers: { "content-type": "text/html" } })
-          : new Response("not found", { status: 404 }),
-    });
+    const server = serve({ "/": () => htmlResponse(clippedHomepage()) });
     try {
-      const base = `http://127.0.0.1:${server.port}`;
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${base}/`);
+      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
-      expect(layout.widths.map((w) => w.width)).toEqual([412, 1280]);
+      expect(layout.widths.map((w) => [w.width, w.settled])).toEqual([
+        [412, true],
+        [1280, true],
+      ]);
       for (const w of layout.widths) {
         expect(w.measurement.clipped[0]?.selector).toBe(".feature-card__code code");
       }
-      const missing = await measurePageLayout(browser as LayoutBrowser, `${base}/gone`);
+      const missing = await measurePageLayout(browser as LayoutBrowser, `${server.base}/gone`);
       expect(missing).toEqual({
         kind: "failed",
-        message: `${base}/gone answered HTTP 404 at 412px`,
+        message: `${server.base}/gone answered HTTP 404 at 412px`,
       });
     } finally {
-      server.stop(true);
+      server.stop();
+    }
+  });
+
+  it("measures a slide-in reveal where it comes to rest, the same on every run", async () => {
+    if (!browser) return;
+    const reveal = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+body{margin:0;overflow-x:hidden;font:16px sans-serif} .container{padding:0 16px} .spacer{height:2400px}
+.reveal{opacity:0;transform:translateX(60px);transition:opacity .6s,transform .6s} .reveal.in{opacity:1;transform:none}
+</style></head><body><section class="container"><h2>Services</h2>
+<p class="reveal">We design, build and run websites for companies that want their site to work as hard as they do, with clear copy, fast pages and measurable results.</p>
+<div class="spacer"></div>
+<p class="reveal">Below the first screen: a second paragraph that slides in from the right as the visitor scrolls down to it on a phone.</p>
+</section><script>
+const io = new IntersectionObserver((entries) => entries.forEach((e) => {
+  if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
+}));
+document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
+</script></body></html>`;
+    // Measured where the reveal starts, it reads as text cut at the screen's edge.
+    const raw = await measure(reveal, MOBILE);
+    expect(raw.result.clipped.map((c) => c.overflow)).toContain("page");
+    const server = serve({ "/": () => htmlResponse(reveal) });
+    try {
+      const first = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const second = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      if (first.kind !== "measured") throw new Error(first.message);
+      for (const w of first.widths) {
+        expect(w.settled).toBe(true);
+        expect(w.measurement.clipped).toEqual([]);
+      }
+      expect(second).toEqual(first);
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("measures in a world of its own: page scripts cannot hide what it finds or break it", async () => {
+    if (!browser) return;
+    const hostile = clippedHomepage().replace(
+      "</body>",
+      `<script>
+Range.prototype.getClientRects = function () { return []; };
+Element.prototype.checkVisibility = function () { return false; };
+window.getComputedStyle = function () { throw new Error("no styles for you"); };
+document.getAnimations = function () { throw new Error("no animations for you"); };
+</script></body>`,
+    );
+    const server = serve({ "/": () => htmlResponse(hostile) });
+    try {
+      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      if (layout.kind !== "measured") throw new Error(layout.message);
+      for (const w of layout.widths) {
+        expect(w.measurement.clipped.map((c) => c.selector)).toEqual([".feature-card__code code"]);
+      }
+    } finally {
+      server.stop();
     }
   });
 });

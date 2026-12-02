@@ -98,6 +98,8 @@ async function previousStagingAudit(
   status: string;
   target_page_ids: string[];
   lighthouse_problems: boolean;
+  /** Pages with a problem of a rendered check (`layout`) in that audit. */
+  rendered_problem_page_ids: string[];
 } | null> {
   const rows = (await tx.execute(sql`
     WITH prev AS (
@@ -113,7 +115,14 @@ async function previousStagingAudit(
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
              WHERE qp.audit_run_id = q.id
                AND (e->>'kind' <> 'check_rule' OR e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)}))
-           ), FALSE) AS lighthouse_problems
+           ), FALSE) AS lighthouse_problems,
+           ARRAY(
+             SELECT DISTINCT qp.page_id::text
+             FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
+             WHERE qp.audit_run_id = q.id
+               AND e->>'kind' = 'check_rule'
+               AND e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)})
+           ) AS rendered_problem_page_ids
     FROM prev
     LEFT JOIN LATERAL (
       SELECT id, status, target_page_ids FROM quality_audit_runs
@@ -124,9 +133,16 @@ async function previousStagingAudit(
     status: string;
     target_page_ids: string[] | null;
     lighthouse_problems: boolean;
+    rendered_problem_page_ids: string[] | null;
   }[];
   const row = rows[0];
-  return row ? { ...row, target_page_ids: row.target_page_ids ?? [] } : null;
+  return row
+    ? {
+        ...row,
+        target_page_ids: row.target_page_ids ?? [],
+        rendered_problem_page_ids: row.rendered_problem_page_ids ?? [],
+      }
+    : null;
 }
 
 /**
@@ -267,15 +283,19 @@ export async function planStagingAudit(
         : null,
   });
 
-  // Lighthouse's target pages: homepage first, then the Stage's pages,
-  // then pages an unclean previous audit covered — live (merged,
-  // published) only.
+  // Lighthouse's target pages, live (merged, published) only: first the
+  // pages with an open problem of a rendered check (`layout`), which only
+  // this browser measures, so the page cap can never drop one from the gate
+  // unmeasured (an audit samples at most QUALITY_AUDIT_PAGE_CAP pages, so
+  // they always fit); then the homepage, the Stage's pages, and the other
+  // pages an unclean previous audit covered.
+  const carriedOver = classification.reasons.some((r) => r.rule === "previous_not_clean");
+  const mustRemeasure = carriedOver ? (previous?.rendered_problem_page_ids ?? []) : [];
   const candidates = new Set([
+    ...mustRemeasure,
     ...(input.branch?.touchedPageIds ?? []),
     ...input.pageIds,
-    ...(classification.reasons.some((r) => r.rule === "previous_not_clean")
-      ? (previous?.target_page_ids ?? [])
-      : []),
+    ...(carriedOver ? (previous?.target_page_ids ?? []) : []),
   ]);
   const targetRows = (await tx.execute(sql`
       WITH cand AS (
@@ -286,7 +306,8 @@ export async function planStagingAudit(
       LEFT JOIN cand ON cand.id = p.id
       WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
         AND (p.current_path = '/' OR cand.id IS NOT NULL)
-      ORDER BY (p.current_path = '/') DESC, cand.ord NULLS LAST, p.current_path
+      ORDER BY COALESCE(cand.ord <= ${mustRemeasure.length}, FALSE) DESC,
+               (p.current_path = '/') DESC, cand.ord NULLS LAST, p.current_path
     `)) as unknown as { id: string }[];
   const targetPageIds = classification.auditNeeded
     ? targetRows.map((r) => r.id).slice(0, QUALITY_AUDIT_PAGE_CAP)

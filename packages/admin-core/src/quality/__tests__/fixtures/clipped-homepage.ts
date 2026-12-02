@@ -6,8 +6,9 @@
  * tokens it set, and the Feature Grid and Feature Card modules' CSS as
  * staged, after its own two layout fixes (`minmax(0, 1fr)` columns,
  * `min-width: 0` on the card). Their one-line command pills keep
- * `white-space: nowrap; overflow-x: auto` in 302px content boxes at
- * 1280px, which cut "pricing-refresh" and "--sandbox".
+ * `white-space: nowrap; overflow-x: auto` in 302px boxes at 1280px:
+ * "pricing-refresh" runs past the pill's padding edge, where it is cut;
+ * "--sandbox" only into the right padding, where it still shows.
  */
 
 /** The card module's id on that page (every card is one module, three content instances). */

@@ -16,7 +16,7 @@
     CHAT_MAX_ATTACHMENTS,
     CHAT_MAX_ATTACHMENT_BYTES,
     isLiveTopic,
-    measureClippedText,
+    measureClippedTextWhenFontsReady,
     screenshotTargetNotRendered,
   } from "@caelo-cms/shared";
   import { ArrowDown, Brain, Bug, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
@@ -1239,11 +1239,12 @@
         return;
       }
       // Text cut off in its box, measured on the render the pixels come
-      // from: the tool result names each clipped element, so the AI fixes
-      // it before a Stage's layout check blocks it.
+      // from, once its web fonts are in (a wider web font can cut a line
+      // its fallback fits): the tool result names each clipped element,
+      // so the AI fixes it before a Stage's layout check blocks it.
       let clipped: { clippedText: unknown } | { clippedTextError: string };
       try {
-        clipped = { clippedText: measureClippedText({}, doc) };
+        clipped = { clippedText: await measureClippedTextWhenFontsReady(doc) };
       } catch (e) {
         clipped = { clippedTextError: (e as Error).message ?? "unknown measurement error" };
       }

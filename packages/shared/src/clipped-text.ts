@@ -7,32 +7,53 @@
  * Why a browser measurement: whether a line fits its box is layout, which
  * no HTML or CSS reading can answer. A one-line command pill with
  * `white-space: nowrap; overflow-x: auto` in a 302px card cut
- * "pricing-refresh" by 19px on a homepage the AI built (real-AI suite,
- * 2026-12-02): every core check reads markup without rendering, and
- * Lighthouse only compares the page's width with the screen's.
+ * "pricing-refresh" on a homepage the AI built (real-AI suite, 2026-12-02):
+ * every core check reads markup without rendering, and Lighthouse only
+ * compares the page's width with the screen's.
  *
- * {@link measureClippedText} runs IN the page: Playwright passes it to
- * `page.evaluate` (its source is serialised, so it references nothing
- * outside its own body), and the chat panel calls it on its capture
- * frame's document. It reports:
+ * {@link measureClippedText} runs IN the page: the audit and the capture
+ * job evaluate its source in an isolated world of the page, so the page's
+ * own scripts cannot replace what it calls, and the chat panel calls it on
+ * its script-less capture frame. It references nothing outside its own
+ * body. It reports:
  *
- * - **clipped text**: a text line that starts inside a box whose
- *   `overflow-x` is hidden, clip, auto or scroll (`text-overflow` only acts
- *   inside such a box) and runs past the box's content edge. The box is the
- *   innermost one that cuts the line. Measured on the text's own line boxes
- *   (`Range.getClientRects`), so a decorative element sticking out of a box
- *   is never reported, only text.
+ * - **clipped text**: a text line that a box hides part of. Sideways (`x`):
+ *   the line starts inside a box whose `overflow-x` is hidden, clip, auto or
+ *   scroll and runs past the box's padding edge, where overflow clips.
+ *   Downwards (`y`): a line of the box's own flow runs below the bottom of
+ *   a box whose `overflow-y` is hidden or clip (a fixed height). The box is
+ *   the innermost one that cuts the line. Measured on the text's own line
+ *   boxes (`Range.getClientRects`), so a decorative element sticking out of
+ *   a box is never reported, only text. The pixels reported are the part
+ *   hidden.
  * - **a page wider than the screen**: the document scrolls sideways, with
  *   the outermost elements that stick out.
  *
- * Exempt: a scroller or carousel that moves whole items (slides, cards,
- * table cells): a line that fits a block item no wider than the box, laid
- * beside a sibling item, is the item being cut, not the line. A cut line
- * of a multi-line `<pre>` listing in a box the visitor can scroll is a
- * warning, not an error: code listings may scroll, short snippets may not.
- * Text without a box (`display: none`) and a screen-reader-only box of a
- * few pixels are never measured; transparent text is (a section that fades
- * in on scroll starts transparent).
+ * Severity: a cut line is an `error`. A cut line of a multi-line `<pre>`
+ * listing the visitor can scroll is a `warning` (code listings may scroll,
+ * short snippets may not). A truncation the visitor sees as one
+ * (`text-overflow: ellipsis`, `line-clamp`) is `info`: the designer chose
+ * it, and the ellipsis shows that the text goes on.
+ *
+ * Not measured at all:
+ * - text without a box (`display: none`), text in an `aria-hidden="true"`
+ *   subtree (decoration), and screen-reader-only text: inside a box of a
+ *   few pixels that clips (`.sr-only`, `.visually-hidden`), or a `clip` /
+ *   `clip-path` that leaves nothing visible. Transparent text is measured
+ *   (the audit lets animations finish first, quality/layout-measure.ts).
+ * - a scroller or carousel that moves whole items: items of one kind (same
+ *   tag and first class; a classless item must be a list item, link,
+ *   button or table cell) laid beside each other that make up the row on
+ *   their own, or the snap items of a scroll-snap container. One text run,
+ *   a label next to a command, and text inside `<code>` / `<pre>` are
+ *   text, and measured.
+ * - text moved out on purpose: a line whose row has no text inside the box
+ *   (an off-screen slide), and, downwards, a line moved by a transform or
+ *   absolute positioning (a hover overlay) or in a region a collapsed
+ *   control declares (`aria-expanded="false"` + `aria-controls`).
+ *
+ * Open shadow roots (plugin components) are measured like the page; a box
+ * inside one names its component.
  */
 
 import { z } from "zod";
@@ -43,24 +64,42 @@ export interface ClippedTextOptions {
   readonly maxItems?: number;
 }
 
+/** The largest pixel value a measurement reports (the wire schema's bound). */
+export const CLIPPED_TEXT_MAX_PX = 100_000;
+
 /** One box (or several with the same selector in one module) that cuts a text line. */
 export interface ClippedTextItem {
   /** A short CSS selector of the box, as the module's CSS would name it. */
   readonly selector: string;
   /** The module the box belongs to (nearest `data-caelo-module-id`), or null. */
   readonly moduleId: string | null;
-  /** How far the longest cut line runs past the box's content edge (CSS px). */
+  /**
+   * The custom element whose open shadow root holds the box (a plugin
+   * component, lower-case tag name), or null in the page's own markup.
+   */
+  readonly component: string | null;
+  /**
+   * How much of the longest cut line the box hides: past its padding edge
+   * (`axis` x) or below its bottom padding edge (`axis` y), in CSS px, at
+   * most {@link CLIPPED_TEXT_MAX_PX}.
+   */
   readonly px: number;
   /** How many boxes with this selector in this module cut a line. */
   readonly count: number;
-  /** The start of the first cut text. */
+  /** The start of the first cut text (page text, so untrusted). */
   readonly text: string;
-  /** `error`: a cut line; `warning`: a multi-line `<pre>` listing that scrolls. */
-  readonly severity: "error" | "warning";
   /**
-   * How the box cuts: its `overflow-x`, `ellipsis` for `text-overflow`, or
-   * `page` for the screen's edge when `<html>` / `<body>` hide what sticks
-   * out (the selector then names the element that runs past the edge).
+   * `error`: a cut line; `warning`: a multi-line `<pre>` listing that
+   * scrolls; `info`: a truncation the visitor sees (an ellipsis).
+   */
+  readonly severity: "error" | "warning" | "info";
+  /** Which edge cuts: `x` the box's end edge, `y` its bottom edge. */
+  readonly axis: "x" | "y";
+  /**
+   * How the box cuts: its `overflow-x` (axis x) or `overflow-y` (axis y),
+   * `ellipsis` for `text-overflow`, `line-clamp`, or `page` for the
+   * screen's edge when `<html>` / `<body>` hide what sticks out (the
+   * selector then names the element that runs past the edge).
    */
   readonly overflow: string;
 }
@@ -69,7 +108,7 @@ export interface ClippedTextItem {
 export interface PageOverflowItem {
   readonly selector: string;
   readonly moduleId: string | null;
-  /** How far past the screen's right edge it reaches (CSS px). */
+  /** How far past the screen's edge it reaches (CSS px). */
   readonly px: number;
 }
 
@@ -89,7 +128,7 @@ export interface ClippedTextMeasurement {
 
 const selectorText = z.string().min(1).max(300);
 const moduleIdSchema = z.string().uuid().nullable();
-const px = z.number().int().min(0).max(100_000);
+const px = z.number().int().min(0).max(CLIPPED_TEXT_MAX_PX);
 
 /**
  * The wire shape of a {@link ClippedTextMeasurement}. It crosses process
@@ -98,17 +137,19 @@ const px = z.number().int().min(0).max(100_000);
  */
 export const clippedTextMeasurementSchema = z
   .object({
-    viewportWidth: z.number().int().min(1).max(100_000),
+    viewportWidth: z.number().int().min(1).max(CLIPPED_TEXT_MAX_PX),
     clipped: z
       .array(
         z
           .object({
             selector: selectorText,
             moduleId: moduleIdSchema,
+            component: z.string().min(1).max(100).nullable(),
             px,
-            count: z.number().int().min(1).max(100_000),
+            count: z.number().int().min(1).max(CLIPPED_TEXT_MAX_PX),
             text: z.string().max(200),
-            severity: z.enum(["error", "warning"]),
+            severity: z.enum(["error", "warning", "info"]),
+            axis: z.enum(["x", "y"]),
             overflow: z.string().min(1).max(20),
           })
           .strict(),
@@ -130,8 +171,8 @@ export const clippedTextMeasurementSchema = z
 /**
  * Measure clipped text and page overflow in a rendered document. Runs in
  * the page: it references nothing but its arguments and the document's own
- * window, so `page.evaluate(measureClippedText, options)` serialises it
- * whole, and a same-origin frame's document can be passed as `doc`.
+ * window, so its source can be evaluated in the page whole, and a
+ * same-origin frame's document can be passed as `doc`.
  *
  * @param options - the report caps.
  * @param doc - the document to measure; the global `document` when absent.
@@ -153,13 +194,21 @@ export function measureClippedText(
   const TOLERANCE = 1;
   const MIN_CUT = 2;
   const MAX_ELEMENTS = 50_000;
+  // The wire schema's bound: one 13,000-character line measures 124,520px,
+  // and a value past the bound would fail the whole result.
+  const MAX_PX = 100_000;
   const maxItems = options.maxItems ?? 50;
+  const clampPx = (v: number): number => Math.min(MAX_PX, Math.max(0, Math.round(v)));
   // The layout viewport: on an emulated phone it stays the device width
   // (with `width=device-width`) when content overflows, and it leaves out
   // a classic scrollbar.
   const viewportWidth = html.clientWidth;
   const CUTTING = new Set(["hidden", "clip", "auto", "scroll"]);
   const SKIP_TEXT_IN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "OPTION"]);
+  // Code is text: its tokens are never the items of a scroller.
+  const CODE = new Set(["PRE", "CODE", "KBD", "SAMP"]);
+  // A classless element is an item of a row only when its tag says so.
+  const ITEM_TAGS = new Set(["LI", "A", "BUTTON", "TD", "TH", "DT", "DD", "FIGURE", "ARTICLE"]);
 
   const styles = new Map<Element, CSSStyleDeclaration>();
   const style = (el: Element): CSSStyleDeclaration => {
@@ -169,6 +218,16 @@ export function measureClippedText(
       styles.set(el, s);
     }
     return s;
+  };
+  // The flat tree, as layout sees it: a slotted node lays out in its slot,
+  // the top of a shadow root in its host.
+  const parentOf = (n: Node): Element | null => {
+    const slot = (n as Element | Text).assignedSlot;
+    if (slot) return slot;
+    const p = n.parentNode;
+    if (!p) return null;
+    if (p.nodeType === 11) return (p as ShadowRoot).host ?? null;
+    return p.nodeType === 1 ? (p as Element) : null;
   };
   const describe = (el: Element): string => {
     const classes = [...el.classList].filter((c) => /^-?[_a-zA-Z][\w-]*$/.test(c)).slice(0, 2);
@@ -182,21 +241,29 @@ export function measureClippedText(
   const selectorOf = (el: Element): string => {
     const own = describe(el);
     if (own.startsWith(".") || own.startsWith("#")) return own.slice(0, 300);
-    for (let a = el.parentElement; a && a !== html; a = a.parentElement) {
+    for (let a = parentOf(el); a && a !== html; a = parentOf(a)) {
       const named = describe(a);
       if (named.startsWith(".") || named.startsWith("#")) return `${named} ${own}`.slice(0, 300);
     }
     return own;
   };
   const moduleOf = (el: Element): string | null => {
-    const id = el.closest("[data-caelo-module-id]")?.getAttribute("data-caelo-module-id") ?? null;
-    return id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
-      ? id.toLowerCase()
-      : null;
+    for (let a: Element | null = el; a; a = parentOf(a)) {
+      const id = a.getAttribute("data-caelo-module-id");
+      if (id === null) continue;
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+        ? id.toLowerCase()
+        : null;
+    }
+    return null;
+  };
+  const componentOf = (el: Element): string | null => {
+    const root = el.getRootNode();
+    return root.nodeType === 11 ? (root as ShadowRoot).host.tagName.toLowerCase() : null;
   };
   // Text counts while it has a box. Transparent or `visibility: hidden`
-  // text is measured too: a section that fades in on scroll starts at
-  // opacity 0, and a hidden dropdown shows the same cut line once it opens.
+  // text is measured too: a hidden dropdown shows the same cut line once
+  // it opens.
   const rendered = (el: Element): boolean => {
     const check = (el as Element & { checkVisibility?: () => boolean }).checkVisibility;
     return typeof check === "function" ? check.call(el) : true;
@@ -206,62 +273,141 @@ export function measureClippedText(
     return flat.length > 60 ? `${flat.slice(0, 59)}…` : flat;
   };
 
+  // Hidden on purpose, so neither clipped nor measured: a box of a few
+  // pixels that clips (`.sr-only`, `.visually-hidden`, a collapsed panel),
+  // a `clip` / `clip-path` that leaves nothing, or an `aria-hidden` subtree
+  // (a big decorative word behind a hero).
+  const clipsToNothing = (el: Element, s: CSSStyleDeclaration): boolean => {
+    if ((s.position === "absolute" || s.position === "fixed") && s.clip.startsWith("rect(")) {
+      const [top, right, bottom, left] = s.clip
+        .slice(5, -1)
+        .split(/[\s,]+/)
+        .map((v) => (v === "auto" ? null : Number.parseFloat(v)));
+      if (right != null && left != null && right - left < 4) return true;
+      if (bottom != null && top != null && bottom - top < 4) return true;
+    }
+    const cp = s.clipPath;
+    if (cp.startsWith("inset(")) {
+      const he = el as HTMLElement;
+      const bw = he.offsetWidth ?? 0;
+      const bh = he.offsetHeight ?? 0;
+      const [t = "0", r = t, b = t, l = r] = (cp.slice(6, -1).split(/\s+round\s+/)[0] ?? "")
+        .trim()
+        .split(/\s+/);
+      const len = (v: string, size: number): number =>
+        v.endsWith("%") ? (Number.parseFloat(v) / 100) * size : Number.parseFloat(v) || 0;
+      if (bw - len(l, bw) - len(r, bw) < 4 || bh - len(t, bh) - len(b, bh) < 4) return true;
+    }
+    return /^(circle|ellipse)\(\s*0(px|%)?[\s)]/.test(cp);
+  };
+  const concealed = new Map<Element, boolean>();
+  const isConcealed = (el: Element | null): boolean => {
+    if (!el || el === html) return false;
+    const known = concealed.get(el);
+    if (known !== undefined) return known;
+    const s = style(el);
+    const tinyClip =
+      el !== body &&
+      s.display !== "inline" &&
+      s.display !== "contents" &&
+      (s.overflowX !== "visible" || s.overflowY !== "visible") &&
+      (el.clientWidth < 4 || el.clientHeight < 4);
+    const v =
+      el.getAttribute("aria-hidden") === "true" ||
+      tinyClip ||
+      clipsToNothing(el, s) ||
+      isConcealed(parentOf(el));
+    concealed.set(el, v);
+    return v;
+  };
+
   // Overflow on <body> moves to the viewport when <html> leaves it visible.
   const htmlOverflowX = style(html).overflowX;
   const bodyPropagates = htmlOverflowX === "visible";
   const viewportOverflowX = bodyPropagates ? style(body).overflowX : htmlOverflowX;
   const viewportCuts = viewportOverflowX === "hidden" || viewportOverflowX === "clip";
+  const pageRtl = style(body).direction === "rtl";
 
-  // 1. The boxes that can cut a line: a clipping or scrolling overflow-x,
-  //    a real size (a screen-reader-only box of a pixel is hidden by design)
-  //    and content wider than the box.
-  const all = body.querySelectorAll("*");
-  const truncatedWalk = all.length > MAX_ELEMENTS;
-  const cutters = new Set<Element>();
-  for (let i = 0; i < all.length && i < MAX_ELEMENTS; i += 1) {
-    const el = all[i] as Element;
-    if (el.closest("svg")) continue;
-    const s = style(el);
-    if (!CUTTING.has(s.overflowX)) continue;
-    if (el.clientWidth < 4 || el.clientHeight < 4) continue;
-    if (el.scrollWidth <= el.clientWidth + TOLERANCE && s.overflowX !== "clip") continue;
-    cutters.add(el);
+  // Every element, the open shadow roots' included (plugin components),
+  // and the roots whose text is walked.
+  const roots: (HTMLElement | ShadowRoot)[] = [body];
+  const all: Element[] = [];
+  let truncatedWalk = false;
+  for (let i = 0; i < roots.length && !truncatedWalk; i += 1) {
+    const found = (roots[i] as HTMLElement | ShadowRoot).querySelectorAll("*");
+    for (const el of Array.from(found)) {
+      if (all.length >= MAX_ELEMENTS) {
+        truncatedWalk = true;
+        break;
+      }
+      all.push(el);
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
   }
-  if (!bodyPropagates && CUTTING.has(style(body).overflowX)) cutters.add(body);
 
-  // The cutting boxes around an element, innermost first (memoised: text
-  // nodes of one paragraph share their ancestors).
+  // 1. The boxes that can cut a line: a real size, and content that runs
+  //    past them sideways (a clipping or scrolling overflow-x) or below
+  //    them (overflow-y hidden or clip hides it; auto or scroll lets the
+  //    visitor scroll to it, which only says where the line is).
+  interface Box {
+    readonly cutsX: boolean;
+    readonly y: "hides" | "scrolls" | null;
+  }
+  const boxes = new Map<Element, Box>();
+  const consider = (el: Element): void => {
+    const s = style(el);
+    if (s.display === "inline" || s.display === "contents") return;
+    if (s.overflowX === "visible" && s.overflowY === "visible") return;
+    if (el.clientWidth < 4 || el.clientHeight < 4) return;
+    const cutsX =
+      CUTTING.has(s.overflowX) &&
+      (s.overflowX === "clip" || el.scrollWidth > el.clientWidth + TOLERANCE);
+    const overY = s.overflowY === "clip" || el.scrollHeight > el.clientHeight + TOLERANCE;
+    const y = !overY
+      ? null
+      : s.overflowY === "hidden" || s.overflowY === "clip"
+        ? "hides"
+        : s.overflowY === "auto" || s.overflowY === "scroll"
+          ? "scrolls"
+          : null;
+    if (cutsX || y !== null) boxes.set(el, { cutsX, y });
+  };
+  for (const el of all) {
+    if (el.closest("svg") || isConcealed(el)) continue;
+    consider(el);
+  }
+  if (!bodyPropagates) consider(body);
+
+  // The boxes around an element, innermost first (memoised: text nodes of
+  // one paragraph share their ancestors).
   const chains = new Map<Element, readonly Element[]>();
   const chainOf = (el: Element | null): readonly Element[] => {
     if (!el || el === html) return [];
     const known = chains.get(el);
     if (known) return known;
-    const outer = chainOf(el.parentElement);
-    const chain = cutters.has(el) ? [el, ...outer] : outer;
+    const outer = chainOf(parentOf(el));
+    const chain = boxes.has(el) ? [el, ...outer] : outer;
     chains.set(el, chain);
     return chain;
   };
 
   // A box as the text inside it is compared with: positions in the box's
-  // own layout pixels, from its padding box's left edge, independent of how
-  // far it is scrolled and of a `transform: scale()` on it or around it
-  // (the rectangles are drawn scaled, `clientWidth` is not).
+  // own layout pixels, from its padding box's top-left edge, independent of
+  // how far it is scrolled and of a `transform: scale()` on it or around it
+  // (the rectangles are drawn scaled, `clientWidth` is not). Overflow clips
+  // at the padding edge, so that is the edge a line is measured against.
   interface Frame {
     /** The box, or <body> for the screen. */
     readonly el: Element;
     readonly width: number;
     readonly height: number;
-    readonly padLeft: number;
-    readonly padRight: number;
     readonly rtl: boolean;
-    /** Screen pixels per layout pixel. */
-    readonly scale: number;
-    local(r: DOMRectReadOnly): {
-      left: number;
-      right: number;
-      top: number;
-      bottom: number;
-    };
+    readonly cutsX: boolean;
+    readonly y: "hides" | "scrolls" | null;
+    /** Screen pixels per layout pixel, sideways and downwards. */
+    readonly scaleX: number;
+    readonly scaleY: number;
+    local(r: DOMRectReadOnly): { left: number; right: number; top: number; bottom: number };
   }
   const frames = new Map<Element, Frame | null>();
   /** The box's frame, or null when it is drawn at no size (`scale(0)`). */
@@ -269,11 +415,11 @@ export function measureClippedText(
     const known = frames.get(box);
     if (known !== undefined) return known;
     const r = box.getBoundingClientRect();
-    const s = style(box);
+    const kind = boxes.get(box);
     const ow = (box as HTMLElement).offsetWidth || 0;
     const oh = (box as HTMLElement).offsetHeight || 0;
     let frame: Frame | null = null;
-    if (r.width > 0 && r.height > 0) {
+    if (r.width > 0 && r.height > 0 && kind) {
       const sx = ow > 0 ? r.width / ow : 1;
       const sy = oh > 0 ? r.height / oh : 1;
       const x0 = box.clientLeft - box.scrollLeft;
@@ -282,10 +428,11 @@ export function measureClippedText(
         el: box,
         width: box.clientWidth,
         height: box.clientHeight,
-        padLeft: Number.parseFloat(s.paddingLeft) || 0,
-        padRight: Number.parseFloat(s.paddingRight) || 0,
-        rtl: s.direction === "rtl",
-        scale: sx,
+        rtl: style(box).direction === "rtl",
+        cutsX: kind.cutsX,
+        y: kind.y,
+        scaleX: sx,
+        scaleY: sy,
         local: (q) => ({
           left: (q.left - r.left) / sx - x0,
           right: (q.right - r.left) / sx - x0,
@@ -297,15 +444,18 @@ export function measureClippedText(
     frames.set(box, frame);
     return frame;
   };
-  // The screen, when <html> / <body> hide what runs past its edge.
+  // The screen, when <html> / <body> hide what runs past its edge: in
+  // document coordinates, so a line below the first screen is measured too.
+  // A right-to-left page overflows to the left, past 0.
   const screen: Frame = {
     el: body,
     width: viewportWidth,
     height: Number.POSITIVE_INFINITY,
-    padLeft: 0,
-    padRight: 0,
-    rtl: false,
-    scale: 1,
+    rtl: pageRtl,
+    cutsX: true,
+    y: null,
+    scaleX: 1,
+    scaleY: 1,
     local: (q) => ({
       left: q.left + w.scrollX,
       right: q.right + w.scrollX,
@@ -318,12 +468,12 @@ export function measureClippedText(
       ? b.right <= f.width + TOLERANCE && b.right > TOLERANCE
       : b.left >= -TOLERANCE && b.left < f.width - TOLERANCE;
   const cutOf = (f: Frame, b: { left: number; right: number }): number =>
-    f.rtl ? f.padLeft - b.left : b.right - (f.width - f.padRight);
+    f.rtl ? -b.left : b.right - f.width;
 
   // The block a line of text belongs to: the nearest ancestor that is not
   // inline-level (syntax tokens and inline-blocks sit on their parent's line).
   const lineContainerOf = (from: Element, stop: Element): Element => {
-    for (let el: Element | null = from; el && el !== stop; el = el.parentElement) {
+    for (let el: Element | null = from; el && el !== stop; el = parentOf(el)) {
       const display = style(el).display;
       if (!display.startsWith("inline") && display !== "contents") return el;
     }
@@ -335,11 +485,14 @@ export function measureClippedText(
   // next token, `pricing-refresh`, begins exactly at the edge. Only a row
   // with no text inside the box (an off-screen slide, text moved out on
   // purpose) was moved out whole.
-  const rowStartsInside = (node: Node, f: Frame, line: DOMRectReadOnly): boolean => {
-    const container = lineContainerOf(node.parentElement as Element, f.el);
+  const rowStartsInside = (node: Text, from: Element, f: Frame, line: DOMRectReadOnly): boolean => {
+    const container = lineContainerOf(from, f.el);
     if (container !== f.el && !startsInside(f, f.local(container.getBoundingClientRect()))) {
       return false;
     }
+    // A range spans one tree: across a shadow boundary the container's own
+    // start decides.
+    if (container.getRootNode() !== node.getRootNode()) return container !== f.el;
     const before = d.createRange();
     before.setStart(container, 0);
     before.setEnd(node, 0);
@@ -351,19 +504,51 @@ export function measureClippedText(
     return false;
   };
 
-  // A scroller or carousel moves whole items: the cut line fits a block
-  // item no wider than the box, laid beside a sibling item.
+  const inCodeMemo = new Map<Element, boolean>();
+  const inCode = (el: Element | null): boolean => {
+    if (!el || el === html) return false;
+    const known = inCodeMemo.get(el);
+    if (known !== undefined) return known;
+    const v = CODE.has(el.tagName) || inCode(parentOf(el));
+    inCodeMemo.set(el, v);
+    return v;
+  };
+  const kindOf = (el: Element): string => `${el.tagName}.${el.classList[0] ?? ""}`;
+  const siblingsOf = (el: Element): readonly Element[] =>
+    el.assignedSlot
+      ? el.assignedSlot.assignedElements()
+      : el.parentNode
+        ? Array.from((el.parentNode as ParentNode).children)
+        : [];
+  // Text of the row itself, between its items (`$ <span>…</span>`): then
+  // the row is a text run, not a row of items.
+  const rowHasLooseText = (item: Element): boolean => {
+    const nodes = item.assignedSlot
+      ? item.assignedSlot.assignedNodes()
+      : Array.from(item.parentNode?.childNodes ?? []);
+    return nodes.some((n) => n.nodeType === 3 && (n.nodeValue ?? "").trim().length > 0);
+  };
+
+  // A scroller or carousel moves whole items: the cut line fits an item no
+  // wider than the box, and items of the same kind lie beside it on its row
+  // and make up the row on their own; or the item is a snap item of a
+  // scroll-snap container. Code, one text run, and a label next to a
+  // command are text, never items.
   const movesWholeItem = (from: Element, f: Frame, line: DOMRectReadOnly): boolean => {
-    for (let el: Element | null = from; el && el !== f.el; el = el.parentElement) {
-      const display = style(el).display;
-      if (display === "inline" || display === "contents") continue;
+    if (inCode(from)) return false;
+    const snapping = (style(f.el).scrollSnapType || "none") !== "none";
+    for (let el: Element | null = from; el && el !== f.el; el = parentOf(el)) {
+      const s = style(el);
+      if (s.display === "contents") continue;
       const r = el.getBoundingClientRect();
-      if (r.width / f.scale > f.width + TOLERANCE) continue;
+      if (r.width / f.scaleX > f.width + TOLERANCE) continue;
       if (line.left < r.left - TOLERANCE || line.right > r.right + TOLERANCE) continue;
-      const parent: Element | null = el.parentElement;
-      if (!parent) continue;
-      for (const sibling of Array.from(parent.children)) {
-        if (sibling === el) continue;
+      if (snapping && (s.scrollSnapAlign || "none") !== "none") return true;
+      if (el.classList.length === 0 && !ITEM_TAGS.has(el.tagName)) continue;
+      if (rowHasLooseText(el)) continue;
+      const kind = kindOf(el);
+      for (const sibling of siblingsOf(el)) {
+        if (sibling === el || kindOf(sibling) !== kind) continue;
         const sr = sibling.getBoundingClientRect();
         if (sr.width === 0 || sr.height === 0) continue;
         const sameRow = Math.min(sr.bottom, r.bottom) - Math.max(sr.top, r.top) > 0;
@@ -377,19 +562,66 @@ export function measureClippedText(
   // A cut line of a multi-line <pre> listing in a box the visitor can
   // scroll is a warning: long code lines may scroll, a one-line snippet may not.
   const scrollingListing = (from: Element, box: Element): boolean => {
-    const pre = from.closest("pre");
+    let pre: Element | null = from;
+    while (pre && pre.tagName !== "PRE") pre = parentOf(pre);
     if (!pre) return false;
     const overflow = style(box).overflowX;
     if (overflow !== "auto" && overflow !== "scroll") return false;
     return (pre.textContent ?? "").trim().split("\n").length >= 2;
   };
 
-  // The element that carries a line past the screen's edge: the outermost
-  // ancestor below <body> that reaches past it.
-  const runsPastScreen = (from: Element): Element => {
+  // Downwards, only the box's own flow is cut by accident: a line moved by
+  // a transform or absolute positioning (a hover overlay that slides in, a
+  // parallax layer) sits outside on purpose.
+  const inFlowWithin = (from: Element, box: Element): boolean => {
+    for (let el: Element | null = from; el && el !== box; el = parentOf(el)) {
+      const s = style(el);
+      if (s.position === "absolute" || s.position === "fixed" || s.transform !== "none") {
+        return false;
+      }
+    }
+    return true;
+  };
+  // A region a collapsed control declares (`aria-expanded="false"` +
+  // `aria-controls`, a "Read more" toggle) hides its rest on purpose.
+  const collapsedIds = new Set<string>();
+  for (const control of Array.from(d.querySelectorAll('[aria-expanded="false"][aria-controls]'))) {
+    for (const id of (control.getAttribute("aria-controls") ?? "").split(/\s+/)) {
+      if (id) collapsedIds.add(id);
+    }
+  }
+  const collapsedRegion = (box: Element): boolean => {
+    if (collapsedIds.size === 0) return false;
+    for (let el: Element | null = box; el && el !== html; el = parentOf(el)) {
+      if (el.id && collapsedIds.has(el.id)) return true;
+    }
+    return false;
+  };
+  // A line box can be taller than its line-height (the font's ascent and
+  // descent): what reaches into that half-leading carries no ink.
+  const slackOf = (from: Element, height: number): number => {
+    const lineHeight = Number.parseFloat(style(from).lineHeight);
+    return Number.isFinite(lineHeight) && height > lineHeight ? (height - lineHeight) / 2 : 0;
+  };
+  const lineClamped = (box: Element): boolean => {
+    const s = style(box);
+    return ["-webkit-line-clamp", "line-clamp"].some((p) => {
+      const v = s.getPropertyValue(p).trim();
+      return v !== "" && v !== "none";
+    });
+  };
+
+  // The element that carries a line past the frame's edge: the outermost
+  // ancestor below the frame (or <body>) that reaches past it.
+  const runsPast = (from: Element, f: Frame): Element => {
     let found = from;
-    for (let el: Element | null = from; el && el !== body && el !== html; el = el.parentElement) {
-      if (el.getBoundingClientRect().right + w.scrollX > viewportWidth + TOLERANCE) found = el;
+    for (
+      let el: Element | null = from;
+      el && el !== f.el && el !== body && el !== html;
+      el = parentOf(el)
+    ) {
+      const b = f.local(el.getBoundingClientRect());
+      if (f.rtl ? b.left < -TOLERANCE : b.right > f.width + TOLERANCE) found = el;
     }
     return found;
   };
@@ -397,117 +629,166 @@ export function measureClippedText(
   interface Cut {
     px: number;
     text: string;
-    severity: "error" | "warning";
+    severity: "error" | "warning" | "info";
     overflow: string;
   }
-  const cuts = new Map<Element, Cut>();
-  const record = (el: Element, cut: number, text: string, listing: boolean, overflow: string) => {
-    const known = cuts.get(el);
+  const cuts = { x: new Map<Element, Cut>(), y: new Map<Element, Cut>() };
+  const record = (
+    axis: "x" | "y",
+    el: Element,
+    cut: number,
+    text: string,
+    severity: Cut["severity"],
+    overflow: string,
+  ): void => {
+    const known = cuts[axis].get(el);
     if (!known) {
-      cuts.set(el, {
-        px: cut,
-        text: snippet(text),
-        severity: listing ? "warning" : "error",
-        overflow,
-      });
+      cuts[axis].set(el, { px: cut, text: snippet(text), severity, overflow });
       return;
     }
     known.px = Math.max(known.px, cut);
-    if (!listing) known.severity = "error";
+    if (severity === "error") known.severity = "error";
   };
-  const overflowOf = (box: Element): string => {
-    const s = style(box);
-    return s.textOverflow && s.textOverflow !== "clip" ? "ellipsis" : s.overflowX;
-  };
-  /**
-   * How `line` fares in frame `f`: `hidden` when the frame hides it whole
-   * (vertically, or moved out of it), else the pixels it runs past the
-   * frame's content edge (below MIN_CUT: it fits).
-   */
-  const judge = (node: Node, f: Frame, line: DOMRectReadOnly): number | "hidden" => {
-    const b = f.local(line);
-    // A line the box hides vertically is not this rule's concern.
-    if (b.bottom <= TOLERANCE || b.top >= f.height - TOLERANCE) return "hidden";
-    if (!startsInside(f, b) && !rowStartsInside(node, f, line)) return "hidden";
-    return cutOf(f, b);
-  };
-  const walker = d.createTreeWalker(body, 4 /* NodeFilter.SHOW_TEXT */);
-  const range = d.createRange();
-  const parentRendered = new Map<Element, boolean>();
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node.nodeValue ?? "";
-    if (text.trim().length === 0) continue;
-    const parent = node.parentElement;
-    if (!parent || SKIP_TEXT_IN.has(parent.tagName) || parent.closest("svg")) continue;
-    const chain = chainOf(parent);
-    if (chain.length === 0 && !viewportCuts) continue;
-    let shown = parentRendered.get(parent);
-    if (shown === undefined) {
-      shown = rendered(parent);
-      parentRendered.set(parent, shown);
+  // A sideways cut: <body> as a box is the page, and the selector names
+  // what runs past it; `text-overflow` shows an ellipsis.
+  const recordX = (from: Element, f: Frame, cut: number, text: string): void => {
+    if (f === screen || f.el === body) {
+      record("x", runsPast(from, f), cut, text, "error", "page");
+      return;
     }
-    if (!shown) continue;
-    range.selectNodeContents(node);
-    const lines = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
-    for (const line of lines) {
-      let settled = false;
-      for (const box of chain) {
-        const f = frameOf(box);
-        const verdict = f ? judge(node, f, line) : "hidden";
-        if (verdict === "hidden") {
+    const s = style(f.el);
+    if (s.textOverflow && s.textOverflow !== "clip") {
+      record("x", f.el, cut, text, "info", "ellipsis");
+      return;
+    }
+    record("x", f.el, cut, text, scrollingListing(from, f.el) ? "warning" : "error", s.overflowX);
+  };
+
+  for (const root of roots) {
+    const walker = d.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+    const range = d.createRange();
+    const parentRendered = new Map<Element, boolean>();
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const node = n as Text;
+      const text = node.nodeValue ?? "";
+      if (text.trim().length === 0) continue;
+      const parent = parentOf(node);
+      if (!parent || SKIP_TEXT_IN.has(parent.tagName) || parent.closest("svg")) continue;
+      if (isConcealed(parent)) continue;
+      const chain = chainOf(parent);
+      if (chain.length === 0 && !viewportCuts) continue;
+      let shown = parentRendered.get(parent);
+      if (shown === undefined) {
+        shown = rendered(parent);
+        parentRendered.set(parent, shown);
+      }
+      if (!shown) continue;
+      range.selectNodeContents(node);
+      const lines = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+      for (const line of lines) {
+        let settled = false;
+        // Set once a box bounds the line's height (it scrolls the line out
+        // of its window, or lets it run below): the boxes around it never
+        // see the line at that height.
+        let placedY = false;
+        for (const box of chain) {
+          const f = frameOf(box);
+          if (!f) {
+            settled = true;
+            break;
+          }
+          const b = f.local(line);
+          if (f.y !== null && !placedY) {
+            // Above a box that hides or scrolls: moved or scrolled away.
+            if (b.bottom <= TOLERANCE) {
+              settled = true;
+              break;
+            }
+            if (f.y === "hides") {
+              const wholly = b.top >= f.height - TOLERANCE;
+              const deliberate = !inFlowWithin(parent, box) || collapsedRegion(box);
+              const below = b.bottom - f.height - slackOf(parent, b.bottom - b.top);
+              if (deliberate && wholly) {
+                settled = true;
+                break;
+              }
+              if (!deliberate && below >= MIN_CUT) {
+                settled = true;
+                const clamped = lineClamped(box);
+                record(
+                  "y",
+                  box,
+                  below,
+                  text,
+                  clamped ? "info" : "error",
+                  clamped ? "line-clamp" : style(box).overflowY,
+                );
+                break;
+              }
+            }
+            if (b.bottom > f.height + TOLERANCE) placedY = true;
+          }
+          if (!f.cutsX) continue;
+          if (!startsInside(f, b) && !rowStartsInside(node, parent, f, line)) {
+            settled = true;
+            break;
+          }
+          const cut = cutOf(f, b);
+          if (cut < MIN_CUT) continue;
           settled = true;
+          if (!movesWholeItem(parent, f, line)) recordX(parent, f, cut, text);
           break;
         }
-        if (verdict < MIN_CUT || !f) continue;
-        settled = true;
-        if (!movesWholeItem(parent, f, line)) {
-          record(box, verdict, text, scrollingListing(parent, box), overflowOf(box));
-        }
-        break;
+        // Overflow hidden on <html> / <body>: the screen's edge cuts what no
+        // box inside cut already.
+        if (settled || !viewportCuts) continue;
+        const b = screen.local(line);
+        if (!startsInside(screen, b) && !rowStartsInside(node, parent, screen, line)) continue;
+        const cut = cutOf(screen, b);
+        if (cut < MIN_CUT || movesWholeItem(parent, screen, line)) continue;
+        recordX(parent, screen, cut, text);
       }
-      // Overflow hidden on <html> / <body>: the screen's edge cuts what no
-      // box inside cut already.
-      if (settled || !viewportCuts) continue;
-      const verdict = judge(node, screen, line);
-      if (verdict === "hidden" || verdict < MIN_CUT) continue;
-      if (movesWholeItem(parent, screen, line)) continue;
-      record(runsPastScreen(parent), verdict, text, false, "page");
     }
   }
 
   // Boxes with one selector in one module (the cards of a grid) are one entry.
   const groups = new Map<string, ClippedTextItem & { count: number; px: number }>();
-  for (const [el, cut] of cuts) {
-    const selector = selectorOf(el);
-    const moduleId = moduleOf(el);
-    const key = `${moduleId ?? ""}|${selector}|${cut.severity}|${cut.overflow}`;
-    const px = Math.round(cut.px);
-    const known = groups.get(key);
-    if (known) {
-      known.count += 1;
-      known.px = Math.max(known.px, px);
-      continue;
+  for (const axis of ["x", "y"] as const) {
+    for (const [el, cut] of cuts[axis]) {
+      const selector = selectorOf(el);
+      const moduleId = moduleOf(el);
+      const component = componentOf(el);
+      const key = [moduleId, component, selector, axis, cut.severity, cut.overflow].join("|");
+      const px = clampPx(cut.px);
+      const known = groups.get(key);
+      if (known) {
+        known.count += 1;
+        known.px = Math.max(known.px, px);
+        continue;
+      }
+      groups.set(key, {
+        selector,
+        moduleId,
+        component,
+        px,
+        count: 1,
+        text: cut.text,
+        severity: cut.severity,
+        axis,
+        overflow: cut.overflow,
+      });
     }
-    groups.set(key, {
-      selector,
-      moduleId,
-      px,
-      count: 1,
-      text: cut.text,
-      severity: cut.severity,
-      overflow: cut.overflow,
-    });
   }
+  const rank = { error: 0, warning: 1, info: 2 } as const;
   const clipped = [...groups.values()].sort(
     (a, b) =>
-      (a.severity === b.severity ? 0 : a.severity === "error" ? -1 : 1) ||
-      b.px - a.px ||
-      a.selector.localeCompare(b.selector),
+      rank[a.severity] - rank[b.severity] || b.px - a.px || a.selector.localeCompare(b.selector),
   );
 
   // 2. A page wider than the screen: it scrolls sideways, and the outermost
   //    elements that reach past the edge (inside no box that clips them,
   //    never in or at `position: fixed`, which does not scroll) are named.
+  //    A right-to-left page reaches past the left edge.
   let pageOverflow: ClippedTextMeasurement["pageOverflow"] = null;
   const pageWidth = Math.max(html.scrollWidth, body.scrollWidth);
   const over = pageWidth - viewportWidth;
@@ -515,18 +796,17 @@ export function measureClippedText(
   if (!viewportCuts && over >= MIN_CUT) {
     const sticksOut = new Set<Element>();
     const culprits: PageOverflowItem[] = [];
-    for (let i = 0; i < all.length && i < MAX_ELEMENTS; i += 1) {
-      const el = all[i] as Element;
+    for (const el of all) {
       const s = style(el);
       if (s.position === "fixed" || (el.closest("svg") !== null && el.tagName !== "svg")) continue;
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      const reach = r.right + w.scrollX - viewportWidth;
+      const reach = pageRtl ? -(r.left + w.scrollX) : r.right + w.scrollX - viewportWidth;
       if (reach < MIN_CUT) continue;
       sticksOut.add(el);
       let outermost = true;
       let contained = false;
-      for (let a = el.parentElement; a && a !== body && a !== html; a = a.parentElement) {
+      for (let a = parentOf(el); a && a !== body && a !== html; a = parentOf(a)) {
         if (sticksOut.has(a)) {
           outermost = false;
           break;
@@ -544,15 +824,50 @@ export function measureClippedText(
         culpritsTruncated = true;
         continue;
       }
-      culprits.push({ selector: selectorOf(el), moduleId: moduleOf(el), px: Math.round(reach) });
+      culprits.push({ selector: selectorOf(el), moduleId: moduleOf(el), px: clampPx(reach) });
     }
-    pageOverflow = { px: Math.round(over), culprits };
+    pageOverflow = { px: clampPx(over), culprits };
   }
 
   return {
-    viewportWidth: Math.max(1, Math.round(viewportWidth)),
+    viewportWidth: Math.min(MAX_PX, Math.max(1, Math.round(viewportWidth))),
     clipped: clipped.slice(0, maxItems),
     pageOverflow,
     truncated: truncatedWalk || culpritsTruncated || clipped.length > maxItems,
   };
+}
+
+/**
+ * Measure a same-origin document once its web fonts are in, for the
+ * operator's capture frame (the chat panel): a web font wider than its
+ * fallback can turn a fitting line into a cut one. Throws when the fonts
+ * are still loading after `fontTimeoutMs`, so the result says the
+ * measurement is missing instead of reporting a fallback font's layout.
+ *
+ * @param doc - the frame's document.
+ * @param options - the report caps, and how long to wait for fonts (3 s).
+ */
+export async function measureClippedTextWhenFontsReady(
+  doc: Document,
+  options: ClippedTextOptions & { readonly fontTimeoutMs?: number } = {},
+): Promise<ClippedTextMeasurement> {
+  const timeoutMs = options.fontTimeoutMs ?? 3000;
+  // Lay the frame out first: a web font starts loading only once text
+  // needs it, and `fonts.ready` does not wait for a load not yet started.
+  doc.body?.getBoundingClientRect();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const loaded = await Promise.race([
+    doc.fonts.ready.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (!loaded || doc.fonts.status !== "loaded") {
+    throw new Error(`the page's web fonts were still loading after ${timeoutMs} ms`);
+  }
+  return measureClippedText(
+    options.maxItems === undefined ? {} : { maxItems: options.maxItems },
+    doc,
+  );
 }

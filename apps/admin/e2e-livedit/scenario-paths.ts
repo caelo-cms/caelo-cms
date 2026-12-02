@@ -180,6 +180,9 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       `${A}/ops/links*.ts`,
       `${A}/stage/**`,
       `${A}/quality/**`,
+      // The layout check's measurement: the Stage's audit and every
+      // screenshot_page result run it (the scenario that found the clipped pill).
+      `${SHARED}/clipped-text.ts`,
       // #1359 — the Stage's audit runs as a reporting job (in-process on the
       // CI install; the GCP job shares the protocol, dispatch and lease).
       `${A}/reporting-jobs/**`,
