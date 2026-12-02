@@ -236,4 +236,4 @@ reaches the live page with the next plugin-data tick.
 | Module templates | `plugin-host/src/page-data/module-templates.ts`, `admin-core/src/ops/content/module-templates.ts`, tools `insert-module-template.ts`, `list-module-templates.ts` |
 | Contract check | `admin-core/src/quality/checks/plugin-module-contract{,-source}.ts` |
 | Schema | `cms_admin` 1050 (regions), 1051 (module origin) |
-| Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |
+| Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,page-data-build,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |
