@@ -52,7 +52,7 @@ export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {
   "modules.list":
     "FIXME(#1853) under a generic plan its buffers follow the closed history (112 → 379)",
   "modules.update":
-    "FIXME(#1853) under a generic plan its buffers follow the closed history (1,102 → 5,701)",
+    "FIXME(#1853) under a generic plan its buffers follow the closed history (285 → 4,893)",
   "quality_audits.classify_stage":
     "FIXME(#1853) under a generic plan an isolated chat's classification follows the closed history (16,480 → 21,591 buffers)",
 };
@@ -77,7 +77,8 @@ export interface AllowlistCeiling {
 export const ALLOWLIST_CEILINGS: Readonly<Record<string, AllowlistCeiling>> = {
   "pages.list": { statements: [12, 13], rows: 10, buffers: 14.9 },
   "content_instances.list": { statements: [6, 6], rows: 9.99, buffers: 10.53 },
-  "lists.list": { statements: [15, 15], rows: 7, buffers: 3.58 },
+  // 3.58x until #1899: recorded with a cold connection's first-run cost in both runs.
+  "lists.list": { statements: [15, 15], rows: 7, buffers: 9.24 },
   "chat.list_open_changes": { statements: [20, 20], rows: 1.33, buffers: 1.21 },
   "pages.search {query}": { statements: [15, 15], rows: 1, buffers: 10.13 },
 };
@@ -91,7 +92,8 @@ export const HISTORY_ALLOWLIST_CEILINGS: Readonly<Record<string, AllowlistCeilin
     buffers: 1.55,
   },
   "modules.list": { statements: [6, 6], rows: 1.23, buffers: 3.38 },
-  "modules.update": { statements: [18, 18], rows: 1, buffers: 5.17 },
+  // 5.17x until #1899, recorded with a cold connection's first-run cost in both phases.
+  "modules.update": { statements: [18, 18], rows: 1, buffers: 17.17 },
   "quality_audits.classify_stage": { statements: [8, 8], rows: 1, buffers: 1.31 },
 };
 
