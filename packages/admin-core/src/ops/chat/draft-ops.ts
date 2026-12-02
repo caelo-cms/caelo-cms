@@ -41,6 +41,7 @@ import {
   discardChatRedirectChanges,
   settleStagedChatRedirectChanges,
 } from "../../redirects/lifecycle.js";
+import { referencesLeftToBuild } from "../../stage/references-checked-by-build.js";
 import { mergeWindowToMain, STAGE_CHANGED_PREFIX } from "./publish.js";
 
 type Tx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
@@ -216,6 +217,8 @@ export const mergeDraftToMainOp = defineOperation({
         honourStageFilter: false,
         recordPublishMarks: false,
         sinceLastStagedAt: true,
+        // #1873 — the Stage flow's merge leaves it to the build that follows.
+        checkReferences: !referencesLeftToBuild(),
       },
     );
     if (!merged.ok) return err(merged.error);

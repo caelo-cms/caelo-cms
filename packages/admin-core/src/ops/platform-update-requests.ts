@@ -60,6 +60,7 @@ import {
   sessionHashSchema,
 } from "../security/step-up/gate.js";
 import { type UpgraderTrigger, UpgraderTriggerError } from "../security/upgrader/job-trigger.js";
+import { offeredPluginChanges, readOfferedPluginChanges } from "./plugins/release_preapproval.js";
 
 const handlerError = (operation: string, message: string) =>
   err({ kind: "HandlerError" as const, operation, message });
@@ -608,15 +609,22 @@ export const platformUpdatesGetOp = defineOperation({
   output: z.object({
     request: platformUpdateRequestSchema.nullable(),
     events: z.array(platformUpdateEventSchema),
+    /**
+     * #1894 — what the release offered now changes of the shipped plugins
+     * this install runs, and which changes the Owner has approved ahead, so
+     * the AI can tell the operator what installing it will ask of them.
+     */
+    offered: offeredPluginChanges,
   }),
   handler: async (_ctx, input, tx) => {
     const where = input.requestId ? sql`r.id = ${input.requestId}::uuid` : sql`true`;
     const [request] = await readRequests(tx, where, 1);
+    const offered = await readOfferedPluginChanges(tx);
     if (!request) {
       if (input.requestId) {
         return handlerError("platform_updates.get", `No update request ${input.requestId}.`);
       }
-      return ok({ request: null, events: [] });
+      return ok({ request: null, events: [], offered });
     }
     const events = (await tx.execute(sql`
       SELECT id, at, phase, level, message FROM platform_update_events
@@ -632,6 +640,7 @@ export const platformUpdatesGetOp = defineOperation({
     }[];
     return ok({
       request,
+      offered,
       events: events.map((e) => ({
         id: Number(e.id),
         at: iso(e.at) as string,

@@ -325,6 +325,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: true,
       migrationHead: "0262_x",
+      plugins: [],
     });
     expect(m.channel).toBe("rc");
     expect(m.security).toBe(true);
@@ -346,6 +347,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "0332_x",
+      plugins: [],
     });
     expect(m.ownerAction).toBe("Re-enter the SMTP password in Settings → Email.");
   });
@@ -358,6 +360,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
       }),
     ).toThrow(/channel/);
     expect(() =>
@@ -367,6 +370,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
       }),
     ).toThrow();
   });
@@ -380,6 +384,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
       }),
     ).toThrow(/no digest for: mcp-auth-proxy/);
     const { "mcp-auth-proxy": _p, ...platformWithoutProxy } = platformDigests;
@@ -390,6 +395,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests: platformWithoutProxy as typeof platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
       }),
     ).toThrow(/no platform digest for: mcp-auth-proxy/);
     const m = buildReleaseManifest({
@@ -398,8 +404,31 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
     });
     expect(m.digests["mcp-auth-proxy"]).toBe(d("d"));
+  });
+
+  it("#1894: signs the shipped plugins into the manifest", () => {
+    const plugins = [
+      {
+        slug: "forms",
+        version: "2.0.0",
+        manifestDigest: "e".repeat(64),
+        manifest: { slug: "forms", version: "2.0.0", tier: 1 },
+      },
+    ];
+    const m = buildReleaseManifest({
+      meta: META,
+      digests,
+      platformDigests,
+      contractMigrations: false,
+      migrationHead: "h",
+      plugins,
+    });
+    expect(m.plugins).toEqual(plugins);
+    // Still version 1: a reader without the field installs as before.
+    expect(m.manifestVersion).toBe(1);
   });
 
   it("parses --digest flags and rejects unknown images", () => {
@@ -417,6 +446,7 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
     });
     expect(m.platformDigests).toEqual(platformDigests);
     const argv = ["--digest", `admin=${d("a")}`, "--platform-digest", `admin=${d("1")}`];

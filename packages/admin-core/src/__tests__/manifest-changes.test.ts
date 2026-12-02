@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { describeManifestChanges } from "../ops/plugins/manifest-changes.js";
+import { describeManifestChanges, undescribedArea } from "../ops/plugins/manifest-changes.js";
 
 describe("#1420 — what a plugin release changes", () => {
   it("names added, removed and changed entries by their manifest name", () => {
@@ -63,6 +63,25 @@ describe("#1420 — what a plugin release changes", () => {
       ),
     ).toEqual([
       { area: "Permissions it asks for", added: [], removed: ["ai_provider"], changed: [] },
+    ]);
+  });
+
+  it("#1894: names a field this Caelo version cannot describe instead of leaving it out", () => {
+    // A release offered on Settings → Updates is newer than the admin that
+    // shows it; the digest the Owner approves covers the new field too.
+    expect(
+      describeManifestChanges(
+        { tools: [{ name: "t" }] },
+        { tools: [{ name: "t" }], visitorUploads: [{ name: "avatar" }], hasFuture: true },
+      ),
+    ).toEqual([
+      {
+        area: undescribedArea("hasFuture"),
+        added: [],
+        removed: [],
+        changed: [undescribedArea("hasFuture")],
+      },
+      { area: undescribedArea("visitorUploads"), added: ["avatar"], removed: [], changed: [] },
     ]);
   });
 });

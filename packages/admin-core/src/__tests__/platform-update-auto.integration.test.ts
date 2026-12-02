@@ -156,8 +156,10 @@ async function setPolicy(over: Record<string, unknown> = {}): Promise<void> {
 
 async function setLatest(version: string | null, publishedHoursAgo = 48): Promise<void> {
   await admin(
+    // #1894 — the release check also read its plugins: it changes none here.
     (tx) => tx`UPDATE release_check_cache SET latest_version = ${version},
-      published_at = now() - make_interval(hours => ${publishedHoursAgo}) WHERE id = 1`,
+      published_at = now() - make_interval(hours => ${publishedHoursAgo}),
+      latest_plugins = '[]'::jsonb WHERE id = 1`,
   );
 }
 

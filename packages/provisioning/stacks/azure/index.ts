@@ -46,10 +46,11 @@ import {
   type AzureDatabaseSecret,
   type AzureSecretReader,
 } from "../../dist/azure-secrets.js";
+import { azureFlexibleServerMemory, requireDatabaseMemory } from "../../dist/database-memory.js";
 import {
   DEFAULT_MAX_CONNECTIONS,
   DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
-  stackPoolBudget,
+  stackScaleOut,
 } from "../../dist/pool-budget-stack.js";
 import {
   ADMIN_MEMORY_DEFAULT,
@@ -90,22 +91,27 @@ const maxConnections = Number.parseInt(
   cfg.get("maxConnections") ?? String(DEFAULT_MAX_CONNECTIONS.azure),
   10,
 );
-/** Replicas each Container App may scale to (see containerApp). */
+/** The most replicas a Container App may scale to (see containerApp). */
 const MAX_REPLICAS = 10;
 // The §11.B knob, same name and default as every adapter: the public API
 // gateway scales to zero unless the operator keeps replicas warm (E14 a of
 // #763: a public service is provisioned at zero minimum instances).
 const gatewayMinInstances = Number.parseInt(cfg.get("gatewayMinInstances") ?? "0", 10);
-// The admin, orchestrator and runner apps all open the admin's two pools,
-// so the budget counts their replicas together as admin instances.
+// The admin, orchestrator and runner apps all open the admin's pools, so
+// the budget counts their replicas together as admin instances. #1772 — it
+// counts the SKU's memory too, and the three apps scale to the most the
+// server holds: on the default Standard_B2s (4 GiB) three replicas each,
+// not the ten its 429 connections alone would allow.
 const ADMIN_SIDE_APPS = 3;
-const poolBudget = stackPoolBudget("azure", {
+const poolBudget = stackScaleOut("azure", {
   maxConnections,
-  adminMaxInstances: ADMIN_SIDE_APPS * MAX_REPLICAS,
-  gatewayMaxInstances: MAX_REPLICAS,
+  database: requireDatabaseMemory(azureFlexibleServerMemory(flexibleServerSku)),
   // #1329 — the staging gateway joins the budget with the staging database.
   stagingGatewayMaxInstances: DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
+  adminDefault: { ceiling: ADMIN_SIDE_APPS * MAX_REPLICAS, step: ADMIN_SIDE_APPS },
 });
+/** Replicas each admin-side app (admin, orchestrator, runner) may scale to. */
+const adminSideMaxReplicas = poolBudget.adminMaxInstances / ADMIN_SIDE_APPS;
 // #553 — the admin runs the Lighthouse quality audit; same knob + default
 // as every adapter (stack-contract.ts). Container Apps only accepts fixed
 // CPU/memory pairs (2 GiB per vCPU), so the admin's CPU follows its memory
@@ -567,6 +573,11 @@ interface ContainerAppArgs {
   readonly isolated?: true;
   /** Minimum replicas; unset: 0 outside production, 1 in production. */
   readonly minReplicas?: number;
+  /**
+   * #1772 — the most replicas; unset: {@link MAX_REPLICAS}. An app that
+   * opens database pools gets its count from the connection budget.
+   */
+  readonly maxReplicas?: number;
 }
 
 function containerApp(args: ContainerAppArgs): azure.app.ContainerApp {
@@ -609,7 +620,7 @@ function containerApp(args: ContainerAppArgs): azure.app.ContainerApp {
       template: {
         scale: {
           minReplicas: args.isolated ? 0 : (args.minReplicas ?? (env !== "production" ? 0 : 1)),
-          maxReplicas: MAX_REPLICAS,
+          maxReplicas: args.maxReplicas ?? MAX_REPLICAS,
         },
         containers: [
           {
@@ -652,6 +663,7 @@ const adminApp = containerApp({
   databaseEnv: adminDatabaseEnv,
   secrets: adminSecretReader,
   resources: adminResources,
+  maxReplicas: adminSideMaxReplicas,
   // #551 — the public site URL; the admin seeds site_defaults.site_base_url
   // from it (canonical, og:url, sitemap) when it is not configured yet.
   extraEnv: [{ name: "CAELO_SITE_URL", value: `https://${domain}` }],
@@ -660,6 +672,7 @@ const _gatewayApp = containerApp({
   serviceName: "gateway",
   secrets: gatewaySecretReader,
   minReplicas: gatewayMinInstances,
+  maxReplicas: poolBudget.gatewayMaxInstances,
   // Epic #1644 — the gateway keeps search indexes and the query model in
   // memory: the same size as every adapter (stack-contract.ts).
   resources: azureContainerAppResources(GATEWAY_MEMORY_DEFAULT),
@@ -699,11 +712,13 @@ const _orchestratorApp = containerApp({
   serviceName: "orchestrator",
   databaseEnv: adminDatabaseEnv,
   secrets: adminSecretReader,
+  maxReplicas: adminSideMaxReplicas,
 });
 const _runnerApp = containerApp({
   serviceName: "runner",
   databaseEnv: adminDatabaseEnv,
   secrets: adminSecretReader,
+  maxReplicas: adminSideMaxReplicas,
 });
 // === 7. CloudAdapterOutputs ===
 const dnsRecordsRequired = pulumi

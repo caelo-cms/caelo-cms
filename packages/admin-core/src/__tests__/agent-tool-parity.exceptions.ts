@@ -232,6 +232,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "email_config.list_pending": PENDING_QUEUE,
   "domains.list_pending": PENDING_QUEUE,
   "redirects.list_pending": PENDING_QUEUE,
+  "plugins.offered_release_changes": {
+    kind: "covered",
+    by: ["get_caelo_update"],
+    note: "#1894 — Settings → Updates' read; `platform_updates.get` (get_caelo_update) carries the same offered plugin changes",
+  },
   "plugins.list_approvals": {
     kind: "covered",
     by: ["list_plugins"],

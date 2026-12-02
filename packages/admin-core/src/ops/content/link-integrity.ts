@@ -51,9 +51,11 @@ import {
 } from "../../links/link-notice.js";
 import { REFERENCE_PROBLEMS } from "../../links/reference-fix.js";
 import {
+  findReferenceIssues,
   type ReferenceCheckEnv,
+  type ReferenceFinding,
   type ReferenceIssue,
-  scanReferenceIntegrity,
+  referenceIssuesUnder,
 } from "../../links/reference-integrity.js";
 import { loadReferenceSources, type ReferenceSourceModel } from "../../links/reference-sources.js";
 import { loadPageRows } from "../../lists/pages-view.js";
@@ -119,8 +121,12 @@ async function loadReferences(
   return { model, lookup, pageUrlStyle, pageVariants };
 }
 
-/** The issues of a loaded scope under one environment's policy. */
-function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): ReferenceIssue[] {
+/**
+ * What a loaded scope's links come to, before a gate's policy weighs them:
+ * the same for a Stage and for Publish live, so one scan serves both
+ * (`referenceIssuesUnder`, #1873). `env` builds the index the render uses.
+ */
+function findReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): ReferenceFinding[] {
   const { model, lookup, pageUrlStyle, pageVariants } = loaded;
   const index = createSiteLinkIndex({
     pages: lookup.targets.pages,
@@ -129,7 +135,12 @@ function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): Refer
     pageUrlStyle,
     ...(pageVariants ? { pageVariants } : {}),
   });
-  return scanReferenceIntegrity({ model, lookup, targets: lookup.targets, index, env });
+  return findReferenceIssues({ model, lookup, targets: lookup.targets, index });
+}
+
+/** The issues of a loaded scope under one environment's policy. */
+function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): ReferenceIssue[] {
+  return referenceIssuesUnder(findReferences(loaded, env), env);
 }
 
 /**
@@ -349,7 +360,9 @@ export async function buildReferenceGate(
     if (e instanceof ReferenceCheckUnavailable) return { ok: false, message: e.message };
     throw e;
   }
-  const issues = scanReferences(loaded, env);
+  // One scan for both policies: the Stage's and, for its audit, Publish live's.
+  const findings = findReferences(loaded, env);
+  const issues = referenceIssuesUnder(findings, env);
   const blocking = issues.filter(
     (i) => i.severity === "block" && i.problem !== "unpublished-target",
   );
@@ -371,7 +384,7 @@ export async function buildReferenceGate(
     notice: buildLinkNotice(language, await noticePages(tx, language)),
     audit:
       env === "staging"
-        ? recordForAudit(scanReferences(loaded, "production"), pathsOf(loaded))
+        ? recordForAudit(referenceIssuesUnder(findings, "production"), pathsOf(loaded))
         : null,
   };
 }

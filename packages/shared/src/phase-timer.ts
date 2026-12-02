@@ -12,9 +12,13 @@
  *
  * #1271 — with `{ memory: true }` every step also carries
  *   - the peak resident memory of the process while it ran (`peakRssMb`):
- *     sampled every {@link RSS_SAMPLE_MS} by one shared timer that runs only
- *     while a memory timer is open ({@link PhaseTimer.close}), plus a reading
- *     at every lap;
+ *     the operating system's high-water mark (`resourceUsage().maxRSS`)
+ *     when the step raised it, which is exact; otherwise the highest of a
+ *     reading at every lap and a sample every {@link RSS_SAMPLE_MS}, taken
+ *     by one shared timer that runs only while a memory timer is open
+ *     ({@link PhaseTimer.close}). The samples read the resident set alone
+ *     (`memoryUsage.rss()`), never the heap statistics: at 25 ms with
+ *     `memoryUsage()` the sampler cost 5 % of a 3,620-page build (#1873);
  *   - the CPU time the process spent in it (`cpuMs`, user + system, every
  *     thread of the process — zlib and the other runtime workers included).
  *     `cpuMs / ms` is the number of cores the step kept busy.
@@ -33,8 +37,13 @@ export const phaseTimingSchema = z.object({
 });
 export type PhaseTiming = z.infer<typeof phaseTimingSchema>;
 
-/** How often the open memory timers sample the resident set. */
-export const RSS_SAMPLE_MS = 25;
+/**
+ * How often the open memory timers sample the resident set. A step that
+ * sets a new peak for the process reads it exactly from the high-water
+ * mark, so the samples only bound the peak of a step that stayed below an
+ * earlier one; once a second keeps them under 0.1 % of a build (#1873).
+ */
+export const RSS_SAMPLE_MS = 1_000;
 
 const MIB = 1024 * 1024;
 
@@ -45,11 +54,36 @@ function cpuNow(): number {
   return (u.user + u.system) / 1000;
 }
 
+/** The resident set now, in bytes; 0 where there is no process. */
 function rssNow(): number {
-  return typeof process !== "undefined" && typeof process.memoryUsage === "function"
-    ? process.memoryUsage().rss
+  if (typeof process === "undefined" || typeof process.memoryUsage !== "function") return 0;
+  // `memoryUsage.rss()` reads the resident set alone; `memoryUsage()` also
+  // gathers the heap statistics, which is what made sampling expensive.
+  return typeof process.memoryUsage.rss === "function"
+    ? process.memoryUsage.rss()
+    : process.memoryUsage().rss;
+}
+
+/**
+ * The process's peak resident set since it started (the operating system's
+ * high-water mark), in bytes; 0 where there is no process. `maxRSS` is in
+ * kilobytes on every platform (Node normalises macOS's bytes; Bun follows).
+ */
+function maxRssNow(): number {
+  return typeof process !== "undefined" && typeof process.resourceUsage === "function"
+    ? process.resourceUsage().maxRSS * 1024
     : 0;
 }
+
+/** Where a memory timer reads the process's memory; injectable for tests. */
+export interface MemoryReadings {
+  /** The resident set now, in bytes. */
+  readonly rss: () => number;
+  /** The process's peak resident set so far, in bytes (never decreases). */
+  readonly maxRss: () => number;
+}
+
+const PROCESS_MEMORY: MemoryReadings = { rss: rssNow, maxRss: maxRssNow };
 
 /**
  * The one sampler of this process: its timer runs while at least one memory
@@ -91,23 +125,41 @@ export class PhaseTimer {
   readonly #now: () => number;
   readonly #phases: PhaseTiming[] = [];
   readonly #start: number;
+  /** Whether steps carry `peakRssMb` and `cpuMs`. */
+  readonly #measures: boolean;
+  /** The sampler's listener of a sampled memory timer, else null. */
   readonly #listener: ((rss: number) => void) | null;
+  readonly #memory: MemoryReadings;
   #last: number;
   #peak = 0;
+  /** The process's high-water mark when the current step began. */
+  #maxAtStepStart = 0;
   #lastCpu = 0;
 
   /**
    * @param now clock in milliseconds; injectable for tests.
-   * @param opts.memory record each step's peak RSS (see the file header);
-   *   the timer must then be {@link close}d.
+   * @param opts.memory record each step's peak RSS and CPU time (see the
+   *   file header). `true` also samples the resident set between laps, and
+   *   the timer must then be {@link close}d; `"boundaries"` reads it only
+   *   at each lap (and the high-water mark), for a few short steps in a
+   *   long-lived process, and needs no close.
+   * @param opts.readings where the memory is read (tests); the process by default.
    */
-  constructor(now: () => number = () => performance.now(), opts: { memory?: boolean } = {}) {
+  constructor(
+    now: () => number = () => performance.now(),
+    opts: { memory?: boolean | "boundaries"; readings?: MemoryReadings } = {},
+  ) {
     this.#now = now;
     this.#start = now();
     this.#last = this.#start;
-    if (opts.memory) {
-      this.#peak = rssNow();
+    this.#memory = opts.readings ?? PROCESS_MEMORY;
+    this.#measures = opts.memory !== undefined && opts.memory !== false;
+    if (this.#measures) {
+      this.#peak = this.#memory.rss();
+      this.#maxAtStepStart = this.#memory.maxRss();
       this.#lastCpu = cpuNow();
+    }
+    if (opts.memory === true) {
       this.#listener = (rss) => {
         if (rss > this.#peak) this.#peak = rss;
       };
@@ -174,16 +226,17 @@ export class PhaseTimer {
     fn: () => Promise<T> | T,
   ): Promise<T> {
     const peakBefore = this.#peak;
-    if (this.#listener) this.#peak = rssNow();
+    if (this.#measures) this.#peak = this.#memory.rss();
+    const max0 = this.#measures ? this.#memory.maxRss() : 0;
     const t0 = this.#now();
-    const cpu0 = this.#listener ? cpuNow() : 0;
+    const cpu0 = this.#measures ? cpuNow() : 0;
     try {
       return await fn();
     } finally {
       const prev = into.get(phase) ?? { ms: 0 };
       const ms = prev.ms + (this.#now() - t0);
-      if (this.#listener) {
-        const peak = Math.max(this.#peak, rssNow());
+      if (this.#measures) {
+        const peak = this.#peakSince(max0, this.#peak);
         into.set(phase, {
           ms,
           peakRssMb: Math.max(prev.peakRssMb ?? 0, Math.round(peak / MIB)),
@@ -194,6 +247,15 @@ export class PhaseTimer {
         into.set(phase, { ms });
       }
     }
+  }
+
+  /**
+   * Append steps that finished before this timer started, under their own
+   * names (#1873: the Stage's merge and the checks before a build, which
+   * run before the build's timer exists).
+   */
+  record(phases: readonly PhaseTiming[]): void {
+    for (const p of phases) this.#phases.push({ ...p });
   }
 
   /**
@@ -223,7 +285,7 @@ export class PhaseTimer {
 
   /** CPU time since the previous lap, less what parts already account for. */
   #takeCpu(covered: number): { cpuMs?: number } {
-    if (!this.#listener) return {};
+    if (!this.#measures) return {};
     const now = cpuNow();
     const spent = now - this.#lastCpu - covered;
     this.#lastCpu = now;
@@ -232,9 +294,21 @@ export class PhaseTimer {
 
   /** The peak since the previous lap, then restart it from now. */
   #takePeak(): { peakRssMb?: number } {
-    if (!this.#listener) return {};
-    const peak = Math.max(this.#peak, rssNow());
-    this.#peak = rssNow();
+    if (!this.#measures) return {};
+    const peak = this.#peakSince(this.#maxAtStepStart, this.#peak);
+    this.#peak = this.#memory.rss();
+    this.#maxAtStepStart = this.#memory.maxRss();
     return { peakRssMb: Math.round(peak / MIB) };
+  }
+
+  /**
+   * A step's peak: the process's high-water mark when the step raised it
+   * (then the step reached it, exactly), else the highest reading taken
+   * during the step (`sampled`) and now.
+   */
+  #peakSince(maxAtStart: number, sampled: number): number {
+    const max = this.#memory.maxRss();
+    const read = Math.max(sampled, this.#memory.rss());
+    return max > maxAtStart ? Math.max(max, read) : read;
   }
 }

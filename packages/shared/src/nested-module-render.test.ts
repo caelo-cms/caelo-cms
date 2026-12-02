@@ -23,6 +23,7 @@ import { fixtureData, INSTANCE, ITEM, LIST, MODULE, PAGE } from "./lists/list-fi
 import { createListRenderContext } from "./lists/resolve.js";
 import {
   collectNestedRefs,
+  dispatchedNestedRefs,
   type NestedContentInstanceResource,
   type NestedModuleResource,
   type NestedRefValue,
@@ -1126,5 +1127,49 @@ describe("#1027 — nested module roots carry data-caelo-module-id", () => {
       '<div class="faq"><!-- caelo:missing reason=content-instance-missing missing -->' +
         `<details ${tag(CHILD_MOD_ID)}><summary>Q1</summary><p>A1</p></details></div>`,
     );
+  });
+});
+
+describe("dispatchedNestedRefs (#1873)", () => {
+  const ref = (n: number) => ({
+    moduleId: `00000000-0000-4000-8000-00000000000${n}`,
+    contentInstanceId: `00000000-0000-4000-8000-00000000010${n}`,
+  });
+
+  it("names the refs a module and a module-list field dispatch (sections first, as the engine dispatches)", () => {
+    const refs = dispatchedNestedRefs(
+      "<div>{{>hero}}{{#cards}}{{>.}}{{/cards}}{{>unused_but_text}}</div>",
+      [
+        { name: "hero", kind: "module" },
+        { name: "cards", kind: "module-list" },
+        { name: "unused_but_text", kind: "text" },
+      ],
+      { hero: ref(1), cards: [ref(2), ref(3)], unused_but_text: ref(4) },
+    );
+    expect(refs).toEqual([
+      { ...ref(2), field: "cards" },
+      { ...ref(3), field: "cards" },
+      { ...ref(1), field: "hero" },
+    ]);
+  });
+
+  it("does not render a module that has no field able to name a ref", () => {
+    // A template the engine could not render without throwing proves the
+    // short cut: a module without a module, module-list (or, with a list
+    // context, list) field names no nested ref, whatever its HTML holds.
+    const unrenderable = "<p>{{#open}}never closed";
+    expect(() =>
+      dispatchedNestedRefs(unrenderable, [{ name: "hero", kind: "module" }], {}),
+    ).toThrow();
+    expect(
+      dispatchedNestedRefs(
+        unrenderable,
+        [
+          { name: "title", kind: "text" },
+          { name: "links", kind: "list", listType: "links" },
+        ],
+        { title: ref(1), links: [ref(2)] },
+      ),
+    ).toEqual([]);
   });
 });
