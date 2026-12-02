@@ -86,6 +86,7 @@ import { timedStep } from "./load-timing.js";
 import { resetLocalLoadOutcomes } from "./local-availability.js";
 import { resolveTrustRoot, unapprovedCapabilities } from "./manifest-definition.js";
 import { registerOperationHook } from "./operation-hooks.js";
+import { declarePageDataSources, registerPageDataSources } from "./page-data/registry.js";
 import { CONFIG_OPS, withHostConfigTables } from "./plugin-config.js";
 import { inactiveRequiredPlugins, requirementsMessage } from "./plugin-dependencies.js";
 import { notifyPluginRegistered } from "./plugin-registered.js";
@@ -1727,6 +1728,7 @@ function preflightRegistration(
     }
     pluginListSourcesRegistry.declare(def.slug, codeSources);
   }
+  declarePageDataSources(def);
 }
 
 /**
@@ -1877,6 +1879,7 @@ async function registerPluginSurfaces(
   if (codeSources.length > 0 && def.listSourcesOperation) {
     pluginListSourcesRegistry.register(def.slug, codeSources, def.listSourcesOperation);
   }
+  registerPageDataSources(lp);
   for (const renderer of def.promptContext ?? []) {
     pluginPromptContextRegistry.register({
       pluginSlug: def.slug,

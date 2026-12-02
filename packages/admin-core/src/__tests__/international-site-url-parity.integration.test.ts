@@ -262,6 +262,7 @@ describe("#590 — canonical, sitemap, hreflang and switcher share one URL build
         pages.map((p) => p.id),
         MAIN_RENDER,
         style,
+        "skip",
       );
       for (const p of pages) {
         const items = lists.get(p.id)?.language_links ?? [];

@@ -268,7 +268,7 @@ it("a build asks about many pages in chunks below the wire line", async () => {
     (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
   );
   const started = performance.now();
-  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory");
+  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory", "skip");
   const ms = performance.now() - started;
   expect(resolved.size).toBe(ids.length);
   expect(resolved.get(ids[29_999] as string)?.probe_items).toHaveLength(2);

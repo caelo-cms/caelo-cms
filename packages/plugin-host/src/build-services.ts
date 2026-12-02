@@ -229,6 +229,8 @@ function localServices(base: RenderScope): BuildPluginServices {
         pageIds,
         { ...base, siteBaseUrl: urlContext.siteBaseUrl },
         urlContext.pageUrlStyle,
+        // The build reads declared sources itself (page-batch.ts).
+        "skip",
       ),
     dormantListSourceNames: async () => dormantListSourceNames(),
     declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
