@@ -44,6 +44,7 @@ import {
   verifyManifestSignature,
 } from "@caelo-cms/plugin-sandbox";
 import {
+  codeListSources,
   externalCapabilityRefusal,
   manifestFromDefinition,
   type PluginContext,
@@ -1701,12 +1702,15 @@ function preflightRegistration(
   // contributes nothing, but a module written while it ran still says
   // `{{#its_source}}`; remembering the name lets the renderer report
   // "that plugin is switched off" instead of "unknown source".
-  if (def.listSources && def.listSources.length > 0) {
-    if (!grantedCaps.has("list_sources")) {
-      throw new Error(
-        `plugin "${def.slug}" declares listSources without the list_sources capability — registration refused`,
-      );
-    }
+  if (def.listSources && def.listSources.length > 0 && !grantedCaps.has("list_sources")) {
+    throw new Error(
+      `plugin "${def.slug}" declares listSources without the list_sources capability — registration refused`,
+    );
+  }
+  // Epic #1893 — only sources answered by code need the operation; a
+  // declared source (`from`) is read by the build from data.
+  const codeSources = codeListSources(def.listSources);
+  if (codeSources.length > 0) {
     if (!def.listSourcesOperation) {
       throw new Error(
         `plugin "${def.slug}" declares listSources without a listSourcesOperation to resolve them`,
@@ -1717,7 +1721,7 @@ function preflightRegistration(
         `plugin "${def.slug}" names listSourcesOperation "${def.listSourcesOperation}", which is not one of its operations`,
       );
     }
-    pluginListSourcesRegistry.declare(def.slug, def.listSources);
+    pluginListSourcesRegistry.declare(def.slug, codeSources);
   }
 }
 
@@ -1865,8 +1869,9 @@ async function registerPluginSurfaces(
   // them, leaves none of the earlier version's answering through an entry
   // it no longer has. Their declared names stay, for diagnostics.
   pluginListSourcesRegistry.unregisterPlugin(def.slug);
-  if (def.listSources && def.listSources.length > 0 && def.listSourcesOperation) {
-    pluginListSourcesRegistry.register(def.slug, def.listSources, def.listSourcesOperation);
+  const codeSources = codeListSources(def.listSources);
+  if (codeSources.length > 0 && def.listSourcesOperation) {
+    pluginListSourcesRegistry.register(def.slug, codeSources, def.listSourcesOperation);
   }
   for (const renderer of def.promptContext ?? []) {
     pluginPromptContextRegistry.register({

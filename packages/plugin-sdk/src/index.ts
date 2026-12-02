@@ -100,6 +100,7 @@ import {
   pluginImportKind,
 } from "./imports.js";
 import { checkPluginIndexes, type PluginIndexes, pluginIndexes } from "./indexes.js";
+import { keyedUnion } from "./keyed-union.js";
 import {
   checkMailTemplates,
   mailUnsubscribeLink,
@@ -107,6 +108,17 @@ import {
   type PluginMailUnsubscribe,
   pluginMailTemplates,
 } from "./mail-templates.js";
+import { checkMails, type PluginMails, pluginMails } from "./mails.js";
+import {
+  checkDeclaredSources,
+  checkModuleTemplates,
+  codeListSources,
+  declaredListSource,
+  MODULE_TEMPLATE_LIMITS,
+  type PluginDeclaredSource,
+  type PluginModuleTemplate,
+  pluginModuleTemplate,
+} from "./page-data.js";
 import type { HeadingLevel } from "./page-output.js";
 import {
   checkPublicSurface,
@@ -118,6 +130,14 @@ import {
   publicOperationManifest,
   publicOperationManifestOf,
 } from "./public-surface.js";
+import {
+  adminTablesOf,
+  checkManifestFormat,
+  checkTables,
+  MANIFEST_FORMAT,
+  type PluginTables,
+  pluginTables,
+} from "./tables.js";
 
 /**
  * Epic #1107 — the list model a plugin plans with (`docs/lists.md`): the
@@ -167,10 +187,13 @@ export * from "./head-contributions.js";
 export * from "./index-coverage.js";
 export * from "./indexes.js";
 export * from "./mail-templates.js";
+export * from "./mails.js";
+export * from "./page-data.js";
 export * from "./public-run.js";
 export * from "./public-surface.js";
 export * from "./sitemap-entries.js";
 export * from "./structured-data.js";
+export * from "./tables.js";
 export * from "./url-tables.js";
 export * from "./visitor-auth.js";
 
@@ -519,6 +542,22 @@ export const pluginListSourceSpec = z
   });
 
 export type PluginListSourceSpec = z.infer<typeof pluginListSourceSpec>;
+
+/**
+ * Epic #1893 — one entry of `listSources`: answered by code
+ * (`listSourcesOperation`, an entry with `node`) or read by the build
+ * from the plugin's tables or configuration (an entry with `from`, see
+ * `./page-data.ts`). `codeListSources` and `declaredListSources` split
+ * them.
+ */
+export const pluginListSourceEntry = keyedUnion(
+  [pluginListSourceSpec, declaredListSource],
+  ["node", "from"],
+  "{ name, label, description, node } (answered by listSourcesOperation) or { name, label, description, from, fields } (read from data)",
+);
+
+/** One entry of `listSources`. */
+export type PluginListSourceEntry = PluginListSourceSpec | PluginDeclaredSource;
 
 /**
  * Epic #1107 — the JSON Schema subset a plugin declares for its
@@ -1362,6 +1401,18 @@ export const pluginManifest = z
       .max(40)
       .regex(/^\d+\.\d+\.\d+(-[a-z0-9.]+)?$/, "must be semver"),
     tier: z.union([z.literal(1), z.literal(2)]),
+    /**
+     * Epic #1893 — `2` for a plugin that declares its tables in `tables`
+     * (docs/plugin-tables.md). Optional until every shipped plugin has
+     * moved; then it is required and format 1 is refused.
+     */
+    manifestFormat: z.literal(MANIFEST_FORMAT).optional(),
+    /** Epic #1893 — see `PluginDefinition.tables`. A format-2 manifest keeps `schema` empty. */
+    tables: pluginTables.optional(),
+    /** Epic #1893 — see `PluginDefinition.moduleTemplates`. */
+    moduleTemplates: z.array(pluginModuleTemplate).max(MODULE_TEMPLATE_LIMITS.perPlugin).optional(),
+    /** Epic #1893 — see `PluginDefinition.mails`. Needs `requires: ["email"]` and the `email` capability. */
+    mails: pluginMails.optional(),
     schema: pluginSchemaMap,
     /** The plugin's own authoring-DB schema,
      *  provisioned as `plugin_<slug>` in cms_admin (FORCE RLS, scoped to
@@ -1559,7 +1610,7 @@ export const pluginManifest = z
      * site it lives on. Names are claimed site-wide, like URL slots.
      * Requires the `list_sources` capability.
      */
-    listSources: z.array(pluginListSourceSpec).max(20).optional(),
+    listSources: z.array(pluginListSourceEntry).max(20).optional(),
     /**
      * Epic #1107 — list types this plugin ships. They become stored list
      * types owned by the plugin, available exactly while the plugin runs
@@ -1639,6 +1690,14 @@ export const pluginManifest = z
           );
       }
     }
+    checkManifestFormat(m, issueAt);
+    checkTables(m, issueAt);
+    checkDeclaredSources(m, issueAt);
+    checkModuleTemplates(m, issueAt);
+    checkMails(m, issueAt);
+    // Run references name the plugin's admin-side tables: `tables` in
+    // format 2, `adminSchema` before (epic #1893).
+    const own = adminTablesOf(m);
     checkConfig(m.config, m.entityConfig, issueAt);
     checkCollections(m.collections, m.config, issueAt);
     checkCollectionOperations(
@@ -1667,29 +1726,29 @@ export const pluginManifest = z
     // #1843 — own rows and run inputs name the plugin's own tables, and an
     // own-row key a declared column of it.
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
-      for (const [j, own] of (sub.ownRows ?? []).entries()) {
-        const table = m.adminSchema?.[own.table];
+      for (const [j, rows] of (sub.ownRows ?? []).entries()) {
+        const table = own.tables[rows.table];
         if (!table)
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "table"],
-            `contentFeed ownRows names "${own.table}", which adminSchema does not declare`,
+            `contentFeed ownRows names "${rows.table}", which ${own.field} does not declare`,
           );
-        else if (!(own.key in table))
+        else if (!(rows.key in table))
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "key"],
-            `contentFeed ownRows keys "${own.table}" by "${own.key}", which adminSchema.${own.table} does not declare`,
+            `contentFeed ownRows keys "${rows.table}" by "${rows.key}", which ${own.field}.${rows.table} does not declare`,
           );
-        else if (own.group !== undefined && !(own.group in table))
+        else if (rows.group !== undefined && !(rows.group in table))
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "group"],
-            `contentFeed ownRows groups "${own.table}" by "${own.group}", which adminSchema.${own.table} does not declare`,
+            `contentFeed ownRows groups "${rows.table}" by "${rows.group}", which ${own.field}.${rows.table} does not declare`,
           );
       }
     }
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
       for (const [j, gone] of (sub.goneFrom ?? []).entries()) {
         const path = ["contentFeed", "subscriptions", i, "goneFrom", j];
-        const table = m.adminSchema?.[gone.table];
+        const table = own.tables[gone.table];
         if (sub.feed !== "draft" || sub.items === "ownRows")
           issueAt(
             path,
@@ -1698,28 +1757,28 @@ export const pluginManifest = z
         else if (!table)
           issueAt(
             path,
-            `contentFeed goneFrom names "${gone.table}", which adminSchema does not declare`,
+            `contentFeed goneFrom names "${gone.table}", which ${own.field} does not declare`,
           );
         else if (!(gone.column in table))
           issueAt(
             path,
-            `contentFeed goneFrom reads "${gone.table}.${gone.column}", which adminSchema.${gone.table} does not declare`,
+            `contentFeed goneFrom reads "${gone.table}.${gone.column}", which ${own.field}.${gone.table} does not declare`,
           );
       }
     }
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
       for (const [j, t] of (sub.tables ?? []).entries())
-        if (!m.adminSchema?.[t])
+        if (!own.tables[t])
           issueAt(
             ["contentFeed", "subscriptions", i, "tables", j],
-            `contentFeed subscribes to rows of "${t}", which adminSchema does not declare`,
+            `contentFeed subscribes to rows of "${t}", which ${own.field} does not declare`,
           );
     }
     for (const { table: t } of runInputTables(m.contentFeed)) {
-      if (!m.adminSchema?.[t])
+      if (!own.tables[t])
         issueAt(
           ["contentFeed", "runInputs", "ownTables"],
-          `contentFeed runInputs.ownTables names "${t}", which adminSchema does not declare`,
+          `contentFeed runInputs.ownTables names "${t}", which ${own.field} does not declare`,
         );
     }
     // A draft subscription reads core content from the change journal: the
@@ -1741,19 +1800,20 @@ export const pluginManifest = z
     // point the plugin answers.
     for (const [point, spec] of Object.entries(m.renderOwnRows ?? {})) {
       const answers =
-        point === "deferrals" ? m.hasDeferrals === true : (m.listSources ?? []).length > 0;
+        point === "deferrals" ? m.hasDeferrals === true : codeListSources(m.listSources).length > 0;
       if (!answers)
         issueAt(
           ["renderOwnRows", point],
           `renderOwnRows.${point} names a render point the plugin does not answer`,
         );
       const column = (table: string, col: string, path: (string | number)[]) => {
-        const t = m.adminSchema?.[table];
-        if (!t) issueAt(path, `renderOwnRows names "${table}", which adminSchema does not declare`);
+        const t = own.tables[table];
+        if (!t)
+          issueAt(path, `renderOwnRows names "${table}", which ${own.field} does not declare`);
         else if (col !== "id" && !(col in t))
           issueAt(
             path,
-            `renderOwnRows names "${table}.${col}", which adminSchema.${table} does not declare`,
+            `renderOwnRows names "${table}.${col}", which ${own.field}.${table} does not declare`,
           );
       };
       for (const [j, b] of (spec?.byItem ?? []).entries())
@@ -1784,11 +1844,11 @@ export const pluginManifest = z
       ctx.addIssue({ code: "custom", path: ["indexes", ...path], message }),
     );
     for (const [i, table] of (m.aiReadableTables ?? []).entries()) {
-      if (!m.adminSchema?.[table]) {
+      if (!own.tables[table]) {
         ctx.addIssue({
           code: "custom",
           path: ["aiReadableTables", i],
-          message: `aiReadableTables names "${table}", which adminSchema does not declare`,
+          message: `aiReadableTables names "${table}", which ${own.field} does not declare`,
         });
       }
     }
@@ -1821,11 +1881,19 @@ export const pluginManifest = z
     const purposeKeys = new Set<string>();
     if (m.consentProvider) {
       const { table, column } = m.consentProvider.policyVersion;
-      if (!(m.visitorProjection?.[table] ?? []).includes(column))
+      const direction = m.tables?.[table]?.direction;
+      const published = m.tables
+        ? direction && "publish" in direction
+          ? direction.publish.columns
+          : []
+        : (m.visitorProjection?.[table] ?? []);
+      if (!published.includes(column))
         ctx.addIssue({
           code: "custom",
           path: ["consentProvider", "policyVersion"],
-          message: `the consent rule reads "${table}.${column}", which visitorProjection does not publish`,
+          message: m.tables
+            ? `the consent rule reads "${table}.${column}", which tables.${table} does not publish (direction.publish.columns)`
+            : `the consent rule reads "${table}.${column}", which visitorProjection does not publish`,
         });
     }
     for (const [i, p] of (m.consentPurposes ?? []).entries()) {
@@ -2980,6 +3048,35 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
   readonly slug: string;
   readonly version: string;
   readonly tier: 1 | 2;
+  /**
+   * Epic #1893 — `2` when the plugin declares its tables in `tables`
+   * (docs/plugin-tables.md). A format-2 plugin keeps `schema` empty and
+   * declares no `adminSchema`, `tableKinds`, `visitorProjection`,
+   * manifest-level `indexes`, `staticRender`, `bakedData` or
+   * `mailTemplates`.
+   */
+  readonly manifestFormat?: typeof MANIFEST_FORMAT;
+  /**
+   * Epic #1893 — every table of the plugin, declared once: its columns,
+   * who may write which column, and its direction (`collect`, `both`,
+   * `publish`, `adminOnly`). The host builds the admin table and, where
+   * the direction needs one, the transit table in each public database.
+   * See `./tables.ts`.
+   */
+  readonly tables?: PluginTables;
+  /**
+   * Epic #1893 — modules the plugin ships for the AI to copy into the
+   * site and adapt (`insert_module_template`); at most ten. The copy
+   * belongs to the site. See `./page-data.ts`.
+   */
+  readonly moduleTemplates?: ReadonlyArray<PluginModuleTemplate>;
+  /**
+   * Epic #1893 — the mails the plugin sends, each with its trigger,
+   * recipient and default template; the framework sends them inside the
+   * site's mail frame. Needs `requires: ["email"]` and the `email`
+   * capability. See `./mails.ts`.
+   */
+  readonly mails?: PluginMails;
   readonly schema: PluginSchemaMap;
   /** #389 — see `pluginManifest.adminSchema`. */
   readonly adminSchema?: PluginSchemaMap;
@@ -3242,8 +3339,12 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *   }),
    */
   readonly contributionsOperation?: string;
-  /** See `pluginManifest.listSources`; resolved by `listSourcesOperation`. */
-  readonly listSources?: ReadonlyArray<PluginListSourceSpec>;
+  /**
+   * See `pluginManifest.listSources`. An entry with `node` is answered by
+   * `listSourcesOperation`; an entry with `from` is read by the build from
+   * the plugin's `tables` or configuration (epic #1893, `./page-data.ts`).
+   */
+  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
   /** See `pluginManifest.listTypes`. */
   readonly listTypes?: ReadonlyArray<ListTypeDef>;
   /** See `pluginManifest.listExt`. */
@@ -3755,6 +3856,10 @@ export function manifestFromDefinition(def: {
   readonly slug: string;
   readonly version: string;
   readonly tier: 1 | 2;
+  readonly manifestFormat?: typeof MANIFEST_FORMAT;
+  readonly tables?: PluginTables;
+  readonly moduleTemplates?: ReadonlyArray<PluginModuleTemplate>;
+  readonly mails?: PluginMails;
   readonly schema: PluginSchemaMap;
   readonly adminSchema?: PluginSchemaMap;
   readonly aiReadableTables?: ReadonlyArray<string>;
@@ -3762,7 +3867,7 @@ export function manifestFromDefinition(def: {
   readonly urlContributions?: ReadonlyArray<{ readonly slot: UrlSlot }>;
   readonly urlTables?: PluginUrlTables;
   readonly contributes?: ReadonlyArray<ContributionKind>;
-  readonly listSources?: ReadonlyArray<PluginListSourceSpec>;
+  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
   readonly listTypes?: ReadonlyArray<ListTypeDef>;
   readonly listExt?: PluginListExt;
   readonly listResolveOperation?: string;
@@ -3822,6 +3927,14 @@ export function manifestFromDefinition(def: {
     slug: def.slug,
     version: def.version,
     tier: def.tier,
+    ...(def.manifestFormat !== undefined ? { manifestFormat: def.manifestFormat } : {}),
+    ...(def.tables ? { tables: structuredClone(def.tables) } : {}),
+    ...(def.moduleTemplates && def.moduleTemplates.length > 0
+      ? { moduleTemplates: structuredClone(def.moduleTemplates) }
+      : {}),
+    ...(def.mails && Object.keys(def.mails).length > 0
+      ? { mails: structuredClone(def.mails) }
+      : {}),
     schema: def.schema,
     ...(def.adminSchema ? { adminSchema: def.adminSchema } : {}),
     ...(def.aiReadableTables && def.aiReadableTables.length > 0

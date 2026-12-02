@@ -85,6 +85,11 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   renderOwnRows: "Which of its own data comes with each page it helps render",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
+  // Epic #1893 — manifest format 2.
+  manifestFormat: "Manifest format",
+  tables: "Its data tables, and which rows visitors send or see",
+  moduleTemplates: "Ready-made modules it offers",
+  mails: "Mails it sends, and to whom",
 };
 
 /** Stable JSON: two values compare equal whatever their key order in jsonb. */

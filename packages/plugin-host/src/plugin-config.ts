@@ -45,6 +45,7 @@ import {
   configValueSchema,
   entityConfigSchema,
   entityConfigValue,
+  MAX_EMAILS_LEAF_ADDRESSES,
   type PluginConfigSchema,
   type PluginEntityConfigSchema,
   type PluginIndexMap,
@@ -882,6 +883,8 @@ function allowedOf(field: ConfigLeaf["field"]): string {
     case "catalogModel":
       // #1650 — the ids, so the AI picks without a round-trip.
       return `an embedding model of the core catalog (${EMBEDDING_MODELS.map((m) => `${m.id}: ${m.label}`).join("; ")}), or null to search by words only`;
+    case "emails":
+      return `a list of at most ${MAX_EMAILS_LEAF_ADDRESSES} distinct e-mail addresses, [] for none`;
     case "map":
       return `per ${field.keys === "pageType" ? "page type slug" : field.keys === "language" ? "language tag" : "module id"}: ${allowedOf(field.value as ConfigLeaf["field"])}`;
   }

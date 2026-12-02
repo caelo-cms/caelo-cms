@@ -42,6 +42,20 @@
       "development": "./src/embedding-models.ts",
       "import": "./dist/embedding-models.js",
       "default": "./dist/embedding-models.js"
+    },
+    "./plugin-tables": {
+      "types": "./dist/plugin-tables.d.ts",
+      "bun": "./src/plugin-tables.ts",
+      "development": "./src/plugin-tables.ts",
+      "import": "./dist/plugin-tables.js",
+      "default": "./dist/plugin-tables.js"
+    },
+    "./content": {
+      "types": "./dist/content.d.ts",
+      "bun": "./src/content.ts",
+      "development": "./src/content.ts",
+      "import": "./dist/content.js",
+      "default": "./dist/content.js"
     }
   },
   "files": [

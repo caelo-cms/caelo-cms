@@ -82,6 +82,7 @@ export * from "./page-reading.js";
 export * from "./phase-timer.js";
 export * from "./platform-updates.js";
 export * from "./plugin-preview.js";
+export * from "./plugin-tables.js";
 export * from "./pool-budget.js";
 export * from "./preview-compose.js";
 export * from "./preview-scanner.js";

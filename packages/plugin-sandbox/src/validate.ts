@@ -45,6 +45,7 @@
  */
 
 import {
+  adminTablesOf,
   CONSENT_PROVIDER_SLUG,
   externalCapabilityHint,
   externalCapabilityRefusal,
@@ -131,8 +132,9 @@ function workerScheduleFailures(m: PluginManifest): ValidationFailure[] {
  * #1729 — a link resolver declares what its answer is computed from
  * (`linkResolveReads`), for every plugin: core keeps the answer per render
  * scope and asks only about what changed, so a preview stays O(request)
- * (CLAUDE.md §2). Every table must be one of the plugin's `adminSchema`
- * tables and every column one of theirs, or core would watch the journal
+ * (CLAUDE.md §2). Every table must be one of the plugin's own tables
+ * (`tables`, or `adminSchema` in manifest format 1) and every column one
+ * of theirs, or core would watch the journal
  * for changes that can never happen and serve the answer stale.
  */
 function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
@@ -150,19 +152,20 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
   if (!reads) {
     return [
       fail(
-        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `adminSchema` tables (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
+        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `tables` entries (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
       ),
     ];
   }
   const out: ValidationFailure[] = [];
-  const admin = m.adminSchema ?? {};
+  const own = adminTablesOf(m);
+  const admin = own.tables;
   const declared = new Set<string>();
   for (const table of reads.tables) {
     const columns = admin[table];
     if (!columns) {
       out.push(
         fail(
-          `linkResolveReads.tables: "${table}" is not one of the plugin's adminSchema tables (${Object.keys(admin).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
+          `linkResolveReads.tables: "${table}" is not one of the plugin's ${own.field} tables (${Object.keys(admin).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
         ),
       );
       continue;
@@ -178,7 +181,7 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
       );
   }
   for (const [table, column] of Object.entries(reads.pageColumns ?? {})) {
-    if (!reads.tables.includes(table) || !admin[table]?.[column])
+    if (!reads.tables.includes(table) || admin[table]?.[column] === undefined)
       out.push(
         fail(
           `linkResolveReads.pageColumns: "${table}.${column}" must be a column of a table listed in \`linkResolveReads.tables\` that holds the page id a row answers for.`,
