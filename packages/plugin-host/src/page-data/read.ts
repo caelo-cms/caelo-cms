@@ -18,7 +18,8 @@
  *   an environment, the main line of a draft table), so the read uses the
  *   source's `caelo_src_*` index; a preview of a chat's draft overlays the
  *   branch's pending rows of a draft table. Imported rows show as the view
- *   allows (`importShownSql`, docs/data-imports.md).
+ *   allows (`importedRowShownSql`, the rule every read of a format-2 table
+ *   that can reach a visitor applies; docs/data-imports.md).
  * - **Values:** every value is checked for its list field
  *   (`checkPluginValue`) and carries the plugin as its origin, so the
  *   template engine escapes it by where the module places it. A page link
@@ -38,7 +39,7 @@ import {
   refusedPluginValue,
 } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
-import { type ImportView, importShownSql } from "../import-rows.js";
+import { type ImportView, importedRowShownSql } from "../import-rows.js";
 import { loadBranchRowStates, type PluginRowState } from "../row-snapshots.js";
 import { type DeclaredSourceUse, declaredFieldDef } from "./declarations.js";
 
@@ -287,9 +288,7 @@ async function readTableSource(
     overlay === null || overlay.size === 0
       ? sql``
       : sql`AND NOT (src.id = ANY(${uuidArray([...overlay.keys()])}))`;
-  const imports = sql`(src."caelo_import_id" IS NULL OR EXISTS (
-      SELECT 1 FROM data_imports di
-      WHERE di.id = src."caelo_import_id" AND ${importShownSql(importView(input.view))}))`;
+  const imports = importedRowShownSql("src", importView(input.view));
   const where = whereSql(from.where ?? {});
   const filters = sql.join([live, ...where, imports], sql` AND `);
   const limit = from.max + 1;

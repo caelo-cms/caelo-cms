@@ -169,6 +169,8 @@ const PLUGIN = definePlugin<PluginContextTier1>({
 
 const P = Array.from({ length: 6 }, (_, i) => `18930b00-0000-4000-8000-0000000001${i}0`);
 const GROUP = "18930b00-0000-4000-8000-000000000a01";
+/** A data import no Stage carried yet (docs/data-imports.md). */
+const IMPORT = "18930b00-0000-4000-8000-000000000c01";
 const BRANCH = "18930b00-0000-4000-8000-000000000b01";
 
 let adapter: DatabaseAdapter;
@@ -304,6 +306,13 @@ beforeAll(async () => {
     await tx.unsafe(`
       INSERT INTO "${SCHEMA}"."variants" (group_id, page_id, label, caelo_chat_branch_id) VALUES
         ('${GROUP}', '${P[4]}', 'Italiano', '${BRANCH}')`);
+    // An imported comment on P4, its import not released by any run.
+    await tx.unsafe(`
+      INSERT INTO data_imports (id, owner, kind, release, source_label, created_by)
+      VALUES ('${IMPORT}', '${SLUG}', 'comments', 'stage', 'WordPress example.com', '${SYSTEM.actorId}')`);
+    await tx.unsafe(`
+      INSERT INTO ${c} (page_id, author, body, status, environment, caelo_import_id) VALUES
+        ('${P[4]}', 'Imported', 'From the old site', 'approved', 'live', '${IMPORT}')`);
     await tx.unsafe(`
       INSERT INTO "${SCHEMA}"."popular" (query, hits, target) VALUES
         ('pricing', 50, '${P[1]}'), ('docs', 40, NULL), ('blog', 10, '${P[0]}')`);
@@ -313,6 +322,7 @@ beforeAll(async () => {
 afterAll(async () => {
   resetPluginHost();
   await dropSchema();
+  await asPlugin((tx) => tx.unsafe(`DELETE FROM data_imports WHERE id = '${IMPORT}'`));
   await adapter.close();
   await stagingAdapter.close();
 });
@@ -377,6 +387,20 @@ describe("readDeclaredSources", () => {
       },
     ]);
     expect(r.keys.get(P[0] as string)?.t1893_popular).toBeNull();
+  });
+
+  it("an imported row: not in a build before a Stage carried its import, in the preview", async () => {
+    const build = await read([P[4] as string], {
+      kind: "build",
+      runId: "18930b00-0000-4000-8000-00000000f001",
+    });
+    expect(build.entries.get(P[4] as string)?.t1893_comments).toEqual([]);
+    const live = await read([P[4] as string], { kind: "live" });
+    expect(live.entries.get(P[4] as string)?.t1893_comments).toEqual([]);
+    const preview = await read([P[4] as string], { kind: "preview", branchId: null });
+    expect(plain(preview.entries.get(P[4] as string)?.t1893_comments)).toMatchObject([
+      { author: "Imported", body: "From the old site" },
+    ]);
   });
 
   it("configuration source: one entry per page; a `when` that is off shows nothing", async () => {
