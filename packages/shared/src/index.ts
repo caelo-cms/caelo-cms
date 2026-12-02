@@ -77,6 +77,7 @@ export {
 } from "./module-id-tag.js";
 export * from "./nested-module-render.js";
 export * from "./owner-setup-token.js";
+export * from "./page-data-regions.js";
 export * from "./page-log.js";
 export * from "./page-reading.js";
 export * from "./phase-timer.js";

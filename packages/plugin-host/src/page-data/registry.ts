@@ -31,6 +31,8 @@ import {
   declaredSourceUse,
   needsConfig,
 } from "./declarations.js";
+import { pluginTableSchema } from "./read.js";
+import { regionCapable } from "./regions.js";
 
 /** The definition parts the registry reads. */
 interface PageDataDefinition {
@@ -88,6 +90,34 @@ export async function pageDataUses(scope: RenderScope): Promise<DeclaredSourceUs
       configs.set(binding.pluginSlug, config);
     }
     out.push(declaredSourceUse(binding, config));
+  }
+  return out;
+}
+
+/**
+ * Epic #1893 — a running plugin whose declared sources make page-data
+ * regions (a plugin-data build re-renders them), or null.
+ */
+export function pageDataRegionPlugin(
+  pluginId: string,
+): { readonly id: string; readonly slug: string; readonly version: string } | null {
+  const sources = activePageDataSources().filter(
+    (b) => b.pluginId === pluginId && regionCapable(b),
+  );
+  const first = sources[0];
+  if (first === undefined) return null;
+  const lp = loadedPlugins.bySlug(first.pluginSlug);
+  if (!lp) return null;
+  return { id: lp.pluginId, slug: lp.slug, version: lp.version };
+}
+
+/** The running region-capable sources, by the plugin table they read (`plugin_<slug>.<table>`). */
+export function regionSourcesByTable(): Map<string, DeclaredSourceBinding[]> {
+  const out = new Map<string, DeclaredSourceBinding[]>();
+  for (const b of activePageDataSources()) {
+    if (!regionCapable(b) || !("table" in b.source.from)) continue;
+    const key = `${pluginTableSchema(b.pluginSlug)}.${b.source.from.table}`;
+    out.set(key, [...(out.get(key) ?? []), b]);
   }
   return out;
 }

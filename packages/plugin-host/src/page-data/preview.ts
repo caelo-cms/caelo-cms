@@ -28,6 +28,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { hostInfra, hostSystemActorId, type RenderScope } from "../dispatch.js";
 import type { DeclaredSourceUse } from "./declarations.js";
+import { PAGE_DATA_RENDER_OP, renderRegionsOp } from "./live-regions.js";
 import { readDeclaredSources } from "./read.js";
 import { activePageDataSources, pageDataUses } from "./registry.js";
 
@@ -61,8 +62,9 @@ type PreviewAnswer = {
   readonly entries: Record<string, Record<string, PluginSourceEntry[]>>;
 };
 
-/** Register {@link PAGE_DATA_PREVIEW_OP} (idempotent). */
+/** Register {@link PAGE_DATA_PREVIEW_OP} and {@link PAGE_DATA_RENDER_OP} (idempotent). */
 export function registerPageDataOps(registry: OperationRegistry): void {
+  if (!registry.has(PAGE_DATA_RENDER_OP)) registry.register(renderRegionsOp);
   if (registry.has(PAGE_DATA_PREVIEW_OP)) return;
   registry.register(
     defineOperation({

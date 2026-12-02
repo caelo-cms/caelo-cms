@@ -13,8 +13,8 @@
 --                            run: the plugin and source it reads, the
 --                            source declaration's digest the build used
 --                            (a changed declaration waits for Publish
---                            live), whether the source's `when` was on,
---                            and the frozen template text.
+--                            live), the site language its dates were
+--                            formatted in, and the frozen template text.
 --   deploy_source_regions    one row per region of a run: the page it is
 --                            on, its template, and the key value the
 --                            region shows rows of (the page for a page
@@ -40,7 +40,7 @@ CREATE TABLE deploy_source_templates (
   plugin_id     uuid NOT NULL,
   source        text NOT NULL CHECK (source ~ '^[a-z][a-z0-9_]{0,63}$'),
   source_digest text NOT NULL CHECK (source_digest ~ '^[0-9a-f]{64}$'),
-  enabled       boolean NOT NULL,
+  site_language text NOT NULL CHECK (site_language ~ '^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$'),
   template      text NOT NULL CHECK (octet_length(template) <= 262144),
   PRIMARY KEY (run_id, tpl_hash)
 );

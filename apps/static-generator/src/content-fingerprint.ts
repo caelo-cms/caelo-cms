@@ -19,9 +19,14 @@
  * after the build's plugin pass, and by the plugin-data build from the live
  * files it re-bakes (#1155) — so both reach the same value for the same
  * output.
+ *
+ * Epic #1893 — a page-data region (declared plugin data, `caelo-src`
+ * markers) counts in the plugin fingerprint too, never in the body's: the
+ * plugin-data build changes it without a Publish live.
  */
 
 import { createHash } from "node:crypto";
+import { findSourceRegions, replaceSourceRegions } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { findBakeRegions } from "./bake-regions.js";
 
@@ -72,7 +77,8 @@ export function visibleContent(html: string): string {
  * page is composed, so the body HTML need not be kept until the SEO pass.
  */
 export function bodyContentDigest(bodyHtml: string): string {
-  return createHash("sha256").update(visibleContent(bodyHtml)).digest("hex");
+  const own = replaceSourceRegions(bodyHtml, () => "");
+  return createHash("sha256").update(visibleContent(own)).digest("hex");
 }
 
 /**
@@ -112,6 +118,12 @@ export function pluginRegionsDigest(pageHtml: string): string | null {
   const bySlug = new Map<string, string>();
   for (const region of findBakeRegions(pageHtml)) {
     if (!bySlug.has(region.slug)) bySlug.set(region.slug, visibleContent(region.text));
+  }
+  // Epic #1893 — every page-data region, by plugin and source (a key a
+  // slug can never be, so a page without them digests as before).
+  for (const region of findSourceRegions(pageHtml)) {
+    const key = `${region.slug}:${region.source}`;
+    bySlug.set(key, `${bySlug.get(key) ?? ""}${visibleContent(region.inner)}\u0001`);
   }
   if (bySlug.size === 0) return null;
   const hash = createHash("sha256");

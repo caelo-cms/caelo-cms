@@ -5,7 +5,9 @@
  * plugin bakes into the live HTML.
  *
  * {@link runPluginDataBuildIfDue} reads the visitor hints that arrived
- * since the last run (plugin-data/visitor-hints.ts), then runs at most one
+ * since the last run (plugin-data/visitor-hints.ts) and the plugin-data
+ * changes page-data regions show (plugin-data/page-data-marks.ts, epic
+ * #1893), then runs at most one
  * `deploy.build_plugin_data`, which batches every pending mark into one
  * build (plugin-data/build.ts). The op itself makes the call safe from every
  * admin instance and as often as one likes: a try-lock lets one build run at
@@ -26,6 +28,9 @@ const SYSTEM_CTX = {
   actorKind: "system" as const,
   requestId: "plugin-data-tick",
 };
+
+/** Journal batches of the page-data consumer one tick reads at most (the rest: next tick). */
+const PAGE_DATA_DRAIN_ROUNDS = 20;
 
 /** What one tick did. */
 export interface PluginDataTickResult {
@@ -54,6 +59,20 @@ export async function runPluginDataBuildIfDue(deps: {
   readonly repoRoot?: string;
 }): Promise<PluginDataTickResult> {
   const hints = await ingestVisitorHints(deps.adapter, deps.registry);
+  // Epic #1893 — the pages whose page-data regions show changed rows.
+  for (let round = 0; round < PAGE_DATA_DRAIN_ROUNDS; round++) {
+    const drained = await execute(
+      deps.registry,
+      deps.adapter,
+      SYSTEM_CTX,
+      "plugin_data.drain_page_data",
+      {},
+    );
+    if (!drained.ok) {
+      throw new Error(`plugin_data.drain_page_data failed: ${JSON.stringify(drained.error)}`);
+    }
+    if (!(drained.value as { more: boolean }).more) break;
+  }
   const r = await execute(deps.registry, deps.adapter, SYSTEM_CTX, "deploy.build_plugin_data", {
     ...(deps.minIntervalSeconds !== undefined
       ? { minIntervalSeconds: deps.minIntervalSeconds }

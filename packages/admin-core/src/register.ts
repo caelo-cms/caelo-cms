@@ -847,6 +847,7 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import { drainPageDataOp } from "./plugin-data/page-data-marks.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1265,6 +1266,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #969 — the keep-alive worker's refresh of the served staging preview.
   // #1155 — plugin data into the live HTML: stale marks + the plugin-data build.
   registry.register(markPluginDataPagesOp);
+  registry.register(drainPageDataOp);
   registry.register(buildPluginDataOp);
   // #1220 — deploy.build_plugin_data's steps (no transaction across the upload).
   registry.register(startPluginDataOp);

@@ -86,7 +86,14 @@
 
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { bakedDataPlugin, renderPluginOnLiveBuild } from "@caelo-cms/plugin-host";
+import {
+  bakedDataPlugin,
+  PAGE_DATA_RENDER_OP,
+  pageDataRegionPlugin,
+  type RenderedRegion,
+  registerPageDataOps,
+  renderPluginOnLiveBuild,
+} from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -101,12 +108,14 @@ import {
   type ExecutionContext,
   err,
   FEED_FILE,
+  findSourceRegions,
   type LiveBuildUrls,
   ok,
   PhaseTimer,
   phaseTimingSchema,
   type Result,
   readDocumentLanguage,
+  replaceSourceRegions,
   setArticleModifiedTime,
 } from "@caelo-cms/shared";
 import {
@@ -190,6 +199,8 @@ interface LiveRunRow {
   build_id: string;
   location: string | null;
   caelo_version: string | null;
+  /** Epic #1893 — the run whose region templates the live files carry. */
+  source_template_run_id: string | null;
 }
 
 /** A plugin whose stale bakes this build refreshes, and the pages it marks. */
@@ -198,7 +209,23 @@ interface RenderablePlugin {
   readonly slug: string;
   readonly version: string;
   readonly pages: Set<string>;
+  /** A format-1 plugin: its `staticRender` bakes are re-rendered. */
+  readonly bake: boolean;
+  /** Epic #1893 — its page-data regions are re-rendered from stored templates. */
+  readonly regions: boolean;
 }
+
+/**
+ * Epic #1893 — renders page-data regions of a live build again
+ * (`page_data.render_regions`): the regions asked, with their new text or
+ * why they wait.
+ */
+type RegionRenderer = (args: {
+  readonly templateRunId: string;
+  readonly pageUrlStyle: "directory" | "no-extension";
+  readonly pagePaths: Readonly<Record<string, string>>;
+  readonly regions: readonly { slug: string; source: string; pageId: string; tplHash: string }[];
+}) => Promise<readonly RenderedRegion[]>;
 
 /** What baking one target produced. */
 interface TargetBake {
@@ -211,6 +238,8 @@ interface TargetBake {
   readonly versionMismatch: string[];
   /** `slug:pageId` of regions left alone → the pages the live build lacks (#1495). */
   readonly unknownLinks: ReadonlyMap<string, readonly string[]>;
+  /** Epic #1893 — `slug:pageId` of page-data regions left alone → why. */
+  readonly waitingRegions: ReadonlyMap<string, string>;
   /**
    * docs/dev/search-engine-feed.md — per re-baked page, what its plugins
    * now show (`pluginRegionsDigest` of its own file).
@@ -228,6 +257,8 @@ const routingManifestSchema = z.object({
       pageId: z.string().uuid().optional(),
       /** #1495 — the public URL the build gave the page. */
       url: z.string().min(1).optional(),
+      /** Epic #1893 — the page's path, which page-data regions link (page-data-pass.ts). */
+      path: z.string().optional(),
       outputPath: z.string().min(1),
       /** #1257 — the files of pages 2… of a paginated overview. */
       followUpOutputPaths: z.array(z.string().min(1)).optional(),
@@ -262,6 +293,9 @@ async function bakeTarget(args: {
   live: LiveBuildRef;
   plugins: readonly RenderablePlugin[];
   bakedAt: string;
+  /** Epic #1893 — the live run's template run; null when it stored no regions. */
+  templateRunId: string | null;
+  renderRegions: RegionRenderer;
 }): Promise<TargetBake> {
   const { publisher, target, live, plugins, bakedAt } = args;
   const manifestRaw = (
@@ -290,9 +324,11 @@ async function bakeTarget(args: {
   // follow-up pages, which carry the same bake regions (#1257).
   const pathOf = new Map<string, readonly string[]>();
   const publishedUrls = new Map<string, string>();
+  const publishedPaths: Record<string, string> = {};
   for (const p of manifest.data.pages) {
     if (p.pageId) pathOf.set(p.pageId, [p.outputPath, ...(p.followUpOutputPaths ?? [])]);
     if (p.pageId && p.url) publishedUrls.set(p.pageId, p.url);
+    if (p.pageId && p.path !== undefined) publishedPaths[p.pageId] = p.path;
   }
   if (pathOf.size === 0 && manifest.data.pages.length > 0) {
     throw new BlockedError(
@@ -337,7 +373,7 @@ async function bakeTarget(args: {
       const key = `${region.slug}:${region.pageId}`;
       if (!wanted.has(key) || renders.has(key) || unknownLinks.has(key)) continue;
       const plugin = bySlug.get(region.slug);
-      if (!plugin) continue;
+      if (!plugin?.bake) continue;
       if (region.version !== plugin.version) {
         versionMismatch.add(`${region.slug}@${region.version}`);
         continue;
@@ -366,12 +402,61 @@ async function bakeTarget(args: {
     }
   }
 
+  // Epic #1893 — page-data regions: every wanted one, rendered again in
+  // one call from the stored templates and the live rows.
+  const sourceRegions = new Map<string, string>();
+  const waitingRegions = new Map<string, string>();
+  const asked = new Map<
+    string,
+    { slug: string; source: string; pageId: string; tplHash: string }
+  >();
+  for (const [path, wanted] of wantedByPath) {
+    const body = files.get(path);
+    if (!body) continue;
+    for (const region of findSourceRegions(body.toString("utf8"))) {
+      const key = `${region.slug}:${region.pageId}`;
+      if (!wanted.has(key) || !bySlug.get(region.slug)?.regions) continue;
+      const { slug, source, pageId, tplHash } = region;
+      asked.set(`${slug}:${source}:${pageId}:${tplHash}`, { slug, source, pageId, tplHash });
+    }
+  }
+  if (asked.size > 0) {
+    if (args.templateRunId === null) {
+      for (const r of asked.values()) {
+        waitingRegions.set(`${r.slug}:${r.pageId}`, "the live build stored no region templates");
+      }
+    } else {
+      const rendered = await args.renderRegions({
+        templateRunId: args.templateRunId,
+        pageUrlStyle: target.pageUrlStyle ?? "directory",
+        pagePaths: publishedPaths,
+        regions: [...asked.values()],
+      });
+      for (const r of rendered) {
+        if (r.text !== null)
+          sourceRegions.set(`${r.slug}:${r.source}:${r.pageId}:${r.tplHash}`, r.text);
+        else waitingRegions.set(`${r.slug}:${r.pageId}`, r.waiting ?? "not rendered");
+      }
+    }
+  }
+
   const changed = new Map<string, Buffer>();
   const baked = new Set<string>();
   for (const [path] of wantedByPath) {
     const body = files.get(path);
     if (!body) continue;
-    const html = body.toString("utf8");
+    const original = body.toString("utf8");
+    // A page with a region that waits keeps all its page-data regions: the
+    // mark stays pending for the page as a whole.
+    const html = replaceSourceRegions(original, (region) => {
+      if (waitingRegions.has(`${region.slug}:${region.pageId}`)) return null;
+      const text = sourceRegions.get(
+        `${region.slug}:${region.source}:${region.pageId}:${region.tplHash}`,
+      );
+      if (text === undefined || text === region.text) return null;
+      baked.add(`${region.slug}:${region.pageId}`);
+      return text;
+    });
     const next = replaceBakeRegions(html, (region) => {
       const key = `${region.slug}:${region.pageId}`;
       const rendered = renders.get(key);
@@ -396,7 +481,7 @@ async function bakeTarget(args: {
         html: rendered,
       });
     });
-    if (next !== html) changed.set(path, Buffer.from(next, "utf8"));
+    if (next !== original) changed.set(path, Buffer.from(next, "utf8"));
   }
   // What each re-baked page's plugins now show, from its own file (a
   // paginated overview's follow-ups carry the same regions): compared with
@@ -416,6 +501,7 @@ async function bakeTarget(args: {
     notLive,
     versionMismatch: [...versionMismatch].sort(),
     unknownLinks,
+    waitingRegions,
     pluginDigests,
     ownPaths,
   };
@@ -579,6 +665,8 @@ const liveTarget = z.object({
   liveBuildId: z.string(),
   liveLocation: z.string().nullable(),
   liveCaeloVersion: z.string(),
+  /** Epic #1893 — the live run's template run (page-data regions), if it stored any. */
+  liveTemplateRunId: z.string().nullable(),
 });
 
 /** What deploy.start_plugin_data hands the build. */
@@ -594,6 +682,8 @@ const pluginDataPlan = z.discriminatedUnion("kind", [
         slug: z.string(),
         version: z.string(),
         pages: z.array(z.string()),
+        bake: z.boolean(),
+        regions: z.boolean(),
       }),
     ),
     targets: z.array(liveTarget),
@@ -679,11 +769,17 @@ export const startPluginDataOp = defineOperation({
     const eligible = new Map<string, Omit<RenderablePlugin, "pages">>();
     const waiting: string[] = [];
     for (const { plugin_id: pluginId } of pendingPlugins) {
-      const plugin = bakedDataPlugin(pluginId);
-      if (!plugin) {
-        waiting.push(`plugin ${pluginId} (not running on this server, or declares no baked data)`);
+      const baking = bakedDataPlugin(pluginId);
+      // Epic #1893 — a plugin whose declared page data makes regions.
+      const regions = pageDataRegionPlugin(pluginId);
+      const found = baking ?? regions;
+      if (!found) {
+        waiting.push(
+          `plugin ${pluginId} (not running on this server, or declares no baked data and no page data regions)`,
+        );
         continue;
       }
+      const plugin = { ...found, bake: baking !== null, regions: regions !== null };
       const problem = problems.get(plugin.slug);
       if (problem) {
         waiting.push(`"${plugin.slug}" (${problem})`);
@@ -711,7 +807,14 @@ export const startPluginDataOp = defineOperation({
       set.add(row.page_id);
       byPlugin.set(row.plugin_id, set);
     }
-    const plugins: { id: string; slug: string; version: string; pages: string[] }[] = [];
+    const plugins: {
+      id: string;
+      slug: string;
+      version: string;
+      pages: string[];
+      bake: boolean;
+      regions: boolean;
+    }[] = [];
     for (const [pluginId, pages] of byPlugin) {
       const plugin = eligible.get(pluginId);
       if (plugin) plugins.push({ ...plugin, pages: [...pages] });
@@ -749,6 +852,7 @@ export const startPluginDataOp = defineOperation({
         liveBuildId: liveRow.build_id,
         liveLocation: liveRow.location,
         liveCaeloVersion: liveRow.caelo_version,
+        liveTemplateRunId: liveRow.source_template_run_id,
       });
     }
     return ok({
@@ -766,7 +870,8 @@ export const startPluginDataOp = defineOperation({
 /** The build a target serves: its last succeeded run (any kind). */
 async function liveRunOf(tx: TransactionRunner, targetId: string): Promise<LiveRunRow | null> {
   const rows = (await tx.execute(sql`
-    SELECT id::text AS id, build_id, publish_summary->>'location' AS location, caelo_version
+    SELECT id::text AS id, build_id, publish_summary->>'location' AS location, caelo_version,
+           source_template_run_id::text AS source_template_run_id
     FROM deploy_runs
     WHERE target_id = ${targetId}::uuid AND status = 'succeeded' AND build_id IS NOT NULL
     ORDER BY finished_at DESC NULLS LAST, started_at DESC
@@ -844,6 +949,11 @@ export const beginPluginDataRunOp = defineOperation({
             "the live build changed while plugin data was baked; the marks stay pending for the next tick",
           );
         }
+        // Epic #1893 — the new files carry the base run's page-data regions.
+        await (sp as TransactionRunner).execute(sql`
+          UPDATE deploy_runs SET source_template_run_id = ${liveNow.source_template_run_id}::uuid
+           WHERE id = ${input.runId}::uuid
+        `);
       });
     } catch (e) {
       if (e instanceof LiveReleaseBusy) return ok({ started: false as const, reason: e.reason });
@@ -1056,6 +1166,10 @@ async function runPluginDataBuild(
   const served = new Map(plan.targets.map((t) => [t.target.id, t.liveRunId]));
   /** Regions held back on any target (#1495): `slug:pageId` → the pages missing there. */
   const unknownLinks = new Map<string, readonly string[]>();
+  /** Epic #1893 — page-data regions held back on any target: `slug:pageId` → why. */
+  const waitingRegions = new Map<string, string>();
+  const heldBack = (slug: string, pageId: string): boolean =>
+    unknownLinks.has(`${slug}:${pageId}`) || waitingRegions.has(`${slug}:${pageId}`);
   const finishTick = async (
     outcome: "unchanged" | "built" | "blocked" | "failed",
     message: string | null,
@@ -1074,11 +1188,11 @@ async function runPluginDataBuild(
             // pending, so the Publish live that ships the page bakes it.
             plugins: plan.plugins.map((p) => ({
               id: p.id,
-              pages: p.pages.filter((pageId) => !unknownLinks.has(`${p.slug}:${pageId}`)),
+              pages: p.pages.filter((pageId) => !heldBack(p.slug, pageId)),
             })),
             heldBack: plan.plugins.map((p) => ({
               id: p.id,
-              pages: p.pages.filter((pageId) => unknownLinks.has(`${p.slug}:${pageId}`)),
+              pages: p.pages.filter((pageId) => heldBack(p.slug, pageId)),
             })),
             targets: [...served].map(([targetId, liveRunId]) => ({ targetId, liveRunId })),
           }
@@ -1104,6 +1218,17 @@ async function runPluginDataBuild(
     pages: new Set(p.pages),
   }));
   const sys = { actorId: SYSTEM_ACTOR_ID, actorKind: "system" as const, requestId: ctx.requestId };
+  // Epic #1893 — page-data regions render in a short op of their own: the
+  // build holds no transaction while it reads files (#1220).
+  registerPageDataOps(registry);
+  const renderRegions: RegionRenderer = async (args) => {
+    const r = await execute(registry, adapter, sys, PAGE_DATA_RENDER_OP, {
+      ...args,
+      regions: [...args.regions],
+    });
+    if (!r.ok) throw new Error(`page-data regions: ${describeError(r.error)}`);
+    return (r.value as { regions: RenderedRegion[] }).regions;
+  };
   const runIds: string[] = [];
   /** docs/dev/search-engine-feed.md — the pages this build changed, across its targets. */
   const changedThisBuild = new Map<string, PlannedSearchChange>();
@@ -1128,6 +1253,8 @@ async function runPluginDataBuild(
         live,
         plugins: renderable,
         bakedAt: plan.bakedAt,
+        templateRunId: t.liveTemplateRunId,
+        renderRegions,
       });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -1144,6 +1271,7 @@ async function runPluginDataBuild(
       );
     }
     for (const [key, pageIds] of bake.unknownLinks) unknownLinks.set(key, pageIds);
+    for (const [key, why] of bake.waitingRegions) waitingRegions.set(key, why);
     if (bake.files.size === 0) continue;
 
     const runId = randomUUID();
@@ -1300,6 +1428,12 @@ async function runPluginDataBuild(
   if (unknownLinks.size > 0) {
     const missing = [...new Set([...unknownLinks.values()].flat())].sort();
     const note = `${unknownLinks.size} plugin region(s) keep their published output: they link ${missing.length} page(s) the live build does not ship (${missing.slice(0, 10).join(", ")}). They are baked after the next Publish live.`;
+    console.warn(`[plugin-data] ${note}`);
+    notes.push(note);
+  }
+  if (waitingRegions.size > 0) {
+    const why = [...new Set(waitingRegions.values())].sort().slice(0, 5).join("; ");
+    const note = `${waitingRegions.size} page(s) keep their published plugin data: ${why}. The next Publish live renders them from the current declaration.`;
     console.warn(`[plugin-data] ${note}`);
     notes.push(note);
   }

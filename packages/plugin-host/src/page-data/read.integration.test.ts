@@ -294,7 +294,13 @@ describe("readDeclaredSources", () => {
       "Fay",
     ]);
     expect(r.cut.filter((c) => c.source === "t1893_comments")).toEqual([
-      { pageId: P[0] as string, pluginSlug: SLUG, source: "t1893_comments", max: 2 },
+      {
+        pageId: P[0] as string,
+        pluginSlug: SLUG,
+        source: "t1893_comments",
+        max: 2,
+        siteWide: false,
+      },
     ]);
     expect(r.keys.get(P[0] as string)?.t1893_comments).toBe(P[0] as string);
     expect(plain(r.entries.get(P[0] as string)?.t1893_rating)).toEqual([{ average: 4, votes: 12 }]);
@@ -327,7 +333,13 @@ describe("readDeclaredSources", () => {
     expect(plain(r.entries.get(P[1] as string)?.t1893_popular)).toEqual(expected);
     // A site source cut is one finding for the site, not one per page.
     expect(r.cut.filter((c) => c.source === "t1893_popular")).toEqual([
-      { pageId: P[0] as string, pluginSlug: SLUG, source: "t1893_popular", max: 2 },
+      {
+        pageId: P[0] as string,
+        pluginSlug: SLUG,
+        source: "t1893_popular",
+        max: 2,
+        siteWide: true,
+      },
     ]);
     expect(r.keys.get(P[0] as string)?.t1893_popular).toBeNull();
   });

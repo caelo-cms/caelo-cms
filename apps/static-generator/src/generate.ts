@@ -68,6 +68,7 @@ import {
   type ListRenderDeps,
   linkMarkersOf,
   mergeListRenderDeps,
+  neutraliseSourceMarkers,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -144,6 +145,8 @@ import {
   parseModuleFields,
   resolveDeferredModules,
 } from "./page-batch.js";
+import { type BuildPageData, buildPageUrls, listTypeSourceNames } from "./page-data-pass.js";
+import { PageDataRegions } from "./page-data-regions.js";
 import { PageScripts } from "./page-scripts-pass.js";
 import {
   assertPaginationRenderable,
@@ -1163,6 +1166,24 @@ async function buildSite(
     fileCount += 1;
   }
   const pluginListNames = await args.plugins.declaredListSourceNames();
+  // Epic #1893 — declared sources: read with each batch from the plugins'
+  // tables (page-data-pass.ts); null when no running plugin declares one.
+  const declaredUses = await args.plugins.declaredPageSources();
+  const pageData: BuildPageData | null =
+    declaredUses.length === 0
+      ? null
+      : {
+          uses: declaredUses,
+          view: { kind: "build", runId },
+          pageUrls: buildPageUrls(tx, target.env, pageUrlStyle),
+          everywhere: listTypeSourceNames(listData.listTypes.values()),
+        };
+  // A site source is cut the same on every page: reported once per build.
+  const siteWideCuts = new Set<string>();
+  // Epic #1893 — sections over data that changes between releases become
+  // regions the plugin-data build re-renders (page-data-regions.ts).
+  const regions =
+    pageData === null ? null : new PageDataRegions(declaredUses, listData.siteLanguage);
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
   timer.lap("load-content");
@@ -1199,11 +1220,16 @@ async function buildSite(
     // offending row, rather than silently emitting a body-less page.
     const renderAt = (pagination?: PaginationRequest) => {
       const linkResolver = linkIndex.forPage(page.page_id);
+      const pluginSources = loaded.sources.get(page.page_id) ?? {};
+      const pageRegions = regions?.active
+        ? regions.forPage(page.page_id, pluginSources, loaded.pageDataKeys.get(page.page_id) ?? {})
+        : null;
       const lists = listContext.forPage(page.page_id, {
         linkResolver,
-        pluginSources: loaded.sources.get(page.page_id) ?? {},
+        pluginSources,
         pageUrlStyle,
         ...(pagination ? { pagination } : {}),
+        ...(pageRegions ? { sourceRegions: pageRegions.recorders } : {}),
       });
       try {
         const composed = composePageWithLayout({
@@ -1224,7 +1250,18 @@ async function buildSite(
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
         });
-        return { composed, lists, linkResolver };
+        // Epic #1893 — no marker but the build's own: neutralise, then put the regions in.
+        const finish = (html: string): string =>
+          pageRegions ? pageRegions.apply(html) : neutraliseSourceMarkers(html);
+        return {
+          composed: {
+            ...composed,
+            html: finish(composed.html),
+            contentHtml: finish(composed.contentHtml),
+          },
+          lists,
+          linkResolver,
+        };
       } catch (e) {
         if (e instanceof ComposeError) {
           throw new Error(`static-generator: page slug=${page.slug}: ${e.message}`);
@@ -1517,8 +1554,26 @@ async function buildSite(
         listModuleRefs,
         pageUrlStyle,
         siteBaseUrl: seoSettings.siteBaseUrl,
+        pageData,
       }),
     );
+    for (const cut of loaded.pageDataCut) {
+      if (cut.siteWide) {
+        if (siteWideCuts.has(`${cut.pluginSlug}/${cut.source}`)) continue;
+        siteWideCuts.add(`${cut.pluginSlug}/${cut.source}`);
+      }
+      const page = batch.find((p) => p.page_id === cut.pageId);
+      if (!page) continue;
+      truncatedLists.push({
+        pageSlug: page.slug,
+        pagePath: page.current_path,
+        field: cut.source,
+        shown: cut.max,
+        total: cut.max + 1,
+        limit: cut.max,
+        pluginSource: { plugin: cut.pluginSlug, source: cut.source },
+      });
+    }
     // #1307 — this batch's list overlays, held only while it renders.
     const batchOverlays = listOverlays
       ? await timer.measure(parts, "list-overlays", () =>
@@ -1663,6 +1718,11 @@ async function buildSite(
   }));
   await writeBuildFile(STATIC_FILES_MANIFEST_FILE, formatStaticFilesManifest(staticFileEntries));
   fileCount += 1;
+
+  // Epic #1893 — the regions' templates stay with the run (page-data-regions.ts).
+  if (regions?.active) {
+    await regions.store(tx, { runId, targetId: target.id, renderedPageIds: pagesToBuild });
+  }
 
   const manifest = {
     target: target.name,

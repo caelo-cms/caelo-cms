@@ -25,6 +25,7 @@
 import { PAGE_KEY_TYPES, pageKeyUnknownMarker, pagePathUnknownMarker } from "./lists/page-paths.js";
 import {
   contextualPluginValue,
+  type PlaceholderContext,
   type PluginValueOrigin,
   pluginValueOf,
   pluginValueRefusedMarker,
@@ -696,7 +697,7 @@ class SectionRenderer {
       return this.scopeSection(v, t.name, inverted, block, source, st);
     }
     if (t.name.includes(".")) return this.raw(source, this.notDeclared(t.name, st));
-    return this.moduleSection(t.name, inverted, block, source, st);
+    return this.moduleSection(t.name, inverted, block, source, st, t.start);
   }
 
   /** A section over a value found in the entry chain or `page`. */
@@ -731,6 +732,7 @@ class SectionRenderer {
     block: Frame["block"],
     source: string,
     st: RenderState,
+    openStart: number,
   ): string {
     const env = this.env;
     const field = env.fields.get(name);
@@ -741,6 +743,8 @@ class SectionRenderer {
       const plugin = env.lists?.pluginSource(name) ?? null;
       if (plugin !== null) {
         if (!plugin.ok) return this.raw(source, plugin.marker);
+        const region = this.regionSection(name, block, source, st, openStart);
+        if (region !== null) return region;
         if (inverted) return plugin.entries.length === 0 ? this.body(block, st, null) : "";
         return this.iterate(plugin.entries, name, block, st);
       }
@@ -790,6 +794,90 @@ class SectionRenderer {
     return this.body(block, st, dot, dotPlugin, name.toLowerCase());
   }
 
+  /**
+   * Epic #1893 — a declared source's section as a page-data region
+   * (docs/plugin-page-data.md "Regions"): only at the top of the module
+   * (not inside another list's entry), only in element content, and only
+   * when everything in it that is not the source's own data can be frozen
+   * to its value now — a page property or site text, a module field's
+   * text. The recorder renders that frozen section on its own, as the
+   * plugin-data build renders it again later; null renders the section in
+   * place, as without regions.
+   */
+  private regionSection(
+    name: string,
+    block: Frame["block"],
+    source: string,
+    st: RenderState,
+    openStart: number,
+  ): string | null {
+    if (st.chain.length > 0 || st.dot !== null || this.pluginOnly) return null;
+    if (this.env.refusePluginValues !== undefined) return null;
+    const recorder = this.env.lists?.sourceRegion(name) ?? null;
+    if (recorder === null) return null;
+    const context = sectionContextAt(this.html, openStart, block.textTo);
+    if (context.kind !== "text" || !context.markup) return null;
+    const frozen = this.frozenSection(block, source, openStart, recorder.entryKeys, st);
+    if (frozen === null) return null;
+    const out = recorder.render(frozen.template);
+    if (out === null) return null;
+    for (const v of frozen.coreValues) this.coreValue(v.start, v.value, v.field);
+    this.env.missing.push(...out.missing);
+    return this.env.mkSentinel(out.key);
+  }
+
+  /**
+   * The section `source` with every tag that is not an entry key replaced
+   * by its value, or null when one cannot be frozen (a section or partial
+   * over something else, a plugin's value, a list, a value that holds
+   * template syntax or an internal reference).
+   */
+  private frozenSection(
+    block: Frame["block"],
+    source: string,
+    openStart: number,
+    entryKeys: ReadonlySet<string>,
+    st: RenderState,
+  ): {
+    readonly template: string;
+    readonly coreValues: readonly { start: number; value: string; field: string }[];
+  } | null {
+    let template = this.html.slice(openStart, block.textFrom);
+    let cursor = block.textFrom;
+    let kept = 0;
+    const coreValues: { start: number; value: string; field: string }[] = [];
+    for (let i = block.from; i < block.to; i++) {
+      const t = this.tokens[i] as Token;
+      template += this.html.slice(cursor, t.start);
+      cursor = t.end;
+      const head = (t.name.split(".")[0] as string).toLowerCase();
+      if (entryKeys.has(head)) {
+        template += this.html.slice(t.start, t.end);
+        kept += 1;
+        continue;
+      }
+      if (t.sigil !== "" && t.sigil !== "&") return null;
+      let value: string | null = null;
+      if (isContextHead(t.name)) {
+        const v = this.lookup(t.name, st);
+        if (v !== undefined && !("missing" in v) && v.kind === "text" && v.plugin === undefined) {
+          value = v.text;
+        }
+      } else if (!t.name.includes(".") && this.modulePluginValue(t.name) === null) {
+        value = this.env.moduleText?.(t.name.toLowerCase()) ?? null;
+      }
+      if (value === null || !freezable(value)) return null;
+      coreValues.push({ start: t.start, value, field: t.name.toLowerCase() });
+      template += value;
+    }
+    template += this.html.slice(cursor, openStart + source.length);
+    // Every `{{` left is the section's own or an entry key's: nothing else
+    // (a `{{.}}`, a stray tag) may reach the standalone render.
+    if ((template.match(/\{\{/g) ?? []).length !== kept + 2) return null;
+    if (/caelo(?::|-src)/.test(template)) return null;
+    return { template, coreValues };
+  }
+
   private body(
     block: Frame["block"],
     st: RenderState,
@@ -826,6 +914,34 @@ class SectionRenderer {
     }
     return out;
   }
+}
+
+/**
+ * Epic #1893 — where a section stands: the context a value tag would have
+ * at its open tag. The contexts are worked out for value tags only, so the
+ * section's two tags are read as value tags of the same length (their
+ * sigil replaced by a letter).
+ */
+function sectionContextAt(html: string, openStart: number, closeStart: number): PlaceholderContext {
+  const sigilAt = (at: number): number => {
+    let i = at + 2;
+    while (html[i] === " " || html[i] === "\t" || html[i] === "\n") i += 1;
+    return i;
+  };
+  const a = sigilAt(openStart);
+  const b = sigilAt(closeStart);
+  const probe = `${html.slice(0, a)}x${html.slice(a + 1, b)}x${html.slice(b + 1)}`;
+  return placeholderContextAt(probe, openStart);
+}
+
+/**
+ * Epic #1893 — whether text can stand frozen in a region's stored
+ * template: no template syntax (it would be read as tags later), no
+ * internal reference (the re-render has no link resolver) and nothing
+ * shaped like a region marker.
+ */
+function freezable(text: string): boolean {
+  return !text.includes("{{") && !text.includes("}}") && !/caelo(?::|-src)/.test(text);
 }
 
 /**

@@ -57,6 +57,8 @@ export interface PageDataCut {
   readonly pluginSlug: string;
   readonly source: string;
   readonly max: number;
+  /** A site source: the same rows on every page, reported once (on the first page asked). */
+  readonly siteWide: boolean;
 }
 
 /** What {@link readDeclaredSources} returns. */
@@ -240,7 +242,13 @@ export async function readDeclaredSources(
       const pageRows = byPage.get(pageId) ?? [];
       // A site source's rows are the same on every page: one cut, on the first page.
       if (pageRows.length > from.max && (from.key !== "site" || pageId === input.pageIds[0])) {
-        cut.push({ pageId, pluginSlug: use.pluginSlug, source: name, max: from.max });
+        cut.push({
+          pageId,
+          pluginSlug: use.pluginSlug,
+          source: name,
+          max: from.max,
+          siteWide: from.key === "site",
+        });
       }
       const out: PluginSourceEntry[] = [];
       for (const r of pageRows.slice(0, from.max)) {

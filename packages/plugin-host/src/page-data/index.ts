@@ -6,6 +6,8 @@
  */
 
 export * from "./declarations.js";
+export * from "./live-regions.js";
 export * from "./preview.js";
 export * from "./read.js";
+export * from "./regions.js";
 export * from "./registry.js";
