@@ -104,6 +104,12 @@ import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
 import { declaredUrlContributions } from "./url-tables.js";
 
+/** The tables of an approved release's manifest (see the update check in activation). */
+const previousTables = z.object({
+  schema: pluginManifest.shape.schema,
+  adminSchema: pluginManifest.shape.adminSchema,
+});
+
 export interface BootstrapOpts {
   readonly infra: PluginHostInfra;
   /** Absolute path to `packages/plugins`. Bootstrap walks immediate
@@ -909,7 +915,11 @@ export async function activateApprovedExternalPlugin(
       if (live.loaded) setPluginDisabled(manifest.slug, false);
       return live;
     }
-    const previous = pluginManifest.parse(artifact.previousManifest);
+    // Only the approved release's tables: what the update must keep
+    // compatible. An older manifest may name a field a newer SDK refuses
+    // (#1843 removed `changeConsumer` and `auditFindingsOperation`), and
+    // refusing it here would make the plugin impossible to update.
+    const previous = previousTables.parse(artifact.previousManifest);
     // Do not silently change existing column types or remove author data on an update.
     for (const key of ["schema", "adminSchema"] as const) {
       for (const [table, columns] of Object.entries(previous[key] ?? {})) {

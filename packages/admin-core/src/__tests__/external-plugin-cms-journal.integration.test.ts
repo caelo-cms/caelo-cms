@@ -49,9 +49,14 @@ const PFX = "b1-";
 /** Templates survive the per-file reset: a run's fixtures get their own slugs. */
 const RUN = crypto.randomUUID().slice(0, 8);
 /** Every plugin this file installs: their schemas outlive the per-file reset. */
-const SCHEMAS = ["b1-cms", "b1-journal", "b1-no-read", "b1-old-consumer", "b1-grows"].map(
-  (slug) => `plugin_${slug.replaceAll("-", "_")}`,
-);
+const SCHEMAS = [
+  "b1-cms",
+  "b1-journal",
+  "b1-no-read",
+  "b1-old-consumer",
+  "b1-grows",
+  "b1-legacy",
+].map((slug) => `plugin_${slug.replaceAll("-", "_")}`);
 const dropSchemas = () =>
   adapter.withAdminTransaction(system, async (tx) => {
     for (const schema of SCHEMAS)
@@ -402,6 +407,39 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
       ),
     ).rejects.toThrow("the cost per page of feed (pages) grows with the site");
   }, 180_000);
+
+  it("#1843: updates a plugin whose running release still declared changeConsumer", async () => {
+    const manifest = (version: string) => ({
+      slug: "b1-legacy",
+      version,
+      tier: 2,
+      schema: {},
+      adminSchema: { notes: { body: "text" } },
+      operations: ["noop"],
+      requestedCapabilities: ["cms_admin_schema"],
+      capabilityReasons: { cms_admin_schema: "Keep notes" },
+    });
+    const source = (version: string) =>
+      `export default {slug:"b1-legacy",version:"${version}",tier:2,operations:{ noop: async () => ({}) }};`;
+    await installExternal(manifest("1.0.0"), source("1.0.0"));
+    // The running release came from a release before #1843: its stored
+    // manifest names the consumer the SDK has since removed.
+    await adapter.withAdminTransaction(system, (tx) =>
+      tx.execute(sql`
+        UPDATE plugins SET manifest_json = manifest_json || ${JSON.stringify({
+          changeConsumer: {
+            operationName: "noop",
+            rebuildOperationName: "noop",
+            kinds: [],
+            ownTables: ["notes"],
+            lines: "main",
+          },
+        })}::text::jsonb
+         WHERE slug = 'b1-legacy'`),
+    );
+    // Its update keeps the tables and activates: only they are compared.
+    expect((await installExternal(manifest("1.0.1"), source("1.0.1"))).pluginId).toBeString();
+  }, 60_000);
 
   it("refuses a manifest that still declares changeConsumer, with the next step", async () => {
     await expect(
