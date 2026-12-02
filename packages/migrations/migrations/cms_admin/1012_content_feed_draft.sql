@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 0972 — the content feed, wave 3 (#1843; docs/plugin-page-output.md
+-- 1012 — the content feed, wave 3 (#1843; docs/plugin-page-output.md
 -- "Content feed"): a Stage's index waits for a catching-up plugin, a
 -- Stage counts only what it committed, and the draft feed's state.
 --
