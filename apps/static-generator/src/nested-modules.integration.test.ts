@@ -195,8 +195,12 @@ async function buildPricingPage(slug: string, tag: string): Promise<BuiltPage> {
 // lives under it and the resolver memoises resolved files per process.
 const root = mkdtempSync(join(tmpdir(), "caelo-nested-build-"));
 
-/** Build only `pageId` (incremental, dev target) as run `runId`. */
-function build(pageId: string, runId: string): { run: Promise<unknown>; buildDir: string } {
+/**
+ * Build the site (dev target) as run `runId`. Every build renders every
+ * page (#1812), so a test that breaks a page on purpose deletes it once it
+ * has seen the refusal.
+ */
+function build(runId: string): { run: Promise<unknown>; buildDir: string } {
   const run = adapter.withAdminTransaction(SYSTEM, (tx) =>
     generateSite({
       publishAt: new Date().toISOString(),
@@ -212,7 +216,6 @@ function build(pageId: string, runId: string): { run: Promise<unknown>; buildDir
       },
       runId,
       repoRoot: root,
-      changedPageIds: [pageId],
     }),
   );
   return { run, buildDir: join(root, "out", "builds", runId) };
@@ -234,7 +237,7 @@ describe("static build renders nested modules", () => {
   });
 
   it("ships the module-list cards and the single nested module, with their CSS", async () => {
-    const { run, buildDir } = build(page.pageId, `${PFX}-ok`);
+    const { run, buildDir } = build(`${PFX}-ok`);
     await run;
     const html = await readFile(await pageFile(page.pageId, buildDir), "utf8");
     // Each nested root carries its own module id (#1027).
@@ -281,7 +284,7 @@ describe("static build renders nested modules", () => {
     });
 
     // Branched: main (and so the build) is unchanged until the merge.
-    const before = build(page.pageId, `${PFX}-pre-merge`);
+    const before = build(`${PFX}-pre-merge`);
     await before.run;
     expect(await readFile(await pageFile(page.pageId, before.buildDir), "utf8")).toContain(
       "Business",
@@ -292,7 +295,7 @@ describe("static build renders nested modules", () => {
     });
     expect(merged.ok).toBe(true);
 
-    const after = build(page.pageId, `${PFX}-post-merge`);
+    const after = build(`${PFX}-post-merge`);
     await after.run;
     const html = await readFile(await pageFile(page.pageId, after.buildDir), "utf8");
     expect(html).toContain(
@@ -323,7 +326,7 @@ describe("static build renders nested modules", () => {
     if (!r.ok) throw new Error(`build_page failed: ${JSON.stringify(r.error)}`);
     const pageId = (r.value as { pageId: string }).pageId;
 
-    const unset = build(pageId, `${PFX}-empty-unset`);
+    const unset = build(`${PFX}-empty-unset`);
     await unset.run;
     const html = await readFile(await pageFile(pageId, unset.buildDir), "utf8");
     expect(html).toContain("<h2>Cards</h2></section>");
@@ -342,7 +345,7 @@ describe("static build renders nested modules", () => {
       values: { title: "Cards", after: null },
     });
     expect(set.ok).toBe(true);
-    const nulled = build(pageId, `${PFX}-empty-null`);
+    const nulled = build(`${PFX}-empty-null`);
     await nulled.run;
     expect(await readFile(await pageFile(pageId, nulled.buildDir), "utf8")).not.toContain(
       "caelo:missing",
@@ -365,12 +368,15 @@ describe("static build renders nested modules", () => {
       )) as { slug: string }[]
     )[0]?.slug;
 
-    const { run, buildDir } = build(broken.pageId, `${PFX}-broken`);
+    const { run, buildDir } = build(`${PFX}-broken`);
     await expect(run).rejects.toThrow(`page "${PFX}-broken"`);
-    await expect(build(broken.pageId, `${PFX}-broken-2`).run).rejects.toThrow(
+    await expect(build(`${PFX}-broken-2`).run).rejects.toThrow(
       `module "${gridSlug}" (block content) field "plans[1]": content-instance-missing:${gone.contentInstanceId}`,
     );
     expect(existsSync(await pageFile(broken.pageId, buildDir))).toBe(false);
+    await asSystem(
+      (tx) => tx`UPDATE pages SET deleted_at = now() WHERE id = ${broken.pageId}::uuid`,
+    );
   });
 });
 
@@ -416,7 +422,7 @@ describe("#1433 a top-level link field in preview and build", () => {
     expect(rendered.html).toContain(expected);
     expect(rendered.missingSlots.filter(isFieldPathMarker)).toEqual([]);
 
-    const { run, buildDir } = build(pageId, `${PFX}-cta`);
+    const { run, buildDir } = build(`${PFX}-cta`);
     await run;
     expect(await readFile(await pageFile(pageId, buildDir), "utf8")).toContain(expected);
   });
@@ -433,7 +439,7 @@ describe("#1433 a top-level link field in preview and build", () => {
     if (!preview.ok) throw new Error(JSON.stringify(preview.error));
     const body = (preview.value as { html: string }).html;
     expect(body).toContain(expected);
-    const { run, buildDir } = build(pageId, `${PFX}-cta-title`);
+    const { run, buildDir } = build(`${PFX}-cta-title`);
     await run;
     expect(await readFile(await pageFile(pageId, buildDir), "utf8")).toContain(expected);
   });
@@ -451,7 +457,7 @@ describe("#1433 a top-level link field in preview and build", () => {
       "field-path-unknown:primary_cta.label",
     );
 
-    const { run, buildDir } = build(pageId, `${PFX}-cta-bad`);
+    const { run, buildDir } = build(`${PFX}-cta-bad`);
     await expect(run).rejects.toThrow("field-path-unknown:primary_cta.label");
     expect(existsSync(await pageFile(pageId, buildDir))).toBe(false);
   });

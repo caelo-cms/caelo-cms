@@ -32,8 +32,9 @@
  * a real install's history (rows-read/history-shape.ts: main-line plugin
  * writes, Stage merges, content-instance edits a Stage has merged, an
  * isolated branch with pending plugin rows) and every op is measured
- * again; then that history grows tenfold with the site and what is
- * pending unchanged, and every op must stay within the same bar. Here an
+ * again; then nine more times that shape are added with the site and what
+ * is pending unchanged, and every op must stay within a tighter bar
+ * (`HISTORY_GROWTH_BAR`, with its arithmetic). Here an
  * op whose purpose is the whole site is measured too
  * (`HISTORY_ONLY_INPUTS`: the Stage's classification): it may grow with
  * the site, never with what earlier Stages merged. On 2026-12-01 a
@@ -56,7 +57,15 @@ import { clearSiteFontUsageCache } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { clearSiteViewCache } from "../site-view.js";
-import { ALLOWLIST, EXACT_COUNTS, HISTORY_ALLOWLIST } from "./rows-read/allowlist.js";
+import {
+  ALLOWLIST,
+  ALLOWLIST_CEILINGS,
+  type AllowlistCeiling,
+  CEILING_MARGIN,
+  EXACT_COUNTS,
+  HISTORY_ALLOWLIST,
+  HISTORY_ALLOWLIST_CEILINGS,
+} from "./rows-read/allowlist.js";
 import {
   type FixtureRefs,
   growFixture,
@@ -89,6 +98,53 @@ interface Cost {
 /** Buffers one statement may touch on top of 1.5x: one more B-tree level per lookup. */
 const BLOCKS_PER_STATEMENT_SLACK = 4;
 
+/**
+ * The bar between the two history phases: rows and buffers may grow by
+ * this factor (plus the per-statement slack). Lower than the 1.5x of the
+ * two sizes, because the phases sit on top of the large fixture's own
+ * 200,000 staged page snapshots: the seeded shape grows tenfold (the main
+ * line about 10x, plugin row states 7.9x, content-instance states 5.1x),
+ * but all snapshot headers together 1.53x, the shared draft's 1.32x and
+ * page-layout states 1.23x. An operation that reads one of those whole
+ * must still fail, so the bar is below the smallest of them. The rows of
+ * the flat operations are the same in both phases; their buffers differ by
+ * a few pages per statement (`page_module_content.list_for_page`: 124 →
+ * 170), which is what `BLOCKS_PER_STATEMENT_SLACK` is for and why a small
+ * read's buffers can pass at more than this factor.
+ */
+const HISTORY_GROWTH_BAR = 1.15;
+
+/**
+ * Rows an answer may gain between the history phases on top of the bar:
+ * the second phase's fresh write targets make a list two rows longer
+ * (measured: `modules.list` returns 9 rows, then 11). Two rows, and nothing
+ * beyond them: an operation that returned one row may not return five.
+ */
+const HISTORY_ROWS_SLACK = 2;
+
+/**
+ * Every op is measured under both plan modes, and each must meet the bar.
+ *
+ * Bun prepares each statement on its connection; Postgres plans the first
+ * five runs for their parameter values and may then keep a generic plan.
+ * Which of the two a measurement saw therefore depended on how often the
+ * statement had run on that connection before, that is on the list of
+ * inputs: adding one input made `content_instances.list` fail the history
+ * bar (2,440 → 42,814 buffers under a custom plan) where it passed before
+ * (32,792 → 42,815 under a generic one), with the same code.
+ *
+ * Production sees both. An admin on request-billed CPU scales to zero and
+ * starts with new connections, where everything is planned for its values;
+ * a warm instance runs its hot statements often enough for generic plans.
+ * So both are forced in turn (`plan_cache_mode`, set for the role and
+ * picked up by a fresh pool), and a statement that needs a plan for its
+ * values says so in code (`executeWithCustomPlan`), which holds under both.
+ */
+const PLAN_MODES = ["force_custom_plan", "force_generic_plan"] as const;
+type PlanMode = (typeof PLAN_MODES)[number];
+/** The key of one op's measurement under one plan mode. */
+const under = (mode: PlanMode, key: string): string => `${mode}\n${key}`;
+
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 let stats: SQL;
@@ -100,6 +156,7 @@ const historyTenfold = new Map<string, Cost>();
 const HISTORY_INPUTS: readonly RowsReadInput[] = [...ROWS_READ_INPUTS, ...HISTORY_ONLY_INPUTS];
 
 async function measure(
+  measured: DatabaseAdapter,
   ctx: ExecutionContext,
   op: string,
   input: unknown,
@@ -110,7 +167,7 @@ async function measure(
   clearBranchOverlayCache();
   forgetIndexLeadColumns();
   await stats`SELECT pg_stat_statements_reset()`;
-  const r = await execute(registry, adapter, ctx, op, input);
+  const r = await execute(registry, measured, ctx, op, input);
   const error = r.ok
     ? undefined
     : `${r.error.kind}${"pgDetail" in r.error && r.error.pgDetail ? ` ${JSON.stringify(r.error.pgDetail)}` : ""}`;
@@ -154,14 +211,33 @@ async function measureAll(
     actorKind: "system",
     requestId: "rows-read",
   };
-  for (const entry of inputs) {
-    const ctx = entry.ctx === "chat" ? refs.chat : system;
-    // Warm-up call first: a chat's first write takes its locks and the
-    // process's first call verifies the database roles — one-time costs
-    // that are not what grows with the site.
-    await execute(registry, adapter, ctx, entry.op, entry.input(refs, `${size}-warm`));
-    const key = inputKey(entry);
-    into.set(key, await measure(ctx, entry.op, entry.input(refs, size), key));
+  if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+  for (const mode of PLAN_MODES) {
+    // The role's default reaches the sessions a new pool opens.
+    await stats.unsafe(`ALTER ROLE CURRENT_USER SET plan_cache_mode = '${mode}'`);
+    const measured = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+    });
+    // Part of slugs and names the writes set: letters, digits and hyphens only.
+    const tag = `${size}-${mode === "force_custom_plan" ? "custom" : "generic"}`;
+    try {
+      for (const entry of inputs) {
+        const ctx = entry.ctx === "chat" ? refs.chat : system;
+        // Warm-up call first: a chat's first write takes its locks and the
+        // process's first call verifies the database roles — one-time costs
+        // that are not what grows with the site.
+        await execute(registry, measured, ctx, entry.op, entry.input(refs, `${tag}-warm`));
+        const key = inputKey(entry);
+        into.set(
+          under(mode, key),
+          await measure(measured, ctx, entry.op, entry.input(refs, tag), key),
+        );
+      }
+    } finally {
+      await measured.close();
+      await stats.unsafe("ALTER ROLE CURRENT_USER RESET plan_cache_mode");
+    }
   }
 }
 
@@ -170,14 +246,14 @@ function costLine(a: Cost, b: Cost): string {
 }
 
 /** Why `big` is not within the bar of `base`, or null when it is. */
-export function exceedsBar(base: Cost, big: Cost): string | null {
+export function exceedsBar(base: Cost, big: Cost, growth = 1.5, rowsSlack = 0): string | null {
   if (base.error) return `fails on the small fixture: ${base.error}`;
   if (big.error) return `fails on the large fixture: ${big.error}`;
   if (big.statements !== base.statements) {
     return `statements ${base.statements} → ${big.statements}`;
   }
-  if (big.rows > base.rows * 1.5) return `rows ${base.rows} → ${big.rows}`;
-  if (big.blocks > base.blocks * 1.5 + BLOCKS_PER_STATEMENT_SLACK * base.statements) {
+  if (big.rows > base.rows * growth + rowsSlack) return `rows ${base.rows} → ${big.rows}`;
+  if (big.blocks > base.blocks * growth + BLOCKS_PER_STATEMENT_SLACK * base.statements) {
     return `buffers ${base.blocks} → ${big.blocks}`;
   }
   return null;
@@ -187,8 +263,33 @@ export function exceedsBar(base: Cost, big: Cost): string | null {
  * The bar of an {@link EXACT_COUNTS} shape: statements and rows as for any
  * request op; the buffers counting reads may grow.
  */
-export function exceedsCountBar(base: Cost, big: Cost): string | null {
-  const why = exceedsBar(base, big);
+/**
+ * Why an allowlisted entry is past the growth it was recorded with, or
+ * null when it is within it (plus the margin).
+ */
+export function exceedsCeiling(
+  base: Cost,
+  big: Cost,
+  ceiling: AllowlistCeiling | undefined,
+): string | null {
+  if (!ceiling) return "is on the allowlist without a recorded ceiling";
+  if (base.error || big.error) return `fails: ${base.error ?? big.error}`;
+  if (big.statements > ceiling.statements[1]) {
+    return `statements ${big.statements}, recorded ${ceiling.statements[1]}`;
+  }
+  const rows = big.rows / Math.max(1, base.rows);
+  if (rows > ceiling.rows * CEILING_MARGIN) {
+    return `rows grow ${rows.toFixed(2)}x, recorded ${ceiling.rows}x`;
+  }
+  const buffers = big.blocks / Math.max(1, base.blocks);
+  if (buffers > ceiling.buffers * CEILING_MARGIN) {
+    return `buffers grow ${buffers.toFixed(2)}x, recorded ${ceiling.buffers}x`;
+  }
+  return null;
+}
+
+export function exceedsCountBar(base: Cost, big: Cost, growth = 1.5, rowsSlack = 0): string | null {
+  const why = exceedsBar(base, big, growth, rowsSlack);
   return why?.startsWith("buffers ") ? null : why;
 }
 
@@ -211,6 +312,7 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
   }, 1_500_000);
 
   afterAll(async () => {
+    await stats?.unsafe("ALTER ROLE CURRENT_USER RESET plan_cache_mode");
     await stats?.end();
     await adapter?.close();
   });
@@ -251,7 +353,7 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
     expect(Object.keys(ALLOWLIST).filter((op) => !measured.has(op))).toEqual([]);
     expect(Object.keys(EXACT_COUNTS).filter((op) => !measured.has(op))).toEqual([]);
     for (const reason of Object.values(ALLOWLIST))
-      expect(reason).toMatch(/^FIXME\(#(1268|1269|1270|1391)\) /);
+      expect(reason).toMatch(/^FIXME\(#(1268|1269|1270|1391|1853)\) /);
   });
 
   it("stays within the bar, or is on the allowlist — and the allowlist only shrinks", () => {
@@ -260,13 +362,23 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
     const nowCompliant: string[] = [];
     for (const entry of ROWS_READ_INPUTS) {
       const key = inputKey(entry);
-      const base = small.get(key);
-      const big = large.get(key);
-      if (!base || !big) throw new Error(`${key}: not measured`);
-      const why = key in EXACT_COUNTS ? exceedsCountBar(base, big) : exceedsBar(base, big);
-      report.push(`${key}: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
-      if (why && !(key in ALLOWLIST)) failures.push(`${key}: ${why}`);
-      if (!why && key in ALLOWLIST) nowCompliant.push(key);
+      let fails = false;
+      for (const mode of PLAN_MODES) {
+        const base = small.get(under(mode, key));
+        const big = large.get(under(mode, key));
+        if (!base || !big) throw new Error(`${key}: not measured under ${mode}`);
+        const why = key in EXACT_COUNTS ? exceedsCountBar(base, big) : exceedsBar(base, big);
+        report.push(`${key} [${mode}]: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
+        if (!why) continue;
+        fails = true;
+        if (!(key in ALLOWLIST)) failures.push(`${key} [${mode}]: ${why}`);
+        else {
+          const past = exceedsCeiling(base, big, ALLOWLIST_CEILINGS[key]);
+          if (past) failures.push(`${key} [${mode}]: allowlisted, but ${past}`);
+        }
+      }
+      // Off the list only when it meets the bar under both plan modes.
+      if (!fails && key in ALLOWLIST) nowCompliant.push(key);
     }
     console.log(`[rows-read] small/large per op:\n${report.join("\n")}`);
     expect(failures).toEqual([]);
@@ -280,13 +392,25 @@ describe.skipIf(!ENABLED)("#1267 — request-scoped ops do not read more on a la
     const nowCompliant: string[] = [];
     for (const entry of HISTORY_INPUTS) {
       const key = inputKey(entry);
-      const base = history.get(key);
-      const big = historyTenfold.get(key);
-      if (!base || !big) throw new Error(`${key}: not measured in the history phases`);
-      const why = key in EXACT_COUNTS ? exceedsCountBar(base, big) : exceedsBar(base, big);
-      report.push(`${key}: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
-      if (why && !(key in HISTORY_ALLOWLIST)) failures.push(`${key}: ${why}`);
-      if (!why && key in HISTORY_ALLOWLIST) nowCompliant.push(key);
+      let fails = false;
+      for (const mode of PLAN_MODES) {
+        const base = history.get(under(mode, key));
+        const big = historyTenfold.get(under(mode, key));
+        if (!base || !big) throw new Error(`${key}: not measured in the history phases (${mode})`);
+        const why =
+          key in EXACT_COUNTS
+            ? exceedsCountBar(base, big, HISTORY_GROWTH_BAR, HISTORY_ROWS_SLACK)
+            : exceedsBar(base, big, HISTORY_GROWTH_BAR, HISTORY_ROWS_SLACK);
+        report.push(`${key} [${mode}]: ${costLine(base, big)}${why ? ` — ${why}` : ""}`);
+        if (!why) continue;
+        fails = true;
+        if (!(key in HISTORY_ALLOWLIST)) failures.push(`${key} [${mode}]: ${why}`);
+        else {
+          const past = exceedsCeiling(base, big, HISTORY_ALLOWLIST_CEILINGS[key]);
+          if (past) failures.push(`${key} [${mode}]: allowlisted, but ${past}`);
+        }
+      }
+      if (!fails && key in HISTORY_ALLOWLIST) nowCompliant.push(key);
     }
     console.log(`[rows-read] history/tenfold history per op:\n${report.join("\n")}`);
     expect(failures).toEqual([]);

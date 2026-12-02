@@ -111,7 +111,9 @@ export const gatewaySettingsInput = z
     captchaPowTargetPrefix: z
       .string()
       .regex(/^[0-9a-f]{1,16}$/)
-      .describe("Proof-of-work difficulty as hex prefix; longer = harder for bots + visitors."),
+      .describe(
+        "Proof-of-work difficulty: the hash's first hex digits must be at most this. Each leading 0 makes it 16x harder (000fff: 1 hash in 4,096 qualifies).",
+      ),
   })
   .strict();
 

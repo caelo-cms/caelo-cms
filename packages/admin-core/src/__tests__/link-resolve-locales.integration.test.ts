@@ -199,12 +199,8 @@ function buildTarget(env: "staging" | "production"): DeployTarget {
   };
 }
 
-/** Run a build of `pageIds`; returns the build dir. */
-async function build(
-  pageIds: string[],
-  runId: string,
-  env: "staging" | "production" = "staging",
-): Promise<string> {
+/** Build the site; returns the build dir. */
+async function build(runId: string, env: "staging" | "production" = "staging"): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "caelo-link-resolve-"));
   buildRoots.push(root);
   await adapter.withAdminTransaction(SYS_CTX, (tx) =>
@@ -215,7 +211,6 @@ async function build(
       target: buildTarget(env),
       runId,
       repoRoot: root,
-      changedPageIds: pageIds,
     }),
   );
   return join(root, "out", "builds", runId);
@@ -335,6 +330,10 @@ beforeAll(async () => {
   for (const id of Object.values(ids)) {
     await sysOp("pages.set_status", { pageId: id, status: "published" });
   }
+  // issue #302 — a staging or production build needs a page at the root.
+  const home = await page("home");
+  await sysOp("pages.set_status", { pageId: home, status: "published" });
+  await sysOp("pages.set_home_page", { pageId: home });
 }, 60_000);
 
 afterAll(async () => {
@@ -390,7 +389,7 @@ describe("#724 D — internal links go to the rendering page's language", () => 
   }, 60_000);
 
   it("static build: the same links as the preview, per language", async () => {
-    const dir = await build([ids.enLinks, ids.deLinks], `${PFX}-run1`);
+    const dir = await build(`${PFX}-run1`);
     expectGermanLinks(await readFile(join(dir, pageOutputPath(`/de/${PFX}-verweise`)), "utf8"));
     expectEnglishLinks(await readFile(join(dir, pageOutputPath(`/${PFX}-links`)), "utf8"));
   }, 120_000);
@@ -411,10 +410,10 @@ describe("#724 D — internal links go to the rendering page's language", () => 
       expect(en.missingSlots.filter((m) => m.startsWith("link-"))).toEqual([]);
       expect(en.html).toContain(`<li><a href="/${PFX}-solo/">Solo</a></li>`);
 
-      await expect(build([ids.deLinks], `${PFX}-run2`, "production")).rejects.toThrow(marker);
+      await expect(build(`${PFX}-run2`, "production")).rejects.toThrow(marker);
       // #1240 — a staging build links the target in its own language, so the
       // staged site stays clickable; Stage reports it, Publish live refuses.
-      const staged = await build([ids.deLinks], `${PFX}-run3`);
+      const staged = await build(`${PFX}-run3`);
       expect(await readFile(join(staged, pageOutputPath(`/de/${PFX}-verweise`)), "utf8")).toContain(
         `href="/${PFX}-solo/"`,
       );

@@ -106,6 +106,26 @@ function verdictKey(ctx: ExecutionContext, branch: string): string {
   return `${ctx.actorKind}|${ctx.actorId}|${ctx.chatTaskId ?? ""}|${branch}`;
 }
 
+/**
+ * Issue #1853 — whether `ctx` sees every branch by the rule's own first
+ * terms, so the database need not be asked: the system and a plugin always
+ * do, and so does an AI call outside any chat. These are the terms of
+ * `caelo_branch_visible` that read nothing but the caller's kind and chat
+ * task (`p.kind IN ('system', 'plugin') OR (p.kind = 'ai' AND p.no_task)`,
+ * migration 0770), and the adapter sets exactly these values of `ctx` as
+ * the session vars the function would read. A preview asked the function
+ * once per plugin call, 40 times, to be told this; the per-request memory
+ * does not span them (each plugin is a caller of its own). A test holds
+ * the two in step against the SQL function.
+ */
+export function seesEveryBranch(ctx: ExecutionContext): boolean {
+  return (
+    ctx.actorKind === "system" ||
+    ctx.actorKind === "plugin" ||
+    (ctx.actorKind === "ai" && !ctx.chatTaskId)
+  );
+}
+
 /** The scope's fresh verdict promise for `branch`, or undefined. */
 function rememberedVerdict(ctx: ExecutionContext, branch: string): Promise<boolean> | undefined {
   const scope = visibilityScope.getStore();
@@ -144,6 +164,7 @@ export async function rememberedFirstInvisible(
   const pending: { branch: string; visible: Promise<boolean> }[] = [];
   for (const branch of branches) {
     if (!UUID_RE.test(branch)) return branch;
+    if (seesEveryBranch(ctx)) continue;
     const visible = rememberedVerdict(ctx, branch);
     if (!visible) return undefined;
     pending.push({ branch, visible });
@@ -174,6 +195,7 @@ export async function firstInvisibleBranch(
     // A malformed id names no branch; refusing it here also keeps the
     // uuid cast below from turning into a HandlerError.
     if (!UUID_RE.test(branch)) return branch;
+    if (ctx && seesEveryBranch(ctx)) continue;
     let visible = ctx ? rememberedVerdict(ctx, branch) : undefined;
     if (!visible) {
       visible = (async () => {

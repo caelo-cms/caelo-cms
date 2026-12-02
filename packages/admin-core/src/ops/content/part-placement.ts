@@ -8,8 +8,8 @@
  *
  *   - A content instance renders where {@link loadContentInstanceReach}
  *     says: its placements, every parent that shows it, module defaults
- *     (layout chrome) and shared lists. The delete guard and the
- *     incremental Stage read the same reach.
+ *     (layout chrome) and shared lists. The delete guard reads the same
+ *     reach.
  *   - A module renders where its instances render (every page placement
  *     and every nested use holds one), and on every page of a layout whose
  *     chrome places it. Its instances are read up to

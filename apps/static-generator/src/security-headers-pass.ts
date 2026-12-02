@@ -18,20 +18,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import {
   CSP_SOURCE_KINDS,
   type CspBlocker,
   type CspSourceKind,
-  cspBlockerSchema,
   type PluginCspSources,
-  parseSiteHeaderSet,
-  SECURITY_HEADERS_BUILD_FILE,
   type SiteCspFacts,
 } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
-import { z } from "zod";
 
 /** Distinct blockers kept per build. */
 const MAX_BLOCKERS = 50;
@@ -44,17 +38,10 @@ const MAX_BLOCKERS = 50;
  */
 const SCANNED_ORIGIN_RE =
   /^https?:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/;
-/** Pages named per blocker in the facts; all of them are in the sidecar. */
+/** Pages named per blocker in the facts (`pageCount` counts every one). */
 const MAX_BLOCKER_PAGES = 5;
 /** Inline scripts holding the site's origin kept for the staging gateway. */
 const MAX_ORIGIN_BOUND_SCRIPTS = 50;
-
-/**
- * Which pages each blocker is on, beside the build (`outDir`) and never
- * served: an incremental build rescans only its changed pages, and a page
- * whose handler was removed must lose its blocker.
- */
-const BLOCKER_PAGES_FILE = "_security-blockers.json";
 
 /** A blocker with every page it is on. */
 interface BlockerPages {
@@ -62,14 +49,6 @@ interface BlockerPages {
   readonly detail: string;
   readonly pages: Set<string>;
 }
-
-const blockerPagesSchema = z.array(
-  z.object({
-    kind: cspBlockerSchema.shape.kind,
-    detail: z.string(),
-    pages: z.array(z.string()),
-  }),
-);
 
 const URL_IN_CSS_RE = /url\(\s*['"]?((?:https?:)?\/\/[^'")\s]+)/gi;
 const IMPORT_IN_CSS_RE = /@import\s+(?:url\(\s*)?['"]?((?:https?:)?\/\/[^'")\s;]+)/gi;
@@ -250,8 +229,6 @@ export class CspScanner {
 
   /** Read one finished page. */
   scanPage(html: string, path: string): void {
-    // An incremental build's previous blockers: this page says anew.
-    for (const entry of this.#blockers.values()) entry.pages.delete(path);
     let raw: { tag: string; attribs: Record<string, string>; text: string } | null = null;
     let mediaDepth = 0;
     const parser = new Parser(
@@ -319,29 +296,6 @@ export class CspScanner {
     });
   }
 
-  /** Take in the facts of a previous build: an incremental build sees only its changed pages. */
-  addPrevious({ facts, blockers }: PreviousCspScan): void {
-    for (const kind of CSP_SOURCE_KINDS) {
-      for (const origin of facts.origins[kind] ?? []) this.#note(kind, origin);
-    }
-    for (const origin of facts.objectOrigins) this.#objects.add(origin);
-    for (const hash of facts.inlineScriptHashes) this.#hashes.add(hash);
-    for (const body of facts.originBoundScripts) this.#originBound.add(body);
-    for (const blocker of blockers) {
-      this.#blockers.set(`${blocker.kind}:${blocker.detail}`, {
-        ...blocker,
-        pages: new Set(blocker.pages),
-      });
-    }
-  }
-
-  /** Every blocker with all its pages, for the next incremental build. */
-  blockerPages(): z.infer<typeof blockerPagesSchema> {
-    return [...this.#blockers.values()]
-      .filter((b) => b.pages.size > 0)
-      .map((b) => ({ ...b, pages: [...b.pages] }));
-  }
-
   /** What the build ships. */
   facts(): SiteCspFacts {
     const origins: SiteCspFacts["origins"] = {};
@@ -362,40 +316,4 @@ export class CspScanner {
       plugins: this.#plugins,
     };
   }
-}
-
-/** What the last build for an `outDir` found. */
-export interface PreviousCspScan {
-  readonly facts: SiteCspFacts;
-  readonly blockers: z.infer<typeof blockerPagesSchema>;
-}
-
-async function readIfPresent(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw e;
-  }
-}
-
-/** What the last build for `outDir` left, or null when it left no complete scan. */
-export async function readPreviousCspScan(outDir: string): Promise<PreviousCspScan | null> {
-  const set = await readIfPresent(join(outDir, SECURITY_HEADERS_BUILD_FILE));
-  const blockers = await readIfPresent(join(outDir, BLOCKER_PAGES_FILE));
-  if (set === null || blockers === null) return null;
-  return {
-    facts: parseSiteHeaderSet(set).facts,
-    blockers: blockerPagesSchema.parse(JSON.parse(blockers)),
-  };
-}
-
-/** Leave this build's scan for the next incremental build. */
-export async function writeCspScan(
-  outDir: string,
-  setJson: string,
-  scanner: CspScanner,
-): Promise<void> {
-  await writeFile(join(outDir, SECURITY_HEADERS_BUILD_FILE), setJson, "utf8");
-  await writeFile(join(outDir, BLOCKER_PAGES_FILE), JSON.stringify(scanner.blockerPages()), "utf8");
 }
