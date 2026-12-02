@@ -309,7 +309,7 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       await sandboxed(
         `return ctx.invocation.origin`,
         {},
-        { origin: "feed", actorId: ID, stageRunId: ID },
+        { origin: "feed", feed: "stage", actorId: ID, stageRunId: ID },
       ),
     ).toBe("feed");
   },

@@ -64,6 +64,7 @@ describe("collection replace()", () => {
     const { infra, keys, store } = capture();
     const collections = makePluginCollections(PLUGIN, infra, {
       origin: "feed",
+      feed: "stage",
       actorId: PLUGIN.pluginActorId,
       stageRunId: "00000000-0000-4000-8000-0000000c0113",
     });
@@ -80,6 +81,7 @@ describe("collection replace()", () => {
     const { infra, keys } = capture();
     const collections = makePluginCollections(PLUGIN, infra, {
       origin: "feed",
+      feed: "stage",
       actorId: PLUGIN.pluginActorId,
       stageRunId: "00000000-0000-4000-8000-0000000c0113",
     });

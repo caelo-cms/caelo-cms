@@ -541,7 +541,7 @@ function fakeCtx() {
     },
     collections: { pages: handle("pages"), anchors: handle("anchors") },
     adminQuery,
-    invocation: { origin: "feed", actorId: "system", stageRunId: "r" },
+    invocation: { origin: "feed", feed: "stage", actorId: "system", stageRunId: "r" },
   };
   return { ctx, collections, calls, coll, tables, writes };
 }

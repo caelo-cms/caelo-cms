@@ -551,6 +551,8 @@ function addItem(items: Items, kind: DraftKind, id: string, reason: DraftItemRea
 function draftInvocation(branchId: string | null): PluginInvocation {
   return {
     origin: "feed",
+    // Writes no collection (collections-host.ts): an index is a Stage's.
+    feed: "draft",
     actorId: hostSystemActorId(),
     ...(branchId ? { chatBranchId: branchId } : {}),
   };

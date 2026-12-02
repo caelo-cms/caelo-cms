@@ -74,7 +74,7 @@ import {
 } from "./chrome-ops.js";
 import { judgeDraftChanges } from "./draft-feed.js";
 import { languageToolbarState } from "./editor-toolbar.js";
-import { GLOSSARY_RUN_BYTES, judgeStagedPages, PAGE_AUDIT_TABLE } from "./feed.js";
+import { GLOSSARY_RUN_BYTES, judgeStagedPages, keptTextsOfCall, PAGE_AUDIT_TABLE } from "./feed.js";
 import { hreflangSet } from "./hreflang.js";
 import { chromeLinkLocations } from "./link-locations.js";
 import { resolveListOverlays } from "./list-resolve.js";
@@ -1354,22 +1354,25 @@ export default definePlugin<PluginContextTier1>({
     /**
      * The content-feed handler (#1843). The staged pages, whole language
      * groups per call, answered with each page's Stage-audit findings and
-     * its notes for the whole-site check (./feed.ts, pure: it reads
-     * nothing). The draft: which versions, shared content and list
-     * translations are out of date (./draft-feed.ts; it reads its own rows,
-     * no core content).
+     * its notes for the whole-site check (./feed.ts, pure; the operation
+     * reads only the translations of the texts other plugins offer, to
+     * tell which a translation keeps as they are, ./kept-texts.ts). The
+     * draft: which versions, shared content and list translations are out
+     * of date (./draft-feed.ts; it reads its own rows, no core content).
      */
-    content_feed: async (ctx, args) =>
-      (args as ContentFeedCall).feed === "draft"
-        ? judgeDraftChanges(adminQueryOf(ctx), args as ContentFeedDraftArgs)
-        : judgeStagedPages(args as ContentFeedArgs),
+    content_feed: async (ctx, args) => {
+      if ((args as ContentFeedCall).feed === "draft")
+        return judgeDraftChanges(adminQueryOf(ctx), args as ContentFeedDraftArgs);
+      const call = args as ContentFeedArgs;
+      return judgeStagedPages(call, await keptTextsOfCall(adminQueryOf(ctx), call));
+    },
 
     /**
      * The one whole-site call of a Stage audit (`siteAuditOperation`): the
      * site rules, the list-translation findings, and the rules that need
      * every page's notes at once — language links, alternates outside a
-     * page's group, shared markup (./site-audit.ts). Main line; its one
-     * write is the plugin's own derived setting of texts kept as they are.
+     * page's group, shared markup (./site-audit.ts). Main line, read-only:
+     * core calls it as a render, which writes nothing.
      */
     site_audit: async (ctx, args) => siteAudit(await chromeDepsOf(ctx), args),
 
@@ -2778,9 +2781,11 @@ export default definePlugin<PluginContextTier1>({
     ],
     // The glossary grows with what editors enter (a large site keeps tens
     // of thousands of terms): it has its own allowance, outside the limit
-    // the small tables share. The Stage audit judges pages by it and by the
-    // neutral terms; the draft's jobs by the site's chrome, list and page
-    // types, the texts other plugins offer and the last production build.
+    // the small tables share. The Stage audit judges pages by it, by the
+    // neutral terms and by the texts other plugins offer (a translation
+    // that keeps one as it is, ./kept-texts.ts); the draft's jobs by the
+    // site's chrome, list and page types, the texts other plugins offer and
+    // the last production build.
     runInputs: {
       ownTables: [
         "locales",
@@ -2791,7 +2796,7 @@ export default definePlugin<PluginContextTier1>({
       listTypes: "draft",
       pageTypes: "draft",
       layoutPlacements: "draft",
-      pluginTexts: "draft",
+      pluginTexts: true,
       liveBuild: "draft",
     },
   },

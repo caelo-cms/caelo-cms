@@ -11,8 +11,10 @@
  *   there; main keeps its own;
  * - "needs more": an instance names its module, which comes in the second
  *   call with its rows, read after the first answer was stored;
- * - adversarial: a draft handler answering findings, or reading core
- *   content, is refused with the next step, and the batch comes again;
+ * - adversarial: a draft handler answering findings, reading core
+ *   content, or writing its search collection through `ctx.collections`
+ *   (a chat's unstaged text would reach the next Stage's index) is refused
+ *   with the next step, and the batch comes again;
  *   a pass interrupted after a chunk goes on from its cursor;
  * - a render chunk carries the plugin's own rows: one read per table and
  *   chunk, whatever the number of pages.
@@ -58,7 +60,7 @@ const PFX = "t1843d-";
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 
-type Mode = "rows" | "findings" | "core" | "needs";
+type Mode = "rows" | "findings" | "core" | "needs" | "collections";
 let mode: Mode = "rows";
 const calls = new Map<string, ContentFeedDraftArgs[]>([
   [A, []],
@@ -87,7 +89,16 @@ function subscriber(slug: string, withInstances: boolean) {
       "cms_admin",
       "cms_admin_schema",
       "list_sources",
+      "collections",
     ],
+    collections: {
+      modules: {
+        description: "Every module's markup, for a test search.",
+        fields: { html: { kind: "text" } },
+        maxDocuments: 1000,
+        maxDocumentBytes: 10_000,
+      },
+    },
     contentFeed: {
       operation: "feed",
       subscriptions: [
@@ -149,6 +160,17 @@ function subscriber(slug: string, withInstances: boolean) {
             findings: [{ pageId: crypto.randomUUID(), rule: "x", severity: "error", message: "m" }],
           };
         if (slug === A && mode === "core") await ctx.cms?.call("modules.list", {});
+        if (slug === A && mode === "collections") {
+          const handle = ctx.collections?.modules;
+          if (!handle) throw new Error("the test plugin's collection handle is missing");
+          await handle.upsert(
+            a.modules.map((m) => ({
+              id: m.id,
+              lang: "en",
+              values: { html: m.content?.html ?? "" },
+            })),
+          );
+        }
         if (slug === A && mode === "needs" && a.sharedContent.length > 0 && !a.more)
           return {
             needs: {
@@ -381,6 +403,43 @@ describe("the draft feed (#1843 wave 3)", () => {
     const refused = await drain();
     mode = "rows";
     expect(refused.get(A)?.error).toContain("reads no core content itself");
+    expect((await drain()).get(A)?.error).toBeUndefined();
+  });
+
+  it("refuses a draft handler writing its search collection on a chat's branch, with the next step (#1845)", async () => {
+    // A plugin's index is built with a Stage. A draft call on a chat's
+    // branch carries that chat's unstaged text: written to the collection,
+    // the next Stage's index (and its Publish live) would carry it although
+    // the chat was never staged.
+    const chat = await ok<{ chatSessionId: string; chatBranchId: string }>("chat.create_session", {
+      isolation: "experiment",
+      title: `${PFX}collections`,
+    });
+    mode = "collections";
+    for (const c of calls.values()) c.length = 0;
+    await ok(
+      "modules.update",
+      { moduleId: moduleIds[1], html: "<div>unstaged</div>" },
+      { ...SYS, chatBranchId: chat.chatBranchId, chatTaskId: chat.chatSessionId },
+    );
+    const refused = await drain();
+    expect(calls.get(A)?.[0]?.branchId).toBe(chat.chatBranchId);
+    expect(refused.get(A)?.error).toContain("cannot write its collections from a draft-feed call");
+    expect(refused.get(A)?.error).toContain("stage-feed subscription");
+    const written = await sqlSystem(
+      async (tx) =>
+        (await tx`SELECT count(*)::int AS n FROM collection_changes
+                  WHERE plugin_id = (SELECT id FROM plugins WHERE slug = ${A})`) as {
+          n: number;
+        }[],
+    );
+    expect(written[0]?.n).toBe(0);
+    // A draft call on main is refused the same way.
+    await ok("modules.update", { moduleId: moduleIds[0], html: "<p>on main</p>" });
+    expect((await drain()).get(A)?.error).toContain(
+      "cannot write its collections from a draft-feed call",
+    );
+    mode = "rows";
     expect((await drain()).get(A)?.error).toBeUndefined();
   });
 

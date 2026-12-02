@@ -718,6 +718,14 @@ export function makePluginCollections(
     return r.value as T;
   };
   const assertWriting = (method: string): void => {
+    // #1843 — a draft-feed call sees unstaged changes (a chat's, on its
+    // branch): what it wrote would reach the next Stage's index although
+    // that chat was never staged. A search index is built with a Stage, by
+    // the stage feed (CLAUDE.md §2), so only a stage-feed call writes one.
+    if (invocation.origin === "feed" && invocation.feed !== "stage")
+      throw new Error(
+        `ctx.collections.${method}: plugin "${plugin.slug}" cannot write its collections from a draft-feed call — its search index is built with a Stage: write the entries from the handler of its stage-feed subscription (in its answer's \`collections\` or through ctx.collections there), and keep draft-feed calls to private storage`,
+      );
     if (WRITING_ORIGINS.has(invocation.origin)) return;
     throw new Error(
       invocation.origin === "chat"

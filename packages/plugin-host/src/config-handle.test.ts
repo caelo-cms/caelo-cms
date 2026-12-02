@@ -34,6 +34,7 @@ describe("the config reader", () => {
     const infra = { registry: new OperationRegistry(), adapter } as unknown as PluginHostInfra;
     const reader = makePluginConfigReader(PLUGIN, infra, {
       origin: "feed",
+      feed: "stage",
       actorId: PLUGIN.pluginActorId,
     });
     const ids = Array.from({ length: 12_001 }, (_, i) => `m${i}`);
