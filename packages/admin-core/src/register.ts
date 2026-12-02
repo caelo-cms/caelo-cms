@@ -8,7 +8,11 @@ import {
   resolveFontOp,
 } from "@caelo-cms/font-service";
 // The gateway runs these too, so they live in plugin-host (gateway-ops.ts, #634).
-import { commentArchiveListForPageOp, registerImportRowOps } from "@caelo-cms/plugin-host";
+import {
+  commentArchiveListForPageOp,
+  registerImportRowOps,
+  registerTableImportOps,
+} from "@caelo-cms/plugin-host";
 import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
 import { COLLECTION_INDEX_OPS } from "./collections/ops.js";
@@ -1439,6 +1443,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Data imports (docs/data-imports.md): import runs and their uploads.
   for (const op of DATA_IMPORT_OPS) registry.register(op as never);
   registerImportRowOps(registry);
+  registerTableImportOps(registry);
   // Issue #1461 — static files on the site's domain, gated (§11.A).
   registry.register(listStaticFilesOp);
   registry.register(getSecurityHeadersOp);

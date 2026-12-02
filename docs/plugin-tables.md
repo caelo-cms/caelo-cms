@@ -7,9 +7,10 @@ inputs, the migration numbers and who owns which file.
 
 **State on `epic/1893-bc`.** The shared contract commit (C0) ships the SDK
 types and checks, the DDL emitter, the shared constants, the hook
-registries and the tool input schemas. The runtime lands with the
-packages: until package A wires the emitter into the loader, a format-2
-manifest passes every check but the host provisions no `tables`.
+registries and the tool input schemas. Package A makes `tables` real: the
+loader provisions them, the collect, publish now, the door and retention
+run, visitor operations and the core blocks work over them, and data
+imports write into them (§2.6–§2.11).
 
 ## 1. Manifest format 2
 
@@ -119,6 +120,15 @@ the cap with a structured "too many today" error. Plugin health shows
 `cap-reached` with the time. The admin still collects everything that is
 outside.
 
+The count lives in `plugin_table_door_counts` of each public database
+(migration 1063): accepted, refused and the time the door closed, per
+table and UTC day. The rate-limit buckets do not fit it: they count per
+client from its first request. The count is one statement in the
+insert's own transaction, so the cap holds under concurrent inserts and
+a failed insert takes its count back. A refused insert writes nothing and
+answers `TooManyToday` (HTTP 429). Like every visitor error, the answer
+carries only the kind and the request id.
+
 `retention.live` keeps live rows for a duration or `"forever"`. Staging
 rows are deleted after `STAGING_RETENTION_DAYS` (7).
 
@@ -135,6 +145,119 @@ rows are deleted after `STAGING_RETENTION_DAYS` (7).
   - A both table gets the `caelo_row_pending` trigger, which calls `public.caelo_plugin_row_pending()`. Package A's migration 1062–1065 creates that function.
   - Undeclared columns are dropped, so package A copies legacy rows in before it runs.
 - `declaredSourceRowPredicate` and `declaredSourceIndexColumns` are the reader's row filter and index lead. Package B's reader uses the same ones, so its reads hit the index.
+
+### 2.6 Provisioning
+
+The loader provisions a format-2 plugin's tables at every load
+(`plugin-host/src/tables/provision.ts`), in this order:
+
+1. The admin twins in cms_admin `plugin_<slug>`, journaled as `plugin_storage`.
+2. The outside twins in cms_public and, where the admin reaches it, cms_public_staging.
+3. The legacy step (§2.10), before any undeclared column is dropped.
+
+The outside DDL never drops a table. A both table's `caelo_row_pending`
+trigger calls `public.caelo_plugin_row_pending()` (migration 1062).
+
+### 2.7 Collect
+
+Code: `plugin-host/src/tables/collect.ts`, operations in `collect-ops.ts`.
+One batch claims at most `COLLECT_BATCH_ROWS` (1000) rows outside, stores
+them in the admin and releases the claim. A drain repeats batches until
+the table is empty or its deadline passes.
+
+- Every row from outside is untrusted. Each column is parsed against its declaration; a row that does not fit is dropped and counted.
+- `created_at` is clamped to the window `within` allows. `environment` is the database the row came from, never a value of the row.
+- A both row: a new id is inserted; an existing id gets only its `visitors.update` columns.
+- After the collect only the checks of a both row are left outside.
+
+It runs:
+
+- **On read:** an admin read of a collect or both table from an owner panel, a chat or an approved call first collects one batch per environment. Render, feed and visitor calls never collect. A failed collect fails the read, loudly.
+- **`ctx.adminQuery.collectNow(table)`** drains the table fully.
+- **The tick** (`core:plugin-collect`, every 5 minutes, a 90-second slice) drains each table whose outside twin is due: at its last full drain plus `within` less 15 minutes. A table it could not finish goes first next time.
+
+`plugin_collect_state` (migration 1042) keeps, per table and environment,
+the last full drain, the backlog, today's counts, when the door closed and
+the last error. Plugin health shows it (§2.9).
+
+### 2.8 Publish
+
+- **release:** the freeze builds the projection map from `tables` (`publish.when === "release"` and its `columns`) instead of `visitorProjection` (`migrations/src/public-projection.ts`). The gateway reads the rows through the published reader.
+- **now** and the checks of **both** tables: a change-journal consumer per plugin (`publish-now:<plugin id>`, `tables/publish-now.ts`) brings each row's outside twin in its own environment up to date. A deleted admin row is deleted outside. The broker drains the consumer right after a write to such a table commits, before the write returns. The tick drains every plugin's consumer as the backstop.
+- A both row a visitor changed since its last collect keeps the visitor's values of the checks visitors may update until the collect brings them in.
+- **Check lifetimes:** a `row` check lives while the admin row does. A duration counts from `created_at`, `{ until }` up to that column. The tick expires them: an outside row whose checks all ran out is deleted, otherwise only the expired values become NULL.
+- **Retention** (`core:plugin-retention`, daily): live rows past `retention.live`, staging rows after 7 days, soft-deleted rows after a day, and door counts of past days.
+
+### 2.9 Visitor operations, blocks and health
+
+**Reads.** A visitor run reads each table where its direction says: the
+released rows for a publish release table (`ctx.adminQuery` on the
+gateway, the published reader), the outside twin for a publish now or
+both table. A run never reads a collect table.
+
+**Run checks** (`plugin-sdk/src/public-run-tables.ts`, called by
+`checkPublicSurface`):
+
+- an insert goes into a collect or both table, and only into `visitors.insert` columns;
+- a `list`, check or `onlyIf` source reads only the columns visitors can read: `id` plus `publish.columns`, or `id` plus the checks of a both table;
+- `source.of` and `run.list.of` were removed: the direction decides;
+- the `form-fields` check was removed: declare the answers column as `{ fields: … }`;
+- `writes` names every table a run writes, and `reads` every table it reads. A table it writes is not read unless it is in `reads`.
+
+At run time the host checks every insert value against its column kind and
+a `fields` column against its released definition, before the database
+sees it (`public-run-host.ts`).
+
+**Blocks.** `PUBLIC_BLOCK_TABLE_CONTRACTS` names the tables, columns,
+grants, outside indexes and mails each core block needs; the lint names
+what a plugin's table lacks.
+
+- `visitor-auth.*` (format 2, `public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are shared with format 1 (`visitor-auth-core.ts`, maintainer approval of 2026-12-02, E5).
+- `double-opt-in.subscribe` / `.confirm` (`public-blocks/opt-in-tables.ts`): one both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at` and `confirmed_at`. The token is stored only as its hash, so a repeated sign-up issues a new one and the earlier link stops working.
+- `mail.unsubscribe` as in format 1. `comment-thread.*` does not exist in format 2: comments are page data.
+
+A block's mails must be declared `on: { send: true }, to: { recipient: true }`.
+A block does not send them itself: it names each one on the visitor-write
+hook event (`blockMails`: mail, address and the token a link carries), and
+the mail hook sends them (§6).
+
+**Site assistant questions.** An `ai-chat` operation may declare
+`questions: { table, onlyIf?, drop? }`. The gateway inserts each question
+into that collect table (a `question` column visitors insert, and `lang`
+when declared) while it answers the turn: through the Owner's released
+switch, the drop patterns and the table's door
+(`tables/visitor-question.ts`). The answer never waits for it.
+
+**Health.** `list_plugins`, `get_plugin` and Settings → Plugins show, per
+collect or both table and environment, a failed collect, rows still
+outside after the last run, and when the door closed in the last 24 hours.
+
+**Panels.** A table section over a collect or both table declares
+`environments: { arg }`. The generic renderer marks each staging row "Test
+data" and adds a Live/Test filter whose choice goes to `arg`. The staging
+inbox clearing at a Stage stays for format 1 only.
+
+### 2.10 Legacy data
+
+A one-time step in the loader moves format-1 data
+(`tables/legacy.ts`, `tables/block-legacy.ts`). It does nothing once done.
+
+- Old inbox and visitor-state tables are altered in place. Their rows become pending and are collected normally.
+- Old public tables that now live in the admin are copied in once, validated as untrusted, then dropped.
+- Rows core holds for a plugin (`plugin_legacy_rows`, migration 1043) are drained into its table. A row's `caelo_import_id` in its values carries over, so imported comments keep following their import's release (§2.11). A row from a public table never brings one.
+- **visitor-auth:** `public_users`, `visitor_sessions`, `password_reset_tokens` and `email_verification_tokens` move into `accounts`, `sessions`, `reset_tokens` and `verification_tokens` by id, in each public database. An account's `email_hash` is its #1334 `email_key`, or the hash of its normalised address for an older account, so it can still log in. A login throttle row gets its `expires_at`.
+- **double-opt-in:** format 1 kept a 64-bit address hash. Every row that still has its address gets the SHA-256 the format-2 block looks up. A pending confirmation link from format 1 stops working (format 1 stored the raw token).
+- A row the new table refuses (an address its CHECK refuses, a second spelling of one address) stays in the old table, is counted and logged. The old table is dropped only when it is empty.
+
+### 2.11 Imports
+
+A data import (docs/data-imports.md) writes into a format-2 plugin's tables through its kind's `apply` operation. Core calls it with `PluginInvocation.importId`; in that call (`tables/imports.ts`):
+
+- `insert` and `insertMany` write on the main line, stamped with `caelo_import_id`, without branch, lock or snapshot, also from a chat. A row may name its `id` (the import's `rowId`); inserting it again replaces the import's own row. Every other write is refused.
+- A `publish now` or `both` table takes no imported row: its rows reach visitors without a release. Collect, publish-release and `adminOnly` tables take them.
+- The database checks the import: the plugin's, release `stage`, neither shipped nor undone.
+
+Every read applies `importedRowShownSql` (`import-rows.ts`) to stamped rows: the handle's reads by the call's view (`importViewOfTableRead`: a build's render what the build carries, a Stage's content feed that Stage, every other call the editors' draft), the release freeze by the run it freezes, and the page-data reader by its view. A rollback therefore takes imported rows back with the release. Undo before any build removes the stamped rows from every table of the plugin (`plugin_tables.remove_import_rows`); undo after one leaves them for the reads to hide.
 
 ## 3. Page data: declared list sources
 
@@ -221,7 +344,7 @@ name has one owner: registering another function under a taken name
 throws; registering the same function again does nothing.
 
 - **`plugin-host/src/operation-hooks.ts`** runs after a plugin operation succeeded in the admin (`dispatch.ts`). A failed hook is recorded under the plugin (`plugin_errors`) with the text it threw; the caller still gets the success. The baked-data re-bake marks moved here (`baked-data-operation-hook.ts`, registered in `bootstrap()`). Package B replaces them with the page-data marks; package C adds admin-side mails.
-- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. Package C registers the mail sender here and bounds its own time.
+- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. Package C registers the mail sender here and bounds its own time. The event carries `blockMails`: the mails a format-2 block asked for, each with its address and the token its link carries. The sender signs the link over the token.
 
 ## 7. AI tool inputs
 

@@ -537,12 +537,16 @@ async function readActivePlugins(tx: ProjectionTx): Promise<ActivePlugin[]> {
   )) as unknown as ActivePlugin[];
 }
 
-/** Whether every declared table and column exists (the admin's boot evolves them). */
-async function provisioned(
+/**
+ * Every declared table's columns, or null when a declared table or column
+ * does not exist yet (the admin's boot evolves them).
+ */
+async function provisionedColumns(
   tx: ProjectionTx,
   schema: string,
   projection: VisitorProjection,
-): Promise<boolean> {
+): Promise<Map<string, Set<string>> | null> {
+  const out = new Map<string, Set<string>>();
   for (const [table, columns] of Object.entries(projection)) {
     const found = (await rows(
       tx,
@@ -550,28 +554,60 @@ async function provisioned(
           WHERE table_schema = ${schema} AND table_name = ${table}`,
     )) as unknown as { c: string }[];
     const have = new Set(found.map((r) => r.c));
-    if (!["id", ...columns].every((c) => have.has(c))) return false;
+    if (!["id", ...columns].every((c) => have.has(c))) return null;
+    out.set(table, have);
   }
-  return true;
+  return out;
+}
+
+/** Whether every declared table and column exists (the admin's boot evolves them). */
+async function provisioned(
+  tx: ProjectionTx,
+  schema: string,
+  projection: VisitorProjection,
+): Promise<boolean> {
+  return (await provisionedColumns(tx, schema, projection)) !== null;
+}
+
+/**
+ * Epic #1893 — whether the row `t` of a format-2 table is in the release
+ * of run `runId`: a row no import wrote always, an imported row while its
+ * import is shown in that run's build (the plugin host's
+ * `importedRowShownSql` with `{ buildRunId }`, inlined: this package does
+ * not depend on the host). The build stamped its imports in the
+ * transaction that freezes it (deploy.start_trigger), so the release
+ * carries exactly the imports the build does.
+ */
+function importedRowInRun(runId: string): SQL {
+  const start = sql`(SELECT r.started_at FROM deploy_runs r WHERE r.id = ${runId}::uuid)`;
+  return sql`(t."caelo_import_id" IS NULL OR EXISTS (
+    SELECT 1 FROM data_imports di WHERE di.id = t."caelo_import_id"
+      AND di.staged_since <= ${start}
+      AND (di.undo_staged_since IS NULL OR di.undo_staged_since > ${start})))`;
 }
 
 async function readPluginRows(
   tx: ProjectionTx,
   plugin: ActivePlugin,
   projection: VisitorProjection,
+  runId: string,
 ): Promise<Row[] | null> {
   assertVisitorProjection(plugin.slug, projection);
   const schema = `plugin_${plugin.slug.replace(/-/g, "_")}`;
-  if (!(await provisioned(tx, schema, projection))) return null;
+  const columnsOf = await provisionedColumns(tx, schema, projection);
+  if (columnsOf === null) return null;
   // The plugin's private tables are RLS-scoped to its id.
   await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${plugin.id}, true)`);
   const out: Row[] = [];
   for (const [table, columns] of Object.entries(projection)) {
+    const imports = columnsOf.get(table)?.has("caelo_import_id")
+      ? sql`AND ${importedRowInRun(runId)}`
+      : sql``;
     const found = await rows(
       tx,
       sql`SELECT t.id::text AS row_id, ${projectedRowJson(columns)} AS row
           FROM ${sql.raw(`"${schema}"."${table}"`)} t
-          WHERE t."caelo_deleted_at" IS NULL AND t."caelo_chat_branch_id" IS NULL`,
+          WHERE t."caelo_deleted_at" IS NULL AND t."caelo_chat_branch_id" IS NULL ${imports}`,
     );
     for (const r of found) out.push({ plugin_id: plugin.id, table_name: table, ...r });
   }
@@ -666,6 +702,7 @@ async function readCurrentRelease(
   tx: ProjectionTx,
   declarations: VisitorProjectionDeclarations,
   completeness: FreezeCompleteness,
+  runId: string,
 ): Promise<ReleaseState> {
   const active = await readActivePlugins(tx);
   const plugins = await rows(
@@ -732,7 +769,7 @@ async function readCurrentRelease(
     }
     const projection = declarations.get(plugin.slug);
     if (!projection || Object.keys(projection).length === 0) continue;
-    const found = await readPluginRows(tx, plugin, projection);
+    const found = await readPluginRows(tx, plugin, projection, runId);
     if (found === null) {
       if (completeness === "as-loaded") continue;
       throw new ReleaseFreezeError(
@@ -767,7 +804,7 @@ export async function freezeRelease(
   },
 ): Promise<void> {
   if (!UUID_RE.test(input.runId)) throw new Error(`freezeRelease: run id ${input.runId}`);
-  const state = await readCurrentRelease(tx, input.declarations, input.completeness);
+  const state = await readCurrentRelease(tx, input.declarations, input.completeness, input.runId);
   await tx.execute(sql`
     INSERT INTO projection_releases (run_id, reason, state)
     VALUES (${input.runId}::uuid, ${input.reason}, (${JSON.stringify(state)}::text)::jsonb)

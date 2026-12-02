@@ -190,6 +190,7 @@ export * from "./mail-templates.js";
 export * from "./mails.js";
 export * from "./page-data.js";
 export * from "./public-run.js";
+export * from "./public-run-tables.js";
 export * from "./public-surface.js";
 export * from "./sitemap-entries.js";
 export * from "./structured-data.js";
@@ -2307,6 +2308,16 @@ export interface PluginAdminQuery extends PluginQuery {
    * main one statement and one change; from a chat each row as `delete`.
    */
   deleteMany<TableName extends string>(table: TableName, ids: readonly string[]): Promise<void>;
+  /**
+   * Epic #1893 — move every row visitors wrote into a `collect` or `both`
+   * table's outside twin into its admin table now, from the live and the
+   * staging database (docs/plugin-tables.md). Reads already collect one
+   * batch first when an owner panel, a chat or an approved call reads;
+   * call this before work that must see every row, such as a campaign
+   * batch that must not mail a visitor who just unsubscribed. Refused for
+   * a table of another direction.
+   */
+  collectNow<TableName extends string>(table: TableName): Promise<{ readonly collected: number }>;
 }
 
 /** #1843 — most rows (or distinct values) one bulk read returns. */
@@ -2732,6 +2743,14 @@ export interface PluginInvocation {
   readonly stageRunId?: string;
   /** #1646 — set for origin `batch`: the run the call belongs to. */
   readonly batchRunId?: string;
+  /**
+   * Epic #1893 — set by core, and only on a data import's `apply` call:
+   * the import the call writes rows for (docs/data-imports.md). The call's
+   * writes to the plugin's `tables` (manifest format 2) are inserts on the
+   * main line stamped with the import, which the import's release then
+   * shows to visitors; a plugin never chooses it.
+   */
+  readonly importId?: string;
 }
 
 /** Prefix of the error the host throws when a plugin calls `ctx.ai` or

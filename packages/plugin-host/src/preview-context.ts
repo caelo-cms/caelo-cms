@@ -50,6 +50,7 @@ export function previewContext(ctx: PluginContext | PluginContextTier1): PluginC
             insertMany: forbidden,
             upsertMany: forbidden,
             deleteMany: forbidden,
+            collectNow: forbidden,
           }),
         }
       : {}),

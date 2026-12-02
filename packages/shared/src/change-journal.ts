@@ -370,6 +370,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived (synchronous, #1269): the search words of each pending page state of the draft head, maintained by triggers on draft_pending_entities; rebuilt by pages.rebuild_search_words",
   page_snapshot_refs:
     "derived (synchronous, #1269): the ids each page snapshot state's terms reference, maintained by triggers on the journaled page_snapshots; rebuilt by content_instances.rebuild_refs",
+  plugin_collect_state:
+    "epic #1893: where each plugin table's collect stands (last drain, backlog, errors), rewritten by every collect run and read by plugin health; nothing derives from it",
+  plugin_legacy_rows:
+    "epic #1893: rows core kept for a plugin before manifest format 2, drained once into the plugin's admin twin by the loader (the twin's insert is journaled)",
   plugin_data_build_state: RUNTIME,
   plugin_data_stale_pages: "derived: which pages' baked plugin regions are stale",
   plugin_runtime: RUNTIME,

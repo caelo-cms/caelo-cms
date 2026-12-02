@@ -27,6 +27,20 @@ export interface VisitorInsertedRow {
   readonly values: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * A mail a core block of manifest format 2 names (signup, password reset,
+ * double opt-in): one of the plugin's declared `mails`, `on: { send: true }`.
+ * The mail framework sends it; the block never sends itself.
+ */
+export interface BlockMail {
+  /** The mail's name in the plugin's `mails`. */
+  readonly mail: string;
+  /** The address it goes to: the one the visitor typed, normalised. */
+  readonly to: string;
+  /** The token the mail's link carries; the host signs the link over it. */
+  readonly token?: string;
+}
+
 /** One successful visitor write. */
 export interface VisitorWriteEvent {
   readonly pluginId: string;
@@ -39,6 +53,8 @@ export interface VisitorWriteEvent {
    * `onlyIf` switch or a `drop` pattern stores nothing and fires no event.
    */
   readonly inserted: VisitorInsertedRow | null;
+  /** The mails a format-2 block named, in order; empty for every other run. */
+  readonly blockMails: readonly BlockMail[];
   /** The visitor's input, after the contract checks (captcha, input schema). */
   readonly args: unknown;
   /** What the operation answers the visitor. */

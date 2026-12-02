@@ -26,7 +26,7 @@ import type {
   listRateLimitProfilesOp,
 } from "../../ops/gateway.js";
 import type { mediaGetSettingsOp } from "../../ops/media.js";
-import { awaitingApprovalReason } from "../../ops/plugins/health.js";
+import { awaitingApprovalReason, collectTableProblems } from "../../ops/plugins/health.js";
 import type { getPluginOp } from "../../ops/plugins/registry.js";
 import type { aggregateAiCallsOp, aggregatePluginAiSpendOp } from "../../ops/security/ai_calls.js";
 import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_op.js";
@@ -314,6 +314,13 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
         `worker off the schedule: ${w.workerName} (cron "${w.cron}": ${w.reason}). The plugin's other workers run; this one runs only after a release of the plugin fixes its pattern.`,
       );
     }
+    // Epic #1893 — per collect or both table: last full collect, backlog, cap.
+    for (const t of h.collectTables) {
+      lines.push(
+        `table ${t.table} (${t.environment}): last collected to empty ${t.lastFull ?? "never"}, ${t.backlog} rows outside`,
+      );
+    }
+    for (const line of collectTableProblems(h.collectTables)) lines.push(`table problem: ${line}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
     lines.push(...pluginBackgroundLines(h));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);

@@ -275,8 +275,10 @@ export {
 export { checkPluginRuntime, type PluginRuntimeReport } from "./image-self-check.js";
 export {
   type ImportView,
+  importedRowShownSql,
   importShownSql,
   importViewOf,
+  importViewOfTableRead,
   pluginImportRowsOp,
   registerImportRowOps,
 } from "./import-rows.js";
@@ -407,7 +409,7 @@ export {
 } from "./prompt-context-registry.js";
 export { COMMENT_THREAD_PAGE_SIZE } from "./public-blocks/comment-thread.js";
 export { optInEmailHash } from "./public-blocks/mail-blocks.js";
-export { argon2InFlight } from "./public-blocks/visitor-auth.js";
+export { argon2InFlight } from "./public-blocks/visitor-auth-core.js";
 export {
   GENERIC_VISITOR_FAILURE,
   refusePublicCall,
@@ -511,6 +513,8 @@ export {
   hasStructuredDataContributors,
   type StructuredDataInput,
 } from "./structured-data.js";
+// Epic #1893 — a format-2 plugin's tables: provisioning, collect, publish now, retention.
+export * from "./tables/index.js";
 export { recordExternalToolApproval } from "./tool-approval-binding.js";
 export {
   pluginToolsRegistry,

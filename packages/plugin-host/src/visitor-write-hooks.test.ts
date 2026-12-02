@@ -88,6 +88,7 @@ describe("visitor-write hook registry", () => {
       ...VISITOR,
       operation: "send",
       inserted: null,
+      blockMails: [],
       args: {},
       answer: {},
       ctx: fakeCtx(),

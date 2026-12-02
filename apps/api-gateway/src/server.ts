@@ -1579,6 +1579,9 @@ function pluginErrorStatus(kind: string): number {
       return 403;
     case "Rejected":
       return 422;
+    // Epic #1893 (amendment 2) — the table's daily door limit is reached.
+    case "TooManyToday":
+      return 429;
     default:
       return 500;
   }

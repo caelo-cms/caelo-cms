@@ -40,6 +40,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { sameValue } from "./private-storage.js";
+import { visitorProjectionOf } from "./tables/definition.js";
 
 /** A projection section the admin has not published yet (fresh install, upgrade in flight). */
 export class ProjectionNotPublishedError extends Error {
@@ -221,7 +222,8 @@ export function makeProjectedAdminQuery(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
 ): PluginAdminQuery {
-  const projection = plugin.definition.visitorProjection ?? {};
+  // Epic #1893 — a format-2 plugin's release tables (tables/definition.ts).
+  const projection = visitorProjectionOf(plugin.definition);
   const label = `ctx.adminQuery (visitor projection of "${plugin.slug}")`;
   const refuse = (method: string) => async (): Promise<never> => {
     throw new Error(
@@ -308,6 +310,7 @@ export function makeProjectedAdminQuery(
     insertMany: refuse("insertMany"),
     upsertMany: refuse("upsertMany"),
     deleteMany: refuse("deleteMany"),
+    collectNow: refuse("collectNow"),
   };
 }
 

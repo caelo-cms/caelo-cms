@@ -274,6 +274,8 @@ export interface PanelRow {
   cells: unknown[];
   /** The row actions this row offers, with the arguments they post. */
   actions: { id: string; args: Record<string, PanelPrimitive> }[];
+  /** Epic #1893 — the row was sent to the staging site (its `environment` is `staging`). */
+  testData: boolean;
 }
 
 /** A filter with the option the URL selects (`null` = all). */

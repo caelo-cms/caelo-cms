@@ -278,6 +278,8 @@ export class MemoryStore {
         const gone = new Set(ids);
         this.#remove(table, (r) => !gone.has(r.id));
       },
+      // Epic #1893 — the measured store has no outside twin: nothing to collect.
+      collectNow: async () => ({ collected: 0 }),
     };
     return api as unknown as PluginAdminQuery;
   }

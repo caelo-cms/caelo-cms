@@ -175,6 +175,78 @@ describe("ai-chat operations (#1654)", () => {
   });
 });
 
+describe("ai-chat questions kept as plugin data (#1893)", () => {
+  const QUESTIONS = {
+    description: "What visitors ask.",
+    columns: { question: "text", lang: "string" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["question", "lang"] },
+    retention: { live: "30d" },
+    dailyCap: 500,
+  };
+  const keepLeaf = {
+    keep_questions: {
+      type: "bool" as const,
+      label: "Keep questions",
+      description: "Store what visitors ask.",
+      effect: "none" as const,
+      default: false,
+      visitorVisible: true,
+    },
+  };
+  const config = {
+    assistant: {
+      ...CONFIG.assistant,
+      fields: { ...CONFIG.assistant.fields, ...keepLeaf },
+    },
+  };
+  const withQuestions = (questions: unknown, tables: unknown = { questions: QUESTIONS }) => {
+    const op = definition().aiChatOperations[0];
+    return lint({
+      manifestFormat: 2,
+      tables,
+      config,
+      aiChatOperations: [{ ...op, questions }],
+    });
+  };
+
+  it("keeps questions in a collect table visitors insert into, behind a visible switch", () => {
+    expect(
+      withQuestions({
+        table: "questions",
+        onlyIf: { config: "assistant.keep_questions", equals: true },
+        drop: { patterns: ["email", "phone"] },
+      }),
+    ).toEqual([]);
+  });
+
+  it("names what is wrong with the table and the switch", () => {
+    expect(withQuestions({ table: "missing" }).join("\n")).toContain("is not declared in tables");
+    const published = {
+      questions: { ...QUESTIONS, direction: { publish: { when: "now", columns: ["question"] } } },
+    };
+    const text = withQuestions({ table: "questions" }, published).join("\n");
+    expect(text).toContain("must be a collect table");
+    const hidden = { questions: { ...QUESTIONS, visitors: { insert: ["lang"] } } };
+    expect(withQuestions({ table: "questions" }, hidden).join("\n")).toContain(
+      'needs a string or text column "question" that visitors insert',
+    );
+    expect(
+      withQuestions({
+        table: "questions",
+        onlyIf: { config: "assistant.secret_note", equals: "x" },
+      }).join("\n"),
+    ).toContain("not visitor-visible");
+  });
+
+  it("refuses questions without manifest format 2", () => {
+    const op = definition().aiChatOperations[0];
+    expect(
+      lint({ aiChatOperations: [{ ...op, questions: { table: "questions" } }] }).join("\n"),
+    ).toContain("questions are stored in tables (manifest format 2)");
+  });
+});
+
 describe("visitor-visible config leaves (#1654)", () => {
   it("lists only the marked leaves", () => {
     expect(visitorVisibleLeaves(parseConfigSchema(CONFIG)).map((l) => l.path)).toEqual([

@@ -300,6 +300,8 @@ function adminIndexes(
   }
   add(["caelo_import_id"], `"caelo_import_id" IS NOT NULL`);
   if (tableHasDraft(decl)) add(["caelo_chat_branch_id"], `"caelo_chat_branch_id" IS NOT NULL`);
+  // The daily prune hard-deletes rows soft-deleted more than a day ago.
+  else add(["caelo_deleted_at"], `"caelo_deleted_at" IS NOT NULL`);
   const predicate = declaredSourceRowPredicate(decl);
   for (const source of sources) {
     if (!("table" in source.from) || source.from.table !== tableName) continue;
@@ -479,6 +481,23 @@ function outsideIndexes(schemaName: string, tableName: string, decl: PluginTable
         },
       ),
     );
+    // The tick's check expiry finds run-out values by these: a duration
+    // counts from created_at, `{ until }` reads its column.
+    const lifetimes = "both" in decl.direction ? Object.values(decl.direction.both.checks) : [];
+    if (lifetimes.some((l) => typeof l === "string" && l !== "row"))
+      out.push(
+        indexSql(
+          fqTable,
+          pluginIndexName(tableName, ["created_at"], false, ""),
+          ["created_at"],
+          {},
+        ),
+      );
+    const untils = new Set(
+      lifetimes.flatMap((l) => (typeof l === "object" && "until" in l ? [l.until] : [])),
+    );
+    for (const until of untils)
+      out.push(indexSql(fqTable, pluginIndexName(tableName, [until], false, ""), [until], {}));
   }
   for (const index of normalizeTableIndexes(decl.indexes)) {
     if (!index.outside) continue;

@@ -67,8 +67,14 @@ export const publicValueRef = z.discriminatedUnion("from", [
 ]);
 export type PublicValueRef = z.infer<typeof publicValueRef>;
 
-/** A table a check reads: the plugin's public schema, or its published admin data (`visitorProjection`). */
-const tableSource = z.object({ table: identifier, of: z.enum(["schema", "adminSchema"]) }).strict();
+/**
+ * A table a check reads. Manifest format 1 names where: the plugin's public
+ * schema, or its published admin data (`visitorProjection`). Format 2 names
+ * only the table; its direction decides (`public-run-tables.ts`).
+ */
+const tableSource = z
+  .object({ table: identifier, of: z.enum(["schema", "adminSchema"]).optional() })
+  .strict();
 export type PublicTableSource = z.infer<typeof tableSource>;
 
 /** A condition the input must meet before an insert; a failed one refuses the visitor (422). */
@@ -435,6 +441,9 @@ export function runTables(run: PublicRun): { reads: Set<string>; writes: Set<str
   return { reads, writes };
 }
 
+const sourceOfRequired =
+  'name where the source is read: of: "schema" (the public schema) or "adminSchema" (visitorProjection)';
+
 const VISITOR_READABLE = new Set(["published", "visitor-state"]);
 const VISITOR_WRITABLE = new Set(["inbox", "visitor-state"]);
 
@@ -517,7 +526,9 @@ export function checkPublicRun(
         );
     }
     for (const s of sourced) {
-      if (s.source.of === "schema") {
+      if (s.source.of === undefined) {
+        issue([...s.path, "of"], sourceOfRequired);
+      } else if (s.source.of === "schema") {
         if (ownTable(s.path, s.source.table, VISITOR_READABLE, "read"))
           columns(s.path, s.source.table, s.cols);
       } else {
@@ -539,7 +550,9 @@ export function checkPublicRun(
     for (const [i, c] of (run.checks ?? []).entries()) {
       if (!("source" in c)) continue;
       const path = ["run", "checks", i, "source"];
-      if (c.source.of === "schema") {
+      if (c.source.of === undefined) {
+        issue([...path, "of"], sourceOfRequired);
+      } else if (c.source.of === "schema") {
         if (ownTable(path, c.source.table, VISITOR_READABLE, "read")) {
           const cols = c.check === "form-fields" ? [c.keyColumn, c.definitionColumn] : [c.column];
           columns(path, c.source.table, cols);

@@ -138,6 +138,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."submissions" TO admin_ro
 CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_form_id_created_at_61f7803f" ON "plugin_forms"."submissions" ("form_id", "created_at") WHERE "caelo_deleted_at" IS NULL;
 CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_environment_created_at_ad9f4105" ON "plugin_forms"."submissions" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
 CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_caelo_import_id_ce1b405b" ON "plugin_forms"."submissions" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_caelo_deleted_at_d65dcfa9" ON "plugin_forms"."submissions" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
 CREATE INDEX IF NOT EXISTS "caelo_src_approved_entries_004b6cb0" ON "plugin_forms"."submissions" ("page_id", "status", "created_at") WHERE "environment" = 'live' AND "caelo_deleted_at" IS NULL;
 DO $caelo_indexes$
 DECLARE
@@ -147,7 +148,7 @@ BEGIN
     SELECT indexname FROM pg_indexes
      WHERE schemaname = 'plugin_forms' AND tablename = 'submissions'
        AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
-       AND indexname <> ALL (ARRAY['caelo_ix_submissions_form_id_created_at_61f7803f', 'caelo_ix_submissions_environment_created_at_ad9f4105', 'caelo_ix_submissions_caelo_import_id_ce1b405b', 'caelo_src_approved_entries_004b6cb0']::text[])
+       AND indexname <> ALL (ARRAY['caelo_ix_submissions_form_id_created_at_61f7803f', 'caelo_ix_submissions_environment_created_at_ad9f4105', 'caelo_ix_submissions_caelo_import_id_ce1b405b', 'caelo_ix_submissions_caelo_deleted_at_d65dcfa9', 'caelo_src_approved_entries_004b6cb0']::text[])
   LOOP
     EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
   END LOOP;
@@ -220,6 +221,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."subscribers" TO admin_ro
 CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_confirmed_f3c13025" ON "plugin_forms"."subscribers" ("confirmed") WHERE "caelo_deleted_at" IS NULL;
 CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_environment_created_at_e900e6f1" ON "plugin_forms"."subscribers" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
 CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_caelo_import_id_326512ab" ON "plugin_forms"."subscribers" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_caelo_deleted_at_387130f1" ON "plugin_forms"."subscribers" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
 DO $caelo_indexes$
 DECLARE
   ix text;
@@ -228,7 +230,7 @@ BEGIN
     SELECT indexname FROM pg_indexes
      WHERE schemaname = 'plugin_forms' AND tablename = 'subscribers'
        AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
-       AND indexname <> ALL (ARRAY['caelo_ix_subscribers_confirmed_f3c13025', 'caelo_ix_subscribers_environment_created_at_e900e6f1', 'caelo_ix_subscribers_caelo_import_id_326512ab']::text[])
+       AND indexname <> ALL (ARRAY['caelo_ix_subscribers_confirmed_f3c13025', 'caelo_ix_subscribers_environment_created_at_e900e6f1', 'caelo_ix_subscribers_caelo_import_id_326512ab', 'caelo_ix_subscribers_caelo_deleted_at_387130f1']::text[])
   LOOP
     EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
   END LOOP;
@@ -296,6 +298,7 @@ CREATE POLICY "plugin_forms_ratings_plugin_scope" ON "plugin_forms"."ratings"
 GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."ratings" TO admin_role;
 CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_environment_created_at_50e0ae09" ON "plugin_forms"."ratings" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
 CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_caelo_import_id_2e69ca4a" ON "plugin_forms"."ratings" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_caelo_deleted_at_05562628" ON "plugin_forms"."ratings" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
 DO $caelo_indexes$
 DECLARE
   ix text;
@@ -304,7 +307,7 @@ BEGIN
     SELECT indexname FROM pg_indexes
      WHERE schemaname = 'plugin_forms' AND tablename = 'ratings'
        AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
-       AND indexname <> ALL (ARRAY['caelo_ix_ratings_environment_created_at_50e0ae09', 'caelo_ix_ratings_caelo_import_id_2e69ca4a']::text[])
+       AND indexname <> ALL (ARRAY['caelo_ix_ratings_environment_created_at_50e0ae09', 'caelo_ix_ratings_caelo_import_id_2e69ca4a', 'caelo_ix_ratings_caelo_deleted_at_05562628']::text[])
   LOOP
     EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
   END LOOP;
@@ -363,6 +366,7 @@ CREATE POLICY "plugin_forms_notes_plugin_scope" ON "plugin_forms"."notes"
   WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
 GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."notes" TO admin_role;
 CREATE INDEX IF NOT EXISTS "caelo_ix_notes_caelo_import_id_657931db" ON "plugin_forms"."notes" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_notes_caelo_deleted_at_f09c63fe" ON "plugin_forms"."notes" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
 DO $caelo_indexes$
 DECLARE
   ix text;
@@ -371,7 +375,7 @@ BEGIN
     SELECT indexname FROM pg_indexes
      WHERE schemaname = 'plugin_forms' AND tablename = 'notes'
        AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
-       AND indexname <> ALL (ARRAY['caelo_ix_notes_caelo_import_id_657931db']::text[])
+       AND indexname <> ALL (ARRAY['caelo_ix_notes_caelo_import_id_657931db', 'caelo_ix_notes_caelo_deleted_at_f09c63fe']::text[])
   LOOP
     EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
   END LOOP;

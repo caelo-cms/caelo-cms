@@ -36,6 +36,7 @@ import { type ExecutionContext, ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { loadBranchOverlay } from "./branch-overlay.js";
+import { type ImportView, importedRowShownSql, importViewSchema } from "./import-rows.js";
 import {
   listAccessOf,
   listIndexRefusal,
@@ -50,6 +51,7 @@ import {
   privateInsert,
   privateList,
   privateStorageRefusal,
+  recordsRowSnapshots,
   sameValue,
 } from "./private-storage.js";
 import { privateUpsert, upsertKeyPlan } from "./private-upsert.js";
@@ -85,7 +87,14 @@ const base = {
   table: ident,
   /** The table's declared columns → declared type, from the manifest. */
   columns: z.record(ident, z.string().min(1).max(200)),
+  /** Epic #1893 — false for a table without a draft (storage-ops.ts `withDraftRule`). */
+  draft: z.boolean().optional(),
 };
+/**
+ * Epic #1893 — a read of a format-2 table: which imported rows it shows
+ * (`importedRowShownSql`); rows no import wrote always.
+ */
+const readImports = { importView: importViewSchema.optional() };
 const keyScalar = z.union([z.string().max(2000), z.number(), z.boolean()]);
 /** A bulk read's filter: equality, `anyOf`, `since` / `before`; the host pages. */
 const bulkFilter = z.record(z.string(), z.unknown()).optional();
@@ -94,7 +103,13 @@ const cursor = z
   .object({ chunk: z.number().int().min(0), afterId: z.string().uuid().nullable() })
   .strict();
 
-type Target = { schema: string; table: string; columns: Readonly<Record<string, string>> };
+type Target = {
+  schema: string;
+  table: string;
+  columns: Readonly<Record<string, string>>;
+  /** Epic #1893 — a read of a format-2 table: which imported rows it shows. */
+  importView?: ImportView | undefined;
+};
 
 const col = (name: string) => sql.raw(`"${name}"`);
 const tableSql = (t: Target) => sql.raw(`"${t.schema}"."${t.table}"`);
@@ -257,6 +272,7 @@ const readAll = defineOperation({
   input: z
     .object({
       ...base,
+      ...readImports,
       filter: bulkFilter,
       /** Where a byte-bounded read goes on (its previous answer's `next`). */
       afterId: z.string().uuid().nullable().optional(),
@@ -304,6 +320,7 @@ const readByKeys = defineOperation({
   input: z
     .object({
       ...base,
+      ...readImports,
       column: ident,
       values: z.array(keyScalar).max(BULK_KEYS_MAX),
       /** Where a byte-bounded read goes on (its previous answer's `next`). */
@@ -364,7 +381,7 @@ const distinct = defineOperation({
   // Why plugin-only: see read_all.
   actorScope: ["plugin"],
   database: "cms_admin",
-  input: z.object({ ...base, column: ident, filter: bulkFilter }).strict(),
+  input: z.object({ ...base, ...readImports, column: ident, filter: bulkFilter }).strict(),
   output: z.object({ values: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])) }),
   handler: async (ctx, input, tx) => {
     const op = BULK_STORAGE_OPS.distinct;
@@ -389,6 +406,7 @@ const distinct = defineOperation({
       sql`t."caelo_chat_branch_id" IS NULL`,
     ];
     if (overlay.size > 0) wheres.push(sql`t.id <> ALL(${uuidArray([...overlay.keys()])})`);
+    if (input.importView) wheres.push(importedRowShownSql("t", input.importView));
     if (plan.since !== null) wheres.push(sql`t."created_at" > ${plan.since}`);
     if (plan.before !== null) wheres.push(sql`t."created_at" < ${plan.before}`);
     for (const [k, v] of plan.equals)
@@ -444,6 +462,8 @@ async function snapshotMany(
   opKind: PluginRowOpKind,
   rows: readonly { id: string; row: Record<string, unknown> }[],
 ): Promise<void> {
+  // Epic #1893 — a table without a draft records no snapshot.
+  if (!recordsRowSnapshots(ctx)) return;
   await emitPluginRowSnapshots(tx, {
     pluginId: ctx.pluginId as string,
     schema: t.schema,
@@ -500,7 +520,12 @@ const insertMany = (locker: PluginRowLocker | undefined) =>
     actorScope: ["plugin"],
     database: "cms_admin",
     input: z
-      .object({ ...base, rows: z.array(z.record(z.string(), z.unknown())).max(BULK_WRITE_MAX) })
+      .object({
+        ...base,
+        rows: z.array(z.record(z.string(), z.unknown())).max(BULK_WRITE_MAX),
+        /** Epic #1893 — the import whose apply call writes these rows (tables/imports.ts). */
+        importId: z.string().uuid().optional(),
+      })
       .strict(),
     output: z.object({ ids: z.array(z.string()) }),
     handler: async (ctx, input, tx) => {

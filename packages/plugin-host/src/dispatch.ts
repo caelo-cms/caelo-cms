@@ -58,6 +58,8 @@ import {
   type SandboxKind,
   type SandboxKindCarrier,
 } from "./sandbox-kind.js";
+import { format2Tables } from "./tables/definition.js";
+import { isTooManyTodayError } from "./tables/door.js";
 import { consumeExternalToolApproval } from "./tool-approval-binding.js";
 import type { AIProvider } from "./types.js";
 
@@ -361,6 +363,15 @@ export interface RunPluginOperationOpts {
   readonly signal?: AbortSignal;
 }
 
+/** Epic #1893 — the origins a data import's apply call can have. */
+const IMPORT_ORIGINS: ReadonlySet<PluginInvocation["origin"]> = new Set([
+  "chat",
+  "owner-panel",
+  "approved",
+  "system",
+]);
+const IMPORT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Reject an invocation that contradicts itself, loudly: a visitor call
  * without a visitor context (or the reverse), a chat call without the
@@ -396,6 +407,16 @@ export function assertInvocationConsistent(
   if (invocation.stageRunId && invocation.feed !== "stage") {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}"${invocation.feed ? ` (the ${invocation.feed} feed)` : ""} names a Stage run; only a stage-feed call of a Stage's build does`,
+    );
+  }
+  // Epic #1893 — a data import's apply call writes the import's rows: only
+  // an authoring call core makes for an import names one.
+  if (
+    invocation.importId !== undefined &&
+    (!IMPORT_ORIGINS.has(invocation.origin) || !IMPORT_ID_RE.test(invocation.importId))
+  ) {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}" names a data import; only the apply call of an import (a chat, the Owner's panel, an approved or a system call) names one, by the import's id`,
     );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
@@ -470,7 +491,10 @@ export type RunPluginOperationResult =
           | "Rejected"
           // #1334 — the handler refused because the instance is at a
           // resource bound it guards (`PublicOperationBusyError`): a 503.
-          | "Busy";
+          | "Busy"
+          // Epic #1893 (amendment 2) — a table's door is closed for the
+          // day (`dailyCap`): a 429 the visitor's form words itself.
+          | "TooManyToday";
         readonly message: string;
       };
     };
@@ -696,6 +720,7 @@ async function runPluginOperationNow(
       : undefined;
   const handler: ((ctx: PluginContext, args: unknown) => unknown) | undefined = declared
     ? (ctx, args) => {
+        const tables = format2Tables(plugin.definition);
         if (opts.visitorContext)
           return runDeclaredPublicOperation(
             declared,
@@ -703,6 +728,7 @@ async function runPluginOperationNow(
             args,
             plugin.pluginId,
             { pluginId: plugin.pluginId, pluginSlug: opts.pluginSlug },
+            tables,
           );
         const parsed = declared.input.safeParse(args);
         if (!parsed.success)
@@ -712,6 +738,8 @@ async function runPluginOperationNow(
           ctx as PluginContextTier1,
           parsed.data,
           plugin.pluginId,
+          undefined,
+          tables,
         );
       }
     : opts.visitorContext
@@ -1011,6 +1039,9 @@ async function runPluginOperationNow(
         ok: false,
         error: { kind: "Busy", message: e.message.slice(0, VISITOR_MESSAGE_MAX) },
       };
+    }
+    if (publicOperation && isTooManyTodayError(e)) {
+      return { ok: false, error: { kind: "TooManyToday", message: e.message } };
     }
     if (publicOperation && isPublicOperationError(e)) {
       return {

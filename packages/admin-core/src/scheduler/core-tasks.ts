@@ -14,12 +14,14 @@
  * | reporting jobs (#1359)       | every tick  |
  * | search engine notify retry   | every tick  |
  * | content-feed full passes     | every tick  |
+ * | plugin collect (#1893)       | 5 minutes   |
  * | plugin-data build (#1155)    | 5 minutes   |
  * | update scheduler             | 15 minutes  |
  * | release check                | hourly      |
  * | login rate-limit GC          | hourly      |
  * | change journal GC            | hourly      |
  * | bug forwarding (status)      | 6 hours     |
+ * | plugin retention (#1893)     | daily       |
  * | proposal + staging-bucket GC | daily       |
  * | chat-image GC                | daily       |
  * | reporting-job rows GC        | daily       |
@@ -37,6 +39,8 @@ import {
   type PassSlice,
   pluginHostBootstrapped,
   runContentFeedPasses,
+  runPluginCollect,
+  runPluginRetention,
 } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { BugIntakeClient } from "../bug-forwarding/client.js";
@@ -89,6 +93,9 @@ export interface CoreTaskDeps {
    */
   readonly stagingAdapter?: () => DatabaseAdapter | null;
 }
+
+/** Epic #1893 — how long one tick collects visitor rows (and prunes them, daily). */
+export const PLUGIN_COLLECT_SLICE_MS = 90_000;
 
 /** #1843 — how long one tick works on the content feed's full passes. */
 export const CONTENT_FEED_SLICE_MS = 90_000;
@@ -197,6 +204,23 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
         ? `${r.sent} sent, ${r.retrying} waiting for a retry, ${r.failed} failed`
         : undefined;
     }),
+    // Epic #1893 — visitor rows of collect and both tables into the admin
+    // (each due at its `within` less 15 minutes), the publish-now backstop
+    // and the check values whose time ran out (docs/plugin-tables.md).
+    task("plugin-collect", 5 * MINUTE, async () => {
+      const host = pluginHostBootstrapped();
+      if (!host) return undefined;
+      const r = await runPluginCollect(
+        {
+          adapter,
+          registry,
+          ...(host.infra.stagingAdapter ? { stagingAdapter: host.infra.stagingAdapter } : {}),
+        },
+        { deadline: Date.now() + PLUGIN_COLLECT_SLICE_MS },
+      );
+      if (r.failures.length > 0) throw new Error(r.failures.join("; "));
+      return r.lines.length > 0 ? r.lines.join("; ") : undefined;
+    }),
     task("plugin-data-build", 5 * MINUTE, async () => {
       // The due-table spaces the runs; the op's own spacing would only
       // skip a run the tick already decided is due.
@@ -235,6 +259,22 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("bug-forwarding-status", BUG_STATUS_REFRESH_SECONDS, async () => {
       const refreshed = await refreshClusterStatus(bug);
       return refreshed > 0 ? `${refreshed} cluster(s) refreshed` : undefined;
+    }),
+    // Epic #1893 — live rows past `retention.live`, staging rows after 7
+    // days, soft-deleted rows after a day, and the door counts of past days.
+    task("plugin-retention", 24 * HOUR, async () => {
+      const host = pluginHostBootstrapped();
+      if (!host) return undefined;
+      const r = await runPluginRetention(
+        {
+          adapter,
+          registry,
+          ...(host.infra.stagingAdapter ? { stagingAdapter: host.infra.stagingAdapter } : {}),
+        },
+        { deadline: Date.now() + PLUGIN_COLLECT_SLICE_MS },
+      );
+      if (r.failures.length > 0) throw new Error(r.failures.join("; "));
+      return r.lines.length > 0 ? r.lines.join("; ") : undefined;
     }),
     task("proposal-gc", 24 * HOUR, async () => {
       const r = await sweepStaleProposals({ adapter });

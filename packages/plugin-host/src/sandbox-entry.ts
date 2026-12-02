@@ -192,6 +192,7 @@ const adminQueryHandle = () => {
     ? rpc("adminQuery.upsertMany", table, rows)
     : rpc("adminQuery.upsertMany", table, rows, options);
   out.deleteMany = (table, ids) => rpc("adminQuery.deleteMany", table, ids);
+  out.collectNow = (table) => rpc("adminQuery.collectNow", table);
   return ObjectFreeze(out);
 };
 // Epic #1644 — config.entities answers entry pairs (JSON has no Map), and
