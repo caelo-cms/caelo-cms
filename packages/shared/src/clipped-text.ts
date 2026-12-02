@@ -242,47 +242,123 @@ export function measureClippedText(
     return chain;
   };
 
-  interface Geometry {
-    readonly x: number;
-    readonly y: number;
+  // A box as the text inside it is compared with: positions in the box's
+  // own layout pixels, from its padding box's left edge, independent of how
+  // far it is scrolled and of a `transform: scale()` on it or around it
+  // (the rectangles are drawn scaled, `clientWidth` is not).
+  interface Frame {
+    /** The box, or <body> for the screen. */
+    readonly el: Element;
+    readonly width: number;
+    readonly height: number;
     readonly padLeft: number;
     readonly padRight: number;
     readonly rtl: boolean;
+    /** Screen pixels per layout pixel. */
+    readonly scale: number;
+    local(r: DOMRectReadOnly): {
+      left: number;
+      right: number;
+      top: number;
+      bottom: number;
+    };
   }
-  const geometries = new Map<Element, Geometry>();
-  const geometryOf = (box: Element): Geometry => {
-    let g = geometries.get(box);
-    if (!g) {
-      const r = box.getBoundingClientRect();
-      const s = style(box);
-      // The padding box's top-left corner in viewport coordinates, moved
-      // by the box's own scroll: a line's position inside the box is then
-      // the same whatever the box is scrolled to.
-      g = {
-        x: r.left + box.clientLeft - box.scrollLeft,
-        y: r.top + box.clientTop - box.scrollTop,
+  const frames = new Map<Element, Frame | null>();
+  /** The box's frame, or null when it is drawn at no size (`scale(0)`). */
+  const frameOf = (box: Element): Frame | null => {
+    const known = frames.get(box);
+    if (known !== undefined) return known;
+    const r = box.getBoundingClientRect();
+    const s = style(box);
+    const ow = (box as HTMLElement).offsetWidth || 0;
+    const oh = (box as HTMLElement).offsetHeight || 0;
+    let frame: Frame | null = null;
+    if (r.width > 0 && r.height > 0) {
+      const sx = ow > 0 ? r.width / ow : 1;
+      const sy = oh > 0 ? r.height / oh : 1;
+      const x0 = box.clientLeft - box.scrollLeft;
+      const y0 = box.clientTop - box.scrollTop;
+      frame = {
+        el: box,
+        width: box.clientWidth,
+        height: box.clientHeight,
         padLeft: Number.parseFloat(s.paddingLeft) || 0,
         padRight: Number.parseFloat(s.paddingRight) || 0,
         rtl: s.direction === "rtl",
+        scale: sx,
+        local: (q) => ({
+          left: (q.left - r.left) / sx - x0,
+          right: (q.right - r.left) / sx - x0,
+          top: (q.top - r.top) / sy - y0,
+          bottom: (q.bottom - r.top) / sy - y0,
+        }),
       };
-      geometries.set(box, g);
     }
-    return g;
+    frames.set(box, frame);
+    return frame;
+  };
+  // The screen, when <html> / <body> hide what runs past its edge.
+  const screen: Frame = {
+    el: body,
+    width: viewportWidth,
+    height: Number.POSITIVE_INFINITY,
+    padLeft: 0,
+    padRight: 0,
+    rtl: false,
+    scale: 1,
+    local: (q) => ({
+      left: q.left + w.scrollX,
+      right: q.right + w.scrollX,
+      top: q.top + w.scrollY,
+      bottom: q.bottom + w.scrollY,
+    }),
+  };
+  const startsInside = (f: Frame, b: { left: number; right: number }): boolean =>
+    f.rtl
+      ? b.right <= f.width + TOLERANCE && b.right > TOLERANCE
+      : b.left >= -TOLERANCE && b.left < f.width - TOLERANCE;
+  const cutOf = (f: Frame, b: { left: number; right: number }): number =>
+    f.rtl ? f.padLeft - b.left : b.right - (f.width - f.padRight);
+
+  // The block a line of text belongs to: the nearest ancestor that is not
+  // inline-level (syntax tokens and inline-blocks sit on their parent's line).
+  const lineContainerOf = (from: Element, stop: Element): Element => {
+    for (let el: Element | null = from; el && el !== stop; el = el.parentElement) {
+      const display = style(el).display;
+      if (!display.startsWith("inline") && display !== "contents") return el;
+    }
+    return stop;
+  };
+
+  // A text fragment that starts past the box's edge is still part of a cut
+  // line when its row started inside: `caelo branch create` fits and the
+  // next token, `pricing-refresh`, begins exactly at the edge. Only a row
+  // with no text inside the box (an off-screen slide, text moved out on
+  // purpose) was moved out whole.
+  const rowStartsInside = (node: Node, f: Frame, line: DOMRectReadOnly): boolean => {
+    const container = lineContainerOf(node.parentElement as Element, f.el);
+    if (container !== f.el && !startsInside(f, f.local(container.getBoundingClientRect()))) {
+      return false;
+    }
+    const before = d.createRange();
+    before.setStart(container, 0);
+    before.setEnd(node, 0);
+    for (const r of Array.from(before.getClientRects())) {
+      if (r.width === 0 || r.height === 0) continue;
+      if (Math.min(r.bottom, line.bottom) - Math.max(r.top, line.top) <= 0) continue;
+      if (startsInside(f, f.local(r))) return true;
+    }
+    return false;
   };
 
   // A scroller or carousel moves whole items: the cut line fits a block
   // item no wider than the box, laid beside a sibling item.
-  const movesWholeItem = (
-    from: Element,
-    box: Element,
-    boxWidth: number,
-    line: DOMRect,
-  ): boolean => {
-    for (let el: Element | null = from; el && el !== box; el = el.parentElement) {
+  const movesWholeItem = (from: Element, f: Frame, line: DOMRectReadOnly): boolean => {
+    for (let el: Element | null = from; el && el !== f.el; el = el.parentElement) {
       const display = style(el).display;
       if (display === "inline" || display === "contents") continue;
       const r = el.getBoundingClientRect();
-      if (r.width > boxWidth + TOLERANCE) continue;
+      if (r.width / f.scale > f.width + TOLERANCE) continue;
       if (line.left < r.left - TOLERANCE || line.right > r.right + TOLERANCE) continue;
       const parent: Element | null = el.parentElement;
       if (!parent) continue;
@@ -343,6 +419,18 @@ export function measureClippedText(
     const s = style(box);
     return s.textOverflow && s.textOverflow !== "clip" ? "ellipsis" : s.overflowX;
   };
+  /**
+   * How `line` fares in frame `f`: `hidden` when the frame hides it whole
+   * (vertically, or moved out of it), else the pixels it runs past the
+   * frame's content edge (below MIN_CUT: it fits).
+   */
+  const judge = (node: Node, f: Frame, line: DOMRectReadOnly): number | "hidden" => {
+    const b = f.local(line);
+    // A line the box hides vertically is not this rule's concern.
+    if (b.bottom <= TOLERANCE || b.top >= f.height - TOLERANCE) return "hidden";
+    if (!startsInside(f, b) && !rowStartsInside(node, f, line)) return "hidden";
+    return cutOf(f, b);
+  };
   const walker = d.createTreeWalker(body, 4 /* NodeFilter.SHOW_TEXT */);
   const range = d.createRange();
   const parentRendered = new Map<Element, boolean>();
@@ -360,42 +448,30 @@ export function measureClippedText(
     }
     if (!shown) continue;
     range.selectNodeContents(node);
-    const lines = [...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+    const lines = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
     for (const line of lines) {
       let settled = false;
       for (const box of chain) {
-        const g = geometryOf(box);
-        const left = line.left - g.x;
-        const right = line.right - g.x;
-        const top = line.top - g.y;
-        const bottom = line.bottom - g.y;
-        const startsInside = g.rtl
-          ? right <= box.clientWidth + TOLERANCE && right > TOLERANCE
-          : left >= -TOLERANCE && left < box.clientWidth - TOLERANCE;
-        // A line the box hides vertically is not this rule's concern, and a
-        // line that starts outside the box was moved out whole (an
-        // off-screen slide): nothing of it is cut.
-        const hiddenVertically = bottom <= TOLERANCE || top >= box.clientHeight - TOLERANCE;
-        if (hiddenVertically || !startsInside) {
+        const f = frameOf(box);
+        const verdict = f ? judge(node, f, line) : "hidden";
+        if (verdict === "hidden") {
           settled = true;
           break;
         }
-        const cut = g.rtl ? g.padLeft - left : right - (box.clientWidth - g.padRight);
-        if (cut < MIN_CUT) continue;
+        if (verdict < MIN_CUT || !f) continue;
         settled = true;
-        if (!movesWholeItem(parent, box, box.clientWidth, line)) {
-          record(box, cut, text, scrollingListing(parent, box), overflowOf(box));
+        if (!movesWholeItem(parent, f, line)) {
+          record(box, verdict, text, scrollingListing(parent, box), overflowOf(box));
         }
         break;
       }
       // Overflow hidden on <html> / <body>: the screen's edge cuts what no
       // box inside cut already.
       if (settled || !viewportCuts) continue;
-      const left = line.left + w.scrollX;
-      const cut = line.right + w.scrollX - viewportWidth;
-      if (left < -TOLERANCE || left >= viewportWidth - TOLERANCE || cut < MIN_CUT) continue;
-      if (movesWholeItem(parent, body, viewportWidth, line)) continue;
-      record(runsPastScreen(parent), cut, text, false, "page");
+      const verdict = judge(node, screen, line);
+      if (verdict === "hidden" || verdict < MIN_CUT) continue;
+      if (movesWholeItem(parent, screen, line)) continue;
+      record(runsPastScreen(parent), verdict, text, false, "page");
     }
   }
 

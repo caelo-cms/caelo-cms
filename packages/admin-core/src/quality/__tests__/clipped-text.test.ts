@@ -235,6 +235,52 @@ describe("measureClippedText — the cases it reports", () => {
     }
   });
 
+  it("reports a syntax token that starts exactly at the edge of its line's box", async () => {
+    if (!browser) return;
+    // `caelo abcd` fills the 10ch box; `pricing-refresh` begins at its edge.
+    const { result, raw } = await measure(
+      page(
+        "code{display:block;overflow-x:auto;white-space:nowrap;width:10ch;font:16px monospace}",
+        "<code><span>caelo</span> <span>abcd</span><span>pricing-refresh</span></code>",
+      ),
+      DESKTOP,
+      "code",
+    );
+    expect(result.clipped.map((c) => [c.selector, c.text])).toEqual([["code", "pricing-refresh"]]);
+    expect(Math.abs((result.clipped[0]?.px ?? 0) - (raw[0] ?? 0))).toBeLessThanOrEqual(1);
+  });
+
+  it("measures a box under transform: scale() in its own layout pixels", async () => {
+    if (!browser) return;
+    for (const scale of [0.5, 0.25]) {
+      const { result, raw } = await measure(
+        page(
+          `.wrap{transform:scale(${scale});transform-origin:0 0} .t{width:150px;overflow:hidden;white-space:nowrap}`,
+          `<div class="wrap"><div class="t">${"x".repeat(40)}</div></div>`,
+        ),
+        DESKTOP,
+        ".t",
+      );
+      expect(result.clipped.map((c) => c.selector)).toEqual([".t"]);
+      expect(Math.abs((result.clipped[0]?.px ?? 0) - (raw[0] ?? 0))).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("leaves text moved out on purpose alone: hidden logo text, a translated carousel track", async () => {
+    if (!browser) return;
+    const hideText = page(
+      ".logo{display:block;width:150px;overflow:hidden;white-space:nowrap;text-indent:100%}",
+      `<a class="logo" href="/">Caelo the AI CMS</a>`,
+    );
+    const track = page(
+      ".car{overflow:hidden;width:300px} .track{display:flex;transform:translateX(-300px)} .slide{flex:0 0 300px}",
+      `<div class="car"><div class="track"><div class="slide"><p>One</p></div><div class="slide"><p>Two two two</p></div><div class="slide"><p>Three</p></div></div></div>`,
+    );
+    for (const html of [hideText, track]) {
+      expect((await measure(html)).result.clipped).toEqual([]);
+    }
+  });
+
   it("reports a page wider than the screen with the element that sticks out", async () => {
     if (!browser) return;
     const html = page(
