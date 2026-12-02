@@ -25,7 +25,7 @@ import type {
 
 type Ctx = PluginContextTier1;
 
-/** The plugin's table of published pages (its `adminSchema`). */
+/** The plugin's table of published pages (one of its `tables`). */
 export const PAGE_INDEX_TABLE = "page_index";
 
 /** Content links kept per page: enough for every page an article links to. */
@@ -54,7 +54,7 @@ export type PageIndexValues = Omit<PageIndexRow, "id">;
 
 function adminQueryOf(ctx: Ctx) {
   if (!ctx.adminQuery)
-    throw new Error("seo: its private storage grant (cms_admin_schema) is missing");
+    throw new Error("seo: its own tables (`tables`) are not attached to this call");
   return ctx.adminQuery;
 }
 

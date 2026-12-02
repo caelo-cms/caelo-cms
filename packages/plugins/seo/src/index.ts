@@ -39,11 +39,12 @@ import { PAGE_INDEX_TABLE } from "./topics/page-index.js";
 
 export default definePlugin<PluginContextTier1>({
   slug: "seo",
-  version: "1.1.0",
+  version: "1.2.0",
   tier: 1,
+  // Epic #1893 — its tables are declared once in `tables`, admin-only.
+  manifestFormat: 2,
   requestedCapabilities: [
     "cms_admin",
-    "cms_admin_schema",
     "chat_runner_tools",
     "companion_skills",
     "structured_data",
@@ -53,7 +54,6 @@ export default definePlugin<PluginContextTier1>({
   capabilityReasons: {
     cms_admin:
       "Reads pages, page types, lists and redirects to suggest topic pages and links, and to check the staged site.",
-    cms_admin_schema: "Keeps the schema mapping per page type as draft data of its own.",
     chat_runner_tools: "Gives the AI tools to set up structured data, author and topic pages.",
     companion_skills: "Teaches the AI how to set up structured data, author and topic pages.",
     structured_data:
@@ -66,31 +66,47 @@ export default definePlugin<PluginContextTier1>({
   // as data core serializes.
   schema: {},
   publicOperations: [],
-  adminSchema: {
+  // Admin-only, with a draft like every table of the plugin before #1893:
+  // a chat's mapping waits on its branch; the Stage feed writes the main line.
+  tables: {
     /** #1756 — the schema mapping of each page type (schema/mapping.ts). */
-    [MAPPINGS_TABLE]: { page_type: "string", schema_type: "string", roles: "jsonb" },
+    [MAPPINGS_TABLE]: {
+      description:
+        "Which schema.org type each page type is described as, and which page fields fill its properties.",
+      columns: { page_type: "string", schema_type: "string", roles: "jsonb" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_type"]],
+    },
     /** #1759 — the published site as each Stage delivers it (topics/page-index.ts). */
     [PAGE_INDEX_TABLE]: {
-      page_id: "string",
-      path: "string",
-      title: "string",
-      page_type: "string",
-      terms: "jsonb",
-      links: "jsonb",
-      indexable: "bool",
+      description:
+        "Each staged page with its path, title, page type, terms and content links, for topic pages, link suggestions and the whole-site checks.",
+      columns: {
+        page_id: "string",
+        path: "string",
+        title: "string",
+        page_type: "string",
+        terms: "jsonb",
+        links: "jsonb",
+        indexable: "bool",
+      },
+      direction: { adminOnly: { draft: true } },
+      // By page (the feed), by path (author pages), by indexable (noindex pages).
+      indexes: [["page_id"], ["path"], ["indexable"]],
     },
     /** #1843 — per article page, the author pages it names (schema/data-rules.ts). */
-    [AUTHOR_REFS_TABLE]: { page_id: "string", author_path: "string" },
+    [AUTHOR_REFS_TABLE]: {
+      description: "The author pages each staged article names, for the author page checks.",
+      columns: { page_id: "string", author_path: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"], ["author_path"]],
+    },
     /** #1843 — what the feed handler remembers between runs (feed.ts). */
-    [FEED_MARKS_TABLE]: { key: "string", value: "string" },
-  },
-  indexes: {
-    adminSchema: {
-      [MAPPINGS_TABLE]: [["page_type"]],
-      // By page (the feed), by path (author pages), by indexable (noindex pages).
-      [PAGE_INDEX_TABLE]: [["page_id"], ["path"], ["indexable"]],
-      [AUTHOR_REFS_TABLE]: [["page_id"], ["author_path"]],
-      [FEED_MARKS_TABLE]: [["key"]],
+    [FEED_MARKS_TABLE]: {
+      description: "What the Stage feed remembers between runs (the topic pages' digest).",
+      columns: { key: "string", value: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["key"]],
     },
   },
   aiReadableTables: [MAPPINGS_TABLE],
