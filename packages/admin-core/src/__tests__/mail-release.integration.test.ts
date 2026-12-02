@@ -316,6 +316,15 @@ describe("the admin sends declared mails (#1896)", () => {
     expect(r.sent).toBe(1);
     expect(sent[0]?.to).toBe("reader@example.com");
 
+    // A team mail sent with the row the team inserted finds its team by that row.
+    const byRow = await sender.send(
+      plugin(),
+      { origin: "owner-panel", actorId: SYSTEM_ID },
+      { mail: "per_form", row: { form_slug: "contact" } },
+    );
+    expect(byRow.sent).toBe(1);
+    expect(sent.at(-1)?.to).toBe("sales@acme.test");
+
     const none = createAdminMailSender({
       registry,
       adapter,

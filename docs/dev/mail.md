@@ -7,7 +7,7 @@ How a plugin's mails are written, look like the site, and get sent (epic #1893 p
 | Mail | Sent by | When | Key | Ledger |
 |---|---|---|---|---|
 | A mail a visitor's write triggers: a team notice of a form entry, a comment notice, a sign-up confirmation | the gateway of the environment (live or staging) | inside the visitor's request | the gateway's own send-only key | cms_public `gateway_mail_deliveries` |
-| A team mail of an admin operation (a worker, the Owner panel, an approved tool call) | the admin | after the operation succeeded | the admin's transport (Settings → Email) | cms_admin `public_mail_deliveries` |
+| A team mail of an admin operation (a worker, the Owner panel, an approved tool call) or of a row the team inserted | the admin | after the operation succeeded, or when the inserting code sends it | the admin's transport (Settings → Email) | cms_admin `public_mail_deliveries` |
 | A campaign mail (`to: { recipient: true }`, `ctx.email.send({ mail, … })`) | the admin | from a worker or an approved call | the admin's transport | cms_admin `public_mail_deliveries` |
 | A test mail (`send_test_mail`) | the admin | on request | the admin's transport | cms_admin `public_mail_deliveries` |
 
@@ -40,7 +40,7 @@ The gateway registers its sender as a visitor-write hook (`registerVisitorWriteH
 
 ## The admin sends from decided calls only
 
-`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). The sandbox wire has no `email.send` yet, so a runtime-installed plugin cannot send a declared mail itself; its insert and operation mails still go out through the hooks. It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel or an approved tool call sends. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
+`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). The sandbox wire has no `email.send` yet, so a runtime-installed plugin cannot send a declared mail itself; its insert and operation mails still go out through the hooks. It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel or an approved tool call sends. A mail declared `on` an insert the team makes in the admin goes out when the inserting code calls `ctx.email.send({ mail, row })`; a team lookup matches that row. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
 
 ## Settings → Email: the gateways' mail
 
