@@ -36,6 +36,7 @@ import {
   mailRecipientHash,
   mailsOnInsert,
   mailsOnOperation,
+  operationRunsBlock,
   planDeclaredMail,
   releasedMailContext,
   type VisitorWriteEvent,
@@ -206,7 +207,9 @@ export function createGatewayMailSender(deps: GatewayMailSenderDeps): {
     const row = event.inserted?.values ?? null;
     const named = [
       ...(event.inserted ? mailsOnInsert(mails, event.inserted.table, event.inserted.values) : []),
-      ...mailsOnOperation(mails, event.operation),
+      ...(operationRunsBlock(plugin.definition.publicOperations, event.operation)
+        ? []
+        : mailsOnOperation(mails, event.operation)),
     ].filter((m, i, all) => all.findIndex((o) => o.name === m.name) === i);
     if (named.length === 0) return;
     const published = await readPublishedMail(deps.adapter, plugin.pluginId);

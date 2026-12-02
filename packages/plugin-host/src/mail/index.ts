@@ -15,6 +15,7 @@ export {
   mailsOnInsert,
   mailsOnOperation,
   type NamedMail,
+  operationRunsBlock,
   planDeclaredMail,
   type ResolvedRecipient,
   releasedMailContext,

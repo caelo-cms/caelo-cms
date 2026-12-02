@@ -56,6 +56,21 @@ export function mailsOnInsert(
   return out;
 }
 
+/**
+ * Whether a public operation runs a core block (visitor login, double
+ * opt-in). A block sends the mails its contract names itself, with their
+ * tokens and only when they apply (a sign-up mails "you already have an
+ * account" only for a known address), so the hook sends none for it.
+ */
+export function operationRunsBlock(
+  publicOperations:
+    | ReadonlyArray<{ readonly name: string; readonly run?: { readonly action: string } }>
+    | undefined,
+  operation: string,
+): boolean {
+  return (publicOperations ?? []).some((o) => o.name === operation && o.run?.action === "block");
+}
+
 /** The mails a hook sends after a successful call of `operation` (no link). */
 export function mailsOnOperation(mails: PluginMails | undefined, operation: string): NamedMail[] {
   return Object.entries(mails ?? {})

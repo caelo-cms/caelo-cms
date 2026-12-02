@@ -9,6 +9,7 @@ import {
   lookupKeyString,
   mailsOnInsert,
   mailsOnOperation,
+  operationRunsBlock,
   planDeclaredMail,
   replyToAddress,
   rowFieldValue,
@@ -61,6 +62,16 @@ describe("which mails a write sends", () => {
       mailsOnInsert(mails, "submissions", { ...row, status: "spam" }).map((m) => m.name),
     ).toEqual(["receipt"]);
     expect(mailsOnOperation(mails, "subscribe").map((m) => m.name)).toEqual(["subscribed"]);
+  });
+
+  it("leaves a block operation's mails to its block", () => {
+    const ops = [
+      { name: "signup", run: { action: "block" } },
+      { name: "subscribe", run: { action: "insert" } },
+    ];
+    expect(operationRunsBlock(ops, "signup")).toBe(true);
+    expect(operationRunsBlock(ops, "subscribe")).toBe(false);
+    expect(operationRunsBlock(undefined, "signup")).toBe(false);
   });
 
   it("reads fields, lookup keys and the Reply-To", () => {
