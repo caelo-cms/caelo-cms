@@ -7,28 +7,23 @@
  * rows never), the per-page cap, page links to pages the render does not
  * ship, and one data statement per source whatever the number of pages.
  *
- * The plugin's tables are made here with the C0 emitter
- * (`adminTablesFromSpec`) because the loader does not create format-2
- * tables yet (package A).
+ * The loader provisions the plugin's tables (with the indexes its sources
+ * read by), as on a real install.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { adminGrantTarget } from "@caelo-cms/plugin-sandbox";
-import { adminTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   declaredListSource,
+  definePlugin,
+  type PluginContextTier1,
   type PluginDeclaredSource,
   type PluginTables,
   pluginTables,
 } from "@caelo-cms/plugin-sdk";
-import { DatabaseAdapter, type TransactionRunner } from "@caelo-cms/query-api";
-import {
-  DEFAULT_INSTALL_NAMES,
-  type ExecutionContext,
-  type PluginSourceEntry,
-  pluginValueOf,
-} from "@caelo-cms/shared";
+import { DatabaseAdapter, OperationRegistry, type TransactionRunner } from "@caelo-cms/query-api";
+import { type ExecutionContext, type PluginSourceEntry, pluginValueOf } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { bootstrap, loadedPlugins, resetPluginHost } from "../index.js";
 import { declaredSourceBindings, declaredSourceUse } from "./declarations.js";
 import { type PageDataView, readDeclaredSources } from "./read.js";
 
@@ -42,7 +37,6 @@ const SYSTEM: ExecutionContext = {
   actorKind: "system",
   requestId: "page-data-read-test",
 };
-const PLUGIN_ID = "18930b00-0000-4000-8000-000000000001";
 const SLUG = "t1893-pagedata";
 const SCHEMA = "plugin_t1893_pagedata";
 
@@ -145,18 +139,48 @@ const SOURCES = [
   },
 ].map((s) => declaredListSource.parse(s)) as PluginDeclaredSource[];
 
+const PLUGIN = definePlugin<PluginContextTier1>({
+  slug: SLUG,
+  tier: 1,
+  version: "1.0.0",
+  manifestFormat: 2,
+  schema: {},
+  requestedCapabilities: ["list_sources"],
+  tables: TABLES,
+  listSources: SOURCES,
+  config: {
+    feedback: {
+      type: "group",
+      label: "Feedback",
+      description: "Visitor feedback.",
+      fields: {
+        enabled: {
+          type: "bool",
+          label: "On",
+          description: "Whether feedback is on.",
+          effect: "pages",
+          default: true,
+        },
+      },
+    },
+  },
+  operations: {},
+});
+
 const P = Array.from({ length: 6 }, (_, i) => `18930b00-0000-4000-8000-0000000001${i}0`);
 const GROUP = "18930b00-0000-4000-8000-000000000a01";
 const BRANCH = "18930b00-0000-4000-8000-000000000b01";
 
 let adapter: DatabaseAdapter;
+let stagingAdapter: DatabaseAdapter;
+let pluginId = "";
 
 async function asPlugin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   const db = new SQL(ADMIN_URL as string);
   try {
     return await db.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      await tx.unsafe(`SET LOCAL caelo.plugin_id = '${PLUGIN_ID}'`);
+      await tx.unsafe(`SET LOCAL caelo.plugin_id = '${pluginId}'`);
       return fn(tx as unknown as SQL);
     });
   } finally {
@@ -165,21 +189,24 @@ async function asPlugin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
 }
 
 async function dropSchema(): Promise<void> {
-  const db = new SQL(ADMIN_URL as string);
-  try {
-    await db.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
-      await tx.unsafe(`DELETE FROM plugin_schema_provisions WHERE schema_name = '${SCHEMA}'`);
-    });
-  } finally {
-    await db.end();
+  for (const url of [ADMIN_URL, PUBLIC_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    const db = new SQL(url as string);
+    try {
+      await db.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+        if (url === ADMIN_URL)
+          await tx.unsafe(`DELETE FROM plugin_schema_provisions WHERE schema_name = '${SCHEMA}'`);
+      });
+    } finally {
+      await db.end();
+    }
   }
 }
 
 const uses = (config: Record<string, unknown> = { feedback: { enabled: true } }) =>
   declaredSourceBindings({
-    pluginId: PLUGIN_ID,
+    pluginId,
     slug: SLUG,
     listSources: SOURCES,
     tables: TABLES,
@@ -233,18 +260,24 @@ async function read(
 }
 
 beforeAll(async () => {
+  resetPluginHost();
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
-  await dropSchema();
-  await adapter.provisionPluginAdminSchema({
-    pluginId: PLUGIN_ID,
-    sql: adminTablesFromSpec({
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      tables: TABLES,
-      sources: SOURCES,
-      target: adminGrantTarget(DEFAULT_INSTALL_NAMES.roles),
-    }).sql,
+  stagingAdapter = new DatabaseAdapter({
+    adminDatabaseUrl: null,
+    publicDatabaseUrl: process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL as string,
+    publicDatabase: "cms_public_staging",
+    expectedRoles: { admin: null, public: ["admin_role"] },
   });
+  await dropSchema();
+  const report = await bootstrap({
+    infra: { adapter, stagingAdapter, registry: new OperationRegistry() },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM.actorId,
+    testPlugins: [{ definition: PLUGIN }],
+  });
+  expect(report.failed).toEqual([]);
+  pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
+  expect(pluginId).not.toBe("");
   await asPlugin(async (tx) => {
     const c = `"${SCHEMA}"."comments"`;
     // P0: three approved live comments (cap 2), one new, one staging, one deleted.
@@ -278,8 +311,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  resetPluginHost();
   await dropSchema();
   await adapter.close();
+  await stagingAdapter.close();
 });
 
 describe("readDeclaredSources", () => {

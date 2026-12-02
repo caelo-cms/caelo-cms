@@ -14,6 +14,10 @@
  *   nothing for a chat's call; a campaign mail goes to its recipient and
  *   is counted in the ledger; without a transport the mail is recorded as
  *   not set up.
+ *
+ * The plugin host's loader provisions the fixture plugin (its format-2
+ * lookup table and the host's configuration and template tables), so the
+ * release reads them as it reads a real install's.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -23,13 +27,21 @@ import {
   pointStagingRelease,
 } from "@caelo-cms/migrations/public-projection";
 import {
+  bootstrap,
   type EmailTransport,
   type LoadedPlugin,
+  loadedPlugins,
   mailRecipientHash,
   type OperationSuccessEvent,
   type PluginHostInfra,
+  resetPluginHost,
 } from "@caelo-cms/plugin-host";
-import { type PluginMailDecl, pluginMailDecl } from "@caelo-cms/plugin-sdk";
+import {
+  definePlugin,
+  type PluginContextTier1,
+  type PluginMailDecl,
+  pluginMailDecl,
+} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { createAdminMailSender } from "../email/declared-send.js";
@@ -78,6 +90,36 @@ const mails = {
   }),
 };
 
+/** The fixture plugin: a format-2 lookup table of form teams and a team configuration leaf. */
+const PLUGIN = definePlugin<PluginContextTier1>({
+  slug: SLUG,
+  tier: 1,
+  version: "1.0.0",
+  manifestFormat: 2,
+  schema: {},
+  tables: {
+    teams: {
+      description: "Who hears about each form.",
+      columns: { form_slug: "string", addresses: { list: "email", max: 10 } },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  config: {
+    notify: {
+      type: "emails",
+      label: "Team",
+      description: "Who hears about closed cases.",
+      effect: "none",
+      default: [],
+    },
+  },
+  requestedCapabilities: ["email"],
+  requires: ["email"],
+  capabilityConstraints: { email: { maxDailySends: 100 } },
+  mails,
+  operations: { close: async () => ({}) },
+});
+
 let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -89,6 +131,8 @@ async function onDb<T>(url: string, fn: (tx: SQL) => Promise<T>): Promise<T> {
   try {
     return (await client.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      // The plugin's own tables admit its rows only (row security per plugin).
+      if (pluginId) await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
       return fn(tx as unknown as SQL);
     })) as T;
   } finally {
@@ -141,12 +185,39 @@ async function mailRowsIn(db: typeof live): Promise<string[]> {
     .sort();
 }
 
+/** Drop the fixture plugin's schema and rows. */
+async function cleanup(): Promise<void> {
+  resetPluginHost();
+  for (const url of [PUBLIC_URL, STAGING_URL])
+    await onDb(url as string, (tx) => tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`));
+  await onDb(ADMIN_URL as string, async (tx) => {
+    const ours = tx`SELECT id FROM plugins WHERE slug = ${SLUG}`;
+    await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${SCHEMA}`;
+    await tx`DELETE FROM public_mail_deliveries WHERE plugin_id IN (${ours})`;
+    await tx`DELETE FROM plugin_runtime WHERE plugin_slug = ${SLUG}`;
+    await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (${ours}))`;
+    await tx`DELETE FROM actors WHERE plugin_id IN (${ours})`;
+    await tx`DELETE FROM plugins WHERE slug = ${SLUG}`;
+  });
+}
+
 beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   staging = stagingPublicAdapter(STAGING_URL);
   registry = new OperationRegistry();
   registerAdminOps(registry);
-  pluginId = await admin(async (tx) => {
+  await cleanup();
+  const report = await bootstrap({
+    infra: { adapter, stagingAdapter: staging, registry },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM_ID,
+    testPlugins: [{ definition: PLUGIN }],
+  });
+  expect(report.failed).toEqual([]);
+  pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
+  if (!pluginId) throw new Error("the fixture plugin did not load");
+  await admin(async (tx) => {
     const [s] = (await tx`
       SELECT d.site_name, d.site_base_url, t.mail_frame
       FROM site_defaults d, themes t WHERE d.id = 1 AND t.is_active`) as {
@@ -167,37 +238,25 @@ beforeAll(async () => {
     await tx`INSERT INTO users (id, email, password_hash)
              VALUES ('00000000-0000-0000-0000-0000000018d7', 'editor@acme.test', 'test-only')
              ON CONFLICT DO NOTHING`;
-    const [plugin] = (await tx`
-      INSERT INTO plugins (slug, version, tier, status, manifest_json, manifest_signature, source_code, submitted_by)
-      VALUES (${SLUG}, '1.0.0', 1, 'active', ${JSON.stringify({ mails, capabilityConstraints: { email: { maxDailySends: 100 } } })}::text::jsonb, 'test-only', NULL, ${SYSTEM_ID}::uuid)
-      RETURNING id::text AS id`) as { id: string }[];
-    const id = plugin?.id ?? "";
-    await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
-    await tx.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
-    const branchAware = "caelo_deleted_at timestamptz, caelo_chat_branch_id uuid";
-    await tx.unsafe(`CREATE TABLE "${SCHEMA}".caelo_mail_templates (
-      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), mail text, template jsonb, ${branchAware})`);
-    await tx.unsafe(`CREATE TABLE "${SCHEMA}".caelo_config (
-      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), "values" jsonb, ${branchAware})`);
-    await tx.unsafe(`CREATE TABLE "${SCHEMA}".teams (
-      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), form_slug text, addresses jsonb, ${branchAware})`);
+    // The site's version of a template, the team's address and a form's
+    // team, on the main line (a release reads only that).
     await tx.unsafe(
       `INSERT INTO "${SCHEMA}".caelo_mail_templates (mail, template)
        VALUES ('closed', '{"subject":"Site says: closed on {{site.name}}","text":["Done."]}')`,
     );
     await tx.unsafe(
-      `INSERT INTO "${SCHEMA}".caelo_config ("values") VALUES ('{"notify":["team@acme.test"]}')`,
+      `INSERT INTO "${SCHEMA}".caelo_config (scope, "values")
+       VALUES ('release', '{"notify":["team@acme.test"]}')`,
     );
     await tx.unsafe(
-      `INSERT INTO "${SCHEMA}".teams (form_slug, addresses) VALUES ('contact', '["sales@acme.test"]')`,
+      `INSERT INTO "${SCHEMA}".teams (form_slug, addresses)
+       VALUES ('contact', ARRAY['sales@acme.test'])`,
     );
-    return id;
   });
   await publishProjectionOnce(adapter, staging, { declarations: DECLARATIONS });
 });
 
 afterAll(async () => {
-  if (!pluginId) return;
   await admin(async (tx) => {
     const s = saved;
     if (s) {
@@ -205,12 +264,10 @@ afterAll(async () => {
       await tx`UPDATE themes SET mail_frame = ${s.frame} WHERE is_active`;
     }
     await tx`DELETE FROM projection_release_pointers`;
-    await tx`DELETE FROM public_mail_deliveries WHERE plugin_id = ${pluginId}::uuid`;
     await tx`DELETE FROM users WHERE id = '00000000-0000-0000-0000-0000000018d7'::uuid`;
     await tx`DELETE FROM actors WHERE id = '00000000-0000-0000-0000-0000000018d7'::uuid`;
-    await tx`DELETE FROM plugins WHERE id = ${pluginId}::uuid`;
-    await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
   });
+  await cleanup();
   await adapter.close();
   await staging.close();
 });

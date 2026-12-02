@@ -15,8 +15,8 @@
  *     published bytes and its mark stays pending until the next Publish
  *     live.
  *
- * The plugin's table is made with the C0 emitter (`adminTablesFromSpec`)
- * because the loader does not provision format-2 tables yet (package A).
+ * The loader provisions the plugin's table (its admin twin and the outside
+ * twins of a collect table), as it does on a real install.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -30,8 +30,6 @@ import {
   resetPluginHostSync,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
-import { adminGrantTarget } from "@caelo-cms/plugin-sandbox";
-import { adminTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   declaredListSource,
   definePlugin,
@@ -40,7 +38,7 @@ import {
   pluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES, type ExecutionContext, findSourceRegions } from "@caelo-cms/shared";
+import { type ExecutionContext, findSourceRegions } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { setDeployBridge } from "../ops/deploy.js";
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
@@ -141,6 +139,17 @@ async function addComment(author: string, at: string): Promise<void> {
 async function wipe(): Promise<void> {
   resetPluginHost();
   resetPluginHostSync();
+  for (const url of [PUBLIC_ADMIN_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    const pub = new SQL(url as string);
+    try {
+      await pub.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+      });
+    } finally {
+      await pub.end();
+    }
+  }
   await sqlSystem(async (tx) => {
     await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
     await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${SCHEMA}`;
@@ -237,7 +246,7 @@ beforeAll(async () => {
   process.env.CAELO_OUTPUT_ROOT = testRoot;
 
   const report = await bootstrap({
-    infra: { adapter, registry },
+    infra: { adapter, stagingAdapter: STAGING_ADAPTER, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: comments }],
@@ -248,16 +257,6 @@ beforeAll(async () => {
     (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = ${PLUGIN}`,
   )) as { id: string }[];
   pluginId = rows[0]?.id ?? "";
-  await adapter.provisionPluginAdminSchema({
-    pluginId,
-    sql: adminTablesFromSpec({
-      pluginId,
-      slug: PLUGIN,
-      tables: TABLES,
-      sources: [source(10)],
-      target: adminGrantTarget(DEFAULT_INSTALL_NAMES.roles),
-    }).sql,
-  });
 
   const { templateId } = await ok<{ templateId: string }>("templates.create", {
     pageType: "home",

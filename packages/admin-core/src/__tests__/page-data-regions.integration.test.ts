@@ -14,9 +14,9 @@
  *   - the `page-data` journal consumer marks the live page when a row of
  *     the source's table changes.
  *
- * The plugin's tables are made with the C0 emitter (`adminTablesFromSpec`)
- * because the loader does not create format-2 tables yet (package A); its
- * declared sources are registered in the host's registry directly.
+ * The plugin host's loader provisions the plugin's tables and registers
+ * its declared sources, and the build reads them through the host's own
+ * build services, as on a real install.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -25,27 +25,25 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type BuildPluginServices,
-  declaredSourceBindings,
-  declaredSourceUse,
-  declarePageDataSources,
+  bootstrap,
+  loadedPlugins,
   localBuildPluginServices,
-  pluginListSourcesRegistry,
   registerPageDataSources,
   renderLiveRegions,
+  resetPluginHost,
 } from "@caelo-cms/plugin-host";
-import { adminGrantTarget } from "@caelo-cms/plugin-sandbox";
-import { adminTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   declaredListSource,
+  definePlugin,
   type PluginDeclaredSource,
   type PluginTables,
   pluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES, type ExecutionContext, findSourceRegions } from "@caelo-cms/shared";
+import { type ExecutionContext, findSourceRegions } from "@caelo-cms/shared";
 import { type DeployTarget, generateSite, pageOutputPath } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
+import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -58,7 +56,6 @@ const SYSTEM: ExecutionContext = {
   requestId: "page-data-regions-test",
 };
 const PFX = `pdr-${Date.now().toString(36)}`;
-const PLUGIN_ID = "18930b00-0000-4000-8000-0000000000b1";
 const SLUG = "t1893-guestbook";
 const SCHEMA = "plugin_t1893_guestbook";
 
@@ -90,8 +87,20 @@ const source = (max: number): PluginDeclaredSource =>
 
 const DEFINITION = { slug: SLUG, listSources: [source(2)], tables: TABLES };
 
+const PLUGIN = definePlugin({
+  ...DEFINITION,
+  version: "0.1.0",
+  tier: 1,
+  manifestFormat: 2,
+  requestedCapabilities: ["list_sources"],
+  schema: {},
+  operations: {},
+});
+
 let adapter: DatabaseAdapter;
+let stagingAdapter: DatabaseAdapter | null = null;
 let registry: OperationRegistry;
+let pluginId = "";
 let templateId = "";
 let pageId = "";
 let targetId = "";
@@ -118,18 +127,34 @@ async function addComment(author: string, at: string, status = "approved"): Prom
     (tx) => tx`
       INSERT INTO ${tx(SCHEMA)}.comments (page_id, author, status, environment, created_at)
       VALUES (${pageId}::uuid, ${author}, ${status}, 'live', ${at}::timestamptz)`,
-    PLUGIN_ID,
+    pluginId,
   );
 }
 
 async function wipe(): Promise<void> {
+  resetPluginHost();
+  for (const url of [PUBLIC_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    const pub = new SQL(url as string);
+    try {
+      await pub.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+      });
+    } finally {
+      await pub.end();
+    }
+  }
   await asSystem(async (tx) => {
+    const ours = tx`SELECT id FROM plugins WHERE slug = ${SLUG}`;
     await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
     await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${SCHEMA}`;
-    await tx`DELETE FROM plugin_data_stale_pages WHERE plugin_id = ${PLUGIN_ID}::uuid`;
+    await tx`DELETE FROM plugin_data_stale_pages WHERE plugin_id IN (${ours})`;
     await tx`DELETE FROM change_consumers WHERE name = 'page-data'`;
     await tx`DELETE FROM deploy_runs WHERE id IN (${runId}::uuid, ${liveRunId}::uuid)`;
-    await tx`DELETE FROM plugins WHERE id = ${PLUGIN_ID}::uuid`;
+    await tx`DELETE FROM plugin_runtime WHERE plugin_slug = ${SLUG}`;
+    await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (${ours}))`;
+    await tx`DELETE FROM actors WHERE plugin_id IN (${ours})`;
+    await tx`DELETE FROM plugins WHERE slug = ${SLUG}`;
     await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${PFX}%`}`;
     await tx`DELETE FROM content_instances WHERE module_id IN (SELECT id FROM modules WHERE display_name LIKE ${`${PFX}%`})`;
@@ -139,14 +164,8 @@ async function wipe(): Promise<void> {
   });
 }
 
-/** The build's services, with the fixture's declared sources (no plugin loader for them yet). */
-const plugins: BuildPluginServices = {
-  ...localBuildPluginServices,
-  declaredPageSources: async () =>
-    declaredSourceBindings({ pluginId: PLUGIN_ID, ...DEFINITION }).map((b) =>
-      declaredSourceUse(b, null),
-    ),
-};
+/** The build's services: the host's own, which read the loaded plugin's declared sources. */
+const plugins = localBuildPluginServices;
 
 function target(): DeployTarget {
   return {
@@ -165,18 +184,16 @@ beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   registry = new OperationRegistry();
   registerAdminOps(registry);
-  await adapter.provisionPluginAdminSchema({
-    pluginId: PLUGIN_ID,
-    sql: adminTablesFromSpec({
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      tables: TABLES,
-      sources: DEFINITION.listSources,
-      target: adminGrantTarget(DEFAULT_INSTALL_NAMES.roles),
-    }).sql,
+  stagingAdapter = stagingPublicAdapter(process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL ?? "");
+  const report = await bootstrap({
+    infra: { adapter, stagingAdapter, registry },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM.actorId,
+    testPlugins: [{ definition: PLUGIN }],
   });
-  declarePageDataSources(DEFINITION);
-  registerPageDataSources({ pluginId: PLUGIN_ID, definition: DEFINITION });
+  expect(report.failed).toEqual([]);
+  pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
+  if (!pluginId) throw new Error("the fixture plugin did not load");
 
   const row = await asSystem((tx) => tx`SELECT site_language FROM site_defaults WHERE id = 1`);
   languageBefore = (row[0] as { site_language: string | null }).site_language;
@@ -232,12 +249,12 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  pluginListSourcesRegistry.unregisterPlugin(SLUG);
   await wipe();
   await asSystem(
     (tx) => tx`UPDATE site_defaults SET site_language = ${languageBefore} WHERE id = 1`,
   );
   await adapter.close();
+  await stagingAdapter?.close();
 });
 
 async function pageHtml(): Promise<string> {
@@ -329,7 +346,7 @@ describe("page data in a build", () => {
     const region = findSourceRegions(await pageHtml())[0];
     if (!region) throw new Error("no region");
     const changed = { ...DEFINITION, listSources: [source(5)] };
-    registerPageDataSources({ pluginId: PLUGIN_ID, definition: changed });
+    registerPageDataSources({ pluginId, definition: changed });
     try {
       const r = await adapter.withAdminTransaction(SYSTEM, (tx) =>
         renderLiveRegions(tx, {
@@ -342,7 +359,7 @@ describe("page data in a build", () => {
       expect(r[0]?.text).toBeNull();
       expect(r[0]?.waiting).toContain("declaration");
     } finally {
-      registerPageDataSources({ pluginId: PLUGIN_ID, definition: DEFINITION });
+      registerPageDataSources({ pluginId, definition: DEFINITION });
     }
   });
 
@@ -353,10 +370,6 @@ describe("page data in a build", () => {
     const prod = prodTargets[0]?.id;
     if (!prod) throw new Error("no production deploy target seeded");
     await asSystem(async (tx) => {
-      await tx`
-        INSERT INTO plugins (id, slug, version, tier, status, manifest_json, manifest_signature, submitted_by)
-        VALUES (${PLUGIN_ID}::uuid, ${SLUG}, '0.1.0', 1, 'active', '{}'::jsonb, 'test-signature',
-                ${SYSTEM.actorId}::uuid)`;
       await tx`
         INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, finished_at, build_id,
                                  source_template_run_id)
@@ -371,7 +384,7 @@ describe("page data in a build", () => {
     // The first call is the consumer's rebuild: every live region page once.
     expect((await drain()).marked).toBe(1);
     await asSystem(
-      (tx) => tx`DELETE FROM plugin_data_stale_pages WHERE plugin_id = ${PLUGIN_ID}::uuid`,
+      (tx) => tx`DELETE FROM plugin_data_stale_pages WHERE plugin_id = ${pluginId}::uuid`,
     );
     // Nothing changed since: nothing to mark.
     expect((await drain()).marked).toBe(0);
@@ -380,7 +393,7 @@ describe("page data in a build", () => {
     const marks = (await asSystem(
       (tx) => tx`
         SELECT page_id::text AS page_id, last_source FROM plugin_data_stale_pages
-        WHERE plugin_id = ${PLUGIN_ID}::uuid`,
+        WHERE plugin_id = ${pluginId}::uuid`,
     )) as { page_id: string; last_source: string }[];
     expect(marks).toEqual([{ page_id: pageId, last_source: "page-data" }]);
   });
