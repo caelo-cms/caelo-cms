@@ -491,31 +491,7 @@ export const readEditorPartsOp = defineOperation({
     const siteDefaults = await callWithin(tx, getSiteDefaultsOp, branchCtx, {});
     const modules = await callWithin(tx, listModulesOp, branchCtx, {});
     const editedModules = await callWithin(tx, listBranchEditedModulesOp, ctx, chat);
-    let openChanges: Result<unknown[], QueryError> = ok([]);
-    const chats: unknown[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    for (;;) {
-      const page = await callWithin(tx, listOpenChangesOp, ctx, {
-        mineOnly: true,
-        ...(cursor ? { cursor } : {}),
-      });
-      if (!page.ok) {
-        openChanges = err(page.error);
-        break;
-      }
-      const v = page.value as { chats: unknown[]; nextCursor: string | null };
-      chats.push(...v.chats);
-      if (v.nextCursor === null) {
-        openChanges = ok(chats);
-        break;
-      }
-      if (seen.has(v.nextCursor)) {
-        throw new Error("chat.list_open_changes returned the same page cursor twice");
-      }
-      seen.add(v.nextCursor);
-      cursor = v.nextCursor;
-    }
+    const openChanges = await readAllOpenChanges(tx, ctx);
     return ok({
       changeCount,
       deployRuns,
@@ -533,3 +509,28 @@ export const readEditorPartsOp = defineOperation({
     });
   },
 });
+
+/** Every page of the operator's own open changes (`chat.list_open_changes`, `mineOnly`). */
+async function readAllOpenChanges(
+  tx: TransactionRunner,
+  ctx: ExecutionContext,
+): Promise<Result<unknown[], QueryError>> {
+  const chats: unknown[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await callWithin(tx, listOpenChangesOp, ctx, {
+      mineOnly: true,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!page.ok) return err(page.error);
+    const v = page.value as { chats: unknown[]; nextCursor: string | null };
+    chats.push(...v.chats);
+    if (v.nextCursor === null) return ok(chats);
+    if (seen.has(v.nextCursor)) {
+      throw new Error("chat.list_open_changes returned the same page cursor twice");
+    }
+    seen.add(v.nextCursor);
+    cursor = v.nextCursor;
+  }
+}
