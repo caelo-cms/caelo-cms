@@ -333,6 +333,7 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
         publishedAt: null,
         infraChange: null,
         ownerAction: null,
+        plugins: null,
       },
     });
     expect(r.ok).toBe(false);

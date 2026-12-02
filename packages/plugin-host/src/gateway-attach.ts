@@ -114,12 +114,28 @@ function verifiedRelease(manifest: PluginManifest): VerifiedRelease {
  * set (#1267), or a manifest other than the approved one (#1332). The
  * registry carries the Owner's current approval, not the one frozen with
  * the last Stage (#1587): that one names the release this image replaced.
+ *
+ * #1894 — a manifest whose digest the Owner approved besides the current
+ * approval runs as it is: a release pre-approved on Settings → Updates
+ * before the admin has loaded it, or the release a pre-approval replaced
+ * while the update still rolls this gateway. The digest covers the whole
+ * manifest, its requested capabilities included, so there is no separate
+ * capability check for it.
  */
 function releaseApprovalProblem(
-  row: Pick<RegistryRow, "approved_capabilities" | "approved_manifest_digest">,
+  row: Pick<
+    RegistryRow,
+    "approved_capabilities" | "approved_manifest_digest" | "preapproved_manifest_digests"
+  >,
   release: VerifiedRelease | undefined,
 ): string | null {
   if (!release) return null;
+  if (
+    row.approved_manifest_digest !== release.manifestDigest &&
+    row.preapproved_manifest_digests.includes(release.manifestDigest)
+  ) {
+    return null;
+  }
   const unapproved = unapprovedCapabilities(
     release.manifest.requestedCapabilities ?? [],
     row.approved_capabilities,
@@ -142,6 +158,7 @@ interface RegistryRow {
   readonly actor_id: string | null;
   readonly approved_capabilities: readonly string[] | null;
   readonly approved_manifest_digest: string | null;
+  readonly preapproved_manifest_digests: readonly string[];
 }
 
 let state: {

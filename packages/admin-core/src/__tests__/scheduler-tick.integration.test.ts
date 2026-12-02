@@ -18,7 +18,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
-import { DUE_READ_MAX_KEYS, SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
+import {
+  DUE_READ_MAX_KEYS,
+  SCHEDULED_TASK_KEY,
+  SCHEDULED_TASK_KEY_SQL,
+} from "../ops/scheduled_tasks.js";
+import { pluginBatchTaskKey } from "../plugin-batches/triggers.js";
 import { registerAdminOps } from "../register.js";
 import type { ScheduledTask } from "../scheduler/task.js";
 import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
@@ -504,13 +509,39 @@ describe("runSchedulerTick (#1140)", () => {
     }
   });
 
-  it("refuses keys that are not core: or plugin: keys", async () => {
+  it("refuses keys that are not core:, plugin: or plugin-batch: keys", async () => {
     const r = await execute(registry, adapter, SYSTEM, "scheduled_tasks.claim", {
       taskKey: "anything",
       holder: "h/1",
       leaseSeconds: 10,
     });
     expect(r.ok).toBe(false);
+  });
+
+  // Migration 1020: before it, the table's CHECK refused every scheduled
+  // batch key, so no scheduled plugin batch ever ran.
+  it("runs a scheduled plugin batch's task under its plugin-batch: key", async () => {
+    const key = pluginBatchTaskKey("t1140-batch", "learn");
+    try {
+      const t = counting(key, { everySeconds: 3600 });
+      await tick([t]);
+      expect(t.runs()).toBe(1);
+      expect((await row(key))?.last_outcome).toBe("ok");
+    } finally {
+      await asSystem((tx) => tx`DELETE FROM scheduled_tasks WHERE task_key = ${key}`);
+    }
+  });
+
+  // The due-read filters keys with this rule in SQL; it must be the
+  // table's CHECK, or a key one accepts fails the other's statement.
+  it("SCHEDULED_TASK_KEY_SQL is the table's CHECK, letter for letter", async () => {
+    const rows = (await asSystem(
+      (tx) => tx`
+        SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+        WHERE conrelid = 'scheduled_tasks'::regclass AND conname = 'scheduled_tasks_task_key_check'`,
+    )) as { def: string }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.def).toBe(`CHECK ((task_key ~ '${SCHEDULED_TASK_KEY_SQL}'::text))`);
   });
 
   it("only the system actor runs the due-table ops", async () => {

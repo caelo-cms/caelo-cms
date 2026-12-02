@@ -27,6 +27,10 @@
  *     without the converge job (break-glass); #817's release check predicts
  *     that route before the click.
  *
+ *   - #1894: the offered release's changes to the shipped plugins this site
+ *     runs (from its signed release manifest), each approvable before the
+ *     install (`preapprovePlugins`), so the plugins run right after it.
+ *
  * "Check now" asks GitHub for the newest release right away (otherwise the
  * release-check worker does, hourly) — for anyone who may open this page.
  *
@@ -53,7 +57,11 @@ import { execute } from "@caelo-cms/query-api";
 import type { PlatformUpdateAgentStatus, StoredUpdatePolicy } from "@caelo-cms/shared";
 import { error, fail } from "@sveltejs/kit";
 import { assertCsrfToken } from "#lib/server/csrf.js";
-import { requirePermission } from "#lib/server/guards.js";
+import {
+  holdsApproverPermission,
+  requireApproverPermission,
+  requirePermission,
+} from "#lib/server/guards.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { getQueryContext } from "#lib/server/query.js";
 import { releaseCheckFetch, releaseManifestReader } from "#lib/server/release-check.js";
@@ -65,6 +73,7 @@ import {
   upgraderTrigger,
 } from "#lib/server/upgrader.js";
 import { deadRunOf } from "#lib/update-dead-run.js";
+import type { OfferedPluginChanges } from "#lib/update-plugin-changes.js";
 import type { InstallRoute } from "#lib/updates-display.js";
 import {
   cloudShellUpgrade,
@@ -124,13 +133,18 @@ export const load: PageServerLoad = async ({ locals, cookies }) => {
   if (!schedulerResult.ok) {
     throw error(500, opErrorMessage(schedulerResult.error, "could not read the update scheduler"));
   }
+  // #1894 — the same read carries the offered release's plugin changes; a
+  // page that cannot read them must not offer the install as if nothing
+  // stopped, so a failure fails the page.
+  if (!latestResult.ok) {
+    throw error(500, opErrorMessage(latestResult.error, "could not read the last update"));
+  }
   const status = statusResult.value as PlatformUpdateStatus;
-  const latest = latestResult.ok
-    ? (latestResult.value as {
-        request: PlatformUpdateRequest | null;
-        events: PlatformUpdateEvent[];
-      })
-    : { request: null, events: [] };
+  const { offered, ...latest } = latestResult.value as {
+    request: PlatformUpdateRequest | null;
+    events: PlatformUpdateEvent[];
+    offered: OfferedPluginChanges;
+  };
   const history = historyResult.ok
     ? (historyResult.value as { requests: PlatformUpdateRequest[] }).requests
     : [];
@@ -225,6 +239,10 @@ export const load: PageServerLoad = async ({ locals, cookies }) => {
     policy: policyResult.value as StoredUpdatePolicy,
     scheduler: schedulerResult.value as SchedulerStatus,
     latest,
+    // #1894 — shown only for the release this page offers.
+    pluginChanges:
+      offered.release !== null && offered.release === status.latestVersion ? offered : null,
+    canApprovePlugins: holdsApproverPermission(locals, registry, PREAPPROVE_OP),
     deadRun,
     history,
     cloudShell,
@@ -242,6 +260,12 @@ function opFailure(error: unknown, fallback: string, extra: { policy?: true } = 
     ...extra,
   });
 }
+
+/** #1894 — the op behind "Approve these changes" (its approver permission guards the action). */
+const PREAPPROVE_OP = "plugins.preapprove_releases";
+
+/** A `plugin` form value: `<slug>:<manifest digest>`. */
+const PREAPPROVE_PLUGIN = /^([a-z][a-z0-9-]{0,54}):([0-9a-f]{64})$/;
 
 /** Pause lengths the page offers, in days ("until I resume" is the other choice). */
 const PAUSE_DAYS = [1, 3, 7, 14, 30];
@@ -402,6 +426,42 @@ export const actions: Actions = {
     const version = (r.value as { skippedVersion: string }).skippedVersion;
     return {
       ok: `v${version} won't install automatically. Install it here whenever you're ready.`,
+    };
+  },
+
+  /**
+   * #1894 — approve the offered release's plugin changes before installing
+   * it: the same decision (and permission) as approving a stopped plugin's
+   * release (#1420), bound to the manifest digests the page showed. No
+   * password: approving a plugin release never asked for one.
+   */
+  preapprovePlugins: async ({ request, locals }) => {
+    const { adapter, registry } = getQueryContext();
+    requireApproverPermission(locals, registry, PREAPPROVE_OP);
+    const form = await request.formData();
+    await assertCsrfToken(form, locals);
+    const plugins = form.getAll("plugin").map((v) => PREAPPROVE_PLUGIN.exec(String(v)));
+    if (plugins.length === 0 || plugins.some((m) => m === null)) {
+      return fail(400, { error: "Choose the plugin changes to approve.", preapproval: true });
+    }
+    const r = await execute(registry, adapter, locals.ctx, PREAPPROVE_OP, {
+      releaseVersion: String(form.get("releaseVersion") ?? ""),
+      plugins: plugins.map((m) => ({ slug: m?.[1] ?? "", manifestDigest: m?.[2] ?? "" })),
+    });
+    if (!r.ok) {
+      return fail(409, {
+        error: opErrorMessage(r.error, "Could not approve the plugin changes."),
+        preapproval: true,
+      });
+    }
+    const { approved, releaseVersion } = r.value as {
+      releaseVersion: string;
+      approved: { slug: string; version: string }[];
+    };
+    const names = approved.map((a) => `${a.slug} ${a.version}`).join(", ");
+    return {
+      ok: `Approved ${names}. ${approved.length === 1 ? "It runs" : "They run"} right after the update to v${releaseVersion}.`,
+      preapproval: true,
     };
   },
 

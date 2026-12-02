@@ -34,6 +34,10 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     if (s.ownerAction !== null) {
       lines.push(`Before the Owner updates (from the release): ${s.ownerAction}`);
     }
+    // #1894 — the plugin changes are read on demand (they are long).
+    lines.push(
+      "Which shipped plugins it changes, and whether the Owner approved those changes ahead (an unapproved one stops after the update): `get_caelo_update`.",
+    );
   } else {
     lines.push(`Newest release: ${s.latestVersion} — this install is up to date.`);
   }

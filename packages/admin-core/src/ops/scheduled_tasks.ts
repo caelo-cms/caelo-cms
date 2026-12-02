@@ -28,20 +28,22 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 
 /**
- * The shape of a due-table key. Migration 0550's CHECK refuses `[:cntrl:]`
- * in a worker name, and what that class holds beyond ASCII depends on the
- * database's locale (C1 controls and the line and paragraph separators
- * under glibc, format characters too under ICU). This refuses every
+ * The shape of a due-table key: `core:<task>`, `plugin:<slug>/<worker>` or
+ * `plugin-batch:<slug>/<operation>` (migration 1020, which replaced 0550's
+ * CHECK so scheduled plugin batches get a row). The CHECK refuses
+ * `[:cntrl:]` in a worker or operation name, and what that class holds
+ * beyond ASCII depends on the database's locale (C1 controls and the line
+ * and paragraph separators under glibc, format characters too under ICU). This refuses every
  * character any of them does (the Unicode categories Cc, Cf, Zl, Zp), so a
  * key that passes here is one the table takes; {@link SCHEDULED_TASK_KEY_SQL}
  * is the table's own rule, for the statement that has to agree with it.
  */
 export const SCHEDULED_TASK_KEY =
-  /^(core:[a-z0-9_-]{1,80}|plugin:[a-z][a-z0-9-]{0,119}\/[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}/]{1,120})$/u;
+  /^(core:[a-z0-9_-]{1,80}|plugin(?:-batch)?:[a-z][a-z0-9-]{0,119}\/[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}/]{1,120})$/u;
 
-/** Migration 0550's CHECK on `scheduled_tasks.task_key`, letter for letter. */
+/** Migration 1020's CHECK on `scheduled_tasks.task_key`, letter for letter. */
 export const SCHEDULED_TASK_KEY_SQL =
-  "^(core:[a-z0-9_-]{1,80}|plugin:[a-z][a-z0-9-]{0,119}/[^[:cntrl:]/]{1,120})$";
+  "^(core:[a-z0-9_-]{1,80}|plugin(-batch)?:[a-z][a-z0-9-]{0,119}/[^[:cntrl:]/]{1,120})$";
 
 /**
  * The most task keys one `scheduled_tasks.due` call takes. The tick asks

@@ -99,13 +99,28 @@ export function pluginBatchTaskKey(slug: string, operation: string): string {
   return `plugin-batch:${slug}/${operation}`;
 }
 
-/** One tick task per scheduled batch of an active plugin: due on its cron, it queues a run. */
-export function pluginBatchTasks(deps: AdminJobDeps): ScheduledTask[] {
+/**
+ * One tick task per scheduled batch of an active plugin: due on its cron, it
+ * queues a run. A batch whose operation name cannot be a due-table key (a
+ * `/` or a control character) is reported through `log` and left out, as
+ * for workers: before migration 1020 every batch key was refused, and no
+ * scheduled batch ever ran without a line anywhere saying so.
+ */
+export function pluginBatchTasks(
+  deps: AdminJobDeps,
+  log: (line: string) => void = (line) => console.error(line),
+): ScheduledTask[] {
   const tasks: ScheduledTask[] = [];
   for (const plugin of loadedPlugins.all()) {
     for (const b of batchesOf(plugin, "schedule")) {
+      if (!b.schedule) continue;
       const key = pluginBatchTaskKey(plugin.slug, b.operation);
-      if (!SCHEDULED_TASK_KEY.test(key) || !b.schedule) continue;
+      if (!SCHEDULED_TASK_KEY.test(key)) {
+        log(
+          `[plugin-batches] scheduled batch ${plugin.slug}/${b.operation} does not run: its name cannot be a scheduler key (no "/" or control characters)`,
+        );
+        continue;
+      }
       let pattern: Cron;
       try {
         pattern = new Cron(b.schedule, { paused: true });
