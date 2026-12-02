@@ -40,7 +40,6 @@ if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
 const OWNER_ID = crypto.randomUUID();
 const OWNER: ExecutionContext = { actorId: OWNER_ID, actorKind: "human", requestId: "t1873" };
 const PFX = "t1873-";
-const GONE = "00000000-0000-4000-8000-000000001873";
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -231,17 +230,26 @@ afterAll(async () => {
 describe("#1873 — the checks before a Stage's build", () => {
   it("read the content instances once: the build's start checks, the Stage's merge does not", async () => {
     const chat = await openChat("Broken link");
-    const instance = (
-      await withSql(
-        (tx) =>
-          tx`SELECT pm.content_instance_id::text AS id FROM page_modules pm JOIN pages p ON p.id = pm.page_id
-             WHERE p.slug = ${`${PFX}p7`}` as Promise<{ id: string }[]>,
-      )
-    )[0]?.id as string;
+    const ids = new Map(
+      (
+        await withSql(
+          (tx) =>
+            tx`SELECT p.slug, p.id::text AS page_id, pm.content_instance_id::text AS instance_id
+               FROM pages p JOIN page_modules pm ON pm.page_id = p.id
+               WHERE p.slug IN (${`${PFX}p3`}, ${`${PFX}p7`})` as Promise<
+              { slug: string; page_id: string; instance_id: string }[]
+            >,
+        )
+      ).map((r) => [r.slug, r]),
+    );
+    const target = ids.get(`${PFX}p3`)?.page_id as string;
+    // The chat links page 7 to page 3; page 3 is then deleted on main, so
+    // the merged state carries a link to a deleted page.
     await op(chat.branch, "content_instances.set_values", {
-      id: instance,
-      values: { cta: `caelo:page/${GONE}` },
+      id: ids.get(`${PFX}p7`)?.instance_id as string,
+      values: { cta: `/${PFX}p3` },
     });
+    await withSql((tx) => tx`UPDATE pages SET deleted_at = now() WHERE id = ${target}::uuid`);
     const instances = (
       await withSql(
         (tx) =>
@@ -277,7 +285,7 @@ describe("#1873 — the checks before a Stage's build", () => {
     expect(stage.startReads).toBeLessThan(2 * instances);
     // The check moved, it was not lost: the build's start reports the link.
     expect(stage.merged.linkWarnings).toEqual([]);
-    expect(stage.started.linkWarnings.join(" ")).toContain(GONE);
+    expect(stage.started.linkWarnings.join(" ")).toContain(target);
     // …and times it (start.references, inside `start`).
     expect(stage.started.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining(["start.seo", "start.references", "start.plugins", "start"]),
@@ -290,7 +298,7 @@ describe("#1873 — the checks before a Stage's build", () => {
       return { merged, reads: readSince(r0, await rowsRead(tx), "content_instances") };
     });
     expect(checking.reads).toBeGreaterThanOrEqual(instances);
-    expect(checking.merged.linkWarnings.join(" ")).toContain(GONE);
+    expect(checking.merged.linkWarnings.join(" ")).toContain(target);
   });
 
   it("merge a one-list change with the same reads at 40 and at 400 pages", async () => {
