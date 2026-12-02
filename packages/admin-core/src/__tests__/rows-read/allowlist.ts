@@ -37,14 +37,13 @@ export const EXACT_COUNTS: Readonly<Record<string, string>> = {
  * fixes it. Shrinks to empty; never grows without a tracked issue.
  */
 export const HISTORY_ALLOWLIST: Readonly<Record<string, string>> = {
-  // The unbounded list reads the pending state of every instance the chat
-  // changed (10,000 in the fixture) in one statement. Planned for that
-  // many ids, Postgres reads the snapshot table whole while the closed
-  // history is small (2,440 buffers) and probes it once per instance when
-  // it is large (42,814): the buffers follow the history up to that cap.
-  // Before #1843 added a measured call ahead of it, this call was measured
-  // under a cached generic plan (probes in both phases: 32,792 → 42,815)
-  // and passed; with custom plans forced it reads 2,491 → 40,754.
-  "content_instances.list":
-    "FIXME(#1269) unbounded: its overlay read is a table read while the history is small and one probe per instance after",
+  // Empty since #1843 wave 5. `content_instances.list` (unbounded, #1269)
+  // reads the pending state of every instance the chat changed in one
+  // statement; whether that statement runs under a cached generic plan
+  // (probes in both phases, 32,792 → 42,815 buffers: within the bar) or a
+  // custom one (the snapshot table read whole while the history is small,
+  // 2,440 → 42,814: past it) depends on how many measured calls run ahead
+  // of it in the test. Wave 4b's added call made it custom; wave 5 removed
+  // `quality_audits.staged_pages` and it is generic again. #1269 and #1852
+  // own the op and the measurement.
 };
