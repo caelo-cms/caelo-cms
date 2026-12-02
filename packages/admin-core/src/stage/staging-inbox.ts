@@ -14,6 +14,12 @@
  * Runs on the admin's adapter on cms_public_staging only; the live
  * database is never touched. Identifiers come from the loaded plugins'
  * verified definitions and are checked before they reach SQL.
+ *
+ * Manifest format 1 only (epic #1893): a format-2 plugin declares no
+ * `tableKinds`, so none of its tables is listed here. Its staging rows are
+ * collected into the admin as test data (`environment = 'staging'`) and
+ * deleted by retention after 7 days. This file goes when the last format-1
+ * plugin does.
  */
 
 import { loadedPlugins } from "@caelo-cms/plugin-host";

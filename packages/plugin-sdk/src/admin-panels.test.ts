@@ -183,6 +183,21 @@ describe("adminPanels in the manifest", () => {
     );
   });
 
+  it("takes a Live/Test filter whose argument no other filter uses (#1893)", () => {
+    const table = panel.sections[1];
+    if (table?.kind !== "table") throw new Error("fixture");
+    const withEnv = (arg: string) => ({
+      ...base,
+      adminPanels: [{ ...panel, sections: [{ ...table, environments: { arg } }] }],
+    });
+    expect(issues(withEnv("environment"))).toEqual([]);
+    const clashing = table.filters?.[0]?.arg;
+    if (!clashing) throw new Error("fixture: the table needs a filter");
+    expect(issues(withEnv(clashing)).join()).toContain(
+      "environments.arg is the Live/Test filter's argument",
+    );
+  });
+
   it("refuses markup-bearing ids that would reach URLs", () => {
     expect(issues({ ...base, adminPanels: [{ ...panel, slug: "<b>" }] }).length).toBeGreaterThan(0);
   });

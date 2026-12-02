@@ -25,7 +25,7 @@ const SLUG = "test-panels";
 const CSRF_SECRET = "panel-test-secret";
 
 /** The plugin's data, kept in memory: the panel is what is under test. */
-let rows: { id: string; title: string; status: string }[] = [];
+let rows: { id: string; title: string; status: string; environment: "live" | "staging" }[] = [];
 const calls: { op: string; args: unknown }[] = [];
 
 const plugin = definePlugin({
@@ -36,7 +36,10 @@ const plugin = definePlugin({
   operations: {
     list: async (_ctx, args) => {
       calls.push({ op: "list", args });
-      return { items: rows };
+      // Epic #1893 — the Live/Test filter's argument, as a format-2
+      // plugin passes it to ctx.adminQuery.list.
+      const environment = (args as { environment?: string }).environment;
+      return { items: rows.filter((r) => !environment || r.environment === environment) };
     },
     set_status: async (_ctx, args) => {
       calls.push({ op: "set_status", args });
@@ -62,6 +65,7 @@ const plugin = definePlugin({
           operation: "list",
           rowsKey: "items",
           rowKey: "id",
+          environments: { arg: "environment" },
           emptyMessage: "Nothing here.",
           columns: [
             { key: "title", label: "Title", format: "text" },
@@ -146,8 +150,8 @@ beforeEach(async () => {
   resetPluginHost();
   await wipePluginRows();
   rows = [
-    { id: "r1", title: "<b>first</b>", status: "new" },
-    { id: "r2", title: "second", status: "archived" },
+    { id: "r1", title: "<b>first</b>", status: "new", environment: "live" },
+    { id: "r2", title: "second", status: "archived", environment: "staging" },
   ];
   calls.length = 0;
   const { adapter, registry } = getQueryContext();
@@ -207,7 +211,10 @@ describe("the panel's permission", () => {
 describe("rendering and actions", () => {
   it("projects rows to the declared columns and offers actions by condition", async () => {
     const data = (await load(loadEvent(["settings.write"]))) as {
-      sections: { kind: string; rows: { key: unknown; cells: unknown[]; actions: unknown[] }[] }[];
+      sections: {
+        kind: string;
+        rows: { key: unknown; cells: unknown[]; actions: unknown[]; testData: boolean }[];
+      }[];
     };
     const table = data.sections[0];
     expect(table?.kind).toBe("table");
@@ -217,9 +224,34 @@ describe("rendering and actions", () => {
         key: "r1",
         cells: ["<b>first</b>", "new"],
         actions: [{ id: "archive", args: { id: "r1" } }],
+        testData: false,
       },
-      { key: "r2", cells: ["second", "archived"], actions: [] },
+      { key: "r2", cells: ["second", "archived"], actions: [], testData: true },
     ]);
+  });
+
+  it("marks staging rows as test data and filters live from test (#1893)", async () => {
+    const view = async (query: string) => {
+      const event = loadEvent(["settings.write"]);
+      (event as unknown as { url: URL }).url = new URL(`${URL_BASE}${query}`);
+      const data = (await load(event)) as {
+        sections: {
+          rows: { key: unknown; testData: boolean }[];
+          filters: { arg: string; selected: string | null; options: { label: string }[] }[];
+        }[];
+      };
+      return data.sections[0];
+    };
+    const all = await view("");
+    expect(all?.filters[0]).toMatchObject({ arg: "environment", selected: null });
+    expect(all?.filters[0]?.options.map((o) => o.label)).toEqual(["Live", "Test data"]);
+    expect(all?.rows.map((r) => [r.key, r.testData])).toEqual([
+      ["r1", false],
+      ["r2", true],
+    ]);
+    expect((await view("?rows.environment=staging"))?.rows.map((r) => r.key)).toEqual(["r2"]);
+    expect(calls.at(-1)?.args).toEqual({ environment: "staging" });
+    expect((await view("?rows.environment=live"))?.rows.map((r) => r.key)).toEqual(["r1"]);
   });
 
   it("runs a row action with its fixed arguments, which the post cannot replace", async () => {
