@@ -103,6 +103,7 @@ function rowToOut(r: SkillDb): z.infer<typeof skillRow> {
 
 export const listSkillsOp = defineOperation({
   name: "skills.list",
+  readOnly: true,
   readScope: "request",
   // CLAUDE.md §11: open read so the chat-runner matcher can fetch
   // every active skill per turn without a permission round-trip.

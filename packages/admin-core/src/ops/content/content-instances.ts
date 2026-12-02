@@ -134,6 +134,11 @@ const contentInstanceRowSchema = z.object({
   renderedPageCount: z.number().int().nonnegative().optional(),
   /** #627 — it renders in layout chrome or a shared list: site-wide reach. */
   rendersSiteWide: z.boolean().optional(),
+  /**
+   * #1853 — present with `usagePageCap`: true when it renders on (or is
+   * placed on) more pages than the cap, so the two counts are the cap.
+   */
+  renderedPagesCapped: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
@@ -534,10 +539,16 @@ async function normaliseInstanceListValues(
   return normaliseListFieldValues(tx, ctx, branchId, owner.fields, values, previousValues);
 }
 
+/**
+ * @param pageCap the list's `usagePageCap`: the reach was read up to it
+ *   (`placementsPerSource`), so the counts stop there and say so.
+ */
 function rowToContentInstance(
   r: ContentInstanceRowSql,
   reach: ContentInstanceReach | null,
+  pageCap?: number,
 ): z.infer<typeof contentInstanceRowSchema> {
+  const cap = pageCap ?? Number.POSITIVE_INFINITY;
   const moduleKindRaw =
     r.module_kind === "chrome" ||
     r.module_kind === "hero" ||
@@ -559,11 +570,19 @@ function rowToContentInstance(
     version: typeof r.version === "string" ? Number.parseInt(r.version, 10) : r.version,
     ...(reach
       ? {
-          placementCount: reach.placements.length,
+          placementCount: Math.min(reach.placements.length, cap),
           nestedParentCount: reach.parentInstances.length,
           parentCount: parentCountOf(reach),
-          renderedPageCount: reach.pages.length,
+          renderedPageCount: Math.min(reach.pages.length, cap),
           rendersSiteWide: reach.chromeLayouts.length > 0 || reach.viaLists.length > 0,
+          ...(pageCap === undefined
+            ? {}
+            : {
+                renderedPagesCapped:
+                  reach.morePages ||
+                  reach.pages.length > pageCap ||
+                  reach.placements.length > pageCap,
+              }),
         }
       : {}),
     createdAt: iso(r.created_at) ?? "",
@@ -590,6 +609,7 @@ export const CONTENT_INSTANCE_LIST_MAX_LIMIT = 1000;
 export const listContentInstancesOp = withHumanisedLinks(
   defineOperation({
     name: "content_instances.list",
+    readOnly: true,
     pluginAccess: "read",
     readScope: "request",
     // #453 — plugin actors read too. The vendor URL an embed points at
@@ -609,7 +629,7 @@ export const listContentInstancesOp = withHumanisedLinks(
          *  page renders instead of every instance of the site). */
         ids: z.array(z.string().uuid()).min(1).max(1000).optional(),
         slug: z.string().min(1).max(64).optional(),
-        search: z.string().min(1).max(128).optional(),
+        search: z.string().min(1).max(200).optional(),
         pageId: z.string().uuid().optional(),
         includeDeleted: z.boolean().default(false),
         /**
@@ -619,12 +639,27 @@ export const listContentInstancesOp = withHumanisedLinks(
          */
         usage: z.boolean().default(false),
         /**
-         * #1269 — at most this many instances, oldest first; `nextCursor`
+         * #1269 — at most this many instances, in `order`; `nextCursor`
          * of the answer continues after the last one.
          */
         limit: z.number().int().min(1).max(CONTENT_INSTANCE_LIST_MAX_LIMIT).optional(),
         /** #1269 — `nextCursor` of the previous page (requires `limit`). */
         cursor: z.string().min(1).max(200).optional(),
+        /**
+         * #1853 — `created` (the default): oldest first. `shared-first`
+         * (requires `limit`): the named instances (a slug, a display name or
+         * a purpose: minted to be shared) before the private ones a
+         * placement mints, oldest first in each. Both orders come off an
+         * index, so a page reads the rows it returns, however large the site.
+         */
+        order: z.enum(["created", "shared-first"]).default("created"),
+        /**
+         * #1853 — with `usage`: count each instance's rendered pages up to
+         * this many; past it the row says `renderedPagesCapped` and its
+         * `renderedPageCount` is that cap. Without it the count reads every
+         * page (the delete guard's and the blast radius's need).
+         */
+        usagePageCap: z.number().int().min(1).max(1000).optional(),
       })
       .strict(),
     output: z.object({
@@ -640,21 +675,33 @@ export const listContentInstancesOp = withHumanisedLinks(
           message: "cursor needs limit: send the same limit as the call that returned it.",
         });
       }
-      const after =
-        input.cursor === undefined
-          ? null
-          : decodeKeysetCursor("content_instances.list", input.cursor);
+      const sharedFirst = input.order === "shared-first";
+      if (sharedFirst && input.limit === undefined) {
+        return err({
+          kind: "HandlerError",
+          operation: "content_instances.list",
+          message: 'order "shared-first" pages: send limit (and the nextCursor of each answer).',
+        });
+      }
+      const cursorOp = sharedFirst
+        ? "content_instances.list/shared-first"
+        : "content_instances.list";
+      const after = input.cursor === undefined ? null : decodeKeysetCursor(cursorOp, input.cursor);
       if (input.cursor !== undefined && after === null) {
         return err({
           kind: "HandlerError",
           operation: "content_instances.list",
-          message:
-            "cursor is not a content_instances.list cursor: pass nextCursor exactly as a previous call returned it, or omit it to start at the first page.",
+          message: `cursor is not a content_instances.list cursor of order "${input.order}": pass nextCursor exactly as a previous call with the same order returned it, or omit it to start at the first page.`,
         });
       }
-      const afterFilter = after
-        ? sql`AND (ci.created_at, ci.id) > ((${after.createdAt}::timestamp AT TIME ZONE 'UTC'), ${after.id}::uuid)`
-        : sql``;
+      // The group key of `shared-first`, exactly the expression of the
+      // index that serves it (migration 1040): false = named, sorted first.
+      const privateKey = sql`(ci.slug IS NULL AND ci.display_name IS NULL AND ci.purpose IS NULL)`;
+      const afterFilter = !after
+        ? sql``
+        : sharedFirst
+          ? sql`AND (${privateKey}, ci.created_at, ci.id) > (${after.group === true}::boolean, (${after.createdAt}::timestamp AT TIME ZONE 'UTC'), ${after.id}::uuid)`
+          : sql`AND (ci.created_at, ci.id) > ((${after.createdAt}::timestamp AT TIME ZONE 'UTC'), ${after.id}::uuid)`;
       // v0.12.2 — `chat_branch_id` exists on BOTH content_instances and
       // modules; this query joins both so the helper's unqualified
       // `chat_branch_id` filter is ambiguous to the planner. Inline the
@@ -669,8 +716,13 @@ export const listContentInstancesOp = withHumanisedLinks(
         : sql``;
       const idsFilter = input.ids ? sql`AND ci.id = ANY(${uuidArray(input.ids)})` : sql``;
       const slugFilter = input.slug ? sql`AND ci.slug = ${input.slug}` : sql``;
+      // Only a named instance has text to match (a private one has no
+      // slug, display name or purpose), so a search walks the named
+      // group of the shared-first index, never the private rows.
       const searchFilter = input.search
-        ? sql`AND (ci.display_name ILIKE ${`%${input.search}%`} OR ci.slug ILIKE ${`%${input.search}%`})`
+        ? sql`AND NOT ${privateKey}
+              AND (ci.display_name ILIKE ${`%${input.search}%`} OR ci.slug ILIKE ${`%${input.search}%`}
+                   OR ci.purpose ILIKE ${`%${input.search}%`})`
         : sql``;
       // #1045 — "instances used on this page" as the caller's branch sees
       // the page (the live `page_modules` join listed main's placements).
@@ -706,7 +758,8 @@ export const listContentInstancesOp = withHumanisedLinks(
         ci.created_at,
         ci.updated_at,
         ci.deleted_at,
-        to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS created_key
+        to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS created_key,
+        ${privateKey} AS private_key
       FROM content_instances ci
       JOIN modules m ON m.id = ci.module_id
       WHERE 1=1
@@ -719,8 +772,14 @@ export const listContentInstancesOp = withHumanisedLinks(
         ${searchFilter}
         ${pageFilter}
         ${afterFilter}
-      ${input.limit === undefined ? sql`` : sql`ORDER BY ci.created_at ASC, ci.id ASC LIMIT ${input.limit + 1}`}
-    `)) as unknown as (ContentInstanceRowSql & { created_key: string })[];
+      ${
+        input.limit === undefined
+          ? sql``
+          : sharedFirst
+            ? sql`ORDER BY ${privateKey} ASC, ci.created_at ASC, ci.id ASC LIMIT ${input.limit + 1}`
+            : sql`ORDER BY ci.created_at ASC, ci.id ASC LIMIT ${input.limit + 1}`
+      }
+    `)) as unknown as (ContentInstanceRowSql & { created_key: string; private_key: boolean })[];
       // A read without a limit is put in order here, not by Postgres. A
       // page of the list comes off the (created_at, id) index in order;
       // every instance of the site does not: Postgres sorted the rows with
@@ -747,7 +806,12 @@ export const listContentInstancesOp = withHumanisedLinks(
       const lastRow = rows.at(-1);
       const nextCursor =
         more && lastRow
-          ? encodeKeysetCursor("content_instances.list", lastRow.created_key, lastRow.id)
+          ? encodeKeysetCursor(
+              cursorOp,
+              lastRow.created_key,
+              lastRow.id,
+              sharedFirst ? lastRow.private_key : undefined,
+            )
           : null;
 
       // #820 — same caller-branch overlay as content_instances.get: a
@@ -775,9 +839,16 @@ export const listContentInstancesOp = withHumanisedLinks(
       if (!input.usage) {
         return ok({ instances: visible.map((r) => rowToContentInstance(r, null)), nextCursor });
       }
-      const reach = await loadContentInstanceReach(tx, ctx.chatBranchId ?? null, ids);
+      const reach = await loadContentInstanceReach(
+        tx,
+        ctx.chatBranchId ?? null,
+        ids,
+        input.usagePageCap === undefined ? {} : { placementsPerSource: input.usagePageCap },
+      );
       return ok({
-        instances: visible.map((r) => rowToContentInstance(r, reachOf(reach, r.id))),
+        instances: visible.map((r) =>
+          rowToContentInstance(r, reachOf(reach, r.id), input.usagePageCap),
+        ),
         nextCursor,
       });
     },

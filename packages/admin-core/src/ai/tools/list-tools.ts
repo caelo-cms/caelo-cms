@@ -45,6 +45,7 @@ interface ListUsageView {
   samplePages: { path: string }[];
   pageTypes: string[];
   taggedPageCount: number;
+  taggedPageCountCapped?: boolean;
 }
 
 interface ListSummaryRow {
@@ -99,7 +100,7 @@ export const listListsTool = makeListReadTool<Record<string, unknown>, ListSumma
       key: "vocabularyOf",
       value: (l) =>
         l.usage.pageTypes.length > 0
-          ? `${l.usage.pageTypes.join(" ")} (${l.usage.taggedPageCount} pages)`
+          ? `${l.usage.pageTypes.join(" ")} (${l.usage.taggedPageCountCapped ? "≥" : ""}${l.usage.taggedPageCount} pages)`
           : "",
     },
     { key: "version", value: (l) => String(l.version) },

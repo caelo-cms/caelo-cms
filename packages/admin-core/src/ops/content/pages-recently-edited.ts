@@ -52,6 +52,7 @@ const NOT_A_PLUGIN_WRITE = sql.raw(`ss.${NOT_A_PLUGIN_WRITE_PREDICATE}`);
 
 export const listRecentlyEditedPagesOp = defineOperation({
   name: "pages.list_recently_edited",
+  readOnly: true,
   readScope: "request",
   // Why human-only (system for tests): a navigation aid of the editor's
   // page search. The AI reads what changed through the chat's own change

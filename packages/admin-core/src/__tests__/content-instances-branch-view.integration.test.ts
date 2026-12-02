@@ -488,41 +488,137 @@ describe("#1062 — list_module_peers reads only the touched modules' instances 
 
 // The retired `## Content Library` prompt block gave the AI each shared
 // row's purpose for the reuse-vs-mint decision (CLAUDE.md §1A); with the
-// prompt static, list_content_instances is where the AI reads it.
+// prompt static, list_content_instances is where the AI reads it. #1853 —
+// it pages off an index (named rows first) instead of ranking the whole
+// site in memory, which failed on a 3,620-page site.
 describe("list_content_instances carries the reuse decision support", () => {
-  it("shows purpose and module kind, most-placed row first", async () => {
+  type ToolInput = Parameters<typeof listContentInstancesTool.handler>[1];
+  type ToolCtx = Parameters<typeof listContentInstancesTool.handler>[2];
+  const callTool = (input: ToolInput) =>
+    listContentInstancesTool.handler(SYS, input, { registry, adapter } as unknown as ToolCtx);
+
+  it("lists named rows before the private ones a placement mints, with purpose and module kind, page by page", async () => {
+    const libModule = await createModule("lib", "<p>{{title}}</p>", [
+      { name: "title", kind: "text", label: "Title" },
+    ]);
+    // Oldest first: two private rows (each placement mints one), then two named rows.
+    const { pageId } = await op<{ pageId: string }>(SYS, "pages.create", {
+      slug: `cibv-lib-${TS}`,
+      shortTitle: "lib",
+      title: "lib",
+      templateId,
+    });
+    await op(SYS, "pages.set_modules", {
+      pageId,
+      blocks: [{ blockName: "content", moduleIds: [libModule, libModule] }],
+    });
     const lonely = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
-      moduleId: cardId,
+      moduleId: libModule,
       slug: `cibv-lib-lonely-${TS}`,
       displayName: "Lonely",
       purpose: "Unused draft row",
       values: { title: "Lonely" },
     });
     const shared = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
-      moduleId: cardId,
+      moduleId: libModule,
       slug: `cibv-lib-shared-${TS}`,
       displayName: "Shared hero",
       purpose: "Brand hero shown on every product page",
       values: { title: "Shared" },
     });
-    const pageId = await livePage("lib", ["L0"]);
     await op(SYS, "placement.set_content", {
       pageId,
       blockName: "content",
-      position: 0,
+      position: 1,
       contentInstanceId: shared.contentInstanceId,
       syncMode: "synced",
     });
-    const tool = await listContentInstancesTool.handler(SYS, { moduleId: cardId, full: true }, {
-      registry,
-      adapter,
-    } as unknown as Parameters<typeof listContentInstancesTool.handler>[2]);
-    expect(tool.content).toContain(
+
+    const all = await callTool({ moduleId: libModule, full: true });
+    expect(all.content).toContain(
       "{id,module,kind,slug,displayName,purpose,placements,parents,pages}",
     );
-    expect(tool.content).toContain("Brand hero shown on every product page");
-    expect(tool.content.indexOf(shared.contentInstanceId)).toBeLessThan(
-      tool.content.indexOf(lonely.contentInstanceId),
-    );
+    expect(all.content).toContain("Brand hero shown on every product page");
+    const ids = [...all.content.matchAll(/^ {2}([0-9a-f-]{36}),/gm)].map((m) => m[1]);
+    // The named rows, oldest first, then the private rows the placements minted.
+    expect(ids.length).toBeGreaterThanOrEqual(3);
+    expect(ids.slice(0, 2)).toEqual([lonely.contentInstanceId, shared.contentInstanceId]);
+    expect(all.content).not.toContain("next cursor");
+
+    // One row per page: each page continues where the last one stopped.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i <= ids.length; i += 1) {
+      const page = await callTool({ moduleId: libModule, limit: 1, ...(cursor ? { cursor } : {}) });
+      const row = /^ {2}([0-9a-f-]{36}),/m.exec(page.content)?.[1];
+      if (row) seen.push(row);
+      cursor = /next cursor: (\S+)/.exec(page.content)?.[1];
+      if (!cursor) break;
+    }
+    expect(seen).toEqual(ids as string[]);
+
+    // The filter searches the named rows' slug, display name and purpose.
+    const found = await callTool({ moduleId: libModule, filter: "product page" });
+    expect(found.content).toContain(shared.contentInstanceId);
+    expect(found.content).not.toContain(lonely.contentInstanceId);
+  });
+
+  it("refuses a cursor of the other order, and shared-first without a limit", async () => {
+    const created = await op<{ nextCursor: string | null }>(SYS, "content_instances.list", {
+      moduleId: cardId,
+      limit: 1,
+    });
+    expect(created.nextCursor).not.toBeNull();
+    const crossed = await run(SYS, "content_instances.list", {
+      moduleId: cardId,
+      limit: 1,
+      order: "shared-first",
+      cursor: created.nextCursor,
+    });
+    expect(crossed.ok).toBe(false);
+    if (!crossed.ok) expect(crossed.error.message).toContain('order "shared-first"');
+    const unbounded = await run(SYS, "content_instances.list", { order: "shared-first" });
+    expect(unbounded.ok).toBe(false);
+    if (!unbounded.ok) expect(unbounded.error.message).toContain("send limit");
+  });
+
+  it("counts pages up to the cap and says when there are more", async () => {
+    const shared = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
+      moduleId: cardId,
+      slug: `cibv-cap-${TS}`,
+      purpose: "Shown on three pages",
+      values: { title: "Capped" },
+    });
+    for (const n of [0, 1, 2]) {
+      const pageId = await livePage(`cap${n}`, ["C"]);
+      await op(SYS, "placement.set_content", {
+        pageId,
+        blockName: "content",
+        position: 0,
+        contentInstanceId: shared.contentInstanceId,
+        syncMode: "synced",
+      });
+    }
+    type Row = { renderedPageCount: number; placementCount: number; renderedPagesCapped?: boolean };
+    const capped = await op<{ instances: Row[] }>(SYS, "content_instances.list", {
+      ids: [shared.contentInstanceId],
+      usage: true,
+      usagePageCap: 2,
+    });
+    expect(capped.instances[0]).toMatchObject({
+      renderedPageCount: 2,
+      placementCount: 2,
+      renderedPagesCapped: true,
+    });
+    const exact = await op<{ instances: Row[] }>(SYS, "content_instances.list", {
+      ids: [shared.contentInstanceId],
+      usage: true,
+      usagePageCap: 3,
+    });
+    expect(exact.instances[0]).toMatchObject({
+      renderedPageCount: 3,
+      placementCount: 3,
+      renderedPagesCapped: false,
+    });
   });
 });

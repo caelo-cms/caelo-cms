@@ -35,8 +35,13 @@ export interface ListUsage {
   }[];
   /** Page types that use the list as a vocabulary. */
   readonly pageTypes: readonly string[];
-  /** Pages that carry at least one of its entries as a term. */
+  /**
+   * Pages that carry at least one of its entries as a term, counted up to
+   * `TAGGED_PAGE_COUNT_CAP` (local.ts, #1853).
+   */
   readonly taggedPageCount: number;
+  /** More pages than the cap carry its terms: `taggedPageCount` is the cap. */
+  readonly taggedPageCountCapped: boolean;
 }
 
 /** True when anything still renders or references the list. */
@@ -152,7 +157,8 @@ export async function loadListUsage(
       pageTypes: pageTypes
         .filter((pt) => pt.state.definition.vocabularies.some((v) => v.list === listId))
         .map((pt) => pt.state.slug),
-      taggedPageCount: tagged.get(listId.toLowerCase()) ?? 0,
+      taggedPageCount: tagged.get(listId.toLowerCase())?.count ?? 0,
+      taggedPageCountCapped: tagged.get(listId.toLowerCase())?.capped ?? false,
     });
   }
   return out;

@@ -241,10 +241,12 @@ async function chainHasPendingMove(
           kind: "page",
           table: "page_snapshots",
           branchId,
-          columns: sql`d.slug AS head_slug, d.parent_page_id AS head_parent`,
+          columns: sql`d.slug AS head_slug, d.parent_page_id AS head_parent, d.entity_id AS page_uuid`,
           where: sql`d.entity_id IN (SELECT id FROM chain)`,
         })}) h
-        JOIN pages p ON p.id = h.entity_id::uuid
+        -- #1853 — on the uuid: a cast of the text id is not leakproof, so
+        -- under row-level security it could not be an index condition.
+        JOIN pages p ON p.id = h.page_uuid
        WHERE h.head_slug IS DISTINCT FROM p.slug
           OR h.head_parent IS DISTINCT FROM p.parent_page_id
     ) AS moved

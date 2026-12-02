@@ -15,7 +15,8 @@
  * statements with the most buffers and the tables read sequentially.
  *
  *   bun scripts/scale-gate/profile-flows.ts --fixture fixture.json \
- *     --base-url http://localhost:4391 --out flows.json [--baseline before.json]
+ *     --base-url http://localhost:4391 --out flows.json [--baseline before.json] \
+ *     [--undeclared-reads <the admin's CAELO_UNDECLARED_READS_FILE>]
  *
  * Needs `PG_SUPERUSER_URL` (resets and reads the statistics) and
  * `CAELO_INTERNAL_SECRET` (the tick), and `pg_stat_statements` preloaded.
@@ -90,6 +91,12 @@ export interface FlowCost {
   /** The statements sent most often (the thirty with the most calls). */
   readonly topByCalls: readonly { readonly calls: number; readonly query: string }[];
   /**
+   * #1853 — operations of the flow whose transaction wrote nothing and that
+   * are not declared `readOnly`, from the admin's `CAELO_UNDECLARED_READS_FILE`
+   * (`--undeclared-reads`); absent without it.
+   */
+  readonly undeclaredReads?: readonly string[];
+  /**
    * Statements whose planned cost is above `jit_above_cost` (100,000 by
    * default): with `jit = on` Postgres compiles each execution of them.
    * From `EXPLAIN (GENERIC_PLAN)` of the flow's statements, as a superuser
@@ -151,6 +158,9 @@ async function main(): Promise<void> {
   const out = arg("--out", "");
   const baselinePath = arg("--baseline", "");
   const quietMs = Number(arg("--quiet-ms", "3000"));
+  // #1853 — the file the admin appends undeclared reads to
+  // (CAELO_UNDECLARED_READS_FILE): emptied before each flow, read after it.
+  const undeclaredFile = arg("--undeclared-reads", "");
   if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
     throw new Error(
       "profile-flows.ts resets the server's statistics as a superuser, writes through MCP and runs real Stages: point it at the seeded throwaway install and set CAELO_SCALE_GATE_THROWAWAY_DB=1",
@@ -270,6 +280,7 @@ async function main(): Promise<void> {
     // from the admin's own last statement.
     seenCalls = 0;
     await pg`SELECT pg_stat_reset()`;
+    if (undeclaredFile) await Bun.write(undeclaredFile, "");
     // A marker in the server log: with auto_explain on, plan-scans.ts
     // reads which flow each logged plan belongs to from it.
     await pg.unsafe(`SELECT '${FLOW_MARKER}${name.replace(/'/g, "")}' AS flow`);
@@ -362,6 +373,13 @@ async function main(): Promise<void> {
       }
     }
     overJit.sort((a, b) => b.cost - a.cost);
+    const undeclaredReads = undeclaredFile
+      ? [
+          ...new Set(
+            (await Bun.file(undeclaredFile).text()).split("\n").filter((l) => l.length > 0),
+          ),
+        ].sort()
+      : undefined;
     const t = total[0] ?? {};
     const k = kinds[0] ?? {};
     flows[name] = {
@@ -376,6 +394,7 @@ async function main(): Promise<void> {
         nested: Number(k.nested ?? 0),
       },
       topByCalls: byCalls.map((c) => ({ calls: Number(c.calls), query: c.query })),
+      ...(undeclaredReads ? { undeclaredReads } : {}),
       jit: {
         statements: overJit.length,
         calls: overJit.reduce((sum, o) => sum + o.calls, 0),
@@ -408,7 +427,8 @@ async function main(): Promise<void> {
     console.log(
       `[flow] ${name}: ${f?.statements} statements, ${f?.rows} rows, ${f?.buffers} buffers, ` +
         `${f?.tempBytes} temp bytes, ${f?.execMs} ms in the database, ${wallMs} ms wall, ` +
-        `${f?.jit.statements} statements planned above the JIT threshold (${f?.jit.calls} calls)${note ? ` — ${note}` : ""}`,
+        `${f?.jit.statements} statements planned above the JIT threshold (${f?.jit.calls} calls)` +
+        `${f?.undeclaredReads?.length ? `, undeclared reads: ${f.undeclaredReads.join(", ")}` : ""}${note ? ` — ${note}` : ""}`,
     );
   };
 
@@ -466,12 +486,10 @@ async function main(): Promise<void> {
     await context.text();
     await tool("list_pages", { limit: 50 });
     await tool("inspect_page_render", { pageId: page(4).id });
-    // Not in the flow: `list_content_instances`. The tool reads every
-    // instance of the site with its usage and ranks them in memory
-    // (#1269), and on the 3,620-page fixture (168,000 instances) that
-    // outlasts the transaction's idle timeout on a CI runner (81 s): the
-    // call fails. The rows-read gate holds its growth with a ceiling until
-    // the list is bounded; here it would be a flow that cannot pass.
+    // One page of the content library, as an agent asks before it mints a
+    // shared instance. It read every instance of the site before and failed
+    // on the 3,620-page fixture (#1853); a page reads what it returns.
+    await tool("list_content_instances", {});
     await tool("list_lists", {});
     return undefined;
   });

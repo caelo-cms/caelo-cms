@@ -563,6 +563,7 @@ export const collectionRunStateOp = defineOperation({
 
 export const collectionUnstartedRunsOp = defineOperation({
   name: "collections.unstarted_runs",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the scheduler's backstop starts an index whose start was lost.
   actorScope: ["system"],

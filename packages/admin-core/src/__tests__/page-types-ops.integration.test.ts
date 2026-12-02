@@ -16,6 +16,7 @@ import { SQL } from "bun";
 import { createTemplateTool } from "../ai/tools/create-template.js";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { loadListRenderData } from "../lists/load.js";
+import { countPagesTaggedWithLists } from "../lists/local.js";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -551,6 +552,48 @@ describe("#1269 — a vocabulary's tagged-page count reads the tagged and the pe
     expect(await tagged(a.ctx, news.vocabId)).toBe(3);
     expect(await tagged(a.ctx, other.vocabId)).toBe(1);
     expect(await tagged(SYS, news.vocabId)).toBe(2);
+  });
+});
+
+describe("#1853 — the tagged-page count stops one past its cap", () => {
+  it("counts a page with two terms once, and says when more pages than the cap carry them", async () => {
+    const news = await seedNews("cap");
+    const ids: string[] = [];
+    for (const [slug, term] of [
+      ["cap1", news.catA],
+      ["cap2", news.catA],
+      ["cap3", news.catB],
+    ] as const) {
+      const created = await op<{ pageId: string }>(SYS, "pages.create", {
+        slug: `${PFX}${slug}`,
+        title: slug,
+        pageType: news.typeSlug,
+        terms: [term],
+      });
+      ids.push(created.pageId);
+    }
+    // A second term of the same vocabulary on the first page (a type that
+    // takes several): the page still counts once.
+    const catB = /^caelo:term\/([^/]+)\/([^/]+)$/.exec(news.catB);
+    await asSystem(
+      (tx) => tx`INSERT INTO page_terms (page_id, list_id, item_id)
+                 VALUES (${ids[0]}::uuid, ${catB?.[1]}::uuid, ${catB?.[2]}::uuid)`,
+    );
+    const count = (cap: number) =>
+      adapter.admin.transaction(async (tx) => {
+        await tx.execute(
+          (await import("drizzle-orm")).sql`SELECT set_config('caelo.actor_kind', 'system', true)`,
+        );
+        return (await countPagesTaggedWithLists(tx, null, [news.vocabId], cap)).get(
+          news.vocabId.toLowerCase(),
+        );
+      });
+    expect(await count(2)).toEqual({ count: 2, capped: true });
+    expect(await count(3)).toEqual({ count: 3, capped: false });
+    const listed = await op<{
+      list: { usage: { taggedPageCount: number; taggedPageCountCapped: boolean } };
+    }>(SYS, "lists.get", { id: news.vocabId });
+    expect(listed.list.usage).toMatchObject({ taggedPageCount: 3, taggedPageCountCapped: false });
   });
 });
 

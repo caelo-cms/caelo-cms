@@ -20,7 +20,11 @@
  * 4. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) is clearly
  *    flat now or adds more per page than recorded, or a flow is well
  *    below its budget: the list and the budgets only shrink, so a win is
- *    recorded and cannot be lost again unnoticed.
+ *    recorded and cannot be lost again unnoticed;
+ * 5. a flat flow ran an operation whose transaction wrote nothing and
+ *    that is not declared `readOnly` (query-api operation.ts), unless it is
+ *    one that writes on other calls ({@link WRITES_ON_OTHER_CALLS}): a
+ *    declared read opens read-only and skips the projection-dirty check.
  *
  * There is no allowance beyond each flow's own noise: what lands in a
  * flow by chance (the plugin host's heartbeat, a cron worker's minute) is
@@ -47,8 +51,27 @@ export interface MeasuredFlow {
   readonly buffers: number;
   /** Tables the flow read whole (profile-flows.ts, `wholeReads`). */
   readonly wholeReads?: readonly string[];
+  /**
+   * Operations of the flow whose transaction wrote nothing and that are not
+   * declared `readOnly` (profile-flows.ts, `undeclaredReads`); absent when
+   * the profile did not record them.
+   */
+  readonly undeclaredReads?: readonly string[];
   readonly note?: string;
 }
+
+/**
+ * Operations that write on other calls and wrote nothing in a flow, with
+ * why they stay read-write. Rule 5 lets them pass; every other operation
+ * a flat flow runs without writing must be declared `readOnly`.
+ */
+export const WRITES_ON_OTHER_CALLS: Readonly<Record<string, string>> = {
+  "auth.resolve_session":
+    "renews the session's last-seen time and expiry once it is old enough",
+  "chat.observe_draft_reads": "records which draft states the chat read, when they are new",
+  "mcp.begin_tool_call": "opens the MCP tool call's record",
+  "mcp.finish_tool_call": "closes the MCP tool call's record",
+};
 
 /** One flow's budget. */
 export interface FlowBudget {
@@ -239,6 +262,24 @@ export function checkFlowBudgets(
       failures.push(
         `${name}: grows with the site: statements ${s.statements} → ${l.statements}, buffers ${s.buffers} → ${l.buffers} from ${pagesSmall} to ${pagesLarge} pages`,
       );
+    }
+    // 5. Reads declared as such, at both sizes.
+    for (const [size, flow] of [
+      [pagesSmall, s],
+      [pagesLarge, l],
+    ] as const) {
+      if (flow.undeclaredReads === undefined) {
+        failures.push(
+          `${name}: the profile at ${size} pages does not say which operations wrote nothing: start the admin with CAELO_UNDECLARED_READS_FILE and pass the same file to profile-flows.ts as --undeclared-reads`,
+        );
+        continue;
+      }
+      const undeclared = flow.undeclaredReads.filter((op) => !(op in WRITES_ON_OTHER_CALLS));
+      if (undeclared.length > 0) {
+        failures.push(
+          `${name}: ${undeclared.join(", ")} wrote nothing at ${size} pages and ${undeclared.length === 1 ? "is" : "are"} not declared readOnly: declare it (query-api operation.ts \`readOnly: true\`) after checking that no call of it writes, or name it in WRITES_ON_OTHER_CALLS with why it writes`,
+        );
+      }
     }
   }
   return { report, failures };

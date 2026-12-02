@@ -43,17 +43,27 @@ const budgets: FlowBudgets = {
   },
 };
 const small: Record<string, MeasuredFlow> = {
-  "editor load": { statements: 300, buffers: 2000, wholeReads: [] },
+  "editor load": { statements: 300, buffers: 2000, wholeReads: [], undeclaredReads: [] },
   stage: { statements: 2000, buffers: 30_000 },
-  "agent reads": { statements: 700, buffers: 4000 },
+  "agent reads": { statements: 700, buffers: 4000, undeclaredReads: [] },
 };
 const large: Record<string, MeasuredFlow> = {
-  "editor load": { statements: 300, buffers: 2200, wholeReads: ["page_types"] },
+  "editor load": {
+    statements: 300,
+    buffers: 2200,
+    wholeReads: ["page_types"],
+    undeclaredReads: [],
+  },
   stage: { statements: 3800, buffers: 120_000 },
-  "agent reads": { statements: 720, buffers: 36_000 },
+  "agent reads": { statements: 720, buffers: 36_000, undeclaredReads: [] },
 };
+/** Every profile here recorded its undeclared reads (none), unless a case says otherwise. */
+const withReads = (flows: Record<string, MeasuredFlow>): Record<string, MeasuredFlow> =>
+  Object.fromEntries(
+    Object.entries(flows).map(([name, f]) => [name, { undeclaredReads: [], ...f }]),
+  );
 const check = (s: Record<string, MeasuredFlow> = {}, l: Record<string, MeasuredFlow> = {}) =>
-  checkFlowBudgets(budgets, { ...small, ...s }, { ...large, ...l }).failures;
+  checkFlowBudgets(budgets, withReads({ ...small, ...s }), withReads({ ...large, ...l })).failures;
 
 describe("flow budget (#1853)", () => {
   it("passes when every flow is within its budget and its growth bar", () => {
@@ -162,7 +172,10 @@ describe("flow budget (#1853)", () => {
       { statements: 710, buffers: 4900 },
     ]) {
       expect(
-        checkFlowBudgets(withoutEntry, small, { ...large, "agent reads": l }).failures,
+        checkFlowBudgets(withoutEntry, small, {
+          ...large,
+          "agent reads": { ...l, undeclaredReads: [] },
+        }).failures,
       ).toEqual([]);
     }
   });
@@ -172,6 +185,44 @@ describe("flow budget (#1853)", () => {
     expect(check({ "editor load": lower }, { "editor load": lower })[0]).toContain(
       "editor load: 280 statements at 100 pages is well below the budget of 300",
     );
+  });
+
+  it("fails a flat flow that ran an operation which wrote nothing and is not declared readOnly", () => {
+    // An operation that writes on other calls passes; the flow keeps its numbers.
+    expect(
+      check({
+        "editor load": { ...small["editor load"], undeclaredReads: ["auth.resolve_session"] },
+      } as Record<string, MeasuredFlow>),
+    ).toEqual([]);
+    expect(
+      check(
+        {},
+        {
+          "agent reads": {
+            statements: 720,
+            buffers: 36_000,
+            undeclaredReads: ["pages.list", "auth.resolve_session"],
+          },
+        },
+      ),
+    ).toEqual([
+      "agent reads: pages.list wrote nothing at 1000 pages and is not declared readOnly: declare it (query-api operation.ts `readOnly: true`) after checking that no call of it writes, or name it in WRITES_ON_OTHER_CALLS with why it writes",
+    ]);
+    // A page-rebuilding flow writes by nature and is not held to it.
+    expect(
+      check({ stage: { statements: 2000, buffers: 30_000, undeclaredReads: ["pages.list"] } }),
+    ).toEqual([]);
+  });
+
+  it("fails a flat flow whose profile did not record the undeclared reads", () => {
+    const failures = checkFlowBudgets(
+      budgets,
+      { ...small, "editor load": { statements: 300, buffers: 2000, wholeReads: [] } },
+      large,
+    ).failures;
+    expect(failures).toEqual([
+      "editor load: the profile at 100 pages does not say which operations wrote nothing: start the admin with CAELO_UNDECLARED_READS_FILE and pass the same file to profile-flows.ts as --undeclared-reads",
+    ]);
   });
 
   it("fails a flow that was not measured, has no budget, or failed", () => {
@@ -214,7 +265,12 @@ describe("flow budget (#1853)", () => {
     const again = {
       small: {
         ...small,
-        "editor load": { statements: 300, buffers: 2300, wholeReads: ["modules"] },
+        "editor load": {
+          statements: 300,
+          buffers: 2300,
+          wholeReads: ["modules"],
+          undeclaredReads: [],
+        },
         stage: { statements: 2050, buffers: 30_300 },
       },
       large: {

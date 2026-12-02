@@ -956,6 +956,7 @@ const robotsRulesOutput = z.array(robotsRuleGroupSchema);
 
 export const siteDefaultsGetSeoOp = defineOperation({
   name: "site_defaults.get_seo",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // #398 — plugin actors read the base URL to build absolute hreflang

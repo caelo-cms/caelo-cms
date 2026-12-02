@@ -71,7 +71,10 @@ const usageSchema = z.object({
   placementCount: z.number().int().nonnegative(),
   samplePages: z.array(z.object({ pageId: z.string(), path: z.string(), title: z.string() })),
   pageTypes: z.array(z.string()),
+  /** Pages carrying its terms, counted up to a cap (#1853). */
   taggedPageCount: z.number().int().nonnegative(),
+  /** More pages than the cap carry its terms. */
+  taggedPageCountCapped: z.boolean(),
 });
 
 const listSummarySchema = z.object({
@@ -103,6 +106,7 @@ function textOf(items: readonly ListItem[]): string {
 export const listListsOp = withHumanisedLinks(
   defineOperation({
     name: "lists.list",
+    readOnly: true,
     pluginAccess: "read",
     readScope: "request",
     // Why plugin: the `lists` read grant (docs/lists.md §9) — a plugin
@@ -171,6 +175,7 @@ export const listListsOp = withHumanisedLinks(
               samplePages: [...(u?.samplePages ?? [])],
               pageTypes: [...(u?.pageTypes ?? [])],
               taggedPageCount: u?.taggedPageCount ?? 0,
+              taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
             },
             ...(input.includeItems ? { items: [...l.state.items] } : {}),
           };
@@ -234,6 +239,7 @@ export const getListOp = withHumanisedLinks(
             samplePages: [...(u?.samplePages ?? [])],
             pageTypes: [...(u?.pageTypes ?? [])],
             taggedPageCount: u?.taggedPageCount ?? 0,
+            taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
           },
           items: structuredClone(l.state.items) as z.infer<typeof listItemInputSchema>[],
         },
@@ -756,7 +762,9 @@ export const deleteListsManyOp = defineOperation({
           usage.pageTypes.length > 0
             ? `page types using it as a vocabulary: ${usage.pageTypes.join(", ")}`
             : "",
-          usage.taggedPageCount > 0 ? `${usage.taggedPageCount} page(s) carry its terms` : "",
+          usage.taggedPageCount > 0
+            ? `${usage.taggedPageCountCapped ? "at least " : ""}${usage.taggedPageCount} page(s) carry its terms`
+            : "",
         ].filter(Boolean);
         await recordAudit(tx, {
           actorId: ctx.actorId,

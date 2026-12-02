@@ -65,6 +65,7 @@ function redactTransportSecrets(config: Record<string, unknown>): Record<string,
 
 export const getEmailConfigOp = defineOperation({
   name: "email_config.get",
+  readOnly: true,
   readScope: "request",
   // Open to the AI so it can see whether email is set up; transport
   // secrets are redacted for every actor that is not a human or the

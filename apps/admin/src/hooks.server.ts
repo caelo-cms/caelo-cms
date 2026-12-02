@@ -72,6 +72,7 @@ import { legacySecurityRedirect } from "#lib/legacy-security-redirect.js";
 import { bootstrapE2eOperatorAccess } from "#lib/server/google-iap.js";
 import { SESSION_COOKIE } from "#lib/server/guards.js";
 import { getQueryContext, mediaStorageSetup } from "#lib/server/query.js";
+import { recordUndeclaredReads } from "#lib/server/undeclared-reads.js";
 import { releaseWhenSent } from "#lib/server/request-lifetime.js";
 import { runAdminSchedulerTick, setSchedulerProjectionPublisher } from "#lib/server/scheduler.js";
 
@@ -155,6 +156,9 @@ async function bootPluginHost(): Promise<void> {
   // report with the database's session list (before the plugin host, whose
   // boot is itself a heavy database user).
   installIncidentCapture({ adapter, registry });
+  // #1853 — the flow budget's profile only (an install never sets it).
+  const undeclaredReads = process.env.CAELO_UNDECLARED_READS_FILE;
+  if (undeclaredReads) recordUndeclaredReads(adapter, undeclaredReads);
   // P11.5 audit fix #3 — wire aiProvider so plugins that declare
   // `ai_provider` get a working handle. Plugin's
   // requestedCapabilities still gates which handles are actually attached

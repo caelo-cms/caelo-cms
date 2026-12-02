@@ -111,6 +111,7 @@ async function withBranchedModules<
 
 export const listSharedContentOp = defineOperation({
   name: "pages.list_shared_content",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Why system-only: the planning read behind plugin chrome variants

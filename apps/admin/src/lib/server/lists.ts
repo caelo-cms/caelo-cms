@@ -29,6 +29,8 @@ export interface ListUsage {
   samplePages: { pageId: string; path: string; title: string }[];
   pageTypes: string[];
   taggedPageCount: number;
+  /** #1853 — more pages than the counted cap carry its terms. */
+  taggedPageCountCapped: boolean;
 }
 
 /** One shared list as `lists.list` returns it. */
