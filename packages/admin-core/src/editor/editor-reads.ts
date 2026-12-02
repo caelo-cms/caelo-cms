@@ -253,6 +253,12 @@ export const readEditorOpenOp = defineOperation({
       queryPage: z.string().max(200).nullable(),
       /** `?chat=` of the URL. */
       queryChat: z.string().max(200).nullable(),
+      /**
+       * A chat the loader knows is this operator's open chat (one it just
+       * created, or the one the per-page gate refused a second for, #1201):
+       * opened when no chat of the lists is, even when the lists miss it.
+       */
+      resumeChat: z.string().uuid().nullable().default(null),
       /** Which plugin each loaded plugin skill belongs to (the running host's). */
       pluginSkills: z
         .array(z.object({ slug: z.string().min(1).max(120), plugin: z.string().min(1).max(120) }))
@@ -283,12 +289,22 @@ export const readEditorOpenOp = defineOperation({
       const sessions = await listed({ pageId: main.page?.id ?? null, agentChats: "exclude" });
       const globalSessions = await listed({ pageId: null, agentChats: "exclude" });
       const agentSessions = await listed({ agentChats: "only" });
-      const activeChat = pickActiveChat(
+      let activeChat = pickActiveChat(
         sessions.ok ? sessions.value : [],
         globalSessions.ok ? globalSessions.value : [],
         agentSessions.ok ? agentSessions.value : [],
-        input.queryChat,
+        input.queryChat ?? input.resumeChat,
       );
+      if (activeChat === null && input.resumeChat !== null) {
+        // #1201 — the session lists hold 100 rows: newer published chats on
+        // the page can push the open one out of them.
+        const resumed = await callWithin(tx, resolveChatSessionOp, ctx, {
+          chatSessionId: input.resumeChat,
+        });
+        if (resumed.ok && resumed.value.session.archivedAt === null) {
+          activeChat = resumed.value.session;
+        }
+      }
       const base = { main, layoutPreference, sessions, globalSessions, agentSessions, activeChat };
       if (activeChat === null) return { ...base, opened: null };
 

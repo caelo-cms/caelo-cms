@@ -24,7 +24,11 @@ import type { ExecutionContext, Result } from "@caelo-cms/shared";
 import { err } from "@caelo-cms/shared";
 import { branchNotFound, firstInvisibleBranch, namedBranches } from "./branch-access.js";
 import type { QueryError } from "./errors.js";
-import { type AnyOperationDefinition, isReadOperation, type TransactionRunner } from "./operation.js";
+import {
+  type AnyOperationDefinition,
+  isReadOperation,
+  type TransactionRunner,
+} from "./operation.js";
 
 /**
  * Run `op` for `ctx` with `input` inside `tx`, the transaction of a

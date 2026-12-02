@@ -72,9 +72,9 @@ import { legacySecurityRedirect } from "#lib/legacy-security-redirect.js";
 import { bootstrapE2eOperatorAccess } from "#lib/server/google-iap.js";
 import { SESSION_COOKIE } from "#lib/server/guards.js";
 import { getQueryContext, mediaStorageSetup } from "#lib/server/query.js";
-import { recordUndeclaredReads } from "#lib/server/undeclared-reads.js";
 import { releaseWhenSent } from "#lib/server/request-lifetime.js";
 import { runAdminSchedulerTick, setSchedulerProjectionPublisher } from "#lib/server/scheduler.js";
+import { recordUndeclaredReads } from "#lib/server/undeclared-reads.js";
 
 // Dev-mode KEK auto-gen. secret-box reads CAELO_SECRET_KEK lazily
 // (only at first encrypt/decrypt), so populating it before any DB

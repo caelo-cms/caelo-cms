@@ -133,11 +133,13 @@ async function readOpen(
   ctx: ExecutionContext,
   queryPage: string | null,
   queryChat: string | null,
+  resumeChat: string | null = null,
 ): Promise<EditorOpenRead> {
   const { adapter, registry } = getQueryContext();
   const r = await execute(registry, adapter, ctx, "editor.read_open", {
     queryPage,
     queryChat,
+    resumeChat,
     pluginSkills: loadedPluginSkills(),
     now: new Date().toISOString(),
   });
@@ -232,7 +234,9 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
       }
     }
     if (resume !== null) {
-      read = await timing.time("open-created", () => readOpen(locals.ctx, queryPage, resume));
+      read = await timing.time("open-created", () =>
+        readOpen(locals.ctx, queryPage, queryChat, resume),
+      );
       if (!read.activeChat) {
         // v0.2.56 — the chat exists but the read-back did not find it:
         // almost always a schema-shape mismatch of the session rows.

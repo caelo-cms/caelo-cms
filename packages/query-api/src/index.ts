@@ -39,7 +39,6 @@ export {
 export { recordAudit, recordAuditFromCtx, SYSTEM_ACTOR_ID } from "./audit.js";
 /** #1392 — one branch-visibility memory per HTTP request (the admin opens it). */
 export { withBranchVisibilityScope } from "./branch-access.js";
-export { callWithin } from "./composed-read.js";
 export {
   beginConsumerRebuild,
   type ChangeBatch,
@@ -73,6 +72,7 @@ export {
   uuidArray,
 } from "./change-journal.js";
 export { assertChatOpenForWrite } from "./chat-write-guard.js";
+export { callWithin } from "./composed-read.js";
 export {
   classifyDatabaseTrouble,
   type DatabaseTrouble,
