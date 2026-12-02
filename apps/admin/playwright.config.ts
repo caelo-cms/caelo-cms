@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
 
 /**
@@ -192,6 +194,11 @@ export default defineConfig({
       // (lib/server/google-iap.ts). Test-only, ignored when
       // NODE_ENV=production.
       CAELO_E2E_GOOGLE_IAP: "1",
+      // Epic #1893 part C — Settings → Email stores the gateways' mail keys
+      // in these files, as on a self-hosted install
+      // (settings-email-gateway-mail.browser.ts reads them back).
+      CAELO_GATEWAY_MAIL_KEY_FILE: join(tmpdir(), "caelo-e2e-gateway-mail-live.json"),
+      CAELO_GATEWAY_MAIL_STAGING_KEY_FILE: join(tmpdir(), "caelo-e2e-gateway-mail-staging.json"),
     },
   },
 });

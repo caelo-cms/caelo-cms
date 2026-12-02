@@ -184,7 +184,8 @@ export async function planDeclaredMail(
   let addresses: string[] = [];
   if (kind === "team") {
     const seen = new Set<string>();
-    for (const a of await ctx.teamAddresses(mail, input.row)) {
+    // A table lookup matches the inserted row, or an operation's input.
+    for (const a of await ctx.teamAddresses(mail, input.row ?? input.args)) {
       const d = deliverableAddress(a);
       if (d && !seen.has(d)) seen.add(d);
     }

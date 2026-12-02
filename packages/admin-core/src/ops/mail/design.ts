@@ -52,6 +52,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../../audit.js";
 import { checkAndAcquireEntityLock, entityWriteBlockedError, lockPluginRow } from "../../locks.js";
+import { withSystemRls } from "../_helpers.js";
 import { emitThemeWrite, fetchThemeOrNull } from "../themes.js";
 import { finishDeclaredMailOp, reserveDeclaredMailOp } from "./deliveries.js";
 
@@ -585,7 +586,10 @@ export const sendTestMailOp = defineOperation({
     const prepared = await tx.transaction(async (t) => {
       const found = await resolveMail(t, op, input);
       if (!found.ok) return { error: found.error };
-      const to = await actingHumanEmail(t, ctx);
+      // The acting person's row, the transport settings and the ledger are
+      // system-only under RLS; the op's actorScope and the fixed recipient
+      // (the person acting, never an argument) are the authorization.
+      const to = await withSystemRls(t, ctx, () => actingHumanEmail(t, ctx));
       if (!to) {
         return {
           error: fail(
@@ -606,17 +610,19 @@ export const sendTestMailOp = defineOperation({
       if (!rendered.ok) {
         return { error: fail(op, `the mail cannot render: ${rendered.problems.join("; ")}`) };
       }
-      const transport = await adminMailTransport(t);
+      const transport = await withSystemRls(t, ctx, () => adminMailTransport(t));
       if (!transport.ok) return { error: fail(op, transport.problem) };
-      const reserved = await reserveDeclaredMailOp.handler(
-        ctx,
-        {
-          pluginId: found.plugin.pluginId,
-          mail: input.mail,
-          kind: "test",
-          recipientHash: mailRecipientHash(to),
-        },
-        t,
+      const reserved = await withSystemRls(t, ctx, () =>
+        reserveDeclaredMailOp.handler(
+          ctx,
+          {
+            pluginId: found.plugin.pluginId,
+            mail: input.mail,
+            kind: "test",
+            recipientHash: mailRecipientHash(to),
+          },
+          t,
+        ),
       );
       if (!reserved.ok) return { error: reserved };
       if ("refused" in reserved.value) {
@@ -650,15 +656,17 @@ export const sendTestMailOp = defineOperation({
       error = (e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").slice(0, 500);
     }
     await tx.transaction(async (t) => {
-      await finishDeclaredMailOp.handler(
-        ctx,
-        {
-          deliveryId: prepared.deliveryId,
-          outcome: error === null ? "sent" : "failed",
-          messageId: messageId?.slice(0, 200) ?? null,
-          error,
-        },
-        t,
+      await withSystemRls(t, ctx, () =>
+        finishDeclaredMailOp.handler(
+          ctx,
+          {
+            deliveryId: prepared.deliveryId,
+            outcome: error === null ? "sent" : "failed",
+            messageId: messageId?.slice(0, 200) ?? null,
+            error,
+          },
+          t,
+        ),
       );
       await recordAudit(t, {
         actorId: ctx.actorId,

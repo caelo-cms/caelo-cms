@@ -114,6 +114,24 @@ describe("planDeclaredMail", () => {
     expect(plan.replyTo).toBe("eve@example.com");
   });
 
+  it("looks a team up by an operation's input when there is no row", async () => {
+    const team = mails.team;
+    if (!team) throw new Error("fixture");
+    const seen: unknown[] = [];
+    await planDeclaredMail(
+      { name: "team", decl: team },
+      { row: null, args: { form_id: "f2" }, to: null, token: null },
+      {
+        ...ctx,
+        teamAddresses: async (_m, r) => {
+          seen.push(r);
+          return [];
+        },
+      },
+    );
+    expect(seen).toEqual([{ form_id: "f2" }]);
+  });
+
   it("sends a field mail to the visitor's one address and a request mail to its input", async () => {
     const receipt = mails.receipt;
     const welcome = mails.welcome;
