@@ -29,6 +29,17 @@ const job: AuditJob = {
   performanceRuns: 3,
 };
 
+/** The child's layout measurement of a page (layout-measure.ts). */
+const LAYOUT = {
+  kind: "measured",
+  widths: [
+    {
+      width: 412,
+      measurement: { viewportWidth: 412, clipped: [], pageOverflow: null, truncated: false },
+    },
+  ],
+} as const;
+
 function stub(name: string, body: string): string {
   const path = join(dir, `${name}.ts`);
   writeFileSync(path, body);
@@ -48,7 +59,7 @@ out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
   measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
     failingAudits: [{ id: "image-alt", title: "alt", score: 0, categories: ["accessibility"] }],
     metrics: ${JSON.stringify(sampleMetrics())} },
-  performanceRuns: [97, 98, 99] });
+  performanceRuns: [97, 98, 99], layout: ${JSON.stringify(LAYOUT)} });
 out({ kind: "page-error", pageId: job.pages[0].pageId, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" });
 out({ kind: "done" });`,
     );
@@ -59,6 +70,7 @@ out({ kind: "done" });`,
     expect(r.pages[0]?.measurement.scores.performance).toBe(98);
     expect(r.pages[0]?.performanceRuns).toEqual([97, 98, 99]);
     expect(r.pages[0]?.measurement.metrics).toEqual(sampleMetrics());
+    expect(r.pages[0]?.layout).toEqual(LAYOUT);
     expect(r.pageErrors).toEqual([
       { pageId: PAGE_ID, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" },
     ]);
@@ -128,6 +140,23 @@ out({ kind: "done" });`,
     if (r.ok) return;
     expect(r.failure.code).toBe("protocol");
     expect(r.failure.message).toContain("metrics");
+  });
+
+  it("rejects a page result without the layout measurement the child always takes", async () => {
+    const path = stub(
+      "nolayout",
+      `${READ_STDIN}
+out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
+  measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
+    failingAudits: [], metrics: ${JSON.stringify(sampleMetrics())} },
+  performanceRuns: [98] });
+out({ kind: "done" });`,
+    );
+    const r = await runAuditJob(job, { childPath: path });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.failure.code).toBe("protocol");
+    expect(r.failure.message).toContain("layout");
   });
 
   it("budgets time per page and run, counting every page's possible confirmation runs", () => {

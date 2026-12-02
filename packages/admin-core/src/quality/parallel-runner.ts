@@ -402,7 +402,21 @@ export function assemble(
       });
       return;
     }
-    const runs = own.map(({ r }) => (r as Extract<AuditTaskResult, { kind: "run" }>).run);
+    const runResults = own.map(({ r }) => r as Extract<AuditTaskResult, { kind: "run" }>);
+    const runs = runResults.map((r) => r.run);
+    // The full run measured the layout; without it the `layout` check
+    // would silently skip the page.
+    const layout = runResults[0]?.layout;
+    if (!layout) {
+      pageErrors.push({
+        pageId: page.pageId,
+        url: page.url,
+        code: "PROTOCOL",
+        message:
+          "the page's full audit run reported no layout measurement (the task runs the admin's own version, so this is a Caelo bug — report it with bug_report)",
+      });
+      return;
+    }
     try {
       const { measurement, performanceRuns } = combineRuns(runs as RunMeasurement[]);
       const finalUrl = runs[0]?.finalUrl;
@@ -412,6 +426,7 @@ export function assemble(
         ...(finalUrl ? { finalUrl } : {}),
         measurement: measurement as PageMeasurement,
         performanceRuns,
+        layout,
       });
     } catch (e) {
       pageErrors.push({

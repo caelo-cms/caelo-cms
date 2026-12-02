@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * The clipped-text part of a `screenshot_page` result: one line per box
+ * that cuts a text line, at the captured width, so the AI sees what the
+ * Stage's `layout` check would block (quality/checks/layout.ts) before it
+ * stages. A one-line pill cut by 19px is easy to miss in a picture,
+ * especially in a viewport capture that does not show the section
+ * (real-AI suite, 2026-12-02); a sentence naming it is not.
+ */
+
+import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
+import type { ClippedTextMeasurement, ExecutionContext } from "@caelo-cms/shared";
+
+/** A capture's measurement, or why there is none. */
+export type ClippedTextResult =
+  | { readonly ok: true; readonly measurement: ClippedTextMeasurement }
+  | { readonly ok: false; readonly message: string };
+
+/** Lines shown at most; the rest is counted. */
+const MAX_LINES = 8;
+
+function moduleName(id: string | null, names: ReadonlyMap<string, string>): string {
+  if (id === null) return "layout/template markup";
+  const name = names.get(id);
+  return name ? `module "${name}" (${id})` : `module ${id}`;
+}
+
+/**
+ * The report appended to a screenshot result. Pure.
+ *
+ * @param result - the capture's measurement.
+ * @param width - the width the page was captured at (CSS px), as the
+ *   result's other sentences name it; null when the capture did not say.
+ * @param names - module id → display name, for the modules it names.
+ * @returns text starting with a line break, never empty: a capture that
+ *   found nothing says so, so a fix can be confirmed.
+ */
+export function clippedTextReport(
+  result: ClippedTextResult,
+  capturedWidth: number | null,
+  names: ReadonlyMap<string, string>,
+): string {
+  if (!result.ok) {
+    const at = capturedWidth === null ? "" : ` at ${capturedWidth}px`;
+    return `\nClipped text: not measured${at} (${result.message}).`;
+  }
+  const width = capturedWidth ?? result.measurement.viewportWidth;
+  const { clipped, pageOverflow } = result.measurement;
+  const lines: string[] = [];
+  // The page's own width first: it is one fix that can move every box.
+  if (pageOverflow) {
+    const what = pageOverflow.culprits
+      .slice(0, 3)
+      .map((c) => `\`${c.selector}\` in ${moduleName(c.moduleId, names)} (${c.px}px)`)
+      .join(", ");
+    lines.push(
+      `- page wider than the screen by ${pageOverflow.px}px at ${width}${what ? `: ${what} reach past the edge` : ""}`,
+    );
+  }
+  for (const item of clipped) {
+    const boxes = item.count > 1 ? ` (${item.count} boxes)` : "";
+    lines.push(
+      item.severity === "warning"
+        ? `- code listing scrolls: \`${item.selector}\` in ${moduleName(item.moduleId, names)}, ${item.px}px at ${width}${boxes}: fine for a multi-line listing`
+        : `- clipped text: \`${item.selector}\` in ${moduleName(item.moduleId, names)}, ${item.px}px at ${width}${boxes}: "${item.text}"`,
+    );
+  }
+  const errors = clipped.some((c) => c.severity === "error") || pageOverflow !== null;
+  if (lines.length === 0)
+    return `\nText fits its boxes at ${width}px (nothing clipped, no sideways scroll).`;
+  const shown = lines.slice(0, MAX_LINES);
+  const more = lines.length > MAX_LINES ? `\n- and ${lines.length - MAX_LINES} more` : "";
+  const head = errors
+    ? `\nCut off at ${width}px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width; then re-screenshot that section by selector at both widths:`
+    : `\nAt ${width}px:`;
+  return `${head}\n${shown.join("\n")}${more}`;
+}
+
+/**
+ * Display names of the modules a measurement names, read as the chat sees
+ * them (its branch's own modules included). The names only make the lines
+ * easier to read: a module the read cannot name (deleted meanwhile, a read
+ * that failed) is shown by its id, which is what edit_content takes.
+ */
+export async function clippedTextModuleNames(
+  deps: { readonly registry: OperationRegistry; readonly adapter: DatabaseAdapter },
+  ctx: ExecutionContext,
+  result: ClippedTextResult,
+): Promise<Map<string, string>> {
+  if (!result.ok) return new Map();
+  const { clipped, pageOverflow } = result.measurement;
+  const ids = [
+    ...new Set(
+      [...clipped, ...(pageOverflow?.culprits ?? [])]
+        .map((c) => c.moduleId)
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  if (ids.length === 0) return new Map();
+  const r = await execute(deps.registry, deps.adapter, ctx, "modules.list", {
+    moduleIds: ids,
+  }).catch(() => null);
+  if (!r?.ok) return new Map();
+  const { modules } = r.value as { modules: { id: string; displayName: string }[] };
+  return new Map(modules.map((m) => [m.id, m.displayName]));
+}

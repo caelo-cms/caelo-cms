@@ -99,7 +99,11 @@ async function runOnce(
       url,
       categories === "all" ? QUALITY_CATEGORIES : ["performance"],
     );
-    return { kind: "run", taskId, run: wireRun(run) };
+    // The page's full run also measures its layout for the `layout` check,
+    // once Lighthouse is done with the container's CPU.
+    if (categories !== "all") return { kind: "run", taskId, run: wireRun(run) };
+    const layout = await started.session.measureLayout(url);
+    return { kind: "run", taskId, run: wireRun(run), layout };
   } catch (e) {
     return {
       kind: "run-error",

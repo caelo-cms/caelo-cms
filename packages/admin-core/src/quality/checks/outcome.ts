@@ -18,13 +18,19 @@ export const checkSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("plugin"), slug: z.string().min(1).max(100) }).strict(),
 ]);
 
-/** A findings check that ran in this audit. */
+/** A check that ran in this audit: a findings check, or a rendered one. */
 export const ranCheckSchema = z
   .object({
     id: checkIdSchema,
     title: z.string().min(1).max(200),
-    scope: z.enum(["page", "site"]),
+    scope: z.enum(["page", "site", "rendered"]),
     source: checkSourceSchema,
+    /**
+     * A rendered check (`scope: "rendered"`) measured only these pages, the
+     * ones the audit browser loaded; a findings check reads every page and
+     * leaves it out.
+     */
+    pageIds: z.array(z.string().uuid()).max(1000).optional(),
   })
   .strict();
 

@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import type { PageLayout } from "./layout-measure.js";
 import { type AuditJob, childEventSchema } from "./lighthouse-protocol.js";
 import type { PageMeasurement } from "./ratchet.js";
 import { MEDIAN_RUNS } from "./run-selection.js";
@@ -23,6 +24,13 @@ export interface AuditedPage {
   readonly finalUrl?: string;
   readonly measurement: PageMeasurement;
   readonly performanceRuns: readonly number[];
+  /**
+   * The `layout` check's measurement (layout-measure.ts). Both real runners
+   * always take it (their protocols require it); a runner without a browser
+   * (a test's fake) leaves it out, and the check then measured nothing on
+   * the page.
+   */
+  readonly layout?: PageLayout;
 }
 
 export interface PageAuditError {
@@ -187,6 +195,7 @@ export async function runAuditJob(
           ...(ev.finalUrl ? { finalUrl: ev.finalUrl } : {}),
           measurement: ev.measurement as PageMeasurement,
           performanceRuns: ev.performanceRuns,
+          layout: ev.layout,
         });
       } else if (ev.kind === "page-error") {
         pageErrors.push({ pageId: ev.pageId, url: ev.url, code: ev.code, message: ev.message });

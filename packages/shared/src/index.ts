@@ -13,6 +13,7 @@ export * from "./build-page.js";
 export * from "./cap-failures.js";
 export * from "./change-journal.js";
 export * from "./client-address.js";
+export * from "./clipped-text.js";
 export * from "./cloud-shell-install.js";
 export * from "./content.js";
 export * from "./context.js";

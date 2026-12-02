@@ -2,7 +2,8 @@
 
 /**
  * One Lighthouse session: the bundled Chromium with a DevTools port, the
- * host's CPU calibration, and single runs reduced where they ran. Shared by
+ * host's CPU calibration, and single runs reduced where they ran, plus the
+ * `layout` check's measurement of a page in the same browser. Shared by
  * the in-process audit child (`lighthouse-child.ts`, every run of an audit
  * on one host) and the parallel audit task (`audit-task.ts`, #875, one run
  * per container).
@@ -26,6 +27,7 @@ import {
   TARGET_BENCHMARK_INDEX,
 } from "./cpu-calibration.js";
 import type { CspIssue } from "./csp-violations.js";
+import { measurePageLayout, type PageLayout } from "./layout-measure.js";
 import {
   type LhrLike,
   LighthouseRunError,
@@ -68,6 +70,12 @@ export interface LighthouseSession {
    * @throws LighthouseRunError when the run produced no usable result.
    */
   run(url: string, categories: readonly QualityCategory[]): Promise<RunMeasurement>;
+  /**
+   * The `layout` check's measurement of `url` (layout-measure.ts), in
+   * browser contexts of its own. Call it after the page's Lighthouse runs:
+   * it shares the host's CPU, so it must never run while Lighthouse does.
+   */
+  measureLayout(url: string): Promise<PageLayout>;
   close(): Promise<void>;
 }
 
@@ -179,6 +187,7 @@ export async function startLighthouseSession(
           result.artifacts?.InspectorIssues?.contentSecurityPolicyIssue ?? [],
         );
       },
+      measureLayout: (url) => measurePageLayout(launched.browser, url),
       close: () => launched.browser.close(),
     },
   };

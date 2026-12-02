@@ -9,6 +9,7 @@
  */
 
 import { z } from "zod";
+import { pageLayoutSchema } from "./layout-measure.js";
 import { PERFORMANCE_METRICS } from "./lighthouse-metrics.js";
 import { failingAuditSchema, flaggedElementSchema } from "./lighthouse-protocol.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
@@ -110,7 +111,19 @@ export const runMeasurementSchema = z
   .strict();
 
 export const auditTaskResultSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("run"), taskId: z.string(), run: runMeasurementSchema }).strict(),
+  z
+    .object({
+      kind: z.literal("run"),
+      taskId: z.string(),
+      run: runMeasurementSchema,
+      /**
+       * The `layout` check's measurement (layout-measure.ts): taken by the
+       * page's full run (`categories: "all"`) after Lighthouse, absent on
+       * its Performance runs.
+       */
+      layout: pageLayoutSchema.optional(),
+    })
+    .strict(),
   /** Lighthouse could not measure the page (unreachable, 404, …). */
   z
     .object({

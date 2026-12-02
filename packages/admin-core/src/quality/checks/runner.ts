@@ -10,11 +10,14 @@
  * CLAUDE.md §2) — a silently missing check would read as "no findings".
  */
 
-import type { StagedBuild, StagedPage } from "./check.js";
+import type { PageLayout } from "../layout-measure.js";
+import type { RenderedPage, StagedBuild, StagedPage } from "./check.js";
 import { checkIdOfRule, type Finding, findingSchema } from "./findings.js";
+import type { ChecksOutcome } from "./outcome.js";
 import type { RegisteredCheck } from "./registry.js";
 
 type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
+type RenderedEntry = Extract<RegisteredCheck, { kind: "rendered" }>;
 
 /** Most findings one call of a check may return before it counts as broken. */
 export const MAX_FINDINGS_PER_CALL = 500;
@@ -57,7 +60,7 @@ export async function withTimeout<T>(work: Promise<T>, ms: number, what: string)
  * with the page) or the reason the output is unusable.
  */
 function validateOutput(
-  entry: FindingsEntry,
+  entry: { readonly id: string },
   output: unknown,
   scopePage: StagedPage | null,
   pageIds: ReadonlySet<string>,
@@ -157,4 +160,91 @@ export async function runFindingChecks(
     }
   }
   return { findings, errors };
+}
+
+/** A page Lighthouse audited, with the audit browser's layout measurement. */
+export interface MeasuredPage {
+  readonly pageId: string;
+  readonly path: string;
+  readonly url: string;
+  readonly layout: PageLayout;
+}
+
+/**
+ * Run the rendered checks once over the pages the audit browser measured.
+ * A page it could not measure is an error of every rendered check (the
+ * audit fails loudly, never "no findings"), and the check runs on the rest.
+ *
+ * @returns the part of {@link ChecksOutcome} the rendered checks add: each
+ *   ran entry names the pages it measured (`pageIds`), so the acceptance
+ *   ratchet never tightens a rule on a page it did not look at.
+ */
+export async function runRenderedChecks(
+  checks: readonly RenderedEntry[],
+  pages: readonly MeasuredPage[],
+): Promise<Pick<ChecksOutcome, "ran" | "findings" | "errors">> {
+  const measured: RenderedPage[] = [];
+  const unmeasured: MeasuredPage[] = [];
+  for (const p of pages) {
+    if (p.layout.kind === "measured") measured.push({ ...p, layout: p.layout });
+    else unmeasured.push(p);
+  }
+  const pageIds = new Set(measured.map((p) => p.pageId));
+  const ran: ChecksOutcome["ran"] = [];
+  const findings: Finding[] = [];
+  const errors: ChecksOutcome["errors"] = [];
+  for (const entry of checks) {
+    ran.push({
+      id: entry.id,
+      title: entry.title,
+      scope: "rendered",
+      source: entry.source,
+      pageIds: [...pageIds],
+    });
+    for (const p of unmeasured) {
+      errors.push({
+        checkId: entry.id,
+        pageId: p.pageId,
+        url: p.url,
+        code: "check-failed",
+        message: `check '${entry.id}' on ${p.path}: the audit browser could not measure the page: ${
+          p.layout.kind === "failed" ? p.layout.message : "no measurement"
+        }`,
+      });
+    }
+    if (measured.length === 0) continue;
+    const timeoutMs = Math.min(
+      entry.check.timeoutMs ?? CHECK_CALL_TIMEOUT_MS,
+      MAX_CHECK_CALL_TIMEOUT_MS,
+    );
+    try {
+      const output = await withTimeout(
+        Promise.resolve().then(() => entry.check.run({ pages: measured })),
+        timeoutMs,
+        `check '${entry.id}'`,
+      );
+      const valid = validateOutput(entry, output, null, pageIds);
+      const pageless = valid.ok ? valid.findings.find((f) => f.pageId === undefined) : undefined;
+      if (!valid.ok || pageless) {
+        errors.push({
+          checkId: entry.id,
+          code: "check-failed",
+          message: `check '${entry.id}': ${
+            valid.ok
+              ? `finding '${pageless?.ruleId}' names no page (a rendered check reports on the pages it measured)`
+              : valid.message
+          }`,
+        });
+        continue;
+      }
+      findings.push(...valid.findings);
+    } catch (e) {
+      errors.push({
+        checkId: entry.id,
+        code: "check-failed",
+        message: `check '${entry.id}' failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+  return { ran, findings, errors };
 }

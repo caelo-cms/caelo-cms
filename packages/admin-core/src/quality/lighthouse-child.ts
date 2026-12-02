@@ -17,7 +17,9 @@
  * One Lighthouse session per audit (lighthouse-session.ts: the bundled
  * Chromium, calibrated to this host), closed before the process exits.
  * Each run is reduced where it ran and the page's runs are combined with
- * `combineRuns`, the same path the parallel audit tasks take (#875).
+ * `combineRuns`, the same path the parallel audit tasks take (#875). After
+ * a page's runs the same browser measures its layout for the `layout`
+ * check (layout-measure.ts).
  */
 
 import {
@@ -77,6 +79,9 @@ async function main(): Promise<void> {
           runs.push(await session.run(url, ["performance"]));
         }
         const { measurement, performanceRuns } = combineRuns(runs);
+        // After every Lighthouse run of the page: the measurement must not
+        // share the CPU with one.
+        const layout = await session.measureLayout(url);
         const finalUrl = runs[0]?.finalUrl;
         report({
           kind: "page",
@@ -85,6 +90,7 @@ async function main(): Promise<void> {
           ...(finalUrl ? { finalUrl } : {}),
           measurement: wirePageMeasurement(measurement),
           performanceRuns,
+          layout,
         });
       } catch (e) {
         report({

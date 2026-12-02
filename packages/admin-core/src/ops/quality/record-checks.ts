@@ -65,7 +65,8 @@ export async function loadCheckAcceptances(
 /**
  * The checks that really measured a page (`null` = the site-wide findings):
  * every check that ran, minus one that failed on that page or failed as a
- * whole. A page check measures nothing site-wide.
+ * whole. A page check measures nothing site-wide, and a rendered check
+ * (the `layout` check) only the pages the audit browser loaded (`pageIds`).
  */
 export function measuredCheckIdsFor(checks: ChecksOutcome, pageId: string | null): Set<string> {
   const failed = new Set(
@@ -75,7 +76,12 @@ export function measuredCheckIdsFor(checks: ChecksOutcome, pageId: string | null
   );
   return new Set(
     checks.ran
-      .filter((c) => !failed.has(c.id) && (pageId !== null || c.scope === "site"))
+      .filter(
+        (c) =>
+          !failed.has(c.id) &&
+          (pageId !== null || c.scope === "site") &&
+          (c.pageIds === undefined || (pageId !== null && c.pageIds.includes(pageId))),
+      )
       .map((c) => c.id),
   );
 }

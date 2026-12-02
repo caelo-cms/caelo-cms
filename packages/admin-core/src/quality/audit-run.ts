@@ -4,7 +4,9 @@
  * Issue #553 / #1359 — audit one claimed run: resolve where the staged
  * build can be read, run the registered checks (#727,
  * quality/checks/registry.ts) — the cheap findings checks over every page,
- * and Lighthouse when the Stage needs it — and shape the outcome for
+ * and Lighthouse when the Stage needs it, followed by the rendered checks
+ * (the `layout` check) on the pages its browser measured — and shape the
+ * outcome for
  * `quality_audits.record_result`. Every failure path ends in an outcome
  * too: an audit never stays silently unrun.
  *
@@ -28,6 +30,7 @@ import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-s
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
 import type { CheckRegistry, LighthouseRunner } from "./checks/registry.js";
 import { runChecksOnStagedBuild } from "./checks/run-staged.js";
+import { type MeasuredPage, runRenderedChecks } from "./checks/runner.js";
 import type { BrowserOrigin } from "./lighthouse-protocol.js";
 import type { AuditJobResult } from "./lighthouse-runner.js";
 import { createLoopbackTls } from "./loopback-tls.js";
@@ -379,6 +382,19 @@ export async function auditClaimedRun(
   if (result && !result.ok) {
     return failed(shown, result.failure.code, displayText(result.failure.message));
   }
+  // The rendered checks read what the audit browser measured after each
+  // page's Lighthouse runs: no Lighthouse, no rendered check (it is then
+  // not among the checks that ran, so nothing of it is ratcheted).
+  const pathOf = new Map(run.pages.map((p) => [p.pageId, p.currentPath]));
+  const measuredPages: MeasuredPage[] = (result?.pages ?? []).flatMap((p) =>
+    p.layout
+      ? [{ pageId: p.pageId, path: pathOf.get(p.pageId) ?? p.url, url: p.url, layout: p.layout }]
+      : [],
+  );
+  const rendered =
+    measuredPages.length > 0
+      ? await runRenderedChecks(checks.renderedChecks(), measuredPages)
+      : { ran: [], findings: [], errors: [] };
   return {
     baseUrl: shown,
     outcome: {
@@ -410,9 +426,13 @@ export async function auditClaimedRun(
       })),
       checks: {
         ...checked,
+        ran: [...checked.ran, ...rendered.ran],
         pages: checked.pages.map((p) => ({ ...p, url: display(p.url) })),
-        findings: checked.findings.map((f) => ({ ...f, message: displayText(f.message) })),
-        errors: checked.errors.map((e) => ({
+        findings: [...checked.findings, ...rendered.findings].map((f) => ({
+          ...f,
+          message: displayText(f.message),
+        })),
+        errors: [...checked.errors, ...rendered.errors].map((e) => ({
           ...e,
           ...(e.url ? { url: display(e.url) } : {}),
           message: displayText(e.message),

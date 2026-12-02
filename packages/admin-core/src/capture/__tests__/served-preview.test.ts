@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createServer, type Server } from "node:net";
 import { createPlaywrightScreenshotter, type Screenshotter } from "@caelo-cms/site-importer";
 import sharp from "sharp";
+import { clippedHomepage } from "../../quality/__tests__/fixtures/clipped-homepage.js";
 import { runOrder } from "../capture-task.js";
 
 const PAGE = "11111111-1111-4111-8111-111111111111";
@@ -105,5 +106,39 @@ describe("served preview capture (live Chromium)", () => {
     expect(px(390, 290)).toEqual([0, 255, 0]); // the document
     expect(fetched).toEqual([INPUT_URL, MEDIA_URL]);
     expect(canaryHits).toEqual([]);
+  });
+
+  it("measures text cut off in its box on the same render, for screenshot_page", async () => {
+    if (browser === null) return;
+    const input = { html: clippedHomepage(), media: {} };
+    const shared = browser;
+    const r = await runOrder(
+      {
+        version: "v",
+        captureId: PAGE,
+        resultKey: `out/${PAGE}.json`,
+        op: {
+          kind: "preview-capture",
+          inputUrl: INPUT_URL,
+          pageId: PAGE,
+          width: 1280,
+          height: 800,
+          fullPage: false,
+          selector: "#features",
+          measureClippedText: true,
+        },
+      },
+      {
+        open: async () => ({ ...shared, dispose: async () => undefined }),
+        fetchFn: (async () => new Response(JSON.stringify(input))) as unknown as typeof fetch,
+        ownVersion: "v",
+      },
+    );
+    expect(r.kind).toBe("capture");
+    if (r.kind !== "capture") return;
+    expect(r.clippedText?.viewportWidth).toBe(1280);
+    expect(r.clippedText?.clipped.map((c) => [c.selector, c.count, c.severity])).toEqual([
+      [".feature-card__code code", 2, "error"],
+    ]);
   });
 });

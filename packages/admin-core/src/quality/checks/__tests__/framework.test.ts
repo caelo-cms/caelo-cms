@@ -70,7 +70,7 @@ describe("findings shape", () => {
 describe("CheckRegistry", () => {
   const check: PageCheck = { id: "demo", title: "Demo", scope: "page", run: () => [] };
 
-  it("core registers Lighthouse and its structure (#820) and links (#849) checks", () => {
+  it("core registers Lighthouse, its findings checks and the rendered layout check", () => {
     const r = createCoreCheckRegistry({
       lighthouse: async () => ({ ok: true, pages: [], pageErrors: [] }),
       structure: { modules: async () => [], layouts: async () => [] },
@@ -93,6 +93,7 @@ describe("CheckRegistry", () => {
       ["security-headers", "findings"],
       ["render", "findings"],
       ["structured-data", "findings"],
+      ["layout", "rendered"],
     ]);
     expect(r.findingChecks().map((e) => [e.id, e.scope, e.source])).toEqual([
       ["structure", "site", { kind: "core" }],

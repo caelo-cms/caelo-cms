@@ -3,6 +3,7 @@
 import { describe, expect, it } from "bun:test";
 import { pickOrders, readdress } from "../audit-task.js";
 import type { AuditTaskBatch, AuditTaskOrder, AuditTaskResult } from "../audit-task-protocol.js";
+import type { PageLayout } from "../layout-measure.js";
 import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
 import {
@@ -29,6 +30,24 @@ const job: AuditJob = {
 
 const [FULL, PERF_ONLY] = recordedRuns();
 
+/** The layout measurement a page's full task reports (layout-measure.ts). */
+const LAYOUT: PageLayout = {
+  kind: "measured",
+  widths: [
+    {
+      width: 1280,
+      measurement: { viewportWidth: 1280, clipped: [], pageOverflow: null, truncated: false },
+    },
+  ],
+};
+
+/** A full run's result carries the layout measurement, as the task writes it. */
+function withLayout(order: AuditTaskOrder, result: AuditTaskResult): AuditTaskResult {
+  return result.kind === "run" && order.categories === "all" && result.layout === undefined
+    ? { ...result, layout: LAYOUT }
+    : result;
+}
+
 /** A wire run with the given Performance score (the recorded runs' shape). */
 function wire(
   full: boolean,
@@ -43,6 +62,7 @@ function fakeLauncher(
   answer: (order: AuditTaskOrder) => AuditTaskResult | "crash" | "hang",
   ticks = 1,
   granted?: number,
+  omitLayout = false,
 ): AuditTaskLauncher & {
   batches: AuditTaskBatch[];
   widths: number[];
@@ -89,7 +109,7 @@ function fakeLauncher(
         const a = answer(order);
         if (a === "crash") failed += 1;
         else if (a === "hang") hanging += 1;
-        else store.set(order.resultKey, JSON.stringify(a));
+        else store.set(order.resultKey, JSON.stringify(omitLayout ? a : withLayout(order, a)));
       }
       return { failed, finished: hanging === 0 };
     },
@@ -206,6 +226,34 @@ describe("createParallelAuditRunner", () => {
     ]);
     expect(result.pages[0]?.performanceRuns).toEqual([99, 100, 98]);
     expect(result.pages[0]?.measurement.metrics).toMatchObject({ runs: 3, scoredBy: "best" });
+  });
+
+  it("carries the full run's layout measurement to the page, for the layout check", async () => {
+    const launcher = fakeLauncher((o) => ({
+      kind: "run",
+      taskId: o.taskId,
+      run: wire(o.categories === "all", 100),
+    }));
+    const result = await runner(launcher)(job);
+    if (!result.ok) throw new Error(result.failure.message);
+    expect(result.pages.map((p) => p.layout)).toEqual([LAYOUT, LAYOUT]);
+  });
+
+  it("reports a page whose full run measured no layout as a page error, never a silent skip", async () => {
+    const launcher = fakeLauncher(
+      (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
+      1,
+      undefined,
+      true,
+    );
+    const result = await runner(launcher)(job);
+    if (!result.ok) throw new Error(result.failure.message);
+    expect(result.pages).toEqual([]);
+    expect(result.pageErrors.map((e) => [e.pageId, e.code])).toEqual([
+      [PAGE_A, "PROTOCOL"],
+      [PAGE_B, "PROTOCOL"],
+    ]);
+    expect(result.pageErrors[0]?.message).toContain("no layout measurement");
   });
 
   it("confirms a page whose runs disagree in a second batch and scores it by the median of five (#1370)", async () => {

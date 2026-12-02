@@ -796,6 +796,25 @@ describe("worker drain", () => {
                 scores: { ...reduced.scores, performance: scores[o.taskId] },
               }),
             ),
+            // The page's full run measures its layout too (layout-measure.ts).
+            ...(o.categories === "all"
+              ? {
+                  layout: {
+                    kind: "measured" as const,
+                    widths: [
+                      {
+                        width: 1280,
+                        measurement: {
+                          viewportWidth: 1280,
+                          clipped: [],
+                          pageOverflow: null,
+                          truncated: false,
+                        },
+                      },
+                    ],
+                  },
+                }
+              : {}),
           };
           store.set(o.resultKey, JSON.stringify(result));
         }

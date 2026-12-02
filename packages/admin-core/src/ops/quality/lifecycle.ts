@@ -27,7 +27,7 @@
  * run — never as a silent pass, never as an unexplained block.
  */
 
-import { defineOperation, type QueryError, uuidArray } from "@caelo-cms/query-api";
+import { defineOperation, type QueryError, textArray, uuidArray } from "@caelo-cms/query-api";
 import { err, ok, type Result } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -38,6 +38,7 @@ import {
   renderReportSchema,
 } from "../../deploy/render-failures.js";
 import { stagedBySchema } from "../../quality/chat-feedback.js";
+import { RENDERED_CHECK_IDS } from "../../quality/checks/registry.js";
 import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
 import { jsonbParam } from "../../sql-helpers.js";
@@ -71,7 +72,10 @@ const CLEAN_STATUSES = new Set(["passed", "skipped"]);
  * Whether Lighthouse must look again because of the previous Stage's
  * audit. #727: problems of the findings checks alone do not count — those
  * checks re-read every page on every Stage anyway, so they need no
- * Lighthouse re-run (Lighthouse's own rules stay exactly as before).
+ * Lighthouse re-run (Lighthouse's own rules stay exactly as before). A
+ * rendered check's problems do count (`lighthouse_problems`): the `layout`
+ * check measures only in Lighthouse's browser, so without a re-run its
+ * open problem would vanish from the next audit unfixed.
  */
 function previousNotCleanForLighthouse(previous: {
   status: string;
@@ -107,7 +111,8 @@ async function previousStagingAudit(
            q.target_page_ids::text[] AS target_page_ids,
            COALESCE(EXISTS (
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
-             WHERE qp.audit_run_id = q.id AND e->>'kind' <> 'check_rule'
+             WHERE qp.audit_run_id = q.id
+               AND (e->>'kind' <> 'check_rule' OR e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)}))
            ), FALSE) AS lighthouse_problems
     FROM prev
     LEFT JOIN LATERAL (

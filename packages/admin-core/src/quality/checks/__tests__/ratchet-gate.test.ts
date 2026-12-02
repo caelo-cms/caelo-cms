@@ -175,6 +175,30 @@ describe("the gate with page-check problems", () => {
     expect(summary[1]).toBe("- CHECK FAILED: staging answered 404 for /x");
   });
 
+  it("names a rendered check apart, with the pages it measured, never as every page", () => {
+    const summary = formatChecksSummary({
+      ran: [
+        { id: "img", title: "Images", scope: "page", source: { kind: "core" } },
+        {
+          id: "layout",
+          title: "Layout",
+          scope: "rendered",
+          source: { kind: "core" },
+          pageIds: [P],
+        },
+      ],
+      pagesChecked: 4,
+      findingCounts: { error: 0, warning: 0, info: 0 },
+      siteFindings: [],
+      siteProblems: [],
+      errors: [],
+    });
+    expect(summary[0]).toContain("page checks (every page, every Stage): img — 4 page(s) read");
+    expect(summary[1]).toBe(
+      "rendered checks (the pages Lighthouse loaded, at 412 and 1280px): layout on 1 page(s)",
+    );
+  });
+
   it("says no page check is installed instead of reporting 0 pages read", () => {
     const [line] = formatChecksSummary({
       ran: [],
