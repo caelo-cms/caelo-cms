@@ -2575,7 +2575,7 @@
     },
     {
       "name": "add_plugin_to_page",
-      "description": "Place an active plugin's output (contact form, ratings, newsletter signup …) on ONE page at a block + position, e.g. 'add the contact form to /about'. Active slugs: `list_plugins`. Comments: follow the comments skill instead (this places only the list, without a form). Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin=\"<slug>\" data-page-id=\"{{page.id}}\"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.",
+      "description": "Place an active plugin's baked output (e.g. a language switcher) on ONE page at a block + position. Active slugs: `list_plugins`. Only for plugins that render into the placeholder; any other (forms: visitors see a module you write) refuses and names its skill — follow that instead. Comments: follow the comments skill instead (this places only the list, without a form). Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin=\"<slug>\" data-page-id=\"{{page.id}}\"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2617,6 +2617,104 @@
             ]
           }
         }
+      }
+    },
+    {
+      "name": "list_module_templates",
+      "description": "List the ready-made modules active plugins ship (a comment list, a rating box): what each is for, its kind, the plugin data it shows, the page types it fits, its fields, and the copies already in the module library.\nUSE FOR: before building something a plugin offers -> copy it with `insert_module_template` instead of writing it; checking copies marked UPDATE OFFERED.\nDO NOT USE FOR: the site's own modules -> `list_modules`.\nUPDATE OFFERED: the plugin ships another version than a copy was made from; a copy is never changed for you. The template's current code is listed with it: merge what fits into the copy with `update_modules_many` and `followsTemplateVersion: true` on its item, or send that flag alone to keep the copy as it is. Tell the operator what changes on the site, not how.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "The plugin's slug (`list_plugins`)."
+          },
+          "search": {
+            "description": "Matches a template's name and description, case-insensitive.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "insert_module_template",
+      "description": "Copy a ready-made module an active plugin ships (`list_module_templates`) into the module library, and with `target` place it in the same call.\nUSE FOR: showing plugin data on pages (comments under posts, a rating) -> copy the plugin's template instead of writing that markup yourself.\nDO NOT USE FOR: placing a copy that already exists -> `add_module` with its `moduleId`; changing a copy -> `update_modules_many`.\nThe copy is the site's own module: adapt its look like any module. Tell the operator what now shows where, not how it was built.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "The plugin's slug (`list_plugins`)."
+          },
+          "template": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "The template's name as `list_module_templates` lists it."
+          },
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The new module's name in the library."
+          },
+          "target": {
+            "description": "Where to place the module. Omit to only add it to the library.",
+            "type": "string",
+            "enum": [
+              "page",
+              "layout",
+              "template"
+            ]
+          },
+          "targetRef": {
+            "description": "Required with `target`. Page: id or URL path. Layout or template: slug or id.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "blockName": {
+            "description": "Required with `target`.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "position": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "top",
+                  "bottom"
+                ]
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              }
+            ]
+          },
+          "values": {
+            "description": "Initial content of the placement's fields, by field name.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "plugin",
+          "template",
+          "displayName"
+        ],
+        "additionalProperties": false
       }
     },
     {
@@ -4070,7 +4168,7 @@
     },
     {
       "name": "check_stage_audit",
-      "description": "Before suggesting a Stage: will THIS chat's pending changes trigger a Lighthouse audit, and why? (Active plugin page checks read every page on EVERY Stage regardless.) Lighthouse runs for new/changed module html/css/js, layout/template/theme changes, new pages, plugin config — not for only text/field values, placing/moving existing modules, SEO texts, redirects. Returns the deciding changes, covered pages, and last Performance metrics (FCP, LCP, TBT, CLS, Speed Index; LCP element, layout shifts) of those pages + homepage — the start for a speed fix (target Performance 100). Never run Lighthouse yourself: the audit runs on the real staged build.",
+      "description": "Before suggesting a Stage: will THIS chat's pending changes trigger a Lighthouse audit, and why? (Plugin page checks come with every Stage regardless; a plugin re-checking every page makes the check wait for it.) Lighthouse runs for new/changed module html/css/js, layout/template/theme changes, new pages, plugin config — not for only text/field values, placing/moving existing modules, SEO texts, redirects. Returns the deciding changes, covered pages, and last Performance metrics (FCP, LCP, TBT, CLS, Speed Index; LCP element, layout shifts) of those pages + homepage — the start for a speed fix (target Performance 100). Never run Lighthouse yourself: the audit runs on the real staged build.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -4756,9 +4854,10 @@
                   "type": "string",
                   "enum": [
                     "404",
-                    "redirect"
+                    "redirect",
+                    "410"
                   ],
-                  "description": "`redirect` = 301 to `redirectTo`."
+                  "description": "`redirect` = 301 to `redirectTo` (content moved) | `410` = removed on purpose, no successor (search engines drop it sooner; a redirect already at the address is kept) | `404`."
                 },
                 "redirectTo": {
                   "type": "string",
@@ -4927,7 +5026,7 @@
     },
     {
       "name": "update_modules_many",
-      "description": "Edit module structure (`html`, `fields`, `css`, `js`, `displayName`, `description`, `kind`, `type`) of 1..N modules. Every page using a module follows; chat-branched until publish.\nUSE FOR: wholesale rewrites, new module bodies, changes to `fields`/`displayName`/`kind`/`type`/`description`, the same fix across modules.\nDO NOT USE FOR: a TARGETED change to existing `html`/`css`/`js` -> PREFER `edit_content` (surgical string-replace: cheaper, reviewable diff); page/instance content -> `set_page_module_content_many` (per page) | `set_content_instance_values_many` (shared); page metadata -> `update_pages_many`; templates -> `propose_update_template`.\nCORE RULES:\n- AUTHOR EXPLICITLY: `fields[]` names in semantic snake_case (`hero_title`, `primary_cta_href`, `nav_items`); never heuristic names (`cta2label2`, `spanText`).\n- LISTS ARE LISTS: 10-item menu = ONE `list` field, never `label1`..`label10`; tag cloud = ONE `list` (`listType:\"texts\"`); multi-part items (image + heading + text) -> custom list type (`upsert_list_types_many`) or a `module-list` of a card module.\n- KEEP METADATA FRESH: update `description` + `kind` when a module's purpose drifts (`list_modules` relies on them).\n- `fields` is the WHOLE list (omitted fields are dropped): read it first with `read_content` `field:\"fields\"` and pass every field. A field passed without `default` keeps its stored one.\n- Items apply independently: a failed item (not found, draft conflict, invalid field) is reported with its reason, the rest commits; nothing updated -> error. One snapshot per module.\n- INTERNAL LINKS: path of an EXISTING page (`/about`, `/#section`; `list_pages`) — a link to a page not built yet is refused (pages of this chat's site import excepted). External: full `https://` URL.",
+      "description": "Edit module structure (`html`, `fields`, `css`, `js`, `displayName`, `description`, `kind`, `type`) of 1..N modules. Every page using a module follows; chat-branched until publish.\nUSE FOR: wholesale rewrites, new module bodies, changes to `fields`/`displayName`/`kind`/`type`/`description`, the same fix across modules.\nDO NOT USE FOR: a TARGETED change to existing `html`/`css`/`js` -> PREFER `edit_content` (surgical string-replace: cheaper, reviewable diff); page/instance content -> `set_page_module_content_many` (per page) | `set_content_instance_values_many` (shared); page metadata -> `update_pages_many`; templates -> `propose_update_template`.\nCORE RULES:\n- AUTHOR EXPLICITLY: `fields[]` names in semantic snake_case (`hero_title`, `primary_cta_href`, `nav_items`); never heuristic names (`cta2label2`, `spanText`).\n- LISTS ARE LISTS: 10-item menu = ONE `list` field, never `label1`..`label10`; tag cloud = ONE `list` (`listType:\"texts\"`); multi-part items (image + heading + text) -> custom list type (`upsert_list_types_many`) or a `module-list` of a card module.\n- KEEP METADATA FRESH: update `description` + `kind` when a module's purpose drifts (`list_modules` relies on them).\n- `fields` is the WHOLE list (omitted fields are dropped): read it first with `read_content` `field:\"fields\"` and pass every field. A field passed without `default` keeps its stored one.\n- Items apply independently: a failed item (not found, draft conflict, invalid field) is reported with its reason, the rest commits; nothing updated -> error. One snapshot per module.\n- UPDATE OFFERED on a copy (`list_module_templates`): set `followsTemplateVersion: true` on its item once you merged the plugin's newer template in, or alone to keep the copy as it is; either clears the offer.\n- INTERNAL LINKS: path of an EXISTING page (`/about`, `/#section`; `list_pages`) — a link to a page not built yet is refused (pages of this chat's site import excepted). External: full `https://` URL.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5151,6 +5250,13 @@
                 "bindThemeLiterals": {
                   "type": "boolean",
                   "description": "Rewrite CSS literals matching a theme token into `var(--…)`. Default true — omit unless keeping a deliberate off-palette literal."
+                },
+                "followsTemplateVersion": {
+                  "type": "boolean",
+                  "enum": [
+                    true
+                  ],
+                  "description": "Only `true`, only for a copy of a plugin's module template: the copy now follows the plugin's current template version (the server reads it), which clears its UPDATE OFFERED. Refused for a module that is no copy or whose plugin does not run."
                 }
               }
             }
@@ -5260,7 +5366,7 @@
     },
     {
       "name": "submit_plugin",
-      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai. Any other is refused.\n- Not available yet, refused: hasStaticRender (#1737), imports (#0); render a widget in the browser from its `component`.\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` gives `ctx.email.queue` of the plugin's `mailTemplates` (from a worker, the Owner panel or an approved tool call) and `unsubscribeLink`; no `send`.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
+      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: hasStaticRender (#1737), imports (#1810); render a widget in the browser from its `component`.\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`) or queues its `mailTemplates`, from a worker, the Owner panel or an approved tool call; no free-form mail.\n- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5634,7 +5740,9 @@
               "page_output",
               "collections",
               "batch_jobs",
-              "visitor_ai"
+              "visitor_ai",
+              "structured_data",
+              "sitemap_entries"
             ]
           },
           "target": {
@@ -5998,7 +6106,7 @@
     },
     {
       "name": "propose_set_email_config",
-      "description": "Propose changing the site's email transport. NEVER put credentials in `config` (secret-shaped fields are rejected); the Owner pastes the SMTP password / Resend key / SES keys at approval. Verify afterwards with `send_test_email`.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
+      "description": "Propose changing the site's email transport. smtp `config`: { host, port, secure, auth?: { user } }, port 465 with secure true or 587 with secure false (STARTTLS); resend `config`: {}. NEVER put credentials in `config` (secret-shaped fields are rejected): the Owner enters the SMTP password / Resend key on the approval form at /settings/email/pending, which an in-chat Approve cannot do. Verify afterwards with `send_test_email`.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -6013,8 +6121,7 @@
             "enum": [
               "none",
               "smtp",
-              "resend",
-              "ses"
+              "resend"
             ]
           },
           "fromAddress": {
@@ -6360,7 +6467,23 @@
                     "type": "string",
                     "maxLength": 64
                   },
-                  "description": "`*`, or crawler product tokens (`Googlebot`, `GPTBot`, `CCBot`)."
+                  "description": "`*`, or crawler product tokens (`Googlebot`, `GPTBot`, `CCBot`), or alone `__usage_ai-training` (training preference: `disallow: [\"/\"]` = do not train; no crawler, no contentSignal)."
+                },
+                "contentSignal": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "`Content-Signal` line: may these crawlers use the site for search results, AI answers (aiInput), AI training (aiTrain). A preference, blocks nothing; keep `allow`/`disallow` (a group needs a path, e.g. `allow: [\"/\"]`).",
+                  "properties": {
+                    "search": {
+                      "type": "boolean"
+                    },
+                    "aiInput": {
+                      "type": "boolean"
+                    },
+                    "aiTrain": {
+                      "type": "boolean"
+                    }
+                  }
                 },
                 "allow": {
                   "type": "array",
@@ -6720,6 +6843,250 @@
       }
     },
     {
+      "name": "get_mail_design",
+      "description": "Read how the site's mails look: the frame around every mail (on the active theme) and, per active plugin, each mail it sends: when, to whom, the plugin's template, the site's own version (siteTemplate, null = the plugin's is used) and the placeholders it may use.\nUSE BEFORE set_mail_frame, set_mail_templates_many, preview_mail and send_test_mail, and when the operator asks what the site mails. `plugin` narrows to one plugin.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "The plugin's slug (`list_plugins`)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "set_mail_frame",
+      "description": "Set the HTML frame around every mail the site sends: header with the logo, footer with the address, colours of the site. One frame per site, on the active theme.\nRULES: exactly one {{content}} (where each mail's body goes); besides it only {{site.name}}, {{site.url}}, {{site.logo_url}}. Inline styles only (mail clients drop <style> and classes); no script, form, iframe or svg; images and links over https. A table layout at most 600px wide renders in every client. null = the neutral default frame.\nIt is draft state like every theme change: the gateways send with it after the next Stage (staging) and Publish live (live). Check the result with preview_mail.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "html": {
+            "description": "The frame's HTML around every mail, with inline styles only. null resets to the neutral default frame.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 102400
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "set_mail_templates_many",
+      "description": "Set the site's own subject and text of declared mails, or reset them to the plugin's (`reset: true`). Several mails in ONE call; all are checked before any is saved.\nUSE FOR: the operator wants a mail worded differently (tone, a promise, a signature). Read the mail first (get_mail_design): it lists the placeholders each mail may use; any other {{…}} is refused.\nSHAPE: {items:[{plugin, mail, subject, text:[paragraph, …], html?}]}. `text` is the plain-text body (1 to 20 paragraphs); `html` is optional, inside the frame, inline styles only. Team mails show the visitor's input through {{visitor_input}}; never copy row values into the subject.\nDraft state on this chat's branch: the gateways send it after the next Stage and Publish live.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "minItems": 1,
+            "maxItems": 32,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "plugin": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 55,
+                  "pattern": "^[a-z][a-z0-9-]*$",
+                  "description": "The plugin's slug (`list_plugins`)."
+                },
+                "mail": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z][a-z0-9_]*$",
+                  "description": "The mail's name as `get_mail_design` lists it."
+                },
+                "reset": {
+                  "description": "true: drop the site's version and use the plugin's again. Send nothing else.",
+                  "type": "boolean"
+                },
+                "subject": {
+                  "description": "Required unless `reset`.",
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "text": {
+                  "description": "The plain-text body, one paragraph per entry. Required unless `reset`.",
+                  "minItems": 1,
+                  "maxItems": 20,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 2000
+                  }
+                },
+                "html": {
+                  "description": "The HTML body (inside the frame). Omit for a text-only mail.",
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 102400
+                }
+              },
+              "required": [
+                "plugin",
+                "mail"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_mail",
+      "description": "Render one declared mail in the frame, as the draft has it, with sample data (or your `values`, keyed `row.<column>` / `values.<name>`). Returns subject, HTML, text, or the findings that stop it from rendering. Sends nothing.\nUSE AFTER set_mail_frame or set_mail_templates_many, to check the result. To see it in a real inbox, send_test_mail.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "The plugin's slug (`list_plugins`)."
+          },
+          "mail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "description": "The mail's name as `get_mail_design` lists it."
+          },
+          "values": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "description": "Text for the mail's `row.<column>` and `values.<name>` placeholders, keyed `row.<column>` / `values.<name>`. Omitted ones get sample text."
+          }
+        },
+        "required": [
+          "plugin",
+          "mail"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "send_test_mail",
+      "description": "Send one declared mail, as the draft renders it with sample data, to the person you work for (their account's address), its subject marked [Test]. Uses the admin's mail transport; counts against the site's hourly mail cap.\nUSE WHEN the operator wants to see a mail in their inbox. Never to anyone else: there is no recipient argument.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "The plugin's slug (`list_plugins`)."
+          },
+          "mail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "description": "The mail's name as `get_mail_design` lists it."
+          },
+          "values": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "description": "Text for the mail's `row.<column>` and `values.<name>` placeholders, keyed `row.<column>` / `values.<name>`. Omitted ones get sample text."
+          }
+        },
+        "required": [
+          "plugin",
+          "mail"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_gateway_mail",
+      "description": "Read how the live and the staging gateway send the mails visitors trigger (form, comment, sign-up mails): sender, SMTP server, caps (per address per 24h, all mails per hour, team mails per hour before the team gets one summary), which kind of key is stored (never the key), and the live gateway's last 24 hours (sent, failed, not set up, over a cap, held back).\nUSE BEFORE propose_set_gateway_mail, and when visitors' mails are reported missing (no key, no sender, a cap, or send errors).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "propose_set_gateway_mail",
+      "description": "Propose one gateway's sender address, sender name or caps for the mails visitors trigger. Read the current values first (get_gateway_mail); send ONLY what changes.\nUSE FOR: the operator names a sender or a cap, or a cap refused mails they want sent. Never propose a number or address the operator did not name.\nDO NOT USE FOR: the key (only a human pastes it, in Settings → Email: tell the operator), the SMTP server (Settings → Email), the admin's own transport (propose_set_email_config).\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "enum": [
+              "live",
+              "staging"
+            ]
+          },
+          "fromAddress": {
+            "description": "The sender address.",
+            "type": "string",
+            "maxLength": 254,
+            "format": "email"
+          },
+          "fromName": {
+            "description": "The sender name.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "perRecipientPerDay": {
+            "description": "Mails one visitor address gets within 24 hours.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "sitePerHour": {
+            "description": "Mails this gateway sends per hour, all recipients together.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          },
+          "teamPerHour": {
+            "description": "Team notifications per hour; beyond it the team gets one summary.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "required": [
+          "environment"
+        ],
+        "additionalProperties": false
+      },
+      "gated": true
+    },
+    {
       "name": "propose_set_visitor_ai",
       "description": "Propose the visitor AI's settings: on/off, provider, model, budgets (24 hours, 30 days, per conversation, staging per 24 hours), conversations at once, and ceilings that lower a plugin's limits (null = the plugin's).\nUSE FOR: the operator wants visitors' questions answered with AI (a site assistant plugin needs it before it can be activated), or a budget or limit changed. Read `get_visitor_ai` first.\nCORE RULES: send only what changes. Omit `model` with a new provider: its fastest model is chosen. Never propose a budget the operator did not name (when they name none, propose the stored ones). NEVER include an API key: the card asks the operator for it and you never see it.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
       "inputSchema": {
@@ -6932,7 +7299,7 @@
     },
     {
       "name": "list_data_imports",
-      "description": "List data imports, newest first: kind, source, how many rows, where each stands (draft | waiting-for-build | staged | live | undo-pending | undone | written). Then get_data_import for one report.",
+      "description": "List data imports, newest first: kind, source, how many rows, where each stands (draft | waiting-for-build | staged | live | undo-pending | removal-pending | undone | written). Then get_data_import for one report.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6941,9 +7308,22 @@
             "minLength": 1,
             "maxLength": 40
           },
-          "before": {
-            "type": "string",
-            "format": "date-time"
+          "cursor": {
+            "type": "object",
+            "properties": {
+              "createdAt": {
+                "type": "string"
+              },
+              "importId": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "required": [
+              "createdAt",
+              "importId"
+            ],
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
@@ -8412,7 +8792,7 @@
     },
     {
       "name": "get_plugin",
-      "description": "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), AI spend last 24h vs its cap. Never returns source.\nUSE FOR: when `list_plugins`' summary isn't enough: why it fails or a submission was rejected, what an inactive plugin adds before `activate_plugin`, whether it nears its AI cap.\nErrors: `core` = Caelo's fault; its line says whether the bug report was only recorded on this site or sent to the Caelo team -> repeat exactly, never say the team knows unless it says sent | `plugin` = the plugin's own code | `transient` = retried. Errors never switch a plugin off.",
+      "description": "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), its content-feed catch-up, AI spend last 24h vs its cap. Never returns source.\nUSE FOR: when `list_plugins`' summary isn't enough: why it fails or a submission was rejected, what an inactive plugin adds before `activate_plugin`, whether it nears its AI cap.\nErrors: `core` = Caelo's fault; its line says whether the bug report was only recorded on this site or sent to the Caelo team -> repeat exactly, never say the team knows unless it says sent | `plugin` = the plugin's own code | `transient` = retried. Errors never switch a plugin off.",
       "inputSchema": {
         "type": "object",
         "properties": {
