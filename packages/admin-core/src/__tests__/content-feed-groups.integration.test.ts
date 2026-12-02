@@ -2,7 +2,7 @@
 
 /**
  * #1843 (wave 4) — own rows of a group, and of linked pages, on the
- * content feed (docs/plugin-page-output.md "Groups" and "Linked pages").
+ * content feed (docs/content-feed.md "Groups" and "Linked pages").
  *
  * A subscription whose `ownRows` table names a `group` column gets the
  * pages of one group together: a page that comes again brings the others

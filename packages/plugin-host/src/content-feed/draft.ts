@@ -3,7 +3,7 @@
 /**
  * #1843 (wave 3) — the draft feed: modules, shared content, lists and pages
  * as editors and the AI change them, handed to every subscribing plugin
- * with the plugin's own rows for them (docs/plugin-page-output.md "The
+ * with the plugin's own rows for them (docs/content-feed.md "The
  * draft feed").
  *
  * Built on the entity change journal, no outbox of its own (CLAUDE.md §2):

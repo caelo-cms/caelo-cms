@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
 -- 1011 — the Stage audit on the content feed (#1843, wave 2;
--- docs/plugin-page-output.md "Content feed", "The Stage audit").
+-- docs/content-feed.md "Content feed", "The Stage audit").
 --
 --   plugin_feed_findings          per feed subscriber and staged page, the
 --                                 audit findings its handler answered for

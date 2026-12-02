@@ -1,6 +1,6 @@
-# Page output for plugins
+# The content feed
 
-Epic #1644, R1 (issue #1647); the content feed, issue #1843. With the `page_output` grant, a plugin subscribes to the **content feed**: Caelo reads what the plugin wants once, for every subscribed plugin together, and hands each plugin its part. A search index, a link checker or a sitemap of its own are then derived from what the site really publishes, not from drafts, and no plugin fetches core content piece by piece.
+Epic #1644, R1 (issue #1647, the page-output observer this grew from); the content feed, issue #1843. With the `page_output` grant, a plugin subscribes to the **content feed**: Caelo reads what the plugin wants once, for every subscribed plugin together, and hands each plugin its part. A search index, a link checker or a sitemap of its own are then derived from what the site really publishes, not from drafts, and no plugin fetches core content piece by piece.
 
 ```ts
 contentFeed: {
@@ -201,7 +201,7 @@ Caelo reads them once per chunk, as the plugin, on the render's branch (`package
 
 Per chunk, the core reads (the staged page store, the delivery state, the run's inputs once per run) do not grow with the number of subscribed plugins; each plugin adds one read per own-row table and one for its settings, whatever the number of its pages, batches or retries. `content-feed.integration.test.ts` measures it.
 
-### The Stage audit (wave 2)
+### The Stage audit
 
 Page checks in the Stage audit come only from the feed's findings; checks across pages are one call per audit.
 
@@ -209,10 +209,10 @@ Page checks in the Stage audit come only from the feed's findings; checks across
 
 **The audit facts.** The generator extracts them for every page a Stage reads, beside the output facts, with the extractor the audit's own checks use (`packages/plugin-host/src/audit-facts/`, re-exported by admin-core `quality/checks/page-facts.ts`): the HTML as it ships, the site's hosts (its origins and public domains) and the sitemap's alternates of the page (the seo pass's, before sitemap.xml is written). The staged page store keeps them (`stage_page_facts.audit_facts`), so a full pass and a plugin activated later read them too.
 
-**What the audit reads.** For each active plugin on the feed's terms (`feedAuditContributors`: a subscriber to the staged pages, or a plugin with a `siteAuditOperation`; one that still declares `auditFindingsOperation` keeps the older path below), the audit's job adds one check `plugin.<slug>`:
+**What the audit reads.** For each active plugin on the feed's terms (`feedAuditContributors`: a subscriber to the staged pages, or a plugin with a `siteAuditOperation`; the audit calls no plugin for page checks), the audit's job adds one check `plugin.<slug>`:
 
 - the stored findings (`feed-findings` report → `content_feed.audit_findings`, no plugin call): the most severe `MAX_FINDINGS_PER_CALL` of the staged pages, with the count, so the report says what it left out. The op also compares the plugin's deliveries with the staged page store: a staged page the plugin did not receive in its staged form fails the check with the pages and, when its handler failed on this Stage, the error (`plugin_feed_states.stage_error`). A partial set never reads as clean;
-- its whole-site call (`siteAuditOperation`, report `plugin-findings`, label `site`), once per audit: `{ pages, runId, pageUrlStyle }` → `{ findings }` (no `factBatches`). It goes through the audit's call ledger (`quality_audit_plugin_calls`, #1842), so a later attempt of the audit gets its recorded answer instead of running it again.
+- its whole-site call (`siteAuditOperation`, report `plugin-findings`, label `site`), once per audit: `{ pages, runId, pageUrlStyle }` → `{ findings }`. It goes through the audit's call ledger (`quality_audit_plugin_calls`, #1842), so a later attempt of the audit gets its recorded answer instead of running it again.
 
 **The audit waits for a plugin that is catching up.** While a subscriber's full pass runs or is asked for (`content_feed.status` `catching_up`), its findings of the staged pages are not all there. The audit's job is then not started: the audit stays `queued`, and the admin records for whom it waits and how far (`quality_audit_runs.feed_wait`, `quality_audits.set_feed_wait`): at the Stage's end (`startQualityAuditJob`) and on every tick (the reporting-job backstop's `listUnstarted`, which runs after the tick's `core:content-feed` slice, so the audit starts in the tick that ends the last pass). There is no time limit: the passes progress on the tick and the audit follows them. While it waits:
 
@@ -227,11 +227,11 @@ A pass that failed, or one that waits for a Stage to fill the store, does not ho
 
 **Cost.** Per chunk the findings add one statement pair for every plugin together. Per audit and plugin one read of its findings and one comparison of its deliveries with the store (`readScope: "site"`, once per audit), and one whole-site call. Before, a plugin's page checks were a call per batch of at most 200 pages, each reading what its pages needed, again on every attempt.
 
-### consent-manager on the feed (wave 3)
+### consent-manager on the feed
 
 Its embed verdicts and value hosts come from the draft feed (`feed.ts`, a pure function of the call: a changed instance's hosts replace its stored ones, and its module, when it did not change itself, comes in the `more` call with its rows read after they were stored). Its render hooks read nothing (`renderOwnRows`). Its audit is one `siteAuditOperation`: the verdicts still pending (one read) and their modules. There are no page findings: a module nobody ruled on is left out of the built page, so the page carries nothing a finding could point at, and one decision resolves it everywhere. Measured at searchVIU's shape (331 pages, 65 modules, an instance per placement; `consent-feed-measure.integration.test.ts`, the same file on main before the move), its storage operations: catch-up after activation 57 → 21, one change batch 8 → 8 (reads 5 → 5, bounded whatever the site's size), one editor preview 19 → 12, one Stage 27 → 16, the audit call 2 → 1 (and one read of the pending modules instead of every module).
 
-### international-site's Stage audit on the feed (wave 4)
+### international-site's Stage audit on the feed
 
 Before, core called the plugin once with every staged page and once per batch of a hundred pages with their facts, and every batch call read what its rules needed again: the glossary, the neutral terms, the site's home, the shared content of its pages, the variant rows of the pages its facts named and other plugins' texts (#1632, #1721 had already cut that to what a batch names). Now:
 
@@ -271,15 +271,50 @@ The marker is a build's own because a `renderId` means an editor preview to the 
 - **Page staleness.** A source page comes when it changed or a content instance it shows did, with its language versions (its group) in the same call: an up-to-date version whose fingerprint no longer matches is flagged, except one that only lacks the source's first meta description (it has its own) or that was made before page properties joined the fingerprint and has them translated. A version's own change brings its source along, which is no change of the source. A change is compared exactly; a full pass as a rebuild compares (a backfilled fingerprint counts).
 - **Chrome staleness.** A changed module or instance re-checks the layout chrome (a run input: every placement, so a removed module that shifts the others is seen) and the call's shared instances (with their module).
 - **List translations.** The call's lists and instances (an instance comes when it changed, its module's fields changed, or a page it is on changed its placements or its language) are reconciled with the texts other plugins offer (a run input), per target as before (`list-reconcile.ts`). Orphaned rows a production build made live (`runInputs.liveBuild`) are collected in two calls: their targets come through `needs`, are reconciled first (an entry restored since keeps its rows), and the rest is deleted.
-- **Every item again.** A change of the site's languages or a removed language version asks for a full pass of the draft (`requestFullPass`); a list or page type change starts one by itself. The pass walks every page, instance, module and list on main; its last call re-checks the layout chrome and the offered texts, and records the source-fingerprint backfill as done.
+- **Every item again.** A change of the site's languages or a removed language version asks for a full pass of the draft (`requestFullPass`); a list or page type change starts one by itself. The pass walks every page, instance, module and list on main; its last call re-checks the layout chrome and the offered texts. A list or instance deleted while the plugin did not follow the journal comes to the pass's end as gone (`goneFrom`, below), so its rows are orphaned as a delivered deletion would orphan them.
 
-The handler reads its own rows in bulk where they are not keyed to an item: the chrome variants (one read per call), a target's list translations (by target), the languages of the pages an instance is on, the orphaned rows (by status, once per production build). Core content never.
+The handler reads its own rows where they are not keyed to an item, each as one bulk read per call, never per item: the chrome variants (once per call), the list translations of the call's targets (by target, 1,000 per read), the languages of the pages the call's instances are on (one read), the orphaned rows (by status, once per production build). This is the rule for every handler ("Reads a handler makes of its own rows" below). Core content never.
 
 What it derives is the same as before, step for step (`international-site-staleness-parity.integration.test.ts`, golden file written by the consumer at 8b57591a9: thirteen edits on a site in two languages, the three kinds after each). The same file resets what the plugin derived and has a full pass, resumed after every chunk, derive it again (maintained == full pass), and links a version and edits its source in a chat: main sees nothing until the chat's Stage. `content-feed-draft-fanout.integration.test.ts` covers the feed's side.
 
-### Later waves (#1843)
+### A full pass ends where normal delivery ends (`goneFrom`)
 
-- **Wave 5, measurement before activation.** No shipped plugin declares `changeConsumer` any more; the field and its host code go with this wave (PR #1845's "What is now unused"). Every feed handler runs in the sandbox against generated sites of 50 and 5,000 pages; the cost per page goes on the approval card and blocks activation only when it grows with the site. The older `auditFindingsOperation` (`factBatches`, `batchPages`) is declared by no shipped plugin any more and goes from core.
+A full pass is the rebuild from source: it must leave the plugin's derived state exactly as normal delivery would, also for an item deleted while the plugin did not follow the journal (it was not active, or its cursor fell behind the journal's horizon). A pass walks only the items that exist, so such an item never comes. A draft subscription therefore names the own columns that point at items of its kind, as they are or behind a prefix:
+
+```ts
+{ name: "draft_lists", feed: "draft", items: "lists", lines: "main",
+  goneFrom: [
+    { table: "list_value_translations", column: "target", prefix: "list:" },
+    { table: "term_translations", column: "list_id" },
+  ] }
+```
+
+At the pass's end Caelo reads each column's distinct values once, asks which of the items they name still exist on main (`content_feed.draft_exists`, 1,000 per read), and hands the gone ones to the handler with no content, in chunks, as their deletions would have come. Rows of `ownRows` tables declared `keepWhenGone` are handled the same way; other own rows of a gone item are removed by Caelo. international-site declares its list translations' targets, so a deleted list or instance has its rows orphaned by the pass (`international-site-lists.integration.test.ts`, "a list deleted while the plugin did not follow the journal").
+
+### Reads a handler makes of its own rows
+
+A handler receives the rows keyed to its call's items, and its run-input tables once per run. It may read other rows of its own storage when they are not keyed to an item (international-site's chrome variants, a target's list translations), as **one bulk read per call** (`readByKeys` with every key, `readAll` once, `list` with `anyOf`), never one read per item: the measurement before activation refuses a handler whose cost per page grows with the site, and the validator's writing hint names a read inside a loop.
+
+### Measurement before activation
+
+Decision 5 of #1843. Before a plugin runs, every content-feed handler is measured on two generated sites, of 50 and of 5,000 pages (`packages/plugin-host/src/cost-measure/`): pages with their output and audit facts, modules, shared content and lists. Each subscription gets a full pass twice, as the feed calls it (chunks, own rows and run inputs handed over, the needs round, the answers stored); the plugin's own storage and search collections are held in memory, so no database is touched. The second pass counts what the handler asked of its storage: calls, and rows handed back, per page.
+
+- **Only growth refuses.** A cost per page that is more than twice the small site's on the large one, and above a small allowance a page's own keyed reads stay under, refuses activation. The refusal names the handler, what grew per page, the call that read the most, and the next step (read by the keys of the call's pages, subscribe, read a table every page needs once per run). A feed rule broken during the measurement (a core read, asking for more than a chunk carries) refuses with the host's own words.
+- **Runtime-installed plugins** are measured in the Deno sandbox when an approved installation is activated (`activateApprovedExternalPlugin`, after the inspection); a growing cost refuses the activation.
+- **Shipped plugins** get the same measurement in CI (`packages/admin-core/src/quality/__tests__/shipped-feed-cost.test.ts`, all ten). A shipped release that waits for the Owner (#1420) shows the measured cost per page on its approval card (`plugins.preview_approve_release`, the proposal's preview): "Measured before activation: what it reads per page does not grow with the site.", then per handler its own rows read per page on each site.
+- **The writing hint.** The validator names a storage or core read inside a loop or an iterating callback (`ValidationResult.warnings`, kind `fetch-in-loop`); `submit_plugin` appends it to its result. It refuses nothing: the measurement decides.
+
+What the measurement does not cover yet: the whole-site audit call and the render points (their reads are core reads through the broker, which the in-memory model does not answer), and a plugin's behaviour that depends on data the generated site lacks (international-site without languages judges nothing). The shipped plugins' measured costs are in PR #1845.
+
+### Cancellation down to the statement
+
+A caller that gives up stops the plugin's SQL it started. `withCancellation(signal, fn)` (query-api `cancellation.ts`) makes every transaction the adapter opens for `fn` cancellable: one asked for after the abort takes no connection, and a running one carries a tag of its own in `application_name` (`caelo/<op>#<id>`), so the abort cancels exactly its backend's statement (`pg_cancel_backend`); the transaction rolls back and the operation answers that it was cancelled. `runPluginOperation({ signal })` runs the handler in that scope, so every storage and broker call of the plugin (in-process or from the sandbox) stops with its caller.
+
+Wired today: a Stage audit's whole-site call. Its call ledger renews the call's claim while it runs; a renewal that finds the claim gone (the audit ended: a newer Stage superseded it) aborts the call, and the plugin's running statement ends (`quality-audit-plugin-calls.integration.test.ts`, on a read waiting on a lock). An audit that ended while its plugin ran stops its job instead of running Lighthouse. Feed deliveries during a stopped Stage and plugin calls of a request that ended are the next callers to pass their signal (#1843's follow-up).
+
+### The journal consumer
+
+Since #1843 a plugin follows the change journal only through its draft subscriptions: its consumer is `feed:<plugin id>`, drained with every other subscriber's (`change-consumer-loop.ts`). The declared `changeConsumer` is gone; a manifest that still names it, or the removed `auditFindingsOperation`, is refused with the next step. On an install updated from a release before #1843, the draft consumer retires the plugin's old `plugin:<id>` consumer when it is created; a later contract release deletes what is left, together with the page-output observer's four tables.
 
 ## What a handler may write
 

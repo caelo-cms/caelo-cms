@@ -236,31 +236,6 @@ What the tables say:
 
 Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_workers_per_gather = 0` whatever the server's defaults are (`CONNECTION_SETTINGS`, the Query API's adapter), so a plan above `jit_above_cost` (100,000) is no longer compiled. What the count in the flow profile says is which statements a server default of `jit = on` compiled before: at 362 pages no statement of these flows is planned above the threshold after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
 
-## The audit's plugin check at 50,000 pages (#1721)
-
-A Stage audit's plugin check (`docs/quality-checks.md`, "Plugin contributions") makes one call plus one per fact batch, each a report from the audit's job to the admin, under the check's 5-minute ceiling. `scripts/scale-gate/audit-check.ts` measures it on the seeded fixture without the admin server: it starts a real job attempt for an audit of its own, sends every call through the reporting-job path (the token, the schemas, upload parts over 1 MB) to the admin's handler in the same process, and can add a round trip per report (`--rtt-ms`, the job → IAP → admin leg on Google Cloud). It renders the staged pages itself (header menu, hreflang of the page's language group, 40 paragraphs with 5 links, footer), since the fixture builds no Stage. Per run it prints the check's time, the calls and reports, the payload per call and, at concurrency 1, the statements per call.
-
-```sh
-CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
-  bun scripts/scale-gate/audit-check.ts --concurrency 1,2,4,8 --rtt-ms 0,100 --out /tmp/sg/audit.json
-```
-
-It runs every active plugin that contributes findings, one after the other as a full audit asks them (`--slugs a,b` for some), and prints per plugin its broker calls by operation, its database statements and their execution time; `--seo-mapping` maps a page type to a schema type first, so the seo plugin's structured-data rules read every batch's page types.
-
-`--legacy-call` runs a tree from before #1721 (the before half of a comparison; copy the script into it). Measured on 2026-11-25 (M3 Pro, Bun 1.4.4, local Postgres 17 without the CPU cap, the job and the admin in one process), international-site, 50,000 pages in 15,000 language groups, 500 batches of 100:
-
-| | before (main ad4754b5c) | after, 1 at a time | after, 4 at a time |
-|---|---|---|---|
-| check, no added round trip | 302.6 s | 129.6 s | 123.5 s |
-| check, 100 ms per report | 450.8 s | 224.5 s | 127.4 s |
-| calls / reports (upload parts) | 501 / 3,010 (2,509) | 501 / 1,507 (1,006) | 502–505 / 1,513 |
-| first call payload | 3.65 MB | 3.65 MB | 3.65 MB |
-| batch call payload, mean | 4.96 MB | 1.31 MB | 1.31 MB |
-| sent in all | 2.77 GB | 0.75 GB | 0.75 GB |
-| statements per batch call (reports included) | 233 | 193 | — |
-
-The findings were the same in every run (15,004 before filing, one hash). A batch call's payload is now its facts (about 13 KB per page) and its own pages; the page list goes once, with the first call. With 2 at a time the check took 142 s (100 ms) and 173 s (no round trip), with 8 172 s and 179 s: past 4 the admin answered some reports busy and the job sent them again, which is why the check runs at most 4 at once (`PLUGIN_AUDIT_BATCH_CONCURRENCY`). Without a round trip one process does both sides, so concurrency gains little here; on Google Cloud the job and the admin are separate machines. Not measured: the db-f1-micro CPU share and a Cloud Run admin with one vCPU.
-
 ## Collections: the search engine at 50,000 pages (#1652)
 
 The collection engine (`packages/collection-index`, `plugin-collections.md`) has its own harness, since it runs without the admin: `bun run packages/collection-index/bench/run.ts` (`BENCH_PAGES`, default 50,000 synthetic pages: Zipf-distributed vocabulary, 70 % English, 30 % German, log-normal page length with a median of 550 words, shared blocks). Measured on one core (M3 Pro, Bun 1.4.4), with segment format 3 (#1777, 2026-11-27):
@@ -298,30 +273,6 @@ The binary codes alone are coarse: a fixed 200 candidates lost two fifths of the
 
 On a Cloud Run gateway with one vCPU (searchviu.com, 322 pages with link texts and semantic search, 2026-11-26, before #1745's warm-up): the first search of a cold instance took 11 s (the query model's load and about 130 files read one by one from the store), each later new query 0.6–0.7 s (11–27 files it had not read yet), one fully cached 29 ms on an M3. With #1777 that index is one pack per collection, the model's load is a third of what it was, and the popular queries' vectors come with the release. The first search there is to be measured once a release ships it, and so is whether Firebase Hosting's CDN keeps the cacheable answers and release keys (`docs/dev/firebase-hosting-behaviour.md`).
 
-## A full audit on a busy database (#1839)
-
-`scripts/scale-gate/audit-attempts.ts` runs one whole Stage audit on the seeded fixture through its job's attempts: it stages the fixture's published pages on a local origin (`staged-site.ts` renders them as `audit-check.ts` does), queues a full audit (Lighthouse included, as every Stage outside a chat), and runs the attempts in this process through the real report handler until the audit ends: core's checks, every active plugin's check, and a Lighthouse stand-in that takes `--lighthouse-ms` and reads nothing. Every operation first waits for one of `--db-slots` shared database slots and holds it `--db-ms`, so concurrent work queues as on a fifth of a CPU, and the plugin call budget (`--budget-ms`, 60 s in production) scales to the local speed. Per attempt it prints how it ended, its time, the operations, the plugins' broker calls and the statements with their execution time.
-
-```sh
-CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=331 bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json
-CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
-  bun scripts/scale-gate/audit-attempts.ts --db-ms 300 --budget-ms 5000 --lighthouse-ms 0 --out /tmp/sg/attempts.json
-```
-
-The script also runs on a tree from before #1839 (copy it and `staged-site.ts` there). Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17), 331 pages in 99 language groups, every shipped plugin active, the seo plugin mapping a page type:
-
-| | before (main 3aa547236) | after |
-|---|---|---|
-| no added load: attempts, time | 1, 1.3 s | 1, 1.2 s |
-| no added load: operations, plugin broker calls, statements, statement time | 224, 156, 1,597, 230 ms | 246, 156, 1,697, 290 ms |
-| `--db-ms 40 --budget-ms 2000 --lighthouse-ms 3000` | errored in attempt 1, 13.1 s (`plugin "international-site" (facts batch 1) did not finish within 2000 ms`): the late answers came in before the attempt ended, so the timeouts were recorded as the audit's failure | completed in attempt 2, 18.8 s; plugin broker calls 146 + 13; Lighthouse once |
-| `--db-ms 300 --budget-ms 5000 --lighthouse-ms 0` | errored after 3 attempts, each deferred on `plugin-findings`, 102 s; plugin broker calls 44 + 44 + 44, the same calls every time, never past international-site's first call | completed in attempt 3, 117 s; plugin broker calls 44 + 115 + 3, every call once |
-
-The extra operations without load are the ledger's claim and record of each of the 11 plugin calls; the extra statement time is mostly the recorded answers. Under load the before half reproduces the production pattern: the same plugin work in every attempt, until the attempts run out.
-
-A run leaves its audit rows; the next run's Stage supersedes them. An integration test run with `CAELO_TEST_DB_RESET=1` empties the fixture: seed it again first.
-
-
 ## The audit on the content feed (#1843)
 
 `scripts/scale-gate/audit-feed.ts` measures a Stage audit with the plugins' page checks on the content feed, on the same seeded fixture, in three steps: `catch-up` (the first Stage fills the staged page store through the generator's own collector, then the subscribers' full passes deliver every page: what activation costs, once), `stage` (a Stage that changed `--changed` pages: what each later Stage's delivery costs) and `audit` (one full audit through its job, as `audit-attempts.ts` runs it). Per step it prints the operations, the audit's reports by plugin and label, the core operations each plugin called through the broker, and the statements with their execution time.
@@ -348,3 +299,26 @@ Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17, no added load), 33
 | a Stage with 5 changed pages | 35 | 238, 31 ms | 4, 5 |
 
 The seo plugin's page checks no longer run in the audit: they run where its pages are delivered, once per changed page, and the audit reads what they found; its checks across pages are one call per audit, whatever the number of attempts (the call ledger). What still dominates the audit's plugin cost is the two plugins on the older path; waves 3 and 4 move them.
+
+### Wave 5: a busy database, fewer plugins, and main side by side
+
+`audit-feed.ts --db-ms N --budget-ms M` gives the audit a database of fixed capacity (every operation of the audit waits for one slot and holds it N ms), as `audit-attempts.ts` did before #1843 (removed with the plugins' page calls): a plugin call can then outlast its budget and the audit takes another attempt, each attempt reported. `--plugins a,b` activates only those shipped plugins.
+
+Measured on 2026-12-02 (M3 Pro, Bun 1.4.4, local Postgres 17), 331 pages in two languages, the seo plugin mapping a page type, each run on a freshly created and seeded database; before = `audit-attempts.ts --lighthouse-ms 0` on origin/main 404a9564e, after = this branch:
+
+| One full audit | before (main) | after (#1843) |
+|---|---|---|
+| no added load: operations, statements | 251, 1,722 | 110, 954 |
+| plugins' broker calls in the audit | 158 (international-site 103, consent-manager 43, seo 10, forms 2) | 53 (international-site 38, consent-manager 9, seo 4, forms 2): one whole-site call each |
+| plugin page calls in the audit | 7 (seo 3, international-site 4 fact batches) | 0: page findings are read, 1 read per feed plugin |
+| busy (25 ms per operation, 1.5 s call budget): attempts | 2 (the first deferred on 4 international-site batches and seo's call) | 2 (the first deferred on a whole-site call) |
+| busy: operations, statements, all attempts | 302, 1,974 | 158, 1,203 |
+| busy: the second attempt's plugin calls | international-site 3, seo 8 broker calls (the batches again) | none: the ledger answers, the stored findings are read again (3 reads) |
+
+| The feed (after only) | all 10 shipped plugins (3 stage-feed subscribers) | seo and site-search only |
+|---|---|---|
+| catch-up (first Stage + full passes): operations, statements | 200, 2,212 | 158, 1,440 |
+| a Stage with 5 changed pages: operations, statements | 44, 307 | 35, 243 |
+| the audit: operations, statements | 110, 954 | 44, 582 |
+
+The core's reads per chunk do not depend on how many plugins subscribe (one read of the staged pages, one of every subscriber's delivery state, one write of the deliveries, one progress step: wave 1's 4.67 statements per chunk with 1, 2 and 4 subscribers). What the third subscriber adds is its own: international-site's rows keyed to the chunk's pages and groups, and its whole-site call. A retry adds no plugin work.

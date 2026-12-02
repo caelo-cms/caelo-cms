@@ -26,6 +26,7 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     `- Requestable capabilities: ${externallyRequestable()}. Any other is refused.\n` +
     `- Not available yet, refused: ${externallyUnavailableDeclarations()}; render a widget in the browser from its \`component\`.\n` +
     "- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` gives `ctx.email.queue` of the plugin's `mailTemplates` (from a worker, the Owner panel or an approved tool call) and `unsubscribeLink`; no `send`.\n" +
+    "- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Activation measures each feed handler on sites of 50 and 5,000 pages and refuses one whose cost per page grows; the result names reads inside loops as writing hints.\n" +
     "- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
   schema: submitPluginToolInput,
   inputSchema: {

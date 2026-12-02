@@ -1,6 +1,6 @@
 # The site search plugin
 
-Epic #1644, issue #1651. `packages/plugins/site-search` is the visitors' search for sites with up to 50,000 pages. It is the first user of page output (`plugin-page-output.md`), collections and collection operations (`plugin-collections.md`), batch jobs (`plugin-batches.md`), configuration (`plugin-config.md`) and embedding models (`dev/embedding-models.md`). The operator says "we need a search, mostly for products"; the skill `site-search-setup` tells the AI how to build and tune it.
+Epic #1644, issue #1651. `packages/plugins/site-search` is the visitors' search for sites with up to 50,000 pages. It is the first user of page output (`content-feed.md`), collections and collection operations (`plugin-collections.md`), batch jobs (`plugin-batches.md`), configuration (`plugin-config.md`) and embedding models (`dev/embedding-models.md`). The operator says "we need a search, mostly for products"; the skill `site-search-setup` tells the AI how to build and tune it.
 
 ## What counts
 

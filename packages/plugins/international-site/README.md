@@ -167,7 +167,7 @@ may decide on such a text, so the rules are stricter than a menu label's:
   `pagePropertyMoves` counts the page property translations still
   waiting for the move (`translate_all_stale` does it).
 - The checks below reach the Stage audit two ways (#1843,
-  docs/plugin-page-output.md "international-site's Stage audit on the
+  docs/content-feed.md "international-site's Stage audit on the
   feed"): `content_feed` (the plugin's `contentFeed` handler,
   `src/feed.ts`) answers each staged page's findings from what Caelo hands
   it, whole language groups per call, and reads nothing; `site_audit`
@@ -286,7 +286,7 @@ text in its own section.
 
 `src/audit-rules.ts` (the rules, pure), `src/feed.ts` (the content-feed
 handler, pure), `src/site-audit.ts` (the whole-site call). Since #1843 the
-checks come two ways (docs/plugin-page-output.md, "international-site's
+checks come two ways (docs/content-feed.md, "international-site's
 Stage audit on the feed"):
 
 - **Per language group, from the content feed.** Caelo hands the handler

@@ -3684,7 +3684,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * the pages that changed and in a full pass for every page. Needs the
    * `page_output` grant. In a feed call the plugin may write only its
    * collections and its private storage, and reads no core content itself
-   * (docs/plugin-page-output.md "Content feed").
+   * (docs/content-feed.md "Content feed").
    */
   readonly contentFeed?: ContentFeedManifest;
   /**

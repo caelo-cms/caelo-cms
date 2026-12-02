@@ -3,7 +3,7 @@
 /**
  * #1843 — the content feed's full pass and status, the bookkeeping side
  * (the runner is the plugin host's `content-feed/pass.ts`, on the
- * scheduler tick; docs/plugin-page-output.md "The full pass"):
+ * scheduler tick; docs/content-feed.md "The full pass"):
  *
  *   content_feed.ensure_passes  start the pass of every plugin whose
  *                               digest moved (or that asked)

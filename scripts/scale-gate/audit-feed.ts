@@ -26,6 +26,13 @@
  *   CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://… \
  *     bun scripts/scale-gate/audit-feed.ts --changed 5 --out audit-feed.json
  *
+ * Wave 5: `--db-ms N` (with `--db-slots`, `--budget-ms`) gives the audit a
+ * database of fixed capacity, as `audit-attempts.ts` did before #1843:
+ * every operation of the audit waits for a slot and holds it N ms, so a
+ * plugin call can outlast its budget and the audit takes more attempts;
+ * each attempt is reported. `--plugins a,b` activates only those shipped
+ * plugins (the cost per chunk with fewer subscribers).
+ *
  * Compare step 3 with `audit-attempts.ts` on a tree from before #1843
  * (it was removed with the plugins' page calls).
  */
@@ -47,7 +54,7 @@ import {
 } from "../../apps/static-generator/src/page-output.ts";
 import { inProcessBudget } from "../../packages/admin-core/src/job-capacity/budget.ts";
 import { buildReferenceGate } from "../../packages/admin-core/src/ops/content/link-integrity.ts";
-import { commitContentFeedRun } from "../../packages/admin-core/src/ops/content_feed.ts";
+import { commitContentFeedRun } from "../../packages/admin-core/src/ops/content_feed_commit.ts";
 import { sampleMetrics } from "../../packages/admin-core/src/quality/__tests__/fixtures/sample-metrics.ts";
 import {
   type PluginCallLane,
@@ -61,6 +68,7 @@ import { createCoreCheckRegistry } from "../../packages/admin-core/src/quality/c
 import type { AuditJob } from "../../packages/admin-core/src/quality/lighthouse-protocol.ts";
 import type { AuditJobResult } from "../../packages/admin-core/src/quality/lighthouse-runner.ts";
 import { registerAdminOps } from "../../packages/admin-core/src/register.ts";
+import { runReportingJobBackstop } from "../../packages/admin-core/src/reporting-jobs/backstop.ts";
 import { runInProcessAttempt } from "../../packages/admin-core/src/reporting-jobs/in-process.ts";
 import type { JobReporter } from "../../packages/admin-core/src/reporting-jobs/job-reporter.ts";
 import { startReportingJob } from "../../packages/admin-core/src/reporting-jobs/launcher.ts";
@@ -97,6 +105,12 @@ async function main(): Promise<void> {
     );
   const adminUrl = requireEnv("ADMIN_DATABASE_URL");
   const changed = Number(arg("changed", "5"));
+  const dbMs = Number(arg("db-ms", "0"));
+  const dbSlots = Number(arg("db-slots", "1"));
+  const budgetMs = Number(arg("budget-ms", "60000"));
+  const only = arg("plugins", "");
+  const plugins =
+    only === "" ? SHIPPED_PLUGINS : SHIPPED_PLUGINS.filter((p) => only.split(",").includes(p.slug));
   const out = arg("out", "audit-feed.json");
   const adapter = new DatabaseAdapter({
     adminDatabaseUrl: adminUrl,
@@ -112,18 +126,20 @@ async function main(): Promise<void> {
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: SHIPPED_PLUGINS.map((definition) => ({ definition })),
+    testPlugins: plugins.map((definition) => ({ definition })),
   });
   if (report.failed.length > 0)
     throw new Error(`plugin bootstrap: ${JSON.stringify(report.failed)}`);
   // searchVIU's shape: a page type mapped to a schema type.
-  const mapped = await runPluginOperation({
-    invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-    pluginSlug: "seo",
-    operationName: "set_schema_mappings_many",
-    args: { mappings: [{ pageType: "news", schemaType: "NewsArticle", roles: {} }] },
-  });
-  if (!mapped.ok) throw new Error(`seo mapping: ${JSON.stringify(mapped.error)}`);
+  if (plugins.some((p) => p.slug === "seo")) {
+    const mapped = await runPluginOperation({
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: "seo",
+      operationName: "set_schema_mappings_many",
+      args: { mappings: [{ pageType: "news", schemaType: "NewsArticle", roles: {} }] },
+    });
+    if (!mapped.ok) throw new Error(`seo mapping: ${JSON.stringify(mapped.error)}`);
+  }
 
   const admin = new SQL(adminUrl);
   const superuser = new SQL(requireEnv("PG_SUPERUSER_URL"));
@@ -138,9 +154,22 @@ async function main(): Promise<void> {
 
   // What each step costs: operations, the audit's reports, statements.
   let operations = 0;
+  // The audit's database of fixed capacity (`--db-ms`): one slot queue.
+  let busy = false;
+  let free = dbSlots;
+  const waiting: (() => void)[] = [];
+  const slot = async () => {
+    if (free > 0) free -= 1;
+    else await new Promise<void>((r) => waiting.push(r));
+    await Bun.sleep(dbMs);
+    const next = waiting.shift();
+    if (next) next();
+    else free += 1;
+  };
   const run = adapter.runOperation.bind(adapter);
   adapter.runOperation = (async (...a: Parameters<typeof run>) => {
     operations += 1;
+    if (busy && dbMs > 0) await slot();
     return run(...a);
   }) as typeof adapter.runOperation;
   const reports = new Map<string, number>();
@@ -308,27 +337,64 @@ async function main(): Promise<void> {
         references: sources.references,
         render: { failures: async () => ({ failures: [], total: 0 }) },
       }),
-      reportedFeedAudit(reporter, lane, feedAuditContributors(), "directory"),
+      reportedFeedAudit(reporter, lane, feedAuditContributors(), "directory", {
+        callTimeoutMs: budgetMs,
+      }),
     );
   };
+  // Each attempt of the audit, measured on its own (a later attempt must
+  // not repeat the plugins' work: their page findings are read, their
+  // whole-site calls answered by the call ledger).
+  const attempts: Record<string, unknown>[] = [];
+  const launcher = {
+    label: "audit-feed",
+    capacity: async () => inProcessBudget(),
+    launch: async (order: JobOrder) => {
+      await superuser.unsafe("SELECT pg_stat_statements_reset()");
+      reports.clear();
+      resetPluginRuntimeStats();
+      const opsBefore = operations;
+      const t0 = performance.now();
+      const outcome = await runInProcessAttempt({ adapter, registry }, order, (reporter) =>
+        runQualityAuditJob(reporter, {
+          checks,
+          env: { provider: "", stagingBaseUrl: `http://127.0.0.1:${server.port}` },
+          runJob: lighthouse,
+        }),
+      );
+      const after = await db();
+      const a = {
+        attempt: order.attempt,
+        outcome,
+        ms: Math.round(performance.now() - t0),
+        operations: operations - opsBefore,
+        statements: after.statements,
+        execMs: Math.round(after.execMs),
+        auditReports: Object.fromEntries([...reports].sort()),
+        brokerCalls: Object.fromEntries(
+          pluginRuntimeStats().map((p) => [
+            p.slug,
+            Object.values(p.opCost).reduce((n, c) => n + c.calls, 0),
+          ]),
+        ),
+      };
+      console.log("[audit-feed] attempt", JSON.stringify(a));
+      attempts.push(a);
+      return `audit-feed-${order.attempt}`;
+    },
+  };
+  busy = true;
   await measure("audit", async () => {
-    await startReportingJob({ adapter, registry }, "quality_audit", auditRunId, {
-      launcher: {
-        label: "audit-feed",
-        capacity: async () => inProcessBudget(),
-        launch: async (order: JobOrder) => {
-          await runInProcessAttempt({ adapter, registry }, order, (reporter) =>
-            runQualityAuditJob(reporter, {
-              checks,
-              env: { provider: "", stagingBaseUrl: `http://127.0.0.1:${server.port}` },
-              runJob: lighthouse,
-            }),
-          );
-          return `audit-feed-${order.attempt}`;
-        },
-      },
-    });
+    await startReportingJob({ adapter, registry }, "quality_audit", auditRunId, { launcher });
+    for (let tick = 0; tick < 5; tick += 1) {
+      const status = await op<{ run: { status: string } | null }>("quality_audits.get", {
+        auditRunId,
+      });
+      if (status.run?.status !== "running" && status.run?.status !== "queued") break;
+      await runReportingJobBackstop({ adapter, registry }, { launcher });
+    }
   });
+  busy = false;
   const final = await op<{
     run: { status: string; errorMessage: string | null; problemCount: number } | null;
   }>("quality_audits.get", { auditRunId });
@@ -336,6 +402,10 @@ async function main(): Promise<void> {
     pages: rows.length,
     changed,
     feedContributors: feedAuditContributors(),
+    dbMs,
+    dbSlots,
+    budgetMs,
+    attempts,
     status: final.run?.status ?? null,
     errorMessage: final.run?.errorMessage ?? null,
     steps,

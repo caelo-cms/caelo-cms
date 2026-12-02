@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The content feed (#1843, docs/plugin-page-output.md "Content feed"):
+ * The content feed (#1843, docs/content-feed.md "Content feed"):
  * Caelo reads once and hands every plugin what it subscribed to.
  *
  * A plugin declares one handler operation and its subscriptions. Core
@@ -268,7 +268,70 @@ const subscription = z
   })
   .strict();
 
-/** Manifest form of `contentFeed`. */
+/**
+ * Manifest form of `contentFeed` (docs/content-feed.md). One handler
+ * (`operation`) serves every subscription; a call says which feed and
+ * subscription it is for. The handler reads no core content: it gets what
+ * it subscribed to, answers rows, search entries or findings, and names
+ * anything else in `needs`. Before activation every handler is measured on
+ * generated sites of 50 and 5,000 pages; a cost per page that grows with
+ * the site refuses activation.
+ *
+ * @example
+ *   // The staged pages of each Stage, with their facts and own rows:
+ *   // index each page's title, keyed by its id.
+ *   contentFeed: {
+ *     operation: "feed",
+ *     subscriptions: [{ name: "pages", feed: "stage", items: "pages", details: ["output"],
+ *                       ownRows: [{ table: "page_index", key: "page_id" }] }],
+ *   },
+ *   operations: {
+ *     feed: async (_ctx, args: ContentFeedArgs) => ({
+ *       rows: { page_index: { upsert: args.pages.map((p) => ({
+ *         key: { page_id: p.pageId }, values: { title: p.output?.title ?? "" } })) } },
+ *       // Page checks: stored per page, read by the Stage audit.
+ *       findings: args.pages.filter((p) => !p.output?.metaDescription).map((p) => ({
+ *         rule: "no-description", severity: "warning", pageId: p.pageId,
+ *         message: "No description: the page has no meta description — write one." })),
+ *     }),
+ *   },
+ *
+ * @example
+ *   // Draft changes of modules and shared content, on every branch: judge
+ *   // what changed and keep a verdict row per module (lands on the branch).
+ *   contentFeed: {
+ *     operation: "feed",
+ *     subscriptions: [
+ *       { name: "modules", feed: "draft", items: "modules", lines: "all",
+ *         ownRows: [{ table: "verdicts", key: "module_id" }] },
+ *       { name: "content", feed: "draft", items: "sharedContent", lines: "all", details: ["module"] },
+ *     ],
+ *   },
+ *   operations: {
+ *     feed: async (_ctx, args: ContentFeedDraftArgs) => ({
+ *       rows: { verdicts: {
+ *         upsert: args.modules.filter((m) => m.content).map((m) => ({
+ *           key: { module_id: m.id }, values: { embeds: /<iframe/.test(m.content?.html ?? "") } })),
+ *         delete: args.modules.filter((m) => !m.content).map((m) => ({ module_id: m.id })),
+ *       } },
+ *     }),
+ *   },
+ *
+ * @example
+ *   // Draft pages with their placements, and lists with their entries; a
+ *   // table every call needs is a run input, read once per run. A list
+ *   // deleted while the plugin was off comes to a full pass's end as gone.
+ *   subscriptions: [
+ *     { name: "pages", feed: "draft", items: "pages", lines: "main", details: ["content"] },
+ *     { name: "lists", feed: "draft", items: "lists", lines: "main",
+ *       goneFrom: [{ table: "list_notes", column: "list_id" }] },
+ *   ],
+ *   runInputs: { ownTables: ["settings"] },
+ *
+ * @example
+ *   // The plugin's own written rows as items (a tool wrote them in a chat):
+ *   subscriptions: [{ name: "own", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" }],
+ */
 export const contentFeedManifest = z
   .object({
     /** The handler operation; it must be in `operations`. */

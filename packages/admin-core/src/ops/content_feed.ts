@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1843 — the content feed's bookkeeping (docs/plugin-page-output.md
+ * #1843 — the content feed's bookkeeping (docs/content-feed.md
  * "Content feed"). The plugin host calls these while it serves a Stage's
  * build and while it runs full passes on the scheduler tick:
  *

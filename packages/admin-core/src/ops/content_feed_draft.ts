@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1843 (wave 3) — the draft feed's bookkeeping (docs/plugin-page-output.md
+ * #1843 (wave 3) — the draft feed's bookkeeping (docs/content-feed.md
  * "The draft feed"). The draft feed is a change-journal consumer per
  * subscribing plugin (`feed:<plugin id>`): its batches are the journal's,
  * and its full pass is the consumer's resumable rebuild, which walks the

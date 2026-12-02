@@ -8,7 +8,7 @@
  * instances) in five phases: catching up after activation, one change
  * batch (an embed's vendor and a module's markup), one editor preview, one
  * Stage, and the Stage audit's consent call. The same file ran on main before the move
- * (docs/plugin-page-output.md "Cost"; the numbers are in PR #1845).
+ * (docs/content-feed.md "Cost"; the numbers are in PR #1845).
  *
  * It asserts the shape of the cost after the move, not exact numbers:
  * a change batch reads a bounded number of rows of the plugin whatever

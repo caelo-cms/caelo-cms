@@ -89,12 +89,11 @@ A feature adds files of its own and one entry in each list it uses.
 
 ### The audit runner
 
-`checks/index.ts` is the contract with core's audit. Each rule family has
-an optional `site` part (first call, once per Stage: read site-wide data
-here) and an optional `facts` part (once per batch of up to 200 staged
-pages with the facts core read from their HTML). The first answer asks
-for fact batches with `batchPages: "own"`, so a batch call carries only
-its own pages and costs the same on a small and a large site (#1721).
+`checks/index.ts` holds the rule families. Since #1843 the page rules run
+in the content-feed handler (`feed.ts`) on the audit and output facts of
+each delivered page, and their findings are stored per page; the rules
+across pages are the plugin's one whole-site call per Stage audit
+(`siteAuditOperation`). The audit never calls the plugin for page checks.
 
 ## Checks and write hints (#1757)
 

@@ -2,7 +2,7 @@
 
 /**
  * #1843 (wave 3) — a plugin's own rows that come with each render chunk
- * (`renderOwnRows`, docs/plugin-page-output.md "Own rows with a render").
+ * (`renderOwnRows`, docs/content-feed.md "Own rows with a render").
  *
  * A render point asks a plugin about a chunk of items (the modules of a
  * deferrals call, the pages of a list-sources call). A plugin that judged
