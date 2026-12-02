@@ -21,7 +21,10 @@
  * the fixture derives its bulk ids from the row (`stableId`), so a listing
  * names the same rows on the same index leaves and heap pages every time,
  * and the job runs with autovacuum off (#1441). With both, an op's buffers
- * repeat exactly or within a few percent, far from its bar.
+ * repeat exactly or within a few percent, far from its bar. And they must
+ * not depend on the op's place in the inputs list: the measured pool hands
+ * its connections out in turn, so each call is warmed up once per
+ * connection and measured on one that has run it (`MEASURED_POOL_MAX`).
  *
  * Ops that do not meet it yet are on {@link ALLOWLIST}, each with the
  * issue that fixes it; the test fails when an allowlisted op meets the
@@ -94,6 +97,23 @@ interface Cost {
   /** The call failed (a statement timeout on the large fixture is the usual one). */
   readonly error?: string;
 }
+
+/**
+ * Connections of the measured pool, and the warm-up calls each measured
+ * call gets: one per connection.
+ *
+ * A connection's first run of a statement costs buffers its later runs do
+ * not (the catalog entries it loads, its plan), the same on every site
+ * size. The pool hands its connections out in turn, so with one warm-up
+ * the measured call ran on another connection than its warm-up, and
+ * whether that connection had run the op's statements depended on which
+ * ops came before it in the inputs list. Removing one input (#1887) moved
+ * `lists.list` onto a connection that had: its first read lost 47 buffers
+ * under a custom plan and 146 under a generic one, on both sizes, and its
+ * growth, recorded with that constant in the small run, rose from 3.58x
+ * to 8.57x with no change to the op.
+ */
+const MEASURED_POOL_MAX = 3;
 
 /** Buffers one statement may touch on top of 1.5x: one more B-tree level per lookup. */
 const BLOCKS_PER_STATEMENT_SLACK = 4;
@@ -200,6 +220,22 @@ async function measure(
   };
 }
 
+/**
+ * The server process of the connection the last call ran on: the one that
+ * went idle last. Nothing else runs against this database, and a backend
+ * reports itself idle before it answers the client.
+ */
+async function lastBackend(): Promise<number> {
+  const rows = (await stats`
+    SELECT pid FROM pg_stat_activity
+     WHERE datname = current_database() AND backend_type = 'client backend'
+       AND pid <> pg_backend_pid()
+     ORDER BY state_change DESC LIMIT 1`) as { pid: number }[];
+  const pid = rows[0]?.pid;
+  if (pid === undefined) throw new Error("no other connection on the measured database");
+  return pid;
+}
+
 async function measureAll(
   refs: FixtureRefs,
   size: string,
@@ -218,21 +254,32 @@ async function measureAll(
     const measured = new DatabaseAdapter({
       adminDatabaseUrl: ADMIN_URL,
       publicDatabaseUrl: PUBLIC_URL,
+      poolMax: MEASURED_POOL_MAX,
     });
     // Part of slugs and names the writes set: letters, digits and hyphens only.
     const tag = `${size}-${mode === "force_custom_plan" ? "custom" : "generic"}`;
     try {
       for (const entry of inputs) {
         const ctx = entry.ctx === "chat" ? refs.chat : system;
-        // Warm-up call first: a chat's first write takes its locks and the
-        // process's first call verifies the database roles — one-time costs
-        // that are not what grows with the site.
-        await execute(registry, measured, ctx, entry.op, entry.input(refs, `${tag}-warm`));
         const key = inputKey(entry);
-        into.set(
-          under(mode, key),
-          await measure(measured, ctx, entry.op, entry.input(refs, tag), key),
-        );
+        // Warm-up calls first, one per connection of the pool: a chat's
+        // first write takes its locks, the process's first call verifies
+        // the database roles, and a connection's first run of a statement
+        // loads what it needs — one-time costs that are not what grows
+        // with the site.
+        const warmed = new Set<number>();
+        for (let i = 0; i < MEASURED_POOL_MAX; i++) {
+          await execute(registry, measured, ctx, entry.op, entry.input(refs, `${tag}-warm${i}`));
+          warmed.add(await lastBackend());
+        }
+        const cost = await measure(measured, ctx, entry.op, entry.input(refs, tag), key);
+        const backend = await lastBackend();
+        if (!warmed.has(backend)) {
+          throw new Error(
+            `${key} [${mode}]: measured on a connection none of its warm-ups ran on (backend ${backend}, warmed ${[...warmed].join(", ")}). The pool no longer hands its connections out in turn: warm up every connection before measuring.`,
+          );
+        }
+        into.set(under(mode, key), cost);
       }
     } finally {
       await measured.close();
