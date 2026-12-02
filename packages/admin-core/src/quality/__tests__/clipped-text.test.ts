@@ -255,6 +255,17 @@ describe("measureClippedText — the cases it reports", () => {
     }
   });
 
+  it("names what widens the page, never the off-canvas menu of a fixed header", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "header{position:fixed;top:0;left:0;right:0} .drawer{position:absolute;left:100%;width:300px} .wide{width:1600px}",
+        `<header><nav class="drawer">Menu</nav></header><div class="wide">wide</div>`,
+      ),
+    );
+    expect(result.pageOverflow?.culprits.map((c) => c.selector)).toEqual([".wide"]);
+  });
+
   it("reports text cut at the screen's edge when <body> hides sideways overflow", async () => {
     if (!browser) return;
     const { result } = await measure(

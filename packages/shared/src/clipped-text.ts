@@ -133,7 +133,7 @@ export const clippedTextMeasurementSchema = z
  * window, so `page.evaluate(measureClippedText, options)` serialises it
  * whole, and a same-origin frame's document can be passed as `doc`.
  *
- * @param options - the screen width and the report caps.
+ * @param options - the report caps.
  * @param doc - the document to measure; the global `document` when absent.
  * @returns the measurement (see {@link ClippedTextMeasurement}).
  */
@@ -431,7 +431,7 @@ export function measureClippedText(
 
   // 2. A page wider than the screen: it scrolls sideways, and the outermost
   //    elements that reach past the edge (inside no box that clips them,
-  //    never `position: fixed`, which does not scroll) are named.
+  //    never in or at `position: fixed`, which does not scroll) are named.
   let pageOverflow: ClippedTextMeasurement["pageOverflow"] = null;
   const pageWidth = Math.max(html.scrollWidth, body.scrollWidth);
   const over = pageWidth - viewportWidth;
@@ -455,7 +455,10 @@ export function measureClippedText(
           outermost = false;
           break;
         }
-        if (CUTTING.has(style(a).overflowX)) {
+        // A box that clips it, or a fixed ancestor (a header's off-canvas
+        // menu), keeps it from widening the page.
+        const as = style(a);
+        if (CUTTING.has(as.overflowX) || as.position === "fixed") {
           contained = true;
           break;
         }
