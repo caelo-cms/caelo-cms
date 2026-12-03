@@ -307,6 +307,41 @@ test("behind a gate that admits only the operator's cookie, the search sends the
   expect(refused.length).toBeLessThanOrEqual(2);
 });
 
+// Epic #1893 — the approved popular queries and the counting switch are
+// page data the results page carries; the runtime reads them as text and
+// never builds them from fetched data.
+test("the empty field offers the results page's popular queries of the visitor's language", async ({
+  page,
+}) => {
+  await page.goto(`${origin}/start-popular/`);
+  const input = page.getByRole("combobox", { name: "Suche" });
+  await input.focus();
+  // Read from the results page the form searches on, in the page's language.
+  await expect(page.getByRole("option", { name: "Preise Agentur" })).toBeVisible();
+  await expect(page.getByRole("option", { name: "Agency prices" })).toHaveCount(0);
+});
+
+test("a search is counted only on a results page that carries the counting marker", async ({
+  page,
+}) => {
+  const recorded: string[] = [];
+  // No proof asked: this test is about whether the page sends the count.
+  await page.route("**/api/captcha/challenge", (route) => route.fulfill({ status: 204 }));
+  await page.route("**/api/plugin/site-search/record", async (route) => {
+    recorded.push(String(route.request().postDataJSON()?.text ?? ""));
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: '{"ok":true,"data":{"recorded":true}}',
+    });
+  });
+  await page.goto(`${origin}/suche/?q=Rabatte`);
+  await expect(page.locator("[data-caelo-search-list] li").first()).toContainText("Preise");
+  await page.goto(`${origin}/suche-popular/?q=Kontakt`);
+  await expect(page.locator("[data-caelo-search-list] li").first()).toContainText("Kontakt");
+  await expect.poll(() => recorded).toEqual(["Kontakt"]);
+});
+
 // #1745 — a first search on searchVIU lost its gateway instance, and
 // the page showed "Suche nicht erreichbar" at once. A search that fails
 // without an answer or with a 5xx is now sent once more first.
