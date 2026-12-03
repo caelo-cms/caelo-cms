@@ -22,8 +22,11 @@
  * Consent: ratings is the plugin the gateway's visitor id (an entry of its
  * `__session` cookie) exists for. It declares the `visitor_id` purpose
  * (`functional`: a second vote replaces the first; it measures nothing)
- * and requires the consent-manager plugin, which asks the visitor. Without
- * consent the vote still counts, as a new one.
+ * and requires the consent-manager plugin, which asks the visitor. A
+ * plugin that declares a purpose has its scripts parked until the visitor
+ * grants its categories (core, `plugin-host/src/client-assets.ts`), so the
+ * stars appear once functional cookies are allowed; the rating itself is
+ * in the HTML for everyone.
  */
 
 import {

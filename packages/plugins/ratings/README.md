@@ -54,8 +54,11 @@ no rating and builds no markup.
 ## Consent
 
 Ratings declares the `visitor_id` consent purpose (`functional`) and
-requires the consent-manager plugin. Without consent a vote still counts,
-as a new one (docs/visitor-privacy.md).
+requires the consent-manager plugin (docs/visitor-privacy.md). Because it
+declares a purpose, core parks its script until the visitor allows
+functional cookies (`plugin-host/src/client-assets.ts`): before that the
+page shows the rating but no stars. Once allowed, a second vote of the same
+browser replaces its first.
 
 ## Imports
 
