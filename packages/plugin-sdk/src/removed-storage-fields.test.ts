@@ -204,7 +204,7 @@ describe("removed storage fields in format 2 (#1895)", () => {
 
 describe("isRemovedDeclarationIssue", () => {
   it("knows a removed field and format 1, and nothing else", () => {
-    expect(isRemovedDeclarationIssue("hasStaticRender was removed (#1895): declare …")).toBe(true);
+    expect(isRemovedDeclarationIssue("mailTemplates was removed (#1896): declare …")).toBe(true);
     expect(isRemovedDeclarationIssue("manifest format 1: rebuild this plugin …")).toBe(true);
     expect(isRemovedDeclarationIssue('"x" is not declared in tables')).toBe(false);
   });

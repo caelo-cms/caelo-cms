@@ -86,6 +86,13 @@ const ALLOWED: Readonly<Record<string, Partial<Record<RemovedName, string>>>> = 
   "packages/admin-core/src/ops/plugins/manifest-tables.test.ts": {
     adminSchema: "tests the preview of a stored format-1 manifest",
   },
+  "packages/admin-core/src/__tests__/external-format-one-refusal.integration.test.ts": {
+    adminSchema: "builds the format-1 manifest whose refusal it tests",
+  },
+  "apps/admin/src/routes/(authed)/settings/plugins/installations/format-one-refusal.integration.test.ts":
+    {
+      adminSchema: "builds the format-1 manifest whose refusal the page shows",
+    },
   "packages/migrations/src/role-audit.ts": {
     publicDatabases: "the role audit's own field: the public databases a login may open",
   },
