@@ -3,8 +3,7 @@
 /**
  * The plugin's skill (#1829). It goes live with the plugin and archives
  * with it (CLAUDE.md §2): without it, the `## Skills` index never says
- * that forms exist or how one gets onto a page, and the AI reaches for
- * `add_plugin_to_page`, which has nothing to render for forms. It also
+ * that forms exist or how one gets onto a page. It also
  * says who decides the team's mails (the Owner, by approval) and to check
  * the proof-of-work difficulty before the first test message (#1864).
  *
@@ -28,7 +27,7 @@ export const FORMS_SKILLS: ReadonlyArray<PluginSkillSpec> = [
       "The operator asks for a form ('a contact form on /enquiry', 'let visitors pick what they ask about', 'what came in?', 'mail me new enquiries'). They do not think in modules, slugs or site texts: decide those yourself.",
       "",
       "## What the plugin does and what you do",
-      "The PLUGIN sends the form with its spam protection, accepts exactly the fields you register, keeps the messages in an inbox, mails them to the addresses the Owner approved and fills fields from the page's address. YOU write the form visitors see — fields, labels, choices, button, the three messages — as ONE module styled with the theme's tokens. Never write form JS, and never use add_plugin_to_page for forms: it places an empty box.",
+      "The PLUGIN sends the form with its spam protection, accepts exactly the fields you register, keeps the messages in an inbox, mails them to the addresses the Owner approved and fills fields from the page's address. YOU write the form visitors see — fields, labels, choices, button, the three messages — as ONE module styled with the theme's tokens. Never write form JS.",
       "",
       "## 1. The fields",
       "Decide the fields from what the operator needs, each with a literal snake_case name (name, email, enquiry_type, message). Use the matching input type (email, tel, url, number, date), textarea for long text, select or radio for a fixed set of choices, a checkbox for one yes/no (e.g. agreeing to the privacy policy, then `required`). Mark what must be filled with `required`. Name the visitor's address field `email`: a reply to the team's mail then goes to the visitor. Files and passwords cannot be sent.",

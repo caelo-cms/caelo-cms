@@ -31,7 +31,6 @@ import {
   bootstrapDispatchOnly,
   type EmailTransport,
   loadedPlugins,
-  registerGatewayOperations,
   registerVisitorWriteHook,
   resetDispatchOnlyHost,
   resetPluginHost,
@@ -430,7 +429,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();

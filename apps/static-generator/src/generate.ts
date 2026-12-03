@@ -159,7 +159,6 @@ import {
   followUpCollisionError,
   type TruncatedListReport,
 } from "./pagination-pass.js";
-import { BakeStore, type BakeTarget, runPluginRenderPass } from "./plugin-pass.js";
 import { rewritePreviewFontUrls } from "./preview-font-urls.js";
 import { redirectFiles } from "./redirects-pass.js";
 import { CspScanner, readPreviousCspScan, writeCspScan } from "./security-headers-pass.js";
@@ -200,7 +199,6 @@ export const CHUNK_HTML_CHARS = 8 * 1024 * 1024;
 /** The pages of a batch composed since the previous chunk was written. */
 interface PageChunk {
   readonly pages: BuiltPage[];
-  readonly bakeTargets: Map<string, BakeTarget>;
   readonly paginatedOverviews: { path: string; slug: string }[];
   /** Pages of the batch taken into this chunk (a page with no placements included). */
   pageCount: number;
@@ -209,7 +207,7 @@ interface PageChunk {
 }
 
 function newPageChunk(): PageChunk {
-  return { pages: [], bakeTargets: new Map(), paginatedOverviews: [], pageCount: 0, htmlChars: 0 };
+  return { pages: [], paginatedOverviews: [], pageCount: 0, htmlChars: 0 };
 }
 
 export interface DeployTarget {
@@ -1199,7 +1197,6 @@ async function buildSite(
   const regions =
     pageData === null ? null : new PageDataRegions(declaredUses, listData.siteLanguage);
   const minifyCache = new MinifyCache();
-  const bakes = new BakeStore();
   timer.lap("load-content");
 
   // issue #302 / #1257 — a page file that other pages need as a folder:
@@ -1217,7 +1214,7 @@ async function buildSite(
     listContext: ListRenderContext,
     chunk: PageChunk,
   ): void => {
-    const { pages, bakeTargets, paginatedOverviews } = chunk;
+    const { pages, paginatedOverviews } = chunk;
     const composeInput = loaded.composeInputs.get(page.page_id);
     if (!composeInput) return;
     const { blocks, layoutBlocks } = composeInput;
@@ -1383,13 +1380,11 @@ async function buildSite(
           .map((_, i) => pageOutputPath(pagedPath(page.current_path, i + 2), target.pageUrlStyle)),
       );
     }
-    // P13 — record per-page bake target for the plugin render pass.
-    bakeTargets.set(page.page_id, { pageId: page.page_id, slug: page.slug });
   };
 
   /** Run every per-page pass over the chunk's pages and write them. */
   const finishChunk = async (chunk: PageChunk): Promise<void> => {
-    const { pages, bakeTargets, paginatedOverviews } = chunk;
+    const { pages, paginatedOverviews } = chunk;
     pagesDone += chunk.pageCount;
     // A render failure anywhere fails the build: the remaining pages are
     // still composed, so the error names every failure, but nothing more
@@ -1424,26 +1419,12 @@ async function buildSite(
     // in robots.txt + the X-Robots-Tag header — see seo-pass.ts).
     // #1753 — what the batch's structured data could not carry as given.
     renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
-    // P13 — plugin render pass: each active Tier-1 plugin's `staticRender`
-    // spliced in at its placeholder; cache hits via static_bakes skip it.
-    await timer.measure(parts, "plugin-render", () =>
-      runPluginRenderPass({
-        tx,
-        plugins: args.plugins,
-        pages,
-        bakeTargets,
-        pageUrlStyle,
-        siteBaseUrl: seoSettings.siteBaseUrl,
-        bakes,
-        runId,
-      }),
-    );
     // docs/dev/search-engine-feed.md — the live comparison reads the final
     // page, plugin regions included.
     seo.recordStates(pages);
     await timer.measure(parts, "plugin-assets", () => {
-      // Runs AFTER the plugin render pass so a runtime that hydrates baked
-      // markup is guaranteed to find it already in the document.
+      // Runs after composition and the SEO pass, so a runtime that hydrates
+      // a plugin's markup finds it already in the document.
       for (const p of pages) p.html = injectPluginAssets(p.html, clientAssets, "linked");
       // #605 — a plugin list-source section that survived composition means
       // the page would ship raw `{{#source}}` markers to visitors. #1604 — a
@@ -1612,8 +1593,6 @@ async function buildSite(
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
   timer.lapParts(parts, "batches");
-  // P13 — every fresh plugin bake of the build, upserted in one order.
-  await bakes.flush(tx);
   const pageOutputFinish = pageOutput ? await pageOutput.finish() : null;
 
   const reportedRenderFailures = reportsRenderFailures

@@ -12,23 +12,19 @@
  * attribute but the ones that carry content are left out, and whitespace
  * runs count as one space.
  *
- * What plugins bake into a page (`staticRender`: approved comments, a
- * language switcher) is a second fingerprint, {@link pluginRegionsDigest}.
- * A plugin renders one region per page wherever its placeholder sits, so
- * every region of the page counts. It is taken from the finished page —
- * after the build's plugin pass, and by the plugin-data build from the live
- * files it re-bakes (#1155) — so both reach the same value for the same
- * output.
- *
- * Epic #1893 — a page-data region (declared plugin data, `caelo-src`
- * markers) counts in the plugin fingerprint too, never in the body's: the
- * plugin-data build changes it without a Publish live.
+ * What plugins show on a page (approved comments, a language switcher)
+ * is a second fingerprint, {@link pluginRegionsDigest}: the page-data
+ * regions (declared plugin data, `caelo-src` markers, epic #1893), which
+ * count in the plugin fingerprint, never in the body's, because the
+ * plugin-data build changes them without a Publish live. It is taken from
+ * the finished page — by the build, and by the plugin-data build from the
+ * live files it re-renders (#1155) — so both reach the same value for the
+ * same output.
  */
 
 import { createHash } from "node:crypto";
 import { findSourceRegions, replaceSourceRegions } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
-import { findBakeRegions } from "./bake-regions.js";
 
 /** Elements whose content is never shown as text. */
 const SKIPPED = new Set(["script", "style"]);
@@ -108,19 +104,13 @@ export function pageContentFingerprint(page: {
 }
 
 /**
- * sha256 (hex) of what the plugins baked into a finished page show: the
- * {@link visibleContent} of each plugin's region, in slug order. Null when
- * no plugin bakes into the page. The bake markers and the wrapper's
- * `data-baked-at` carry no content, so a fresh bake of the same data gives
- * the same digest.
+ * sha256 (hex) of what the page-data regions of a finished page show: the
+ * {@link visibleContent} of each region, by plugin and source in key
+ * order. Null when the page has none. The markers carry no content, so a
+ * fresh render of the same rows gives the same digest.
  */
 export function pluginRegionsDigest(pageHtml: string): string | null {
   const bySlug = new Map<string, string>();
-  for (const region of findBakeRegions(pageHtml)) {
-    if (!bySlug.has(region.slug)) bySlug.set(region.slug, visibleContent(region.text));
-  }
-  // Epic #1893 — every page-data region, by plugin and source (a key a
-  // slug can never be, so a page without them digests as before).
   for (const region of findSourceRegions(pageHtml)) {
     const key = `${region.slug}:${region.source}`;
     bySlug.set(key, `${bySlug.get(key) ?? ""}${visibleContent(region.inner)}\u0001`);

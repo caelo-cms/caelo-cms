@@ -689,7 +689,7 @@ export function validateClientScript(opts: {
  * SQL *statements* flagged inside template literals + string literals.
  * Matches statement shapes (keyword + its mandatory companion), not lone
  * keywords: a lone `INSERT`/`DELETE`/`SELECT` word appears in legitimate
- * plugin strings (operation names like "comment_archive.insert", tool
+ * plugin strings (operation names like "plugin_storage.insert", tool
  * descriptions like "Delete a comment") and cannot execute as SQL anyway
  * — issue #387 root-caused the gateway marking every shipped plugin
  * `failed` partly on this false positive. A payload that WOULD execute

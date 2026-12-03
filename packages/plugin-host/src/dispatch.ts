@@ -19,7 +19,6 @@ import {
   type DeclaredMailSendResult,
   isPublicOperationBusyError,
   isPublicOperationError,
-  type PageUrlStyle,
   type PluginContext,
   type PluginContextTier1,
   type PluginDefinition,
@@ -35,10 +34,9 @@ import {
   type OperationRegistry,
   withCancellation,
 } from "@caelo-cms/query-api";
-import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
+import type { RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { bakedDataPageIds, bakedDataTrigger } from "./baked-data-pages.js";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
 import { refuseUnsignedMailLink } from "./mail/link.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
@@ -48,7 +46,6 @@ import type { PluginRowLocker } from "./private-storage.js";
 import { refusePublicCall, VISITOR_MESSAGE_MAX, visitorSafeResult } from "./public-contract.js";
 import { runDeclaredPublicOperation } from "./public-run-host.js";
 import {
-  emitPublicPluginOpEvent,
   isProjectionNotPublished,
   isPublicSideHost,
   unpublishedRegistryError,
@@ -280,8 +277,6 @@ interface MakeContextOpts {
   readonly publicOperation?: PublicOperationDef;
   /** #1333 — see `MakePluginContextOpts.publicTarget`. */
   readonly publicTarget?: "live" | "staging";
-  /** #1495 — see `MakePluginContextOpts.liveUrls`. */
-  readonly liveUrls?: LiveBuildUrls;
   /** #1729 — see `MakePluginContextOpts.sandboxKind`. */
   readonly sandboxKind?: SandboxKind;
 }
@@ -978,38 +973,17 @@ async function runPluginOperationNow(
     // of its own per call. A failing one still lands in the plugin's error
     // log below.
     if (opts.invocation.origin === "render") return { ok: true, value };
+    // #635 — the public side (no cms_admin login) records no op event: the
+    // authoring audit trail lives in cms_admin, where the public side must
+    // not forge rows, and the admin reads nothing back from visitor calls
+    // (#1895: page data reaches the live HTML through the change journal of
+    // the collected rows, plugin-data/page-data-marks.ts). The gateway's
+    // request log keeps the visitor call.
+    if (isPublicSideHost(cachedInfra)) return { ok: true, value };
     // v0.2.16 — emit an audit_events row so plugin write ops (e.g.
     // `comments.moderate`) show in the operator's audit trail.
     // Best-effort: failure to audit doesn't fail the op.
     try {
-      // #635 — on the public side (no cms_admin login) the record lands in
-      // cms_public, where the admin reads it back only as untrusted hints.
-      if (isPublicSideHost(cachedInfra)) {
-        // #1338 — the admin reads these rows for one purpose only: the
-        // re-bake hint of a declared baked-data trigger (#1155). Any other
-        // call would be a write per visitor request that nobody reads, on
-        // the database every environment shares.
-        if (!bakedDataTrigger(plugin.definition.bakedData, opts.operationName)) {
-          return { ok: true, value };
-        }
-        await emitPublicPluginOpEvent(cachedInfra, {
-          pluginId: plugin.pluginId,
-          actorId: plugin.pluginActorId,
-          operation: `${plugin.slug}.${opts.operationName}`,
-          inputHash: auditInputDigest(opts.args),
-          entityId: extractEntityId(value),
-          // #1155 — the page a declared baked-data trigger changed; the
-          // admin reads it back as an untrusted hint, never as a fact.
-          pageId:
-            bakedDataPageIds(
-              plugin.definition.bakedData,
-              opts.operationName,
-              { args: opts.args, result: value },
-              { single: true },
-            )[0] ?? null,
-        });
-        return { ok: true, value };
-      }
       await emitPluginAuditRow(cachedInfra.adapter, {
         actorId: plugin.pluginActorId,
         operation: `${plugin.slug}.${opts.operationName}`,
@@ -1020,8 +994,8 @@ async function runPluginOperationNow(
     } catch {
       // Audit failure shouldn't surface to the visitor / caller.
     }
-    // Epic #1893 — the admin's after-success work (re-bake marks, page data,
-    // mails) is registered, never named here (operation-hooks.ts).
+    // Epic #1893 — the admin's after-success work (mails) is registered,
+    // never named here (operation-hooks.ts).
     await runOperationHooks({
       plugin,
       operation: opts.operationName,
@@ -1198,97 +1172,4 @@ function extractEntityId(result: unknown): string | null {
   // Generic fallback.
   if (typeof r.id === "string" && /^[0-9a-f-]{36}$/i.test(r.id)) return r.id;
   return null;
-}
-
-/**
- * P13 — invoke the plugin's `staticRender(ctx, {pageId, pageUrlStyle, lang})`
- * function via the same context factory used by ordinary ops. Returns
- * `null` when the plugin doesn't declare a staticRender. Used by the
- * static generator's plugin pass to bake plugin-emitted HTML at deploy.
- */
-export async function runPluginStaticRender(opts: {
-  pluginSlug: string;
-  pageId: string;
-  pageUrlStyle: PageUrlStyle;
-  /** The page's document language (`<html lang>`), #1511. */
-  lang: string;
-  invocation: PluginInvocation;
-  /** #1495 — a plugin-data build: page URLs come from the live build. */
-  liveUrls?: LiveBuildUrls;
-}): Promise<string | null> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return null;
-  const render = plugin.definition.staticRender;
-  if (typeof render !== "function") return null;
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({
-    plugin,
-    infra: cachedInfra,
-    invocation: opts.invocation,
-    ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
-  });
-  const out = await render(ctx as PluginContext, {
-    pageId: opts.pageId,
-    pageUrlStyle: opts.pageUrlStyle,
-    lang: opts.lang,
-  });
-  return typeof out === "string" ? out : "";
-}
-
-/**
- * P13 perf-pass — invoke the plugin's `metaSignatureBatch(...)` to
- * resolve N page signatures in ONE call. Returns a Map keyed
- * by pageId. Empty Map when the plugin doesn't declare the batch
- * variant — caller falls back to per-page `runPluginMetaSignature`.
- */
-export async function runPluginMetaSignatureBatch(opts: {
-  pluginSlug: string;
-  pageIds: ReadonlyArray<string>;
-  invocation: PluginInvocation;
-}): Promise<ReadonlyMap<string, string>> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return new Map();
-  const sig = (plugin.definition as { metaSignatureBatch?: unknown }).metaSignatureBatch;
-  if (typeof sig !== "function") return new Map();
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (
-    sig as (
-      c: unknown,
-      a: { pageIds: ReadonlyArray<string> },
-    ) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>
-  )(ctx, { pageIds: opts.pageIds });
-  return out instanceof Map ? out : new Map();
-}
-
-/**
- * P13 audit fix #4 — invoke the plugin's `metaSignature(...)` to fold
- * its data-change signal into the static_bakes cache key. Returns the
- * plugin's own signature string (any shape — opaque to the cache).
- * Returns "" when the plugin doesn't declare metaSignature.
- */
-export async function runPluginMetaSignature(opts: {
-  pluginSlug: string;
-  pageId: string;
-  invocation: PluginInvocation;
-}): Promise<string> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return "";
-  const sig = (plugin.definition as { metaSignature?: unknown }).metaSignature;
-  if (typeof sig !== "function") return "";
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (sig as (c: unknown, a: { pageId: string }) => Promise<string> | string)(ctx, {
-    pageId: opts.pageId,
-  });
-  return typeof out === "string" ? out : "";
 }

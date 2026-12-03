@@ -27,7 +27,6 @@ import {
   bootstrap,
   bootstrapDispatchOnly,
   type EmailTransport,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
   runPluginOperation,
@@ -250,7 +249,6 @@ async function adminHost(): Promise<void> {
 async function gatewayHost(): Promise<void> {
   resetPluginHost();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   const report = await bootstrapDispatchOnly({
     infra: { adapter: gatewayAdapter, registry, mailLinks: gatewayMailLinks },
     pluginsRoot: "/dev/null/unused",

@@ -14,7 +14,6 @@ import { registerCollectionOps } from "./collections-host.js";
 import { registerExternalPluginOps } from "./external-ops.js";
 import { registerPluginFileOps } from "./file-ops.js";
 import { registerPluginFontOps } from "./font-ops.js";
-import { registerGatewayOperations } from "./gateway-ops.js";
 import { registerPluginImageOps } from "./image-ops.js";
 import { registerPluginConfigOps } from "./plugin-config.js";
 import { registerPluginSiteMediaOps } from "./site-media-ops.js";
@@ -37,11 +36,7 @@ function hostRegistry(): OperationRegistry {
 
 describe("pluginAccess on the plugin host's operations (#1729)", () => {
   it("is declared on every operation that admits plugins", () => {
-    const admin = hostRegistry();
-    const gateway = new OperationRegistry();
-    registerGatewayOperations(gateway);
-    expect(pluginAccessProblems(admin)).toEqual([]);
-    expect(pluginAccessProblems(gateway)).toEqual([]);
+    expect(pluginAccessProblems(hostRegistry())).toEqual([]);
   });
 
   it("marks the operations behind a plugin's own handles as handle-only", () => {

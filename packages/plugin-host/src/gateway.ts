@@ -46,7 +46,6 @@ export {
   servesVisitorOperations,
   syncDispatchPlugins,
 } from "./gateway-attach.js";
-export { registerGatewayOperations } from "./gateway-ops.js";
 // Epic #1893 part C — the mail framework: renderer, signed links, transports, sending.
 export * from "./mail/index.js";
 export { verifyMailUnsubscribeToken } from "./mail-link-token.js";

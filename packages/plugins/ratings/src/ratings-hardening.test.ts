@@ -298,6 +298,5 @@ describe("what the Owner approves (epic #1893)", () => {
     const own = plugin.tools?.map((t) => t.name) ?? [];
     for (const name of allowed) if (name.includes("rating")) expect(own).toContain(name);
     expect(allowed).toContain("insert_module_template");
-    expect(allowed).not.toContain("add_plugin_to_page");
   });
 });

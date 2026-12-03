@@ -3,9 +3,10 @@
 /**
  * Epic #1893 — the Stage audit's `comment-section-outdated`. Comments 1.x
  * baked the approved comments into `<div data-caelo-plugin="comments"
- * data-page-id="…">` (the comments skill's section and
- * `add_plugin_to_page` wrote it). Nothing fills it since manifest format
- * 2, so a page that shows such a module lost its comments without a sign.
+ * data-page-id="…">` (the comments skill's section and a removed AI tool
+ * that placed plugin placeholders wrote it). Nothing fills it since
+ * manifest format 2, so a page that shows such a module lost its comments
+ * without a sign.
  * Each placed module is an error until a copy of the `comment-section`
  * template replaces it, so Publish live never ships those pages unnoticed.
  */

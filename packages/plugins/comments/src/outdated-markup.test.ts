@@ -19,7 +19,7 @@ const PAGE = "11111111-1111-4111-8111-111111111111";
 /** What the comments skill of 1.x had the AI write: one section for every page. */
 const SKILL_SECTION =
   '<section data-comments-section><h2>{{site_text.comments_title}}</h2><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div><form data-comment-form hidden></form></section>';
-/** What `add_plugin_to_page` wrote: one module per page, its id in the markup. */
+/** What the removed placeholder tool wrote: one module per page, its id in the markup. */
 const PER_PAGE = `<div data-caelo-plugin="comments" data-page-id="${PAGE}"><!-- comments loads here --></div>`;
 
 const ids = ["a", "b", "c", "d"].map((c) => `${c.repeat(8)}-0000-4000-8000-000000000000`);

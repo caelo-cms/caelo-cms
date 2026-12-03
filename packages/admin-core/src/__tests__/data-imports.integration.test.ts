@@ -2,19 +2,20 @@
 
 /**
  * Data imports (docs/data-imports.md) against real Postgres: the pipeline
- * (file, checks, pages, parents, idempotency, dry run, undo), the release
- * rule (draft -> build -> staging -> live, rollback by pointer), and the
- * kinds `comments` and `redirects` (core).
+ * (file, checks, pages, parents, idempotency, dry run, undo, a chat's
+ * import), the rows core keeps and serves by release (`ctx.imports`), and
+ * the core kind `redirects`.
  *
- * Epic #1893 — the shipped comments plugin writes its imports into its own
- * format-2 table now (covered by comments-format2.integration.test.ts).
- * The `comments` kind here is a format-1 fixture with the 1.x plugin's
- * declaration and operations, so core's `comment_archive` import path
- * keeps its coverage until the final step of the epic removes it.
+ * The `comments` kind is a fixture plugin's: its apply operation keeps the
+ * rows it accepts in memory, so these cases test what core hands a plugin
+ * and what core keeps. How imported rows of a plugin's own tables follow
+ * the release (draft, Stage, Publish live, rollback, undo) is
+ * data-imports-tables.integration.test.ts; the shipped comments plugin's
+ * import is comments-format2.integration.test.ts (#1895).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { type PluginContextTier1, type PluginImportKind, z } from "@caelo-cms/plugin-sdk";
+import { type PluginImportKind, z } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext, MediaStorageAdapter } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -42,6 +43,8 @@ const HUMAN: ExecutionContext = {
   requestId: `${P}-human`,
 };
 const PLUGIN_ID = "00000000-0000-0000-0000-0000000d1002";
+/** The fixture plugin that owns the `comments` kind. */
+const PLUGIN_SLUG = `${P}-guestbook`;
 
 let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
@@ -83,21 +86,25 @@ async function admin<T>(fn: (tx: SQL) => Promise<T>, url = ADMIN_URL as string):
   }
 }
 
-/** The comments plugin's context: `ctx.cms.call` runs the real core operations, as the plugin. */
-function pluginCtx(): PluginContextTier1 {
-  return {
-    invocation: { origin: "chat", actorId: HUMAN.actorId },
-    cms: {
-      call: async (name: string, input: unknown) => {
-        const r = await execute(registry, adapter, { ...SYSTEM, pluginId: PLUGIN_ID }, name, input);
-        if (!r.ok) throw new Error(`${name} failed: ${JSON.stringify(r.error)}`);
-        return r.value;
-      },
-    },
-  } as unknown as PluginContextTier1;
+/** A comment the fixture plugin accepted from an import, by row id. */
+interface WrittenComment {
+  readonly importId: string;
+  readonly pageId: string;
+  readonly parentId: string | null;
+  readonly authorName: string;
+  readonly content: string;
+  readonly submittedAt: string;
 }
 
-/** The 1.x comments plugin's import kind (format 1: core's `comment_archive` keeps the rows). */
+/** What the fixture plugin keeps: the rows its apply accepted, until its remove drops them. */
+const written = new Map<string, WrittenComment>();
+
+/** The rows of `importId` the fixture plugin keeps. */
+function writtenOf(importId: string | null | undefined): WrittenComment[] {
+  return [...written.values()].filter((c) => c.importId === importId);
+}
+
+/** The fixture plugin's import kind: comments with their page, author, text and date. */
 const COMMENTS_KIND: PluginImportKind = {
   kind: "comments",
   label: "Comments",
@@ -133,12 +140,11 @@ const applyImportInput = z.object({
     .max(500),
 });
 
-/** The 1.x comments plugin's apply and remove operations, over core's archive. */
-const COMMENTS_OPERATIONS: Record<string, (ctx: PluginContextTier1, args: unknown) => unknown> = {
-  apply_comment_import: async (ctx, args) => {
+/** The fixture plugin's apply and remove operations. */
+const COMMENTS_OPERATIONS: Record<string, (args: unknown) => unknown> = {
+  apply_comment_import: async (args) => {
     const input = applyImportInput.parse(args);
     const refused: { rowId: string; detail: string }[] = [];
-    const comments = [];
     for (const row of input.rows) {
       if (!row.pageId) {
         refused.push({ rowId: row.rowId, detail: "a comment needs its page" });
@@ -151,8 +157,8 @@ const COMMENTS_OPERATIONS: Record<string, (ctx: PluginContextTier1, args: unknow
         });
         continue;
       }
-      comments.push({
-        id: row.rowId,
+      written.set(row.rowId, {
+        importId: input.importId,
         pageId: row.pageId,
         parentId: row.parentRowId,
         authorName: row.values.authorName,
@@ -160,23 +166,24 @@ const COMMENTS_OPERATIONS: Record<string, (ctx: PluginContextTier1, args: unknow
         submittedAt: row.values.submittedAt,
       });
     }
-    if (comments.length > 0)
-      await ctx.cms?.call("comment_archive.import_many", { importId: input.importId, comments });
     return { refused };
   },
-  remove_comment_import: async (ctx, args) => {
+  remove_comment_import: async (args) => {
     const { importId } = z.object({ importId: z.string().uuid() }).parse(args);
-    return ctx.cms?.call("comment_archive.remove_import", { importId });
+    for (const c of writtenOf(importId)) {
+      for (const [rowId, kept] of written) if (kept === c) written.delete(rowId);
+    }
+    return {};
   },
 };
 
 /** The comments kind as the host builds it, running the fixture's operations. */
 function commentsKind(): ImportKind {
-  return pluginImportKind("comments", COMMENTS_KIND, async (opts) => {
+  return pluginImportKind(PLUGIN_SLUG, COMMENTS_KIND, async (opts) => {
     const op = COMMENTS_OPERATIONS[opts.operationName];
     if (!op) return { ok: false, error: { message: `no operation ${opts.operationName}` } };
     try {
-      return { ok: true, value: await op(pluginCtx(), opts.args) };
+      return { ok: true, value: await op(opts.args) };
     } catch (e) {
       return { ok: false, error: { message: e instanceof Error ? e.message : String(e) } };
     }
@@ -252,42 +259,34 @@ async function stamp(runId: string): Promise<void> {
   await adapter.withAdminTransaction(SYSTEM, (tx) => stampImportsForRun(tx, runId));
 }
 
-async function published(url: string): Promise<string[]> {
-  return admin(
-    async (tx) =>
-      (
-        (await tx`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid
-                  ORDER BY author_name`) as { author_name: string }[]
-      ).map((r) => r.author_name),
-    url,
-  );
-}
-
-/** The page's comments as a read shows them: a build of `run`, the live release, or the draft. */
-async function archived(view?: { build: string } | "live"): Promise<string[]> {
-  const renderImportView =
-    view === undefined
-      ? undefined
-      : view === "live"
-        ? ({ kind: "live" } as const)
-        : ({ kind: "build", runId: view.build } as const);
+/**
+ * The authors of the page's imported comments as `view` shows them: the
+ * rows core keeps (`data_imports.plugin_rows`, what `ctx.imports` serves the
+ * plugin), for a build of `run`, a public database, or the draft.
+ */
+async function archived(
+  view: { build: string } | "draft" | "live" | "staging" = "draft",
+): Promise<string[]> {
   const r = await execute(
     registry,
     adapter,
-    { ...SYSTEM, ...(renderImportView ? { renderImportView } : {}) },
-    "comment_archive.list_for_page",
-    { pageId, limit: 500 },
+    { ...SYSTEM, actorKind: "plugin", pluginId: PLUGIN_ID },
+    "data_imports.plugin_rows",
+    {
+      kind: "comments",
+      view: typeof view === "string" ? view : { buildRunId: view.build },
+      pageIds: [pageId],
+    },
   );
   if (!r.ok) throw new Error(JSON.stringify(r.error));
-  return (r.value as { comments: { authorName: string }[] }).comments
-    .map((c) => c.authorName)
+  return (r.value as { rows: { values: { authorName?: unknown } }[] }).rows
+    .map((row) => String(row.values.authorName))
     .sort();
 }
 
 async function wipe(): Promise<void> {
   await admin(async (tx) => {
     await tx`DELETE FROM projection_release_pointers`;
-    await tx`DELETE FROM comment_archive WHERE page_id = ${pageId || "00000000-0000-0000-0000-000000000000"}::uuid`;
     await tx`DELETE FROM data_imports`;
     await tx`DELETE FROM data_uploads`;
     await tx`DELETE FROM pending_redirects WHERE address LIKE ${`/${P}-%`}`;
@@ -302,10 +301,8 @@ beforeAll(async () => {
   await admin(async (tx) => {
     await tx`INSERT INTO actors (id, kind, display_name) VALUES (${HUMAN.actorId}::uuid, 'human', 'Importer')
              ON CONFLICT DO NOTHING`;
-    // Another file may have left the shipped plugin's row; this test needs its id.
-    await tx`DELETE FROM plugins WHERE slug = 'comments' AND id <> ${PLUGIN_ID}::uuid`;
     await tx`INSERT INTO plugins (id, slug, version, tier, manifest_json, manifest_signature, submitted_by)
-             VALUES (${PLUGIN_ID}::uuid, 'comments', '1.5.0', 1, '{}'::jsonb, 'test', ${SYSTEM.actorId}::uuid)
+             VALUES (${PLUGIN_ID}::uuid, ${PLUGIN_SLUG}, '1.0.0', 1, '{}'::jsonb, 'test', ${SYSTEM.actorId}::uuid)
              ON CONFLICT DO NOTHING`;
     const [tpl] = (await tx`
       SELECT t.id::text AS id FROM templates t
@@ -379,23 +376,21 @@ describe("importing comments from a file", () => {
     expect(report.counts).toMatchObject({ imported: 2, invalid: 1 });
     importId = report.importId ?? "";
     expect(report.state).toBe("draft");
-    const rows = await admin(
-      (tx) => tx`SELECT id::text AS id, parent_id::text AS parent_id, author_name, content,
-                        archived_at = submitted_at AS dated, data_import_id::text AS import_id
-                 FROM comment_archive WHERE page_id = ${pageId}::uuid ORDER BY author_name`,
-    );
-    expect(rows).toHaveLength(2);
-    const [anna, ben] = rows as {
-      id: string;
-      parent_id: string | null;
-      content: string;
-      dated: boolean;
-      import_id: string;
-    }[];
-    expect(anna?.content).toBe("Hello,\nworld");
-    expect(ben?.parent_id).toBe(anna?.id ?? "");
-    expect(anna?.dated && ben?.dated).toBe(true);
-    expect(anna?.import_id).toBe(importId);
+    // What the plugin got: both rows on the page, the reply naming its
+    // parent's row, the dates as instants whatever their spelling.
+    const rows = [...written.entries()]
+      .filter(([, c]) => c.importId === importId)
+      .sort(([, a], [, b]) => a.authorName.localeCompare(b.authorName));
+    expect(rows.map(([, c]) => [c.authorName, c.pageId])).toEqual([
+      ["Anna", pageId],
+      ["Ben", pageId],
+    ]);
+    const [[annaRow, anna], [, ben]] = rows as [string, WrittenComment][];
+    expect(anna.content).toBe("Hello,\nworld");
+    expect(ben.parentId).toBe(annaRow);
+    expect(new Date(anna.submittedAt).toISOString()).toBe("2019-05-04T10:00:00.000Z");
+    expect(new Date(ben.submittedAt).toISOString()).toBe("2019-05-04T10:00:00.000Z");
+    expect(await archived()).toEqual(["Anna", "Ben"]);
   });
 
   it("skips what an import already holds, whether it is the same import or another", async () => {
@@ -498,39 +493,11 @@ describe("importing comments from a file", () => {
     expect(await archived()).toEqual(["Anna", "Ben"]);
   });
 
-  it("is a draft: no build, staging or live database shows it", async () => {
-    const earlier = await run("2026-09-01T10:00:00Z");
-    expect(await archived({ build: earlier })).toEqual([]);
-    expect(await archived("live")).toEqual([]);
-    await drainProjectionOnce(adapter, staging);
-    expect(await published(STAGING_URL as string)).toEqual([]);
-    expect(await published(PUBLIC_URL as string)).toEqual([]);
-  });
-
-  let r1 = "";
-  it("goes to staging with the Stage build that stamps it, and live with the Publish live of that run", async () => {
-    r1 = await run("2026-11-01T10:00:00Z");
-    await stamp(r1);
-    expect(await archived({ build: r1 })).toEqual(["Anna", "Ben"]);
-    expect(await archived("live")).toEqual([]);
-    await point("staging", r1);
-    expect(await published(STAGING_URL as string)).toEqual(["Anna", "Ben"]);
-    expect(await published(PUBLIC_URL as string)).toEqual([]);
-    await point("live", r1);
-    expect(await published(PUBLIC_URL as string)).toEqual(["Anna", "Ben"]);
-    expect(await archived("live")).toEqual(["Anna", "Ben"]);
-  });
-
-  it("leaves live with a rollback to a release before it, and comes back with the release", async () => {
-    const r0 = await run("2026-10-01T10:00:00Z");
-    await point("live", r0);
-    expect(await published(PUBLIC_URL as string)).toEqual([]);
-    expect(await published(STAGING_URL as string)).toEqual(["Anna", "Ben"]);
-    await point("live", r1);
-    expect(await published(PUBLIC_URL as string)).toEqual(["Anna", "Ben"]);
-  });
-
   it("undone after it shipped: rows stay until the undo ships, and the keys are free again", async () => {
+    const r1 = await run("2026-11-01T10:00:00Z");
+    await stamp(r1);
+    await point("live", r1);
+    expect(await archived("live")).toEqual(["Anna", "Ben"]);
     const undo = await undoDataImport(deps(), CALLER, importId);
     expect(undo.ok).toBe(true);
     expect(undo.ok && undo.undo.state).toBe("undo-pending");
@@ -540,11 +507,9 @@ describe("importing comments from a file", () => {
     expect(await archived({ build: r2 })).toEqual([]);
     // A build that started before the undo was stamped still carries them.
     expect(await archived({ build: r1 })).toEqual(["Anna", "Ben"]);
-    await point("staging", r2);
-    expect(await published(STAGING_URL as string)).toEqual([]);
-    expect(await published(PUBLIC_URL as string)).toEqual(["Anna", "Ben"]);
+    expect(await archived("live")).toEqual(["Anna", "Ben"]);
     await point("live", r2);
-    expect(await published(PUBLIC_URL as string)).toEqual([]);
+    expect(await archived("live")).toEqual([]);
     const again = await importOk({
       kind: "comments",
       rows: [
@@ -568,12 +533,10 @@ describe("importing comments from a file", () => {
         ? (list.value as { imports: { importId: string; sourceLabel: string }[] }).imports
         : []
     ).find((i) => i.sourceLabel === "re-import");
+    expect(writtenOf(fresh?.importId)).toHaveLength(1);
     const undo = await undoDataImport(deps(), CALLER, fresh?.importId ?? "");
     expect(undo.ok && undo.undo.state).toBe("undone");
-    const left = await admin(
-      (tx) => tx`SELECT 1 FROM comment_archive WHERE data_import_id = ${fresh?.importId}::uuid`,
-    );
-    expect(left).toHaveLength(0);
+    expect(writtenOf(fresh?.importId)).toEqual([]);
   });
 });
 
@@ -654,15 +617,10 @@ describe("review findings", () => {
       sourceLabel: "second",
     });
     expect(second.counts).toMatchObject({ imported: 1, unchanged: 1 });
-    const [parent] = (await admin(
-      (tx) =>
-        tx`SELECT id::text AS id FROM comment_archive WHERE data_import_id = ${first.importId}::uuid`,
-    )) as { id: string }[];
-    const [child] = (await admin(
-      (tx) =>
-        tx`SELECT parent_id::text AS parent_id FROM comment_archive WHERE data_import_id = ${second.importId}::uuid`,
-    )) as { parent_id: string }[];
-    expect(child?.parent_id).toBe(parent?.id ?? "");
+    const parentRow = [...written.entries()].find(([, c]) => c.importId === first.importId)?.[0];
+    const [child] = writtenOf(second.importId);
+    expect(parentRow).toBeDefined();
+    expect(child?.parentId).toBe(parentRow ?? "");
     await undoDataImport(deps(), CALLER, second.importId ?? "");
     await undoDataImport(deps(), CALLER, first.importId ?? "");
   });
@@ -730,10 +688,7 @@ describe("review findings", () => {
     fail = false;
     const again = await undoDataImport(d, CALLER, report.importId ?? "");
     expect(again.ok && again.undo.state).toBe("undone");
-    const left = await admin(
-      (tx) => tx`SELECT 1 FROM comment_archive WHERE data_import_id = ${report.importId}::uuid`,
-    );
-    expect(left).toHaveLength(0);
+    expect(writtenOf(report.importId)).toEqual([]);
   });
 
   it("a chat whose only change is an import is an open change", async () => {

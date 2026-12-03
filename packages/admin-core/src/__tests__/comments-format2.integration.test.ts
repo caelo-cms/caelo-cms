@@ -202,7 +202,7 @@ async function wipe(): Promise<void> {
       await tx`DELETE FROM change_consumers WHERE name = 'page-data'`;
       await tx`DELETE FROM quality_audit_runs`;
       await tx`DELETE FROM plugin_data_stale_pages`;
-      await tx`UPDATE plugin_data_build_state SET visitor_event_watermark = 0, last_tick_at = NULL, last_outcome = NULL, last_message = NULL WHERE id = 1`;
+      await tx`UPDATE plugin_data_build_state SET last_tick_at = NULL, last_outcome = NULL, last_message = NULL WHERE id = 1`;
       await tx`DELETE FROM projection_release_pointers`;
       await tx`DELETE FROM data_imports WHERE owner = 'comments'`;
       await tx`DELETE FROM deploy_runs`;

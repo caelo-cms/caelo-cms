@@ -22,10 +22,13 @@ gets one issue: "set manifestFormat: 2".
 
 With format 2, the format-1 fields are refused, each with its next step:
 `schema` (when not empty), `adminSchema`, `tableKinds`,
-`visitorProjection`, the manifest-level `indexes`, `hasStaticRender: true`,
-`bakedData`, `workers[].publicDatabases` and the
-`cms_admin_schema` capability. Own tables need no grant. `mailTemplates`
-is refused in every manifest (#1896): mails are declared in `mails`.
+`visitorProjection`, the manifest-level `indexes`,
+`workers[].publicDatabases` and the `cms_admin_schema` capability. Own
+tables need no grant. `mailTemplates` is refused in every manifest
+(#1896): mails are declared in `mails`. `hasStaticRender` and `bakedData`
+are refused in every manifest, whatever its format (#1895): page data is
+a declared list source and a module template
+([plugin-page-data.md](./plugin-page-data.md)).
 
 Package D makes `manifestFormat` required and removes the old fields from
 the SDK.
@@ -227,7 +230,7 @@ what a plugin's table lacks.
 
 - `visitor-auth.*` (`public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are the #1334 ones, moved unchanged into `visitor-auth-core.ts` (maintainer approval of 2026-12-02, E5). The format-1 forms of this block and of the double opt-in are gone (#1896): a format-1 manifest that names one is refused.
 - `double-opt-in.subscribe` / `.confirm` (`public-blocks/opt-in-tables.ts`): one both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at` and `confirmed_at`. The token is stored only as its hash, so a repeated sign-up issues a new one and the earlier link stops working.
-- `mail.unsubscribe` (`public-blocks/mail-blocks.ts`): sets the column of the row the host-signed token names. `comment-thread.*` does not exist in format 2: comments are page data.
+- `mail.unsubscribe` (`public-blocks/mail-blocks.ts`): sets the column of the row the host-signed token names. `comment-thread.read` was removed (#1895): comments are page data.
 
 A block's mails must be declared `on: { send: true }, to: { recipient: true }`.
 A block does not send them itself: it names each one on the visitor-write

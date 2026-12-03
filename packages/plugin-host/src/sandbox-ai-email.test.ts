@@ -23,7 +23,6 @@ const manifest: PluginManifest = {
   tier: 2,
   schema: {},
   operations: ["run"],
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,

@@ -20,7 +20,6 @@ const manifest: PluginManifest = {
   schema: { notes: { id: "uuid", body: "text" } },
   tableKinds: { notes: "visitor-state" },
   operations: ["run"],
-  hasStaticRender: false,
 };
 const context: PluginContext = {
   query: {

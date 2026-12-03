@@ -38,7 +38,6 @@ const manifest = {
   schema: { items: { id: "uuid", title: "string", status: "enum:new,archived" } },
   tableKinds: { items: "visitor-state" },
   operations: ["list", "add", "archive"],
-  hasStaticRender: false,
   adminPanels: [
     {
       slug: "items",

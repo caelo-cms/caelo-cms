@@ -9,7 +9,6 @@ const base = {
   tier: 2 as const,
   schema: {},
   operations: ["list", "archive", "bulk_archive", "export", "stats", "read_settings", "save"],
-  hasStaticRender: false,
 };
 
 /** A panel covering every section kind, shaped like a consent-log panel. */

@@ -157,12 +157,9 @@ const OPT_IN_TABLE: BlockTableRule = {
   unique: ["email_hash"],
 };
 
-/**
- * The contract of every block a format-2 plugin may activate.
- * `comment-thread.read` is gone: comments are page data now.
- */
+/** The contract of every block a format-2 plugin may activate. */
 export const PUBLIC_BLOCK_TABLE_CONTRACTS: Readonly<
-  Partial<Record<PublicBlock, PublicBlockTablesContract>>
+  Record<PublicBlock, PublicBlockTablesContract>
 > = {
   "visitor-auth.signup": authBlock({ auth_config: "r", accounts: "w", verification_tokens: "w" }, [
     "verify_email",
@@ -205,13 +202,12 @@ export const PUBLIC_BLOCK_TABLE_CONTRACTS: Readonly<
   },
 };
 
-/** A block's format-2 tables with its options' names filled in; null for a block format 2 lacks. */
+/** A block's format-2 tables with its options' names filled in. */
 export function blockTablesOf(
   block: PublicBlock,
   options: Readonly<Record<string, unknown>> | undefined,
-): { readonly table: string; readonly rule: BlockTableRule }[] | null {
+): { readonly table: string; readonly rule: BlockTableRule }[] {
   const c = PUBLIC_BLOCK_TABLE_CONTRACTS[block];
-  if (!c) return null;
   const name = (n: string) => (n.startsWith("<") ? String(options?.[n.slice(1, -1)] ?? "") : n);
   const names = (cols: readonly string[] | undefined) => cols?.map(name);
   return Object.entries(c.tables).map(([t, rule]) => ({
@@ -260,7 +256,7 @@ export function runTablesOf(
   } else if (run.action === "list") {
     if (outside(run.table)) reads.add(run.table);
   } else {
-    for (const { table, rule } of blockTablesOf(run.block, run.options) ?? []) {
+    for (const { table, rule } of blockTablesOf(run.block, run.options)) {
       if (rule.direction !== "both") continue;
       reads.add(table);
       if (rule.writes) writes.add(table);
@@ -401,13 +397,6 @@ function checkBlock(
   issue: (path: (string | number)[], message: string) => void,
 ): void {
   const contract = PUBLIC_BLOCK_TABLE_CONTRACTS[run.block];
-  if (!contract) {
-    issue(
-      ["run", "block"],
-      `block "${run.block}" does not exist in manifest format 2: comment threads are page data now (docs/plugin-tables.md)`,
-    );
-    return;
-  }
   for (const [key, kind] of Object.entries(contract.options)) {
     const v = run.options?.[key];
     if (
@@ -421,7 +410,7 @@ function checkBlock(
     if (!(key in contract.options))
       issue(["run", "options", key], `block "${run.block}" takes no option "${key}"`);
   const at = ["run", "block"];
-  for (const { table, rule } of blockTablesOf(run.block, run.options) ?? []) {
+  for (const { table, rule } of blockTablesOf(run.block, run.options)) {
     if (!table) continue;
     const decl = m.tables[table];
     if (!decl) {

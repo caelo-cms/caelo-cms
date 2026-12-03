@@ -30,7 +30,6 @@ import {
   bootstrapDispatchOnly,
   type EmailTransport,
   loadedPlugins,
-  registerGatewayOperations,
   registerVisitorWriteHook,
   releaseManifestDigest,
   resetDispatchOnlyHost,
@@ -352,7 +351,6 @@ export async function prepareShippedPluginSite(
     invalidateRateLimitSpecCache();
     dropPublishedState();
     const registry = new OperationRegistry();
-    registerGatewayOperations(registry);
     const report = await bootstrapDispatchOnly({
       infra: { adapter: gatewayAdapter, registry, mailLinks: gatewayMailLinks },
       pluginsRoot: "/dev/null/unused",

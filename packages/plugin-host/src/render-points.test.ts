@@ -25,7 +25,6 @@ const base: PluginManifest = {
   tier: 2,
   schema: {},
   operations: ["sources", "other"],
-  hasStaticRender: false,
 };
 const sources: PluginManifest = {
   ...base,

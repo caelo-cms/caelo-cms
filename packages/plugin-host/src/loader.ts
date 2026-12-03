@@ -57,7 +57,6 @@ import { execute, type TransactionRunner } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { runActivationSerialized } from "./activation-lock.js";
-import { BAKED_DATA_OPERATION_HOOK, markBakedPagesStale } from "./baked-data-operation-hook.js";
 import { makePluginContext } from "./capabilities.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { ensureConfigOps } from "./config-handle.js";
@@ -83,7 +82,6 @@ import { loadReported, reportLoadFailure } from "./load-outcome.js";
 import { timedStep } from "./load-timing.js";
 import { resetLocalLoadOutcomes } from "./local-availability.js";
 import { resolveTrustRoot, unapprovedCapabilities } from "./manifest-definition.js";
-import { registerOperationHook } from "./operation-hooks.js";
 import { assertModuleTemplates } from "./page-data/module-templates.js";
 import { declarePageDataSources, registerPageDataSources } from "./page-data/registry.js";
 import { CONFIG_OPS } from "./plugin-config.js";
@@ -444,8 +442,6 @@ export async function bootstrap(opts: BootstrapOpts): Promise<LoadReport> {
   // #1645 — the configuration operations the AI tools reach, whether or not
   // a loaded plugin declares a configuration yet.
   ensureConfigOps(opts.infra);
-  // Epic #1893 — the admin's after-success work of a plugin operation.
-  registerOperationHook(BAKED_DATA_OPERATION_HOOK, markBakedPagesStale);
 
   const loaded: Array<{ slug: string; version: string; tier: 1 | 2 }> = [];
   const inactive: Array<{ slug: string; version: string; status: string }> = [];

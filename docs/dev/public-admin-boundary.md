@@ -21,8 +21,7 @@ The gateway still needs some authoring state:
 - the staging gate;
 - rate-limit overrides;
 - the active plugins;
-- the visitor-readable parts of plugin private storage;
-- approved comments.
+- the visitor-readable parts of plugin private storage.
 
 The admin **publishes** exactly that into `cms_public` and, since #1329, into its staging twin `cms_public_staging`. Data flows one way, admin to public, and every publish writes both databases from the same read of `cms_admin`:
 
@@ -31,7 +30,6 @@ The admin **publishes** exactly that into `cms_public` and, since #1329, into it
 | `settings` | `site_settings` (gateway columns; each environment its own cookie secret and mail link key) | `published_gateway_settings` | immediate |
 | `staging` | `staging_access` | `published_staging_access` | immediate |
 | `rate_limits` | `plugin_rate_limit_overrides`, `rate_limit_profiles` | `published_rate_limits` (profile already resolved) | immediate |
-| `comments` | `comment_archive`, approved rows (moderated comments and team posts) | `published_comments` | immediate |
 | `redirects` | `redirects` | `published_redirects`, staging database only (#1157: live redirects reach the provider at save) | immediate |
 | `plugins` | `plugins`, `actors`, `plugin_capability_grants`, `plugin_installation_versions` | `published_plugins`, `published_plugin_grants` | release |
 | `plugin:<id>` | the plugin's `visitorProjection` tables, or in manifest format 2 its `publish release` tables and their `columns` (main line only) | `published_plugin_rows` (readable only under that plugin's id) | release |
@@ -83,7 +81,7 @@ The gateway writes these tables (all in `cms_public`, migration 0280):
 
 The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log and event rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
 
-The admin reads `gateway_plugin_op_events` for one thing: hints for the plugin-data build (#1155, [plugin-baked-data.md](../plugin-baked-data.md)). A visitor call of an operation a plugin declares as a baked-data trigger records the page it changed (`page_id`, cms_public 0372). Since #1338 the gateway writes an op event for such a call only; any other visitor call writes none, because nobody reads it. The admin treats every row as untrusted, as below: a row counts only for a declared visitor trigger of a plugin the admin runs, under that plugin's own slug, and a main-line page that exists in `cms_admin`; it only marks that page for a re-render from authoritative state, and the build rewrites nothing but that plugin's own bake regions in the published files.
+The admin reads nothing from `gateway_plugin_op_events`, and since #1895 the gateway writes no op event for a visitor call: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)). The gateway still garbage-collects the table's old rows.
 
 ### Plugin tables in manifest format 2 (epic #1893)
 
@@ -104,9 +102,9 @@ Nothing a visitor writes makes the admin send mail. The gateway sends a visitor 
 
 The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail.md](./mail.md) "Unsubscribe links".
 
-Plugin op records from visitor calls go to `gateway_plugin_op_events`. They never go to `audit_events`: the public side must not be able to forge entries in the admin's audit trail.
+A visitor call never goes to `audit_events`: the public side must not be able to forge entries in the admin's audit trail. The gateway's request log records it.
 
-`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). A reader must still validate every row: a stale projection can list a plugin that `cms_admin` has since disabled or removed.
+`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). Nothing writes or reads op events since #1895.
 
 ### The visitor-AI ledger and key (#1654)
 
@@ -138,7 +136,7 @@ Everything the admin reads from `cms_public` crosses a trust boundary. The rules
 4. **Never instructions to the AI.** Every plugin tool result reaches the admin AI wrapped in `<untrusted-plugin-data>` (`untrustedToolResult` in `@caelo-cms/shared`), and the static system prompt says what that means. Prompts built from visitor text fence it the same way. The admin AI holds publish and deploy tools (#763 M8).
 
 Every read path and how it meets these rules: [public-admin-read-paths.md](./public-admin-read-paths.md).
-5. **No reverse sync.** The admin never copies public state into a table it trusts, unless a validator or a human decides first. Example: comment moderation archives a comment only through the Zod-validated `comment_archive.insert`, on an Owner or AI decision.
+5. **No reverse sync.** The admin never copies public state into a table it trusts, unless a validator or a human decides first. Example: a collected comment is shown on a page only after an Owner or AI decision sets its status, and the collect parses every column against the plugin's declaration first.
 
 ## Guardrails that keep it so
 

@@ -40,7 +40,6 @@ import {
   joinHeldTransaction,
   pluginAccessOf,
 } from "@caelo-cms/query-api";
-import { LIVE_BUILD_REFUSAL, type LiveBuildUrls } from "@caelo-cms/shared";
 import { BULK_KEYS_MAX, BULK_STORAGE_OPS, BULK_WRITE_MAX } from "./bulk-storage.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { makePluginChatTools, makePluginCollections } from "./collections-host.js";
@@ -105,14 +104,10 @@ export interface MakePluginContextOpts {
    */
   readonly publicTarget?: "live" | "staging";
   /**
-   * #1495 — a plugin-data build's render: page URLs come from the live
-   * build. Kept off `invocation`, which is handed to plugin code.
-   */
-  readonly liveUrls?: LiveBuildUrls;
-  /**
    * #1729 — what the call is for when its origin does not say it (a
-   * change-journal batch or a rebuild chunk, dispatch.ts). Host-only, like
-   * `liveUrls`: it decides what the handles allow.
+   * change-journal batch or a rebuild chunk, dispatch.ts). Kept off
+   * `invocation`, which is handed to plugin code: it decides what the
+   * handles allow.
    */
   readonly sandboxKind?: SandboxKind;
 }
@@ -282,9 +277,6 @@ export async function makePluginContext(
             cms: makePluginCms(plugin, infra, invocation, {
               allowed: new Set(approval.cmsOperations ?? []),
               ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
-              // #1495 — a live build's refusal is recorded host-side, so a
-              // plugin that catches the error cannot hide it from the build.
-              ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
             }),
           }
         : consentCtx;
@@ -384,7 +376,6 @@ export async function makePluginContext(
     const declared = plugin.definition.capabilityConstraints?.cms_admin?.operations;
     tier1.cms = makePluginCms(plugin, infra, invocation, {
       ...(declared ? { allowed: new Set(declared) } : {}),
-      ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
   }
@@ -1527,7 +1518,6 @@ function makePluginFeed(plugin: LoadedPlugin, infra: PluginHostInfra): PluginFee
 
 /** How a plugin's `ctx.cms` is bound beyond its invocation. */
 export interface PluginCmsOptions {
-  readonly liveUrls?: LiveBuildUrls;
   /** The call's kind when its origin does not say it (MakePluginContextOpts.sandboxKind). */
   readonly kind?: SandboxKind;
   /**
@@ -1610,7 +1600,6 @@ function makePluginCms(
   invocation: PluginInvocation,
   options: PluginCmsOptions,
 ): PluginCms {
-  const { liveUrls } = options;
   const branch = invocation.chatBranchId
     ? {
         chatBranchId: invocation.chatBranchId,
@@ -1640,10 +1629,6 @@ function makePluginCms(
             ...(invocation.origin === "render" && invocation.siteBaseUrl
               ? { renderSiteBaseUrl: invocation.siteBaseUrl }
               : {}),
-            ...(invocation.origin === "render" && invocation.importView
-              ? { renderImportView: invocation.importView }
-              : {}),
-            ...(liveUrls ? { renderLiveUrls: liveUrls } : {}),
           },
           opName,
           input as unknown,
@@ -1651,11 +1636,9 @@ function makePluginCms(
       );
       if (!r.ok) {
         const reason = "message" in r.error ? (r.error as { message: string }).message : "";
-        const failure = new Error(
+        throw new Error(
           `ctx.cms.call("${opName}") failed: ${r.error.kind}${reason ? `: ${reason}` : ""}`,
         );
-        if (reason.startsWith(LIVE_BUILD_REFUSAL)) liveUrls?.refusals.add(failure);
-        throw failure;
       }
       return r.value as Output;
     },

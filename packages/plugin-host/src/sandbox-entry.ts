@@ -287,7 +287,6 @@ const execute = async (message) => {
     const names = message.args.operations;
     for (let i = 0; i < names.length; i++)
       if (typeof plugin.operations?.[names[i]] !== "function") throw new ErrorCtor("SandboxOperationNotDeclared: " + names[i]);
-    if (message.args.hasStaticRender && typeof plugin.staticRender !== "function") throw new ErrorCtor("SandboxStaticRenderMissing");
     if ((message.args.hasOnActivate === true) !== (typeof plugin.onActivate === "function")) throw new ErrorCtor("SandboxOnActivateMismatch: the manifest's hasOnActivate must say whether the definition has an onActivate");
     // #1729 — each composition point the manifest announces must name an
     // operation of the definition, and the definition answers no other.
@@ -303,8 +302,7 @@ const execute = async (message) => {
     return;
   }
   let handler;
-  if (message.operation === "$staticRender") handler = plugin.staticRender;
-  else if (message.operation === "$onActivate") handler = plugin.onActivate;
+  if (message.operation === "$onActivate") handler = plugin.onActivate;
   else if (ObjectHasOwn(RESERVED, message.operation)) {
     const key = RESERVED[message.operation][0];
     handler = typeof plugin[key] === "string" && ObjectHasOwn(plugin.operations, plugin[key]) && plugin.operations[plugin[key]];

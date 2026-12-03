@@ -32,7 +32,6 @@ import {
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
   syncDispatchPlugins,
@@ -229,7 +228,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();

@@ -14,7 +14,6 @@ const base = {
   tier: 2 as const,
   schema: {},
   operations: ["editor_languages", "translate"],
-  hasStaticRender: false,
 };
 
 const item: PluginEditorToolbarItem = {

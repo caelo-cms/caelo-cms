@@ -32,7 +32,6 @@ import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
@@ -244,7 +243,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();
@@ -310,7 +308,7 @@ describe("public_role op events are tied to published plugins (#856)", () => {
     expect(await gatewayInsert(pluginIds.ratings as string, "ratings.submit")).toBe("ok");
   });
 
-  it("the real gateway dispatch writes no event for a plugin without bakedData (#1338)", async () => {
+  it("the real gateway dispatch writes no op event for a visitor call (#1895)", async () => {
     const r = await handleRequest(
       new Request("http://localhost/api/plugin/ratings/submit", {
         method: "POST",
@@ -334,9 +332,9 @@ describe("public_role op events are tied to published plugins (#856)", () => {
           succeeded: boolean;
         }[],
     );
-    // ratings bakes nothing into pages, so nobody would read the event: the
-    // visitor call costs no op-event row (the RLS check above still guards
-    // the plugins that do write one).
+    // The admin reads nothing back from visitor calls, so the gateway writes
+    // no op-event row for any of them (the RLS check above still guards the
+    // table against a compromised gateway).
     expect(events.map((e) => e.entity_id)).not.toContain(data.id);
   });
 });

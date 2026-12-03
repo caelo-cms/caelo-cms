@@ -203,7 +203,7 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       // skip a run the tick already decided is due.
       const r = await runPluginDataBuildIfDue({ adapter, registry, minIntervalSeconds: 0 });
       if (r.outcome === "blocked") throw new Error(`not built: ${r.message ?? "blocked"}`);
-      return `${r.outcome}${r.hintedPages > 0 ? `, ${r.hintedPages} page(s) hinted` : ""}`;
+      return `${r.outcome}${r.markedPages > 0 ? `, ${r.markedPages} page(s) marked` : ""}`;
     }),
   ];
   if (deps.autoUpdate) {

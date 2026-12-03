@@ -100,8 +100,6 @@ export function externalPluginDefinition(opts: {
       ...Object.fromEntries(manifest.operations.map((name) => [name, invoke(name)])),
       ...points.operations,
     }),
-    // No `staticRender`: refused above until the build can bake it (#1737);
-    // the child still answers `$staticRender` for that follow-up.
     // #1729 (Q1) — create-time defaults, run on main as the plugin actor
     // each time the host brings the plugin up, like a shipped `onActivate`.
     ...(manifest.hasOnActivate
@@ -140,10 +138,7 @@ export function sandboxKindOf(context: PluginContext): SandboxKind {
 }
 
 /** The manifest's declarations, as a definition carries them: data only, no operation. */
-export type ExternalDeclarations = Omit<
-  PluginDefinition<PluginContext>,
-  "operations" | "staticRender"
->;
+export type ExternalDeclarations = Omit<PluginDefinition<PluginContext>, "operations">;
 
 /**
  * Everything of a reviewed external manifest the host consumes as data,
@@ -223,8 +218,6 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     // The Stage audit's whole-site call is a manifest field, so a
     // runtime-installed plugin contributes findings like a shipped one.
     ...(manifest.siteAuditOperation ? { siteAuditOperation: manifest.siteAuditOperation } : {}),
-    // #1155 — reviewed manifest data, carried like the panels.
-    ...(manifest.bakedData ? { bakedData: manifest.bakedData } : {}),
     ...(manifest.writeHintsOperation ? { writeHintsOperation: manifest.writeHintsOperation } : {}),
     ...(manifest.writeHintsKinds ? { writeHintsKinds: manifest.writeHintsKinds } : {}),
     ...(manifest.agentFilesOperation ? { agentFilesOperation: manifest.agentFilesOperation } : {}),

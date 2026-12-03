@@ -447,9 +447,9 @@ async function main(): Promise<void> {
     });
     step(`pages: ${sources} en + ${variants} de`);
 
-    // --- Plugin components on pages the editors open (#1390), placed the
-    // way add_plugin_to_page places them: one placeholder module per page
-    // and plugin (the placeholder names its page), the placements in bulk.
+    // --- Plugin components on pages the editors open (#1390): one
+    // placeholder module per page and plugin (the placeholder names its
+    // page), the placements in bulk.
     const editorPages = (await asSystem(
       (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
                  WHERE slug ~ '^news-[0-9]+$' ORDER BY substring(slug from 6)::int LIMIT 500`,

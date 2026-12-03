@@ -4,8 +4,8 @@
  * Epic #1893 — international-site's manifest is format 2: every table once
  * in `tables` (admin-only, with a draft, as the format-1 private schema
  * was), no format-1 field, and the language switcher as a declared list
- * source over `page_variants` with one module template instead of
- * `staticRender` and a code source.
+ * source over `page_variants` with one module template instead of a
+ * baked placeholder and a code source.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -40,9 +40,6 @@ describe("international-site manifest (format 2, #1893)", () => {
       "indexes",
       "tableKinds",
       "visitorProjection",
-      "staticRender",
-      "hasStaticRender",
-      "bakedData",
       "listSourcesOperation",
     ]) {
       expect(def[field]).toBeUndefined();
@@ -103,9 +100,7 @@ describe("international-site manifest (format 2, #1893)", () => {
     expect(template?.css).toContain(".language-switcher:not(:has(li + li)){display:none}");
   });
 
-  it("names the template and the layout in its skills, never add_plugin_to_page", () => {
-    const bodies = (plugin.skills ?? []).map((s) => s.body).join("\n");
-    expect(bodies).not.toContain("add_plugin_to_page");
+  it("names the template and the layout in its skills", () => {
     const addLanguage = plugin.skills?.find((s) => s.slug === "add-language")?.body ?? "";
     const qa = plugin.skills?.find((s) => s.slug === "international-qa")?.body ?? "";
     for (const body of [addLanguage, qa]) {

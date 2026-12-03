@@ -2,16 +2,13 @@
 
 /**
  * Epic #1893 — the admin's operation hooks: the registry refuses a second
- * owner of a name, the runner records a failed hook under the plugin with
- * the hook's own words and never throws, and the baked-data hook names what
- * did not happen.
+ * owner of a name, and the runner records a failed hook under the plugin
+ * with the hook's own words and never throws.
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import type { PluginBakedData } from "@caelo-cms/plugin-sdk";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { markBakedPagesStale } from "./baked-data-operation-hook.js";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import {
   type OperationSuccessEvent,
@@ -21,11 +18,10 @@ import {
   unregisterOperationHook,
 } from "./operation-hooks.js";
 
-const PAGE = "11111111-2222-4333-8444-555555555555";
 const ACTOR = "00000000-0000-4000-8000-000000000001";
 
 /** An adapter that records each statement's parameters and answers one error row. */
-function fakeInfra(registered: readonly string[] = []) {
+function fakeInfra() {
   const params: unknown[][] = [];
   const dialect = new PgDialect();
   const infra = {
@@ -42,44 +38,29 @@ function fakeInfra(registered: readonly string[] = []) {
           },
         }),
     },
-    registry: {
-      has: (name: string) => registered.includes(name),
-      // A name it holds still resolves to no definition: the Query API's
-      // refusal then shows that the hook asked it.
-      lookup: (name: string) => ({
-        ok: false,
-        error: { kind: "OperationNotFound", operation: name },
-      }),
-    },
   } as unknown as PluginHostInfra;
   return { infra, params };
 }
 
-function event(
-  infra: PluginHostInfra,
-  bakedData?: PluginBakedData,
-  result: unknown = { pageId: PAGE },
-): OperationSuccessEvent {
+function event(infra: PluginHostInfra): OperationSuccessEvent {
   const plugin = {
     pluginId: "22222222-2222-4333-8444-555555555555",
     slug: "comments",
-    definition: { bakedData },
+    definition: {},
   } as unknown as LoadedPlugin;
   return {
     plugin,
     operation: "moderate",
     args: {},
-    result,
+    result: {},
     infra,
     systemActorId: ACTOR,
     invocation: { origin: "owner-panel", actorId: ACTOR },
   };
 }
 
-const BAKED: PluginBakedData = {
-  description: "Approved comments.",
-  triggers: [{ operation: "moderate", pageIds: { from: "result", key: "pageId" } }],
-};
+/** A hook that does nothing, registered under one name twice. */
+const quiet = async (): Promise<void> => {};
 
 afterEach(() => {
   for (const name of operationHookNames()) unregisterOperationHook(name);
@@ -87,15 +68,15 @@ afterEach(() => {
 
 describe("operation hook registry", () => {
   it("registers the same function twice without complaint", () => {
-    registerOperationHook("bake", markBakedPagesStale);
-    registerOperationHook("bake", markBakedPagesStale);
-    expect(operationHookNames()).toEqual(["bake"]);
+    registerOperationHook("mail", quiet);
+    registerOperationHook("mail", quiet);
+    expect(operationHookNames()).toEqual(["mail"]);
   });
 
   it("refuses another function under a taken name", () => {
-    registerOperationHook("bake", markBakedPagesStale);
-    expect(() => registerOperationHook("bake", async () => {})).toThrow(
-      'operation hook "bake" is registered already',
+    registerOperationHook("mail", quiet);
+    expect(() => registerOperationHook("mail", async () => {})).toThrow(
+      'operation hook "mail" is registered already',
     );
   });
 });
@@ -133,27 +114,5 @@ describe("runOperationHooks", () => {
       },
     } as unknown as PluginHostInfra;
     expect((await runOperationHooks(event(infra))).map((f) => f.hook)).toEqual(["a"]);
-  });
-});
-
-describe("the baked-data hook", () => {
-  it("does nothing for an operation that names no page", async () => {
-    const { infra } = fakeInfra();
-    await markBakedPagesStale(event(infra));
-    await markBakedPagesStale(event(infra, BAKED, { pageId: "not-a-page" }));
-  });
-
-  it("says the pages wait for the next Stage when the admin has no mark op", async () => {
-    const { infra } = fakeInfra();
-    await expect(markBakedPagesStale(event(infra, BAKED))).rejects.toThrow(
-      '"moderate" succeeded, but its pages were not queued for a plugin-data build: the admin registers no plugin_data.mark_pages operation. They get the new data with the next Stage and Publish live.',
-    );
-  });
-
-  it("reaches the mark op through the Query API when one is registered", async () => {
-    const { infra } = fakeInfra(["plugin_data.mark_pages"]);
-    await expect(markBakedPagesStale(event(infra, BAKED))).rejects.toThrow(
-      'not queued for a plugin-data build: {"kind":"OperationNotFound"',
-    );
   });
 });

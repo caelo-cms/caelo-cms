@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { FEED_ENTRY_LIMIT } from "@caelo-cms/shared";
+import { FEED_ENTRY_LIMIT, wrapSourceRegion } from "@caelo-cms/shared";
 import { renderAtomFeed } from "./atom-feed.js";
-import { bakeRegion } from "./bake-regions.js";
 import { pluginRegionsDigest } from "./content-fingerprint.js";
 import { parseAtomFeed, patchSitemapLastmod, updateAtomFeed } from "./live-search-files.js";
 
@@ -108,22 +107,24 @@ describe("patchSitemapLastmod", () => {
 });
 
 describe("pluginRegionsDigest", () => {
-  const region = (text: string, bakedAt: string) =>
-    bakeRegion({ slug: "comments", pageId: P1, version: "1.0.0", bakedAt, html: `<p>${text}</p>` });
+  /** A page-data region; `tplHash` is the stored template a build rendered it from. */
+  const region = (text: string, tplHash: string) =>
+    wrapSourceRegion(
+      { slug: "comments", source: "approved_comments", pageId: P1, tplHash },
+      `<p>${text}</p>`,
+    );
 
   it("is null without a plugin region", () => {
     expect(pluginRegionsDigest("<main><p>no plugin</p></main>")).toBeNull();
   });
 
-  it("moves with what a plugin shows, not with a fresh bake of the same data", () => {
-    const one = pluginRegionsDigest(
-      `<main>${region("first comment", "2026-11-20T10:00:00Z")}</main>`,
-    );
+  it("moves with what a plugin shows, not with the markers around it", () => {
+    const one = pluginRegionsDigest(`<main>${region("first comment", "0123456789abcdef")}</main>`);
     const again = pluginRegionsDigest(
-      `<main>${region("first comment", "2026-11-21T10:00:00Z")}</main>`,
+      `<main>${region("first comment", "fedcba9876543210")}</main>`,
     );
     const more = pluginRegionsDigest(
-      `<main>${region("first comment second comment", "2026-11-21T10:00:00Z")}</main>`,
+      `<main>${region("first comment second comment", "fedcba9876543210")}</main>`,
     );
     expect(one).toMatch(/^[0-9a-f]{64}$/);
     expect(again).toBe(one);

@@ -54,7 +54,6 @@ const helloManifest = {
   },
   tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
-  hasStaticRender: false,
 };
 
 const helloSource = `

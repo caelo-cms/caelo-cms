@@ -9,9 +9,10 @@ a page is built or while its data is refreshed.
 
 The declarations themselves (fields, checks, limits) are in
 [plugin-tables.md](./plugin-tables.md) §3 and §4. This page is how they
-run. The format-1 path (`staticRender` with `bakedData`,
-[plugin-baked-data.md](./plugin-baked-data.md)) keeps working until every
-shipped plugin has moved (package D of the epic).
+run. Since #1895 it is the only way plugin data reaches a page: the
+format-1 static render (`staticRender`, `metaSignature`, `bakedData`) and
+its bake cache are gone, and a manifest that names `hasStaticRender` or
+`bakedData` is refused with this next step.
 
 ## 1. Reading declared sources
 
@@ -100,7 +101,8 @@ template run. Publish live copies the staged run's
 
 **Fingerprint.** A region counts in the page's plugin fingerprint, never in
 its body digest (`content-fingerprint.ts`): a refreshed region moves the
-page's `<lastmod>` the way a plugin-data build does for format 1.
+page's `<lastmod>`, and the plugin-data build brings the live sitemap and
+feed entries of that page up to date.
 
 ## 3. Keeping regions current
 
@@ -115,13 +117,48 @@ key marks every region of the source), and marks them in
 behind the journal's horizon, marks every live region page once. A row
 deleted for good names no key and marks nothing (a soft delete does).
 
-**Re-render.** `runPluginDataBuildIfDue` treats a plugin with region
-sources like a format-1 plugin with `bakedData`. For each marked page it
-finds the page's regions in the live files and asks
-`page_data.render_regions` (`plugin-host/src/page-data/live-regions.ts`)
+**Re-render (#1155, the plugin-data build).** Nothing reaches production
+except a human Publish live (#1154), with one exception: the plugin-data
+build, which puts changed rows into the live HTML and publishes nothing
+else. `runPluginDataBuildIfDue` (`plugin-data/worker.ts`) is the one entry
+point; the scheduler tick (`core:plugin-data-build`) calls it every 5
+minutes. It drains the marks and runs `deploy.build_plugin_data`
+(`plugin-data/build.ts`), which takes every pending mark into one build.
+For each marked page it finds the page's regions in the live files and
+asks `page_data.render_regions` (`plugin-host/src/page-data/live-regions.ts`)
 for their new text: the stored template, the live rows (`view: "live"`),
-and page links from the live build's routing manifest. Only the bytes
-between the markers change; the existing publishers write the files.
+and page links from the live build's routing manifest, so a region links
+only pages the live build ships, at the paths it shipped them (#1495).
+Only the bytes between the markers change.
+
+It does not run the generator: `main` holds staged, unpublished and
+live-written changes, and drafts sit on the shared draft branch. The input
+is the build that is live (the newest succeeded run on the production
+target: a Publish live, a rollback or an earlier plugin-data build), read
+back through the provider's publisher:
+
+| Provider | Reads the live files from | Publishes |
+|---|---|---|
+| self-hosted | `<outDir>/builds/<build_id>/` | a copy as `builds/<runId>/`, mirrored into `current/` |
+| gcp | the live static bucket | the replaced objects (keeping their Content-Type), then the live manifest |
+| gcp-firebase | the live channel | a new version: the live version's config verbatim, every file by its hash except the replaced ones |
+| aws, azure | not implemented (their publishers are stubs, #749 / #750) | — |
+
+The result is a deploy run with `build_kind = 'plugin_data'` and
+`base_run_id` = the live run, audited as `deploy.build_plugin_data`. When
+no region changed, it publishes nothing and records no run. "When did a
+human last publish" skips plugin-data runs. The build is refused
+(`blocked`) while the live build was rendered by another Caelo version,
+and the publisher refuses when the live release is not the one the live
+run recorded. No quality gate and no SEO gate apply: the template the
+audited build stored renders into the region it already carried, with
+more or fewer rows; the only `<head>` change is an article page's
+`article:modified_time`.
+
+Publish live of a Stage built before a plugin-data build, and a rollback,
+can take rows out of the HTML again. `deploy.promote` (`rewindBakesToRun`)
+and `deploy.rollback` (`forgetAllBakes`, `plugin-data/stale-pages.ts`)
+make those marks pending again, so the next tick renders them.
 
 **A region waits** (keeps its published bytes, and its page's mark stays
 pending until the next Publish live) when the live build stored no
@@ -182,9 +219,6 @@ older plugin version to that plugin's `writeHintsOperation` (kind
 **The operator never hears "module".** The tools tell the AI to say what
 now shows where ("comments under every post"), not how it was built
 (CLAUDE.md §1A).
-
-`add_plugin_to_page` refuses a plugin that ships templates and names
-`insert_module_template`.
 
 ## 5. Example
 
@@ -257,7 +291,7 @@ reaches the live page with the next plugin-data tick.
 | Region renderer | `packages/shared/src/page-data-regions.ts` |
 | Build | `apps/static-generator/src/{page-data-pass,page-data-regions,page-batch,generate}.ts` |
 | Re-render | `plugin-host/src/page-data/live-regions.ts`, `admin-core/src/plugin-data/build.ts` |
-| Marks | `admin-core/src/plugin-data/page-data-marks.ts`, `ops/plugin-data.ts` |
+| Marks | `admin-core/src/plugin-data/page-data-marks.ts`, `plugin-data/stale-pages.ts` |
 | Module templates | `plugin-host/src/page-data/module-templates.ts`, `admin-core/src/ops/content/module-templates.ts`, tools `insert-module-template.ts`, `list-module-templates.ts` |
 | Contract check | `admin-core/src/quality/checks/plugin-module-contract{,-source}.ts` |
 | Schema | `cms_admin` 1050 (regions), 1051 (module origin) |

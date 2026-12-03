@@ -32,7 +32,6 @@ import {
   bootstrapDispatchOnly,
   type EmailTransport,
   loadedPlugins,
-  registerGatewayOperations,
   registerVisitorWriteHook,
   resetDispatchOnlyHost,
   resetPluginHost,
@@ -350,7 +349,6 @@ beforeAll(async () => {
   });
   await stagingGateway.verifyRoles();
   gatewayRegistry = new OperationRegistry();
-  registerGatewayOperations(gatewayRegistry);
   registerVisitorWriteHook(
     "mail",
     createGatewayMailHook({

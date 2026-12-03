@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import type { PublicRun } from "./public-run.js";
+import { type PublicRun, publicRun } from "./public-run.js";
 import { checkPublicRunTables, runTablesOf } from "./public-run-tables.js";
 import type { PluginTables } from "./tables.js";
 
@@ -191,9 +191,11 @@ describe("format-2 public runs (#1893)", () => {
     expect(text).toContain("unique: true, outside: true");
   });
 
-  it("refuses the comment-thread block, which format 2 lacks", () => {
-    expect(lint({ action: "block", block: "comment-thread.read" } as PublicRun).join()).toContain(
-      "does not exist in manifest format 2",
+  it("refuses the removed comment-thread block with its next step (#1895)", () => {
+    const r = publicRun.safeParse({ action: "block", block: "comment-thread.read" });
+    expect(r.success).toBe(false);
+    expect(r.error?.issues.map((i) => i.message).join()).toContain(
+      "comment-thread.read was removed (#1895): approved comments are page data",
     );
   });
 });

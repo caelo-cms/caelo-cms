@@ -314,12 +314,18 @@ export const finishRollbackOp = defineOperation({
     // run itself a valid rollback source later — without it the Firebase
     // publisher refuses a run with no `publish_summary.location`. #1706 —
     // so do the robots rules its robots.txt was written with: the restored
-    // run's own, else those of the run that built it.
+    // run's own, else those of the run that built it. Epic #1893 — and the
+    // run whose region templates the restored files carry, so the
+    // plugin-data build renders its page-data regions again.
     await tx.execute(sql`
       UPDATE deploy_runs
       SET status = 'succeeded', finished_at = clock_timestamp(), error_message = NULL,
           build_id = ${input.buildId}, publish_summary = ${jsonbParam(input.publishSummary)},
           projection_run_id = ${projectionRunId}::uuid, lease_expires_at = NULL,
+          source_template_run_id = (
+            SELECT restored.source_template_run_id FROM deploy_runs restored
+            WHERE restored.id = ${input.restoreRunId}::uuid
+          ),
           robots_rules = (
             SELECT COALESCE(restored.robots_rules, source.robots_rules)
             FROM deploy_runs restored

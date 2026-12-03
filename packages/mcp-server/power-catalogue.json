@@ -2574,52 +2574,6 @@
       }
     },
     {
-      "name": "add_plugin_to_page",
-      "description": "Place an active plugin's baked output (e.g. a language switcher) on ONE page at a block + position. Active slugs: `list_plugins`. Only for plugins that render into the placeholder; any other (forms: visitors see a module you write) refuses and names its skill — follow that instead. Comments: follow the comments skill instead (this places only the list, without a form). Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin=\"<slug>\" data-page-id=\"{{page.id}}\"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "pageId",
-          "pluginSlug",
-          "blockName",
-          "position"
-        ],
-        "properties": {
-          "pageId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "pluginSlug": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 80
-          },
-          "blockName": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 80
-          },
-          "position": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "top",
-                  "bottom"
-                ]
-              },
-              {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 1000
-              }
-            ]
-          }
-        }
-      }
-    },
-    {
       "name": "list_module_templates",
       "description": "List the ready-made modules active plugins ship (a comment list, a rating box): what each is for, its kind, the plugin data it shows, the page types it fits, its fields, and the copies already in the module library.\nUSE FOR: before building something a plugin offers -> copy it with `insert_module_template` instead of writing it; checking copies marked UPDATE OFFERED.\nDO NOT USE FOR: the site's own modules -> `list_modules`.\nUPDATE OFFERED: the plugin ships another version than a copy was made from; a copy is never changed for you. The template's current code is listed with it: merge what fits into the copy with `update_modules_many` and `followsTemplateVersion: true` on its item, or send that flag alone to keep the copy as it is. Tell the operator what changes on the site, not how.",
       "inputSchema": {
@@ -5366,7 +5320,7 @@
     },
     {
       "name": "submit_plugin",
-      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: hasStaticRender (#1737), imports (#1810); render a widget in the browser from its `component`.\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`), from a worker, the Owner panel or an approved tool call; no free-form mail.\n- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
+      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: imports (#1810).\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`), from a worker, the Owner panel or an approved tool call; no free-form mail.\n- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

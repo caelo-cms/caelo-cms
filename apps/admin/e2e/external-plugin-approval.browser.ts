@@ -25,7 +25,6 @@ test("Owner reviews exact external source; stale approval is rejected", async ({
     tier: 2,
     schema: {},
     operations: ["read"],
-    hasStaticRender: false,
   };
   const source = `export default {slug:"${slug}",version:"1.0.0",tier:2,schema:{},operations:{read:async()=>"hello"}};`;
   const input = { slug, version: "1.0.0", manifest, source };

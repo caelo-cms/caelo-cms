@@ -110,9 +110,6 @@ async function cleanup(): Promise<void> {
     await tx.unsafe(`DELETE FROM templates WHERE slug LIKE '${PFX}%'`);
     for (const slug of ["international-site", "consent-manager"]) {
       await tx.unsafe(`DROP SCHEMA IF EXISTS "plugin_${slug.replace("-", "_")}" CASCADE`);
-      await tx.unsafe(
-        `DELETE FROM static_bakes WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = '${slug}')`,
-      );
       await tx.unsafe(`DELETE FROM pending_redirects WHERE actor_id IN (${pluginActors(slug)})`);
       await tx.unsafe(`DELETE FROM redirects WHERE created_by IN (${pluginActors(slug)})`);
       await tx.unsafe(`DELETE FROM audit_events WHERE actor_id IN (${pluginActors(slug)})`);
@@ -347,21 +344,8 @@ describe("#605 — the published site carries every plugin's output", () => {
     // Core's page links: the canonical's path, on whatever host serves it.
     expect(about).toContain(`<a href="/de/${PFX}ueber-uns/" hreflang="de">Deutsch</a>`);
     expect(about).toContain(`<a href="/${PFX}about/" hreflang="en">English</a>`);
-    // No plugin code renders it: international-site bakes nothing.
+    // No plugin code renders it: the page carries no plugin placeholder.
     expect(about).not.toContain('data-caelo-plugin="international-site"');
-  });
-
-  it("#1220 — the bake cache is written over the build's own transaction", async () => {
-    // The generator's build transaction is on the long-transaction
-    // allowlist only: a bake-cache read or write in a transaction of its
-    // own would be a nested checkout and fail the builds above.
-    const rows = (await sqlSystem(
-      (tx) => tx`
-        SELECT b.rendered_html FROM static_bakes b JOIN plugins p ON p.id = b.plugin_id
-        WHERE p.slug = 'comments'
-      `,
-    )) as unknown as { rendered_html: string }[];
-    expect(rows.some((r) => r.rendered_html.includes('class="comment-author"'))).toBe(true);
   });
 
   it("the consent banner's categories, runtime and withheld embed", () => {

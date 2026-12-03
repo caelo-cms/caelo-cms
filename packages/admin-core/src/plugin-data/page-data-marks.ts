@@ -4,9 +4,8 @@
  * Epic #1893 part B — which live pages a change of plugin data makes stale
  * (docs/plugin-page-data.md "Regions").
  *
- * A format-2 plugin declares the data its pages show (`listSources[].from`)
- * instead of operations that change a bake (`bakedData`). So no operation
- * hook announces a change: the change journal does. The `page-data`
+ * A plugin declares the data its pages show (`listSources[].from`), so no
+ * operation announces a change: the change journal does. The `page-data`
  * consumer reads every change of a plugin table that a region-capable
  * source reads, maps the changed rows to the live pages whose regions show
  * them, and marks those pages in `plugin_data_stale_pages` (source
@@ -44,7 +43,7 @@ import {
 import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { markStalePages } from "../ops/plugin-data.js";
+import { markStalePages } from "./stale-pages.js";
 
 /** The journal consumer of page-data regions (one for every plugin). */
 export const PAGE_DATA_CONSUMER = "page-data";
@@ -125,7 +124,7 @@ async function mark(
 ): Promise<number> {
   let marked = 0;
   for (let at = 0; at < pages.length; at += 1000) {
-    marked += await markStalePages(tx, pluginId, pages.slice(at, at + 1000), "page-data");
+    marked += await markStalePages(tx, pluginId, pages.slice(at, at + 1000));
   }
   return marked;
 }

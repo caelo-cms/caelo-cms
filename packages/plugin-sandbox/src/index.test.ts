@@ -44,7 +44,6 @@ const helloWorldManifest = {
   },
   tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
-  hasStaticRender: false,
 };
 
 const helloWorldSource = `

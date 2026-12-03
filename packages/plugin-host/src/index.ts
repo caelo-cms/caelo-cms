@@ -53,8 +53,6 @@ export {
   type SkipReason,
   siteHostsOf,
 } from "./audit-facts/site-urls.js";
-export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
-export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
   branchOverlayJournalFilter,
   branchOverlayReadCount,
@@ -71,9 +69,6 @@ export {
   localBuildPluginServices,
   localBuildPluginServicesFor,
   remoteBuildPluginServices,
-  renderPluginOnLiveBuild,
-  type StaticRenderContext,
-  type StaticRenderPlugin,
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
@@ -232,10 +227,7 @@ export {
   type RunPluginOperationResult,
   renderInvocation,
   resetDisabledSet,
-  runPluginMetaSignature,
-  runPluginMetaSignatureBatch,
   runPluginOperation,
-  runPluginStaticRender,
   setPluginDisabled,
   toolArgsProblem,
   type VisitorDispatchContext,
@@ -251,11 +243,6 @@ export {
   servesVisitorOperations,
   syncDispatchPlugins,
 } from "./gateway-attach.js";
-export {
-  commentArchiveListForPageOp,
-  importedCommentsClause,
-  registerGatewayOperations,
-} from "./gateway-ops.js";
 export {
   type CollectedContributions,
   collectContributions,
@@ -408,7 +395,6 @@ export {
 // Epic #1644 (R5, #1646) — plugin batches in a job container.
 export { notifyPluginRegistered, onPluginRegistered } from "./plugin-registered.js";
 export { type ListPlan, type PluginRowLocker, privateListSql } from "./private-storage.js";
-export { COMMENT_THREAD_PAGE_SIZE } from "./public-blocks/comment-thread.js";
 export { argon2InFlight } from "./public-blocks/visitor-auth-core.js";
 export {
   GENERIC_VISITOR_FAILURE,

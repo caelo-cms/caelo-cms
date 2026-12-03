@@ -33,7 +33,6 @@ import {
   bootstrapDispatchOnly,
   type EmailTransport,
   loadedPlugins,
-  registerGatewayOperations,
   registerVisitorWriteHook,
   resetDispatchOnlyHost,
   resetPluginHost,
@@ -327,7 +326,6 @@ beforeAll(async () => {
     }),
   );
   const gatewayRegistry = new OperationRegistry();
-  registerGatewayOperations(gatewayRegistry);
   const report = await bootstrapDispatchOnly({
     infra: { adapter: gatewayAdapter, registry: gatewayRegistry, mailLinks: gatewayMailLinks },
     pluginsRoot,
