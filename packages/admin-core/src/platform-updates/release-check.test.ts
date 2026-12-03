@@ -75,7 +75,42 @@ describe("fetchLatestRelease", () => {
       releaseUrl: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.10.49",
       releaseNotes: "## Fixes",
       publishedAt: "2026-10-14T08:00:00Z",
+      recentReleases: [{ version: "0.10.49", publishedAt: "2026-10-14T08:00:00Z" }],
     });
+  });
+
+  it("#1910: reads GitHub's list — the newest stable release, and the recent ones with their dates", async () => {
+    const at = (h: number) => `2026-12-0${h}T10:00:00Z`;
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(
+        Response.json([
+          { tag_name: "v0.12.25", draft: true, published_at: null },
+          { tag_name: "v0.12.25-rc.1", prerelease: true, published_at: at(3) },
+          { tag_name: "v0.12.24", body: "## 24", published_at: at(2) },
+          // Listed after a newer one: GitHub lists by creation, the check by version.
+          { tag_name: "v0.12.22", published_at: at(1) },
+          { tag_name: "v0.12.23", published_at: null },
+          { tag_name: "nightly", published_at: at(1) },
+        ]),
+      ),
+    });
+    expect(o.reached).toBe(true);
+    if (!o.reached) return;
+    expect(o.latestVersion).toBe("0.12.24");
+    expect(o.releaseNotes).toBe("## 24");
+    expect(o.publishedAt).toBe(at(2));
+    expect(o.recentReleases).toEqual([
+      { version: "0.12.24", publishedAt: at(2) },
+      { version: "0.12.23", publishedAt: null },
+      { version: "0.12.22", publishedAt: at(1) },
+    ]);
+  });
+
+  it("#1910: a list with no stable release names none", async () => {
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(Response.json([{ tag_name: "v1.0.0-rc.1", prerelease: true }])),
+    });
+    expect(!o.reached && o.problem).toBe("malformed");
   });
 
   it("caps the notes", async () => {
@@ -142,6 +177,7 @@ describe("predictReleaseRoute (#817)", () => {
     releaseUrl: null,
     releaseNotes: null,
     publishedAt: null,
+    recentReleases: [{ version: "99.0.0", publishedAt: null }],
   };
   let reads = 0;
   const opts = {

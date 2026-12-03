@@ -9,6 +9,7 @@
  */
 
 import {
+  isNewerVersion,
   isPausedAt,
   PLATFORM_UPDATE_STALE_MINUTES,
   type PlatformUpdatePhase,
@@ -346,15 +347,24 @@ export interface UpdatePageInput {
  * automatically, not be paused at `now`, and not have changed after the
  * decision was made, and the Owner must not have skipped the release.
  */
-function scheduledInstall(input: UpdatePageInput, latest: string): string | null {
+function scheduledInstall(
+  input: UpdatePageInput,
+  latest: string,
+): { readonly version: string; readonly at: string } | null {
   const { scheduler: s, policy } = input;
-  if (s.lastAction !== "wait" || s.lastVersion !== latest || s.lastWaitUntil === null) return null;
+  const v = s.lastVersion;
+  if (s.lastAction !== "wait" || v === null || s.lastWaitUntil === null) return null;
+  // The newest release, or (#1910) an older one between the installed and
+  // the newest whose wait ends first: the scheduler installs the newest
+  // release whose soak period is over.
+  const between = isNewerVersion(latest, v) && isNewerVersion(v, input.status.installedVersion);
+  if (v !== latest && !between) return null;
   // The Owner skipped it (#868): the skip op rewrites the decision too, but
   // the skip is what the scheduler acts on.
-  if (s.skippedVersion === latest) return null;
+  if (s.skippedVersion === v) return null;
   if (policy.mode !== "auto" || isPausedAt(policy, input.now)) return null;
   if (s.lastRunAt === null || Date.parse(policy.updatedAt) > Date.parse(s.lastRunAt)) return null;
-  return s.lastWaitUntil;
+  return { version: v, at: s.lastWaitUntil };
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -533,8 +543,8 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
 
   // 6./7. A newer release: installed automatically at a known time, or by hand.
   if (latest !== null) {
-    const scheduledAt = scheduledInstall(input, latest);
-    if (scheduledAt === null) {
+    const scheduled = scheduledInstall(input, latest);
+    if (scheduled === null) {
       return {
         kind: "update_available",
         badge: { label: "Update available", tone: "warning" },
@@ -553,14 +563,20 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
         action: installAction(input, latest, `Install v${latest}…`),
       };
     }
+    // #1910 — an older release can be the one that installs next.
+    const older = scheduled.version !== latest;
     return {
       kind: "scheduled",
       badge: { label: "Scheduled", tone: "secondary" },
-      sentence: `v${latest} installs automatically on ${utcDayTime(scheduledAt)}.`,
-      detail: null,
-      action: installAction(input, latest, "Install now…"),
+      sentence: `v${scheduled.version} installs automatically on ${utcDayTime(scheduled.at)}.`,
+      detail: older
+        ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
+        : null,
+      action: installAction(input, latest, older ? `Install v${latest} now…` : "Install now…"),
       // Skipping changes what installs unattended: the Owner's permission.
-      ...(input.canInstall ? { secondary: { kind: "skip" as const, version: latest } } : {}),
+      ...(input.canInstall
+        ? { secondary: { kind: "skip" as const, version: scheduled.version } }
+        : {}),
     };
   }
 

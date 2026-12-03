@@ -26,11 +26,14 @@ import { NOT_FOUND_PAGE_FILE } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../deploy/render-failures.js";
 import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-staged-serve.js";
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
+import type { Finding } from "./checks/findings.js";
+import type { CheckRunErrorRecord } from "./checks/outcome.js";
 import type { CheckRegistry, LighthouseRunner } from "./checks/registry.js";
 import { runChecksOnStagedBuild } from "./checks/run-staged.js";
 import type { BrowserOrigin } from "./lighthouse-protocol.js";
-import type { AuditJobResult } from "./lighthouse-runner.js";
+import type { AuditedPage, AuditJobResult } from "./lighthouse-runner.js";
 import { createLoopbackTls } from "./loopback-tls.js";
+import { renderedTextFindings } from "./rendered-text.js";
 import type { StagedBuildSource } from "./staged-build-source.js";
 import {
   localBuildSource,
@@ -289,6 +292,11 @@ export interface AuditRunDeps {
    * minutes of Lighthouse runs whose result it would throw away.
    */
   readonly beforeLighthouse?: () => void;
+  /**
+   * #1886 — module id → display name, for the findings of the text the
+   * audit browser measured. Absent: the findings name the module by id.
+   */
+  readonly moduleNames?: () => Promise<ReadonlyMap<string, string>>;
 }
 
 /** What one audit ends with: `quality_audits.record_result`'s input without the run id. */
@@ -379,6 +387,7 @@ export async function auditClaimedRun(
   if (result && !result.ok) {
     return failed(shown, result.failure.code, displayText(result.failure.message));
   }
+  const measured = await measuredTextOutcome(result?.pages ?? [], deps.moduleNames);
   return {
     baseUrl: shown,
     outcome: {
@@ -411,8 +420,11 @@ export async function auditClaimedRun(
       checks: {
         ...checked,
         pages: checked.pages.map((p) => ({ ...p, url: display(p.url) })),
-        findings: checked.findings.map((f) => ({ ...f, message: displayText(f.message) })),
-        errors: checked.errors.map((e) => ({
+        findings: [...checked.findings, ...measured.findings].map((f) => ({
+          ...f,
+          message: displayText(f.message),
+        })),
+        errors: [...checked.errors, ...measured.errors].map((e) => ({
           ...e,
           ...(e.url ? { url: display(e.url) } : {}),
           message: displayText(e.message),
@@ -420,4 +432,38 @@ export async function auditClaimedRun(
       },
     },
   };
+}
+
+/**
+ * #1886 — the findings checks' share of what the audit browser measured:
+ * one `structure/rendered-text-differs` error per module whose text
+ * changed on an audited page, and a check error for a page whose text
+ * could not be read (an unread page is never a clean one).
+ */
+async function measuredTextOutcome(
+  pages: readonly AuditedPage[],
+  moduleNames: AuditRunDeps["moduleNames"],
+): Promise<{ findings: Finding[]; errors: CheckRunErrorRecord[] }> {
+  const findings: Finding[] = [];
+  const errors: CheckRunErrorRecord[] = [];
+  const differing = pages.filter((p) => p.renderedText.ok && p.renderedText.differences.length > 0);
+  const names =
+    differing.length > 0 && moduleNames ? await moduleNames() : new Map<string, string>();
+  for (const page of pages) {
+    const capture = page.renderedText;
+    if (capture.ok) {
+      findings.push(
+        ...renderedTextFindings(page.pageId, capture.differences, (id) => names.get(id)),
+      );
+    } else {
+      errors.push({
+        checkId: "structure",
+        pageId: page.pageId,
+        url: page.url,
+        code: "rendered-text-unread",
+        message: capture.message,
+      });
+    }
+  }
+  return { findings, errors };
 }
