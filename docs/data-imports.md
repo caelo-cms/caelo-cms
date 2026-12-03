@@ -24,7 +24,6 @@ imports: [
       submittedAt: { type: "datetime" },
     },
     apply: "apply_comment_import",
-    remove: "remove_comment_import",
   },
 ],
 ```
@@ -32,8 +31,8 @@ imports: [
 - Field types (`packages/shared/src/data-import/fields.ts`): `string`, `text`, `int`, `number`, `bool`, `datetime` (ISO 8601 with a zone), `enum`, `pageRef` (at most one per kind), `path`, `url`. Every value may arrive as a string; a value that does not read cleanly is a problem of its row, never a default. Empty means absent.
 - `sourceKey` (the row's stable id in the old system) and `parentKey` (on kinds with `parents`) belong to every kind; a kind cannot declare them.
 - `release`: `stage` lets the import framework decide when rows reach visitors (below); `target` means the kind writes into storage with its own drafts (redirects).
-- `apply` (optional): core hands each batch of checked rows to this operation before it keeps them. It may refuse single rows (`{ refused: [{ rowId, detail }] }`) and may store them in the plugin's storage too. `remove` takes stored rows away again; an `apply` that stores declares it.
-- Core always keeps the rows (`data_import_items`). A plugin reads its kinds' rows through `ctx.imports.rows(kind)`, as the public database its call writes shows them: a staging run sees what the Stage shipped, a build's render what the build carries, every other call what Publish live shipped. Drafts never reach plugin code.
+- `apply` (optional): core hands each batch of checked rows to this operation before it keeps them. It may refuse single rows (`{ refused: [{ rowId, detail }] }`) and may store them in the plugin's tables too (below: core stamps them with the import and removes them on undo). `remove` takes away what `apply` stored anywhere else; a plugin whose `apply` writes only its tables needs none.
+- Core always keeps the rows (`data_import_items`). A plugin reads its kinds' rows through `ctx.imports.rows(kind)` as the environment it works for shows them: a call in a build what the build carries, every other call (a worker, a chat tool, the Owner's panel) what Publish live shipped. Drafts never reach plugin code.
 - A plugin with `imports` needs the `chat_runner_tools` grant (each kind is an AI tool). Two active plugins cannot declare one kind name. Runtime-installed plugins cannot declare `imports` yet (`EXTERNAL_UNAVAILABLE_DECLARATIONS`).
 
 Adding `imports` to a plugin changes its manifest: the Owner approves the new release as for any declaration change (`manifest-changes.ts` labels it "Data it can import from another system").
@@ -69,28 +68,30 @@ The rule (`importShownSql`, `packages/plugin-host/src/import-rows.ts`): an envir
 
 Undo (`undoDataImport`): an import no build carried yet is removed now (the kind's `remove`, then its rows); one that shipped keeps its rows until the undo ships, its keys free for a new import at once. Kinds with release `target` always remove through their own storage (redirects: pending removals).
 
-### Manifest format 2 (epic #1893)
+### Imports into plugin tables (epic #1893)
 
-A format-2 plugin's `apply` writes the import's rows into its own `tables` ([plugin-tables.md](./plugin-tables.md) §2.11). Core calls it with the import on the invocation (`PluginInvocation.importId`, set by `pluginImportKind` in `kinds.ts`; a plugin never chooses it), and in that call (`packages/plugin-host/src/tables/imports.ts`):
+A plugin's `apply` writes the import's rows into its own `tables` ([plugin-tables.md](./plugin-tables.md) §2.11). Core calls it with the import on the invocation (`PluginInvocation.importId`, set by `pluginImportKind` in `kinds.ts`; a plugin never chooses it), and in that call (`packages/plugin-host/src/tables/imports.ts`):
 
 - **Inserts only, on the main line.** `insert` and `insertMany` write each row with `caelo_import_id` = the import, without a branch, lock or snapshot, also from a chat: the release stamps above hold the rows back. Every other write is refused: an import changes no row it did not write.
 - **Idempotent.** A row may name its `id`, the import's `rowId`: inserting it again replaces the import's own row, so a retried call and `mode: "update"` write the same rows. A row of that id the import did not write refuses the call, and nothing of it stays.
 - **Not into a table visitors see without a release.** A `publish: { when: "now" }` or `both` table takes no imported row; the handle refuses before anything is sent. Collect, publish-release and `adminOnly` tables take them.
-- **Checked by the database.** The import must be the plugin's, of release `stage`, neither shipped nor undone, and the table a format-2 admin twin. A kind with release `target` keeps its own drafts and cannot write format-2 tables.
+- **Checked by the database.** The import must be the plugin's, of release `stage`, neither shipped nor undone, and the table one of the plugin's admin tables. A kind with release `target` keeps its own drafts and cannot write plugin tables.
 
 Every read applies the rule to each row with a stamp (`importedRowShownSql`); a row without one is always shown:
 
 | Read | Shows an imported row while |
 |---|---|
-| The plugin's own reads (`list`, `readAll`, `readByKeys`, `distinct`) in a build's render | the build carries the import (`importView: "build"`) |
+| The plugin's own reads (`list`, `readAll`, `readByKeys`, `distinct`) in a call a build makes (a code list source, a head contribution) | the build carries the import (a build's plugin calls carry its run) |
 | The same in a Stage's content feed | that Stage's build carries it |
 | The same in every other call: editor preview, chat, Owner's panel, worker | the import is not undone (the editors' draft) |
 | The release freeze of a publish-release table (`freezeRelease`, `migrations/src/public-projection.ts`) | the run being frozen carries it; its build stamped its imports in the same transaction |
 | The page-data reader | its view does: a build's run, the live release, the preview's draft |
 
-A rollback moves the live pointer to an earlier run, whose frozen release and build view leave the import out. Undo before any build carried the import removes its rows from every format-2 table of the plugin by the stamp (`plugin_tables.remove_import_rows`, after the plugin's own `remove` if it declares one), so a format-2 plugin whose `apply` writes only its tables needs no `remove`. An undo after a build carried it leaves the rows; the reads hide them from the build that stamps the undo on.
+A rollback moves the live pointer to an earlier run, whose frozen release and build view leave the import out. Undo before any build carried the import removes its rows from every table of the plugin by the stamp (`plugin_tables.remove_import_rows`, after the plugin's own `remove` if it declares one), so a plugin whose `apply` writes only its tables needs no `remove`. An undo after a build carried it leaves the rows; the reads hide them from the build that stamps the undo on.
 
-The comments of a 1.x install, imported ones included, move from core's retired archive into the comments plugin's own table through `plugin_legacy_rows` (the contract migration fills it, the loader drains it, keeping each row's values and import).
+The comments of a 1.x install, imported ones included, move from core's retired archive into the comments plugin's own table through `plugin_legacy_rows` (the contract migration 1076 fills it, the loader drains it, keeping each row's values, its import and a team post's mark).
+
+**Known limits.** An import made in a chat into a table with a draft lands on the main line, so other chats see its rows before the Stage that releases it (no visitor does). A worker that copies imported rows into a publish `now` table would show them to visitors before their release; no shipped plugin does. A chat's edit of an imported row whose import is then undone before any build leaves a snapshot that names a removed row.
 
 ## Storage and operations
 
@@ -100,7 +101,7 @@ Migration `0950_data_imports.sql`:
 - `data_imports`: one import: kind, source, chat, report, release stamps.
 - `data_import_items`: its rows (values, page, parent, digest, what the kind called the stored row).
 
-Operations (`packages/admin-core/src/ops/data_imports.ts`, `data_uploads.ts`): `data_imports.lookup`, `.open`, `.record`, `.list`, `.get`, `.item_refs`, `.mark_undone`, `.plugin_rows` (the plugin host's, for `ctx.imports`); `data_uploads.create_slot`, `.record`, `.get`, `.forget`; `plugin_tables.remove_import_rows` (an undone import's rows in format-2 tables).
+Operations (`packages/admin-core/src/ops/data_imports.ts`, `data_uploads.ts`): `data_imports.lookup`, `.open`, `.record`, `.list`, `.get`, `.item_refs`, `.mark_undone`, `.finish_removal`, `.plugin_rows` (the plugin host's, for `ctx.imports`); `data_uploads.create_slot`, `.record`, `.get`, `.forget`; `plugin_tables.remove_import_rows` (an undone import's rows in plugin tables).
 
 ## Tools and pages
 
@@ -116,9 +117,9 @@ Report examples quote the source data and reach the AI as untrusted data (`untru
 | Kind | Owner | Release | Where the rows go |
 |---|---|---|---|
 | `comments` | comments plugin | stage | its `comments` table, approved, dated; an imported reply keeps its `parent_id` |
-| `rating_totals` | ratings plugin | stage | core keeps them; `_refresh` adds them to the votes per public database |
+| `rating_totals` | ratings plugin | stage | core keeps them; the worker `_refresh` adds the totals the live release carries to the votes it counts into `rating_aggregates` |
 | `redirects` | core | target | pending redirect changes (`redirects.create_many`), Staged |
 
 ## Tests
 
-`packages/shared/src/data-import/*.test.ts` (fields, formats, report), `packages/admin-core/src/__tests__/data-imports.integration.test.ts` (pipeline: checks, pages, parents, idempotency, dry run, a plugin's refusals, undo; the rows core keeps by release; a chat's Stage; redirects; `ctx.imports`) and `data-imports-tables.integration.test.ts` (format-2 tables: a collect and a publish-release table hidden before the Stage that releases the import and shown after, rollback, undo before and after a build, `mode: "update"`, the refusal of a publish-now table).
+`packages/shared/src/data-import/*.test.ts` (fields, formats, report), `packages/admin-core/src/__tests__/data-imports.integration.test.ts` (pipeline: checks, pages, parents, idempotency, dry run, a plugin's refusals, undo; the rows core keeps by release; a chat's Stage; redirects; `ctx.imports`) and `data-imports-tables.integration.test.ts` (plugin tables: a collect and a publish-release table hidden before the Stage that releases the import and shown after, rollback, undo before and after a build, `mode: "update"`, the refusal of a publish-now table).

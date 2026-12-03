@@ -69,10 +69,10 @@ once Publish live has shipped the import.
 
 ## Data from ratings 1.x
 
-- Votes in the old public inbox are collected by the loader's legacy step
-  (the table keeps its name); their original time is clamped to the collect
-  window, which changes nothing the recount needs except the order of one
-  visitor's votes cast before the update.
+- Votes of the old public inbox are copied straight into the admin table
+  by the loader's legacy step (the table keeps its name), each with its
+  original time; the staging database's ones arrive as test data. A vote on
+  a page key that is no page id is dropped, counted and logged.
 - The old public `rating_aggregates` table is copied into the admin table
   once and dropped from both public databases; the first recount fills the
   new display columns.

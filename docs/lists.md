@@ -454,7 +454,7 @@ context reports `pagerEarly`; follow-up pages render with
 `ListPageOptions.pagination = { page, pageCount }` directly. The generator
 renders every page (`renderEveryPage`) and writes them next to page 1;
 the routing manifest lists them per page (`followUpOutputPaths`), so the
-plugin-data build re-bakes their plugin regions too. A page whose path
+plugin-data build re-renders their page-data regions too. A page whose path
 is `<overview>/page` or below collides with the follow-up URLs: the build
 fails and names it. In the `no-extension` URL style a page is a file
 (`guides`), so nothing can be served below it — neither nested pages nor
@@ -583,7 +583,10 @@ warning. The values pass the same checks as an operation's
 dropped. The editor preview and `preview_list_source` read the draft view
 (the chat's pending rows where the table has a draft), a build the live
 rows. A top-level section over a source whose table has no draft becomes a
-region the plugin-data tick refreshes between releases. Details:
+region the plugin-data tick refreshes between releases. A long source shows
+in windows, its first entries open (`{{#name.first_N}}`) and the rest
+collapsed in a `<details>` (`{{#name.after_N}}`, §8 "Windows"); the source is still read once,
+and every entry up to its `max` is in the HTML. Details:
 [plugin-page-data.md](./plugin-page-data.md).
 
 ## 7. Module field kind `list`

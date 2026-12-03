@@ -21,7 +21,8 @@ An open-source, AI-first Content Management System that enables users to design,
 - Maintain consistency and stability across pages through a structured module and template system
 - Separate AI capabilities by layer so the system stays secure and predictable
 - Generate clean, static HTML at deployment for maximum SEO and LLM discoverability
-- Pre-render plugin data (comments, ratings, etc.) into static HTML at deploy time — only fetch deltas live
+- Render plugin data (comments, ratings, etc.) into the static HTML as declared page data, refreshed between releases without a client fetch (§6.1)
+- Keep visitor data in the admin: the public databases only hold what visitors write until the admin collects it, at most 24 hours (§14.6)
 - Support multiple AI providers interchangeably (Claude, Google, OpenAI, custom/local models)
 - Support full i18n — language and country/language targeting, mixed URL strategies, AI-assisted translation — via the first-party `international-site` plugin on a locale-agnostic core (§7)
 - Be simple to set up — one-click provisioning on AWS, GCP, Azure, or self-hosted
@@ -166,78 +167,76 @@ Site snapshot #42
 
 At deploy time the static generator:
 - Renders one HTML file per page at its composed path — the parent-page chain plus the page's own slug (`/seo-monitoring/alerts`); plugins reshape URLs on top via the §7.1 URL composition point
-- Fetches all approved plugin data from cms_public and bakes it into HTML as plain static markup
-- Injects a `since` timestamp into Web Components — components only fetch delta data after this point
+- Reads the page data each page shows (sources the plugins declare over their own tables in cms_admin, live rows only) and renders it through the site's modules into plain static markup (§6.1)
 - Generates redirect files in provider-appropriate format from the redirects table
 - Generates sitemap.xml from all published pages; hreflang entries and per-language sitemap additions arrive via the §7.1 head/sitemap contribution points
 - Generates robots.txt from admin settings (staging always noindexed by default)
 - Uploads all static files to provider-appropriate hosting, respecting the composed URL shape
 
-### 6.1 Static + Delta Pattern
+### 6.1 Plugin page data (epic #1893)
 
-```
-Deploy triggered
-        ↓
-Static generator fetches all approved plugin data from cms_public
-        ↓
-Data baked into HTML as plain static markup
-        ↓
-Web Component added with "since" timestamp
-        ↓
-Page loads in browser — static content visible instantly, zero JS needed
-        ↓
-Web Component fetches only new items since deploy timestamp
-        ↓
-New items appended to static content
-```
+What a page shows from a plugin (approved comments, a rating, popular
+search queries, the language switcher) is **page data**: data the plugin
+declares, never markup or code it runs at build time. One framework way for
+every plugin, shipped or runtime-installed.
 
-The `since` timestamp is the bake's `data-baked-at` attribute on the
-plugin's placeholder (`<div data-caelo-plugin="<slug>" data-page-id="<id>"
-data-baked-at="<iso>">`), taken before the plugin reads its data, so an item
-that lands during a build is fetched by the Web Component rather than lost.
-Each bake is wrapped in markers (`<!--caelo-bake:<slug>:<pageId>:<version>-->`
-… `<!--/caelo-bake:<slug>:<pageId>-->`); marker-shaped comments anywhere else
-in the page are neutralised at build time, so only the plugin pass can open or
-close a bake region.
+- **Declared sources.** A plugin declares a list source over one of its own
+  tables (`listSources[].from`: the table, a key — the page, the page's
+  language group, or the whole site —, constant filters, an order and a cap).
+  Modules bind it like any list source (§3.4, `docs/lists.md`). A value
+  computed from many rows (a score, an average) is stored as a column
+  beforehand, never computed while a page is built.
+- **Read with the pages.** The build reads each source a batch of pages shows
+  with one statement per source and batch, never per page, and only live
+  rows: staging test data never reaches a page. No plugin code runs. The HTML
+  comes from the module.
+- **Placement decides where it shows** (a page, a template, a layout). The
+  plugin's skill names the page types it fits.
+- **Module templates.** A plugin may ship module templates, checked like any
+  module and part of its approved artifact. The AI copies one into the site
+  and adapts it; the copy belongs to the site. A newer template is offered,
+  never applied, and when a plugin update breaks what a copy relies on, the
+  Stage reports the copy with the next step.
+- **Long lists.** Everything up to the source's cap is in the HTML (crawlers
+  and LLMs read no script output): the newest open, the older ones collapsed
+  (a `<details>`, the template's own windows). A page at the cap is reported
+  by the Stage. "Load more", if it ever comes, is static HTML the build
+  writes, and an exception.
+- **No client fetch of plugin content.** A plugin's script in the page only
+  drives its own forms and controls (a comment form, the rating stars); it
+  never builds or fetches the content the HTML carries.
 
-A plugin may bake a bounded window of a long list (page weight is a blocking
-quality check) when every item stays reachable: comments bake the newest 50
-and state the total in the HTML, and the client pages through the older ones
-with a declared public read (#1169). Crawlers and visitors without JavaScript
-get that window and the count.
+**A change between two publishes (#1155).** Visitor and operational data
+have no draft (CLAUDE.md §2): approving a comment acts at once in the admin.
+It reaches the live HTML without a Publish live, the same way for every
+plugin:
 
-**An approved item between two publishes (#1155).** Visitor data (comments,
-ratings, …) is a plugin topic, handled on the platform level for every plugin
-the same way:
-
-1. The item is approved (an Owner click, the AI's moderation, or a visitor
-   operation the plugin declares). It is active in the live database at once,
-   and the public API serves it through the Web Component's delta fetch — no
-   build.
-2. The plugin declares in its manifest that its public data is baked into
-   pages and which operations change it, with where each finds the page
-   (plugin SDK `bakedData`). After such an operation the admin marks the page
-   stale. A visitor operation's page id reaches the admin through the
-   gateway's op event as an untrusted hint: it counts only for a declared
-   trigger of an active plugin the admin runs, and a page that exists.
+1. The build turns each section over a source whose table has no draft into
+   a **region**, wrapped in markers (`<!--caelo-src:<slug>:<source>:<pageId>:<hash>-->`
+   … `<!--/caelo-src:…-->`; marker-shaped text anywhere else in the page is
+   neutralised, so only the build can open or close a region), and stores the
+   region's template, with every value from outside the section frozen in,
+   with its run.
+2. The change journal names the changed rows, and their keys name the live
+   pages whose regions show them.
 3. A **plugin-data build** runs at most once per scheduler tick and batches
-   every stale page. It does not build the site: it reads the files of the
+   every marked page. It does not build the site: it reads the files of the
    build that is live (the last succeeded production run) and re-renders only
-   the marked bake regions of the declaring plugins, with current data. Every
-   other byte, file, header, redirect and setting is the published build's.
-   It is a deploy run of its own kind (`plugin_data`, with its base run),
-   audited apart from Publish live.
-4. Once that build is live, the region's `data-baked-at` is past the item, so
-   the delta fetch no longer returns it: the item is in the HTML now.
+   the marked regions, from their stored templates and the current live rows.
+   Every other byte, file, header, redirect and setting is the published
+   build's. It is a deploy run of its own kind (`plugin_data`, with its base
+   run), audited apart from Publish live.
 
-A plugin-data build refreshes a region only when the running plugin version
-rendered it and the running Caelo version rendered the live build; a new
-release's markup goes live with the next Publish live. It re-renders a plugin
-only while that plugin runs (§14, #1008). It is not gated by the quality audit
-(#553): no page structure changes, only data rows inside a region the audited
-build already carried. Design and code: `docs/plugin-baked-data.md`. A Publish live of an older
-Stage, or a rollback, makes the affected bakes stale again, so the next tick
-re-bakes them.
+A source over a table with a draft (the language versions behind the
+language switcher) gets no region: it changes with Publish live only. A
+region is refreshed only while its plugin runs (§14, #1008), while the
+plugin's declaration is the one the live build used, and while the running
+Caelo version rendered the live build; otherwise it waits for the next
+Publish live. It is not gated by the quality audit (#553): the audited
+build's template renders into the region it already carried, with more or
+fewer rows. A Publish live of an older Stage, or a rollback, marks the
+affected regions again, so the next tick refreshes them. Design and code:
+`docs/plugin-page-data.md`.
 
 ### 6.2 One Path to Live (no automatic redeploy)
 
@@ -254,12 +253,13 @@ ratings became plugins (#380); what remained was a path that rebuilt production
 from `main` without a click, shipping whatever `main` held.
 
 Visitor-generated plugin data (comments, ratings, …) reaches the static HTML
-through its own mechanism, which publishes nothing else: an approved item is
-served at once by the public API through the delta fetch (§6.1), and a
-plugin-data build bakes it into the HTML of the last published build (#1155).
-That build is the one background publish there is, and by construction it
-contains no draft, staged or `main`-only change: its input is the live build's
-files, not `cms_admin`, and it rewrites only plugin-owned bake regions.
+through its own mechanism, which publishes nothing else: a plugin-data build
+re-renders the regions of declared page data in the HTML of the last
+published build (#1155, §6.1). That build is the one background publish
+there is, and by construction it contains no draft, staged or `main`-only
+change: its input is the live build's files, the templates that build stored
+and the live rows of plugin tables without a draft, and it rewrites only
+those regions.
 
 ---
 
@@ -401,7 +401,8 @@ Handled by the pre-built, hardened **Authentication Plugin**:
 - AI cannot modify core authentication logic — only configure it (protected pages, roles)
 - Supports email/password and OAuth2 (Google, GitHub via Arctic library)
 - Provider credentials stored in secrets manager, accessed via injected config interface
-- Public user sessions stored in cms_public database under a locked schema
+- Accounts live in the admin (the auth plugin's tables). Outside, in the public database, stays only what the gateway checks while it is valid: the hash of the e-mail address, the password hash, the confirmed and blocked flags, and the hashes of session, reset and verification tokens with their expiry. The e-mail address itself lives only in the admin (maintainer approval of 2026-12-02, epic #1893, E5), and the visitor's own `me` answers the account id and the confirmed flag, no address
+- The team sees accounts in the admin (Accounts: block, unblock, delete); a block or a delete acts on the site at once
 - Additional OAuth2 providers addable by contributors as config entries
 
 ---
@@ -451,8 +452,8 @@ PostgreSQL Instance
 
 | | cms_admin | cms_public |
 |---|---|---|
-| Stores | Content, modules, templates, snapshots, redirects, SEO fields, media metadata, admin users, plugin schemas (`plugin_<slug>`, e.g. locale config + translation status for `international-site`), config | Form submissions, comments, plugin data, public user sessions |
-| AI access | Read + structured write via Query API | Insert + approved reads via Query API |
+| Stores | Content, modules, templates, snapshots, redirects, SEO fields, media metadata, admin users, config, and every plugin's tables (`plugin_<slug>`: locale config of `international-site`, and the visitor data collected from the public side: form submissions, comments, votes, consent records, accounts, subscribers) | A transit buffer, live and staging alike (§14.6): what visitors wrote until the admin collects it (at most 24 hours), the declared check values the gateway needs (hashes, tokens, expiry times, flags), what the admin publishes to the gateway, the gateway's own state |
+| AI access | Read + structured write via Query API | Reads through admin operations only (the gateway's request log, its mail health), marked untrusted; visitor data it reads in cms_admin once collected, untrusted too |
 | Public access | None — never reachable from internet | Via API endpoints only |
 | Direct SQL | Never | Never |
 | PostgreSQL role | admin_role (dedicated) | public_role (dedicated) |
@@ -526,11 +527,11 @@ Every plugin is the same kind of thing, whoever wrote it and however it arrived.
 
 Every active plugin gets exactly this:
 
-- **Its own public tables** (`cms_public.<slug>`), declared in the manifest schema, read and written through `ctx.query`. RLS scopes every row to the plugin; no other plugin and no visitor query can reach them.
+- **Its own tables** (`tables`, §14.6 and `docs/plugin-tables.md`), each declared once with its columns, who may write which column and its direction, read and written through `ctx.adminQuery` (a plugin that declares no tables gets none; there is no admin-side `ctx.query`, and the former `cms_admin_schema` grant is gone). The host builds each table in cms_admin and, where the direction says, a table outside in each public database with the visitor role's grants. RLS scopes every row to the plugin; no other plugin can reach them, and a visitor reaches only the declared columns of the outside tables.
 - `ctx.theme` (read-only tokens), `ctx.visitor` (opaque visitor id — only for a plugin that declares the `visitor_id` consent purpose, and only with the visitor's consent to it; public user id, IP hash — **never** the session bearer token), `ctx.captcha` (proof verification), `ctx.api` (the plugin's own public read surface), `ctx.invocation` (who the call acts for — origin, actor, the chat's human, the chat branch).
-- Declaring `operations`, a Web Component, and `staticRender`.
-- **Visitor-facing operations** declared in `publicOperations` (default deny; §14.7): each one a contract the host enforces before the handler runs — its input schema, a proof-of-work bound to that operation unless it says `captcha: "none"`, its rate limit, and the tables it may read and write.
-- **A kind per public table** (`tableKinds`: published, inbox, visitor-state, private), from which the visitor role's database grants are generated (docs/plugin-public-surface.md). A plugin that cannot work without mail says `requires: ["email"]` and cannot be activated without a mail transport.
+- Declaring `operations`, a Web Component, and module templates (§6.1).
+- **Visitor-facing operations** declared in `publicOperations` (default deny; §14.7): each one a declaration core code runs, never plugin code (#1340), and a contract the host enforces before it runs — its input schema, a proof-of-work bound to that operation unless it says `captcha: "none"`, its rate limit, and the tables it may read and write.
+- **Declared mails** (`mails`, §14.7) with the `email` grant (§14.5). A plugin that cannot work without mail says `requires: ["email"]` and cannot be activated without a mail transport.
 - **Admin panels** (`adminPanels`): declarative admin pages (tables, statistics, forms, settings) over the plugin's own operations. Core renders them under the admin's Plugins navigation only while the plugin is active, each behind a permission from the fixed catalog; a plugin ships no admin UI code, so a runtime-installed plugin gets the same pages a shipped one does.
 - **Editor toolbar places** (`editorToolbar`): up to two declared places per plugin next to the page address in the live editor's top bar — an icon, a short label and count, and a popover with entries and "ask the AI" prompts — filled by a read-only operation on the editor's chat branch for the shown page. Data only, rendered by core only while the plugin is active and for viewers holding the declared permission; a prompt only fills the chat composer.
 - **Plugin dependencies** (`requiresPlugins`): the plugin activates only while each listed plugin is active, and a required plugin cannot be disabled or uninstalled while a dependent runs. A dependency grants no access to the other plugin.
@@ -542,35 +543,122 @@ A plugin requests grants in its manifest; the Owner approves them at activation,
 
 | Grant | Allows | Constraints |
 |---|---|---|
-| Private plugin storage | Tables in the plugin's own private schema in `cms_admin` (author-side data a visitor must never read) | Own schema only; authoring writes follow §14.7 |
 | Core data — per domain, read | Named Query API **read** operations of one domain (e.g. media: `media.list`, `media.get`) | Never a table, never SQL; one grant per domain |
 | Core data — per domain, write | Named Query API **write** operations of one domain | Same path as any human/AI write: validator, audit, snapshot, chat branch (§14.7) |
 | Chat tools | The plugin's operations offered to the AI as tools | The Owner sees every tool name and description in readable form; descriptions are length-limited and part of the approved artifact |
 | Companion skills | Skills that ship with the plugin, live with it, archive with it | Shown readably at approval; part of the artifact |
 | AI provider / image generation | Model calls brokered by the host | Budgeted and metered; the plugin never sees a key |
 | Background workers | Scheduled or queued work | Scheduled and run by the host; same capability set as the plugin's operations |
-| Email | Sending the mails the plugin declares (`mails`) | Capped per recipient, per site and per plugin; no transport credentials; no free-form mail |
+| Email | Sending the mails the plugin declares (`mails`) | Capped per recipient, per site and per plugin (the daily cap approved with the artifact, or the Owner's lower one in Settings → Plugins); no transport credentials; no free-form mail |
 | Private files | Immutable author-side files | Own files only; size quotas |
 | Client assets | A site-wide browser runtime on every page (§14.10) | Widest blast radius of any grant; shown as such at approval |
 | Consent provider | Reading the consent purposes every active plugin declares (`ctx.consentPurposes`), to ask visitors about them | Read-only, host-tagged with the declaring plugin; the provider decides what consent means for the whole site, so it is a conscious grant |
-| Contributions (head, sitemap, URL slots, data lists, change consumers, deferrals) | Structured contributions core validates and renders | Never raw HTML into `<head>`; URL-shape changes are §11.A-gated (CLAUDE.md) |
+| Contributions (head, sitemap, URL slots, list sources, change consumers, deferrals) | Structured contributions core validates and renders | Never raw HTML into `<head>`; URL-shape changes are §11.A-gated (CLAUDE.md) |
 
 Hard-to-revert actions a plugin performs (e.g. a URL-strategy change) additionally go through the in-chat approval gate of CLAUDE.md §11.A, per call.
 
 ### 14.6 Data zones
 
-1. **The plugin's own data** — its public tables (§14.4) and, with the grant, its private storage and files. Only this plugin reaches them.
+1. **The plugin's own data** — its tables (§14.4, below) and, with the grant, its private files. Only this plugin reaches them.
 2. **Core data** (pages, modules, content, media, themes, layouts, …) — **never directly**. Only through the named Query API operations of a granted domain, with the same validation, audit, snapshots and branch rules as every other writer.
 3. **Another plugin's data** — never.
 
+#### Plugin tables: visitor data lives in the admin (epic #1893)
+
+Maintainer decisions of 2026-12-02. The public databases (live and staging)
+are a short transit buffer, never a store: what visitors write is collected
+into the admin, and what the gateway needs to answer visitors is published
+to it.
+
+- **One declaration per table** (`tables`; it replaced `schema`,
+  `tableKinds`, `adminSchema` and `visitorProjection`, and a plugin in the
+  old manifest format stops with the next step: a runtime-installed one at
+  its next load, listed as refused with the rebuild step, its status left
+  to the Owner). Every shipped plugin uses
+  it; there is no legacy path.
+- **Four directions.** *collect*: visitors write outside; the admin collects
+  the rows on read and through the scheduler tick at the latest when the
+  table's window (at most 24 hours) is due, then deletes them outside.
+  *publish*: what the gateway needs, with the release for content (Stage,
+  Publish live), at once for data derived from visitor data. *both*:
+  collected, and then only the declared check values stay outside. *admin
+  only*: with a draft for site content, without one for operational data.
+  There is no "stays outside" direction: nothing readable stays outside
+  longer than 24 hours.
+- **Columns visitors write are typed** (`email`, `hash`, lists, form answers
+  checked against the released form), never free JSON, and a visitor writes
+  only the columns the table declares for visitors, enforced by the
+  database. `id`, `created_at` and the environment are the host's.
+- **Check values** are the only data that stays outside while valid:
+  password and session hashes, tokens, expiry times, flags, each with a
+  lifetime. Never text and never an e-mail address: an account's address
+  lives only in the admin, outside only its hash (§9.2).
+- **No draft for visitor and operational data:** a change acts at once,
+  audited, without a snapshot (CLAUDE.md §2), also from a chat.
+- **Staging rows are collected too**, marked as test data, shown as such in
+  the admin, never on a page, and deleted after 7 days. Each table declares
+  a retention for live rows and a daily cap per environment, beyond which
+  the gateway refuses new rows with "too many today" and plugin health says
+  so.
+- **Collected rows stay untrusted** (#635): each one is checked against its
+  declared columns when it is collected, reaches the AI marked as untrusted
+  data, and is rendered as text in the admin.
+- **The team sees what visitors sent** in the plugins' admin pages: form
+  submissions, comments, search queries, questions to the site assistant
+  (every question, kept by default; the Owner can turn it off, and the
+  privacy page says so), accounts, newsletter subscribers. Ratings are
+  collected hourly.
+- **A table only a person's approval changes** (`writes: "approved"`: the
+  addresses a form's entries are mailed to, say) takes writes only from an
+  approved call or the plugin's admin page, held by the host for every
+  plugin (CLAUDE.md §11.A).
+
 ### 14.7 Writes never go straight to live
 
-- **No plugin writes the live state of `cms_admin` directly.** Authoring writes — core data and the plugin's own private storage alike — go through named operations that validate, audit and snapshot. A write that originates in a chat lands on that chat's branch, is undoable with the chat, and reaches live only when the branch is published.
-- **The one live exception** is a visitor write into the plugin's own public tables (a form submission, a comment, a rating) through a declared `publicOperation`. Those are runtime data, not authoring, and follow CLAUDE.md §7 (CAPTCHA/PoW, rate limit, honeypot).
+- **No plugin writes the live state of `cms_admin` directly.** Authoring writes — core data and the plugin's own tables that have a draft alike — go through named operations that validate, audit and snapshot. A write that originates in a chat lands on that chat's branch, is undoable with the chat, and reaches live only when the branch is published.
+- **Visitor and operational data are the exception** (§14.6): a table without a draft (a moderation status, a blocked account, a computed average) changes at once on the main line, audited, without a snapshot, also from a chat. Its page data reaches the live HTML through the plugin-data build (§6.1).
+- **A visitor write** goes only into the declared visitor columns of the plugin's outside tables (a form submission, a comment, a rating) through a declared `publicOperation`. Those are runtime data, not authoring, and follow CLAUDE.md §7 (CAPTCHA/PoW, rate limit, honeypot).
 - **No raw SQL** — not in plugin code, and not in the host code that brokers for plugins. Every database access is a named operation behind the Validator.
-- **Approved actions apply live — for someone who could publish them.** A gated plugin tool (§11.A) runs after the click as the human who approved. If that person may publish (`deploy.trigger`), the click is the publishing decision and the action applies on main; otherwise it stays on the chat's branch and goes live when the chat is published. Owner-panel and worker writes go to main, audited and snapshotted.
+- **Approved actions apply live — for someone who could publish them.** A gated plugin tool (§11.A) runs after the click as the human who approved. If that person may publish (`deploy.trigger`), the click is the publishing decision and the action applies on main; otherwise it stays on the chat's branch and goes live when the chat is published. Owner-panel and worker writes go to main, audited, and snapshotted where the table has a draft.
 - **Derived URLs follow the branch.** A page a chat creates composes its `current_path` from that chat's plugin rows (e.g. a locale prefix); a main page keeps its live URL until publish, when the merge recomposes main paths and 301s every page that moved.
-- **Render and visitor calls never write private storage.** They are not authoring contexts. Create-time defaults (a settings row, seed categories) are written by the plugin's `onActivate` hook, which runs on main whenever the host brings the plugin up; read paths never seed.
+- **Render calls never write the plugin's tables**, and no plugin code runs for a visitor. They are not authoring contexts. Create-time defaults (a settings row, seed categories) are written by the plugin's `onActivate` hook, which runs on main whenever the host brings the plugin up; read paths never seed.
+
+#### Plugin mail (epic #1893, #1896)
+
+- **Declared, never free-form.** A plugin declares every mail it sends
+  (`mails`): the trigger (a row inserted, an operation, or a send from its
+  code), the recipients (team addresses from its settings or a table only an
+  approval changes, a field of the row, the address in the visitor's request,
+  or a list's recipient) and a default template. The framework renders and
+  sends it. There is no other way for a plugin to mail: no free-form mail,
+  no public outbox.
+- **The site's design.** The AI designs the site's mail frame once, to match
+  the theme, and may override every template (subject, text, HTML), with a
+  preview and a test mail to the person asking. The frame and the templates
+  are site content: draft state until a Stage, on staging with the Stage, on
+  the live gateway with Publish live. HTML keeps inline CSS and images over
+  https or from the site's media; no script, form, iframe, event handler or
+  `javascript:`; at most 100 KB; always a text part. Placeholders are
+  declared values only, escaped.
+- **Visitor text never goes to a typed address.** A mail to an address a
+  visitor typed carries only the template's text and site values, and each
+  such address has a daily cap: otherwise a form becomes a spam relay. A team
+  mail may carry the visitor's input, marked as unverified, and a form
+  decides whether its answers go into the mail.
+- **Who sends.** Mail a visitor's write triggers goes out from that
+  environment's gateway, inside the request, with the gateway's own
+  send-only key (CLAUDE.md §11.B Tier 3); the staging gateway mails only the
+  team. Mail from team actions, workers, approved calls and campaigns goes
+  out from the admin with its own transport. Caps: per recipient, per site
+  and hour, a team budget against floods, and per plugin a daily cap
+  approved with the artifact or the Owner's lower one.
+- **The stated risk.** Whoever takes over the gateway can send from the
+  site's domain with its key until the key is revoked; only the provider
+  limits that hard. So Settings → Email asks for a send-only key, a sending
+  subdomain of its own and a daily limit at the provider. AWS and Azure send
+  no visitor mail until their gateways have a key (#749, #750).
+- Mail templates in every site language come later, through
+  `international-site` (#1897).
 
 ### 14.8 Activation and lifecycle
 
@@ -658,10 +746,9 @@ Each ships companion skills as its natural-language entry point.
 
 The model above is normative. Where the code does not meet it yet, this list is the source of truth, and each item is a tracked defect, not an accepted exception:
 
-- **Shipped plugins' chat tools still write their public tables live** (e.g. comment moderation from a chat). Installed plugins are refused that from a chat branch; public tables have no branch.
-- **Runtime-installed plugins can be granted only private storage, private files, image generation, read access to the font library (`font_assets`), read access to site media (`site_media_read`, #530), the consent provider's purpose list (`consent_provider`), chat tools, companion skills, collections, page output, batch jobs, visitor AI, background workers, list types, list sources, core operations (`cms_admin`: only the operations the receipt names), the change journal (`change_journal`), link resolution (`link_resolve`), list translation (`list_resolve`), content variants (`content_variants`), AI calls (`ai_provider`, under the daily cap approved with the artifact, the lower of it and the Owner's cap binding), email (`email`: its declared mails, with the unsubscribe links the host signs, under the per-recipient, site-wide and its own approved daily cap, #1735; never a free-form mail), client assets (`client_assets`: reviewed files, build data, deferrals), head contributions with share images (`head_contributions`: hreflang alternates by page id, `og:locale`, sitemap entries), structured data (`structured_data`: typed JSON-LD nodes core joins into the page's graph, #1753), news and video sitemap entries (`sitemap_entries`, #1761) and page addresses (`url_slots`: the `host` and `path-prefix` slots only, as declared tables the host reads while it composes addresses, changed only in an Owner-approved call; `slug-format` and `full-path` need code on the URL path and are not offered) so far.** Their grants are Owner receipts per artifact digest (`plugin_capability_grants`), checked inside every private-storage and private-file operation and every skill lookup. Which capabilities have a broker is one record, `EXTERNAL_CAPABILITY_STATUS` (plugin-sdk `external-capabilities.ts`); a plugin requesting any other is refused at staging and approval with the issue that tracks it (#1729, [docs/dev/external-plugin-brokers.md](docs/dev/external-plugin-brokers.md)), and a CI parity test keeps the record, the host and the broker in step. A runtime-installed plugin cannot declare a static render (`hasStaticRender`) yet: the static build bakes only release-signed plugins' renders, so it is refused at submission, staging, approval and every load (an installed plugin approved with one stops loudly, its error recorded for the Owner) until the build can bake it (#1737, `EXTERNAL_UNAVAILABLE_DECLARATIONS`).
-- **Shipped plugins run in-process and receive their capabilities at load** rather than through Owner-approved, per-artifact grants; a shipped plugin's `cms_admin` reaches every operation open to plugins (an installed plugin's only those its receipt names, shown by domain and by read or write, #1729) rather than per-domain read/write grants. Since #1267 a shipped plugin whose release asks for a capability the Owner has not approved for it (`plugins.approved_capabilities`) does not run until the Owner approves it at Settings → Plugins, in the admin host or the API gateway. Since #1332 the approval is also bound to the digest of the whole manifest (`plugins.approved_manifest_digest`): a release that changes what the plugin declares — its visitor operations, table kinds, tools — waits for the Owner too. The approval is still not bound to the code itself: a release that changes only a shipped plugin's code, with an unchanged manifest, runs without a new approval. Since #1420 a stopped plugin shows on every admin screen, Live edit included, and the Owner approves it in one dialog that says what each new permission allows and what changed since the approved manifest (`plugins.approved_manifest_json`).
-- **Host code still issues SQL directly** for AI cost accounting, the per-operation audit row and plugin registration in the loader. Plugin table storage itself goes through the `plugin_storage.*` / `plugin_public_storage.*` operations, which follow the branch model: chat writes land on the chat's branch with a `pluginRow` lock, Stage/publish applies them live, `chat.discard_branch` drops them, and main-line writes are snapshotted.
+- **Runtime-installed plugins can be granted only private files, image generation, read access to the font library (`font_assets`), read access to site media (`site_media_read`, #530), the consent provider's purpose list (`consent_provider`), chat tools, companion skills, collections, page output, batch jobs, visitor AI, background workers, list types, list sources, core operations (`cms_admin`: only the operations the receipt names), the change journal (`change_journal`), link resolution (`link_resolve`), list translation (`list_resolve`), content variants (`content_variants`), AI calls (`ai_provider`, under the daily cap approved with the artifact, the lower of it and the Owner's cap binding), email (`email`: its declared mails only, from a worker, the Owner panel, an approved call or a system call, with the unsubscribe links the host signs, under the per-recipient and site-wide caps and its own daily cap, the one approved with the artifact or the Owner's lower one, #1735; never a free-form mail), client assets (`client_assets`: reviewed files, build data, deferrals), head contributions with share images (`head_contributions`: hreflang alternates by page id, `og:locale`, sitemap entries), structured data (`structured_data`: typed JSON-LD nodes core joins into the page's graph, #1753), news and video sitemap entries (`sitemap_entries`, #1761) and page addresses (`url_slots`: the `host` and `path-prefix` slots only, as declared tables the host reads while it composes addresses, changed only in an Owner-approved call; `slug-format` and `full-path` need code on the URL path and are not offered) so far.** Their grants are Owner receipts per artifact digest (`plugin_capability_grants`), checked inside every private-file operation and every skill lookup; a plugin's own tables need none. Which capabilities have a broker is one record, `EXTERNAL_CAPABILITY_STATUS` (plugin-sdk `external-capabilities.ts`); a plugin requesting any other is refused at staging and approval with the issue that tracks it (#1729, [docs/dev/external-plugin-brokers.md](docs/dev/external-plugin-brokers.md)), and a CI parity test keeps the record, the host and the broker in step. A runtime-installed plugin cannot declare data imports (`imports`) yet: the sandbox carries no `ctx.imports`, so they are refused at submission, staging, approval and every load (#1810, `EXTERNAL_UNAVAILABLE_DECLARATIONS`). Page data needs no such exception: it is declared, and no plugin code runs while a page is built (§6.1).
+- **Shipped plugins run in-process and receive their capabilities at load** rather than through Owner-approved, per-artifact grants; a shipped plugin's `cms_admin` reaches every operation open to plugins (an installed plugin's only those its receipt names, shown by domain and by read or write, #1729) rather than per-domain read/write grants. Since #1267 a shipped plugin whose release asks for a capability the Owner has not approved for it (`plugins.approved_capabilities`) does not run until the Owner approves it at Settings → Plugins, in the admin host or the API gateway. Since #1332 the approval is also bound to the digest of the whole manifest (`plugins.approved_manifest_digest`): a release that changes what the plugin declares — its visitor operations, tables, mails, tools — waits for the Owner too; since #1894 the Owner can approve those changes on Settings → Updates before installing the release, so the plugin runs right after the update. The approval is still not bound to the code itself: a release that changes only a shipped plugin's code, with an unchanged manifest, runs without a new approval. Since #1420 a stopped plugin shows on every admin screen, Live edit included, and the Owner approves it in one dialog that says what each new permission allows and what changed since the approved manifest (`plugins.approved_manifest_json`).
+- **Host code still issues SQL directly** for AI cost accounting, the per-operation audit row and plugin registration in the loader. Plugin table storage itself goes through the `plugin_storage.*` / `plugin_public_storage.*` operations. For a table with a draft they follow the branch model: chat writes land on the chat's branch with a `pluginRow` lock, Stage/publish applies them live, `chat.discard_branch` drops them, and main-line writes are snapshotted. A table without a draft is written on main at once, audited (§14.7).
 
 ## 15. Provisioning Strategy
 
@@ -725,13 +812,14 @@ All services via Docker Compose. Single command, no cloud account required.
 ### 16.1 API Gateway
 - Rate limiting, DDoS protection
 - Single choke point — static HTML never reaches the database directly
+- Sends the mails visitors' writes trigger, inside the request, with its own send-only key per environment (§14.7, CLAUDE.md §11.B)
 
 ### 16.2 Write Protection on Public API
 - Schema enforcement — only predefined fields accepted
 - Rate limiting per endpoint
 - CAPTCHA / proof-of-work before writes accepted
 - Honeypot fields for bot detection
-- `public_role` — INSERT only into declared plugin tables
+- `public_role` — writes only the declared visitor columns of a plugin's outside tables (insert; update and delete only where the table declares them), and each table's daily cap holds at the door
 
 ### 16.3 Input Validation
 All data validated against strict typed schemas (Zod) before reaching the Query API.
@@ -799,7 +887,8 @@ A `site_ai_memory` table stores Owner-curated system-prompt snippets — brand v
 - AI cannot access media storage directly — only via upload endpoint
 - AI cannot apply plugin-owned config whose blast radius spans the site (locale/URL strategy in `international-site`) — such changes are §11.A proposals: AI drafts, a human Owner approves each instance
 - AI cannot publish translations without user review and confirmation (behavioural requirement on the `international-site` plugin, §7.3)
-- All AI actions are logged and reversible
+- AI cannot change a plugin table that only a person's approval changes (`writes: "approved"`, such as who receives a form's entries) without a human click, and never touches a mail key; it proposes the gateway's mail settings (§14.6, §14.7)
+- All AI actions are logged and reversible (visitor and operational data in tables without a draft by another write, not by a snapshot, §14.7)
 
 ---
 
@@ -885,7 +974,9 @@ Extended built-in plugins (§14.11) each ship matching companion skills (`schedu
 | Plugin sandbox runtime | Deno (subprocess) | Decided |
 | Plugin frontend | Web Components (native browser) | Decided |
 | Plugin static analysis | oxc-parser with custom rule walker | Decided |
-| Static + delta rendering | staticRender at deploy + Web Component delta fetch | Decided |
+| Plugin data in pages | Declared page data over plugin tables, rendered through modules at build time; regions refreshed by the plugin-data build (§6.1); no client fetch | Decided (epic #1893) |
+| Visitor data | Collected into the admin within 24 hours; only check values stay in the public databases (§14.6) | Decided (epic #1893) |
+| Plugin mail | Declared mails; visitor-triggered mail sent by the gateway with its own key per environment (§14.7) | Decided (epic #1893) |
 | Module versioning | Live references + site snapshots include module state | Decided |
 | i18n URL strategy | Mixed subdirectory / subdomain / domain per locale — plugin-provided (§7.2) | Decided |
 | i18n translation | AI two-mode (new / update with structured diff) — plugin-provided (§7.2) | Decided |
@@ -925,7 +1016,7 @@ Extended built-in plugins (§14.11) each ship matching companion skills (`schedu
 ## 19. Non-Functional Requirements
 
 - **Security:** AI and plugin layers fully sandboxed — Deno subprocess, injected API client, oxc-parser validation, auth plugin locked from AI modification
-- **Performance:** Static HTML first, delta fetches only, managed PostgreSQL with HA, image optimization on upload
+- **Performance:** Static HTML first, no client fetch of page content, managed PostgreSQL with HA, image optimization on upload
 - **SEO:** All content and plugin data pre-rendered as static HTML. Sitemap and robots.txt auto-generated; hreflang and language sitemap entries contributed by `international-site` (§7.1). Missing translations return clean 404 (§7.2)
 - **Portability:** No lock-in to any cloud provider, database variant, or AI vendor
 - **Ease of setup:** Single provisioning command, SSL auto-provisioned per domain, custom domains supported

@@ -44,7 +44,11 @@ reader. The editor preview, `preview_list_source` and the build all use it.
 - **Values are checked** like every plugin value (`plugin-values.ts`):
   text is escaped, links keep to safe schemes. A page link to a page the
   build does not ship is dropped, never rendered as a broken link.
-- **Rows the plugin imported** (`imports`) read like any other row.
+- **Rows the plugin imported** (`imports`) show where their import is
+  released: a build reads the imports it carries, the live view what the
+  live release carries, the preview every import not undone
+  (`importedRowShownSql`, [data-imports.md](./data-imports.md)). A rollback
+  takes them back with its release.
 
 `resolveListSources` takes a fourth argument, `"read"` or `"skip"`: the
 preview reads declared sources, a caller that renders without them says
@@ -236,7 +240,6 @@ export default definePlugin<PluginContextTier1>({
   tier: 1,
   manifestFormat: 2,
   requestedCapabilities: ["list_sources"],
-  schema: {},
   operations: {},
   tables: {
     entries: {
