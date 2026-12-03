@@ -1529,6 +1529,16 @@ function createPageContext(
               // #1729 — a value the plugin host refused stays raw and fails.
               const refused = refusedPluginValueMarker(e.values[key]);
               if (refused !== null) return { kind: "failed", marker: refused };
+              // Epic #1893 — a value checked as a date is a date here too,
+              // so `{{submitted_at.formatted}}` reads the site's date format.
+              const owned = pluginValueOf(e.values[key]);
+              if (owned?.origin.type === "date") {
+                return dateValue(
+                  typeof owned.value === "string" ? owned.value : "",
+                  valueEnv,
+                  owned.origin,
+                );
+              }
               return untypedValue(e.values[key]) ?? EMPTY_TEXT;
             }
             return positionValue(key, pos);

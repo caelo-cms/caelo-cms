@@ -556,18 +556,6 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     );
     expect(r.ok).toBe(true);
     moduleId = (r.value as { moduleId: string }).moduleId;
-    // FIXME(epic #1893): core renders a declared source's date field as
-    // plain text, so `{{submitted_at.formatted}}` is `field-path-unknown`
-    // and the Stage refuses the page (shared/src/lists/resolve.ts
-    // `pluginEntries` uses `untypedValue`, not `dateValue`). Until core
-    // formats it, the copy shows the ISO date; the todo below pins it.
-    await ok("modules.update", {
-      moduleId,
-      html: (commentsPlugin.moduleTemplates?.[0]?.html ?? "").replace(
-        "{{submitted_at.formatted}}",
-        "{{submitted_at}}",
-      ),
-    });
     await stageAndPublish();
     const html = await livePage();
     expect(html).toContain(">Kommentare</h2>");
@@ -580,6 +568,9 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     expect(new Set(authors)).toEqual(new Set(["Otto", "Olga", "Ada"]));
     expect(authors.at(-1)).toBe("Ada");
     expect(html).toContain('datetime="2025-03-01T10:00:00.000Z"');
+    // The date shows in the site's language, never as the stored ISO value.
+    expect(html).not.toContain(">2025-03-01T10:00:00.000Z<");
+    expect(html).toMatch(/datetime="2025-03-01T10:00:00\.000Z"[^>]*>[^<]*2025[^<]*</);
     expect(html).not.toContain("Vera staging");
     expect(html).not.toContain("Vera live");
     expect(html).not.toContain("Imre");
@@ -587,10 +578,6 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     const first = await tick();
     expect(first.outcome === "unchanged" || first.outcome === "built").toBe(true);
   });
-
-  it.todo(
-    "shows each comment's date in the site language ({{submitted_at.formatted}}) — blocked by core: a declared source's date field has no .formatted",
-  );
 
   it("an approval reaches the live page with the next tick, and so does a removal", async () => {
     await panel("moderate", { commentId: await idOf("Vera live"), decision: "approved" });
