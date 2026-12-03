@@ -157,7 +157,7 @@ const subprocessDoneSchema = z.object({
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */
   searchFeed: buildSearchFeedSchema,
   /** #1878 — a Stage's build record: how it was planned; null for other builds. */
-  record: buildRecordSummarySchema.nullable(),
+  record: buildRecordSummarySchema.nullable().default(null),
 });
 
 /** What a finished generator run reports. */

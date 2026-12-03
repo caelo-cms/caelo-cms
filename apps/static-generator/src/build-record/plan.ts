@@ -141,7 +141,8 @@ export type StagePlan =
     };
 
 /** Why a page is in an incremental plan. */
-export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock";
+/** `observers`: a kept page a page-output observer needs again (generate.ts). */
+export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "observers";
 
 /** The site key parts a person recognises, for the full-build cause. */
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
@@ -262,7 +263,14 @@ export async function planStage(args: {
 
   const builtNow = new Set(now.built);
   const render = new Set<string>();
-  const reasons: Record<PlanReason, number> = { new: 0, face: 0, keys: 0, pageSets: 0, clock: 0 };
+  const reasons: Record<PlanReason, number> = {
+    new: 0,
+    face: 0,
+    keys: 0,
+    pageSets: 0,
+    clock: 0,
+    observers: 0,
+  };
   const add = (pageId: string, reason: PlanReason): void => {
     if (!builtNow.has(pageId) || render.has(pageId)) return;
     render.add(pageId);

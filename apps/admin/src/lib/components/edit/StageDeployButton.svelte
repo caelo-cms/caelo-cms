@@ -520,7 +520,7 @@
       title="Build every page of staging again, not only the pages the changes reach"
       data-testid="rebuild-all-btn"
     >
-      Build every page
+      Build everything again
     </Button>
   </form>
 {/snippet}

@@ -12,7 +12,6 @@
  * which pages a build rendered.
  */
 
-import type { RecordedState } from "../content-states.js";
 import type { CrossVariantLink, UnpublishedLinkTarget } from "../generate.js";
 import type { RenderFailure } from "../nested-modules-pass.js";
 import type { TruncatedListReport } from "../pagination-pass.js";
@@ -74,7 +73,12 @@ export class SiteFiles {
    */
   add(pageId: string, e: PageEntries, kept: boolean): void {
     if (e.sitemap && e.sitemap.length > 0) {
-      this.#sitemap.push({ path: e.path, xml: e.sitemap, images: e.sitemapImages === true });
+      // The page id breaks a tie, so the order never depends on which pages a Stage built.
+      this.#sitemap.push({
+        path: `${e.path}\u0000${pageId}`,
+        xml: e.sitemap,
+        images: e.sitemapImages === true,
+      });
     }
     if (e.news || e.video) {
       this.extra.add({
@@ -124,13 +128,13 @@ export class SiteFiles {
   /** #1763 — llms.txt's pages: indexable and self-canonical, by path. */
   llmsPages(): { pageId: string; url: string; title: string; metaDescription: string }[] {
     return [...this.#llms]
-      .sort(byKey((p) => p.path))
+      .sort(byKey((p) => `${p.path}\u0000${p.pageId}`))
       .map(({ pageId, url, title, metaDescription }) => ({ pageId, url, title, metaDescription }));
   }
 
   /** The routing manifest's pages, by slug and path. */
   routingPages(): RoutingPage[] {
-    return [...this.#routing].sort(byKey((p) => `${p.slug}\u0000${p.path}`));
+    return [...this.#routing].sort(byKey((p) => `${p.slug}\u0000${p.path}\u0000${p.pageId}`));
   }
 
   /**
@@ -168,6 +172,3 @@ export function pageCspFacts(siteBaseUrl: string, html: string, path: string): C
   scanner.scanPage(html, path);
   return scanner.pageFacts();
 }
-
-/** A recorded state, as the record stores it (JSON). */
-export type StoredState = RecordedState;

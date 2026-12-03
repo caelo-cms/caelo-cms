@@ -573,6 +573,15 @@ describe("#1881 — an incremental Stage keeps every page it does not build, on 
   /** Each publisher plans from its own record. */
   const targetOf = (i: number): string => `00000000-0000-4000-8000-00000000188${i}`;
 
+  // These targets are no staging targets of the site: other files must not find them.
+  afterAll(async () => {
+    const ids = harnesses.map((_, i) => targetOf(i));
+    await asSystem(async (tx) => {
+      await tx`DELETE FROM deploy_runs WHERE target_id = ANY(${ids}::uuid[])`;
+      await tx`DELETE FROM deploy_targets WHERE id = ANY(${ids}::uuid[])`;
+    });
+  });
+
   it("the first Stage with a record builds every page; the next one builds the changed page and keeps the rest", async () => {
     for (const [i, h] of harnesses.entries()) {
       await asSystem(

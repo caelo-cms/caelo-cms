@@ -491,6 +491,8 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       // #1873 — the checks before the build (deploy.start_trigger).
       "start",
       "lock-wait",
+      // #1878 — the Stage reads the change journal up to now.
+      "record-drain",
       "prepare",
       "generator",
       "clear-staging-inbox",

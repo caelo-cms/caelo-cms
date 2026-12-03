@@ -849,10 +849,10 @@ export const actions: Actions = {
     // Content → Changes (issue #620). #1574 — it runs inside the request a
     // carrier job holds open: a closed tab does not stop it, and this
     // request waits for it as before.
-    // #1881 — "Build every page": every page, not only what the changes reach.
+    // #1881 — "Build everything again": every page, not only what the changes reach.
     const rebuildAll =
       form.get("rebuildAll") === "1"
-        ? { rebuildAll: { reason: "the operator chose to build every page again" } }
+        ? { rebuildAll: { reason: "the operator chose Build everything again" } }
         : {};
     const staged = await carryStage(
       { adapter, registry },

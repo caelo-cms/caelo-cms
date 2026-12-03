@@ -122,7 +122,12 @@ import {
 } from "./build-record/build-plan.js";
 import type { PageEntries, PageMediaRef } from "./build-record/entries.js";
 import { setFaceOf } from "./build-record/faces.js";
-import { keptPages, type PendingRecordRow, writePendingRecords } from "./build-record/record-io.js";
+import {
+  keptOffers,
+  keptPages,
+  type PendingRecordRow,
+  writePendingRecords,
+} from "./build-record/record-io.js";
 import { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
 import { type SiteKey, siteKeyOf } from "./build-record/site-key.js";
 import { BuildRefusal } from "./build-refusal.js";
@@ -1213,6 +1218,24 @@ async function buildSite(
           : false,
     });
   }
+  // #1881 — a kept page an observer needs (its rules or settings changed,
+  // it failed, it never received the page) is built, so it gets the facts.
+  if (pageOutput !== null && recording !== null && buildPlan?.plan.kind === "incremental") {
+    const p = buildPlan.plan;
+    const kept = new Set(pageRows.map((r) => r.page_id).filter((id) => !p.render.has(id)));
+    const observed: string[] = [];
+    for await (const chunk of keptOffers(tx, recording.targetId, kept))
+      observed.push(...(await pageOutput.keptNeeds(chunk)));
+    if (observed.length > 0)
+      buildPlan = {
+        ...buildPlan,
+        plan: {
+          ...p,
+          render: new Set([...p.render, ...observed]),
+          reasons: { ...p.reasons, observers: observed.length },
+        },
+      };
+  }
   const plan = buildPlan?.plan ?? null;
   // The pages this build renders: all of them, but on an incremental Stage.
   const renderRows =
@@ -1641,6 +1664,7 @@ async function buildSite(
           ),
           scripts: [...new Set(files.flatMap((f) => f.scripts ?? []))].sort(),
           csp: files.map((f) => ({ path: `/${f.relPath}`, facts: cspOf.get(f) ?? emptyCsp() })),
+          ...(pageOutput?.offerOf(pageId) ? { observed: pageOutput.offerOf(pageId) } : {}),
           ...nonEmpty("failures", failuresOf.get(pageId)),
           ...nonEmpty(
             "unpublishedLinks",
@@ -1800,6 +1824,9 @@ async function buildSite(
       );
       fileCount += chunk.reduce((n, k) => n + k.files.length, 0);
       pageOutput?.keep(chunk.map((k) => k.pageId));
+      // A kept page is done: the deployments page counts it.
+      pagesDone += chunk.length;
+      args.onProgress?.({ pagesDone, pagesTotal: pageRows.length });
     }
     // #1257 — a kept overview's follow-up pages still need their folders.
     if (keptOverviews.length > 0) {

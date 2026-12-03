@@ -22,6 +22,7 @@ import {
 } from "@caelo-cms/query-api";
 import type { PageSetPredicate, ReadKey, StoredSetFace } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import type { ObservedOffer } from "../page-output.js";
 import type { PlanBase, PlanChanges, RecordedPage, RecordReader } from "./plan.js";
 
 /** The name of the Stage's change consumer for a target (`change_consumers.name`). */
@@ -206,6 +207,32 @@ const KEPT_CHUNK = 2000;
  * Every built page of the record the build keeps, in page-id order, a
  * chunk at a time: the site files are assembled from them.
  */
+/**
+ * #1881 — what the observers were offered of the kept pages, in chunks. A
+ * kept page without one (built before an observer was active) is offered
+ * with an empty hash, which no observer has received.
+ */
+export async function* keptOffers(
+  tx: TransactionRunner,
+  targetId: string,
+  keep: ReadonlySet<string>,
+): AsyncGenerator<[string, ObservedOffer][]> {
+  let after = "00000000-0000-0000-0000-000000000000";
+  for (;;) {
+    const rows = (await tx.execute(sql`
+      SELECT page_id::text AS page_id, entries->'observed' AS observed FROM stage_page_records
+      WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
+      ORDER BY page_id LIMIT ${KEPT_CHUNK}
+    `)) as unknown as { page_id: string; observed: ObservedOffer | null }[];
+    if (rows.length === 0) return;
+    after = rows[rows.length - 1]?.page_id ?? after;
+    yield rows
+      .filter((r) => keep.has(r.page_id))
+      .map((r) => [r.page_id, r.observed ?? { hash: "", modules: [] }]);
+    if (rows.length < KEPT_CHUNK) return;
+  }
+}
+
 export async function* keptPages(
   tx: TransactionRunner,
   targetId: string,

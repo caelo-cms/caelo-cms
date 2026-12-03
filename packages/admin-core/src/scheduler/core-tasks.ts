@@ -151,6 +151,12 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     // #1359 — restart a reporting job (the quality audit's) whose lease ran
     // out, start one for work that has none. Every tick: an audit waits.
     task("reporting-jobs", 0, () => runReportingJobBackstop({ adapter, registry })),
+    // #1878 — the Stage's change consumers read the journal every tick, so
+    // its horizon never waits on a site that stages rarely.
+    task("stage-build-changes", 0, async () => {
+      const v = await drainAllStageChanges({ adapter, registry });
+      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
+    }),
     // The WebSub pings and IndexNow submissions a Publish live could not
     // send at once (docs/dev/search-engine-feed.md). It announces what is
     // already live; it publishes nothing.
@@ -191,12 +197,6 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("rate-limit-gc", HOUR, async () => {
       await sweepExpiredRateLimitBuckets(adapter);
       return undefined;
-    }),
-    // #1878 — the Stage's change consumers read the journal every tick, so
-    // its horizon never waits on a site that stages rarely.
-    task("stage-build-changes", 0, async () => {
-      const v = await drainAllStageChanges({ adapter, registry });
-      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
     }),
     task("change-journal-gc", HOUR, async () => {
       await sweepChangeJournal({ adapter, registry });

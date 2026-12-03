@@ -171,9 +171,20 @@ async function loadPageMeta(
   );
 }
 
+/**
+ * #1881 — what the observers were offered of a page: the hash of its output
+ * and its modules with their placement counts. The build record keeps it,
+ * so a Stage that keeps the page offers it again without building it.
+ */
+export interface ObservedOffer {
+  readonly hash: string;
+  readonly modules: readonly (readonly [key: string, count: number])[];
+}
+
 /** Collects one Stage's page output for the observers. */
 export class PageOutputCollector {
   private readonly built: string[] = [];
+  private readonly offers = new Map<string, ObservedOffer>();
 
   private constructor(
     private readonly plugins: BuildPluginServices,
@@ -238,6 +249,28 @@ export class PageOutputCollector {
     this.built.push(...pageIds);
   }
 
+  /** #1881 — what the observers were offered of a page this build built. */
+  offerOf(pageId: string): ObservedOffer | undefined {
+    return this.offers.get(pageId);
+  }
+
+  /**
+   * #1881 — the kept pages some observer needs although their output did
+   * not change: an observer whose rules or settings changed, that failed,
+   * or that never received them. A Stage builds those pages too, so the
+   * observer gets their facts.
+   */
+  async keptNeeds(
+    offers: readonly (readonly [pageId: string, offer: ObservedOffer])[],
+  ): Promise<string[]> {
+    if (offers.length === 0) return [];
+    return this.plugins.pageOutputNeeds(
+      this.runId,
+      offers.map(([pageId, o]) => ({ pageId, htmlHash: o.hash, modules: o.modules })),
+      this.publishedPageCount,
+    );
+  }
+
   /** Offers one chunk's pages and delivers the facts the observers need. */
   async chunk(pages: readonly OutputPage[]): Promise<void> {
     const firsts = pages.filter((p) => !p.followUp);
@@ -250,26 +283,22 @@ export class PageOutputCollector {
     const hashes = new Map(
       firsts.map((p) => [p.pageId, pageOutputHash(p.html, meta.get(p.pageId))] as const),
     );
+    const offered = firsts.map((p) => ({
+      pageId: p.pageId,
+      htmlHash: hashes.get(p.pageId) as string,
+      // Keyed by what repeats: the content instance, or the module without one.
+      modules: [
+        ...new Map(
+          p.composed.map((m) => {
+            const key = m.contentInstanceId ? `${m.moduleId}/${m.contentInstanceId}` : m.moduleId;
+            return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
+          }),
+        ),
+      ],
+    }));
+    for (const o of offered) this.offers.set(o.pageId, { hash: o.htmlHash, modules: o.modules });
     const needed = new Set(
-      await this.plugins.pageOutputNeeds(
-        this.runId,
-        firsts.map((p) => ({
-          pageId: p.pageId,
-          htmlHash: hashes.get(p.pageId) as string,
-          // Keyed by what repeats: the content instance, or the module without one.
-          modules: [
-            ...new Map(
-              p.composed.map((m) => {
-                const key = m.contentInstanceId
-                  ? `${m.moduleId}/${m.contentInstanceId}`
-                  : m.moduleId;
-                return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
-              }),
-            ),
-          ],
-        })),
-        this.publishedPageCount,
-      ),
+      await this.plugins.pageOutputNeeds(this.runId, offered, this.publishedPageCount),
     );
     const wanted = firsts.filter((p) => needed.has(p.pageId));
     if (wanted.length === 0) return;

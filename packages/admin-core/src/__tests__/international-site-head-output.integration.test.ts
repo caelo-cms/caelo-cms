@@ -388,7 +388,7 @@ const EXPECTED = `--- preview en
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
-    <loc>https://example.com/t1729h-pricing/</loc>
+    <loc>https://es.example.com/t1729h-precios/</loc>
     <xhtml:link rel="alternate" hreflang="de" href="https://example.com/de/t1729h-preise/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://example.com/t1729h-pricing/" />
     <xhtml:link rel="alternate" hreflang="es" href="https://es.example.com/t1729h-precios/" />
@@ -406,7 +406,7 @@ const EXPECTED = `--- preview en
     <priority>0.5</priority>
   </url>
   <url>
-    <loc>https://example.com/fr/t1729h-prix/</loc>
+    <loc>https://example.com/t1729h-pricing/</loc>
     <xhtml:link rel="alternate" hreflang="de" href="https://example.com/de/t1729h-preise/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://example.com/t1729h-pricing/" />
     <xhtml:link rel="alternate" hreflang="es" href="https://es.example.com/t1729h-precios/" />
@@ -415,7 +415,7 @@ const EXPECTED = `--- preview en
     <priority>0.5</priority>
   </url>
   <url>
-    <loc>https://es.example.com/t1729h-precios/</loc>
+    <loc>https://example.com/fr/t1729h-prix/</loc>
     <xhtml:link rel="alternate" hreflang="de" href="https://example.com/de/t1729h-preise/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://example.com/t1729h-pricing/" />
     <xhtml:link rel="alternate" hreflang="es" href="https://es.example.com/t1729h-precios/" />

@@ -19,6 +19,7 @@
 import type { RecordedState } from "../content-states.js";
 import type { CrossVariantLink, UnpublishedLinkTarget } from "../generate.js";
 import type { RenderFailure } from "../nested-modules-pass.js";
+import type { ObservedOffer } from "../page-output.js";
 import type { TruncatedListReport } from "../pagination-pass.js";
 import type { CspPageFacts } from "../security-headers-pass.js";
 import type { NewsEntryFacts, VideoEntryFacts } from "../structured-data-pass.js";
@@ -62,6 +63,8 @@ export interface PageEntries {
   readonly scripts: readonly string[];
   /** What it adds to the CSP, per file it ships (page 1 and follow-ups), by path. */
   readonly csp: readonly { readonly path: string; readonly facts: CspPageFacts }[];
+  /** What the page-output observers were offered of it (a Stage with observers). */
+  readonly observed?: ObservedOffer;
   /** The Stage's reports about it. */
   readonly failures?: readonly RenderFailure[];
   readonly unpublishedLinks?: readonly UnpublishedLinkTarget[];

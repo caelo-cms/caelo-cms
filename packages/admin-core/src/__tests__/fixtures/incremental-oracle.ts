@@ -13,7 +13,7 @@ import { expect } from "bun:test";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { PluginRenderReads } from "@caelo-cms/plugin-host";
+import { PluginRenderReads, resetCollectionStores } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
@@ -83,6 +83,11 @@ export class OracleSite {
     for (const [name, value] of [
       ["CAELO_SKIP_STAGING_SERVE_CHECK", "1"],
       ["MEDIA_ROOT_DIR", join(site.root, "media")],
+      // A page-output observer records what it received only when its
+      // collection store works, as on an install; otherwise every Stage
+      // would build its pages again for it.
+      ["CAELO_COLLECTIONS_STAGING_STORE", `file://${join(site.root, "collections-staging")}`],
+      ["CAELO_COLLECTIONS_LIVE_STORE", `file://${join(site.root, "collections-live")}`],
     ] as const) {
       const prev = process.env[name];
       process.env[name] = value;
@@ -91,6 +96,8 @@ export class OracleSite {
         else process.env[name] = prev;
       });
     }
+    resetCollectionStores();
+    site.#restore.push(async () => resetCollectionStores());
     site.stagingTargetId = (
       (await site.sql((tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE name = 'staging'`)) as {
         id: string;
@@ -107,8 +114,11 @@ export class OracleSite {
 
   async close(): Promise<void> {
     for (const undo of this.#restore.reverse()) await undo();
+    // The oracle's target is no staging target of the site: other files
+    // must not find it.
     await this.sql(async (tx) => {
-      await tx`DELETE FROM stage_page_records_pending WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+      await tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+      await tx`DELETE FROM deploy_targets WHERE id = ${ORACLE_TARGET_ID}::uuid`;
     });
     await rm(this.root, { recursive: true, force: true });
     await this.adapter.close();
