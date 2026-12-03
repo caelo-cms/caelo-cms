@@ -45,8 +45,8 @@ function harness(opts: {
   h.ctx = {
     invocation: { origin: "chat", actorId: "a", aiDelegated: opts.delegated },
     adminQuery: indexCheckedQuery(plugin, "tables", {
-      list: async (_t: string, filter: { id?: string }) =>
-        filter.id === COMMENT_ID
+      readByKeys: async (_t: string, column: string, ids: string[]) =>
+        column === "id" && ids.includes(COMMENT_ID)
           ? [
               {
                 id: COMMENT_ID,

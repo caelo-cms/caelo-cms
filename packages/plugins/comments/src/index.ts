@@ -178,10 +178,7 @@ function store(ctx: PluginContextTier1): PluginAdminQuery {
 
 /** One comment by id, or a loud refusal that names where to find the ids. */
 async function commentById(ctx: PluginContextTier1, commentId: string): Promise<CommentRow> {
-  const rows = await store(ctx).list<"comments", CommentRow>("comments", {
-    id: commentId,
-    limit: 1,
-  });
+  const rows = await store(ctx).readByKeys<"comments", CommentRow>("comments", "id", [commentId]);
   const row = rows[0];
   if (!row)
     throw new Error(

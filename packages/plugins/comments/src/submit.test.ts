@@ -134,7 +134,6 @@ describe("the submit contract (#1511)", () => {
 function adminStore(rows: Record<string, unknown>[]) {
   const updates: { ids: string[]; patch: Record<string, unknown> }[] = [];
   const adminQuery = indexCheckedQuery(plugin, "tables", {
-    list: async (_t: string, f: { id: string }) => rows.filter((r) => r.id === f.id),
     readByKeys: async (_t: string, _c: string, ids: string[]) =>
       rows.filter((r) => ids.includes(String(r.id))),
     update: async (_t: string, id: string, patch: Record<string, unknown>) => {
