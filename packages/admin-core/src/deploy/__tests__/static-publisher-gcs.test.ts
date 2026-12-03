@@ -1122,3 +1122,34 @@ describe("gcsStaticPublisher — a given-up Stage (#1877 review)", () => {
     expect(stagingBucket.requests.upload).toBe(written);
   });
 });
+
+describe("gcsStaticPublisher — a Publish live that stops halfway (#1877 review)", () => {
+  it("leaves no live manifest, so the next one lists the bucket and prunes what it left", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    await promote(pub, "run-1", await stage(pub, "run-1"));
+    // Build 2 adds a page; its Publish live dies after copying it.
+    await mkdir(join(buildDir, "en", "added"), { recursive: true });
+    await writeFile(join(buildDir, "en", "added", "index.html"), "<html>added</html>", "utf8");
+    const staged = await stage(pub, "run-2", "_slots/a");
+    let copies = 0;
+    const added = stagingBucket.files.get("_slots/b/en/added/index.html");
+    if (!added) throw new Error("the added page is not in slot b");
+    const copy = added.copy;
+    added.copy = async (dest, opts) => {
+      await copy(dest, opts);
+      copies += 1;
+      throw new Error("the copy service went away");
+    };
+    await expect(promote(pub, "run-2", staged)).rejects.toThrow(/went away/);
+    expect(copies).toBe(1);
+    expect(staticBucket.files.has("en/added/index.html")).toBe(true);
+    expect(staticBucket.files.has("_state/last-build-manifest.json")).toBe(false);
+    // Build 3 drops the page again: the leftover goes with its Publish live.
+    await rm(join(buildDir, "en", "added"), { recursive: true });
+    const listsBefore = staticBucket.requests.list;
+    await promote(pub, "run-3", await stage(pub, "run-3", "_slots/b"));
+    expect(staticBucket.files.has("en/added/index.html")).toBe(false);
+    expect(staticBucket.requests.list).toBe(listsBefore + 1);
+  });
+});
