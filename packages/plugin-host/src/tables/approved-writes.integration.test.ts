@@ -245,7 +245,6 @@ beforeAll(async () => {
           tier: 1,
           version: "1.0.0",
           manifestFormat: 2,
-          schema: {},
           tables: TABLES,
           requestedCapabilities: ["chat_runner_tools"],
           capabilityReasons: { chat_runner_tools: "Asks a person who gets the mails." },

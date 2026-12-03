@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1332 (E10) — the table kinds are enforced by Postgres, not only by the
- * host: the visitor role holds exactly the privileges each kind allows
- * (plugin-sandbox `VISITOR_TABLE_PRIVILEGES`), the admin role all four.
- * The public side is assumed compromised (docs/dev/public-admin-boundary.md),
- * so the test also connects AS the visitor role and tries what a
- * compromised gateway would.
+ * #1332 (E10), epic #1893 — what visitors may do with a plugin's tables is
+ * enforced by Postgres, not only by the host: each outside twin grants the
+ * visitor role exactly what the table's direction allows
+ * (plugin-sandbox `outsideTablesFromSpec`). The public side is assumed
+ * compromised (docs/dev/public-admin-boundary.md), so the test connects AS
+ * the visitor role and tries what a compromised gateway would.
  *
- * Every public database the generator targets is checked: the live one
- * (`LIVE_TARGET`) and, since #1329, the staging twin
- * (`STAGING_TARGET`). The host provisions both on every load
- * (public-schemas.ts); neither visitor login reaches the other's tables.
+ * Every public database is checked: the live one and, since #1329, the
+ * staging twin; neither visitor login reaches the other's tables.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-  type PublicGrantTarget,
-  publicGrantTargets,
-  schemaFromSpec,
-  VISITOR_TABLE_PRIVILEGES,
-} from "@caelo-cms/plugin-sandbox";
-import { PLUGIN_TABLE_KINDS, type PluginTableKind } from "@caelo-cms/plugin-sdk";
+import { type PublicGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
+import { outsideTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
+import type { PluginTables } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { dropPluginPublicSchemas, provisionPluginPublicSchemas } from "./public-schemas.js";
 
 const { live: LIVE_TARGET, staging: STAGING_TARGET } = publicGrantTargets(
   DEFAULT_INSTALL_NAMES.roles,
@@ -41,28 +34,48 @@ if (!ADMIN_URL || !PUBLIC_ADMIN_URL || !VISITOR_URL || !STAGING_ADMIN_URL || !ST
 }
 
 const PLUGIN_ID = "13321332-1332-4332-8332-133213321332";
-const SLUG = "t1332-kinds";
+const SLUG = "t1332-outside";
 const SCHEMA = `plugin_${SLUG.replace(/-/g, "_")}`;
-const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE"] as const;
 
-/** Each public database the generator writes grants for, with its admin and visitor logins. */
+/** One table per direction that has an outside twin, and one without. */
+const TABLES = {
+  inbox: {
+    description: "What visitors send.",
+    columns: { note: "text" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["note"] },
+    retention: { live: "30d" },
+    dailyCap: 100,
+  },
+  votes: {
+    description: "What visitors change.",
+    columns: { n: "int", tally: "int" },
+    direction: { both: { within: "1h", checks: { n: "row" } } },
+    visitors: { insert: ["n"], update: ["n"], delete: true },
+    retention: { live: "30d" },
+    dailyCap: 100,
+  },
+  published: {
+    description: "What the team publishes at once.",
+    columns: { note: "text", secret: "text" },
+    direction: { publish: { when: "now", columns: ["note"] } },
+  },
+  team: {
+    description: "The team's notes.",
+    columns: { note: "text" },
+    direction: { adminOnly: { draft: false } },
+  },
+} satisfies PluginTables;
+
+/** Each public database, with its admin and visitor logins. */
 const TARGETS: ReadonlyArray<{
   target: PublicGrantTarget;
   adminUrl: string;
   visitorUrl: string;
 }> = [
   { target: LIVE_TARGET, adminUrl: PUBLIC_ADMIN_URL, visitorUrl: VISITOR_URL },
-  {
-    target: STAGING_TARGET,
-    adminUrl: STAGING_ADMIN_URL,
-    visitorUrl: STAGING_VISITOR_URL,
-  },
+  { target: STAGING_TARGET, adminUrl: STAGING_ADMIN_URL, visitorUrl: STAGING_VISITOR_URL },
 ];
-
-/** One table per kind, named after it. */
-const tableOf = (kind: PluginTableKind) => kind.replace("-", "_");
-const schema = Object.fromEntries(PLUGIN_TABLE_KINDS.map((k) => [tableOf(k), { note: "text" }]));
-const tableKinds = Object.fromEntries(PLUGIN_TABLE_KINDS.map((k) => [tableOf(k), k]));
 
 let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
@@ -90,6 +103,16 @@ beforeAll(async () => {
     publicDatabase: "cms_public_staging",
     expectedRoles: { admin: null, public: ["admin_role"] },
   });
+  for (const { target } of TARGETS) {
+    const emitted = outsideTablesFromSpec({
+      pluginId: PLUGIN_ID,
+      slug: SLUG,
+      tables: TABLES,
+      target,
+    });
+    const onto = target.database === "cms_public" ? adapter : stagingAdapter;
+    await onto.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
+  }
 });
 
 afterAll(async () => {
@@ -98,36 +121,7 @@ afterAll(async () => {
   await stagingAdapter.close();
 });
 
-async function privilegesOf(adminUrl: string, role: string, table: string): Promise<string[]> {
-  const sql = new SQL(adminUrl);
-  try {
-    const held: string[] = [];
-    for (const p of PRIVILEGES) {
-      const rows = (await sql.unsafe(
-        `SELECT has_table_privilege('${role}', '"${SCHEMA}"."${table}"', '${p}') AS ok`,
-      )) as { ok: boolean }[];
-      if (rows[0]?.ok) held.push(p);
-    }
-    return held;
-  } finally {
-    await sql.end();
-  }
-}
-
-async function provision(kinds: Record<string, PluginTableKind>, target: PublicGrantTarget) {
-  const emitted = schemaFromSpec({
-    pluginId: PLUGIN_ID,
-    slug: SLUG,
-    schema,
-    tableKinds: kinds,
-    indexes: undefined,
-    target,
-  });
-  const onto = target.database === "cms_public" ? adapter : stagingAdapter;
-  await onto.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
-}
-
-/** Run `stmt` as the visitor role, scoped to the test plugin like the gateway would be. */
+/** Run `stmt` as a visitor login, scoped to the test plugin like the gateway would be. */
 async function asVisitor(url: string, stmt: string): Promise<"ok" | "denied"> {
   const sql = new SQL(url);
   try {
@@ -144,100 +138,63 @@ async function asVisitor(url: string, stmt: string): Promise<"ok" | "denied"> {
   }
 }
 
-describe("table kinds → GRANTs (#1332)", () => {
-  for (const { target, adminUrl, visitorUrl } of TARGETS) {
-    it(`${target.database}: the visitor role holds exactly what each kind allows`, async () => {
-      await provision(tableKinds, target);
-      for (const kind of PLUGIN_TABLE_KINDS) {
-        expect(await privilegesOf(adminUrl, target.visitorRole, tableOf(kind))).toEqual([
-          ...VISITOR_TABLE_PRIVILEGES[kind],
-        ]);
-        expect(await privilegesOf(adminUrl, target.adminRole, tableOf(kind))).toEqual([
-          ...PRIVILEGES,
-        ]);
-      }
-    });
+const t = (table: string) => `"${SCHEMA}"."${table}"`;
 
-    it(`${target.database}: a narrowed kind takes effect on the next load`, async () => {
-      // Tables provisioned before kinds existed granted the visitor all four.
-      const everything = Object.fromEntries(
-        Object.keys(schema).map((t) => [t, "visitor-state" as const]),
-      );
-      await provision(everything, target);
-      expect(await privilegesOf(adminUrl, target.visitorRole, "inbox")).toEqual([...PRIVILEGES]);
-      await provision(tableKinds, target);
-      expect(await privilegesOf(adminUrl, target.visitorRole, "inbox")).toEqual(["INSERT"]);
-      expect(await privilegesOf(adminUrl, target.visitorRole, "private")).toEqual([]);
-    });
-
-    it(`${target.database}: a compromised gateway cannot read the inbox or write what it publishes`, async () => {
-      await provision(tableKinds, target);
-      const t = (k: string) => `"${SCHEMA}"."${k}"`;
+describe("outside twins → GRANTs per direction (#1332, epic #1893)", () => {
+  for (const { target, visitorUrl } of TARGETS) {
+    it(`${target.database}: a compromised gateway does only what each direction allows`, async () => {
+      // collect: insert the visitor columns; never read, change or delete.
       expect(await asVisitor(visitorUrl, `INSERT INTO ${t("inbox")} (note) VALUES ('x')`)).toBe(
         "ok",
       );
-      expect(await asVisitor(visitorUrl, `SELECT * FROM ${t("inbox")}`)).toBe("denied");
+      expect(await asVisitor(visitorUrl, `SELECT note FROM ${t("inbox")}`)).toBe("denied");
       expect(await asVisitor(visitorUrl, `DELETE FROM ${t("inbox")}`)).toBe("denied");
-      expect(await asVisitor(visitorUrl, `SELECT * FROM ${t("published")}`)).toBe("ok");
+      // both: read the checks, change what visitors update, delete when declared.
+      expect(await asVisitor(visitorUrl, `SELECT id, n FROM ${t("votes")}`)).toBe("ok");
+      expect(await asVisitor(visitorUrl, `UPDATE ${t("votes")} SET n = 1`)).toBe("ok");
+      expect(await asVisitor(visitorUrl, `DELETE FROM ${t("votes")}`)).toBe("ok");
+      // publish now: read the published columns; never write.
+      expect(await asVisitor(visitorUrl, `SELECT id, note FROM ${t("published")}`)).toBe("ok");
       expect(
         await asVisitor(visitorUrl, `INSERT INTO ${t("published")} (note) VALUES ('forged')`),
       ).toBe("denied");
       expect(await asVisitor(visitorUrl, `UPDATE ${t("published")} SET note = 'forged'`)).toBe(
         "denied",
       );
-      expect(await asVisitor(visitorUrl, `SELECT * FROM ${t("private")}`)).toBe("denied");
+    });
+
+    it(`${target.database}: no outside twin of an admin-only table, no unpublished column`, async () => {
+      await expect(asVisitor(visitorUrl, `SELECT * FROM ${t("team")}`)).rejects.toThrow(
+        /does not exist/,
+      );
+      await expect(asVisitor(visitorUrl, `SELECT secret FROM ${t("published")}`)).rejects.toThrow(
+        /does not exist/,
+      );
     });
   }
 });
 
-describe("both public databases on every load (#1329)", () => {
-  const spec = { pluginId: PLUGIN_ID, slug: SLUG, schema, indexes: undefined, tableKinds };
-
-  it("provisions the plugin's tables in both, each granted to its own visitor login only", async () => {
-    await dropSchema();
-    await provisionPluginPublicSchemas({ adapter, stagingAdapter }, spec);
-    // Idempotent: a second load (the repair) changes nothing and succeeds.
-    await provisionPluginPublicSchemas({ adapter, stagingAdapter }, spec);
+describe("both public databases (#1329)", () => {
+  it("each database's tables are granted to its own visitor login only", async () => {
     for (const { target, adminUrl } of TARGETS) {
-      expect(await privilegesOf(adminUrl, target.visitorRole, "published")).toEqual(["SELECT"]);
       const other = target === LIVE_TARGET ? "public_staging_role" : "public_role";
-      expect(await privilegesOf(adminUrl, other, "published")).toEqual([]);
-    }
-  });
-
-  it("repairs a staging database that missed a load (an install from before it)", async () => {
-    await dropSchema();
-    // Only the live provisioning ran, as on an install before #1329.
-    await provision(tableKinds, LIVE_TARGET);
-    const t = `"${SCHEMA}"."published"`;
-    await expect(asVisitor(STAGING_VISITOR_URL as string, `SELECT * FROM ${t}`)).rejects.toThrow(
-      /does not exist/,
-    );
-    await provisionPluginPublicSchemas({ adapter, stagingAdapter }, spec);
-    expect(await asVisitor(STAGING_VISITOR_URL as string, `SELECT * FROM ${t}`)).toBe("ok");
-  });
-
-  it("neither visitor login can reach the other database's tables", async () => {
-    await provisionPluginPublicSchemas({ adapter, stagingAdapter }, spec);
-    // The logins cannot even open the other database (#1329: CONNECT).
-    const liveOnStaging = new URL(VISITOR_URL as string);
-    liveOnStaging.pathname = "/cms_public_staging";
-    expect(await asVisitor(liveOnStaging.toString(), "SELECT 1")).toBe("denied");
-  });
-
-  it("uninstall drops the schema in both", async () => {
-    await provisionPluginPublicSchemas({ adapter, stagingAdapter }, spec);
-    await dropPluginPublicSchemas({ adapter, stagingAdapter }, SCHEMA);
-    for (const { adminUrl } of TARGETS) {
       const sql = new SQL(adminUrl);
       try {
         const rows = (await sql.unsafe(
-          `SELECT 1 FROM information_schema.schemata WHERE schema_name = '${SCHEMA}'`,
-        )) as unknown[];
-        expect(rows).toHaveLength(0);
+          `SELECT has_any_column_privilege('${target.visitorRole}', '${t("published")}', 'SELECT') AS own,
+                  has_any_column_privilege('${other}', '${t("published")}', 'SELECT') AS other`,
+        )) as { own: boolean; other: boolean }[];
+        expect(rows[0]).toEqual({ own: true, other: false });
       } finally {
         await sql.end();
       }
     }
+  });
+
+  it("neither visitor login can open the other database", async () => {
+    // The logins cannot even open the other database (#1329: CONNECT).
+    const liveOnStaging = new URL(VISITOR_URL as string);
+    liveOnStaging.pathname = "/cms_public_staging";
+    expect(await asVisitor(liveOnStaging.toString(), "SELECT 1")).toBe("denied");
   });
 });

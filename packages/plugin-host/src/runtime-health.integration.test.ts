@@ -155,7 +155,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       requestedCapabilities: ["chat_runner_tools"],
       tools: [
         {
@@ -205,7 +206,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1 as const,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
       onActivate: async () => {
         throw new Error("still broken");
@@ -225,7 +227,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
       onActivate: async () => {
         calls += 1;
@@ -253,7 +256,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: {
         explode: async () => {
           throw new Error("handler exploded");
@@ -415,7 +419,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
       onActivate: async () => {
         throw new Error("never comes up");
@@ -438,7 +443,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
     });
     expect(await statusOf(slug)).toBe("active");
@@ -496,7 +502,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
     });
     expect(report.loaded.map((l) => l.slug)).toEqual([slug]);
@@ -623,7 +630,8 @@ describe("#1008 — a failing load never switches a plugin off", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
     });
     const refused = await withSystemSql(
@@ -642,7 +650,8 @@ describe("#1361 — the heartbeat rides request starts, never a timer", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
     });
     const ageOf = async () =>
@@ -696,7 +705,8 @@ describe("#1361 — the heartbeat rides request starts, never a timer", () => {
       slug,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
     });
     expect((await runtimeOf(slug)).map((r) => r.state)).toEqual(["loaded"]);

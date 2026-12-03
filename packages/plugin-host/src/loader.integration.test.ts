@@ -101,7 +101,8 @@ const helloPluginDef = definePlugin({
   slug: HOST_TEST_SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: {
     greet: async (_ctx, args) => {
       const a = args as { name?: string };
@@ -453,7 +454,7 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
 
   it("failure isolation: one bad plugin doesn't block the rest", async () => {
     const goodDef = definePlugin({ ...helloPluginDef, slug: "test-p115-good" });
-    // Bad: a table without a kind violates the manifest lint (#1332).
+    // Bad: a table without a direction violates the manifest lint.
     // Since #387 the testPlugins path runs the REAL manifest validator, so
     // this must land in `failed` — not silently load like the pre-#387
     // fast path allowed. (A plugin with no code operation is valid since
@@ -462,7 +463,8 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
       slug: "test-p115-bad",
       version: "0.1.0",
       tier: 1,
-      schema: { notes: { body: "text" } },
+      manifestFormat: 2,
+      tables: { notes: { description: "Notes.", columns: { body: "text" } } as never },
       operations: { noop: async () => ({}) },
       requestedCapabilities: [],
     });

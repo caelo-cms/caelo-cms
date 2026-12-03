@@ -279,13 +279,18 @@ export async function makePluginContext(
       };
     }
     if (visitorContext || !AUTHORING_ORIGINS.has(invocation.origin)) return nonAuthorCtx;
+    // Its own tables need no grant (epic #1893); a plugin without any has
+    // nothing for the handle to reach.
+    const wantsStorage = Object.keys(plugin.definition.tables).length > 0;
     const wantsFiles = approval.capabilities.includes("private_files");
     // Image generation stores its results as private files, so it needs both.
     const wantsImages = wantsFiles && approval.capabilities.includes("image_generation");
     const wantsFonts = approval.capabilities.includes("font_assets");
     const wantsSiteMedia = approval.capabilities.includes("site_media_read");
-    // Private storage needs no grant: an authoring call always asks below
-    // whether the human it acts for may author.
+    const wantsCms = approval.capabilities.includes("cms_admin");
+    if (!wantsStorage && !wantsFiles && !wantsFonts && !wantsSiteMedia && !wantsCms) {
+      return nonAuthorCtx;
+    }
     // Private storage and files are author data: only for someone who may
     // author. Without it the plugin still runs, with the base handles — an
     // operation that needs them then fails at the sandbox broker
@@ -293,7 +298,9 @@ export async function makePluginContext(
     if (!(await authorMayWrite(infra, approval.systemActorId, invocation))) return nonAuthorCtx;
     return {
       ...callCtx,
-      adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
+      ...(wantsStorage
+        ? { adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind) }
+        : {}),
       ...(wantsFiles ? { privateFiles: makePluginPrivateFiles(plugin, infra, invocation) } : {}),
       ...(wantsImages ? { images: makePluginImages(plugin, infra, invocation) } : {}),
       ...(wantsFonts ? { fonts: makePluginFonts(plugin, infra, invocation) } : {}),
