@@ -51,6 +51,9 @@ const ALLOWED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     "email.queue": "asserts the method never crosses the sandbox wire",
     unsubscribeLink: "asserts the method never crosses the sandbox wire",
   },
+  "packages/admin-core/src/__tests__/legacy-history.integration.test.ts": {
+    confirm_token: "seeds the format-1 rows the legacy step moves into the format-2 table",
+  },
   "apps/api-gateway/src/newsletter-plugin.integration.test.ts": {
     confirm_token: "seeds the format-1 rows the legacy step moves into the format-2 table",
   },
