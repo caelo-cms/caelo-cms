@@ -336,6 +336,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived (synchronous, #1391): the ids and media slugs each list snapshot state's items reference, maintained by triggers on the journaled list_snapshots; rebuilt by content_instances.rebuild_refs",
   module_snapshot_refs:
     "derived (synchronous, #1391): the ids and media slugs each module snapshot state's fields reference, maintained by triggers on the journaled module_snapshots; rebuilt by content_instances.rebuild_refs",
+  font_usage_sources:
+    "derived (synchronous, #1882): the texts the font usage scan reads that can name a font, per row of the journaled modules, templates, layouts, content_instances, page_module_content and plugins, maintained by triggers on them; rebuilt by themes.rebuild_font_usage_sources",
   content_value_hashes:
     "derived (synchronous, #1062/#1269): the md5 of each content instance's field values of 20+ characters, maintained by triggers on the journaled content_instances; rebuilt by content_instances.rebuild_value_hashes",
   draft_pending_content_value_hashes:

@@ -782,6 +782,7 @@ import {
   listSubagentRunsOp,
 } from "./ops/subagents/runs.js";
 import { themeFontDeliveryOp } from "./ops/theme-font-delivery.js";
+import { rebuildFontUsageSourcesOp } from "./ops/theme-font-usage-sources.js";
 import {
   duplicateThemeOp,
   exportThemeDtcgOp,
@@ -999,6 +1000,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rebuildPageSearchWordsOp);
   registry.register(listModulePeersOp);
   registry.register(rebuildContentValueHashesOp);
+  registry.register(rebuildFontUsageSourcesOp);
   registry.register(getContentInstanceOp);
   registry.register(createContentInstanceOp);
   registry.register(createContentInstancesManyOp);
