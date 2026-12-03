@@ -32,6 +32,7 @@ import {
   renderPlacedModule,
   rewriteNestedRefs,
 } from "./nested-module-render.js";
+import { sectionCompileStats } from "./template-sections.js";
 
 function buildResolver(
   modules: NestedModuleResource[],
@@ -1154,13 +1155,12 @@ describe("dispatchedNestedRefs (#1873)", () => {
   });
 
   it("does not render a module that has no field able to name a ref", () => {
-    // A template the engine could not render without throwing proves the
-    // short cut: a module without a module, module-list (or, with a list
-    // context, list) field names no nested ref, whatever its HTML holds.
-    const unrenderable = "<p>{{#open}}never closed";
-    expect(() =>
-      dispatchedNestedRefs(unrenderable, [{ name: "hero", kind: "module" }], {}),
-    ).toThrow();
+    // The engine's compile counter proves the short cut: a module without a
+    // module, module-list (or, with a list context, list) field names no
+    // nested ref, whatever its HTML holds, so its template is never read.
+    // (An unparseable template no longer throws: #1875 reports it instead.)
+    const unrenderable = "<p>{{#open}}never closed <i data-once-1873>";
+    const before = sectionCompileStats().compilations;
     expect(
       dispatchedNestedRefs(
         unrenderable,
@@ -1171,5 +1171,8 @@ describe("dispatchedNestedRefs (#1873)", () => {
         { title: ref(1), links: [ref(2)] },
       ),
     ).toEqual([]);
+    expect(sectionCompileStats().compilations).toBe(before);
+    expect(dispatchedNestedRefs(unrenderable, [{ name: "hero", kind: "module" }], {})).toEqual([]);
+    expect(sectionCompileStats().compilations).toBe(before + 1);
   });
 });
