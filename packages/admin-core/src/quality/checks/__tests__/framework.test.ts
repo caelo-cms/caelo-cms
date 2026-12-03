@@ -137,6 +137,31 @@ describe("runFindingChecks", () => {
     return r.findingChecks();
   };
 
+  it("starts no call past the audit's deadline: the rest are errors of their check (#1906 review)", async () => {
+    let clock = 1_000;
+    const seen: string[] = [];
+    const r = await runFindingChecks(
+      entry({
+        id: "pc",
+        title: "pc",
+        scope: "page",
+        run: ({ page: p }) => {
+          seen.push(p.path);
+          clock += 10_000;
+          return [];
+        },
+      }),
+      pages,
+      NO_PROBE_BUILD,
+      { at: 5_000, now: () => clock },
+    );
+    // The first call ran and used up the time; the second was not started.
+    expect(seen).toEqual(["/"]);
+    expect(r.errors.map((e) => [e.checkId, e.pageId])).toEqual([["pc", P2]]);
+    expect(r.errors[0]?.message).toContain("the audit's time for its findings checks ran out");
+    expect(r.errors[0]?.message).toContain("Next step:");
+  });
+
   it("runs a page check once per page and stamps each finding with its page", async () => {
     const seen: string[] = [];
     const r = await runFindingChecks(

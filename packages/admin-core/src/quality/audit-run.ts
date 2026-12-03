@@ -28,6 +28,7 @@ import { NOT_FOUND_PAGE_FILE } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../deploy/render-failures.js";
 import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-staged-serve.js";
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
+import { findingChecksDeadline } from "./audit-time.js";
 import type { Finding } from "./checks/findings.js";
 import type { CheckRunErrorRecord } from "./checks/outcome.js";
 import type { CheckRegistry, LighthouseRunner } from "./checks/registry.js";
@@ -300,6 +301,11 @@ export interface AuditRunDeps {
    * audit browser measured. Absent: the findings name the module by id.
    */
   readonly moduleNames?: () => Promise<ReadonlyMap<string, string>>;
+  /**
+   * When the audit job's run started (epoch ms): the findings checks end by
+   * the deadline its other phases leave (audit-time.ts). Absent: now.
+   */
+  readonly startedAt?: number;
 }
 
 /** What one audit ends with: `quality_audits.record_result`'s input without the run id. */
@@ -368,6 +374,13 @@ export async function auditClaimedRun(
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
       },
       deps.fetchPage,
+      {
+        at: findingChecksDeadline(
+          deps.startedAt ?? Date.now(),
+          run.pages.length,
+          run.performanceRuns,
+        ),
+      },
     );
     if (run.pages.length > 0 && runLighthouse) {
       deps.beforeLighthouse?.();

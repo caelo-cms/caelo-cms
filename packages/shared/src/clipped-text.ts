@@ -604,9 +604,25 @@ export function measureClippedText(
       ? b.right <= f.clipRight + TOLERANCE && b.right > f.clipLeft + TOLERANCE
       : b.left >= f.clipLeft - TOLERANCE && b.left < f.clipRight - TOLERANCE;
   // The part of a line the box hides, on either side: a line centred in a
-  // box too narrow for it (`justify-content: center`) loses both ends.
-  const cutOf = (f: Frame, b: { left: number; right: number }): number =>
-    Math.max(0, f.clipLeft - b.left) + Math.max(0, b.right - f.clipRight);
+  // box too narrow for it (`justify-content: center`) loses both ends. On
+  // the side the line starts, the line box begins before the first glyph's
+  // ink by its side bearing, and a large heading is pulled out by about
+  // that much on purpose (optical alignment): up to a tenth of the font
+  // size there hides no ink and is no cut.
+  const cutOf = (f: Frame, b: { left: number; right: number }, bearing: number): number => {
+    const left = Math.max(0, f.clipLeft - b.left);
+    const right = Math.max(0, b.right - f.clipRight);
+    return f.rtl ? left + (right > bearing ? right : 0) : (left > bearing ? left : 0) + right;
+  };
+  const bearings = new Map<Element, number>();
+  const bearingOf = (el: Element): number => {
+    let v = bearings.get(el);
+    if (v === undefined) {
+      v = (Number.parseFloat(style(el).fontSize) || 0) * 0.1;
+      bearings.set(el, v);
+    }
+    return v;
+  };
   // Some of the line shows inside the box.
   const showsIn = (f: Frame, b: { left: number; right: number }): boolean =>
     Math.min(b.right, f.clipRight) - Math.max(b.left, f.clipLeft) > TOLERANCE;
@@ -860,20 +876,53 @@ export function measureClippedText(
   if (options.accumulate) holder[options.accumulate] = cuts;
   // Where a line sits on the screen when only a band counts: its middle,
   // within the client box of the innermost box that clips it.
-  const boxRects = new Map<Element, DOMRect>();
-  const inBand = (line: DOMRect, chain: readonly Element[]): boolean => {
+  const rects = new Map<Element, DOMRect>();
+  const rectOf = (el: Element): DOMRect => {
+    let r = rects.get(el);
+    if (!r) {
+      r = el.getBoundingClientRect();
+      rects.set(el, r);
+    }
+    return r;
+  };
+  // Text in a fixed or sticky element stays on the screen while the page
+  // scrolls under it (a header, a call-to-action bar that shows after the
+  // hero): it is judged at every step where it is on the screen at all,
+  // whatever the band.
+  const pinnedMemo = new Map<Element, boolean>();
+  const pinned = (el: Element | null): boolean => {
+    if (!el || el === html) return false;
+    const known = pinnedMemo.get(el);
+    if (known !== undefined) return known;
+    const position = style(el).position;
+    const result = position === "fixed" || position === "sticky" || pinned(parentOf(el));
+    pinnedMemo.set(el, result);
+    return result;
+  };
+  const screenHeight = w.innerHeight;
+  // The band, or the whole screen for pinned text.
+  const windowOf = (parent: Element): { top: number; bottom: number } =>
+    band && pinned(parent) ? { top: 0, bottom: screenHeight } : (band ?? { top: 0, bottom: 0 });
+  const inBand = (line: DOMRect, chain: readonly Element[], parent: Element): boolean => {
     if (!band) return true;
     let y = (line.top + line.bottom) / 2;
     const inner = chain[0];
     if (inner) {
-      let r = boxRects.get(inner);
-      if (!r) {
-        r = inner.getBoundingClientRect();
-        boxRects.set(inner, r);
-      }
+      const r = rectOf(inner);
       y = Math.min(Math.max(y, r.top), r.bottom);
     }
-    return y >= band.top && y < band.bottom;
+    const { top, bottom } = windowOf(parent);
+    return y >= top && y < bottom;
+  };
+  // A text whose element and innermost clipping box both lie wholly
+  // outside the band has no line placed there: skipped before any line is
+  // read, so a step costs what its band holds, not what the page holds.
+  const nearBand = (parent: Element, chain: readonly Element[]): boolean => {
+    if (!band) return true;
+    const { top, bottom } = windowOf(parent);
+    const meets = (r: DOMRect): boolean => r.bottom >= top && r.top < bottom;
+    const inner = chain[0];
+    return meets(rectOf(parent)) || (inner !== undefined && meets(rectOf(inner)));
   };
   const record = (
     axis: "x" | "y",
@@ -921,6 +970,7 @@ export function measureClippedText(
       if (isConcealed(parent)) continue;
       const chain = chainOf(parent);
       if (chain.length === 0 && !viewportCuts) continue;
+      if (!nearBand(parent, chain)) continue;
       let shown = parentRendered.get(parent);
       if (shown === undefined) {
         shown = rendered(parent);
@@ -930,7 +980,7 @@ export function measureClippedText(
       range.selectNodeContents(node);
       const lines = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
       for (const line of lines) {
-        if (!inBand(line, chain)) continue;
+        if (!inBand(line, chain, parent)) continue;
         let settled = false;
         // Set once a box bounds the line's height (it scrolls the line out
         // of its window, or lets it run below): the boxes around it never
@@ -996,7 +1046,7 @@ export function measureClippedText(
             settled = true;
             break;
           }
-          const cut = cutOf(f, b);
+          const cut = cutOf(f, b, bearingOf(parent));
           if (cut < MIN_CUT) continue;
           settled = true;
           if (!movesWholeItem(parent, f, line) && cut > motionOf(parent).x) {
@@ -1015,7 +1065,7 @@ export function measureClippedText(
         ) {
           continue;
         }
-        const cut = cutOf(screen, b);
+        const cut = cutOf(screen, b, bearingOf(parent));
         if (cut < MIN_CUT || cut <= motionOf(parent).x || movesWholeItem(parent, screen, line)) {
           continue;
         }

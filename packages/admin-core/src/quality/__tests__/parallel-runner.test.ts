@@ -10,9 +10,15 @@ import {
   type AuditTaskResult,
   auditTaskResultSchema,
 } from "../audit-task-protocol.js";
+import {
+  AUDIT_FINISH_RESERVE_MS,
+  findingChecksDeadline,
+  lighthouseCeilingMs,
+} from "../audit-time.js";
 import { LAYOUT_MESSAGE_MAX, layoutFailure, type PageLayout } from "../layout-measure.js";
 import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
+import { auditTimeoutMs } from "../lighthouse-runner.js";
 import { PAGE_BROWSER_BUDGET_MS, type PageBrowser } from "../page-browser.js";
 import {
   type AuditTaskLauncher,
@@ -631,8 +637,8 @@ describe("assemble — the rendered text of the page's full run (#1886)", () => 
   });
 });
 
-describe("parallelAuditTimeoutMs — the audit's batches fit its job (#1906 review)", () => {
-  it("never lets a grant, down to one task, add batches above the audit job's longest run", () => {
+describe("the audit's run — every phase fits its job (#1906 review)", () => {
+  it("reserves Lighthouse's ceiling for any grant, down to one task, and leaves the findings checks most of an hour", () => {
     // The largest audit: QUALITY_AUDIT_PAGE_CAP pages, PERFORMANCE_RUNS each,
     // then confirmation runs up to MEDIAN_RUNS for every page.
     const pages = Array.from({ length: QUALITY_AUDIT_PAGE_CAP }, (_, i) => ({
@@ -645,13 +651,22 @@ describe("parallelAuditTimeoutMs — the audit's batches fit its job (#1906 revi
       { length: QUALITY_AUDIT_PAGE_CAP * (MEDIAN_RUNS - PERFORMANCE_RUNS) },
       () => ({ categories: "performance" as const }),
     );
-    const limit = JOB_TIMING.quality_audit.maxRunSeconds * 1000;
+    const ceiling = lighthouseCeilingMs(QUALITY_AUDIT_PAGE_CAP, PERFORMANCE_RUNS);
     for (let width = 1; width <= first.length; width += 1) {
       for (let again = 1; again <= confirmation.length; again += 1) {
         const total =
           parallelAuditTimeoutMs(first, width) + parallelAuditTimeoutMs(confirmation, again);
-        expect(total).toBeLessThanOrEqual(limit);
+        expect(total).toBeLessThanOrEqual(ceiling);
       }
     }
+    // The in-process child is covered too.
+    expect(auditTimeoutMs(largest)).toBeLessThanOrEqual(ceiling);
+    // The findings checks run first, until their deadline; Lighthouse's
+    // ceiling and the finish reserve come after it, and the sum is the
+    // job's run. The checks keep at least 45 minutes of it.
+    const run = JOB_TIMING.quality_audit.maxRunSeconds * 1000;
+    const checks = findingChecksDeadline(0, QUALITY_AUDIT_PAGE_CAP, PERFORMANCE_RUNS);
+    expect(checks + ceiling + AUDIT_FINISH_RESERVE_MS).toBe(run);
+    expect(checks).toBeGreaterThanOrEqual(45 * 60_000);
   });
 });

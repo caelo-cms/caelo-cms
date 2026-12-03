@@ -111,17 +111,33 @@ function validateOutput(
 }
 
 /**
+ * When the findings checks must have ended (epoch ms), with the clock that
+ * reads it (tests pass a fake one): the audit's other phases are reserved
+ * first (quality/audit-time.ts).
+ */
+export interface CheckDeadline {
+  readonly at: number;
+  readonly now?: () => number;
+}
+
+/**
  * Run every findings check: page checks once per page, site checks once.
+ * With a deadline, no call runs past it: one that would start after it is
+ * not run and is an error of its check, so the audit ends loudly within its
+ * job's run instead of being cut off.
  *
  * @param checks - the registry's findings entries, in run order.
  * @param pages - every page of the staged build that was fetched.
  * @param build - the staged build, handed to site checks (#849).
+ * @param deadline - when the checks must have ended.
  */
 export async function runFindingChecks(
   checks: readonly FindingsEntry[],
   pages: readonly StagedPage[],
   build: StagedBuild,
+  deadline?: CheckDeadline,
 ): Promise<FindingRunResult> {
+  const now = deadline?.now ?? Date.now;
   const findings: Finding[] = [];
   const errors: CheckRunError[] = [];
   const pageIds = new Set(pages.map((p) => p.pageId));
@@ -134,10 +150,19 @@ export async function runFindingChecks(
     const timeoutMs = Math.min(check.timeoutMs ?? CHECK_CALL_TIMEOUT_MS, MAX_CHECK_CALL_TIMEOUT_MS);
     for (const call of calls) {
       const where = call.page ? ` on ${call.page.path}` : "";
+      const left = deadline ? deadline.at - now() : timeoutMs;
+      if (left <= 0) {
+        errors.push({
+          checkId: entry.id,
+          ...(call.page ? { pageId: call.page.pageId } : {}),
+          message: `check '${entry.id}'${where} was not run: the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report, naming the checks that took the time.`,
+        });
+        continue;
+      }
       try {
         const output = await withTimeout(
           Promise.resolve().then(call.invoke),
-          timeoutMs,
+          Math.min(timeoutMs, left),
           `check '${entry.id}'${where}`,
         );
         const valid = validateOutput(entry, output, call.page, pageIds);
@@ -226,7 +251,7 @@ export async function runRenderedChecks(
         pageId: p.pageId,
         url: p.url,
         code: "check-incomplete",
-        message: `check '${entry.id}' on ${p.path}: the measurement at ${widths.join(" and ")} is not the whole count (the page cuts text in more boxes than one measurement reports, has more than 50,000 elements outside inline SVG, or is longer than the measurement scrolls through: about 36 screens, or 20 seconds of it), so no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), or cut a page of that many elements or that length down, then Stage again; the next audit names what is left.`,
+        message: `check '${entry.id}' on ${p.path}: the measurement at ${widths.join(" and ")} is not the whole count (the page cuts text in more boxes than one measurement reports, or has more than 50,000 elements outside inline SVG, more than it reads), so no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), or cut a page of that many elements down, then Stage again; the next audit names what is left.`,
       });
     }
     for (const p of partial) {

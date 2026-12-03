@@ -24,7 +24,7 @@ import {
 } from "@caelo-cms/shared";
 import { launchBundledChromium } from "@caelo-cms/site-importer";
 import { LAYOUT_WIDTHS } from "../layout-measure.js";
-import { type MeasuringBrowser, scrollSteps } from "../layout-width.js";
+import { type MeasuringBrowser, measureLayoutWidth, scrollSteps } from "../layout-width.js";
 import { measurePageLayout } from "../page-browser.js";
 import { CARD_MODULE_ID, clippedHomepage, WRAPPED_CODE_CSS } from "./fixtures/clipped-homepage.js";
 
@@ -1335,6 +1335,110 @@ ${sections}
       server.stop();
     }
   }, 60_000);
+
+  /** One width's measurement of `html` (layout-width.ts), timed. */
+  async function widthOf(html: string, at: (typeof LAYOUT_WIDTHS)[number]) {
+    const server = serve({ "/": () => htmlResponse(html) });
+    try {
+      const started = Date.now();
+      const r = await measureLayoutWidth(browser as MeasuringBrowser, `${server.base}/`, at);
+      if (!r.ok) throw new Error(r.message);
+      return { ...r.width, ms: Date.now() - started };
+    } finally {
+      server.stop();
+    }
+  }
+  const PHONE = LAYOUT_WIDTHS[0] as (typeof LAYOUT_WIDTHS)[number];
+  const PARA =
+    "Our team plans, designs and ships websites for small companies across the region, from the first sketch to the launch and beyond, with clear prices and no surprises along the way.";
+
+  it("measures a clean 100-paragraph article in full on the phone, with no limit reached (#1906 review)", async () => {
+    if (!browser) return;
+    // About 33,700px at 412px: every paragraph 60 words in spans.
+    const article = page(
+      "main{padding:16px;font:18px/1.5 sans-serif}",
+      `<main>${Array.from(
+        { length: 100 },
+        (_, i) =>
+          `<p>${Array.from({ length: 60 }, (_, k) => `<span>w${i}x${k}</span>`).join(" ")}</p>`,
+      ).join("")}</main>`,
+    );
+    const w = await widthOf(article, PHONE);
+    expect(w.measurement).toMatchObject({ clipped: [], truncated: false, pageOverflow: null });
+    expect(w.settled).toBe(true);
+  }, 120_000);
+
+  it("leaves a listing of 80 cards with ellipsis titles clean, settled and complete", async () => {
+    if (!browser) return;
+    const listing = page(
+      ".card{margin:16px;padding:16px;height:280px;border:1px solid #ccc}.card h3{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      `<main>${Array.from(
+        { length: 80 },
+        (_, i) =>
+          `<div class="card"><h3>Product ${i}: a very long product title that does not fit the card</h3><p>Short text.</p></div>`,
+      ).join("")}</main>`,
+    );
+    const w = await widthOf(listing, PHONE);
+    expect(w.measurement.clipped.filter((c) => c.severity !== "info")).toEqual([]);
+    expect(w.measurement.truncated).toBe(false);
+    expect(w.settled).toBe(true);
+  }, 120_000);
+
+  it("measures the rest of a page past its steps in one final pass, so a cut there is still found", async () => {
+    if (!browser) return;
+    const html = clippedHomepage().replace("<body>", `<body><div style="height:240000px"></div>`);
+    const w = await widthOf(html, PHONE);
+    expect(w.measurement.clipped[0]?.selector).toBe(".feature-card__code code");
+    expect(w.measurement.truncated).toBe(false);
+  }, 180_000);
+
+  it("judges a fixed bar that shows only after the hero is scrolled past", async () => {
+    if (!browser) return;
+    const html = page(
+      ".bar{position:fixed;top:0;left:0;right:0;height:56px;background:#fff;display:none}.bar.on{display:block}.bar .t{display:block;width:240px;overflow:hidden;white-space:nowrap;padding:16px 0;margin-left:16px}main{padding:16px}",
+      `<div class="bar"><span class="t">Book a free 30-minute strategy call with our team today</span></div><main>${`<p>${PARA}</p>`.repeat(24)}</main>`,
+    ).replace(
+      "</body>",
+      "<script>addEventListener('scroll',function(){document.querySelector('.bar').classList.toggle('on',scrollY>300)},{passive:true});</script></body>",
+    );
+    for (const at of LAYOUT_WIDTHS) {
+      const w = await widthOf(html, at);
+      expect(w.measurement.clipped.map((c) => [c.selector, c.overflow])).toEqual([
+        [".t", "hidden"],
+      ]);
+    }
+  }, 120_000);
+
+  it("judges a reveal that runs only well up the screen once it ran (rootMargin -30%)", async () => {
+    if (!browser) return;
+    // A footer below lets every paragraph reach the upper 70% of the screen,
+    // so each one is revealed where a visitor reads it.
+    const html = page(
+      "body{overflow-x:hidden}main{padding:0 24px}.r{transform:translateX(60px)}.r.in{transform:none}footer{height:1200px}",
+      `<main>${Array.from({ length: 30 }, (_, i) => `<p class="r" style="margin:0 0 ${37 + (i % 7) * 11}px">${PARA} ${i}</p>`).join("")}</main><footer>Footer</footer>`,
+    ).replace(
+      "</body>",
+      "<script>var io=new IntersectionObserver(function(es){es.forEach(function(e){e.target.classList.toggle('in',e.isIntersecting)})},{rootMargin:'0px 0px -30% 0px'});document.querySelectorAll('.r').forEach(function(e){io.observe(e)});</script></body>",
+    );
+    for (const at of LAYOUT_WIDTHS) {
+      const w = await widthOf(html, at);
+      expect(w.measurement.clipped).toEqual([]);
+    }
+  }, 120_000);
+
+  it("leaves a large heading pulled out by its side bearing alone, and still finds a real start-edge cut", async () => {
+    if (!browser) return;
+    // Optical alignment: 6px of a 72px heading's line box, no ink.
+    const optical = page(
+      ".wrap{overflow:hidden}.wrap h1{font-size:72px;margin:0 0 0 -6px;line-height:1.1}main{padding:24px}",
+      `<main><div class="wrap"><h1>Websites</h1></div></main>`,
+    );
+    expect((await widthOf(optical, PHONE)).measurement.clipped).toEqual([]);
+    const pulled = optical.replace("margin:0 0 0 -6px", "margin:0 0 0 -30px");
+    expect((await widthOf(pulled, PHONE)).measurement.clipped.map((c) => c.selector)).toEqual([
+      ".wrap",
+    ]);
+  }, 120_000);
 });
 
 describe("scrollSteps — the measurement's steps through a page", () => {
@@ -1348,20 +1452,23 @@ describe("scrollSteps — the measurement's steps through a page", () => {
   it("gives every line of a longer page one band, the first open upwards and the last downwards", () => {
     const { steps, capped } = scrollSteps(800, 1700);
     expect(capped).toBe(false);
-    expect(steps.map((s) => s.at)).toEqual([0, 480, 960, 1440, 1700]);
+    expect(steps.map((s) => s.at)).toEqual([0, 280, 560, 840, 1120, 1400, 1680, 1700]);
     expect(steps[0]?.top).toBe(-1e9);
     expect(steps.at(-1)?.bottom).toBe(1e9);
     for (let i = 1; i < steps.length; i += 1) {
       expect(steps[i]?.top).toBe(steps[i - 1]?.bottom as number);
     }
-    // A middle band is the screen's middle: 160px to 640px of it.
-    expect(steps[1]).toEqual({ at: 480, top: 640, bottom: 1120 });
+    // A middle band is the upper part of the screen, 120px to 400px of it,
+    // where a reveal that waits until its element is well up has run.
+    expect(steps[1]).toEqual({ at: 280, top: 400, bottom: 680 });
   });
 
-  it("stops at its cap and says the page was not measured to its end", () => {
-    const { steps, capped } = scrollSteps(800, 100_000);
+  it("reaches 100,000px on the phone in its steps, and says when a page goes on past them", () => {
+    expect(scrollSteps(823, 100_000).capped).toBe(false);
+    const { steps, capped } = scrollSteps(800, 200_000);
     expect(capped).toBe(true);
-    expect(steps).toHaveLength(60);
+    expect(steps).toHaveLength(400);
+    // The rest is measured by the final pass, from where the last band ends.
     expect(steps.at(-1)?.bottom).toBeLessThan(1e9);
   });
 });

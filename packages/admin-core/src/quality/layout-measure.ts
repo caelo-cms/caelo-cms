@@ -339,8 +339,12 @@ export function steadyMeasurement(
 ): { measurement: Measurement; same: boolean } {
   const key = (c: Measurement["clipped"][number]) =>
     [c.moduleId, c.component, c.selector, c.axis, c.severity, c.overflow].join("|");
-  const before = new Map(first.clipped.map((c) => [key(c), c]));
-  const clipped = second.clipped.filter((c) => {
+  // An ellipsis is information and gates nothing: the scroll-through
+  // measures a step twice only where it found a cut (layout-width.ts), so
+  // the first measurement's ellipses stand as they are.
+  const cutsOf = (m: Measurement) => m.clipped.filter((c) => c.severity !== "info");
+  const before = new Map(cutsOf(first).map((c) => [key(c), c]));
+  const cuts = cutsOf(second).filter((c) => {
     const earlier = before.get(key(c));
     return earlier !== undefined && Math.abs(earlier.px - c.px) <= 1;
   });
@@ -350,13 +354,15 @@ export function steadyMeasurement(
     Math.abs(first.pageOverflow.px - second.pageOverflow.px) <= 1
       ? second.pageOverflow
       : null;
+  const gating = (m: Measurement) =>
+    JSON.stringify([cutsOf(m), m.pageOverflow, m.truncated, m.viewportWidth]);
   return {
     measurement: {
       viewportWidth: second.viewportWidth,
-      clipped,
+      clipped: [...cuts, ...first.clipped.filter((c) => c.severity === "info")],
       pageOverflow: overflow,
       truncated: first.truncated || second.truncated,
     },
-    same: JSON.stringify(first) === JSON.stringify(second),
+    same: gating(first) === gating(second),
   };
 }

@@ -10,7 +10,7 @@
  * reduce)')` once at startup runs in the mode it gives such a visitor. It
  * settles (`settleForLayout`: fonts, one scroll through it, animations
  * finished), and is then measured step by step while it is scrolled
- * through again from the top: at each step only the lines in the middle of
+ * through again from the top: at each step only the lines in one band of
  * the screen count (`measureClippedText`'s `band`), so a line is judged
  * where a visitor sees it, never above or below the screen, where a reveal
  * that hides again on leaving the screen (an `IntersectionObserver`
@@ -18,11 +18,23 @@
  * the steps meet, so every line is judged at one step; the first step's
  * band reaches the page's top, the last one's its end.
  *
- * A step whose cuts grew is measured once more a moment later, and a cut
- * counts only when both measurements report it (`steadyMeasurement`): what
- * a script still moves gives no finding. The steps are bounded in number
- * and time; a page longer than they reach is measured incompletely
- * (`truncated`), which the check reports as an error no acceptance covers.
+ * Text in a fixed or sticky element is judged at every step where it is on
+ * the screen, whatever the band: a bar that shows only once the hero is
+ * scrolled past sits at the screen's edge at every step.
+ *
+ * The bands lie in the upper part of the screen (15% to 50% of its
+ * height, steps of 35%): a reveal that waits until its element is well up
+ * the screen (`rootMargin: "0px 0px -30% 0px"`, `threshold: 0.5`, GSAP
+ * `start: "top 70%"`) has run where its lines are judged.
+ *
+ * A step whose cuts grew (an ellipsis is information and does not count)
+ * is measured once more a moment later, and a cut counts only when both
+ * measurements report it (`steadyMeasurement`): what a script still moves
+ * gives no finding. The steps are bounded in number, never in time, so the
+ * result does not depend on the CPU; past the last one, the rest of the
+ * page is measured in one final pass at its end, as one measurement of the
+ * whole page reads it, so a long page is measured in full and a real cut
+ * in its rest is never missed.
  *
  * Every page function runs in an isolated world of the page
  * (`openIsolatedWorld`), so the page's own scripts cannot replace what
@@ -46,26 +58,35 @@ import {
 
 /** Lighthouse's own page-load ceiling, for each load. */
 export const LOAD_TIMEOUT_MS = 45_000;
-/** The most the scroll-through measurement of one width may take. */
-const SCROLL_MEASURE_MS = 20_000;
-/** The most steps it takes: 60 steps of 0.6 screens is about 36 screens. */
-const MAX_STEPS = 60;
+/**
+ * The most steps the scroll-through takes: 400 steps of 0.35 screens is
+ * 140 screens, 115,000px on the phone. Past them the rest of the page is
+ * measured in one final pass (see the file's comment): a step limit is
+ * never an error, and how many steps run never depends on the CPU.
+ */
+const MAX_STEPS = 400;
 /** The most one step may take to settle (what scrolling to it started). */
 const STEP_SETTLE_MS = 1_000;
+/**
+ * What the width's budget allows one step on a slow CPU: scrolling, two
+ * frames for the reveals it starts, and a measurement that reads only its
+ * band (a step of a 6,000-element page takes about 50ms on a laptop).
+ */
+const STEP_BUDGET_MS = 150;
 /** One step's distance, and the band it judges, as fractions of the screen. */
-const STEP = 0.6;
-const BAND_TOP = 0.2;
+const STEP = 0.35;
+const BAND_TOP = 0.15;
 /** Stands in for "no edge" in a band (it crosses the wire as JSON). */
 const NO_EDGE = 1e9;
-/** Context start and close, the last step's overrun, per width. */
-const WIDTH_OVERHEAD_MS = 5_000;
+/** Context start and close, the final pass and the two re-measurements, per width. */
+const WIDTH_OVERHEAD_MS = 15_000;
 /** Where the two measurements of the scroll-through keep their cuts. */
 const FIRST = "__caeloLayoutCutsFirst";
 const SECOND = "__caeloLayoutCutsSecond";
 
-/** The longest one width takes, every wait at its ceiling (about 78 s). */
+/** The longest one width takes, every wait at its ceiling (about 128 s). */
 export const LAYOUT_WIDTH_BUDGET_MS =
-  LOAD_TIMEOUT_MS + SETTLE_MS + SCROLL_MEASURE_MS + WIDTH_OVERHEAD_MS;
+  LOAD_TIMEOUT_MS + SETTLE_MS + MAX_STEPS * STEP_BUDGET_MS + WIDTH_OVERHEAD_MS;
 
 /** The Playwright page surface the measurements use (Playwright is a dynamic import). */
 export interface MeasuredPage extends IsolatedWorldPage {
@@ -159,12 +180,16 @@ export async function measureLayoutWidth(
         fontMs: FONT_MS,
       });
       const { steps, capped } = scrollSteps(settling.view, settling.maxScroll);
-      const start = Date.now();
+      // A web font that never arrived is waited for once, in the settle
+      // step, not again at every step.
+      const stepFontMs = settling.fontsLoaded ? STEP_SETTLE_MS : 0;
       let settled = settling.settled;
-      let truncated = capped;
-      let first: Measurement | null = null;
-      let second: Measurement | null = null;
-      let before = "";
+      // The two measurements' running totals, and the cuts the last step saw.
+      const seen: { first: Measurement | null; second: Measurement | null; before: string } = {
+        first: null,
+        second: null,
+        before: "",
+      };
       const measure = async (
         accumulate: string,
         band: { top: number; bottom: number },
@@ -181,45 +206,60 @@ export async function measureLayoutWidth(
         }
         return parsed.data;
       };
-      for (let i = 0; i < steps.length; i += 1) {
-        const step = steps[i] as (typeof steps)[number];
-        const at = await world.evaluate(settleForLayout, {
+      /** Scroll to `at`, settle, and measure the band (document px) there. */
+      const stepAt = async (
+        at: number,
+        top: number,
+        bottom: number,
+        last: boolean,
+      ): Promise<void> => {
+        const reached = await world.evaluate(settleForLayout, {
           maxMs: STEP_SETTLE_MS,
-          fontMs: STEP_SETTLE_MS,
-          at: step.at,
+          fontMs: stepFontMs,
+          at,
         });
-        settled &&= at.settled;
+        settled &&= reached.settled;
         // The band on the screen, where the scroller really stands.
         const band = {
-          top: step.top === -NO_EDGE ? -NO_EDGE : step.top - at.scrollTop,
-          bottom: step.bottom === NO_EDGE ? NO_EDGE : step.bottom - at.scrollTop,
+          top: top === -NO_EDGE ? -NO_EDGE : top - reached.scrollTop,
+          bottom: bottom === NO_EDGE ? NO_EDGE : bottom - reached.scrollTop,
         };
-        first = await measure(FIRST, band);
-        const out = i < steps.length - 1 && Date.now() - start > SCROLL_MEASURE_MS;
-        const now = JSON.stringify(first.clipped);
-        // Twice, a moment apart, where this step found a cut, and at the
-        // end: what a script still moves (a requestAnimationFrame tween the
-        // settle step cannot see) differs between the two and is no finding.
-        if (now !== before || out || i === steps.length - 1) {
+        const first = await measure(FIRST, band);
+        seen.first = first;
+        // An ellipsis is information, not a cut: it never makes a step
+        // measure twice.
+        const now = JSON.stringify(first.clipped.filter((c) => c.severity !== "info"));
+        // Twice, a moment apart, where this step found a new cut, and at
+        // the end: what a script still moves (a requestAnimationFrame
+        // tween the settle step cannot see) differs between the two and is
+        // no finding.
+        if (now !== seen.before || last) {
           await world.evaluate(pauseInPage, REMEASURE_MS);
-          second = await measure(SECOND, band);
+          seen.second = await measure(SECOND, band);
         }
-        before = now;
-        if (out) {
-          truncated = true;
-          break;
-        }
+        seen.before = now;
+      };
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i] as (typeof steps)[number];
+        await stepAt(step.at, step.top, step.bottom, !capped && i === steps.length - 1);
       }
-      if (!first || !second) return { ok: false, message: "the page gave no step to measure" };
-      const stable = steadyMeasurement(first, second);
+      if (capped) {
+        // Past the last step: the rest of the page in one pass at its end,
+        // as one measurement of the whole page reads it, so a cut there is
+        // never missed (a reveal that hides again off screen may be read
+        // hidden there, which only a page this long risks).
+        const lastStep = steps[steps.length - 1] as (typeof steps)[number];
+        await stepAt(settling.maxScroll, lastStep.bottom, NO_EDGE, true);
+      }
+      if (!seen.first || !seen.second) {
+        return { ok: false, message: "the page gave no step to measure" };
+      }
+      const stable = steadyMeasurement(seen.first, seen.second);
       return {
         ok: true,
         width: {
           width: w.width,
-          measurement: {
-            ...stable.measurement,
-            truncated: stable.measurement.truncated || truncated,
-          },
+          measurement: stable.measurement,
           settled: settled && stable.same,
         },
       };
