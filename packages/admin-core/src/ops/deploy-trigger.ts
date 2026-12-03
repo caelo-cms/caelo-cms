@@ -651,6 +651,12 @@ export const finishTriggerOp = defineOperation({
       publishSummary: z.record(z.string(), z.unknown()),
       /** #1330 — a Stage's build origin (it held the staging-publication lease); null otherwise. */
       buildOrigin: z.string().nullable(),
+      /**
+       * #1877 — whether the Stage took the lease of the staging slot it
+       * filled (staging-slot-pin.ts: on gcp, where Publish live copies out
+       * of the slots). Recorded only while it still holds it.
+       */
+      slotPinned: z.boolean().default(false),
       /** #1330 — where a Stage's complete build lies in staging storage; null otherwise. */
       stagingLocation: z.string().nullable(),
       override: z.object({ auditRunId: z.string(), reason: z.string() }).nullable(),
@@ -737,10 +743,15 @@ export const finishTriggerOp = defineOperation({
           `staging build ${input.runId} lost its place in the staging publish order (its lease lapsed), so another Stage may have changed what staging serves. Staging keeps serving that; Stage again.`,
         );
       }
-      // #1877 — on gcp the slot it filled is pinned too (null: none held).
-      if ((await releaseStagingSlotPin(tx, input.runId)) === false) {
+      // #1877 — a Stage that pinned its slot (gcp) must still hold it, as
+      // it must the publication lease above; one on a publisher that pins
+      // no slot holds none (null).
+      const pinned = await releaseStagingSlotPin(tx, input.runId);
+      if (input.slotPinned ? pinned !== true : pinned !== null) {
         refuse(
-          `staging build ${input.runId} lost its staging slot (its lease lapsed), so a Publish live may have copied from the slot while it was filled. Staging keeps serving what it served; Stage again.`,
+          input.slotPinned
+            ? `staging build ${input.runId} lost its staging slot (its lease lapsed), so a Publish live may have copied from the slot while it was filled. Staging keeps serving what it served; Stage again.`
+            : `staging build ${input.runId} held a staging slot lease it never took. A Caelo bug; report it with bug_report, then Stage again.`,
         );
       }
       const servedLocation =
@@ -1010,6 +1021,8 @@ async function runTrigger(
     // the same slot at once would mix their files. The served location is
     // read with the lease held; nobody changes it until this run releases it.
     let servedStagingLocation: string | null = null;
+    /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
+    let slotPinned = false;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1080,6 +1093,7 @@ async function runTrigger(
       timer.lap("slot-wait");
       if (!pin.ok) return await fail(pin.message);
       heartbeat.expectSlotPin(true);
+      slotPinned = true;
     }
     try {
       // #1271 — an uploading publisher takes the build file by file while it
@@ -1297,6 +1311,7 @@ async function runTrigger(
       fileCount: built.fileCount,
       publishSummary,
       buildOrigin: plan.buildOrigin,
+      slotPinned,
       stagingLocation:
         typeof publishSummary.stagingLocation === "string" ? publishSummary.stagingLocation : null,
       override: plan.override,

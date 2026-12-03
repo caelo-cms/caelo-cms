@@ -1321,6 +1321,14 @@ export const firebaseHostingPublisher: StaticPublisher = {
     robotsRules,
     beforeRelease,
   }) {
+    // #1877 review — the release goes to the live channel, whatever the
+    // destination: only production may be one (deploy.start_promote
+    // refuses the rest first, cloudPromoteRefusal).
+    if (toTarget.env !== "production") {
+      throw new Error(
+        `firebase publisher promote: ${toTarget.name} is a ${toTarget.env} target, and a release goes to the live site. Publish live from staging to production instead.`,
+      );
+    }
     const site = siteName();
     const token = await googleAccessToken();
     // The Hosting version the Stage finalized — a copy of it goes live.

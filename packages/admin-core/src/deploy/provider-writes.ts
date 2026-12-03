@@ -30,6 +30,24 @@ const IDLE_MS = 60_000;
 let backoffBaseMs = 500;
 let writesPerSecondOverride: number | null = null;
 
+/** The time the pacing and the backoff read and wait on. */
+export interface WriteClock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+const REAL_CLOCK: WriteClock = {
+  now: () => performance.now(),
+  sleep: (ms) => Bun.sleep(ms),
+};
+let clock: WriteClock = REAL_CLOCK;
+
+/** Test seam — a clock of the test's own (the pace and the backoff without waiting); null restores the real one. */
+export function setWriteClockForTests(testClock: WriteClock | null): void {
+  clock = testClock ?? REAL_CLOCK;
+  rates.clear();
+}
+
 /** Test seam — the first backoff (doubling per attempt); null restores 500 ms. */
 export function setWriteBackoffForTests(ms: number | null): void {
   backoffBaseMs = ms ?? 500;
@@ -73,7 +91,7 @@ export async function retryingWrite<T>(write: () => Promise<T>): Promise<T> {
     } catch (e) {
       if (attempt >= WRITE_ATTEMPTS || !isRetryableWriteError(e)) throw e;
       // Full jitter: a random wait up to the doubled base.
-      await Bun.sleep(Math.random() * backoffBaseMs * 2 ** (attempt - 1));
+      await clock.sleep(Math.random() * backoffBaseMs * 2 ** (attempt - 1));
     }
   }
 }
@@ -86,7 +104,7 @@ class BucketWriteRate {
 
   /** Wait for this bucket's next write slot. */
   async take(): Promise<void> {
-    const now = performance.now();
+    const now = clock.now();
     if (now - this.#lastAt > IDLE_MS) this.#busySince = now;
     this.#lastAt = now;
     const perSecond =
@@ -94,7 +112,7 @@ class BucketWriteRate {
       START_WRITES_PER_SECOND * 2 ** Math.floor((now - this.#busySince) / RAMP_MS);
     const at = Math.max(now, this.#nextAt);
     this.#nextAt = at + 1_000 / perSecond;
-    if (at > now) await Bun.sleep(at - now);
+    if (at > now) await clock.sleep(at - now);
   }
 }
 

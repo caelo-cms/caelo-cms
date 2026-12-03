@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { effectiveOutDir } from "../../ops/deploy-common.js";
-import { cloudBuildRefusal, mirrorsIntoCurrent } from "../build-cleanup.js";
+import { cloudBuildRefusal, cloudPromoteRefusal, mirrorsIntoCurrent } from "../build-cleanup.js";
 import { slotOfStagedLocation, stagingSlotLease } from "../staging-slot-pin.js";
 import { firebaseHostingPublisher } from "../static-publisher-firebase.js";
 import { gcsStaticPublisher } from "../static-publisher-gcs.js";
@@ -76,7 +76,7 @@ describe("cloudBuildRefusal", () => {
     expect(cloudBuildRefusal("gcp-firebase", { name: "staging", env: "staging" })).toBeNull();
     expect(cloudBuildRefusal("gcp-firebase", { name: "dev", env: "dev" })).toBeNull();
     expect(cloudBuildRefusal("gcp-firebase", { name: "production", env: "production" })).toMatch(
-      /Stage, then Publish live.*#1923/,
+      /Stage, then Publish live/,
     );
   });
 
@@ -84,6 +84,35 @@ describe("cloudBuildRefusal", () => {
     for (const provider of ["self-hosted", undefined]) {
       for (const env of ["dev", "staging", "production"]) {
         expect(cloudBuildRefusal(provider, { name: env, env })).toBeNull();
+      }
+    }
+  });
+});
+
+describe("cloudPromoteRefusal", () => {
+  it("a cloud install promotes into production only: every promote there writes the live site", () => {
+    for (const provider of ["gcp", "gcp-firebase"]) {
+      expect(cloudPromoteRefusal(provider, { name: "production", env: "production" })).toBeNull();
+      for (const env of ["dev", "staging"]) {
+        expect(cloudPromoteRefusal(provider, { name: env, env })).toMatch(
+          /would replace the live site.*Publish live from staging to production/,
+        );
+      }
+    }
+  });
+
+  it("self-hosted promotes into any target's own directory", () => {
+    for (const env of ["dev", "staging", "production"]) {
+      expect(cloudPromoteRefusal("self-hosted", { name: env, env })).toBeNull();
+      expect(cloudPromoteRefusal(undefined, { name: env, env })).toBeNull();
+    }
+  });
+
+  it("no refusal names an issue number: operators and the AI read them", () => {
+    for (const provider of ["gcp", "gcp-firebase"]) {
+      for (const env of ["dev", "production"]) {
+        expect(cloudBuildRefusal(provider, { name: env, env }) ?? "").not.toMatch(/#\d/);
+        expect(cloudPromoteRefusal(provider, { name: env, env }) ?? "").not.toMatch(/#\d/);
       }
     }
   });

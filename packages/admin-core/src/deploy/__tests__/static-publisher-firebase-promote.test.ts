@@ -194,6 +194,30 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
     ]);
   });
 
+  it("#1877 review: refuses a destination other than production; nothing is released", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-to-dev",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    const versionsBefore = fake.versions.size;
+    await expect(
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation: fake.lastFinalized,
+        sourceRunId: "run-to-dev",
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: { ...PRODUCTION, name: "dev", env: "dev", robotsDefault: "noindex" },
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      }),
+    ).rejects.toThrow(/dev target.*Publish live from staging to production/);
+    expect(fake.live).toEqual([]);
+    expect(fake.versions.size).toBe(versionsBefore);
+  });
+
   it("Publish live drops the noindex header, keeps content, and serves production robots + sitemap", async () => {
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     await firebaseHostingPublisher.publishStaging({
@@ -967,8 +991,10 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
   it("#1877 keeps up to 200 uploads and several populate calls in flight while files arrive", async () => {
     const { firebaseHostingPublisher, PARALLEL_UPLOADS, PARALLEL_POPULATES, POPULATE_BATCH } =
       await import("../static-publisher-firebase.js");
-    // Each request takes a while, as it does over the network.
-    fake.latencyMs = 20;
+    // Hosting answers nothing until the test lets it: what the publisher
+    // keeps in flight is counted, not timed.
+    const releasePopulates = fake.hold("populate");
+    const releaseUploads = fake.hold("upload");
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-lanes",
       target: STAGING,
@@ -981,13 +1007,24 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     ] as const) {
       await upload.put({ relPath, body: Buffer.from(body) });
     }
-    // Every `put` returns once the file is in a batch: 6,000 pages arrive
-    // faster than Hosting takes them, so batches pile up in flight.
-    const putsStarted = Date.now();
+    // Every `put` returns once the file is in a batch: all 6,000 pages are
+    // taken (well within the held-bytes window) while Hosting has answered
+    // no populateFiles call and taken no upload.
     for (let i = 0; i < 6_000; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
     }
-    const putsTook = Date.now() - putsStarted;
+    expect(fake.uploadCount).toBe(0);
+    // Six full batches of 1,000 wait for their answer, never more than 10 at once.
+    while (fake.populatesInFlight < 6) await Bun.sleep(1);
+    expect(fake.populatesInFlight).toBe(6);
+    expect(fake.populateSizes.every((n) => n === POPULATE_BATCH)).toBe(true);
+    // Their answers start the uploads: exactly 200 in flight, the rest wait for a lane.
+    releasePopulates();
+    while (fake.uploadsInFlight < PARALLEL_UPLOADS) await Bun.sleep(1);
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(fake.uploadsInFlight).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    releaseUploads();
     await firebaseHostingPublisher.publishStaging({
       buildDir,
       runId: "run-lanes",
@@ -995,14 +1032,11 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
       upload,
       servedStagingLocation: null,
     });
+    // One upload per page Hosting lacked, never more than 200 at once.
+    expect(fake.uploadCount).toBe(6_003);
     expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
-    expect(fake.peakPopulates).toBeGreaterThan(1);
     expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
     expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
-    // One upload per page Hosting lacked, and the puts did not wait for them:
-    // 6,000 uploads at 20 ms, 200 at a time, take 600 ms at least.
-    expect(fake.uploadCount).toBe(6_003);
-    expect(putsTook).toBeLessThan(600);
   });
 
   it("hands the staging slot the bytes it was given, not a copy of them", async () => {

@@ -82,12 +82,31 @@ export function cloudBuildRefusal(
 ): string | null {
   if (target.env === "staging") return null;
   if (target.env === "production" && (provider === "gcp" || provider === "gcp-firebase")) {
-    return `On this ${provider} install a build goes live only by Publish live: Stage, then Publish live the staged build (a direct build of "${target.name}" would not be released, #1923).`;
+    return `On this install a build goes live only by Publish live: Stage, then Publish live the staged build. A direct build of "${target.name}" would not be released.`;
   }
   if (provider === "gcp") {
-    return `On this gcp install nothing serves the ${target.env} target "${target.name}", and its build would overwrite a staging slot, so it is not built. Stage instead; the staging site serves the build.`;
+    return `On this install nothing serves the ${target.env} target "${target.name}", and its build would overwrite the staging site, so it is not built. Stage instead; the staging site serves the build.`;
   }
   return null;
+}
+
+/**
+ * #1877 review — why a Publish live into `to` cannot run on `provider`, or
+ * null when it can. On gcp and gcp-firebase a Publish live writes the live
+ * site whatever its destination: the GCS publisher copies into the live
+ * bucket, the Firebase one releases on the live channel. Promoting staging
+ * into the dev target put the live site under the dev target's robots.txt
+ * (`Disallow: /`) and skipped the production-only gates. There, only
+ * production is a destination. Self-hosted promotes into each target's own
+ * directory.
+ */
+export function cloudPromoteRefusal(
+  provider: string | undefined,
+  to: { readonly name: string; readonly env: string },
+): string | null {
+  if (provider !== "gcp" && provider !== "gcp-firebase") return null;
+  if (to.env === "production") return null;
+  return `On this install Publish live goes to production only: promoting into the ${to.env} target "${to.name}" would replace the live site. Publish live from staging to production instead.`;
 }
 
 /**

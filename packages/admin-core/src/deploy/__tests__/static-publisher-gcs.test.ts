@@ -43,7 +43,12 @@ import {
   storedMediaReference,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
-import { type MockBucket, makeBucket, makeFile } from "../../__tests__/fixtures/fake-gcs-bucket.js";
+import {
+  type MockBucket,
+  makeBucket,
+  makeFile,
+  writesInFlight,
+} from "../../__tests__/fixtures/fake-gcs-bucket.js";
 import { crc32cBase64 } from "../crc32c.js";
 import type { GcpUrlMap } from "../gcp-url-map-redirects.js";
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
@@ -325,7 +330,13 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
   });
 
   it("#1877 keeps up to 200 writes in flight, and a put waits only for room", async () => {
-    stagingBucket.latencyMs = 20;
+    // Cloud Storage answers no write until the test lets it: the window is
+    // counted, not timed.
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    stagingBucket.beforeWrite = () => held;
     const pub = await publisher();
     const upload = await pub.openBuildUpload!({
       runId: run("run-many"),
@@ -338,11 +349,27 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
       relPath: SECURITY_HEADERS_BUILD_FILE,
       body: Buffer.from(SITE_HEADERS_FILE),
     });
-    const started = Date.now();
-    for (let i = 0; i < 2_000; i += 1) {
+    // Every put within the window returns while all the writes still wait.
+    for (let i = 0; i < SLOT_PARALLEL_WRITES - 2; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
     }
-    const putsTook = Date.now() - started;
+    while (stagingBucket.peakWrites < SLOT_PARALLEL_WRITES) await Bun.sleep(1);
+    // The next one waits for room, and no write beyond the window starts.
+    let returned = false;
+    const beyond = upload
+      .put({ relPath: "beyond/index.html", body: Buffer.from("<p>beyond</p>") })
+      .then(() => {
+        returned = true;
+      });
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(returned).toBe(false);
+    expect(stagingBucket.peakWrites).toBe(SLOT_PARALLEL_WRITES);
+    stagingBucket.beforeWrite = null;
+    release();
+    await beyond;
+    for (let i = SLOT_PARALLEL_WRITES; i < 2_000; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
+    }
     await pub.publishStaging({
       buildDir,
       runId: run("run-many"),
@@ -351,9 +378,10 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
       servedStagingLocation: null,
     });
     expect(stagingBucket.peakWrites).toBe(SLOT_PARALLEL_WRITES);
-    // 2,000 writes of 20 ms, 200 at a time: 200 ms at least, one at a time 40 s.
-    expect(putsTook).toBeLessThan(5_000);
-    expect(stagingBucket.requests.upload).toBe(2_002 + 2);
+    // Every file once, plus the slot manifest and the redirect plan.
+    expect(stagingBucket.requests.upload).toBe(
+      2 + (SLOT_PARALLEL_WRITES - 2) + 1 + (2_000 - SLOT_PARALLEL_WRITES) + 2,
+    );
   });
 });
 
@@ -942,6 +970,18 @@ describe("gcsStaticPublisher — referenced media (#1271)", () => {
     ).toBe(IMMUTABLE_CACHE_CONTROL);
   });
 
+  it("#1877 review: streams a referenced file from the store when a Publish live pruned it from live meanwhile", async () => {
+    await withLogo();
+    await writePromotableManifest();
+    // The live manifest still names it, but the object is gone: a Publish
+    // live that ran after the Stage read the manifest pruned it.
+    seedLiveManifest({ [PATH]: { type: "image/png", body: Buffer.from(LOGO).toString("latin1") } });
+    staticBucket.files.delete(PATH);
+    const gcs = await publisher();
+    await stage(gcs, "run-pruned");
+    expect(new Uint8Array(stagingBucket.files.get(`_slots/a/${PATH}`)?.body ?? [])).toEqual(LOGO);
+  });
+
   it("copies a referenced file live already has into the slot, and Publish live leaves it", async () => {
     await withLogo();
     await writePromotableManifest();
@@ -1241,5 +1281,107 @@ describe("gcsStaticPublisher.openBuildUpload — only a Stage writes a staging s
       ).rejects.toThrow(/On gcp only a Stage builds: Stage, then Publish live/);
     }
     expect(stagingBucket.requests.upload + stagingBucket.requests.delete).toBe(0);
+  });
+});
+
+describe("gcsStaticPublisher — a failed Publish live leaves no write behind (#1877 review)", () => {
+  /**
+   * Hold every write of the live bucket after the `pass` first ones, and fail
+   * the one after those with a refusal that is not retried (403).
+   */
+  function failOneHoldTheRest(pass: number): () => void {
+    let calls = 0;
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    staticBucket.beforeWrite = async () => {
+      calls += 1;
+      if (calls <= pass) return;
+      if (calls === pass + 1) {
+        throw Object.assign(new Error("HTTP 403 (test)"), { code: 403 });
+      }
+      await held;
+    };
+    return () => {
+      staticBucket.beforeWrite = null;
+      release();
+    };
+  }
+
+  /** Settles `p` into a flag the test can read without awaiting it. */
+  function watch(p: Promise<unknown>): { settled: () => boolean; done: Promise<unknown> } {
+    let settled = false;
+    const done = p.then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    void done.finally(() => {
+      settled = true;
+    });
+    return { settled: () => settled, done };
+  }
+
+  it("a copy that fails: Publish live rejects only once the other copies ended", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    const staged = await stage(pub, "run-failing");
+    // The manifest's invalidation passes; the first copy fails; the rest wait.
+    const release = failOneHoldTheRest(1);
+    const call = watch(promote(pub, "run-failing", staged));
+    while (writesInFlight(staticBucket) === 0) await Bun.sleep(1);
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(call.settled()).toBe(false);
+    release();
+    expect(String(await call.done)).toContain("HTTP 403");
+    expect(writesInFlight(staticBucket)).toBe(0);
+  });
+
+  it("a plugin-data write that fails: the release rejects only once the other writes ended", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    await promote(pub, "run-live", await stage(pub, "run-live"));
+    const release = failOneHoldTheRest(1);
+    const call = watch(
+      pub.publishPluginData({
+        target: PROD_TARGET,
+        live: {
+          runId: "p1",
+          buildId: run("run-live"),
+          location: "gs://test-static/",
+          localBuildDir: "",
+        },
+        runId: "pd-failing",
+        files: new Map([
+          ["en/about/index.html", Buffer.from("<html>about + 1</html>")],
+          ["_app/immutable/chunks/abc.js", Buffer.from("console.log(2)")],
+        ]),
+      }),
+    );
+    while (writesInFlight(staticBucket) === 0) await Bun.sleep(1);
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(call.settled()).toBe(false);
+    release();
+    expect(String(await call.done)).toContain("HTTP 403");
+    expect(writesInFlight(staticBucket)).toBe(0);
+  });
+
+  it("refuses a destination other than production before it writes anything", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    const staged = await stage(pub, "run-to-dev");
+    const writes = staticBucket.requests.upload + staticBucket.requests.copy;
+    await expect(
+      pub.promoteToProduction({
+        sourceRunId: run("run-to-dev"),
+        sourceBuildDir: buildDir,
+        sourceLocation: staged.location,
+        fromTarget: TARGET,
+        toTarget: { ...PROD_TARGET, name: "dev", env: "dev", robotsDefault: "noindex" },
+        siteBaseUrl: "https://example.com",
+        robotsRules: [],
+      }),
+    ).rejects.toThrow(/dev target.*Publish live from staging to production/);
+    expect(staticBucket.requests.upload + staticBucket.requests.copy).toBe(writes);
   });
 });

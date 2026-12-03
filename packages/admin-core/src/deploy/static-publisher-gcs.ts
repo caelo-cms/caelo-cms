@@ -230,6 +230,14 @@ export function createGcsStaticPublisher(
       robotsRules,
       beforeRelease,
     }) {
+      // #1877 review — the copy goes into the live bucket, whatever the
+      // destination: only production may be one (deploy.start_promote
+      // refuses the rest first, cloudPromoteRefusal).
+      if (toTarget.env !== "production") {
+        throw new Error(
+          `static-publisher-gcs: ${toTarget.name} is a ${toTarget.env} target, and a Publish live writes the live bucket. Publish live from staging to production instead.`,
+        );
+      }
       const h = await bucketHandles();
       // #1877 — the staged build is the slot it filled (see the class
       // comment of GcsBuildUpload): its manifest names every file with its
@@ -686,11 +694,18 @@ class GcsBuildUpload implements BuildUpload {
         { type, hash: `${ASSET_HASH_PREFIX}${asset.path}` },
         async (destination) => {
           if (this.#live && asset.path in this.#live.files) {
-            await h.staticBucket.file(asset.path).copy(destination, {
-              contentType: type,
-              metadata: { cacheControl: "no-store" },
-            });
-            return;
+            try {
+              await h.staticBucket.file(asset.path).copy(destination, {
+                contentType: type,
+                metadata: { cacheControl: "no-store" },
+              });
+              return;
+            } catch (e) {
+              // #1877 review — a Publish live that ran meanwhile pruned it
+              // from live (the build it shipped no longer uses it): the
+              // file is the same in the store, so it is streamed from there.
+              if ((e as { code?: unknown }).code !== 404) throw e;
+            }
           }
           const absolutePath = assetSourcePath(references, asset);
           try {

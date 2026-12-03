@@ -82,6 +82,11 @@ export interface MockBucket {
   beforeWrite: (() => Promise<void>) | null;
 }
 
+/** #1877 — the writes of `bucket` running right now. */
+export function writesInFlight(bucket: MockBucket): number {
+  return inFlightOf.get(bucket)?.n ?? 0;
+}
+
 /** The error the storage library throws for an HTTP status. */
 function apiError(code: number, message: string): Error {
   return Object.assign(new Error(message), { code });
@@ -163,7 +168,8 @@ export function makeFile(bucket: MockBucket, key: string): MockFile {
       opts?: { contentType?: string; metadata?: { cacheControl?: string } },
     ): Promise<[MockFile, { resource: { crc32c: string } }]> => {
       const src = bucket.files.get(key);
-      if (!src?.body) throw new Error(`no source body for copy from ${key}`);
+      // As Cloud Storage answers a copy of an object that is gone.
+      if (!src?.body) throw apiError(404, `No such object: ${bucket.name}/${key}`);
       // The destination's bucket, as `bucket.file()` recorded it: a copy
       // onto an object that exists replaces it, as Cloud Storage does.
       const destBucket = destBucketRegistry.get(dest);

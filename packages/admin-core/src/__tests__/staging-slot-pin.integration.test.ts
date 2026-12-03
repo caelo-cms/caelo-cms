@@ -342,4 +342,63 @@ describe("gcp — only a Stage builds (#1877, #1923)", () => {
       expect(stagingBucket.requests.upload + staticBucket.requests.upload).toBe(uploads);
     });
   }
+
+  it("a Publish live into the dev target is refused before anything is written live (#1877 review)", async () => {
+    const liveWrites = () =>
+      staticBucket.requests.upload + staticBucket.requests.copy + staticBucket.requests.delete;
+    const before = liveWrites();
+    const r = await execute(registry, adapter, HUMAN, "deploy.promote", {
+      fromTarget: "staging",
+      toTarget: "dev",
+      repoRoot: root,
+    });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toMatchObject({ kind: "HandlerError", refusal: true });
+    expect((r.error as { message: string }).message).toMatch(
+      /production only.*Publish live from staging to production/,
+    );
+    expect(liveWrites()).toBe(before);
+  });
+});
+
+describe("gcp — a Stage that lost its slot lease is not recorded (#1877 review)", () => {
+  it("staging keeps serving what it served, and the lease is free afterwards", async () => {
+    const servedBefore = await served();
+    const fills = servedBefore === "_slots/a" ? "b" : "a";
+    // Hold the Stage's slot writes, then let its slot lease lapse under it.
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    let writing!: () => void;
+    const reached = new Promise<void>((r) => {
+      writing = r;
+    });
+    stagingBucket.beforeWrite = async () => {
+      writing();
+      await held;
+    };
+    const pending = execute(registry, adapter, HUMAN, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: root,
+    });
+    try {
+      await reached;
+      expect((await leaseHolders())[`staging-slot-${fills}`]).toBeDefined();
+      await withSql(
+        (tx) => tx`UPDATE deploy_leases SET expires_at = clock_timestamp() - interval '1 second'
+                   WHERE name = ${`staging-slot-${fills}`}`,
+      );
+    } finally {
+      stagingBucket.beforeWrite = null;
+      release();
+    }
+    const r = await pending;
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect((r.error as { message: string }).message).toMatch(/lease|lapsed|lost/);
+    expect(await served()).toBe(servedBefore);
+    expect(await leaseHolders()).toEqual({});
+  }, 180_000);
 });

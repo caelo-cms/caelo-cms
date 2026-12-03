@@ -63,6 +63,37 @@ export class FakeFirebase {
   readonly faults: number[] = [];
   #uploadsInFlight = 0;
   #populatesInFlight = 0;
+  /** #1877 — while set, uploads (or `populateFiles` calls) wait here before they answer. */
+  #held: { upload: Promise<void> | null; populate: Promise<void> | null } = {
+    upload: null,
+    populate: null,
+  };
+
+  /** #1877 — uploads in flight right now. */
+  get uploadsInFlight(): number {
+    return this.#uploadsInFlight;
+  }
+
+  /** #1877 — `populateFiles` calls in flight right now. */
+  get populatesInFlight(): number {
+    return this.#populatesInFlight;
+  }
+
+  /**
+   * #1877 — keep every upload (or `populateFiles` call) pending until the
+   * returned function is called: what the publisher keeps in flight is then
+   * counted without a clock.
+   */
+  hold(kind: "upload" | "populate"): () => void {
+    let release!: () => void;
+    this.#held[kind] = new Promise<void>((r) => {
+      release = r;
+    });
+    return () => {
+      this.#held[kind] = null;
+      release();
+    };
+  }
   /** When each channel expires, as the live API keeps it (#969). */
   lifetimes = new FakeChannelLifetimes();
   /** Live-channel paths that answer 503, as a transient Hosting failure would (#1155). */
@@ -134,6 +165,7 @@ export class FakeFirebase {
       try {
         // A media upload is streamed (#1271): read it as Hosting does.
         const body = Buffer.from(await new Response(init?.body ?? null).arrayBuffer());
+        if (this.#held.upload) await this.#held.upload;
         if (this.latencyMs > 0) await Bun.sleep(this.latencyMs);
         this.blobs.set(sha, body);
       } finally {
@@ -163,6 +195,7 @@ export class FakeFirebase {
       this.#populatesInFlight += 1;
       this.peakPopulates = Math.max(this.peakPopulates, this.#populatesInFlight);
       try {
+        if (this.#held.populate) await this.#held.populate;
         if (this.latencyMs > 0) await Bun.sleep(this.latencyMs);
       } finally {
         this.#populatesInFlight -= 1;

@@ -85,6 +85,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { collectionGateProblem, copyRunCollectionsToLive } from "../collections/promote.js";
+import { cloudPromoteRefusal } from "../deploy/build-cleanup.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -274,6 +275,9 @@ export const startPromoteOp = defineOperation({
     const from = rows.find((r) => r.name === input.fromTarget);
     const to = rows.find((r) => r.name === input.toTarget);
     if (!from || !to) return refused("fromTarget or toTarget not found");
+    // #1877 review — on a cloud install every promote writes the live site.
+    const cloudRefusal = cloudPromoteRefusal(process.env.CAELO_PROVIDER, to);
+    if (cloudRefusal !== null) return refused(cloudRefusal);
     const fromRunRows = (await tx.execute(sql`
       SELECT id::text AS id, build_id, site_url, plugin_problems,
              security_headers IS NOT NULL AS has_security_headers, robots_rules,
