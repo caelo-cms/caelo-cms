@@ -367,6 +367,8 @@ export async function runQualityAuditJob(
   reporter: JobReporter,
   deps: AuditJobDeps = {},
 ): Promise<void> {
+  // The run's clock starts with the execution: every phase fits its hours.
+  const startedAt = Date.now();
   const start = await reporter.call<AuditStart>("start");
   if (start.kind === "stop") {
     console.log(`[quality-audit-job] ${reporter.subjectId}: nothing to audit (${start.reason})`);
@@ -404,6 +406,7 @@ export async function runQualityAuditJob(
           auditChecks(watched.reporter, sources, lane, start.run, start.pluginContributors));
     report = await auditClaimedRun(start.run, {
       checks,
+      startedAt,
       // #1886 — names for the measured text findings; the structure check
       // read the same modules already, so this is answered from its memo.
       moduleNames: async () =>

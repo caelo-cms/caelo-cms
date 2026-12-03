@@ -33,6 +33,7 @@ import {
   ScreenshotRefused,
   type ScreenshotViewportSource,
 } from "../screenshot-orchestrator.js";
+import { clippedTextModuleNames, clippedTextReport } from "./_clipped-text-report.js";
 import { describeError, toolError } from "./_describe-error.js";
 import { takePreviewScreenshotBudget } from "./_preview-screenshot-budget.js";
 import type { ToolContext, ToolDefinitionWithHandler, ToolResult } from "./dispatch.js";
@@ -178,6 +179,11 @@ async function captureServerSide(
     r.viewportHeight,
     input.width !== undefined ? "requested" : "preset",
   );
+  const clipped = clippedTextReport(
+    r.clippedText,
+    r.viewportWidth,
+    await clippedTextModuleNames(toolCtx, ctx, r.clippedText),
+  );
   return {
     ok: true,
     content:
@@ -189,7 +195,7 @@ async function captureServerSide(
             : ", visible viewport only"
       }) by the server-side renderer — a real Chromium render of this chat's branch preview, no html2canvas approximation.${dims}${viewportNote}` +
       `${handoff ? HANDOFF_SUCCESS_NOTE[handoff] : ""} ` +
-      "The image is available to you in THIS turn — analyse it on your next step; do not end the turn to wait for it.",
+      `The image is available to you in THIS turn — analyse it on your next step; do not end the turn to wait for it.${clipped}`,
     image: r.image,
   };
 }
@@ -320,9 +326,19 @@ export const screenshotPageTool: ToolDefinitionWithHandler<ScreenshotPageInput> 
               m.viewportSource,
             )
           : "";
+      // The operator's browser measured on its capture frame (script-less,
+      // as its pixels); a tab from before the measurement sends none.
+      const measured = image.clippedText;
+      const clipped = measured
+        ? clippedTextReport(
+            measured,
+            m?.viewportWidth ?? (measured.ok ? measured.measurement.viewportWidth : null),
+            await clippedTextModuleNames(toolCtx, ctx, measured),
+          )
+        : "";
       return {
         ok: true,
-        content: `Screenshot captured (${input.viewport ?? "desktop"} viewport${input.selector ? `, element ${input.selector}` : ""}).${geometry}${viewportNote} The image is available to you in THIS turn — analyse it on your next step; do not end the turn to wait for it.`,
+        content: `Screenshot captured (${input.viewport ?? "desktop"} viewport${input.selector ? `, element ${input.selector}` : ""}).${geometry}${viewportNote} The image is available to you in THIS turn — analyse it on your next step; do not end the turn to wait for it.${clipped}`,
         image,
       };
     } catch (e) {

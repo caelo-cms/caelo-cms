@@ -69,14 +69,17 @@ export const ADMIN_REQUEST_LIMIT_SECONDS = 60 * 60;
 
 /** Both sides read the same timings: the admin leases, the job renews. */
 export const JOB_TIMING: Readonly<Record<ReportingJobKind, JobTiming>> = {
-  // A Stage's audit: the findings checks over every page plus up to two
-  // batches of Lighthouse runs of 5 minutes each.
+  // A Stage's audit: the findings checks over every page, then up to two
+  // batches of Lighthouse runs with the browser's pass over each audited
+  // page. Two hours: Lighthouse's ceiling for five pages on one task is
+  // about 63 minutes (quality/audit-time.ts), and the findings checks get
+  // what the reserved phases leave (#1906 review).
   quality_audit: {
     firstLeaseSeconds: 15 * 60,
     leaseSeconds: 5 * 60,
     renewEverySeconds: 60,
     maxAttempts: 3,
-    maxRunSeconds: 60 * 60,
+    maxRunSeconds: 2 * 60 * 60,
     reportTimeoutSeconds: 10 * 60,
   },
   // A site import's crawl: minutes to hours (a page render in the capture

@@ -33,6 +33,7 @@ import {
 import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { cloudBuildRefusal } from "../deploy/build-cleanup.js";
 import { rowToTarget, type TargetDbRow, targetRow } from "./deploy-common.js";
 import { settleOrphanedRuns } from "./deploy-run-lifecycle.js";
 
@@ -110,14 +111,26 @@ export const listDeployTargetsOp = defineOperation({
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",
   input: z.object({}),
-  output: z.object({ targets: z.array(targetRow) }),
+  output: z.object({
+    targets: z.array(
+      targetRow.extend({
+        /** #1877 — why this install does not build the target (cloudBuildRefusal); null when it does. */
+        buildRefusal: z.string().nullable(),
+      }),
+    ),
+  }),
   handler: async (_ctx, _input, tx) => {
     const rows = (await tx.execute(sql`
       SELECT id::text AS id, name, env, out_dir, base_url, robots_default, is_default, page_url_style
       FROM deploy_targets
       ORDER BY env ASC, name ASC
     `)) as unknown as TargetDbRow[];
-    return ok({ targets: rows.map(rowToTarget) });
+    return ok({
+      targets: rows.map((row) => {
+        const target = rowToTarget(row);
+        return { ...target, buildRefusal: cloudBuildRefusal(process.env.CAELO_PROVIDER, target) };
+      }),
+    });
   },
 });
 
