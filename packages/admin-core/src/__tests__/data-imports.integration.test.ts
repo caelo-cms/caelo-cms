@@ -4,13 +4,17 @@
  * Data imports (docs/data-imports.md) against real Postgres: the pipeline
  * (file, checks, pages, parents, idempotency, dry run, undo), the release
  * rule (draft -> build -> staging -> live, rollback by pointer), and the
- * kinds `comments` (the real plugin's apply and remove operations) and
- * `redirects` (core).
+ * kinds `comments` and `redirects` (core).
+ *
+ * Epic #1893 — the shipped comments plugin writes its imports into its own
+ * format-2 table now (covered by comments-format2.integration.test.ts).
+ * The `comments` kind here is a format-1 fixture with the 1.x plugin's
+ * declaration and operations, so core's `comment_archive` import path
+ * keeps its coverage until the final step of the epic removes it.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import commentsPlugin from "@caelo-cms/plugin-comments";
-import type { PluginContextTier1, PluginImportKind } from "@caelo-cms/plugin-sdk";
+import { type PluginContextTier1, type PluginImportKind, z } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext, MediaStorageAdapter } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -93,13 +97,83 @@ function pluginCtx(): PluginContextTier1 {
   } as unknown as PluginContextTier1;
 }
 
-/** The comments kind as the host builds it, running the plugin's own operations. */
+/** The 1.x comments plugin's import kind (format 1: core's `comment_archive` keeps the rows). */
+const COMMENTS_KIND: PluginImportKind = {
+  kind: "comments",
+  label: "Comments",
+  description:
+    "Approved comments of another site or comment system, each on the page it belongs to, with its author and original date; replies keep their parent.",
+  sources: "WordPress: wp_comments. Disqus: its XML export.",
+  release: "stage",
+  parents: true,
+  fields: {
+    page: { type: "pageRef" },
+    authorName: { type: "string", maxLength: 256 },
+    content: { type: "text", maxLength: 50_000, description: "Plain text; no HTML." },
+    submittedAt: { type: "datetime" },
+  },
+  apply: "apply_comment_import",
+  remove: "remove_comment_import",
+} as PluginImportKind;
+
+/** Markup in imported text: shown as text, it would read as tags on the page. */
+const MARKUP = /<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/i;
+
+const applyImportInput = z.object({
+  importId: z.string().uuid(),
+  rows: z
+    .array(
+      z.object({
+        rowId: z.string().uuid(),
+        parentRowId: z.string().uuid().nullable(),
+        pageId: z.string().uuid().nullable(),
+        values: z.object({ authorName: z.string(), content: z.string(), submittedAt: z.string() }),
+      }),
+    )
+    .max(500),
+});
+
+/** The 1.x comments plugin's apply and remove operations, over core's archive. */
+const COMMENTS_OPERATIONS: Record<string, (ctx: PluginContextTier1, args: unknown) => unknown> = {
+  apply_comment_import: async (ctx, args) => {
+    const input = applyImportInput.parse(args);
+    const refused: { rowId: string; detail: string }[] = [];
+    const comments = [];
+    for (const row of input.rows) {
+      if (!row.pageId) {
+        refused.push({ rowId: row.rowId, detail: "a comment needs its page" });
+        continue;
+      }
+      if (MARKUP.test(row.values.content) || MARKUP.test(row.values.authorName)) {
+        refused.push({
+          rowId: row.rowId,
+          detail: "the text holds HTML tags: convert it to plain text (keep line breaks)",
+        });
+        continue;
+      }
+      comments.push({
+        id: row.rowId,
+        pageId: row.pageId,
+        parentId: row.parentRowId,
+        authorName: row.values.authorName,
+        content: row.values.content,
+        submittedAt: row.values.submittedAt,
+      });
+    }
+    if (comments.length > 0)
+      await ctx.cms?.call("comment_archive.import_many", { importId: input.importId, comments });
+    return { refused };
+  },
+  remove_comment_import: async (ctx, args) => {
+    const { importId } = z.object({ importId: z.string().uuid() }).parse(args);
+    return ctx.cms?.call("comment_archive.remove_import", { importId });
+  },
+};
+
+/** The comments kind as the host builds it, running the fixture's operations. */
 function commentsKind(): ImportKind {
-  const decl = (commentsPlugin.imports ?? [])[0] as PluginImportKind;
-  return pluginImportKind("comments", decl, async (opts) => {
-    const op = (commentsPlugin.operations as Record<string, (c: unknown, a: unknown) => unknown>)[
-      opts.operationName
-    ];
+  return pluginImportKind("comments", COMMENTS_KIND, async (opts) => {
+    const op = COMMENTS_OPERATIONS[opts.operationName];
     if (!op) return { ok: false, error: { message: `no operation ${opts.operationName}` } };
     try {
       return { ok: true, value: await op(pluginCtx(), opts.args) };

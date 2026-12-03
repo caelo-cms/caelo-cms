@@ -15,12 +15,8 @@ const COMMENT_ID = "11111111-1111-4111-8111-111111111111";
 
 interface Harness {
   ctx: PluginContextTier1;
-  /** Every moderation write, as the Fix D drain records it: one archive
-   *  insert into cms_admin + one cms_public delete per decided comment. */
-  drained: Array<{ id: string; status: string }>;
-  /** Direct cms_public status writes — the pre-#847 fallback; must stay empty. */
+  /** Every status write on the admin's storage handle. */
   updates: Array<{ id: string; patch: Record<string, unknown> }>;
-  deleted: string[];
   aiCalls: number;
 }
 
@@ -28,15 +24,12 @@ function harness(opts: {
   delegated?: boolean;
   aiText?: string;
   withAi?: boolean;
-  withCms?: boolean;
   /** Fields of the stored comment that differ from the default one. */
   comment?: Record<string, unknown>;
 }): Harness {
   const h: Harness = {
     ctx: undefined as unknown as PluginContextTier1,
-    drained: [],
     updates: [],
-    deleted: [],
     aiCalls: 0,
   };
   const ai =
@@ -51,18 +44,18 @@ function harness(opts: {
         };
   h.ctx = {
     invocation: { origin: "chat", actorId: "a", aiDelegated: opts.delegated },
-    query: indexCheckedQuery(plugin, "schema", {
-      list: async (_t: string, filter: { id?: string }) =>
-        filter.id === COMMENT_ID
+    adminQuery: indexCheckedQuery(plugin, "tables", {
+      readByKeys: async (_t: string, column: string, ids: string[]) =>
+        column === "id" && ids.includes(COMMENT_ID)
           ? [
               {
                 id: COMMENT_ID,
-                page_id: "page-1",
-                parent_id: "",
+                page_id: "11111111-1111-4111-8111-111111111112",
                 author_name: "Ann",
                 content: "Nice post",
-                status: "pending",
-                submitted_at: "2026-01-01T00:00:00.000Z",
+                status: null,
+                environment: "live",
+                created_at: "2026-01-01T00:00:00.000Z",
                 ...opts.comment,
               },
             ]
@@ -70,22 +63,8 @@ function harness(opts: {
       update: async (_t: string, id: string, patch: Record<string, unknown>) => {
         h.updates.push({ id, patch });
       },
-      delete: async (_t: string, id: string) => {
-        h.deleted.push(id);
-      },
     }),
     ai,
-    ...(opts.withCms === false
-      ? {}
-      : {
-          cms: {
-            call: async (op: string, args: { publicRowId: string; status: string }) => {
-              if (op !== "comment_archive.insert") throw new Error(`unexpected cms op ${op}`);
-              h.drained.push({ id: args.publicRowId, status: args.status });
-              return { archiveId: "arch-1" };
-            },
-          },
-        }),
   } as unknown as PluginContextTier1;
   return h;
 }
@@ -101,7 +80,7 @@ describe("ai_moderate", () => {
     const h = harness({ delegated: true });
     const r = (await run(h, { commentId: COMMENT_ID })) as { workItem: AiWorkItem };
     expect(h.aiCalls).toBe(0);
-    expect(h.drained).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
     expect(r.workItem.kind).toBe("ai_work_item");
     expect(r.workItem.responseFormat).toBe("text");
     expect(r.workItem.instructions.system).toContain("APPROVE, REJECT, SPAM");
@@ -126,9 +105,7 @@ describe("ai_moderate", () => {
     const r = await run(h, { commentId: COMMENT_ID, verdict: "  spam - obvious bot " });
     expect(h.aiCalls).toBe(0);
     expect(r).toEqual({ commentId: COMMENT_ID, status: "spam", verdict: "SPAM - OBVIOUS BOT" });
-    expect(h.drained).toEqual([{ id: COMMENT_ID, status: "spam" }]);
-    expect(h.deleted).toEqual([COMMENT_ID]);
-    expect(h.updates).toEqual([]);
+    expect(h.updates).toEqual([{ id: COMMENT_ID, patch: { status: "spam" } }]);
   });
 
   it("applies a verdict on a non-delegated call too", async () => {
@@ -143,7 +120,7 @@ describe("ai_moderate", () => {
     await expect(run(h, { commentId: COMMENT_ID, verdict: "maybe" })).rejects.toThrow(
       /not one of APPROVE, REJECT, SPAM/,
     );
-    expect(h.drained).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
   });
 
   it("validates its arguments", async () => {
@@ -165,15 +142,13 @@ describe("ai_moderate", () => {
     const r = await run(h, { commentId: COMMENT_ID });
     expect(h.aiCalls).toBe(1);
     expect(r).toEqual({ commentId: COMMENT_ID, status: "rejected", verdict: "REJECT" });
-    expect(h.drained).toEqual([{ id: COMMENT_ID, status: "rejected" }]);
-    expect(h.updates).toEqual([]);
+    expect(h.updates).toEqual([{ id: COMMENT_ID, patch: { status: "rejected" } }]);
   });
 
-  it("fails closed: an unrecognised model reply leaves the comment pending (#635)", async () => {
+  it("fails closed: an unrecognised model reply leaves the comment waiting (#635)", async () => {
     const h = harness({ aiText: "hmm" });
     const r = await run(h, { commentId: COMMENT_ID });
     expect(r).toMatchObject({ status: "pending", verdict: "HMM" });
-    expect(h.drained).toEqual([]);
     expect(h.updates).toEqual([]);
   });
 
@@ -197,36 +172,16 @@ describe("ai_moderate", () => {
     await expect(run(h, { commentId: COMMENT_ID })).rejects.toThrow(/ai_provider capability/);
   });
 
-  it("drains a decided comment to comment_archive and deletes it from cms_public", async () => {
+  it("writes an approval as the comment's status, and keeps the row", async () => {
     const h = harness({ aiText: "APPROVE" });
     const r = await run(h, { commentId: COMMENT_ID });
-    // #1155 — an approval names the page whose baked thread it changed.
-    expect(r).toEqual({
-      commentId: COMMENT_ID,
-      status: "approved",
-      verdict: "APPROVE",
-      pageId: "page-1",
-    });
-    expect(h.drained).toEqual([{ id: COMMENT_ID, status: "approved" }]);
-    expect(h.deleted).toEqual([COMMENT_ID]);
+    expect(r).toEqual({ commentId: COMMENT_ID, status: "approved", verdict: "APPROVE" });
+    expect(h.updates).toEqual([{ id: COMMENT_ID, patch: { status: "approved" } }]);
   });
 
-  // #847 regression: without the cms handle ai_moderate used to fall back
-  // to a cms_public status write — leaving the decided comment in the
-  // public inbox, the leak Fix D exists to close. It must fail loudly.
-  it("fails loudly without the cms capability instead of writing status to cms_public", async () => {
-    const verdictCall = harness({ delegated: true, withCms: false });
-    await expect(run(verdictCall, { commentId: COMMENT_ID, verdict: "SPAM" })).rejects.toThrow(
-      /cms capability required/,
-    );
-    expect(verdictCall.updates).toEqual([]);
-    expect(verdictCall.deleted).toEqual([]);
-
-    const installSide = harness({ aiText: "APPROVE", withCms: false });
-    await expect(run(installSide, { commentId: COMMENT_ID })).rejects.toThrow(
-      /cms capability required/,
-    );
-    expect(installSide.updates).toEqual([]);
-    expect(installSide.deleted).toEqual([]);
+  it("classifies a test comment from the staging site the same way", async () => {
+    const h = harness({ aiText: "SPAM", comment: { environment: "staging" } });
+    const r = await run(h, { commentId: COMMENT_ID });
+    expect(r).toMatchObject({ status: "spam" });
   });
 });

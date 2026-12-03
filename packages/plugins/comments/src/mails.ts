@@ -9,12 +9,11 @@
  * the visitor's request; past the team budget the team gets one summary an
  * hour instead. Staging mails only the site's own accounts.
  *
- * What the mail needs from the plugin (wired by package D):
- *
- * - `comments` (collect), visitors insert `page_id`, `author_name` and
- *   `content`; `status` is set by the team (a new comment is `pending`).
- * - A config leaf `notify` of type `emails`: the team's addresses, set by
- *   the Owner. Empty sends nothing.
+ * The plugin's `comments` table (collect) takes `page_id`, `author_name`
+ * and `content` from visitors; `status` is the team's (empty while a
+ * comment waits). The config leaf `notify` (type `emails`) holds the
+ * team's addresses, set by the Owner; empty sends nothing. Imported
+ * comments send no mail.
  */
 
 import type { PluginMails } from "@caelo-cms/plugin-sdk";
