@@ -101,11 +101,12 @@ function sourceShown(html: string): SourceShown {
       if (at !== -1) open.length = at;
       continue;
     }
-    const window = WINDOW_RE.exec(name);
-    if (window !== null) {
+    // Not `window`: the plugin validator refuses that name in plugin code.
+    const part = WINDOW_RE.exec(name);
+    if (part !== null) {
       if (open.length > 0) nested = true;
-      const n = Number(window[2]);
-      open.push({ name, range: window[1] === "first" ? [0, n] : [n, Number.POSITIVE_INFINITY] });
+      const n = Number(part[2]);
+      open.push({ name, range: part[1] === "first" ? [0, n] : [n, Number.POSITIVE_INFINITY] });
       continue;
     }
     if (name === SOURCE && sigil === "#") {
