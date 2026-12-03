@@ -6,6 +6,7 @@ import {
   formatCheckProblem,
   formatChecksSummary,
 } from "../../../ai/tools/quality-check-format.js";
+import { measuredCheckIdsFor } from "../../../ops/quality/record-checks.js";
 import { chatFeedbackFor } from "../../chat-feedback.js";
 import { CURRENT_GATE_RULES, checkKey, decideGate, type GateAudit } from "../../gate.js";
 import { groupOpenProblems } from "../../problem-groups.js";
@@ -72,6 +73,38 @@ describe("evaluateCheckFindings (the per-rule ratchet)", () => {
       ["img/alt", 1],
       ["img/size", 0],
     ]);
+  });
+
+  it("a page whose rendered text could not be read moves no structure acceptance (#1886)", () => {
+    const pageId = "00000000-0000-4000-8000-000000001886";
+    const checks = {
+      ran: [
+        {
+          id: "structure",
+          title: "Structure",
+          scope: "site" as const,
+          source: { kind: "core" as const },
+        },
+      ],
+      pages: [{ pageId, url: "https://s.test/" }],
+      findings: [],
+      errors: [
+        {
+          checkId: "structure",
+          pageId,
+          code: "rendered-text-unread",
+          message: "the text of https://s.test/ after its scripts ran could not be read: timeout",
+        },
+      ],
+    };
+    const measured = measuredCheckIdsFor(checks, pageId);
+    expect(measured.has("structure")).toBe(false);
+    const next = tightenedAcceptances(
+      new Map([["structure/rendered-text-differs", 1]]),
+      [],
+      measured,
+    );
+    expect([...next]).toEqual([]);
   });
 
   it("leaves a rule its check did not measure here alone (#1886: a browser-measured rule)", () => {

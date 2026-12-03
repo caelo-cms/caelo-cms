@@ -591,6 +591,49 @@ describe("#1886 — spellings the analysis follows since the departure board", (
     expect(indexed.writesText).toEqual([REWRITE_DESCRIPTION]);
   });
 
+  it("a data-* value written back as text piece by piece is the same rewrite (Copilot on #1914)", () => {
+    const facts = analyseModuleJs(`(function () {
+      document.querySelectorAll(".board__cell").forEach((cell) => {
+        for (const ch of cell.dataset.text) {
+          const s = document.createElement("span");
+          s.textContent = ch;
+          cell.appendChild(s);
+        }
+      });
+    })();`);
+    expect(facts.writesText).toEqual([REWRITE_DESCRIPTION]);
+    const appended = analyseModuleJs(
+      'for (const word of title.textContent.split(" ")) { title.append(word.toUpperCase()); }',
+    );
+    expect(appended.writesText).toEqual([REWRITE_DESCRIPTION]);
+  });
+
+  it("a text read inside a filter callback does not make the iterated elements text", () => {
+    const facts = analyseModuleJs(`(function () {
+      cards
+        .filter((c) => c.dataset.tag === tag || c.textContent.includes(q))
+        .forEach((c) => { c.querySelector(".badge").textContent = "Treffer"; });
+    })();`);
+    expect(facts.writesText).toEqual([]);
+  });
+
+  it("letters copied into data-* attributes for CSS to draw write no text", () => {
+    const facts = analyseModuleJs(`(function () {
+      document.querySelectorAll(".board__cell").forEach((cell) => {
+        const layer = document.createElement("span");
+        layer.setAttribute("aria-hidden", "true");
+        for (const ch of cell.dataset.text) {
+          const flap = document.createElement("span");
+          flap.dataset.char = ch;
+          layer.appendChild(flap);
+        }
+        cell.append(layer);
+      });
+    })();`);
+    expect(facts.rendersContent).toEqual([]);
+    expect(facts.writesText).toEqual([]);
+  });
+
   it("an entry of a string or array written by index is a value, not the literal", () => {
     const facts = analyseModuleJs(
       'const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 abcdefghijklmnopqrstuvwxyz"; el.textContent = CHARS[i];',

@@ -459,11 +459,14 @@ export function analyseModuleJs(js: string): ModuleJsFacts {
     if (
       iteration !== null &&
       derivesFromDomText(iteration.over, scope) &&
-      containsSink(iteration.body, scope)
+      containsTextWrite(iteration.body, scope)
     ) {
       rewritesText = true;
     }
-    if ((n.type === "ForStatement" || n.type === "WhileStatement") && containsSink(n.body, scope)) {
+    if (
+      (n.type === "ForStatement" || n.type === "WhileStatement") &&
+      containsTextWrite(n.body, scope)
+    ) {
       for (const m of nodes(n.body)) {
         if (
           m.type === "MemberExpression" &&
@@ -509,10 +512,15 @@ export function analyseModuleJs(js: string): ModuleJsFacts {
 
 /** How a `writesText` entry names a script that rewrites the page's own text (#1886). */
 export const REWRITE_DESCRIPTION =
-  "the page's own text again, piece by piece (a textContent read split into letters or words, each written into new elements)";
+  "the page's own text again, piece by piece (text read from the page — textContent, innerText or a data-* value — split into letters or words, each written as new text)";
 
-/** DOM reads that hand a script the page's text. */
-const DOM_TEXT_READS = new Set(["textContent", "innerText"]);
+/**
+ * DOM reads that hand a script the page's text or a value kept in its
+ * markup (`el.dataset.text`). Letters a script only copies into `data-*`
+ * attributes for CSS to show (`content: attr(data-char)`) write no text,
+ * so the rewrite rule needs a text write too ({@link containsTextWrite}).
+ */
+const DOM_TEXT_READS = new Set(["textContent", "innerText", "dataset"]);
 
 /**
  * Does an expression hold the page's text: a `textContent` / `innerText`
@@ -520,7 +528,7 @@ const DOM_TEXT_READS = new Set(["textContent", "innerText"]);
  * (`const text = cell.textContent.trim()`)?
  */
 function derivesFromDomText(expr: unknown, scopes: JsScopes, depth = 0): boolean {
-  for (const n of nodes(expr)) {
+  for (const n of valueNodes(expr)) {
     const name = memberName(n);
     if (name !== null && DOM_TEXT_READS.has(name)) return true;
     if (n.type === "Identifier" && depth < MAX_BINDING_DEPTH) {
@@ -655,6 +663,64 @@ function containsSink(root: unknown, scopes: JsScopes): boolean {
     }
   }
   return false;
+}
+
+/** Functions inside an expression: their body is not the expression's value. */
+const FUNCTION_NODES = new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+
+/**
+ * The nodes an expression's value is made of: every node but the bodies of
+ * callbacks in it (`cards.filter((c) => c.dataset.tag === t)` iterates the
+ * cards, not their tags).
+ */
+function* valueNodes(root: unknown): Generator<Node> {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (Array.isArray(v)) {
+      stack.push(...v);
+      continue;
+    }
+    if (!isNode(v) || (v !== root && FUNCTION_NODES.has(v.type))) continue;
+    yield v;
+    for (const [key, child] of Object.entries(v)) {
+      if (key !== "type" && typeof child === "object" && child !== null) stack.push(child);
+    }
+  }
+}
+
+/**
+ * Does a subtree write text into the page: a text or markup property, a
+ * text node, markup inserted as a string, or `append(…)` & co. with an
+ * argument that is not an element the script created? Inserting elements
+ * alone (`cell.appendChild(span)`) writes no text.
+ */
+function containsTextWrite(root: unknown, scopes: JsScopes): boolean {
+  for (const n of nodes(root)) {
+    if (n.type === "AssignmentExpression") {
+      const prop = memberName(n.left);
+      if (prop !== null && (MARKUP_SINK_PROPS.has(prop) || TEXT_SINK_PROPS.has(prop))) return true;
+    }
+    if (n.type !== "CallExpression") continue;
+    const name = memberName(n.callee);
+    if (name === "createTextNode" || name === "insertAdjacentHTML" || name === "insertAdjacentText")
+      return true;
+    if (name !== null && TEXT_SINK_CALLS.has(name) && !isDataReceiver(n.callee, scopes)) {
+      if ((n.arguments as unknown[]).some((a) => !isCreatedElement(a, scopes))) return true;
+    }
+  }
+  return false;
+}
+
+/** An element the script made (`document.createElement(…)`, `x.cloneNode()`), inline or bound. */
+function isCreatedElement(n: unknown, scopes: JsScopes): boolean {
+  let value: unknown = n;
+  if (isNode(value) && value.type === "Identifier") {
+    const decl = scopes.resolve(value);
+    value = decl?.type === "VariableDeclarator" ? decl.init : undefined;
+  }
+  const name = isNode(value) && value.type === "CallExpression" ? memberName(value.callee) : null;
+  return name === "createElement" || name === "createElementNS" || name === "cloneNode";
 }
 
 /** Request data that shares DOM method names (`append`), never the page. */

@@ -272,7 +272,11 @@ async function recordCompleted(
   const lighthouseErrors = outcome.pageErrors.filter((e) => existing.has(e.pageId));
   for (const e of lighthouseErrors) rowFor(e.pageId, e.url).lighthouseError = e;
 
-  // The per-rule ratchet of the findings checks.
+  // The per-rule ratchet of the findings checks. #1886: the audit browser
+  // read the rendered text of Lighthouse's pages only. A page it could not
+  // read is in this set too, but carries a `structure` check error
+  // (audit-run.ts `rendered-text-unread`), so `measuredCheckIdsFor` drops
+  // `structure` there and none of its acceptances move.
   const browserMeasured = new Set(outcome.pages.map((p) => p.pageId));
   const accepted = await loadCheckAcceptances(
     tx,
