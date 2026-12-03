@@ -1131,7 +1131,7 @@ describe("the Search queries view (list_searches)", () => {
 });
 
 describe("learning from counted searches", () => {
-  it("collects first, then reads only the live site's searches of the learning window", async () => {
+  it("reads only the live site's searches of the learning window", async () => {
     const calls: string[] = [];
     const reads: Record<string, unknown>[] = [];
     const inserted: { table: string; row: Record<string, unknown> }[] = [];
@@ -1170,7 +1170,8 @@ describe("learning from counted searches", () => {
       { adminQuery, config: { get: async () => ({}) }, invocation: { origin: "batch" } },
       { trigger: "schedule" },
     )) as { events: number; candidates: number };
-    expect(calls[0]).toBe("collect:search_events");
+    // The tick collects; a batch reads what it collected.
+    expect(calls).not.toContain("collect:search_events");
     expect(reads.every((f) => f.environment === "live" && typeof f.since === "string")).toBe(true);
     const since = Date.parse(String(reads[0]?.since));
     expect(Math.abs(Date.now() - WINDOW_DAYS * 86_400_000 - since)).toBeLessThan(60_000);

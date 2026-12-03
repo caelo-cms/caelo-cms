@@ -394,9 +394,9 @@ export default definePlugin({
       const b = args as PluginBatchArgs;
       const c = ctx as Ctx;
       const q = adminQueryOf(c);
-      // Every count up to now, not up to the tick's last collect.
-      await q.collectNow("search_events");
-      // The live site's searches only: staging rows are test data.
+      // The searches the tick collected (within the hour): a day's learning
+      // over 30 days does not need the last hour's, which the next run
+      // takes. The live site's only: staging rows are test data.
       const events = await listAll(
         (f) => q.list<"search_events", SearchEvent & { id: string }>("search_events", f),
         { environment: "live", since: daysAgo(WINDOW_DAYS) },
