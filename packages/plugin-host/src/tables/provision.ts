@@ -127,3 +127,15 @@ export async function provisionPluginStorage(
   const blocks = await moveBlockLegacyRows(infra, plugin, def.publicOperations ?? [], tables);
   return { live, legacy: { ...moved, ...prepared, history, blocks: { ...blocks, rehashed } } };
 }
+
+/**
+ * Drop a plugin's schema in every public database this process reaches
+ * (uninstall): its outside twins in cms_public and cms_public_staging.
+ */
+export async function dropPluginOutsideSchemas(
+  infra: Pick<PluginHostInfra, "adapter" | "stagingAdapter">,
+  schemaName: string,
+): Promise<void> {
+  await infra.adapter.dropPluginPublicSchema({ schemaName });
+  if (infra.stagingAdapter) await infra.stagingAdapter.dropPluginPublicSchema({ schemaName });
+}

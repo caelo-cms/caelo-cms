@@ -72,8 +72,7 @@ import { keyedUnion } from "./keyed-union.js";
 /**
  * The manifest format this SDK writes and the host reads. Format 2
  * declares every table in `tables` (docs/plugin-tables.md); a manifest of
- * format 1 (`schema`, `adminSchema`, `tableKinds`, `visitorProjection`) is
- * refused as a whole ({@link manifestFormatRefusal}).
+ * format 1 is refused as a whole ({@link manifestFormatRefusal}).
  */
 export const MANIFEST_FORMAT = 2;
 

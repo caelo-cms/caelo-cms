@@ -55,7 +55,7 @@ import {
 } from "@caelo-cms/admin-core";
 import {
   bootstrap as bootstrapPluginHost,
-  dropPluginPublicSchemas,
+  dropPluginOutsideSchemas,
   ensureChangeConsumers,
   ensureDevSignedManifests,
   holdRuntimeHeartbeat,
@@ -186,7 +186,7 @@ async function bootPluginHost(): Promise<void> {
   configurePluginUninstallFinalizer({
     // #1329 — in both public databases.
     dropPublicSchema: (schemaName) =>
-      dropPluginPublicSchemas({ adapter, stagingAdapter }, schemaName),
+      dropPluginOutsideSchemas({ adapter, stagingAdapter }, schemaName),
     dropAdminSchema: (schemaName) => adapter.dropPluginAdminSchema({ schemaName }),
   });
   // Epic #1893 part C — the declared mails the admin sends itself (a

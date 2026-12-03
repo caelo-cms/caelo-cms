@@ -346,7 +346,7 @@ function adminIndexes(
  * table, with its row security, the admin role's grant, its indexes, the
  * no-branch constraint of a table without a draft and the projection
  * trigger of a `publish release` table (its rows are frozen into the
- * release like today's `visitorProjection`).
+ * release, the release projection).
  *
  * @param opts.sources the plugin's declared list sources (`declaredListSources`), whose indexes this table carries
  * @throws on an identifier, ref target or plugin id the DDL may not splice
