@@ -937,8 +937,14 @@ export interface ChangeConsumersHandle {
    * Stage after its merge, tests). A round already running when it is
    * called does not count: it may have read the journal before the
    * caller's commit.
+   *
+   * @param options.coalesce - wait the wake-up's coalescing delay first, so
+   *   the NOTIFY of the caller's own commit, arriving just after, joins the
+   *   same round instead of starting another (a Stage after its merge, a
+   *   main-line write). Without it the round starts at once (the end of a
+   *   held call, whose commits' wake-ups were held, and the tick).
    */
-  drain(): Promise<void>;
+  drain(options?: { readonly coalesce?: boolean }): Promise<void>;
   /**
    * #1361 — run a drain when a retry came due (a failed consumer's backoff
    * ended, a claim another instance held lapsed): what a request start
@@ -1106,7 +1112,9 @@ export async function withChangeConsumersHeld<T>(
  * loop's to retry (its backoff), never the caller's failure.
  */
 export async function drainChangeConsumersNow(): Promise<void> {
-  await activeLoop?.drain();
+  // The caller's own commit NOTIFYs this loop too: the coalescing delay
+  // lets that wake-up join this round rather than start a second one.
+  await activeLoop?.drain({ coalesce: true });
 }
 let startingLoop: Promise<ChangeConsumersHandle> | null = null;
 
@@ -1272,14 +1280,14 @@ export async function startChangeConsumers(
     return run(true);
   }
   /** Drain now, ignoring the holds, and wait for a round that starts after this call. */
-  function drainNow(): Promise<void> {
+  function drainNow(options: { readonly coalesce?: boolean } = {}): Promise<void> {
     if (stopped) return Promise.resolve();
     // Rounds run one after the other: the next one to start is number
     // `roundsStarted + 1`, and it has finished once that many have.
     const done = new Promise<void>((resolve) => {
       roundWaiters.push({ after: roundsStarted + 1, resolve });
     });
-    void run(false);
+    void run(options.coalesce === true);
     return done;
   }
   // The consumers' cursors are the truth: a reconnect drains from them, so
