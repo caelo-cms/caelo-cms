@@ -202,6 +202,8 @@ export {
   microcentsToMajorUnits,
 } from "./ops/imports-cost.js";
 export type { CapacityBooking } from "./ops/job_capacity.js";
+// #1735 — each plugin's daily mail caps, as Settings → Plugins shows them.
+export type { PluginMailCapEntry } from "./ops/mail/plugin-caps.js";
 export {
   type PlatformUpdateEvent,
   type PlatformUpdateRequest,

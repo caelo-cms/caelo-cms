@@ -329,7 +329,8 @@ offered, never forced. A template must also pass the checks
 `requires: ["email"]` and a daily cap,
 `capabilityConstraints.email.maxDailySends` (1 to 100,000, #1735), are
 needed: the Owner approves the cap with the artifact and the admin's
-ledger holds the plugin to it ([dev/mail.md](./dev/mail.md)).
+ledger holds the plugin to it, or to a lower cap the Owner sets at
+Settings → Plugins ([dev/mail.md](./dev/mail.md)).
 
 - `on`: `{ insert: table, unless? }`, `{ operation }` or `{ send: true }`.
 - `to`: `{ team: leaf }` (a config leaf of type `emails`, or a table lookup), `{ field }`, `{ request }` or `{ recipient: true }` (only with `send`). A team lookup never reads a collect or both table: a visitor would choose the recipients.

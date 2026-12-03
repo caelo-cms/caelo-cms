@@ -19,6 +19,7 @@ import {
   setGatewayMailOp,
 } from "./gateway.js";
 import { liveMailDesignOp } from "./live.js";
+import { listPluginMailCapsOp, setPluginMailCapOp } from "./plugin-caps.js";
 
 /** Register every mail op. */
 export function registerMailOps(registry: OperationRegistry): void {
@@ -36,4 +37,6 @@ export function registerMailOps(registry: OperationRegistry): void {
   registry.register(setGatewayMailOp);
   registry.register(recordGatewayMailKeyOp);
   registry.register(proposeSetGatewayMailOp);
+  registry.register(listPluginMailCapsOp);
+  registry.register(setPluginMailCapOp);
 }

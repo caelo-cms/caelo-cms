@@ -6835,7 +6835,7 @@
     },
     {
       "name": "get_mail_caps",
-      "description": "Read the caps on visitor mail (per recipient per 24h; site-wide per hour on live and staging). Use before `propose_set_mail_caps`, or when sign-up / newsletter mails are reported missing (a cap may have refused them).",
+      "description": "Read the mail caps: per recipient per 24h, site-wide per hour (live, staging), and each plugin's daily mail cap with its count. Use before `propose_set_mail_caps`, or when mails are reported missing (a cap may have refused them).",
       "inputSchema": {
         "type": "object",
         "properties": {},
