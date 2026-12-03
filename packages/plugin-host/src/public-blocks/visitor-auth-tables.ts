@@ -8,8 +8,8 @@
 // over tables whose rows the admin collects.
 
 /**
- * Core building block `visitor-auth.*` for a plugin of manifest format 2
- * (docs/plugin-tables.md). The tables are the ones
+ * Core building block `visitor-auth.*` (docs/plugin-tables.md). The
+ * tables are the ones
  * `PUBLIC_BLOCK_TABLE_CONTRACTS` names:
  *
  * - `accounts` (both): the address goes to the admin with the next
@@ -20,7 +20,7 @@
  * - `auth_config` (publish release): read from the released rows.
  *
  * Every lookup is by hash, so the gateway never reads an address. The
- * flows are the format-1 core's (`visitor-auth.ts`): one answer and one
+ * flows are the #1334 core's: one answer and one
  * response time for every address, verification before the first login,
  * a per-address login throttle, single-use links. A blocked account
  * cannot log in and its session ends. Mails are declared mails of the

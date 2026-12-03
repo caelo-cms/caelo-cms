@@ -2,9 +2,9 @@
 //
 // CLAUDE: do not regenerate this file. The visitor login core is locked
 // from AI regeneration (CMS_REQUIREMENTS §14.9, CLAUDE.md §2). Epic #1893
-// moved these primitives here, unchanged, so the block of manifest format 1
-// (`visitor-auth.ts`) and of format 2 (`visitor-auth-tables.ts`) share one
-// bound on concurrent hashes (maintainer approval of 2026-12-02, E5).
+// moved these primitives here, unchanged, out of the visitor login block
+// (`visitor-auth-tables.ts`), which keeps one bound on concurrent hashes
+// (maintainer approval of 2026-12-02, E5).
 
 /**
  * The security primitives of the visitor login core (#1334, epic #763 E5):
