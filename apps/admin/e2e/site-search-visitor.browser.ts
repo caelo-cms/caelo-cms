@@ -8,6 +8,10 @@
  * the real gateway on its own database identity, answering from a
  * collection release, with the plugin's runtime on pages written the way
  * the plugin's skill teaches.
+ *
+ * Epic #1893 — the last flow is the operator's side: the "Search queries"
+ * view of the admin's Site search panel over the collected searches of
+ * both sites (the fixture activated the plugin, so the admin runs it too).
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -15,6 +19,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { expect, type Page, test } from "@playwright/test";
+import { clearLoginRateBucket, runBunInline } from "./helpers.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const FIXTURE = resolve(REPO_ROOT, "apps/api-gateway/e2e/search-site.ts");
@@ -403,4 +408,116 @@ test("a stale release key from the CDN reaches the current results with one more
   expect(named.length).toBe(2);
   expect(named[0]).toBe(stale);
   expect(named[1]).not.toBe(stale);
+});
+
+/**
+ * Searches as the gateway's `record` stores them, written straight into
+ * each site's outside table (one transaction per call, so a batch shares
+ * one time, as a burst of visitors' searches can). Returns nothing.
+ */
+function seedSearches(
+  site: "live" | "staging",
+  rows: ReadonlyArray<{ text: string; results: number }>,
+): void {
+  runBunInline(
+    `
+    import { SQL } from "bun";
+    const admin = new SQL(process.env.ADMIN_DATABASE_URL);
+    const [p] = await admin.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      return tx\`SELECT id::text AS id FROM plugins WHERE slug = 'site-search'\`;
+    });
+    await admin.end();
+    const sql = new SQL(process.env.SITE === "live" ? process.env.PUBLIC_ADMIN_DATABASE_URL : process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL);
+    await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx\`SELECT set_config('caelo.plugin_id', \${p.id}, true)\`;
+      for (const r of JSON.parse(process.env.ROWS))
+        await tx\`INSERT INTO plugin_site_search.search_events (kind, text, lang, day, results)
+                 VALUES ('search', \${r.text}, 'de', '2026-12-02', \${r.results})\`;
+    });
+    await sql.end();
+    `,
+    { SITE: site, ROWS: JSON.stringify(rows) },
+  );
+}
+
+/** Takes this run's searches out of the admin again (collected rows live there). */
+function removeSearches(marker: string): void {
+  runBunInline(
+    `
+    import { SQL } from "bun";
+    const sql = new SQL(process.env.ADMIN_DATABASE_URL);
+    await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      const [p] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'site-search'\`;
+      await tx\`SELECT set_config('caelo.plugin_id', \${p.id}, true)\`;
+      await tx\`DELETE FROM plugin_site_search.search_events WHERE text LIKE \${"%" + process.env.MARKER + "%"}\`;
+    });
+    await sql.end();
+    `,
+    { MARKER: marker },
+  );
+}
+
+async function loginOwner(page: Page): Promise<void> {
+  clearLoginRateBucket();
+  await page.goto("/login");
+  await page.getByLabel("Email").fill("dev-owner@example.com");
+  await page.getByLabel("Password").fill("dev owner password");
+  await page.getByRole("button", { name: /sign in/i }).click();
+  await page.waitForURL((u) => !u.pathname.startsWith("/login"), { timeout: 15_000 });
+}
+
+test("the operator reads visitors' searches of both sites, the staging site's as test data", async ({
+  page,
+}) => {
+  const marker = `e2e${Date.now()}`;
+  // 50 live searches at one moment, then one that found nothing, then one
+  // on the staging site: 52, newest first, over two pages of 50.
+  seedSearches(
+    "live",
+    Array.from({ length: 50 }, (_, i) => ({ text: `${marker} live ${i}`, results: 3 })),
+  );
+  seedSearches("live", [{ text: `${marker} nothing`, results: 0 }]);
+  seedSearches("staging", [{ text: `${marker} staging`, results: 2 }]);
+  try {
+    await loginOwner(page);
+    // Opening the panel reads the searches, and the read collects first.
+    await page.goto("/plugins/site-search/search");
+    const section = page.getByTestId("panel-section-searches");
+    await expect(section.getByText("Search queries", { exact: true })).toBeVisible();
+    const rows = section.getByTestId("panel-row").filter({ hasText: marker });
+    await expect(rows).toHaveCount(50);
+    const staged = rows.filter({ hasText: `${marker} staging` });
+    await expect(staged.getByTestId("panel-row-test-data")).toHaveText("Test data");
+    await expect(
+      rows.filter({ hasText: `${marker} nothing` }).getByTestId("panel-row-test-data"),
+    ).toHaveCount(0);
+    const firstPage = await rows.allInnerTexts();
+    await section.getByRole("link", { name: "Next page" }).click();
+    await expect(rows).toHaveCount(2);
+    const secondPage = await rows.allInnerTexts();
+    // Every search once, across a page boundary inside one moment.
+    expect(new Set([...firstPage, ...secondPage]).size).toBe(52);
+
+    const site = section.getByRole("navigation", { name: "Site" });
+    await site.getByRole("link", { name: "Test data" }).click();
+    await expect(page).toHaveURL(/searches\.environment=staging/);
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText(`${marker} staging`);
+
+    await site.getByRole("link", { name: "Live and test" }).click();
+    await expect(page).not.toHaveURL(/searches\.environment=/);
+    await expect(rows).toHaveCount(50);
+    await section
+      .getByRole("navigation", { name: "Results" })
+      .getByRole("link", { name: "Found nothing" })
+      .click();
+    await expect(page).toHaveURL(/searches\.results=none/);
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText(`${marker} nothing`);
+  } finally {
+    removeSearches(marker);
+  }
 });
