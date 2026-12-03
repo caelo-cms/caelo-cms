@@ -567,7 +567,7 @@ render records `plugin-value-refused:<plugin>.<source>.<field>:<rule>`,
 which the preview lists and Publish live refuses (the rest of the source
 still renders). The entries reach `forPage` as `pluginSources`. A
 runtime-installed plugin answers through its `$listSources` reserved
-entry, with read-only access to its private storage. A section name no module
+entry, with read-only access to its own tables. A section name no module
 field declares but an installed plugin does (`{{#language_links}}`)
 reads that plugin source too; module fields always win. Names of an
 installed-but-inactive plugin render `list-source-unavailable:<name>

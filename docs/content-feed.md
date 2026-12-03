@@ -29,9 +29,9 @@ siteAuditOperation: "site_audit",
 `PageOutputFacts` per page:
 
 - path, URL, language, title, short title, meta description, page type, properties, terms, breadcrumb;
-- `noindex`, `notFoundPage`, `hasDeferredContent` (a withheld module or a baked plugin region: some visitors see other text), `truncated`;
+- `noindex`, `notFoundPage`, `hasDeferredContent` (a module withheld until consent, `data-caelo-deferred`, or an element a plugin stamped, `data-caelo-plugin`: some visitors see other text), `truncated`;
 - `modules`, each with its zone (`layout` chrome, `template` block or the page's own `page` placement), kind, content instance, `placementCount` (pages with the module) and `contentPlacementCount` (pages with the same content: the instance's pages, 1 for a page's own content);
-- `texts`, one per visible run, each with its module, list entry, plugin region, source (`text`, an attribute, `literal`), heading level, section anchor, `inForm` and `inLink`;
+- `texts`, one per visible run, each with its module, list entry, plugin (`data-caelo-plugin`), source (`text`, an attribute, `literal`), heading level, section anchor, `inForm` and `inLink`;
 - `links` with the path and target page id they resolve to.
 
 A page carries at most 200,000 characters of text and 2,000 links (`truncated` says when it was cut), so one page always fits one call. Source: `packages/plugin-host/src/page-output-facts.ts` (extraction), `apps/static-generator/src/page-output.ts` (collection during the build).
@@ -69,13 +69,13 @@ The handler answers with a `ContentFeedAnswer`, and Caelo stores it in bulk:
 
 | Answer | Stored by |
 |---|---|
-| `rows: { <table>: { upsert: [{ key, values }], delete: [key] } }` | `plugin_storage.upsert_many` and `plugin_storage.delete_many`, a few statements per table however many rows, on main, snapshotted like every private write. In a full pass at once; a Stage's are pending until it commits (`plugin_feed_rows_pending`, applied as the plugin inside the commit, one savepoint per plugin) and dropped when it fails: "A Stage counts only what it committed" below. |
+| `rows: { <table>: { upsert: [{ key, values }], delete: [key] } }` | `plugin_storage.upsert_many` and `plugin_storage.delete_many`, a few statements per table however many rows, on main, like every write to the plugin's tables (a table with a draft records a snapshot, one without acts at once). In a full pass at once; a Stage's are pending until it commits (`plugin_feed_rows_pending`, applied as the plugin inside the commit, one savepoint per plugin) and dropped when it fails: "A Stage counts only what it committed" below. |
 | `collections: { <name>: { upsert, delete, replace, profile } }` | The plugin's collections. In a Stage call they belong to that Stage's index; in a full pass to the next Stage's, as a batch's do. |
 | `findings: [{ pageId, rule, severity, message, fix? }]` | `plugin_feed_findings`, per plugin and page, one statement pair for every plugin of the chunk (`content_feed.store_findings`). The findings of the pages given to the plugin in a chunk replace what those pages had; a page given without a finding has none. See "The Stage audit" below. |
 | `needs: { pages, ownRows }` | Not stored: the round trip below. |
 | `requestFullPass: true` (any call of a Stage) | A full pass, as `ctx.feed.requestFullPass()` asks for it: what the plugin judges every page by changed in a way core cannot see (its vocabularies' topic pages; a page whose language changed under links that name it). Caelo asks once, when the Stage commits; a Stage that fails asks nothing. Ignored in a pass. |
 
-A stage-feed handler may still write through its handles (`ctx.adminQuery`, `ctx.collections`): the answer is the cheap way, not the only one. A write through `ctx.adminQuery` lands at once, also from a Stage that later fails: rows that an audit, a full pass or a later Stage reads belong in the answer, which counts only at the Stage's commit. A draft-feed call writes its private storage only: `ctx.collections` refuses its writes, as the draft answer refuses `collections` (below), because a search index is built with a Stage and a draft call may carry a chat's unstaged text (the call names its feed in `ctx.invocation.feed`).
+A stage-feed handler may still write through its handles (`ctx.adminQuery`, `ctx.collections`): the answer is the cheap way, not the only one. A write through `ctx.adminQuery` lands at once, also from a Stage that later fails: rows that an audit, a full pass or a later Stage reads belong in the answer, which counts only at the Stage's commit. A draft-feed call writes its own tables only: `ctx.collections` refuses its writes, as the draft answer refuses `collections` (below), because a search index is built with a Stage and a draft call may carry a chat's unstaged text (the call names its feed in `ctx.invocation.feed`).
 
 ### Groups
 
@@ -328,4 +328,4 @@ Since #1843 a plugin follows the change journal only through its draft subscript
 
 ## What a handler may write
 
-Only its collections and its private storage. A write to a public table is refused: visitors would see staged data before Publish live.
+Its own `tables` and, in a Stage call, its collections. The answer's `rows` and writes through `ctx.adminQuery` go to the tables the plugin declares; a table only a person's approval changes (`writes: "approved"`) and a URL table (`urlTables`) refuse them with the next step. A write to a `publish: { when: "now" }` or `both` table reaches visitors at once, as every write to such a table does, so a row visitors may see only after Publish live belongs in a `publish: { when: "release" }` table ([plugin-tables.md](./plugin-tables.md) §2.1).

@@ -21,7 +21,7 @@ The gateway still needs some authoring state:
 - the staging gate;
 - rate-limit overrides;
 - the active plugins;
-- the visitor-readable parts of plugin private storage.
+- the plugin rows visitors read through the release: the declared `columns` of each plugin's `publish: { when: "release" }` tables (the outside twins of the other directions are below).
 
 The admin **publishes** exactly that into `cms_public` and, since #1329, into its staging twin `cms_public_staging`. Data flows one way, admin to public, and every publish writes both databases from the same read of `cms_admin`:
 
@@ -45,7 +45,7 @@ An **immediate** section is published from the current state, to both databases,
 - **A release-signed plugin's approval** is published as the Owner holds it now, on every publish, narrower or wider than at the freeze (#1587). Its code is not part of the release state: each gateway runs the release in its own image, which a Caelo update replaces at once. The approval frozen with the last Stage names the release before the update, so publishing it kept a plugin the Owner had approved again detached on the live gateway (every visitor call a 404, consent-manager's `record_consent` among them) until the next Publish live. The approval decides only whether the code in the image may run; which plugins run, their data and their settings still follow the release.
 - An install from before #1329 freezes its current state once as the first release of both environments (the bootstrap, in the admin's boot or the migration job, when it can read every active plugin's rows).
 - **A plugin's actor is not frozen** (#1587). A Stage freezes in the transaction of the person or AI who asked for it, and row security on `actors` shows a session only its own row, so a freeze cannot see a plugin's actor. The publisher, a `system` session, adds each published plugin's actor from `actors` on every publish. The actor is the plugin's identity, one per plugin and never replaced, so nothing reaches visitors ahead of Publish live. Every Stage before the fix froze the plugins without an actor, and a gateway attaches no plugin without one ("active but has no actor row"). Such a state heals with the next publish, the admin's boot included. The release test helper (`releaseMainLineForTests`) freezes as a person for the same reason.
-- What reviewers send on staging is collected into the admin as test data (`environment = 'staging'`, epic #1893) and deleted by retention after 7 days; a Stage no longer clears it ([plugin-tables.md](../plugin-tables.md)).
+- What reviewers send on staging is collected into the admin as test data (`environment = 'staging'`, epic #1893) and deleted by retention after 7 days; a Stage does not clear it ([plugin-tables.md](../plugin-tables.md)).
 - The staging database gets its own cookie secret (`site_settings.gateway_staging_cookie_secret`), so the `settings` section never copies the live one there (staging is same-site with live); `projection-releases.integration.test.ts` asserts the two databases share none. A rotation replaces both.
 
 Where each piece lives:
@@ -80,7 +80,7 @@ The gateway writes these tables (all in `cms_public`, migration 0280):
 
 The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
 
-The gateway writes no op event for a visitor call since #1895, and contract migration 1074 dropped `gateway_plugin_op_events`: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)).
+The gateway records no event of a visitor call for the admin to read: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)).
 
 ### Plugin tables in manifest format 2 (epic #1893)
 
@@ -97,13 +97,11 @@ dropped and counted, and nothing from outside becomes an instruction.
 
 ### Mail (#1896)
 
-Nothing a visitor writes makes the admin send mail. The gateway sends a visitor write's declared mails itself, inside the request, with a send-only key of its own environment and caps in its own ledger; the templates, the frame and the team addresses come from the release the admin published, read fresh and parsed as untrusted. The admin sends only from decided calls (a worker, the Owner panel, an approved call) with its own transport. The public mail outbox the admin used to drain (#1337) is gone. Details: [mail.md](./mail.md).
+Nothing a visitor writes makes the admin send mail. The gateway sends a visitor write's declared mails itself, inside the request, with a send-only key of its own environment and caps in its own ledger; the templates, the frame and the team addresses come from the release the admin published, read fresh and parsed as untrusted. The admin sends only from decided calls (a worker, the Owner panel, an approved call) with its own transport. There is no mail outbox on the public side. Details: [mail.md](./mail.md).
 
 The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail.md](./mail.md) "Unsubscribe links".
 
 A visitor call never goes to `audit_events`: the public side must not be able to forge entries in the admin's audit trail. The gateway's request log records it.
-
-`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). Nothing writes or reads op events since #1895.
 
 ### The visitor-AI ledger and key (#1654)
 
