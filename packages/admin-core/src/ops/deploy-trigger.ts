@@ -18,6 +18,9 @@
  *   deploy.acquire_staging_publication  (a Stage: before the upload opens,
  *                          #1330 — the upload fills the staging slot staging
  *                          does not serve, and no other Stage may fill it too)
+ *   deploy.acquire_staging_slot  (a Stage on gcp, #1877: the lease of the
+ *                          slot it fills, so no Publish live copies out of
+ *                          it meanwhile; staging-slot-pin.ts)
  *   (publisher upload)     no transaction
  *   deploy.finish_trigger  record the origin + the run, release the lease;
  *                          a production build releases the Staged redirect
@@ -67,6 +70,7 @@ import {
   CAELO_VERSION,
   type ExecutionContext,
   err,
+  nextStagingSlot,
   ok,
   PhaseTimer,
   type PhaseTiming,
@@ -83,7 +87,9 @@ import { afterFailedStage, afterStageBuild } from "../collections/stage.js";
 import { stampImportsForRun } from "../data-imports/release.js";
 import {
   buildDirOf,
+  cloudBuildRefusal,
   mediaDeliveryFor,
+  mirrorsIntoCurrent,
   removeUploadedBuild,
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
@@ -123,6 +129,7 @@ import {
   releaseStagingPublication,
   STAGING_PUBLICATION_WAIT_MS,
 } from "../deploy/staging-publication-lock.js";
+import { releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
 import {
   type BuildUpload,
   loadStaticPublisher,
@@ -419,6 +426,17 @@ export const startTriggerOp = defineOperation({
         message: `target "${target.name}" is a ${target.env} target — only staging builds are quality-audited, so qualityAudit applies to staging builds only. Drop it, or build the staging target.`,
       });
     }
+    // #1877 — the builds a cloud install got wrong are refused: a gcp dev
+    // build and a cloud production build (cloudBuildRefusal).
+    const cloudRefusal = cloudBuildRefusal(process.env.CAELO_PROVIDER, target);
+    if (cloudRefusal !== null) {
+      return err({
+        kind: "HandlerError",
+        operation: "deploy.trigger",
+        message: cloudRefusal,
+        refusal: true,
+      });
+    }
     // Production reaches visitors, so it ships only through the §11.A
     // gate (deploy.propose_promote → Owner Approve), never through a
     // direct AI trigger. Dev/staging rebuilds stay AI-callable — staging
@@ -657,6 +675,12 @@ export const finishTriggerOp = defineOperation({
       publishSummary: z.record(z.string(), z.unknown()),
       /** #1330 — a Stage's build origin (it held the staging-publication lease); null otherwise. */
       buildOrigin: z.string().nullable(),
+      /**
+       * #1877 — whether the Stage took the lease of the staging slot it
+       * filled (staging-slot-pin.ts: on gcp, where Publish live copies out
+       * of the slots). Recorded only while it still holds it.
+       */
+      slotPinned: z.boolean().default(false),
       /** #1330 — where a Stage's complete build lies in staging storage; null otherwise. */
       stagingLocation: z.string().nullable(),
       override: z.object({ auditRunId: z.string(), reason: z.string() }).nullable(),
@@ -757,6 +781,17 @@ export const finishTriggerOp = defineOperation({
       if (held !== true) {
         refuse(
           `staging build ${input.runId} lost its place in the staging publish order (its lease lapsed), so another Stage may have changed what staging serves. Staging keeps serving that; Stage again.`,
+        );
+      }
+      // #1877 — a Stage that pinned its slot (gcp) must still hold it, as
+      // it must the publication lease above; one on a publisher that pins
+      // no slot holds none (null).
+      const pinned = await releaseStagingSlotPin(tx, input.runId);
+      if (input.slotPinned ? pinned !== true : pinned !== null) {
+        refuse(
+          input.slotPinned
+            ? `staging build ${input.runId} lost its staging slot (its lease lapsed), so a Publish live may have copied from the slot while it was filled. Staging keeps serving what it served; Stage again.`
+            : `staging build ${input.runId} held a staging slot lease it never took. A Caelo bug; report it with bug_report, then Stage again.`,
         );
       }
       const servedLocation =
@@ -1038,6 +1073,11 @@ async function runTrigger(
     reply: string = stored,
     refusal = false,
   ): Promise<Result<TriggerOutput, QueryError>> => {
+    // A given-up upload serves nothing (no-op once publishStaging finished
+    // it). #1877 — given up BEFORE the run records its failure, which
+    // releases the staging publication lease: abort waits for the slot
+    // writes still in flight, and the next Stage refills the same slot.
+    await upload?.abort();
     const r = await execute(registry, adapter, sys, "deploy.fail_run", {
       runId,
       message: stored,
@@ -1047,8 +1087,6 @@ async function runTrigger(
     if (!r.ok) console.error("[deploy] could not record the failed run", { runId, error: r.error });
     // #1647 — a failed Stage delivered no page output: its pages go again next time.
     if (plan.target.env === "staging") await afterFailedStage({ adapter, registry }, sys, runId);
-    // A given-up upload serves nothing (no-op once publishStaging finished it).
-    await upload?.abort();
     logRunTimings(runKind, runId, timer, { status: "failed" }, { message: stored, refusal });
     return err({
       kind: "HandlerError",
@@ -1067,6 +1105,8 @@ async function runTrigger(
     let servedStagingLocation: string | null = null;
     /** #1878 — why a Stage builds every page although nobody asked (null: it plans). */
     let recordForce: string | null = null;
+    /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
+    let slotPinned = false;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1117,6 +1157,33 @@ async function runTrigger(
     // needs the copy) and whether builds stay on disk (#1211).
     try {
       publisher = await loadStaticPublisher(provider);
+    } catch (e) {
+      timer.lap("prepare");
+      return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // #1877 — where a Publish live copies out of the staging slots (gcp),
+    // the Stage pins the slot it fills: it waits only for a Publish live
+    // copying that very slot, never for one copying the slot staging serves.
+    if (publisher.promoteReadsStagingSlot && plan.target.env === "staging") {
+      const fills = nextStagingSlot(servedStagingLocation);
+      timer.lap("prepare");
+      const pin = await acquireLeaseStep(steps, sys, {
+        op: "deploy.acquire_staging_slot",
+        runId,
+        ttlMs,
+        stop,
+        slot: fills,
+        waitMs: STAGING_PUBLICATION_WAIT_MS,
+        what: `staging slot ${fills}`,
+        busyMessage: (heldBy) =>
+          `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+      });
+      timer.lap("slot-wait");
+      if (!pin.ok) return await fail(pin.message);
+      heartbeat.expectSlotPin(true);
+      slotPinned = true;
+    }
+    try {
       // #1271 — an uploading publisher takes the build file by file while it
       // is written, so it never lands on this container's disk (memory on
       // Cloud Run).
@@ -1137,7 +1204,7 @@ async function runTrigger(
       target,
       repoRoot,
       publishAt: plan.publishAt,
-      syncCurrent: publisher.servesCurrentDir,
+      syncCurrent: mirrorsIntoCurrent(publisher, target),
       retainBuilds: retainedBuildsFor(publisher),
       mediaDelivery: mediaDeliveryFor(publisher),
       ...(upload ? { upload } : {}),
@@ -1199,11 +1266,12 @@ async function runTrigger(
         `The staging build rendered links the reference check did not report: ${JSON.stringify(missedLinks.slice(0, 10))}`,
       );
     }
-    // #1211 — a publisher that serves `current/` (self-hosted) is serving
-    // this build already: the generator mirrored it and could not be
-    // stopped while it did. A stop from here on cannot unpublish it, so the
-    // run is recorded instead of reported as "nothing was published".
-    const servedByGenerator = publisher.servesCurrentDir;
+    // #1211 — a build the generator mirrored into `current/` (self-hosted
+    // production, or staging without a staging gateway) is served already:
+    // the generator could not be stopped while it mirrored. A stop from here
+    // on cannot unpublish it, so the run is recorded instead of reported as
+    // "nothing was published".
+    const servedByGenerator = mirrorsIntoCurrent(publisher, target);
 
     if (stop.aborted && !servedByGenerator) return await fail(abortMessage(stop));
 
@@ -1344,6 +1412,7 @@ async function runTrigger(
       fileCount: built.fileCount,
       publishSummary,
       buildOrigin: plan.buildOrigin,
+      slotPinned,
       stagingLocation:
         typeof publishSummary.stagingLocation === "string" ? publishSummary.stagingLocation : null,
       override: plan.override,

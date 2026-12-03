@@ -8,6 +8,7 @@ export {
   type AssetReferences,
   assetSourcePath,
   BUILD_INTERNAL_FILES,
+  parseAssetReferences,
   readAssetReferences,
 } from "./asset-references.js";
 // #1155 — the marked plugin bake regions a plugin-data build rewrites.
@@ -18,6 +19,12 @@ export {
   neutralizeBakeMarkers,
   replaceBakeRegions,
 } from "./bake-regions.js";
+// #1877 — where a build's files go, and a bounded window of files in flight.
+export {
+  type BuildFileWrite,
+  type BuildOutput,
+  FilesInFlight,
+} from "./build-output.js";
 // Epic #1872 (#1878–#1881) — the Stage's build record: the site files
 // assembled from every built page's entries, and how a Stage plans.
 export type { PageEntries } from "./build-record/entries.js";
@@ -113,3 +120,6 @@ export {
   readSeoSettings,
 } from "./seo-pass.js";
 export { ExtraSitemaps } from "./structured-data-pass.js";
+// #1877 — the mirror into `current/` by hard links; the self-hosted
+// publisher's promote, rollback and plugin-data releases use it too.
+export { type SyncSummary, syncContents } from "./sync-contents.js";

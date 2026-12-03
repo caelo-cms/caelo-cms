@@ -52,6 +52,7 @@ import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
 import { buildRecordSummarySchema } from "../stage/build-record.js";
+import { takeBuildFile } from "./build-upload-intake.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
 import type { BuildUpload, BuildUploadFile } from "./static-publisher.js";
@@ -447,10 +448,12 @@ async function runGeneratorProcess(
     // #1271 — hand a streamed file to the upload and answer when it took it.
     // It arrives decoded (see the line handler): while the provider takes
     // it, the admin holds the file's bytes, not its event as well.
+    // #1877 — the upload takes it into its window and returns; the ack lets
+    // the generator compose on while the uploads run.
     const takeFile = async (id: number, file: BuildUploadFile): Promise<void> => {
       try {
         if (!args.upload) throw new Error("the generator streamed a file but no upload is open");
-        await args.upload.put(file);
+        await takeBuildFile(args.upload, file);
         ackFile(id, null);
       } catch (e) {
         ackFile(id, e);

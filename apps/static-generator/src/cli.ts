@@ -27,10 +27,13 @@
  *     {kind:"plugin-call", id, method, args}
  *     ← {kind:"plugin-result", id, ok:true, value} | {…, ok:false, message}
  *   stdout → stdin — #1271 with `outputMode: "stream"`, every served file
- *   goes to the admin's publisher instead of the build directory:
+ *   goes to the admin's publisher instead of the build directory, and so
+ *   does the build's description (`_caelo-asset-references.json`, #1877):
  *     {kind:"file", id, relPath, body (base64), contentType?}
  *     ← {kind:"file-ack", id, ok:true} | {…, ok:false, message}
- *   At most StreamOutput.WINDOW files are unacknowledged at once.
+ *   At most StreamOutput.WINDOW files are unacknowledged at once; the admin
+ *   acknowledges a file once its upload holds it, so the build goes on
+ *   while the uploads run (#1877).
  *
  * The plugin host runs in the admin, not here: every plugin answer the
  * build needs (data lists, head contributions, public URLs, content
@@ -49,7 +52,7 @@ import {
   remoteBuildPluginServices,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
-import { StreamOutput } from "./build-output.js";
+import { fileEventLine, StreamOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
@@ -116,7 +119,7 @@ async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let config: CliInput | null = null;
-  const stream = new StreamOutput((event) => emit({ ...event }));
+  const stream = new StreamOutput((event) => process.stdout.write(fileEventLine(event)));
   let resolveConfig: (c: CliInput) => void = () => undefined;
   const configReady = new Promise<CliInput>((r) => {
     resolveConfig = r;
