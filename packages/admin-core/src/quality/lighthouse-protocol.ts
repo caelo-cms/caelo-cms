@@ -10,9 +10,9 @@
 import { z } from "zod";
 import { MAX_FLAGGED_ELEMENTS } from "./lighthouse-extract.js";
 import { PERFORMANCE_METRICS, type PerformanceMetricId } from "./lighthouse-metrics.js";
+import { pageBrowserSchema } from "./page-browser.js";
 import type { PageMeasurement } from "./ratchet.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
-import { renderedTextCaptureSchema } from "./rendered-text.js";
 import { stagedBuildSourceSchema } from "./staged-build-source.js";
 
 const categorySchema = z.enum(QUALITY_CATEGORIES);
@@ -178,8 +178,11 @@ export const childEventSchema = z.discriminatedUnion("kind", [
       finalUrl: z.string().optional(),
       measurement: pageMeasurementSchema,
       performanceRuns: z.array(z.number().int().min(0).max(100)).min(1),
-      /** #1886 — what the page's scripts changed in its modules' text. */
-      renderedText: renderedTextCaptureSchema,
+      /**
+       * The browser's one pass over the page after its runs
+       * (page-browser.ts): its layout and its text once its scripts ran.
+       */
+      pageBrowser: pageBrowserSchema,
     })
     .strict(),
   z

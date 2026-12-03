@@ -637,6 +637,11 @@ jobs:
       - name: Fetch the embedding models (semantic search tests, #1650)
         uses: ./.github/actions/embedding-models
 
+      - name: Install Playwright chromium
+        # The layout check's integration test renders the staged homepage in
+        # the bundled Chromium (#1906); the gate checks the audit's reads.
+        uses: ./.github/actions/playwright-chromium
+
       - name: Integration tier under the plan log
         # Bounded so a stalled run still reaches the steps below, which print
         # what stalled it. The bound sits well above a healthy run: the tier
