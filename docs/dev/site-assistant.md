@@ -47,11 +47,25 @@ In both modes `form[data-caelo-assistant-ask]` is the card's one question field.
 
 Each card keeps its own conversation in the tab, under `answerStoreKey`: the page's path and the card's `id`, or its position on the page when it has none. Two cards on one page, or one card on two pages, never show each other's conversation, and a reload shows each card its own without asking again. A query card shows a kept conversation only while the page shows the query it answered; a new query starts a new conversation and stops the stream of the old one. Several cards on a page run independently, each with its own proof of work for its first question. Limits, proof of work, budgets and the feedback inbox are the widget's, since it is the same `ask` operation.
 
-## Feedback and the gap report
+## Tables (manifest format 2, epic #1893)
 
-The declared insert `feedback` (an inbox, `kind`: helpful, not helpful, unanswered; the question; an optional note; language and day) stores only while the released `feedback.enabled` is on (`onlyIf: { config }`, [plugin-public-surface.md](../plugin-public-surface.md)), which is approval-gated and off by default. `drop` covers the question and the note; a filled honeypot stores nothing; every outcome answers the same. The widget sends `unanswered` for an answer without a cited source and offers the rating buttons only while feedback is on (the plugin's placeholder renders `data-feedback`). No transcript is stored anywhere (D10).
+| Table | Direction | What it holds |
+|---|---|---|
+| `feedback` | collect within 1h, kept 30 days | a rating: `kind` (helpful, not helpful, unanswered), the rated question, an optional note, language and day |
+| `questions` | collect within 1h, kept 30 days | each question visitors ask, with its language; no answer, no conversation, no visitor |
+| `gaps` | admin only, no draft | the gap report the daily batch writes; a dismissal acts at once |
 
-The daily batch `gaps` folds 30 days of negative ratings into clusters (`gaps.ts`): content words compared by their first five letters through a prefix index, at least two shared and half of the question's, so phrasings of one question meet and synonyms stay apart for the AI to group. `list_site_assistant_gaps` returns them marked untrusted; the worker `prune` deletes ratings after 30 days.
+Visitors' rows wait in the public database until the collect moves them into the admin (within the hour; a panel, a chat tool and the batch collect when they read), so the panels and tools read the admin's copy. Retention deletes them after 30 days on both sides; there is no prune worker. Rows reviewers send the staging site are test data: the panels mark them, the gap report and the counts read the live ones only.
+
+## Feedback, questions and the gap report
+
+The declared insert `feedback` stores only while the released `feedback.enabled` is on (`onlyIf: { config }`, [plugin-public-surface.md](../plugin-public-surface.md)), which is approval-gated and off by default. `drop` covers the question and the note; a filled honeypot stores nothing; every outcome answers the same. The widget sends `unanswered` for an answer without a cited source and offers the rating buttons only while feedback is on.
+
+The pages learn the switch from a declared config source, `assistant_settings` (one site-wide entry, `feedback` from `feedback.enabled`). The widget and both cards end in `SETTINGS_MARKUP`, `{{#assistant_settings}}{{#feedback}}<div data-caelo-assistant-settings data-feedback="on" hidden></div>{{/feedback}}{{/assistant_settings}}`: the element is there only while feedback is kept, and the runtime shows rating buttons only then. A config source has no region, so a change of the switch reaches the pages with the release that ships it, a Stage for the staging site and Publish live for the live one, the same release the inbox's `onlyIf` reads. Modules written before format 2 still hold the old placeholder `<div data-caelo-plugin="site-assistant" …>`, which nothing fills any more: the Stage audit names them (`assistant-markup-outdated`, a warning) with the fix.
+
+The conversation's `questions` declaration (`aiChatOperations[].questions`) makes the gateway store each question during the turn while the released `questions.enabled` is on: approval-gated, on by default, so every question is kept unless the Owner turns it off. A question that looks like it holds an e-mail address, a phone number or a long number is not stored; the visitor's turn never depends on the store. The panel "Questions to the assistant" lists them newest first with a Live/Test filter and deletes one; `list_site_assistant_questions` gives them to the AI marked untrusted.
+
+The daily batch `gaps` collects the ratings, then folds the live ones of the last 30 days into clusters (`gaps.ts`): content words compared by their first five letters through a prefix index, at least two shared and half of the question's, so phrasings of one question meet and synonyms stay apart for the AI to group. `list_site_assistant_gaps` returns them marked untrusted.
 
 ## The Stage audit
 
@@ -64,11 +78,11 @@ A plugin with the `visitor_ai` grant and an `ai-chat` operation gets `ctx.chatTo
 ## Tests
 
 - `packages/plugins/site-assistant/src/site-assistant.test.ts`: the declaration, the widget logic, the browser script, the gap clustering, test-question parsing.
-- `apps/api-gateway/src/site-assistant.integration.test.ts`: the conversation through the real gateway (the prompt from the released settings after the core's rules, only site-search's tools, the sources) and feedback (off, on after a release, personal data, honeypot, proof, undeclared fields).
+- `apps/api-gateway/src/site-assistant.integration.test.ts`: the conversation through the real gateway (the prompt from the released settings after the core's rules, only site-search's tools, the sources), feedback (off, on after a release, personal data, honeypot, proof, undeclared fields), and the questions (kept by default, collected into the admin, not kept with personal data or while the switch is off).
 - `packages/admin-core/src/__tests__/site-assistant.integration.test.ts`: activation, `ctx.chatTools` on a Stage's release, the audit, the gap batch.
 - `apps/admin/e2e/site-assistant-visitor.browser.ts` on `apps/api-gateway/e2e/assistant-site.ts` (both built by `apps/api-gateway/e2e/assistant-test-site.ts`): a visitor asks, reads the streamed answer with its source, rates it, keeps the conversation across pages. On the results page (#1701) the query card answers the search query once with its source, shows it again after a reload without asking, takes a follow-up and a rating, answers a new hash-mode search without a reload, and asks nothing without its disclosure. On a page without a query an ask card answers a typed question with its source and a follow-up, restores its conversation after a reload, asks nothing without its disclosure, and two ask cards on one page keep their own conversations.
 
 ## Not yet
 
-- The panel shows ratings and gaps; what conversations cost is in Settings → Visitor AI and the cost dashboard (a plugin does not read the visitor-AI ledger).
+- The panels show ratings, gaps and questions; what conversations cost is in Settings → Visitor AI and the cost dashboard (a plugin does not read the visitor-AI ledger).
 - The tools and limits are the declaration's; choosing tools or lowering limits per site is the Owner's visitor-AI settings, not the plugin's configuration.

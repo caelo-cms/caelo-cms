@@ -173,6 +173,10 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "lists.get": {
       notBackground: "the Stage audit reads the test-question list the settings name, by id",
     },
+    "modules.list": {
+      notBackground:
+        "the Stage audit reads the modules once, to name those still holding the format-1 placeholder (#1893)",
+    },
     "pages.list": {
       notBackground: "the Stage audit reads the one contact page the settings name, by id",
     },
