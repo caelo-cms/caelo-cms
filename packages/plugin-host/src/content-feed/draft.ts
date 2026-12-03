@@ -103,6 +103,7 @@ import {
   feedConfigReader,
   feedDigestOf,
   hasGrantedCapability,
+  holdsOwnStorage,
   type PageSubscriber,
   versionOf,
 } from "./subscribers.js";
@@ -566,7 +567,7 @@ function draftQuery(
   branchId: string | null,
   kind: "journal" | "rebuild",
 ): HostAdminQuery | null {
-  return hasGrantedCapability(plugin, "cms_admin_schema")
+  return holdsOwnStorage(plugin)
     ? hostAdminQueryFor(plugin, hostInfra(), draftInvocation(branchId), kind)
     : null;
 }

@@ -14,7 +14,12 @@
  * answer on its change's branch, as before.
  */
 
-import { BULK_WRITE_MAX, type ContentFeedAnswer, type ContentFeedRow } from "@caelo-cms/plugin-sdk";
+import {
+  adminTablesOf,
+  BULK_WRITE_MAX,
+  type ContentFeedAnswer,
+  type ContentFeedRow,
+} from "@caelo-cms/plugin-sdk";
 import { execute, joinHeldTransaction } from "@caelo-cms/query-api";
 import { hostInfra, hostSystemActorId, type LoadedPlugin, loadedPlugins } from "../dispatch.js";
 import { urlTableRole } from "../url-tables.js";
@@ -26,8 +31,9 @@ export type TableWrites = NonNullable<ContentFeedAnswer["rows"]>[string];
 
 /** Why a table may not take an answer's rows, or null. */
 function tableRefusal(plugin: LoadedPlugin, table: string, write: TableWrites): string | null {
-  if (!Object.hasOwn(plugin.definition.adminSchema ?? {}, table))
-    return `plugin "${plugin.slug}" answered rows of "${table}", which is not a table of its private storage (adminSchema) — answer rows of a declared table`;
+  const own = adminTablesOf(plugin.definition);
+  if (!Object.hasOwn(own.tables, table))
+    return `plugin "${plugin.slug}" answered rows of "${table}", which is not a table of its private storage (${own.field}) — answer rows of a declared table`;
   const urls = plugin.definition.urlTables;
   if (urls && urlTableRole(urls, table) !== null)
     return `plugin "${plugin.slug}" answered rows of "${table}", one of its URL tables, whose every write is checked against the site's addresses — write it from a chat tool, one row at a time`;

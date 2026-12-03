@@ -22,7 +22,7 @@
  * migration refuses rather than silently skipping a plugin's links.
  */
 
-import { type PluginLinkLocation, pluginLinkLocations } from "@caelo-cms/plugin-sdk";
+import { adminTablesOf, type PluginLinkLocation, pluginLinkLocations } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import {
@@ -93,16 +93,18 @@ export async function collectPluginLinkLocations(
           .join("; ")}`,
       );
     }
-    const adminSchema = lp.definition.adminSchema ?? {};
+    // Epic #1893 — format 2 declares the tables in `tables`, format 1 in adminSchema.
+    const own = adminTablesOf(lp.definition);
     for (const loc of parsed.data.locations) {
-      const columns = adminSchema[loc.table];
+      const columns = own.tables[loc.table];
       if (!columns) {
         throw new Error(
-          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not in its adminSchema`,
+          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not in its ${own.field}`,
         );
       }
+      // A format-2 form or list column is an object spec, never a link column.
       const type = columns[loc.column];
-      if (type === undefined || !LINK_COLUMN_TYPES.has(type)) {
+      if (typeof type !== "string" || !LINK_COLUMN_TYPES.has(type)) {
         throw new Error(
           `link migration: plugin "${lp.slug}" named ${loc.table}.${loc.column}, which is not a declared jsonb or text column`,
         );
