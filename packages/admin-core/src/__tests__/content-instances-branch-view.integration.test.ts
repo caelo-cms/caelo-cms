@@ -622,3 +622,100 @@ describe("list_content_instances carries the reuse decision support", () => {
     });
   });
 });
+
+describe("#1853 — list_content_instances pages and filters as the AI reads them", () => {
+  type ToolInput = Parameters<typeof listContentInstancesTool.handler>[1];
+  type ToolCtx = Parameters<typeof listContentInstancesTool.handler>[2];
+  const callTool = (ctx: ExecutionContext, input: ToolInput) =>
+    listContentInstancesTool.handler(ctx, input, { registry, adapter } as unknown as ToolCtx);
+  const rowIds = (content: string) =>
+    [...content.matchAll(/^ {2}([0-9a-f-]{36}),/gm)].map((m) => m[1] as string);
+
+  it("a page whose rows the chat deleted in its draft reads on: never empty while rows follow", async () => {
+    const mod = await createModule("gone", "<p>{{title}}</p>", [
+      { name: "title", kind: "text", label: "Title" },
+    ]);
+    const made: string[] = [];
+    for (const n of [0, 1, 2, 3, 4]) {
+      const c = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
+        moduleId: mod,
+        slug: `cibv-gone-${n}-${TS}`,
+        displayName: `Gone ${n}`,
+        purpose: "A named row of the paging test",
+        values: { title: `G${n}` },
+      });
+      made.push(c.contentInstanceId);
+    }
+    const chat = await draftChat("gone");
+    for (const id of made.slice(0, 3)) {
+      expect((await run(chat, "content_instances.delete", { id })).ok).toBe(true);
+    }
+    // The first page's rows are all deleted in the draft: the AI still gets
+    // the next named rows, not "none match" (which would make it mint a twin).
+    const first = await callTool(chat, { moduleId: mod, limit: 2 });
+    expect(rowIds(first.content)).toEqual([made[3], made[4]]);
+    expect(first.content).not.toContain("No content_instances match");
+    // The op fills each page and pages on past the deleted rows.
+    type Page = { instances: { id: string }[]; nextCursor: string | null };
+    const one = await op<Page>(chat, "content_instances.list", {
+      moduleId: mod,
+      limit: 1,
+      order: "shared-first",
+    });
+    expect(one.instances.map((i) => i.id)).toEqual([made[3]]);
+    expect(one.nextCursor).not.toBeNull();
+    const two = await op<Page>(chat, "content_instances.list", {
+      moduleId: mod,
+      limit: 1,
+      order: "shared-first",
+      cursor: one.nextCursor,
+    });
+    expect(two.instances.map((i) => i.id)).toEqual([made[4]]);
+    expect(two.nextCursor).toBeNull();
+    // Main still has all five.
+    const onMain = await op<Page>(SYS, "content_instances.list", {
+      moduleId: mod,
+      limit: 10,
+      order: "shared-first",
+    });
+    expect(onMain.instances.map((i) => i.id)).toEqual(made);
+  });
+
+  it("the filter matches a module's slug, and an instance id or its first digits", async () => {
+    const mod = await createModule("findme", "<p>{{title}}</p>", [
+      { name: "title", kind: "text", label: "Title" },
+    ]);
+    // A private row (the placement mints it) and a named one.
+    const { pageId } = await op<{ pageId: string }>(SYS, "pages.create", {
+      slug: `cibv-findme-${TS}`,
+      shortTitle: "findme",
+      title: "findme",
+      templateId,
+    });
+    await op(SYS, "pages.set_modules", {
+      pageId,
+      blocks: [{ blockName: "content", moduleIds: [mod] }],
+    });
+    const named = await op<{ contentInstanceId: string }>(SYS, "content_instances.create", {
+      moduleId: mod,
+      slug: `cibv-named-${TS}`,
+      displayName: "Named",
+      values: { title: "Named" },
+    });
+    const all = await op<{ instances: { id: string }[] }>(SYS, "content_instances.list", {
+      moduleId: mod,
+    });
+    const privateRow = all.instances.map((i) => i.id).find((id) => id !== named.contentInstanceId);
+    expect(privateRow).toBeDefined();
+    // The module's slug: its named and its private rows, named first.
+    const byModule = await callTool(SYS, { filter: `findme-${TS}` });
+    expect(rowIds(byModule.content)).toEqual([named.contentInstanceId, privateRow as string]);
+    // The whole id, and its first eight digits.
+    for (const filter of [privateRow as string, (privateRow as string).slice(0, 8)]) {
+      const byId = await callTool(SYS, { filter });
+      expect(rowIds(byId.content)).toContain(privateRow as string);
+    }
+    const exact = await callTool(SYS, { filter: privateRow as string });
+    expect(rowIds(exact.content)).toEqual([privateRow as string]);
+  });
+});

@@ -158,6 +158,16 @@ export const ALLOWED: readonly AllowedRule[] = [
     op: "rollback.count_mine",
     reason: FIXTURE("rollback.integration.test.ts's own test operation counts audit rows"),
   },
+  // #1853 — `list_content_instances`' filter matches the module by a
+  // substring of its slug; the matching modules are looked up first, then
+  // their instances are read off the module index in the list's order.
+  {
+    table: "public.modules",
+    op: "content_instances.list",
+    reason: FIXED_SIZE(
+      "A site's module catalogue (tens to a few hundred rows; html, css and js are stored out of line), matched by a substring of the slug, which no btree serves.",
+    ),
+  },
   {
     table: "public.modules",
     op: "withAdminTransaction",

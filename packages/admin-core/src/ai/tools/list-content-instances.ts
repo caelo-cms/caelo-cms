@@ -78,7 +78,8 @@ export const listContentInstancesTool = makeListReadTool<
     nextCursor: (value) => (value as { nextCursor: string | null }).nextCursor,
   },
   listParamDescriptions: {
-    filter: "Substring of slug / displayName / purpose (named rows only: a private row has none).",
+    filter:
+      "Substring of slug / displayName / purpose / module, or an instance id (or its first 8+ digits). A rename pending in this chat matches and sorts by its live name until the Stage.",
   },
   input: listContentInstancesInput,
   // The reuse decision rests on usage: ask the op for it, counted up to the cap.
