@@ -315,7 +315,10 @@ pages in the rendering page's variant.
 
 Every generated entry (query and the page-shaped system sources) exposes:
 `title`, `short_title` (`pages.short_title`, the page's label in
-breadcrumbs and navigation), `link` (`caelo:page/<id>`), `published_at`, `updated_at`,
+breadcrumbs and navigation), `link` (`caelo:page/<id>`), `published_at` (first
+publication), `updated_at` (when what the page shows last changed live: the
+date its sitemap entry, `dateModified` and feed entry carry,
+`docs/dev/search-engine-feed.md`; empty for a page that never went live),
 `summary` (SEO description), `image` (social image, media), `page_type`,
 `props.<name>`, `terms.<vocabulary slug>` (iterable), `is_current`.
 `page_terms` and term-shaped entries expose the vocabulary entry's values

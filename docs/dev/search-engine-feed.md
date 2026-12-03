@@ -13,6 +13,7 @@ it shows changed live.
 | What a build changes | `ContentStates` (`apps/static-generator/src/content-states.ts`), fingerprint in `content-fingerprint.ts` |
 | `/feed.xml` (Atom 1.0) | `apps/static-generator/src/atom-feed.ts`, written by `generate.ts` |
 | Sitemap `<lastmod>` | `seo-pass.ts`, from the same record |
+| `{{page.updated_at}}` in the page | token from shared `lists/page-updated.ts`; dated by `seo-pass.ts` (build) and `search-feed/live-dates.ts` (preview) |
 | IndexNow key file `/<key>.txt` | `generate.ts`; key in `site_defaults.indexnow_key` |
 | Queueing the pings | `search-feed/notifications.ts`, in the transaction that records the run |
 | Sending them | `search-feed/notify.ts`, ops `search_notify.claim` / `search_notify.record` |
@@ -22,15 +23,66 @@ it shows changed live.
 
 ## When a page changed
 
-A page's date moves when what the page itself shows changes: its title (the
-`<title>` a search result shows, which a title template may make, #1752), its
-meta description, and the visible text, link targets, image sources and
-alternative texts of its own body. The body is the template with the page's
-modules, as it fills the layout's `content` slot (`composePageWithLayout`
-returns it as `contentHtml`). The layout's header and footer are not part of
-it: a footer edit on a 5,000-page site is not 5,000 changed pages, and a date
-that moves on every Publish live is soon ignored. Markup, classes, styles and
-scripts do not count either.
+A page's date moves when what the page itself shows changes: the `<title>` a
+search result shows (the page title, an own SEO title or what a title template
+makes of them, #1752), its meta description, and the visible text, link
+targets, image sources and alternative texts of its own body. The body is the
+template with the page's modules, as it fills the layout's `content` slot
+(`composePageWithLayout` returns it as `contentHtml`). The layout's header and
+footer are not part of it: a footer edit on a 5,000-page site is not 5,000
+changed pages, and a date that moves on every Publish live is soon ignored.
+Markup, classes, styles and scripts do not count either, and neither does
+navigation inside the body (`<nav>`: the breadcrumb trail, an in-page menu):
+renaming the home page's label in the trail is not a change of every page
+that shows it (#1900). The page title counts only where the page shows it,
+in the `<title>` or as text in the body, so moving it into the SEO title
+under the same `<title>` changes nothing.
+
+The fingerprint's formula is versioned (`FINGERPRINT_VERSION` in
+`packages/shared/src/search-feed.ts`; every row stores its
+`fingerprint_version`, migration 1080). A new formula never dates a page on
+its own: a build compares a page whose live row has an older version under
+that version once more (`pageContentFingerprintV1`), and records the same
+content as `rehashed` with its live date, never announced. When the record
+itself compares two states of different versions (a Publish live after the
+record moved, a rollback), the same date stands for the same content, since
+a change would have dated the page anew. Version 1 hashed the page title and
+the whole body; version 2 the `<title>` and the body without navigation.
+
+The comparison under version 1 has the limit of version 1: a page whose live
+row is still of version 1 and whose navigation or page title changed in the
+same Publish live is dated once more. Telling that apart would need the
+version-2 fingerprint of what is live, and nothing holds it: the live files
+are not read back, and the build only knows what it renders now. After that
+Publish live every row it wrote is of version 2.
+
+## The date in the page
+
+`{{page.updated_at}}` (and `{{page.updated_at.formatted}}`, a long date in
+the site language) is this date: what a "Last updated" line shows matches
+the sitemap's `<lastmod>`, the page's `dateModified` and its feed entry. A
+render cannot know it yet (the build dates the page after comparing it), so
+it writes a token per page and form (`lists/page-updated.ts` in shared), and:
+
+- the build (`seo-pass.ts`, `recordStates`) replaces it with the date it
+  gives the rendering page, and for any other page the page shows (a teaser
+  list, a breadcrumb trail) the date that page had live when the build
+  started; a page outside the record (noindex, the 404 page, one that goes
+  live with this build) shows its first publication;
+- the editor preview and `preview_list_source` show the dates live now
+  (`admin-core/src/search-feed/live-dates.ts`).
+
+The token keeps the date out of the fingerprint: a date that moved the
+fingerprint would date the page again on every Publish live.
+
+A plugin-data release (below) moves a page's date in the record, the sitemap,
+the feed and `article:modified_time`, but not yet the date the page shows:
+the build wrote it as plain text, so the release cannot find it. The page
+shows the new date with the next Publish live; the editor preview, which
+reads the record, shows it at once. #1905 records the places a build writes
+dates so the release can update them too. A page that
+never went live and does not go live with the build has no date (an empty
+value, `{{^page.updated_at}}` is true).
 
 `pages.updated_at`, which the sitemap used before, moves on a draft edit of
 the page row only. A text edit inside a module never moved it, and it is not
@@ -105,11 +157,14 @@ change, the removed pages included.
 
 ## The feed
 
-`/feed.xml` lists the 100 pages that changed last, newest first. Each entry
+`/feed.xml` lists the 100 pages that changed last, newest first; on the same
+date the pages first published then come first, so a run that changes more
+pages than the feed holds never leaves its new pages out (#1900). Each entry
 carries `urn:uuid:<page id>` (permanent across URL changes), the canonical URL
 (made absolute against the site address when an override is relative),
-`published` (first publication) and `updated` (the change date), and the meta
-description as the summary. The feed is titled with the site's host. A build
+`published` (first publication) and `updated` (the change date), the `<title>`
+the page is published with as its title, and the meta description as the
+summary. The feed is titled with the site's host. A build
 always knows the host, so the feed never waits for authoring data. It names
 Google's hub (`https://pubsubhubbub.appspot.com/`) as `rel="hub"`.
 

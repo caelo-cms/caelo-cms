@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { FEED_ENTRY_LIMIT } from "@caelo-cms/shared";
+import { FEED_ENTRY_LIMIT, FINGERPRINT_VERSION } from "@caelo-cms/shared";
 import { ContentStates, type LiveState, type RecordedPage } from "./content-states.js";
 
 const PUBLISH_AT = "2026-11-20T12:00:00.000Z";
@@ -13,6 +13,7 @@ function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
     pageId: id,
     url: `https://example.com/${id}/`,
     fingerprint: FP_A,
+    legacyFingerprints: {},
     pluginFingerprint: null,
     title: `Page ${id}`,
     summary: "",
@@ -36,6 +37,7 @@ describe("ContentStates", () => {
       p1: {
         url: "https://example.com/p1/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -50,6 +52,7 @@ describe("ContentStates", () => {
       p1: {
         url: "https://example.com/p1/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -62,6 +65,7 @@ describe("ContentStates", () => {
         kind: "changed",
         url: "https://example.com/p1/",
         fingerprint: FP_B,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         title: "Page p1",
         summary: "",
@@ -76,6 +80,7 @@ describe("ContentStates", () => {
       p1: {
         url: "https://example.com/p1/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: FP_A,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -91,6 +96,7 @@ describe("ContentStates", () => {
       p1: {
         url: "https://example.com/old/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -113,6 +119,7 @@ describe("ContentStates", () => {
       p1: {
         url: null,
         fingerprint: null,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -145,18 +152,21 @@ describe("ContentStates", () => {
       p1: {
         url: "https://example.com/p1/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
       gone: {
         url: "https://example.com/gone/",
         fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
       wasGone: {
         url: null,
         fingerprint: null,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
@@ -168,6 +178,7 @@ describe("ContentStates", () => {
         kind: "removed",
         url: null,
         fingerprint: null,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         title: null,
         summary: null,
@@ -186,6 +197,72 @@ describe("ContentStates", () => {
     expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
     // All carry the build's date: the URL orders the tie.
     expect(feed[0]?.url).toBe("https://example.com/p000/");
+  });
+
+  it("a new page comes before a changed one of the same date, so a big run keeps it in the feed", () => {
+    const live: Record<string, LiveState> = {};
+    for (let i = 0; i < FEED_ENTRY_LIMIT; i += 1) {
+      live[`a${String(i).padStart(3, "0")}`] = {
+        url: `https://example.com/a${String(i).padStart(3, "0")}/`,
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      };
+    }
+    const s = states(live);
+    for (const id of Object.keys(live)) s.record(page(id, { fingerprint: FP_B }));
+    // First published with this build: its first publication is the build's date.
+    s.record(page("zz-new", { firstPublishedAt: null }));
+    const { feed } = s.finish();
+    expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
+    expect(feed[0]?.pageId).toBe("zz-new");
+    expect(feed[1]?.pageId).toBe("a000");
+  });
+
+  describe("a live row of an older fingerprint formula (#1900)", () => {
+    const v1Live = (fingerprint: string): Record<string, LiveState> => ({
+      p1: {
+        url: "https://example.com/p1/",
+        fingerprint,
+        fingerprintVersion: 1,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      },
+    });
+
+    it("compares under that formula: the same content keeps its date and is rehashed", () => {
+      const s = states(v1Live(FP_A));
+      s.record(page("p1", { fingerprint: FP_B, legacyFingerprints: { 1: FP_A } }));
+      expect(s.changedAt("p1")).toBe("2026-11-01T00:00:00.000Z");
+      expect(s.finish().changes).toEqual([
+        {
+          pageId: "p1",
+          kind: "rehashed",
+          url: "https://example.com/p1/",
+          fingerprint: FP_B,
+          fingerprintVersion: FINGERPRINT_VERSION,
+          pluginFingerprint: null,
+          title: "Page p1",
+          summary: "",
+          prevUrl: "https://example.com/p1/",
+          changedAt: "2026-11-01T00:00:00.000Z",
+        },
+      ]);
+    });
+
+    it("dates content that changed under that formula with the build", () => {
+      const s = states(v1Live(FP_A));
+      s.record(page("p1", { fingerprint: FP_A, legacyFingerprints: { 1: FP_B } }));
+      expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+      expect(s.finish().changes[0]).toMatchObject({ kind: "changed", fingerprint: FP_A });
+    });
+
+    it("counts a formula the build cannot compute as a change, never as the same", () => {
+      const s = states(v1Live(FP_A));
+      s.record(page("p1", { fingerprint: FP_A }));
+      expect(s.finish().changes[0]?.kind).toBe("changed");
+    });
   });
 
   it("refuses a page recorded twice", () => {
