@@ -72,12 +72,6 @@ const ALLOWED: Readonly<Record<string, Partial<Record<RemovedName, string>>>> = 
   "packages/admin-core/src/__tests__/external-removed-render-refusal.integration.test.ts": {
     hasStaticRender: "tests that staging and the next load refuse an artifact naming it",
   },
-  "packages/shared/src/change-journal.ts": {
-    static_bakes: "every cms_admin table is journaled or exempt until a contract release drops it",
-  },
-  "scripts/query-index-gate/fk-index-lint.ts": {
-    static_bakes: "its foreign key's allowlist entry, until a contract release drops the table",
-  },
 };
 
 const ROOTS = ["apps", "packages", "scripts"];

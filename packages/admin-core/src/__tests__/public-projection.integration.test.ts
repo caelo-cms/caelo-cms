@@ -115,16 +115,17 @@ describe("drain (#635)", () => {
     expect(rows).toEqual([{ per_visitor_max: 9 }]);
   });
 
-  it("consumes a comments row without publishing anything (#1895)", async () => {
-    await drainProjectionOnce(adapter, staging);
-    await admin(async (tx) => {
-      await tx`INSERT INTO public_projection_outbox (section, entity_id)
-               VALUES ('comments', gen_random_uuid())`;
-    });
-    expect(await outboxSections()).toEqual(["comments"]);
-    const report = await drainProjectionOnce(adapter, staging);
-    expect(report.sections).toEqual({ live: [], staging: [] });
-    expect(report.drained).toBe(1);
+  it("takes no comments row any more: the section went with core's comment archive (1076, #1895)", async () => {
+    let refused = "";
+    try {
+      await admin(async (tx) => {
+        await tx`INSERT INTO public_projection_outbox (section, entity_id)
+                 VALUES ('comments', gen_random_uuid())`;
+      });
+    } catch (e) {
+      refused = String(e);
+    }
+    expect(refused).toContain("public_projection_outbox_section_check");
     expect(await outboxSections()).toEqual([]);
   });
 

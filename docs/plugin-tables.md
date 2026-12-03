@@ -458,11 +458,11 @@ missing part.
 | cms_admin | 1040–1041 | PR #1898 | | |
 | cms_admin | 1042–1049 | A | `plugin_collect_state`, `plugin_legacy_rows`, consumer rows | expand |
 | cms_admin | 1050–1055 | B | `deploy_source_templates`, `deploy_source_regions`, module provenance, `plugin_data_stale_pages.source` | expand |
-| cms_admin | 1056–1061 | C | `themes.mail_frame`, `gateway_mail_config`, ledger columns | expand |
+| cms_admin | 1056–1061 | C | `themes.mail_frame`, `gateway_mail_config`, ledger columns; 1060 the Owner's lower mail cap per plugin (`plugin_mail_caps`, #1735) | expand |
 | cms_public | 1062–1065 | A | the `caelo_plugin_row_pending` trigger function | expand |
 | cms_public | 1066–1071 | C | `gateway_mail_deliveries`, mail settings, `published_mail_frame`, `published_staging_mail_team` | expand |
-| cms_public | 1072–1075 | D′ | drop `mail_outbox`, `published_comments`, `gateway_plugin_op_events.page_id` | contract |
-| cms_admin | 1076–1079 | D′ | `comment_archive` into `plugin_legacy_rows`, drop `static_bakes` and hint state | contract |
+| cms_public | 1072–1075 | final step | drop `mail_outbox` (1072), `published_comments` and its generations (1073), `gateway_plugin_op_events` (1074, no writer left), comments 1.x's `comment_meta` (1075) | contract |
+| cms_admin | 1076–1079 | final step | `comment_archive` into `plugin_legacy_rows`, then drop it (1076); drop `static_bakes`, the hint watermark and the bakes' stale marks (1077); drop `mail_delivery_caps.staging_per_hour`, the `core:mail-outbox` task row and site-search 1.x's `public_settings` (1078) | contract |
 
 The staging database runs the cms_public files. Plugin twin tables are
 provisioned by the loader, not by migrations.

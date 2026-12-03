@@ -295,11 +295,9 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
           await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
           const [row] = (await tx`SELECT
               (SELECT count(*)::int FROM gateway_request_log) AS log,
-              (SELECT count(*)::int FROM gateway_rate_limit_buckets) AS buckets,
-              (SELECT count(*)::int FROM gateway_plugin_op_events) AS events`) as {
+              (SELECT count(*)::int FROM gateway_rate_limit_buckets) AS buckets`) as {
             log: number;
             buckets: number;
-            events: number;
           }[];
           return row;
         });

@@ -1665,11 +1665,11 @@ export async function publishPublicProjection(
 
 /**
  * The write units an outbox section feeds ({@link readSnapshot}); a
- * plugin's own rows feed none, and neither does a retired `comments` row.
+ * plugin's own rows feed none.
  */
 function unitsOfSection(section: string): readonly string[] {
   if (section === "staging") return ["staging", "staging_site"];
-  if (section.startsWith("plugin:") || section === "comments") return [];
+  if (section.startsWith("plugin:")) return [];
   return [section];
 }
 
@@ -1799,11 +1799,8 @@ async function readOutbox(tx: ProjectionTx): Promise<OutboxBatch> {
   const sections = new Set<ProjectionSection>();
   for (const r of found) {
     // A plugin's own rows changed in the admin: its published rows follow
-    // the next frozen release, so the row is only consumed. #1895 — so is
-    // a `comments` row (cms_admin's triggers on the retired comment
-    // archive, until the contract release drops them): nothing publishes
-    // comments any more, the comments plugin shows them as page data.
-    if (r.section.startsWith("plugin:") || r.section === "comments") continue;
+    // the next frozen release, so the row is only consumed.
+    if (r.section.startsWith("plugin:")) continue;
     sections.add(r.section as ProjectionSection);
   }
   return {

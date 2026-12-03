@@ -56,14 +56,11 @@ export const FK_EXEMPTIONS: readonly FkExemption[] = [
     reason:
       "site_defaults holds exactly one row (singleton table); the RI check on a parent delete reads that one row with or without an index.",
   })),
-  ...[
-    "cms_admin static_bakes(page_id) -> pages",
-    "cms_admin plugin_data_stale_pages(page_id) -> pages",
-  ].map((key) => ({
-    key,
+  {
+    key: "cms_admin plugin_data_stale_pages(page_id) -> pages",
     reason:
-      "pages are soft-deleted; the bake tables' primary keys are (plugin_id, page_id) and every reader filters by plugin (#1291 decision).",
-  })),
+      "pages are soft-deleted; the stale-page marks' primary key leads with plugin_id and every reader filters by plugin (#1291 decision).",
+  },
   ...[
     "cms_admin media_assets(derived_from_id) -> media_assets",
     "cms_admin pages_seo(og_image_asset_id) -> media_assets",

@@ -77,11 +77,10 @@ The gateway writes these tables (all in `cms_public`, migration 0280):
 - `gateway_request_log`
 - `gateway_rate_limit_buckets`
 - `gateway_pow_challenges`
-- `gateway_plugin_op_events`
 
-The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log and event rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
+The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
 
-The admin reads nothing from `gateway_plugin_op_events`, and since #1895 the gateway writes no op event for a visitor call: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)). The gateway still garbage-collects the table's old rows.
+The gateway writes no op event for a visitor call since #1895, and contract migration 1074 dropped `gateway_plugin_op_events`: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)).
 
 ### Plugin tables in manifest format 2 (epic #1893)
 

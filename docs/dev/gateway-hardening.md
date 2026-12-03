@@ -189,5 +189,5 @@ Staging has data of its own: `cms_public_staging`, on the same server as the oth
 
 ## Fewer writes per request
 
-- No op event (`gateway_plugin_op_events`) is written for a visitor call (#1895): the admin reads nothing back from them.
+- No op event is written for a visitor call (#1895): the admin reads nothing back from them, and contract migration 1074 dropped the table.
 - The GC deletes in batches of 1000 rows by primary key, each its own transaction, at most 10 batches per table per sweep; a full batch makes the next request sweep again (`gc.ts`).

@@ -233,8 +233,6 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "#1550: every write of the live redirects, per address (release, take-over, Go live now, rollback); a rollback reads it, nothing is derived from it",
   operator_access_sync_runs: LOG,
   link_migration_runs: LOG,
-  comment_archive:
-    "retired with core's comment path (#1895): nothing reads or writes it; a contract release copies it into plugin_legacy_rows and drops it",
 
   chat_sessions:
     "conversation metadata; what a chat changed is journaled through its snapshots, its run state reaches editors as the `agents` topic",
@@ -302,8 +300,6 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   gateway_refresh_state: RUNTIME,
   redirect_changes:
     "which transactions changed redirects, folded by the redirect sync; the journaled redirects table is the source",
-  static_bakes:
-    "retired with the static render (#1895): nothing reads or writes it; a contract release drops it",
   // Epic #1893 part B — page data regions (migration 1050).
   deploy_source_templates:
     "build output like deploy_runs: the frozen region templates a run's files carry, written by its build",

@@ -9,8 +9,8 @@
  * `handleRequest` with its real identity — public_role on cms_public, and
  * an adapter that has no cms_admin pool at all — and a dispatch-only plugin
  * host. Proves that plugin writes, the declared visitor projection of
- * private storage, rate limiting, captcha, honeypot, the request log, the
- * plugin op events and the staging gate all work from cms_public alone,
+ * private storage, rate limiting, captcha, honeypot, the request log and
+ * the staging gate all work from cms_public alone,
  * that the projection follows admin writes through the outbox, and —
  * adversarially — that the public side can neither reach cms_admin nor
  * rewrite what the admin published.
@@ -375,14 +375,6 @@ describe("/api/* served from cms_public alone (#635)", () => {
         }[],
     );
     expect(logged.map((l) => l.status_code)).toContain(200);
-    const events = await asPublicAdmin(
-      async (tx) =>
-        (await tx`SELECT operation FROM gateway_plugin_op_events
-                  WHERE plugin_id = ${pluginId}::uuid`) as { operation: string }[],
-    );
-    // #1895 — the admin reads nothing back from visitor calls, so the
-    // gateway writes no op event for them (#1338 kept only baked-data ones).
-    expect(events).toEqual([]);
     expect(data.id).toMatch(/^[0-9a-f-]{36}$/);
     // Nothing of the visitor call landed in the authoring audit trail.
     const audited = await asAdmin(
@@ -686,24 +678,8 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
     expect(rows).toEqual([]);
   });
 
-  it("cannot choose an op event's id or time: the watermark cannot be pushed past real events", async () => {
-    const forged = sql`INSERT INTO gateway_plugin_op_events (id, plugin_id, operation, input_hash, succeeded)
-      VALUES (9223372036854775807, ${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true)`;
-    expect(await attempt(forged)).toMatch(/permission denied/);
-    const backdated = sql`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, created_at)
-      VALUES (${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true, now() - interval '1 day')`;
-    expect(await attempt(backdated)).toMatch(/permission denied/);
-    expect(
-      await attempt(sql`SELECT setval('gateway_plugin_op_events_id_seq', 9000000000)`),
-    ).toMatch(/permission denied/);
-    const legit = sql`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded)
-      VALUES (${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true)`;
-    expect(await attempt(legit)).toBe("ok");
-  });
-
-  it("cannot read back its own request log or op events", async () => {
+  it("cannot read back its own request log", async () => {
     expect(await attempt(sql`SELECT * FROM gateway_request_log`)).toMatch(/permission denied/);
-    expect(await attempt(sql`SELECT * FROM gateway_plugin_op_events`)).toMatch(/permission denied/);
   });
 
   it("a section the admin never published is a loud 503, not an empty answer", async () => {
