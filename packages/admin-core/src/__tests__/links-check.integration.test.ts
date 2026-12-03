@@ -111,6 +111,7 @@ const cleanLighthouse = async (job: AuditJob): Promise<AuditJobResult> => ({
       metrics: sampleMetrics(),
     },
     performanceRuns: [100, 100, 100],
+    renderedText: { ok: true as const, differences: [] },
   })),
   pageErrors: [],
 });

@@ -743,7 +743,11 @@ describe("worker drain", () => {
           jobs.push(job);
           return {
             ok: true,
-            pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+            pages: job.pages.map((p) => ({
+              ...pageResult(p.pageId, {}),
+              url: p.url,
+              renderedText: { ok: true as const, differences: [] },
+            })),
             pageErrors: [],
           };
         },
@@ -796,6 +800,10 @@ describe("worker drain", () => {
                 scores: { ...reduced.scores, performance: scores[o.taskId] },
               }),
             ),
+            // #1886 — the full run also reads the page's rendered text.
+            ...(o.categories === "all"
+              ? { renderedText: { ok: true as const, differences: [] } }
+              : {}),
           };
           store.set(o.resultKey, JSON.stringify(result));
         }
@@ -1026,7 +1034,11 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
   /** Lighthouse that measures every page at 100. */
   const allGood = async (job: AuditJob): Promise<AuditJobResult> => ({
     ok: true,
-    pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+    pages: job.pages.map((p) => ({
+      ...pageResult(p.pageId, {}),
+      url: p.url,
+      renderedText: { ok: true as const, differences: [] },
+    })),
     pageErrors: [],
   });
   const ADMIN = () => ({ adapter, registry });

@@ -18,6 +18,7 @@ import {
   resolveLighthouseChild,
   runAuditJob,
 } from "../lighthouse-runner.js";
+import { RENDERED_TEXT_CAPTURE_BUDGET_MS } from "../rendered-text-capture.js";
 import { sampleMetrics } from "./fixtures/sample-metrics.js";
 
 const dir = mkdtempSync(join(tmpdir(), "caelo-lh-runner-"));
@@ -48,7 +49,7 @@ out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
   measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
     failingAudits: [{ id: "image-alt", title: "alt", score: 0, categories: ["accessibility"] }],
     metrics: ${JSON.stringify(sampleMetrics())} },
-  performanceRuns: [97, 98, 99] });
+  performanceRuns: [97, 98, 99], renderedText: { ok: true, differences: [] } });
 out({ kind: "page-error", pageId: job.pages[0].pageId, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" });
 out({ kind: "done" });`,
     );
@@ -59,6 +60,8 @@ out({ kind: "done" });`,
     expect(r.pages[0]?.measurement.scores.performance).toBe(98);
     expect(r.pages[0]?.performanceRuns).toEqual([97, 98, 99]);
     expect(r.pages[0]?.measurement.metrics).toEqual(sampleMetrics());
+    // #1886 — the page's rendered text reaches the audit with its measurement.
+    expect(r.pages[0]?.renderedText).toEqual({ ok: true, differences: [] });
     expect(r.pageErrors).toEqual([
       { pageId: PAGE_ID, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" },
     ]);
@@ -120,7 +123,7 @@ out({ kind: "done" });`,
 out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
   measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
     failingAudits: [] },
-  performanceRuns: [98] });
+  performanceRuns: [98], renderedText: { ok: true, differences: [] } });
 out({ kind: "done" });`,
     );
     const r = await runAuditJob(job, { childPath: path });
@@ -131,7 +134,7 @@ out({ kind: "done" });`,
   });
 
   it("budgets time per page and run, counting every page's possible confirmation runs", () => {
-    expect(auditTimeoutMs(job)).toBe(30_000 + 5 * 60_000);
+    expect(auditTimeoutMs(job)).toBe(30_000 + 5 * 60_000 + RENDERED_TEXT_CAPTURE_BUDGET_MS);
   });
 });
 
