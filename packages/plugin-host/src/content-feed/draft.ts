@@ -1157,9 +1157,10 @@ interface DraftState {
  * are as they were and its cursor has seen the whole journal, so a drain
  * (each scheduler tick runs one) skips it before claiming or reading
  * anything of it. Every change a write makes is journaled, so the next
- * write ends the skip; what is not journaled (a pass asked for, a recorded
- * failure, a rebuild) is read with the states every drain reads
- * (`content_feed.draft_states`).
+ * write ends the skip, and so does garbage collection that reached the
+ * position (the cursor may need its rebuild); what is not journaled (a
+ * pass asked for, a recorded failure, a rebuild) is read with the states
+ * every drain reads (`content_feed.draft_states`).
  */
 const idleSince = new WeakMap<LoadedPlugin, { readonly at: string; readonly digest: string }>();
 
