@@ -401,6 +401,11 @@ const comment = caeloMissingComment;
 /** #1875 — marker kind of a module template Mustache cannot parse. */
 export const TEMPLATE_UNPARSEABLE = "template-unparseable";
 
+/** #1875 — whether `marker` says a module template could not be parsed (its module renders as nothing). */
+export function isTemplateUnparseableMarker(marker: string): boolean {
+  return marker.startsWith(`${TEMPLATE_UNPARSEABLE}:`);
+}
+
 /** The marker of a template Mustache refused: its message, on one line, at most 160 characters. */
 function templateUnparseableMarker(e: unknown): string {
   const message = e instanceof Error ? e.message : String(e);
