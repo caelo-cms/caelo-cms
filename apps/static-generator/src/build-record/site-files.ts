@@ -19,9 +19,11 @@ import { type CspPageFacts, CspScanner } from "../security-headers-pass.js";
 import { SITEMAP_IMAGE_NS } from "../sitemap-images.js";
 import {
   latestLastmod,
+  SITEMAP_PART_URLS,
   type SitemapPartRef,
   sitemapIndexXml,
   sitemapPartOf,
+  sitemapSplitFor,
 } from "../sitemap-index.js";
 import type { ExtraSitemaps } from "../structured-data-pass.js";
 import type { PageEntries, PageMediaRef } from "./entries.js";
@@ -47,7 +49,7 @@ const byKey =
 /** One page's sitemap entries, with its sort key and part. */
 interface SitemapEntry {
   readonly path: string;
-  readonly part: string;
+  readonly pageId: string;
   readonly xml: readonly string[];
   readonly images: boolean;
 }
@@ -90,7 +92,7 @@ export class SiteFiles {
       // The page id breaks a tie, so the order never depends on which pages a Stage built.
       this.#sitemap.push({
         path: `${e.path}\u0000${pageId}`,
-        part: sitemapPartOf(pageId),
+        pageId,
         xml: e.sitemap,
         images: e.sitemapImages === true,
       });
@@ -127,14 +129,25 @@ export class SiteFiles {
   /**
    * #1879 — the sitemap: an index (`sitemap.xml`) and its parts by page-id
    * bucket (sitemap-index.ts), each a `<urlset>` over its indexable pages
-   * and their indexable follow-up pages, by path.
+   * and their indexable follow-up pages, by path. The number of parts
+   * follows the URL count (`partUrls` a part, about).
    */
-  sitemapFiles(siteBaseUrl: string): { index: string; parts: Map<string, string> } {
+  sitemapFiles(
+    siteBaseUrl: string,
+    partUrls = SITEMAP_PART_URLS,
+  ): { index: string; parts: Map<string, string> } {
+    // Each entry is one `<url>` block, or its lines one by one.
+    const urls = this.#sitemap.reduce(
+      (n, e) => n + e.xml.reduce((m, block) => m + (block.match(/<url>/g)?.length ?? 0), 0),
+      0,
+    );
+    const split = sitemapSplitFor(urls, partUrls);
     const byPart = new Map<string, SitemapEntry[]>();
     for (const e of this.#sitemap) {
-      const list = byPart.get(e.part);
+      const part = sitemapPartOf(e.pageId, split);
+      const list = byPart.get(part);
       if (list) list.push(e);
-      else byPart.set(e.part, [e]);
+      else byPart.set(part, [e]);
     }
     const parts = new Map<string, string>();
     const refs: SitemapPartRef[] = [];

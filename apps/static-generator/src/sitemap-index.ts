@@ -5,28 +5,61 @@
  *
  * One `<urlset>` holds at most 50,000 URLs and 50 MB, so a large site with
  * paginated overviews outgrows a single sitemap. `sitemap.xml` is a
- * `<sitemapindex>`, and the pages' entries live in parts by page-id bucket:
- * a page's part is the first two hex digits of its id, a fixed function, so
- * a page stays in its part and a Stage that changes one page writes that
- * part and the index, nothing else of the sitemap. 256 buckets keep every
- * part far under the protocol's limits at 50,000 pages (about 200 pages a
- * part), and robots.txt names the index, as it named the sitemap before.
+ * `<sitemapindex>`, and the pages' entries live in parts by page-id bucket.
+ * The number of parts follows the site's size: one part up to
+ * {@link SITEMAP_PART_URLS} URLs, then 16 (a page's part is its id's first
+ * hex digit), then 256 (its first two), so a part holds about 2,000 URLs at
+ * most and stays far below the protocol's limit until millions of pages.
+ * Within one size a page stays in its part, and a Stage that changes one
+ * page writes that part and the index, nothing else of the sitemap. A Stage
+ * that crosses a size writes every part anew under its new name (the old
+ * parts leave the build with it); that is a few files, once.
  *
- * Every reader of the sitemap (the plugin-data build, the quality checks)
- * reads the index and its parts through {@link readWholeSitemap} or
- * {@link sitemapPartOf}.
+ * robots.txt names the index, as it named the sitemap before. Every reader
+ * of the sitemap (the plugin-data build, the quality checks) reads the
+ * index and its parts through {@link readWholeSitemap} or
+ * {@link sitemapPartIn}.
  */
 
 /** The file robots.txt names: the index. */
 export const SITEMAP_INDEX_FILE = "sitemap.xml";
 
-const PART_FILE = /^sitemap-pages-[0-9a-f]{2}\.xml$/;
+/** About how many URLs a part holds before the sitemap is split further. */
+export const SITEMAP_PART_URLS = 2_000;
 
-/** The part that holds a page's entries (its id's first two hex digits). */
-export function sitemapPartOf(pageId: string): string {
-  const bucket = pageId.slice(0, 2).toLowerCase();
-  if (!/^[0-9a-f]{2}$/.test(bucket))
-    throw new Error(`sitemap-index: page id "${pageId}" does not start with two hex digits`);
+/** How many hex digits of a page id name its part: one part, 16 or 256. */
+export type SitemapSplit = 0 | 1 | 2;
+
+const PART_FILE = /^sitemap-pages(?:-([0-9a-f]{1,2}))?\.xml$/;
+
+/** The split for a sitemap of `urlCount` URLs. */
+export function sitemapSplitFor(urlCount: number, partUrls = SITEMAP_PART_URLS): SitemapSplit {
+  if (urlCount <= partUrls) return 0;
+  if (urlCount <= 16 * partUrls) return 1;
+  return 2;
+}
+
+/**
+ * About how many URLs a part holds in this run: {@link SITEMAP_PART_URLS},
+ * or the count `CAELO_SITEMAP_PART_URLS` sets (tests split small sites).
+ */
+export function sitemapPartUrlsOf(env: Readonly<Record<string, string | undefined>>): number {
+  const set = env.CAELO_SITEMAP_PART_URLS;
+  if (set === undefined) return SITEMAP_PART_URLS;
+  const n = Number(set);
+  if (!Number.isInteger(n) || n < 1)
+    throw new Error(
+      `static-generator: CAELO_SITEMAP_PART_URLS must be a whole number of URLs, not "${set}"`,
+    );
+  return n;
+}
+
+/** The part that holds a page's entries under a split. */
+export function sitemapPartOf(pageId: string, split: SitemapSplit): string {
+  if (split === 0) return "sitemap-pages.xml";
+  const bucket = pageId.slice(0, split).toLowerCase();
+  if (!/^[0-9a-f]+$/.test(bucket))
+    throw new Error(`sitemap-index: page id "${pageId}" does not start with hex digits`);
   return `sitemap-pages-${bucket}.xml`;
 }
 
@@ -88,6 +121,17 @@ export function sitemapPartFiles(indexXml: string): string[] {
     if (isSitemapPart(file)) out.push(file);
   }
   return out;
+}
+
+/**
+ * The part of an index that holds a page's entries, by the split its parts'
+ * names show; null when the index lists no part.
+ */
+export function sitemapPartIn(indexXml: string, pageId: string): string | null {
+  const [first] = sitemapPartFiles(indexXml);
+  if (first === undefined) return null;
+  const split = (PART_FILE.exec(first)?.[1]?.length ?? 0) as SitemapSplit;
+  return sitemapPartOf(pageId, split);
 }
 
 /**

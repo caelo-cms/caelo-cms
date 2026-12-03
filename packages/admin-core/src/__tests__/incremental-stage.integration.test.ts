@@ -19,10 +19,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
-import { isSitemapPart, sitemapPartOf } from "@caelo-cms/static-generator";
+import { isSitemapPart, sitemapPartIn } from "@caelo-cms/static-generator";
 import { OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881-${Date.now().toString(36)}`;
@@ -75,18 +75,25 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
   }, 180_000);
 
   it("one page's content writes its sitemap part and the index, and keeps every other part (#1879)", async () => {
-    const before = await site.stage();
-    await site.body(site.ids.team as string, "The team, once more in other words", null);
-    const after = await site.stage();
-    expect(after.plan).toMatchObject({ kind: "incremental", rendered: 1 });
-    // A kept file is the last Stage's file (a hard link, the same inode).
-    const written = (file: string) =>
-      statSync(join(after.buildDir, file)).ino !== statSync(join(before.buildDir, file)).ino;
-    const parts = readdirSync(after.buildDir).filter(isSitemapPart);
-    expect(parts.length).toBeGreaterThan(1);
-    expect(parts.filter(written)).toEqual([sitemapPartOf(site.ids.team as string)]);
-    expect(written("sitemap.xml")).toBe(true);
-    await site.expectOracleEquals(after);
+    // A part per URL or two: this small site is split as a large one is.
+    process.env.CAELO_SITEMAP_PART_URLS = "1";
+    try {
+      const before = await site.stage();
+      await site.body(site.ids.team as string, "The team, once more in other words", null);
+      const after = await site.stage();
+      expect(after.plan).toMatchObject({ kind: "incremental", rendered: 1 });
+      // A kept file is the last Stage's file (a hard link, the same inode).
+      const written = (file: string) =>
+        statSync(join(after.buildDir, file)).ino !== statSync(join(before.buildDir, file)).ino;
+      const parts = readdirSync(after.buildDir).filter(isSitemapPart);
+      expect(parts.length).toBeGreaterThan(1);
+      const index = readFileSync(join(after.buildDir, "sitemap.xml"), "utf8");
+      expect(parts.filter(written)).toEqual([sitemapPartIn(index, site.ids.team as string)]);
+      expect(written("sitemap.xml")).toBe(true);
+      await site.expectOracleEquals(after);
+    } finally {
+      delete process.env.CAELO_SITEMAP_PART_URLS;
+    }
   }, 180_000);
 
   it("a news page's content: it and the overview listing it, not the home page that shows the two latest", async () => {

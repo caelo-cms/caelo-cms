@@ -44,7 +44,7 @@ import {
   BUILD_INTERNAL_FILES,
   findBakeRegions,
   replaceBakeRegions,
-  sitemapPartOf,
+  sitemapPartIn,
 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { setDeployBridge } from "../ops/deploy.js";
@@ -543,7 +543,7 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
     // live record move with the page whose baked content changed, and only
     // its entries do.
     // #1879 — of the sitemap, the index and the part that holds the page.
-    const homePart = sitemapPartOf(homeId);
+    const homePart = sitemapPartIn(base.get("sitemap.xml")?.toString("utf8") ?? "", homeId) ?? "";
     const searchFiles = new Set(["sitemap.xml", homePart, "feed.xml"]);
     for (const [path, body] of base) {
       if (BUILD_INTERNAL_FILES.has(path)) continue;

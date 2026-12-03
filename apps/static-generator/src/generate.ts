@@ -11,7 +11,7 @@ import {
   pagesMissingMetaDescription,
 } from "./missing-meta-descriptions.js";
 import { PageOutputCollector } from "./page-output.js";
-import { SITEMAP_INDEX_FILE } from "./sitemap-index.js";
+import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "./sitemap-index.js";
 
 /**
  * Static generator entry point. Takes a transaction handle on `cms_admin`
@@ -1983,7 +1983,7 @@ async function buildSite(
   // the index.
   const sitemapHashes: Record<string, string> = {};
   if (sitemapEmitted) {
-    const sitemap = siteFiles.sitemapFiles(seoSettings.siteBaseUrl);
+    const sitemap = siteFiles.sitemapFiles(seoSettings.siteBaseUrl, sitemapPartUrlsOf(process.env));
     const base = plan?.kind === "incremental" ? buildPlan?.base : null;
     for (const [file, xml] of sitemap.parts) {
       if (servedPaths.has(file))

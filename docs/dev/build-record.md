@@ -81,9 +81,11 @@ A Stage that keeps a page takes its files from the build staging serves,
 unread: self-hosted hard-links them from `builds/<baseRunId>`, Google Cloud
 Storage copies them server side from the served slot, Firebase Hosting lists
 them by hash (`BuildOutput.keep`, `BuildUpload.keep`). The sitemap is an index
-(`sitemap.xml`) over parts by page-id bucket (`sitemap-index.ts`): a part whose
-bytes the last Stage shipped is kept too, so a one-page change writes its part
-and the index. Every reader of the sitemap follows the index
+(`sitemap.xml`) over parts by page-id bucket (`sitemap-index.ts`): one part up
+to about 2,000 URLs, then 16 (the id's first hex digit), then 256 (its first
+two), so a part holds about 2,000 URLs at most. A part whose bytes the last
+Stage shipped is kept too, so a one-page change writes its part and the index;
+a Stage that crosses a size writes every part anew under its new name. Every reader of the sitemap follows the index
 (`readWholeSitemap`, `sitemapPartOf`).
 
 ## Checks that keep it honest

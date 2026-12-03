@@ -131,7 +131,7 @@ export {
   readWholeSitemap,
   SITEMAP_INDEX_FILE,
   sitemapPartFiles,
-  sitemapPartOf,
+  sitemapPartIn,
 } from "./sitemap-index.js";
 export { ExtraSitemaps } from "./structured-data-pass.js";
 // #1877 — the mirror into `current/` by hard links; the self-hosted

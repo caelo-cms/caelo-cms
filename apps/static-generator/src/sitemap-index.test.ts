@@ -16,18 +16,23 @@ import {
   readWholeSitemap,
   SITEMAP_INDEX_FILE,
   sitemapPartFiles,
+  sitemapPartIn,
   sitemapPartOf,
+  sitemapSplitFor,
 } from "./sitemap-index.js";
 import { ExtraSitemaps } from "./structured-data-pass.js";
 
 const BASE = "https://example.com";
 
+/** A page's entry as the SEO pass writes it: one `<url>` block. */
 function entry(n: number, lastmod: string): string[] {
   return [
-    "  <url>",
-    `    <loc>${BASE}/p-${n}/</loc>`,
-    `    <lastmod>${lastmod}</lastmod>`,
-    "  </url>",
+    [
+      "  <url>",
+      `    <loc>${BASE}/p-${n}/</loc>`,
+      `    <lastmod>${lastmod}</lastmod>`,
+      "  </url>",
+    ].join("\n"),
   ];
 }
 
@@ -57,12 +62,14 @@ describe("the sitemap index (#1879)", () => {
     n,
     lastmod: `2026-11-${String((n % 28) + 1).padStart(2, "0")}T10:00:00.000Z`,
   }));
-  const { index, parts } = siteOf(pages).sitemapFiles(BASE);
+  // About 100 URLs a part: 600 pages are split in 16 parts.
+  const { index, parts } = siteOf(pages).sitemapFiles(BASE, 100);
 
   it("puts every page in exactly one part, the one its id names", () => {
     for (const p of pages) {
       const holding = [...parts].filter(([, xml]) => xml.includes(`<loc>${BASE}/p-${p.n}/</loc>`));
-      expect(holding.map(([file]) => file)).toEqual([sitemapPartOf(p.id)]);
+      expect(holding.map(([file]) => file)).toEqual([sitemapPartOf(p.id, 1)]);
+      expect(sitemapPartIn(index, p.id)).toBe(sitemapPartOf(p.id, 1));
     }
   });
 
@@ -85,7 +92,7 @@ describe("the sitemap index (#1879)", () => {
   });
 
   it("is the same whatever order the pages came in", () => {
-    const again = siteOf([...pages].reverse()).sitemapFiles(BASE);
+    const again = siteOf([...pages].reverse()).sitemapFiles(BASE, 100);
     expect(again.index).toBe(index);
     expect([...again.parts]).toEqual([...parts]);
   });
@@ -111,10 +118,35 @@ describe("the sitemap index (#1879)", () => {
     );
   });
 
-  it("names parts by the first two hex digits of a page id", () => {
-    expect(sitemapPartOf("ab12cd34-0000-4000-8000-000000000000")).toBe("sitemap-pages-ab.xml");
-    expect(isSitemapPart("sitemap-pages-ab.xml")).toBe(true);
+  it("names parts by as many hex digits of a page id as the split takes", () => {
+    const id = "ab12cd34-0000-4000-8000-000000000000";
+    expect(sitemapPartOf(id, 0)).toBe("sitemap-pages.xml");
+    expect(sitemapPartOf(id, 1)).toBe("sitemap-pages-a.xml");
+    expect(sitemapPartOf(id, 2)).toBe("sitemap-pages-ab.xml");
+    for (const f of ["sitemap-pages.xml", "sitemap-pages-a.xml", "sitemap-pages-ab.xml"])
+      expect(isSitemapPart(f)).toBe(true);
     expect(isSitemapPart("sitemap-news.xml")).toBe(false);
-    expect(() => sitemapPartOf("not-an-id")).toThrow();
+    expect(() => sitemapPartOf("not-an-id", 2)).toThrow();
+  });
+
+  it("sizes the parts to the site: one up to 2,000 URLs, then 16, then 256", () => {
+    expect([2_000, 2_001, 32_000, 32_001].map((n) => sitemapSplitFor(n))).toEqual([0, 1, 1, 2]);
+    for (const [count, partCount] of [
+      [600, 1],
+      [5_000, 16],
+      [32_000, 16],
+      [40_000, 256],
+    ] as const) {
+      const many = Array.from({ length: count }, (_, n) => ({
+        id: randomUUID(),
+        n,
+        lastmod: "2026-11-01T10:00:00.000Z",
+      }));
+      const split = siteOf(many).sitemapFiles(BASE);
+      expect({ count, parts: split.parts.size }).toEqual({ count, parts: partCount });
+      // About 2,000 URLs a part at most, far below the protocol's 50,000.
+      for (const xml of split.parts.values())
+        expect(xml.split("<url>").length - 1).toBeLessThanOrEqual(2_500);
+    }
   });
 });

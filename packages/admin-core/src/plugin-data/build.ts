@@ -119,7 +119,7 @@ import {
   replaceBakeRegions,
   SITEMAP_INDEX_FILE,
   sitemapPartFiles,
-  sitemapPartOf,
+  sitemapPartIn,
   updateAtomFeed,
 } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
@@ -486,25 +486,32 @@ async function patchSearchFiles(args: {
       Buffer.from(setArticleModifiedTime(body.toString("utf8"), changedAt), "utf8"),
     );
   }
-  // #1879 — each page's entry lives in its part of the sitemap; the index
-  // dates each part by its latest entry.
-  const byPart = new Map<string, Map<string, string>>();
-  for (const c of changes) {
-    const part = sitemapPartOf(c.pageId);
-    const urls = byPart.get(part) ?? byPart.set(part, new Map()).get(part);
-    urls?.set(c.url, changedAt);
-  }
   const files = await publisher.readLiveFiles({
     target,
     live,
-    paths: [SITEMAP_INDEX_FILE, ...byPart.keys(), FEED_FILE],
+    paths: [SITEMAP_INDEX_FILE, FEED_FILE],
   });
   const index = files.get(SITEMAP_INDEX_FILE)?.toString("utf8");
   if (index?.includes("<sitemapindex")) {
+    // #1879 — each page's entry lives in the part of the live sitemap that
+    // holds it (the index's part names show how many parts there are); the
+    // index dates each part by its latest entry.
+    const byPart = new Map<string, Map<string, string>>();
+    for (const c of changes) {
+      const part = sitemapPartIn(index, c.pageId);
+      if (part === null) continue;
+      const urls = byPart.get(part) ?? byPart.set(part, new Map()).get(part);
+      urls?.set(c.url, changedAt);
+    }
     const listed = new Set(sitemapPartFiles(index));
+    const parts = await publisher.readLiveFiles({
+      target,
+      live,
+      paths: [...byPart.keys()].filter((part) => listed.has(part)),
+    });
     const moved = new Map<string, string>();
     for (const [part, urls] of byPart) {
-      const body = files.get(part);
+      const body = parts.get(part);
       if (!body || !listed.has(part)) continue;
       const before = body.toString("utf8");
       const next = patchSitemapLastmod(before, urls);
