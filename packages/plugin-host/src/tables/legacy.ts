@@ -10,9 +10,20 @@
  *    (the emitter adds it without a default, which a table with rows
  *    refuses); a table that loses its draft has its branch-created rows
  *    moved to the main line, so the never-branched rule can hold.
- * 2. **Old inbox and visitor-state tables** stay where they are: the
- *    outside DDL alters them in place, their rows are pending, and the
- *    collect takes them normally (with `environment` from the database).
+ * 2. **Old inbox and visitor-state tables**, after the admin DDL and
+ *    before the outside DDL (`legacy-history.ts`): an old table of a
+ *    collect or both table that the outside DDL has not altered yet has
+ *    its rows copied straight into the admin twin by id, never through
+ *    the collect, whose window would date them to the update: with their
+ *    time, every declared column the old table has (also those visitors
+ *    never wrote: a status, a parent) and `environment` from the database
+ *    the row came from, every value validated as untrusted. A collect
+ *    table's copied rows are then deleted outside; a both table's stay,
+ *    holding the check values the gateway reads, and the collect later
+ *    brings in only what visitors change. A declared list column still
+ *    stored as jsonb is converted to its array type. Then the outside DDL
+ *    alters the table in place. The core blocks' own tables have their
+ *    own step around it (`block-legacy.ts`).
  * 3. **After the DDL** (`moveLegacyRows`): an old public table whose
  *    format-2 table has no outside twin (a `private` or `published` table
  *    that now lives in the admin) is copied into the admin twin once,
@@ -39,6 +50,7 @@
 import {
   type PluginTableDecl,
   type PluginTables,
+  tableDirectionKind,
   tableHasDraft,
   tableHasEnvironment,
   tableHasOutsideTwin,
@@ -53,6 +65,7 @@ import {
   uuidArray,
 } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
+import { PLUGIN_TABLE_ENVIRONMENTS } from "@caelo-cms/shared/plugin-tables";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { pluginTablesSchema, tablesContext } from "./collect.js";
@@ -68,7 +81,7 @@ import {
 
 const SYSTEM_ONLY = ["system"] as const;
 /** Rows one copy step moves. */
-const LEGACY_BATCH_ROWS = 1000;
+export const LEGACY_BATCH_ROWS = 1000;
 
 const prepareOp = defineOperation({
   name: "plugin_tables.legacy_prepare",
@@ -215,8 +228,13 @@ const insertOp = defineOperation({
        * held), and `types`' columns.
        */
       rows: z.array(z.record(z.string(), z.unknown())).max(LEGACY_BATCH_ROWS),
-      /** The table has `environment`: legacy rows are the live site's. */
-      environment: z.boolean(),
+      /**
+       * The rows' `environment` on a table that has one (the database a
+       * public row came from; `live` for the rows core kept), else null.
+       */
+      environment: z.enum(PLUGIN_TABLE_ENVIRONMENTS).nullable(),
+      /** A collect or both table: the rows came from outside, stamped `caelo_collected_at`. */
+      collected: z.boolean(),
       /** `plugin_legacy_rows` ids to delete in the same transaction. */
       consumed: z.array(z.string().uuid()).max(LEGACY_BATCH_ROWS),
       slug: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
@@ -231,12 +249,17 @@ const insertOp = defineOperation({
         ["created_at", "timestamptz"],
         ["caelo_import_id", "uuid"],
       ]);
-      const host = input.environment ? `, "environment", "caelo_collected_at"` : "";
-      const hostValues = input.environment ? `, 'live', now()` : "";
+      const environment =
+        input.environment === null
+          ? { col: sql.raw(""), value: sql.raw("") }
+          : { col: sql.raw(`, "environment"`), value: sql`, ${input.environment}::text` };
+      const collected = input.collected
+        ? { col: sql.raw(`, "caelo_collected_at"`), value: sql.raw(", now()") }
+        : { col: sql.raw(""), value: sql.raw("") };
       const rows = (await tx.execute(sql`
         INSERT INTO ${fqTable(input.schema, input.table)}
-          ("id", "created_at", "caelo_import_id"${sql.raw(host)}${sql.raw(names.map((n) => `, ${col(n)}`).join(""))})
-        SELECT r."id", COALESCE(r."created_at", now()), r."caelo_import_id"${sql.raw(hostValues)}${sql.raw(names.map((n) => `, r.${col(n)}`).join(""))}
+          ("id", "created_at", "caelo_import_id"${environment.col}${collected.col}${sql.raw(names.map((n) => `, ${col(n)}`).join(""))})
+        SELECT r."id", COALESCE(r."created_at", now()), r."caelo_import_id"${environment.value}${collected.value}${sql.raw(names.map((n) => `, r.${col(n)}`).join(""))}
           FROM jsonb_to_recordset((${JSON.stringify(input.rows)}::text)::jsonb) AS r(${defs})
         ON CONFLICT (id) DO NOTHING
         RETURNING id
@@ -357,7 +380,12 @@ export interface LegacyInfra {
   readonly registry: OperationRegistry;
 }
 
-async function run<T>(
+/**
+ * Run one of the legacy step's operations as the host, in `adapter`'s
+ * database; throws with the operation's message when it fails, which
+ * fails the plugin's load (the next load runs the step again).
+ */
+export async function runLegacyOp<T>(
   infra: LegacyInfra,
   adapter: DatabaseAdapter,
   pluginId: string,
@@ -382,7 +410,7 @@ export async function prepareAdminTwins(
   plugin: { readonly pluginId: string; readonly slug: string },
   tables: PluginTables,
 ): Promise<{ environmentAdded: string[]; unbranched: number }> {
-  return run(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.prepare, {
+  return runLegacyOp(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.prepare, {
     schema: pluginTablesSchema(plugin.slug),
     tables: Object.entries(tables).map(([table, decl]) => ({
       table,
@@ -413,10 +441,17 @@ function legacyRow(
   return { ...row, ...values };
 }
 
-function typesOf(decl: PluginTableDecl): Record<string, string> {
+/** A table's declared columns with their storage types, as the insert takes them. */
+export function legacyColumnTypes(decl: PluginTableDecl): Record<string, string> {
   return Object.fromEntries(
     Object.entries(decl.columns).map(([c, spec]) => [c, storageColumnType(spec)]),
   );
+}
+
+/** A collect or both table: its admin twin stamps the rows that came from outside (`caelo_collected_at`). */
+export function isCollectedTable(decl: PluginTableDecl): boolean {
+  const kind = tableDirectionKind(decl);
+  return kind === "collect" || kind === "both";
 }
 
 /** The columns a `publish release` table hands visitors, or null for any other table. */
@@ -450,7 +485,7 @@ async function carryReleasedRows(
       environment === "live"
         ? liveExisting
         : (
-            await run<{ existing: string[] }>(
+            await runLegacyOp<{ existing: string[] }>(
               infra,
               adapter,
               plugin.pluginId,
@@ -466,7 +501,7 @@ async function carryReleasedRows(
       const columns = releaseColumnsOf(decl) ?? [];
       let afterId: string | null = null;
       for (;;) {
-        const page: { rows: Record<string, unknown>[] } = await run(
+        const page: { rows: Record<string, unknown>[] } = await runLegacyOp(
           infra,
           adapter,
           plugin.pluginId,
@@ -484,7 +519,7 @@ async function carryReleasedRows(
             row_id: String(r.id),
             row: Object.fromEntries(["id", ...columns].filter((c) => c in r).map((c) => [c, r[c]])),
           }));
-        await run(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.carryRelease, {
+        await runLegacyOp(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.carryRelease, {
           pluginId: plugin.pluginId,
           environment,
           rows,
@@ -518,7 +553,7 @@ export async function moveLegacyRows(
   };
   const adminOnly = Object.entries(tables).filter(([, d]) => !tableHasOutsideTwin(d));
   const droppedTables: string[] = [];
-  const live = await run<{ existing: string[] }>(
+  const live = await runLegacyOp<{ existing: string[] }>(
     infra,
     infra.adapter,
     plugin.pluginId,
@@ -529,7 +564,7 @@ export async function moveLegacyRows(
     const decl = tables[table] as PluginTableDecl;
     let afterId: string | null = null;
     for (;;) {
-      const page: { rows: Record<string, unknown>[] } = await run(
+      const page: { rows: Record<string, unknown>[] } = await runLegacyOp(
         infra,
         infra.adapter,
         plugin.pluginId,
@@ -539,7 +574,7 @@ export async function moveLegacyRows(
       if (page.rows.length === 0) break;
       const good = page.rows.map((r) => legacyRow(table, decl, r)).filter((r) => r !== null);
       count(dropped, table, page.rows.length - good.length);
-      const r = await run<{ inserted: number }>(
+      const r = await runLegacyOp<{ inserted: number }>(
         infra,
         infra.adapter,
         plugin.pluginId,
@@ -547,9 +582,11 @@ export async function moveLegacyRows(
         {
           schema,
           table,
-          types: typesOf(decl),
+          types: legacyColumnTypes(decl),
           rows: good,
-          environment: tableHasEnvironment(decl),
+          // Tables without an outside twin have no environment.
+          environment: null,
+          collected: false,
           consumed: [],
           slug: plugin.slug,
         },
@@ -569,7 +606,7 @@ export async function moveLegacyRows(
       adapter === infra.adapter
         ? live.existing
         : (
-            await run<{ existing: string[] }>(
+            await runLegacyOp<{ existing: string[] }>(
               infra,
               adapter,
               plugin.pluginId,
@@ -581,13 +618,13 @@ export async function moveLegacyRows(
             )
           ).existing;
     for (const table of here) {
-      await run(infra, adapter, plugin.pluginId, LEGACY_OPS.dropPublic, { schema, table });
+      await runLegacyOp(infra, adapter, plugin.pluginId, LEGACY_OPS.dropPublic, { schema, table });
       if (!droppedTables.includes(table)) droppedTables.push(table);
     }
   }
   for (const [table, decl] of Object.entries(tables)) {
     for (;;) {
-      const page = await run<{ rows: { id: string; values: unknown }[] }>(
+      const page = await runLegacyOp<{ rows: { id: string; values: unknown }[] }>(
         infra,
         infra.adapter,
         plugin.pluginId,
@@ -613,7 +650,7 @@ export async function moveLegacyRows(
         good.push(imported.success ? { ...parsed, caelo_import_id: imported.data } : parsed);
       }
       count(dropped, table, page.rows.length - good.length);
-      const r = await run<{ inserted: number }>(
+      const r = await runLegacyOp<{ inserted: number }>(
         infra,
         infra.adapter,
         plugin.pluginId,
@@ -621,9 +658,11 @@ export async function moveLegacyRows(
         {
           schema,
           table,
-          types: typesOf(decl),
+          types: legacyColumnTypes(decl),
           rows: good,
-          environment: tableHasEnvironment(decl),
+          // Core kept the live site's rows.
+          environment: tableHasEnvironment(decl) ? "live" : null,
+          collected: isCollectedTable(decl),
           consumed: page.rows.map((p) => p.id),
           slug: plugin.slug,
         },

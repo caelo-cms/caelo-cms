@@ -10,9 +10,10 @@
  * Adversarial: the plugin cannot send a mail it did not declare, add a
  * recipient to its team mail, send a free-form mail or HTML outside the
  * mail rules, mail from a render or a content-feed call, or send past the
- * daily cap the Owner approved with it; parallel sends cannot overshoot
- * that cap, a package without a cap is not staged, and a plugin whose
- * approved version holds no cap sends nothing.
+ * daily cap the Owner approved with it, nor past the lower cap the Owner
+ * set for it afterwards; parallel sends cannot overshoot that cap, a
+ * package without a cap is not staged, and a plugin whose approved version
+ * holds no cap sends nothing.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -349,7 +350,11 @@ describe("#1735 — an installed plugin sends its declared mails", () => {
     expect(out[2]).toEqual({
       sent: 0,
       skipped: { "plugin-cap": 1 },
-      notes: [expect.stringContaining("daily mail cap (2 in any 24 hours)")],
+      notes: [
+        expect.stringContaining(
+          "daily mail cap approved with it (2 in any 24 hours): 2 of its mails went out",
+        ),
+      ],
     });
     expect(sent.map((s) => s.to)).toEqual(["one@example.test", "two@example.test"]);
     expect((await ledgerOf(capId)).map((r) => r.outcome)).toEqual(["sent", "sent"]);
@@ -373,6 +378,39 @@ describe("#1735 — an installed plugin sends its declared mails", () => {
     );
     expect(results.reduce((n, r) => n + r.sent, 0)).toBe(2);
     expect(results.filter((r) => r.skipped["plugin-cap"] === 1)).toHaveLength(6);
+  });
+
+  it("the Owner's lower cap holds an installed plugin to less than its receipt (#1735)", async () => {
+    sent.length = 0;
+    const setCap = async (dailyCap: number | null) =>
+      call("plugins.set_mail_cap", { pluginId: newsId, dailyCap }, await owner());
+    // Above the receipt's 100: refused, with the new-version step.
+    const above = await execute(registry, adapter, await owner(), "plugins.set_mail_cap", {
+      pluginId: newsId,
+      dailyCap: 101,
+    });
+    expect(above.ok ? "" : JSON.stringify(above.error)).toContain(
+      "101 is above the 100 mails a day approved with plugin",
+    );
+    await onAdmin((tx) => tx`DELETE FROM public_mail_deliveries WHERE plugin_id = ${newsId}::uuid`);
+    await setCap(1);
+    const first = await run("ext-news", "campaign", worker, { to: "o1@example.test" });
+    expect(first.ok ? first.value : first.error).toEqual({ sent: 1, skipped: {} });
+    const second = await run("ext-news", "campaign", worker, { to: "o2@example.test" });
+    expect(second.ok ? second.value : second.error).toEqual({
+      sent: 0,
+      skipped: { "plugin-cap": 1 },
+      notes: [
+        expect.stringContaining(
+          "the daily mail cap the Owner set for it (1 in any 24 hours, below the 100 approved with it): 1 of its mails went out",
+        ),
+      ],
+    });
+    expect(sent.map((m) => m.to)).toEqual(["o1@example.test"]);
+    // Cleared, the receipt's cap binds again.
+    await setCap(null);
+    const third = await run("ext-news", "campaign", worker, { to: "o3@example.test" });
+    expect(third.ok ? third.value : third.error).toEqual({ sent: 1, skipped: {} });
   });
 
   it("a plugin whose approved version holds no cap books nothing; a shipped plugin's cap is its manifest's", async () => {
@@ -399,7 +437,7 @@ describe("#1735 — an installed plugin sends its declared mails", () => {
     expect(first.ok && "deliveryId" in first.value).toBe(true);
     expect(await reserve(shipped, 2)).toEqual({
       ok: true,
-      value: { refused: "plugin-cap", cap: 1 },
+      value: { refused: "plugin-cap", cap: 1, capSource: "granted", count: 1 },
     });
     // A test mail to the acting human is the Owner's own check, never capped by the plugin.
     const test = await execute(

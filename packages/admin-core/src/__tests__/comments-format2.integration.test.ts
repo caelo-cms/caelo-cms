@@ -6,7 +6,8 @@
  * real Stage and the plugin-data tick, on real Postgres:
  *
  * - the legacy step takes over a format-1 install: the comments waiting in
- *   the old public inbox (live and staging) are collected, and the approved
+ *   the old public inbox (live and staging) move into the admin with their
+ *   time and their database's environment, and the approved
  *   comments core kept (`plugin_legacy_rows`, from `comment_archive`)
  *   arrive with their dates and their import;
  * - a visitor's comment on the live and on the staging site lands outside
@@ -240,10 +241,12 @@ async function seedFormatOne(): Promise<void> {
       url,
       async (tx) => {
         await tx.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
+        // As format 1 created it: no created_at; its `timestamp` was NOT NULL DEFAULT now().
         await tx.unsafe(`
           CREATE TABLE "${SCHEMA}".comments (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
             page_id text, parent_id text, author_name text, content text,
-            status text, submitted_at timestamptz DEFAULT now(), created_at timestamptz DEFAULT now());
+            status text CHECK (status IN ('pending', 'approved', 'rejected', 'spam')),
+            submitted_at timestamptz NOT NULL DEFAULT now());
           CREATE TABLE "${SCHEMA}".comment_meta (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
             page_id text, count_approved integer, last_approved_at timestamptz);`);
         for (const [author, content] of rows)
@@ -429,7 +432,7 @@ describe("comments 2.0 takes over a 1.x install (epic #1893 legacy step)", () =>
     });
   });
 
-  it("collects the comments that waited in the old inbox, live and staging, as waiting", async () => {
+  it("moves the comments that waited in the old inbox, live and staging, as waiting, with their time", async () => {
     const { comments } = await panel<{ comments: { author_name: string; environment: string }[] }>(
       "list_pending",
       {},
@@ -442,11 +445,12 @@ describe("comments 2.0 takes over a 1.x install (epic #1893 legacy step)", () =>
       ["Stan", "staging"],
     ]);
     const olga = (await adminComments()).find((r) => r.author_name === "Olga");
-    // The page, name and text arrive; the team columns of format 1 do not
-    // (the outside DDL drops them before the collect), and the time is the
-    // collect window's: a known loss of the legacy step.
+    // The legacy step copies them before the outside DDL drops the team's
+    // columns: the time format 1 wrote them, a waiting status (empty in
+    // format 2) and no parent (format 1's empty one).
     expect(olga).toMatchObject({ content: "Waiting since 1.x", status: null, parent_id: null });
-    expect(olga?.submitted_at.getTime()).toBeGreaterThan(Date.parse("2025-06-01T00:00:00Z"));
+    expect(olga?.submitted_at.toISOString()).toBe("2025-01-02T03:04:05.000Z");
+    expect(olga?.created_at.toISOString()).toBe("2025-01-02T03:04:05.000Z");
     expect(await outsideCount(PUBLIC_ADMIN_URL as string)).toBe(0);
     expect(await outsideCount(STAGING_ADMIN_URL as string)).toBe(0);
     // The old outside table keeps only what visitors write.
@@ -560,13 +564,13 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     const html = await livePage();
     expect(html).toContain(">Kommentare</h2>");
     expect(html).toContain(`data-page-id="${pageId}"`);
-    // Approved and live only, newest first: Otto and Olga were collected
-    // now, Ada and Imre keep their 2025/2019 dates. Imre came with an
-    // import this install does not know, so no release shows it; Vera's
-    // staging comment, approved, never shows.
+    // Approved and live only, newest first: Ada keeps her March 2025 date,
+    // Otto and Olga their January one from the old inbox, Imre 2019. Imre
+    // came with an import this install does not know, so no release shows
+    // it; Vera's staging comment, approved, never shows.
     const authors = await liveAuthors();
     expect(new Set(authors)).toEqual(new Set(["Otto", "Olga", "Ada"]));
-    expect(authors.at(-1)).toBe("Ada");
+    expect(authors[0]).toBe("Ada");
     expect(html).toContain('datetime="2025-03-01T10:00:00.000Z"');
     // The date shows in the site's language, never as the stored ISO value.
     expect(html).not.toContain(">2025-03-01T10:00:00.000Z<");

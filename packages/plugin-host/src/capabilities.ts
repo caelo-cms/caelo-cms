@@ -72,6 +72,7 @@ import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js"
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
+import { approvedWriteRefusal } from "./tables/approved-writes.js";
 import {
   collectBeforeRead,
   collectNow as collectNowFromBroker,
@@ -376,7 +377,13 @@ export async function makePluginContext(
     return tier1;
   }
   if (requested.has("cms_admin")) {
+    // One plugin model (CLAUDE.md §2): a shipped plugin that names its core
+    // operations (`capabilityConstraints.cms_admin.operations`, part of the
+    // release the Owner approves) is held to them, as an installed plugin
+    // is held to its receipt's.
+    const declared = plugin.definition.capabilityConstraints?.cms_admin?.operations;
     tier1.cms = makePluginCms(plugin, infra, invocation, {
+      ...(declared ? { allowed: new Set(declared) } : {}),
       ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
@@ -741,6 +748,23 @@ function makeScopedQuery(
   }
 
   /**
+   * Epic #1893 — a table declared `writes: "approved"` takes a write only
+   * from a person's approved call or the Owner panel, and never from a
+   * data import (tables/approved-writes.ts). Asked before every write.
+   */
+  function assertApprovedWrite(method: string, table: string): void {
+    if (!rules) return;
+    const refusal = approvedWriteRefusal({
+      plugin,
+      table,
+      decl: rules.decl(table),
+      invocation,
+      call: `${scope.label}.${method}`,
+    });
+    if (refusal) throw new Error(refusal);
+  }
+
+  /**
    * Epic #1893 — an owner panel, a chat or an approved call reads a
    * collect or both table with what visitors just wrote: one batch per
    * environment is collected first. Render, feed, worker and visitor
@@ -899,6 +923,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("insert");
       const columns = tableColumns("insert", tableStr);
+      assertApprovedWrite("insert", tableStr);
       // An import's row may name its id (tables/imports.ts).
       const keys = Object.keys(data).filter((k) => !(importing && k === "id"));
       assertDeclared("insert", tableStr, columns, keys);
@@ -997,6 +1022,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("update");
       const columns = tableColumns("update", tableStr);
+      assertApprovedWrite("update", tableStr);
       const keys = Object.keys(patch).filter((k) => k !== "id");
       assertDeclared("update", tableStr, columns, keys);
       if (keys.length === 0) {
@@ -1022,6 +1048,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("updateMany");
       const columns = tableColumns("updateMany", tableStr);
+      assertApprovedWrite("updateMany", tableStr);
       const keys = Object.keys(patch).filter((k) => k !== "id");
       assertDeclared("updateMany", tableStr, columns, keys);
       if (keys.length === 0) {
@@ -1055,6 +1082,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("delete");
       const columns = tableColumns("delete", tableStr);
+      assertApprovedWrite("delete", tableStr);
       await published(
         tableStr,
         urlTableWrite({ method: "delete", table: tableStr, id }, () =>
@@ -1073,6 +1101,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("compareAndSwap");
       const columns = tableColumns("compareAndSwap", tableStr);
+      assertApprovedWrite("compareAndSwap", tableStr);
       checkValues("compareAndSwap", tableStr, patch);
       const out = await published(
         tableStr,
@@ -1098,6 +1127,7 @@ function makeScopedQuery(
             const tableStr = table as string;
             assertAuthoring("upsert");
             const columns = tableColumns("upsert", tableStr);
+            assertApprovedWrite("upsert", tableStr);
             assertDeclared("upsert", tableStr, columns, [
               ...Object.keys(key),
               ...Object.keys(values),
@@ -1147,6 +1177,7 @@ function makeScopedQuery(
             assertAuthoring("insertMany");
             assertNotUrlTable("insertMany", table);
             const columns = tableColumns("insertMany", table);
+            assertApprovedWrite("insertMany", table);
             for (const row of rows) {
               // An import's row may name its id (tables/imports.ts).
               assertDeclared(
@@ -1187,6 +1218,7 @@ function makeScopedQuery(
             assertAuthoring("upsertMany");
             assertNotUrlTable("upsertMany", table);
             const columns = tableColumns("upsertMany", table);
+            assertApprovedWrite("upsertMany", table);
             for (const r of rows) {
               assertDeclared("upsertMany", table, columns, [
                 ...Object.keys(r.key),
@@ -1220,6 +1252,7 @@ function makeScopedQuery(
             assertAuthoring("deleteMany");
             assertNotUrlTable("deleteMany", table);
             const columns = tableColumns("deleteMany", table);
+            assertApprovedWrite("deleteMany", table);
             if (ids.length > BULK_WRITE_MAX)
               throw new Error(
                 `${scope.label}.deleteMany: at most ${BULK_WRITE_MAX} ids per call — split the list into several calls`,
@@ -1499,8 +1532,9 @@ export interface PluginCmsOptions {
   readonly kind?: SandboxKind;
   /**
    * The operations the Owner approved for this artifact's `cms_admin`
-   * receipt (its `constraints.operations`). Absent for a plugin whose
-   * receipt carries no allowlist (a shipped plugin).
+   * receipt (its `constraints.operations`), or the ones a shipped
+   * plugin's manifest names there. Absent for a shipped plugin that names
+   * none.
    */
   readonly allowed?: ReadonlySet<string>;
 }

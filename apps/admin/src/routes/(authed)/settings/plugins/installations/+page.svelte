@@ -133,7 +133,7 @@
                 {/each}
               </ul>
               {#if item.mailDailyCap !== null}
-                <p class="text-sm" data-testid="installation-mail-cap-{item.slug}">It can send at most <strong>{item.mailDailyCap}</strong> of these emails in any 24 hours; past that its emails are not sent. A higher limit needs a new version you approve.</p>
+                <p class="text-sm" data-testid="installation-mail-cap-{item.slug}">It can send at most <strong>{item.mailDailyCap}</strong> of these emails in any 24 hours; past that its emails are not sent. A higher limit needs a new version you approve; a lower one you can set any time under Daily email limits on the Plugins page.</p>
               {/if}
             </section>
           {/if}

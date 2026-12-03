@@ -6829,7 +6829,7 @@
     },
     {
       "name": "get_mail_caps",
-      "description": "Read the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site. Use before `propose_set_mail_caps`, or when such mail is reported missing. Visitor mail has the gateway's caps: `get_gateway_mail`.",
+      "description": "Read the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site, and each plugin's daily mail cap with its count. Use before `propose_set_mail_caps`, or when such mail is reported missing. Visitor mail has the gateway's caps: `get_gateway_mail`.",
       "inputSchema": {
         "type": "object",
         "properties": {},

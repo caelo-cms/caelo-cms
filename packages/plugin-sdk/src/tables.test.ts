@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  approvedWriteTables,
   checkColumns,
   checkManifestFormat,
   checkTables,
@@ -287,6 +288,93 @@ describe("checkTables", () => {
     expect(out.some((p) => p.includes('publish.columns names "b"'))).toBe(true);
     expect(out.some((p) => p.includes('team.update names "c"'))).toBe(true);
     expect(out.some((p) => p.startsWith("tables.t.team:") && p.includes("remove team"))).toBe(true);
+  });
+
+  describe('writes: "approved"', () => {
+    const recipients = {
+      description: "Who gets a mail for each new message.",
+      columns: { form_slug: "string", addresses: { list: "email", max: 5 } },
+      direction: { adminOnly: { draft: false } },
+      writes: "approved",
+    };
+    const gatedTool = { tools: [{ approvalMode: "user-approval" }] };
+
+    it("is taken on tables without a draft that visitors do not write", () => {
+      expect(problems(withTable("recipients", recipients), gatedTool)).toEqual([]);
+      expect(
+        problems(
+          withTable("blocked", {
+            description: "Addresses the gateway refuses at once.",
+            columns: { address: "email" },
+            direction: { publish: { when: "now", columns: ["address"] } },
+            writes: "approved",
+          }),
+          gatedTool,
+        ),
+      ).toEqual([]);
+    });
+
+    it("is refused where visitors write or where the table has a draft", () => {
+      const collect = problems(
+        withTable("t", {
+          description: "x",
+          columns: { a: "string" },
+          direction: { collect: { within: "1h" } },
+          visitors: { insert: ["a"] },
+          retention: { live: "1d" },
+          dailyCap: 1,
+          writes: "approved",
+        }),
+        gatedTool,
+      );
+      expect(collect).toEqual([
+        "tables.t.writes: visitors write this collect table, so its writes cannot all wait for a person's approval: remove writes, and keep what needs approval in an { adminOnly: { draft: false } } table",
+      ]);
+      expect(
+        problems({ t: { ...subscribers, writes: "approved" } }, gatedTool).some(
+          (p) => p.startsWith("tables.t.writes:") && p.includes("visitors write this both table"),
+        ),
+      ).toBe(true);
+      for (const direction of [
+        { adminOnly: { draft: true } },
+        { publish: { when: "release", columns: ["a"] } },
+      ]) {
+        const out = problems(
+          { t: { description: "x", columns: { a: "string" }, direction, writes: "approved" } },
+          gatedTool,
+        );
+        expect(out).toHaveLength(1);
+        expect(out[0]).toStartWith(
+          'tables.t.writes: writes: "approved" is for tables without a draft',
+        );
+        expect(out[0]).toContain("make it { adminOnly: { draft: false } } or publish now");
+      }
+    });
+
+    it("needs a call a person can make: an approval-gated tool or an admin page", () => {
+      const none = problems(withTable("recipients", recipients));
+      expect(none).toEqual([
+        'tables.recipients.writes: nobody could change "recipients": writes: "approved" takes only a call a person approved or the plugin\'s admin page; declare a tool with approvalMode: "user-approval" or an adminPanels page that writes it',
+      ]);
+      // A tool the AI calls alone is no person's decision.
+      expect(problems(withTable("recipients", recipients), { tools: [{}] })).toEqual(none);
+      expect(problems(withTable("recipients", recipients), { adminPanels: [{}] })).toEqual([]);
+    });
+
+    it("names the tables it marks, in declaration order", () => {
+      const tables = pluginTables.parse({
+        ...forms,
+        recipients,
+        later: { ...recipients, writes: undefined },
+        owners: { ...recipients },
+      }) as PluginTables;
+      expect(approvedWriteTables(tables)).toEqual(["recipients", "owners"]);
+      expect(approvedWriteTables(undefined)).toEqual([]);
+    });
+
+    it("takes only the value approved", () => {
+      expect(pluginTableDecl.safeParse({ ...recipients, writes: "team" }).success).toBe(false);
+    });
   });
 
   it("requires retention and a daily cap on collect and both, and refuses them elsewhere", () => {

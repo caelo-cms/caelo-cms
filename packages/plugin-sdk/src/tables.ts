@@ -21,7 +21,10 @@
  * within `within` (at most 24 hours), marks staging rows as test data and
  * deletes them after 7 days. After a both row is collected, only its
  * declared checks stay outside. A table without a draft (operational and
- * visitor data) is written at once, audited, without a snapshot.
+ * visitor data) is written at once, audited, without a snapshot. Such a
+ * table declared `writes: "approved"` changes only in a call a person
+ * approved or on the plugin's admin page: the host refuses every other
+ * write (who receives visitors' messages, for example).
  *
  * `id`, `created_at` and `environment` are the host's: a plugin never
  * declares them, and a visitor can never write them (the database grants
@@ -361,6 +364,17 @@ export const pluginTableDecl = z
       })
       .strict()
       .optional(),
+    /**
+     * `"approved"`: every write needs a person's decision. The host takes a
+     * write only from a call a person approved on its card in the chat (a
+     * tool with `approvalMode: "user-approval"`) or from the plugin's admin
+     * page, and refuses every other one: the AI acting alone, the plugin's
+     * own background code (workers, batches, the content feed, onActivate)
+     * and data imports. For tables without a draft that visitors do not
+     * write (`adminOnly: { draft: false }`, publish `now`), where a write
+     * acts at once (who receives visitors' messages, say).
+     */
+    writes: z.literal("approved").optional(),
     /** How long live rows stay. Required for collect and both; staging rows always go after 7 days. */
     retention: z
       .object({ live: z.union([pluginDuration, z.literal("forever")]) })
@@ -391,6 +405,8 @@ export interface PluginTableDecl {
     readonly update?: readonly string[];
     readonly delete?: boolean;
   };
+  /** `"approved"`: only a person's approved call or the plugin's admin page writes it. */
+  readonly writes?: "approved";
   readonly retention?: { readonly live: PluginDuration | "forever" };
   readonly dailyCap?: number;
   readonly indexes?: readonly TableIndexSpec[];
@@ -438,6 +454,16 @@ export function tableHasEnvironment(decl: Pick<PluginTableDecl, "direction">): b
 /** Whether the table has an outside twin in each public database: collect, both and publish now. */
 export function tableHasOutsideTwin(decl: Pick<PluginTableDecl, "direction">): boolean {
   return tableHasEnvironment(decl);
+}
+
+/**
+ * The tables declared `writes: "approved"`, in declaration order: only a
+ * person's approved call or the plugin's admin page changes them.
+ */
+export function approvedWriteTables(tables: PluginTables | undefined): string[] {
+  return Object.entries(tables ?? {})
+    .filter(([, decl]) => decl.writes === "approved")
+    .map(([name]) => name);
 }
 
 /**
@@ -513,9 +539,9 @@ const UNINDEXABLE_KINDS: ReadonlySet<string> = new Set(["jsonb", "list", "fields
 /**
  * The manifest checks of `tables` (docs/plugin-tables.md, "Lint rules"):
  * host-owned column names, who may write which column, check values,
- * published columns, the draft rule, retention and the daily cap, indexes,
- * `fields` columns and the URL tables. Every message names the field and
- * what to write instead.
+ * published columns, the draft rule, approved writes and a way to make
+ * them, retention and the daily cap, indexes, `fields` columns and the URL
+ * tables. Every message names the field and what to write instead.
  */
 export function checkTables(
   m: {
@@ -524,12 +550,25 @@ export function checkTables(
       readonly pages: { readonly table: string };
       readonly values: { readonly table: string };
     };
+    readonly tools?: ReadonlyArray<{ readonly approvalMode?: string }>;
+    readonly adminPanels?: ReadonlyArray<unknown>;
   },
   issue: Issue,
 ): void {
   const tables = m.tables ?? {};
   for (const [name, decl] of Object.entries(tables)) {
     checkTable(name, decl, tables, (path, message) => issue(["tables", name, ...path], message));
+  }
+  // A table only a person's call writes needs a call a person can make.
+  const askable =
+    (m.tools ?? []).some((t) => t.approvalMode === "user-approval") ||
+    (m.adminPanels ?? []).length > 0;
+  if (!askable) {
+    for (const name of approvedWriteTables(tables))
+      issue(
+        ["tables", name, "writes"],
+        `nobody could change "${name}": writes: "approved" takes only a call a person approved or the plugin's admin page; declare a tool with approvalMode: "user-approval" or an adminPanels page that writes it`,
+      );
   }
   if (m.urlTables && m.tables) {
     for (const role of ["pages", "values"] as const) {
@@ -657,6 +696,23 @@ function checkTable(name: string, decl: PluginTableDecl, tables: PluginTables, i
           issue(["team", list, i], `team.${list} names "${c}", which columns does not declare`);
       }
     }
+  }
+
+  // Approved writes: the host can hold every write of the table to a
+  // person's decision only where each write passes the plugin's storage
+  // handle. Visitors write collect and both tables outside, and a table
+  // with a draft changes again by an undo, a revert or a branch merge.
+  if (decl.writes === "approved") {
+    if (hasVisitors)
+      issue(
+        ["writes"],
+        `visitors write this ${kind} table, so its writes cannot all wait for a person's approval: remove writes, and keep what needs approval in an { adminOnly: { draft: false } } table`,
+      );
+    else if (tableHasDraft(decl))
+      issue(
+        ["writes"],
+        `writes: "approved" is for tables without a draft, whose writes act at once; this ${kind} table changes on a chat's draft, and an undo or a revert changes it again without asking: make it { adminOnly: { draft: false } } or publish now, or remove writes`,
+      );
   }
 
   // Collect timing, retention and the daily cap.

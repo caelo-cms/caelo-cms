@@ -46,7 +46,7 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import type { MAIL_REFUSALS, reserveDeclaredMailOp } from "../ops/mail/deliveries.js";
+import type { reserveDeclaredMailOp } from "../ops/mail/deliveries.js";
 import type { liveMailDesignOp } from "../ops/mail/live.js";
 
 const SYSTEM_CTX: ExecutionContext = {
@@ -88,11 +88,25 @@ async function realTransport(
   return t ?? { problem: `${problem ?? "no transport"}: set one up at Settings → Email` };
 }
 
-/** What a plugin is told when the ledger holds its mail back (CLAUDE.md §11: the next step). */
-function refusalMessage(refused: (typeof MAIL_REFUSALS)[number], cap: number | undefined): string {
-  switch (refused) {
-    case "plugin-cap":
-      return `the plugin reached its daily mail cap (${cap} in any 24 hours): later mails go out as earlier ones age out of the 24 hours; a higher cap needs a new version that declares capabilityConstraints.email.maxDailySends, approved by the Owner`;
+type LedgerRefusal = Extract<ReserveResult, { refused: unknown }>;
+
+/**
+ * What a plugin is told when the ledger holds its mail back (CLAUDE.md
+ * §11: the next step). A plugin's cap names which cap it is, the
+ * plugin's count and who can change it: the cap approved with the plugin
+ * moves only with a new version the Owner approves, the Owner's own cap
+ * at Settings → Plugins.
+ */
+export function mailRefusalMessage(r: LedgerRefusal): string {
+  switch (r.refused) {
+    case "plugin-cap": {
+      const counted = `${r.count ?? r.cap} of its mails went out in the last 24 hours`;
+      const ageOut = "later mails go out as earlier ones age out of the 24 hours";
+      if (r.capSource === "owner") {
+        return `the plugin reached the daily mail cap the Owner set for it (${r.cap} in any 24 hours${r.grantedCap ? `, below the ${r.grantedCap} approved with it` : ""}): ${counted}; ${ageOut}, or the Owner raises or clears this cap at Settings → Plugins`;
+      }
+      return `the plugin reached the daily mail cap approved with it (${r.cap} in any 24 hours): ${counted}; ${ageOut}; a higher cap needs a new version that declares capabilityConstraints.email.maxDailySends, approved by the Owner`;
+    }
     case "plugin-no-cap":
       return "the plugin's approved version has no daily mail cap, so it sends no declared mail: declare capabilityConstraints.email.maxDailySends in a new version and have the Owner approve it";
     case "site-cap":
@@ -108,7 +122,7 @@ function ledgerOf(deps: AdminMailSenderDeps): MailLedger {
       if (entry.kind === "summary") throw new Error("the admin sends no flood summary");
       const r = await run<ReserveResult>(deps, "public_mail_deliveries.reserve_declared", entry);
       if ("deliveryId" in r) return { ok: true, id: r.deliveryId };
-      return { ok: false, reason: r.refused, message: refusalMessage(r.refused, r.cap) };
+      return { ok: false, reason: r.refused, message: mailRefusalMessage(r) };
     },
     finish: async (id, outcome, detail) => {
       await run(deps, "public_mail_deliveries.finish_declared", {

@@ -2,6 +2,7 @@
 
 exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {
     "password_reset": {
@@ -485,6 +486,7 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
 
 exports[`shipped plugins' public surface (#1332) comments: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {
     "new_comment": {
@@ -619,6 +621,7 @@ exports[`shipped plugins' public surface (#1332) comments: matches the reviewed 
 
 exports[`shipped plugins' public surface (#1332) consent-manager: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {
@@ -756,6 +759,9 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
 
 exports[`shipped plugins' public surface (#1332) forms: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [
+    "form_notifications",
+  ],
   "mailUnsubscribe": null,
   "mails": {
     "new_submission": {
@@ -927,6 +933,7 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
 
 exports[`shipped plugins' public surface (#1332) international-site: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {},
@@ -938,6 +945,7 @@ exports[`shipped plugins' public surface (#1332) international-site: matches the
 
 exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": {
     "done": "You are unsubscribed and will get no more of this newsletter.",
     "label": "Unsubscribe",
@@ -1145,6 +1153,7 @@ exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewe
 
 exports[`shipped plugins' public surface (#1332) ratings: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {
@@ -1229,6 +1238,7 @@ exports[`shipped plugins' public surface (#1332) ratings: matches the reviewed s
 
 exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {},
@@ -1240,6 +1250,7 @@ exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surfa
 
 exports[`shipped plugins' public surface (#1332) site-assistant: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {
@@ -1392,6 +1403,7 @@ exports[`shipped plugins' public surface (#1332) site-assistant: matches the rev
 
 exports[`shipped plugins' public surface (#1332) site-search: matches the reviewed surface 1`] = `
 {
+  "approvedWriteTables": [],
   "mailUnsubscribe": null,
   "mails": {},
   "outsideTables": {

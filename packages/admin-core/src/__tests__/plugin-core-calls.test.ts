@@ -46,9 +46,21 @@ const LIST_RESOLVE_1270 =
   "FIXME(#1270) the list_resolve/link_resolve render hooks read whole lists, modules and pages per preview";
 const INTL_1255 =
   "FIXME(#1255) international-site's translation consumer and crons read site-sized lists";
+/** Epic #1893 — the outdated-markup rules of a plugin's Stage audit (plugin-sdk outdated-modules.ts). */
+const OUTDATED_MARKUP_1893: Readonly<Record<string, Classification>> = {
+  "modules.list": {
+    notBackground:
+      "the Stage audit's whole-site call reads the modules once, to name those still holding the plugin's 1.x markup (#1893)",
+  },
+  "modules.list_usage": {
+    notBackground:
+      "the same Stage audit call reads where those modules show, one call for all of them (#1893)",
+  },
+};
 
 /** Every (plugin, core op) pair a shipped plugin names, classified. */
 const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classification>>>> = {
+  comments: OUTDATED_MARKUP_1893,
   "consent-manager": {
     // #1843 — its draft-feed handler reads no instance: the feed hands them.
     "modules.list": {
@@ -107,6 +119,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
     "site_defaults.get": { measured: ["site_defaults.get"] },
   },
+  ratings: OUTDATED_MARKUP_1893,
   // #1756, #1759 (topics, schema mapping) and #1757, #1758, #1760, #1763
   // (checks, crawler policy, overview, previews): only the page-output
   // observer runs in the background, and it calls no core op.
@@ -165,6 +178,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
   },
   "site-search": {
+    ...OUTDATED_MARKUP_1893,
     "lists.get": {
       notBackground:
         "the Stage audit reads the lists the settings name, by id, once per Stage (the content feed hands them to the feed handler as run inputs)",

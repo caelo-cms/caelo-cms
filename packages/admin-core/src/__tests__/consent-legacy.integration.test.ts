@@ -14,18 +14,15 @@
  * publishes the projection. Then the real plugin loads.
  *
  * What holds: the records arrive in the admin's `consent_log`, marked
- * live, with their consent id, categories and policy version; the admin
- * tables keep their rows (the policy version, the retention the Owner set,
- * the tags); the column nothing reads any more goes; the gateway keeps
- * answering from the released settings until the next Publish live.
- *
- * What the host's legacy step loses today (known host issue, reported):
- * an old record's `created_at` is clamped into [now − 1h − 1 day, now]
- * when it is collected, so a decision made months ago reads as made
- * yesterday. For consent evidence (GDPR Art. 7(1): the controller must be
- * able to show WHEN consent was given) that date is the point of the
- * record, so every pre-upgrade record loses its evidential value and the
- * retention worker would keep it a year too long.
+ * live, with their consent id, categories, policy version and the time
+ * the decision was made (GDPR Art. 7(1): the controller must be able to
+ * show WHEN consent was given; the legacy step copies them before the
+ * collect could date them to the update); the admin tables keep their
+ * rows (the policy version, the retention the Owner set, the tags); the
+ * column nothing reads any more goes; `granted`, jsonb in format 1,
+ * becomes the declared list, so the gateway's next decision is stored;
+ * the gateway keeps answering from the released settings until the next
+ * Publish live.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -278,12 +275,12 @@ describe("consent-manager's legacy step (#1893)", () => {
       policyVersion: 3,
       environment: "live",
     });
-    // Known host issue (reported, see the header): the record made 200 days
-    // ago is dated at most a day and an hour back. When the host keeps the
-    // original time, assert it here instead.
-    const oldAt = Date.parse(byId.get(OLD_DECISION)?.recordedAt ?? "");
-    expect(Date.now() - oldAt).toBeLessThan(26 * 60 * 60 * 1000);
-    // Collected rows leave the public database.
+    // The record made 200 days ago keeps its time (seeded `now() - 200 days`).
+    const day = 24 * 60 * 60 * 1000;
+    const oldAge = Date.now() - Date.parse(byId.get(OLD_DECISION)?.recordedAt ?? "");
+    expect(oldAge).toBeGreaterThan(199 * day);
+    expect(oldAge).toBeLessThan(201 * day);
+    // Copied rows leave the public database.
     const left = (await onDb(PUBLIC_URL as string, (tx) =>
       tx.unsafe(`SELECT count(*)::int AS n FROM ${SCHEMA}.consent_log`),
     )) as { n: number }[];
@@ -323,10 +320,10 @@ describe("consent-manager's legacy step (#1893)", () => {
     expect(cols.map((c) => c.column_name)).not.toContain("value_hosts_filled_at");
   });
 
-  // Needs a host fix (reported): the outside DDL adds missing columns but
-  // never changes a column's type, so format 1's jsonb `granted` stays
-  // jsonb and every decision after the update fails with Postgres 42804
-  // "column "granted" is of type jsonb but expression is of type text[]".
+  // The outside DDL never changes a column's type: the legacy step converts
+  // format 1's jsonb `granted`, or every decision after the update would
+  // fail with Postgres 42804 "column "granted" is of type jsonb but
+  // expression is of type text[]".
   it("stores a new decision on the upgraded live site (granted as the declared list)", async () => {
     // Format 1's `granted` was jsonb; the declared list stores text[]. The
     // gateway binds the list as `ARRAY(...)::text[]` (storage-columns.ts),

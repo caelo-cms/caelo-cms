@@ -146,7 +146,9 @@ export function legacySwitcherFindings(
   return [
     {
       rule: "language-switcher-outdated",
-      severity: "warning",
+      // Epic #1893 — pages that lost their language switch never ship
+      // silently: the finding blocks Publish live like every error.
+      severity: "error",
       message: `Language switcher outdated: module(s) ${named} still hold the old placeholder <div ${LEGACY_SWITCHER} …></div>, which nothing fills any more, so visitors on those pages get no language switch.`,
       fix: {
         tool: "insert_module_template",

@@ -17,8 +17,9 @@
  * - `form_submissions` (collect): `form_slug`, and `data`, a `fields`
  *   column whose answers the form defines; visitors insert both.
  * - `form_notifications` (admin only, without a draft): `form_slug` and
- *   `addresses`. Who gets visitor data is the Owner's decision: only an
- *   approved call or the Owner's panel sets it (`notifications.ts`).
+ *   `addresses`. Who gets visitor data is a person's decision: the table
+ *   is declared `writes: "approved"`, so the host takes a write only from
+ *   an approved call or the plugin's admin page (`notifications.ts`).
  * - `forms.mail_answers`: whether the mail carries the answers. The form's
  *   markup says so (`data-form-mail="answers"`, `contract.ts`) and
  *   `save_forms` stores it, so it is draft state like the form itself.
