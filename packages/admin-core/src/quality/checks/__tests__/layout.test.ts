@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ClippedTextItem, ClippedTextMeasurement } from "@caelo-cms/shared";
 import { z } from "zod";
+import { auditSample } from "../../../ops/quality/lifecycle.js";
 import { storedChecks } from "../../../ops/quality/read.js";
 import { measuredCheckIdsFor, summarizeChecks } from "../../../ops/quality/record-checks.js";
 import type { PageLayout } from "../../layout-measure.js";
@@ -447,5 +448,38 @@ describe("stored run summaries after a rollback", () => {
         RENDERED_CHECK_IDS,
       ).scope,
     ).toBe("page");
+  });
+});
+
+describe("auditSample — Lighthouse's pages when a layout problem is carried over", () => {
+  const ids = (n: number, p: string) =>
+    Array.from(
+      { length: n },
+      (_, i) => `00000000-0000-4000-8000-${p}${String(i).padStart(11, "0")}`,
+    );
+  const home = ids(1, "h")[0] as string;
+  const open = ids(5, "a");
+  const stage = ids(5, "b");
+  const live = new Set([home, ...open, ...stage]);
+
+  it("keeps the homepage first and lets the problem pages and the Stage's pages take turns", () => {
+    expect(
+      auditSample({ live, home, remeasure: open, stagePages: stage, carriedTargets: [] }),
+    ).toEqual([home, open[0], stage[0], open[1], stage[1]]);
+  });
+
+  it("fills the sample with either kind when the other runs out, and skips pages no longer live", () => {
+    expect(
+      auditSample({
+        live,
+        home,
+        remeasure: [open[0] as string, "00000000-0000-4000-8000-000000000dead"],
+        stagePages: stage,
+        carriedTargets: [],
+      }),
+    ).toEqual([home, open[0], ...stage.slice(0, 3)]);
+    expect(
+      auditSample({ live, home: null, remeasure: open, stagePages: [], carriedTargets: [] }),
+    ).toEqual(open);
   });
 });

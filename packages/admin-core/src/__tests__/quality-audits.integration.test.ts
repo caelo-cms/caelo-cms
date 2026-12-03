@@ -1579,11 +1579,78 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
 });
 
 describe("an open layout problem stays in the next Stage's sample (#1906)", () => {
-  it("measures the page with the problem first, before newly touched pages fill the cap", async () => {
+  const extras: string[] = [];
+  const moduleCode = (touchedPageIds: string[]) => ({
+    classification: {
+      auditNeeded: true,
+      reasons: [{ rule: "module_code", entityId: moduleId, label: "Card" }],
+      skipped: [],
+    },
+    touchedPageIds,
+  });
+  /** A completed audit whose layout check found clipped text on `problemPage`. */
+  const layoutOutcome = (pageIds: readonly string[], problemPage: string) => ({
+    kind: "completed" as const,
+    pages: pageIds.map((id) => pageResult(id, {})),
+    pageErrors: [],
+    checks: {
+      ran: [
+        {
+          id: "layout",
+          title: "Layout",
+          scope: "rendered" as const,
+          source: { kind: "core" as const },
+          pageIds: [...pageIds],
+        },
+      ],
+      pages: [],
+      findings: [
+        {
+          ruleId: "layout/clipped-text",
+          severity: "error" as const,
+          pageId: problemPage,
+          message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
+        },
+      ],
+      errors: [],
+    },
+  });
+  /** Stage once with a layout problem on the about page; returns the audit run. */
+  async function stageWithProblem(chat: string, minutes: number): Promise<string> {
+    const deployRunId = await deployRun("staging", minutes);
+    const queued = await op<{ targetPageIds: string[] }>(SYS, "quality_audits.enqueue", {
+      deployRunId,
+      chatSessionId: chat,
+      branch: moduleCode([aboutId]),
+    });
+    // Earlier tests left pages and audits behind; the Stage samples the page.
+    expect(queued.targetPageIds).toContain(aboutId);
+    const run = await claim();
+    expect(run?.deployRunId).toBe(deployRunId);
+    const recorded = await op<{ status: string }>(SYS, "quality_audits.record_result", {
+      auditRunId: run?.auditRunId,
+      baseUrl: "http://staging.test",
+      outcome: layoutOutcome(queued.targetPageIds, aboutId),
+    });
+    expect(recorded.status).toBe("problems");
+    return run?.auditRunId as string;
+  }
+  async function nextStage(chat: string, minutes: number) {
+    return op<{ classification: Classified["classification"]; targetPageIds: string[] }>(
+      SYS,
+      "quality_audits.enqueue",
+      {
+        deployRunId: await deployRun("staging", minutes),
+        chatSessionId: chat,
+        branch: moduleCode(extras),
+      },
+    );
+  }
+
+  it("measures the page with the problem again, sharing the sample with the Stage's own pages", async () => {
     // The layout check measures only the pages Lighthouse loads, and the
     // gate reads the newest audit: a page that drops out of the sample
     // drops its problem from the gate unfixed.
-    const extras: string[] = [];
     for (const n of [1, 2, 3, 4, 5]) {
       extras.push(
         (
@@ -1596,70 +1663,30 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
         ).pageId,
       );
     }
-    const moduleCode = (touchedPageIds: string[]) => ({
-      classification: {
-        auditNeeded: true,
-        reasons: [{ rule: "module_code", entityId: moduleId, label: "Card" }],
-        skipped: [],
-      },
-      touchedPageIds,
-    });
     const chat = (await newChat("layout-sample")).chatSessionId;
-    const first = await deployRun("staging", 2000);
-    const queued = await op<{ targetPageIds: string[] }>(SYS, "quality_audits.enqueue", {
-      deployRunId: first,
-      chatSessionId: chat,
-      branch: moduleCode([aboutId]),
-    });
-    // Earlier tests left pages and audits behind; the Stage samples the page.
-    expect(queued.targetPageIds).toContain(aboutId);
-    const run = await claim();
-    expect(run?.deployRunId).toBe(first);
-    const recorded = await op<{ status: string }>(SYS, "quality_audits.record_result", {
-      auditRunId: run?.auditRunId,
-      baseUrl: "http://staging.test",
-      outcome: {
-        kind: "completed",
-        pages: queued.targetPageIds.map((id) => pageResult(id, {})),
-        pageErrors: [],
-        checks: {
-          ran: [
-            {
-              id: "layout",
-              title: "Layout",
-              scope: "rendered",
-              source: { kind: "core" },
-              pageIds: queued.targetPageIds,
-            },
-          ],
-          pages: [],
-          findings: [
-            {
-              ruleId: "layout/clipped-text",
-              severity: "error",
-              pageId: aboutId,
-              message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
-            },
-          ],
-          errors: [],
-        },
-      },
-    });
-    expect(recorded.status).toBe("problems");
-
-    // The next Stage changes a module on five other pages.
-    const next = await op<{
-      classification: Classified["classification"];
-      targetPageIds: string[];
-    }>(SYS, "quality_audits.enqueue", {
-      deployRunId: await deployRun("staging", 2001),
-      chatSessionId: chat,
-      branch: moduleCode(extras),
-    });
+    await stageWithProblem(chat, 2000);
+    // The next Stage changes a module on five other pages: they alone
+    // would fill the cap. The problem page keeps a place, and so do the
+    // Stage's own pages.
+    const next = await nextStage(chat, 2001);
     expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
-    // First, though five touched pages alone would fill the cap.
-    expect(next.targetPageIds[0]).toBe(aboutId);
     expect(next.targetPageIds).toHaveLength(5);
-    expect(next.targetPageIds).toContain(extras[0]);
+    expect(next.targetPageIds).toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => extras.includes(id)).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("carries over no accepted problem: an accepted header problem does not freeze the sample", async () => {
+    const chat = (await newChat("layout-accepted")).chatSessionId;
+    const auditRunId = await stageWithProblem(chat, 2002);
+    // An editor accepts the clipped text on that page.
+    await withSql(async (tx) => {
+      await tx`
+        INSERT INTO quality_acceptances (page_id, kind, audit_id, accepted_count, reason, accepted_by, audit_run_id)
+        VALUES (${aboutId}::uuid, 'check', 'layout/clipped-text', 1, 'the shared header is fine like this', ${SYSTEM_ID}::uuid, ${auditRunId}::uuid)`;
+    });
+    const next = await nextStage(chat, 2003);
+    expect(next.classification.reasons.map((r) => r.rule)).not.toContain("previous_not_clean");
+    expect(next.targetPageIds).not.toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => !extras.includes(id) && id !== homeId)).toEqual([]);
   });
 });

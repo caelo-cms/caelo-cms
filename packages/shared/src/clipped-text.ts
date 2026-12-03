@@ -264,12 +264,34 @@ export function measureClippedText(
       ? (root as ShadowRoot).host.tagName.toLowerCase().slice(0, 100)
       : null;
   };
-  // Text counts while it has a box. Transparent or `visibility: hidden`
-  // text is measured too: a hidden dropdown shows the same cut line once
-  // it opens.
+  // Text counts while the visitor sees it: it has a box, no ancestor is
+  // transparent (opacity 0) or `visibility: hidden`. A dropdown that would
+  // be cut once it opens is not seen cut until then; a screenshot of the
+  // opened state shows it. The audit lets animations finish first, so a
+  // section that fades in is measured where it comes to rest.
+  type VisibilityCheck = (options?: {
+    opacityProperty?: boolean;
+    visibilityProperty?: boolean;
+  }) => boolean;
   const rendered = (el: Element): boolean => {
-    const check = (el as Element & { checkVisibility?: () => boolean }).checkVisibility;
-    return typeof check === "function" ? check.call(el) : true;
+    const check = (el as Element & { checkVisibility?: VisibilityCheck }).checkVisibility;
+    return typeof check === "function"
+      ? check.call(el, { opacityProperty: true, visibilityProperty: true })
+      : true;
+  };
+  // What the audit's settle step had to stop or fast-forward (a ticker, a
+  // rotating headline: endless or repeating motion), handed over in this
+  // isolated world (quality/layout-measure.ts `settleForLayout`): where such
+  // text stands depends on when one looks, so it is not measured.
+  const motion = (w as unknown as { __caeloSettledMotion?: Set<Element> }).__caeloSettledMotion;
+  const movingMemo = new Map<Element, boolean>();
+  const inMotion = (el: Element | null): boolean => {
+    if (!motion || motion.size === 0 || !el || el === html) return false;
+    const known = movingMemo.get(el);
+    if (known !== undefined) return known;
+    const v = motion.has(el) || inMotion(parentOf(el));
+    movingMemo.set(el, v);
+    return v;
   };
   const snippet = (text: string): string => {
     const flat = text.replace(/\s+/g, " ").trim();
@@ -381,6 +403,30 @@ export function measureClippedText(
   }
   if (!bodyPropagates) consider(body);
 
+  // An ancestor that is the containing block of fixed descendants too: a
+  // transform, filter, perspective, paint or layout containment, or a
+  // will-change of one of them.
+  const holdsFixed = (s: CSSStyleDeclaration): boolean =>
+    (s.transform !== "none" && s.transform !== "") ||
+    (s.filter !== "none" && s.filter !== "") ||
+    (s.perspective !== "none" && s.perspective !== "") ||
+    /paint|layout|strict|content/.test(s.contain) ||
+    /transform|perspective|filter/.test(s.willChange);
+  // Where the boxes that can clip an element continue above it: overflow
+  // clips a descendant only when the box is, or holds, its containing
+  // block. A fixed element escapes every box below its containing block
+  // (the viewport, unless an ancestor holds it); an absolute one escapes
+  // the boxes below its nearest positioned ancestor.
+  const clipParentOf = (el: Element): Element | null => {
+    const position = style(el).position;
+    if (position !== "fixed" && position !== "absolute") return parentOf(el);
+    for (let a = parentOf(el); a && a !== html; a = parentOf(a)) {
+      const s = style(a);
+      if (holdsFixed(s)) return a;
+      if (position === "absolute" && s.position !== "static") return a;
+    }
+    return null;
+  };
   // The boxes around an element, innermost first (memoised: text nodes of
   // one paragraph share their ancestors).
   const chains = new Map<Element, readonly Element[]>();
@@ -388,7 +434,7 @@ export function measureClippedText(
     if (!el || el === html) return [];
     const known = chains.get(el);
     if (known) return known;
-    const outer = chainOf(parentOf(el));
+    const outer = chainOf(clipParentOf(el));
     const chain = boxes.has(el) ? [el, ...outer] : outer;
     chains.set(el, chain);
     return chain;
@@ -564,40 +610,61 @@ export function measureClippedText(
         ? Array.from((el.parentNode as ParentNode).children)
         : [];
   // Text of the row itself, between its items (`$ <span>…</span>`): then
-  // the row is a text run, not a row of items.
-  const rowHasLooseText = (item: Element): boolean => {
+  // the row is a text run, not a row of items. With `separators`, text of
+  // punctuation and symbols only (a breadcrumb's `›`) is allowed.
+  const rowHasLooseText = (item: Element, separators = false): boolean => {
     const nodes = item.assignedSlot
       ? item.assignedSlot.assignedNodes()
       : Array.from(item.parentNode?.childNodes ?? []);
-    return nodes.some((n) => n.nodeType === 3 && (n.nodeValue ?? "").trim().length > 0);
+    return nodes.some((n) => {
+      if (n.nodeType !== 3) return false;
+      const t = (n.nodeValue ?? "").trim();
+      return t.length > 0 && !(separators && /^[\p{P}\p{S}\s]+$/u.test(t));
+    });
   };
 
+  // Items laid beside `el` on its row (`kind`: of that kind only).
+  const besideOnRow = (el: Element, r: DOMRect, kind: string | null): number => {
+    let n = 0;
+    for (const sibling of siblingsOf(el)) {
+      if (sibling === el || (kind !== null && kindOf(sibling) !== kind)) continue;
+      const sr = sibling.getBoundingClientRect();
+      if (sr.width === 0 || sr.height === 0) continue;
+      const sameRow = Math.min(sr.bottom, r.bottom) - Math.max(sr.top, r.top) > 0;
+      const beside = sr.left >= r.right - TOLERANCE || sr.right <= r.left + TOLERANCE;
+      if (sameRow && beside) n += 1;
+    }
+    return n;
+  };
   // A scroller or carousel moves whole items: the cut line fits an item no
-  // wider than the box, and items of the same kind lie beside it on its row
-  // and make up the row on their own; or the item is a snap item of a
-  // scroll-snap container. Code, one text run, and a label next to a
-  // command are text, never items.
+  // wider than the box, laid beside other items on its row. In a box the
+  // visitor scrolls (`overflow-x` auto or scroll): three or more items of
+  // any kind, with nothing but separators between them (gallery cards,
+  // chips, a breadcrumb), and a table's cells. In a box that only clips:
+  // items of the same kind making up the row on their own. Everywhere: the
+  // snap items of a scroll-snap container. One text run, a prompt next to
+  // its command, and the tokens of a code block are text, never items.
   const movesWholeItem = (from: Element, f: Frame, line: DOMRectReadOnly): boolean => {
-    if (inCode(from)) return false;
+    const ox = style(f.el).overflowX;
+    const scrolls = f !== screen && f.el !== body && (ox === "auto" || ox === "scroll");
     const snapping = (style(f.el).scrollSnapType || "none") !== "none";
     for (let el: Element | null = from; el && el !== f.el; el = parentOf(el)) {
       const s = style(el);
+      if (scrolls && (el.tagName === "TD" || el.tagName === "TH" || s.display === "table-cell")) {
+        return true;
+      }
       if (s.display === "contents") continue;
       const r = el.getBoundingClientRect();
       if (r.width / f.scaleX > f.width + TOLERANCE) continue;
       if (line.left < r.left - TOLERANCE || line.right > r.right + TOLERANCE) continue;
       if (snapping && (s.scrollSnapAlign || "none") !== "none") return true;
+      const row = parentOf(el);
+      // The tokens of a code block sit on the block's own lines.
+      if (!row || inCode(row)) continue;
+      if (scrolls && !rowHasLooseText(el, true) && besideOnRow(el, r, null) >= 2) return true;
       if (el.classList.length === 0 && !ITEM_TAGS.has(el.tagName)) continue;
       if (rowHasLooseText(el)) continue;
-      const kind = kindOf(el);
-      for (const sibling of siblingsOf(el)) {
-        if (sibling === el || kindOf(sibling) !== kind) continue;
-        const sr = sibling.getBoundingClientRect();
-        if (sr.width === 0 || sr.height === 0) continue;
-        const sameRow = Math.min(sr.bottom, r.bottom) - Math.max(sr.top, r.top) > 0;
-        const beside = sr.left >= r.right - TOLERANCE || sr.right <= r.left + TOLERANCE;
-        if (sameRow && beside) return true;
-      }
+      if (besideOnRow(el, r, kindOf(el)) >= 1) return true;
     }
     return false;
   };
@@ -642,7 +709,18 @@ export function measureClippedText(
       }
     }
   }
+  // ... or a collapsed control right beside the box (a "Read more" button
+  // under an excerpt, a menu button above its list) without aria-controls.
   const collapsedRegion = (box: Element): boolean => {
+    for (const sibling of [box.previousElementSibling, box.nextElementSibling]) {
+      if (!sibling) continue;
+      if (
+        sibling.getAttribute("aria-expanded") === "false" ||
+        sibling.querySelector('[aria-expanded="false"]')
+      ) {
+        return true;
+      }
+    }
     if (collapsedIds.size === 0) return false;
     for (let el: Element | null = box; el && el !== html; el = parentOf(el)) {
       if (el.id && collapsedIds.get(el.getRootNode())?.has(el.id)) return true;
@@ -728,7 +806,7 @@ export function measureClippedText(
       if (text.trim().length === 0) continue;
       const parent = parentOf(node);
       if (!parent || SKIP_TEXT_IN.has(parent.tagName) || parent.closest("svg")) continue;
-      if (isConcealed(parent)) continue;
+      if (isConcealed(parent) || inMotion(parent)) continue;
       const chain = chainOf(parent);
       if (chain.length === 0 && !viewportCuts) continue;
       let shown = parentRendered.get(parent);
@@ -759,13 +837,20 @@ export function measureClippedText(
               break;
             }
             if (f.y === "hides") {
-              const wholly = b.top >= f.clipBottom - TOLERANCE;
-              const deliberate = !inFlowWithin(parent, box) || collapsedRegion(box);
-              const below = b.bottom - f.clipBottom - slackOf(parent, b.bottom - b.top);
-              if (deliberate && wholly) {
+              // A line wholly below is hidden, not cut: the visitor sees no
+              // part of it (a rotating headline's other words, a collapsed
+              // menu). Only a line the bottom edge slices through is cut.
+              // `line-clamp` hides its rest on purpose and shows an
+              // ellipsis: information only.
+              if (b.top >= f.clipBottom - TOLERANCE) {
                 settled = true;
+                if (lineClamped(box)) {
+                  record("y", box, b.bottom - f.clipBottom, text, "info", "line-clamp");
+                }
                 break;
               }
+              const below = b.bottom - f.clipBottom - slackOf(parent, b.bottom - b.top);
+              const deliberate = !inFlowWithin(parent, box) || collapsedRegion(box);
               if (!deliberate && below >= MIN_CUT) {
                 settled = true;
                 const clamped = lineClamped(box);

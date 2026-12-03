@@ -57,6 +57,11 @@ const LOAD_TIMEOUT_MS = 30_000;
 const SETTLE_MS = 8_000;
 /** How long web fonts may take to load at one width. */
 const FONT_MS = 5_000;
+/** One width's measurement as validated off the wire. */
+type Measurement = z.infer<typeof clippedTextMeasurementSchema>;
+
+/** How long the page is left alone between the two measurements of a width. */
+const REMEASURE_MS = 400;
 /** The longest message a failed measurement carries (the wire schema's bound). */
 export const LAYOUT_MESSAGE_MAX = 2000;
 
@@ -204,10 +209,32 @@ export async function settleForLayout(options: {
   await frame();
   const active = (): Animation[] =>
     document.getAnimations().filter((a) => a.playState === "running" || a.pending);
+  // Elements whose motion repeats (a ticker, a rotating headline): wherever
+  // the settle step leaves them, a visitor sees them elsewhere a moment
+  // later, so the measurement leaves their text out
+  // (`measureClippedText` reads this set in the same isolated world). A
+  // single run (a reveal) comes to rest where `finish()` puts it, and is
+  // measured there. Only motion counts: a pulsing glow moves no text.
+  const MOVES =
+    /^(transform|translate|scale|rotate|left|right|top|bottom|inset|margin|width|height|offset)/i;
+  const motion = new Set<Element>();
+  (window as unknown as { __caeloSettledMotion?: Set<Element> }).__caeloSettledMotion = motion;
+  const markMotion = (a: Animation): void => {
+    const effect = a.effect as KeyframeEffect | null;
+    const target = effect?.target;
+    if (!effect || !target || effect.pseudoElement) return;
+    const timing = effect.getComputedTiming();
+    if (Number.isFinite(timing.iterations ?? 1) && (timing.iterations ?? 1) <= 1) return;
+    const moves = effect
+      .getKeyframes()
+      .some((k) => Object.keys(k).some((prop) => MOVES.test(prop)));
+    if (moves) motion.add(target);
+  };
   for (let round = 0; round < 10 && left() > 0; round += 1) {
     const now = active();
     if (now.length === 0) break;
     for (const a of now) {
+      markMotion(a);
       const end = a.effect?.getComputedTiming().endTime;
       try {
         if (typeof end === "number" && Number.isFinite(end)) a.finish();
@@ -220,6 +247,45 @@ export async function settleForLayout(options: {
   }
   const running = active().length;
   return { settled: fontsLoaded && running === 0, fontsLoaded, running };
+}
+
+/** Wait `ms` in the page (a page function: it references nothing outside its body). */
+export function pauseInPage(ms: number): Promise<boolean> {
+  return new Promise((resolve) => setTimeout(() => resolve(true), ms));
+}
+
+/**
+ * What two measurements of one settled page agree on: a cut both report at
+ * the same place (within a pixel), and a page wider than the screen both
+ * report. `same` says whether they agree in full; if not, something still
+ * moved, and the width counts as unsettled. Pure.
+ */
+export function steadyMeasurement(
+  first: Measurement,
+  second: Measurement,
+): { measurement: Measurement; same: boolean } {
+  const key = (c: Measurement["clipped"][number]) =>
+    [c.moduleId, c.component, c.selector, c.axis, c.severity, c.overflow].join("|");
+  const before = new Map(first.clipped.map((c) => [key(c), c]));
+  const clipped = second.clipped.filter((c) => {
+    const earlier = before.get(key(c));
+    return earlier !== undefined && Math.abs(earlier.px - c.px) <= 1;
+  });
+  const overflow =
+    first.pageOverflow &&
+    second.pageOverflow &&
+    Math.abs(first.pageOverflow.px - second.pageOverflow.px) <= 1
+      ? second.pageOverflow
+      : null;
+  return {
+    measurement: {
+      viewportWidth: second.viewportWidth,
+      clipped,
+      pageOverflow: overflow,
+      truncated: first.truncated || second.truncated,
+    },
+    same: JSON.stringify(first) === JSON.stringify(second),
+  };
 }
 
 /**
@@ -251,14 +317,29 @@ export async function measurePageLayout(browser: LayoutBrowser, url: string): Pr
             maxMs: SETTLE_MS,
             fontMs: FONT_MS,
           });
-          const raw = await world.evaluate(measureClippedText, {});
-          const parsed = clippedTextMeasurementSchema.safeParse(raw);
-          if (!parsed.success) {
-            return layoutFailure(
-              `the measurement at ${w.width}px returned an invalid result: ${parsed.error.message.slice(0, 300)}`,
+          // Twice, a moment apart: what a script still moves (a
+          // requestAnimationFrame tween the settle step cannot see) differs
+          // between the two and is no finding.
+          const measured: Measurement[] = [];
+          for (const pause of [0, REMEASURE_MS]) {
+            if (pause > 0) await world.evaluate(pauseInPage, pause);
+            const parsed = clippedTextMeasurementSchema.safeParse(
+              await world.evaluate(measureClippedText, {}),
             );
+            if (!parsed.success) {
+              return layoutFailure(
+                `the measurement at ${w.width}px returned an invalid result: ${parsed.error.message.slice(0, 300)}`,
+              );
+            }
+            measured.push(parsed.data);
           }
-          widths.push({ width: w.width, measurement: parsed.data, settled: settling.settled });
+          const [first, second] = measured as [Measurement, Measurement];
+          const stable = steadyMeasurement(first, second);
+          widths.push({
+            width: w.width,
+            measurement: stable.measurement,
+            settled: settling.settled && stable.same,
+          });
         } finally {
           await world.close();
         }

@@ -86,6 +86,47 @@ function previousNotCleanForLighthouse(previous: {
 }
 
 /**
+ * A rendered check's problem (`e`, a row of `quality_audit_pages qp`) that
+ * no live acceptance covers — the gate's rule (gate.ts `isProblemAccepted`:
+ * accepted up to a count). An accepted one is no reason to measure the page
+ * again: carrying it over would sample the same pages on every Stage.
+ */
+const openRenderedProblem = sql`NOT EXISTS (
+  SELECT 1 FROM quality_acceptances a
+  WHERE a.kind = 'check' AND a.revoked_at IS NULL AND a.page_id = qp.page_id
+    AND a.audit_id = e->>'ruleId' AND (e->>'count')::int <= a.accepted_count
+)`;
+
+/**
+ * Lighthouse's sample of a Stage (at most QUALITY_AUDIT_PAGE_CAP pages, the
+ * live ones only): the homepage first, then the pages with an open layout
+ * problem and the Stage's own pages taking turns, then the other pages an
+ * unclean previous audit covered. The pages a rendered check must measure
+ * again (it measures only here) share the sample with the Stage's pages and
+ * never push them all out: an accepted problem is no longer carried over,
+ * so a header problem accepted on every page cannot freeze the sample
+ * (#1906 review). Pure; exported for its test.
+ */
+export function auditSample(args: {
+  readonly live: ReadonlySet<string>;
+  readonly home: string | null;
+  readonly remeasure: readonly string[];
+  readonly stagePages: readonly string[];
+  readonly carriedTargets: readonly string[];
+}): string[] {
+  const live = (ids: readonly string[]) => ids.filter((id) => args.live.has(id));
+  const remeasure = live(args.remeasure);
+  const stage = live(args.stagePages);
+  const turns: string[] = [];
+  for (let i = 0; i < Math.max(remeasure.length, stage.length); i += 1) {
+    if (i < remeasure.length) turns.push(remeasure[i] as string);
+    if (i < stage.length) turns.push(stage[i] as string);
+  }
+  const ordered = [...(args.home ? [args.home] : []), ...turns, ...live(args.carriedTargets)];
+  return [...new Set(ordered)].slice(0, QUALITY_AUDIT_PAGE_CAP);
+}
+
+/**
  * The latest audit of the staging deploy that ran right before this one.
  * A previous succeeded Stage WITHOUT any audit row (its enqueue failed)
  * comes back as status `missing`, so it counts as not clean.
@@ -98,7 +139,7 @@ async function previousStagingAudit(
   status: string;
   target_page_ids: string[];
   lighthouse_problems: boolean;
-  /** Pages with a problem of a rendered check (`layout`) in that audit. */
+  /** Pages with a rendered check's (`layout`) problem no live acceptance covers. */
   rendered_problem_page_ids: string[];
 } | null> {
   const rows = (await tx.execute(sql`
@@ -114,7 +155,8 @@ async function previousStagingAudit(
            COALESCE(EXISTS (
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
              WHERE qp.audit_run_id = q.id
-               AND (e->>'kind' <> 'check_rule' OR e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)}))
+               AND (e->>'kind' <> 'check_rule'
+                    OR (e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)}) AND ${openRenderedProblem}))
            ), FALSE) AS lighthouse_problems,
            ARRAY(
              SELECT DISTINCT qp.page_id::text
@@ -122,6 +164,7 @@ async function previousStagingAudit(
              WHERE qp.audit_run_id = q.id
                AND e->>'kind' = 'check_rule'
                AND e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)})
+               AND ${openRenderedProblem}
            ) AS rendered_problem_page_ids
     FROM prev
     LEFT JOIN LATERAL (
@@ -283,34 +326,26 @@ export async function planStagingAudit(
         : null,
   });
 
-  // Lighthouse's target pages, live (merged, published) only: first the
-  // pages with an open problem of a rendered check (`layout`), which only
-  // this browser measures, so the page cap can never drop one from the gate
-  // unmeasured (an audit samples at most QUALITY_AUDIT_PAGE_CAP pages, so
-  // they always fit); then the homepage, the Stage's pages, and the other
-  // pages an unclean previous audit covered.
+  // Lighthouse's target pages, live (merged, published) only.
   const carriedOver = classification.reasons.some((r) => r.rule === "previous_not_clean");
-  const mustRemeasure = carriedOver ? (previous?.rendered_problem_page_ids ?? []) : [];
-  const candidates = new Set([
-    ...mustRemeasure,
-    ...(input.branch?.touchedPageIds ?? []),
-    ...input.pageIds,
-    ...(carriedOver ? (previous?.target_page_ids ?? []) : []),
-  ]);
-  const targetRows = (await tx.execute(sql`
-      WITH cand AS (
-        SELECT c.id, c.ord FROM unnest(${uuidArray([...candidates])}) WITH ORDINALITY AS c(id, ord)
-      )
-      SELECT p.id::text AS id
+  const remeasure = carriedOver ? (previous?.rendered_problem_page_ids ?? []) : [];
+  const stagePages = [...(input.branch?.touchedPageIds ?? []), ...input.pageIds];
+  const carriedTargets = carriedOver ? (previous?.target_page_ids ?? []) : [];
+  const candidates = [...new Set([...remeasure, ...stagePages, ...carriedTargets])];
+  const liveRows = (await tx.execute(sql`
+      SELECT p.id::text AS id, p.current_path = '/' AS is_home
       FROM pages p
-      LEFT JOIN cand ON cand.id = p.id
       WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-        AND (p.current_path = '/' OR cand.id IS NOT NULL)
-      ORDER BY COALESCE(cand.ord <= ${mustRemeasure.length}, FALSE) DESC,
-               (p.current_path = '/') DESC, cand.ord NULLS LAST, p.current_path
-    `)) as unknown as { id: string }[];
+        AND (p.current_path = '/' OR p.id = ANY(${uuidArray(candidates)}))
+    `)) as unknown as { id: string; is_home: boolean }[];
   const targetPageIds = classification.auditNeeded
-    ? targetRows.map((r) => r.id).slice(0, QUALITY_AUDIT_PAGE_CAP)
+    ? auditSample({
+        live: new Set(liveRows.map((r) => r.id)),
+        home: liveRows.find((r) => r.is_home)?.id ?? null,
+        remeasure,
+        stagePages,
+        carriedTargets,
+      })
     : [];
 
   // The findings checks read every published page; with none there is
