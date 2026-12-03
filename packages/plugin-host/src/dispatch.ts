@@ -38,7 +38,6 @@ import {
 import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { bakedDataPageIds, bakedDataTrigger } from "./baked-data-pages.js";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
 import { refuseUnsignedMailLink } from "./mail/link.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
@@ -48,7 +47,6 @@ import type { PluginRowLocker } from "./private-storage.js";
 import { refusePublicCall, VISITOR_MESSAGE_MAX, visitorSafeResult } from "./public-contract.js";
 import { runDeclaredPublicOperation } from "./public-run-host.js";
 import {
-  emitPublicPluginOpEvent,
   isProjectionNotPublished,
   isPublicSideHost,
   unpublishedRegistryError,
@@ -983,38 +981,17 @@ async function runPluginOperationNow(
     // of its own per call. A failing one still lands in the plugin's error
     // log below.
     if (opts.invocation.origin === "render") return { ok: true, value };
+    // #635 — the public side (no cms_admin login) records no op event: the
+    // authoring audit trail lives in cms_admin, where the public side must
+    // not forge rows, and the admin reads nothing back from visitor calls
+    // (#1895: page data reaches the live HTML through the change journal of
+    // the collected rows, plugin-data/page-data-marks.ts). The gateway's
+    // request log keeps the visitor call.
+    if (isPublicSideHost(cachedInfra)) return { ok: true, value };
     // v0.2.16 — emit an audit_events row so plugin write ops (e.g.
     // `comments.moderate`) show in the operator's audit trail.
     // Best-effort: failure to audit doesn't fail the op.
     try {
-      // #635 — on the public side (no cms_admin login) the record lands in
-      // cms_public, where the admin reads it back only as untrusted hints.
-      if (isPublicSideHost(cachedInfra)) {
-        // #1338 — the admin reads these rows for one purpose only: the
-        // re-bake hint of a declared baked-data trigger (#1155). Any other
-        // call would be a write per visitor request that nobody reads, on
-        // the database every environment shares.
-        if (!bakedDataTrigger(plugin.definition.bakedData, opts.operationName)) {
-          return { ok: true, value };
-        }
-        await emitPublicPluginOpEvent(cachedInfra, {
-          pluginId: plugin.pluginId,
-          actorId: plugin.pluginActorId,
-          operation: `${plugin.slug}.${opts.operationName}`,
-          inputHash: auditInputDigest(opts.args),
-          entityId: extractEntityId(value),
-          // #1155 — the page a declared baked-data trigger changed; the
-          // admin reads it back as an untrusted hint, never as a fact.
-          pageId:
-            bakedDataPageIds(
-              plugin.definition.bakedData,
-              opts.operationName,
-              { args: opts.args, result: value },
-              { single: true },
-            )[0] ?? null,
-        });
-        return { ok: true, value };
-      }
       await emitPluginAuditRow(cachedInfra.adapter, {
         actorId: plugin.pluginActorId,
         operation: `${plugin.slug}.${opts.operationName}`,
@@ -1025,8 +1002,8 @@ async function runPluginOperationNow(
     } catch {
       // Audit failure shouldn't surface to the visitor / caller.
     }
-    // Epic #1893 — the admin's after-success work (re-bake marks, page data,
-    // mails) is registered, never named here (operation-hooks.ts).
+    // Epic #1893 — the admin's after-success work (mails) is registered,
+    // never named here (operation-hooks.ts).
     await runOperationHooks({
       plugin,
       operation: opts.operationName,

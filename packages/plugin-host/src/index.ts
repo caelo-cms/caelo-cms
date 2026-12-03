@@ -53,7 +53,7 @@ export {
   type SkipReason,
   siteHostsOf,
 } from "./audit-facts/site-urls.js";
-export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
+export { type BakedDataPlugin, bakedDataPlugin } from "./baked-data.js";
 export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
   branchOverlayJournalFilter,

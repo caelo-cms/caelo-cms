@@ -117,27 +117,7 @@ const fixture = definePlugin({
         as: "settings",
       },
     },
-    {
-      name: "vote",
-      kind: "write" as const,
-      captcha: "none" as const,
-      input: z.looseObject({}),
-      reads: ["notes"],
-      writes: ["notes"],
-      run: {
-        action: "insert" as const,
-        table: "notes",
-        values: { message: { from: "const" as const, value: "vote" } },
-        answer: {},
-      },
-    },
   ],
-  // #1155 — a visitor's vote changes what the plugin bakes into its page.
-  staticRender: async () => "",
-  bakedData: {
-    description: "Votes, baked into their page.",
-    triggers: [{ operation: "vote", pageIds: { from: "args", key: "pageId" } }],
-  },
   operations: {
     admin_only: async () => ({ secret: true }),
   },
@@ -379,23 +359,6 @@ describe("the gateway's database identity (#613, #635)", () => {
 });
 
 describe("/api/* served from cms_public alone (#635)", () => {
-  it("records the page a declared baked-data trigger names with its op event (#1155)", async () => {
-    const pageId = "11550000-0000-4000-8000-0000000000aa";
-    await expectStatus(await handleRequest(post(`/api/plugin/${SLUG}/vote`, { pageId })), 200);
-    // Not a trigger: no event at all, whatever the visitor sends (#1338).
-    await expectStatus(
-      await handleRequest(post(`/api/plugin/${SLUG}/save`, { message: "x", pageId })),
-      200,
-    );
-    const events = await asPublicAdmin(
-      async (tx) =>
-        (await tx`SELECT operation, page_id::text AS page_id FROM gateway_plugin_op_events
-                  WHERE plugin_id = ${pluginId}::uuid AND operation IN (${`${SLUG}.vote`}, ${`${SLUG}.save`})
-                  ORDER BY id DESC LIMIT 2`) as { operation: string; page_id: string | null }[],
-    );
-    expect(events).toEqual([{ operation: `${SLUG}.vote`, page_id: pageId }]);
-  });
-
   it("dispatches a visitor write and logs the request, without an op event nobody reads", async () => {
     const r = await handleRequest(post(`/api/plugin/${SLUG}/save`, { message: "hi" }));
     await expectStatus(r, 200);
@@ -414,15 +377,13 @@ describe("/api/* served from cms_public alone (#635)", () => {
     expect(logged.map((l) => l.status_code)).toContain(200);
     const events = await asPublicAdmin(
       async (tx) =>
-        (await tx`SELECT operation, entity_id::text AS entity_id FROM gateway_plugin_op_events
-                  WHERE plugin_id = ${pluginId}::uuid`) as {
-          operation: string;
-          entity_id: string;
-        }[],
+        (await tx`SELECT operation FROM gateway_plugin_op_events
+                  WHERE plugin_id = ${pluginId}::uuid`) as { operation: string }[],
     );
-    // #1338 — `save` is no baked-data trigger: nobody reads an event of it,
-    // so the gateway writes none.
-    expect(events.map((e) => e.entity_id)).not.toContain(data.id);
+    // #1895 — the admin reads nothing back from visitor calls, so the
+    // gateway writes no op event for them (#1338 kept only baked-data ones).
+    expect(events).toEqual([]);
+    expect(data.id).toMatch(/^[0-9a-f-]{36}$/);
     // Nothing of the visitor call landed in the authoring audit trail.
     const audited = await asAdmin(
       async (tx) =>

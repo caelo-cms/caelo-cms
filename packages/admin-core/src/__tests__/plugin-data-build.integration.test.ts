@@ -16,8 +16,6 @@
  *     a bake marker an editor wrote into module HTML is never rewritten;
  *   - many approvals in one tick produce one build; a tick with nothing
  *     pending records nothing;
- *   - forged visitor hints (an undeclared operation, an unknown page)
- *     schedule nothing; a declared visitor trigger does;
  *   - Publish live of a Stage older than a plugin-data build makes its
  *     bakes pending again, and re-baking data the HTML already carries
  *     publishes nothing;
@@ -60,8 +58,7 @@ const STAGING_ADAPTER = stagingPublicAdapter(process.env.PUBLIC_STAGING_ADMIN_DA
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_ADMIN_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
-const PUBLIC_URL = process.env.PUBLIC_DATABASE_URL;
-if (!ADMIN_URL || !PUBLIC_ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+if (!ADMIN_URL || !PUBLIC_ADMIN_URL) throw new Error("DB URLs required");
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 const HUMAN: ExecutionContext = {
@@ -81,7 +78,6 @@ const LATE_SLUG = "t1155-late";
 const ROTATE_SLUG = "t1155-rotate";
 const ROTATE_TARGET_SLUG = "t1155-rotate-target";
 const MOD_ROTATE = "t1155-rotate-widget";
-const UNKNOWN_PAGE = "11550000-0000-4000-8000-000000000001";
 const GHOST = "t1155-ghost";
 
 /** What the fixture plugin bakes; the test appends as "approvals" happen. */
@@ -98,37 +94,7 @@ const guestbook = definePlugin({
   version: "0.1.0",
   tier: 1,
   requestedCapabilities: ["cms_admin"],
-  schema: { votes: { id: "uuid", page_id: "string" } },
-  tableKinds: { votes: "visitor-state" },
-  // #1340 — declared inserts; the op events this suite seeds name them.
-  publicOperations: [
-    {
-      name: "vote",
-      kind: "write" as const,
-      captcha: "none" as const,
-      input: z.looseObject({}),
-      writes: ["votes"],
-      run: {
-        action: "insert" as const,
-        table: "votes",
-        values: { page_id: { from: "input" as const, field: "pageId", orElse: "" } },
-        answer: {},
-      },
-    },
-    {
-      name: "noop",
-      kind: "write" as const,
-      captcha: "none" as const,
-      input: z.looseObject({}),
-      writes: ["votes"],
-      run: {
-        action: "insert" as const,
-        table: "votes",
-        values: { page_id: { from: "input" as const, field: "pageId", orElse: "" } },
-        answer: {},
-      },
-    },
-  ],
+  schema: {},
   operations: {
     approve: async (_ctx, args) => {
       const a = args as { pageId: string; text: string };
@@ -159,10 +125,7 @@ const guestbook = definePlugin({
   metaSignature: async () => String(entries.length),
   bakedData: {
     description: "Approved guestbook entries, baked into their page.",
-    triggers: [
-      { operation: "approve", pageIds: { from: "result", key: "pageId" } },
-      { operation: "vote", pageIds: { from: "args", key: "pageId" } },
-    ],
+    triggers: [{ operation: "approve", pageIds: { from: "result", key: "pageId" } }],
   },
 });
 
@@ -189,18 +152,6 @@ async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
   }
 }
 
-/** Insert visitor op events the way the gateway does (public_role, no read back). */
-async function asGateway(fn: (tx: Bun.SQL) => Promise<unknown>): Promise<void> {
-  const sql = new SQL(PUBLIC_URL as string);
-  try {
-    await sql.begin(async (tx) => {
-      await fn(tx as unknown as Bun.SQL);
-    });
-  } finally {
-    await sql.end();
-  }
-}
-
 async function wipe(): Promise<void> {
   resetPluginHost();
   resetPluginHostSync();
@@ -216,7 +167,7 @@ async function wipe(): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM quality_audit_runs`;
     await tx`DELETE FROM plugin_data_stale_pages`;
-    await tx`UPDATE plugin_data_build_state SET visitor_event_watermark = 0, last_tick_at = NULL, last_outcome = NULL, last_message = NULL WHERE id = 1`;
+    await tx`UPDATE plugin_data_build_state SET last_tick_at = NULL, last_outcome = NULL, last_message = NULL WHERE id = 1`;
     await tx`DELETE FROM deploy_runs`;
     await tx`DELETE FROM pending_redirects WHERE from_path = '/t1155-old'`;
     await tx`DELETE FROM redirects WHERE from_path = '/t1155-old'`;
@@ -668,39 +619,6 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
     for (const e of ["third entry", "fourth entry", "fifth entry"]) {
       expect(home?.toString("utf8")).toContain(e);
     }
-  });
-
-  it("forged visitor hints schedule nothing", async () => {
-    await asGateway(async (tx) => {
-      // An operation the plugin does not declare as a trigger …
-      await tx`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, page_id)
-               VALUES (${pluginId}::uuid, ${`${PLUGIN}.noop`}, ${"a".repeat(64)}, true, ${homeId}::uuid)`;
-      // … and the declared one naming a page that does not exist.
-      await tx`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, page_id)
-               VALUES (${pluginId}::uuid, ${`${PLUGIN}.vote`}, ${"b".repeat(64)}, true, ${UNKNOWN_PAGE}::uuid)`;
-    });
-    entries.push("visitor entry");
-    const r = await tick();
-    expect(r.hintedPages).toBe(0);
-    expect(r.outcome).toBe("nothing_pending");
-    expect(await pluginDataRuns()).toHaveLength(2);
-  });
-
-  it("a declared visitor trigger naming a real page schedules a build", async () => {
-    await asGateway(async (tx) => {
-      await tx`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, page_id)
-               VALUES (${pluginId}::uuid, ${`${PLUGIN}.vote`}, ${"c".repeat(64)}, true, ${homeId}::uuid)`;
-    });
-    const r = await tick();
-    expect(r.hintedPages).toBe(1);
-    expect(r.outcome).toBe("built");
-    const rows = await sqlSystem(
-      async (tx) =>
-        (await tx`SELECT last_source FROM plugin_data_stale_pages WHERE page_id = ${homeId}::uuid`) as {
-          last_source: string;
-        }[],
-    );
-    expect(rows[0]?.last_source).toBe("visitor");
   });
 
   it("a Stage built before a plugin-data build and published after it gets the data re-baked", async () => {

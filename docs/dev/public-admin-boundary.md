@@ -83,7 +83,7 @@ The gateway writes these tables (all in `cms_public`, migration 0280):
 
 The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log and event rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
 
-The admin reads `gateway_plugin_op_events` for one thing: hints for the plugin-data build (#1155, [plugin-baked-data.md](../plugin-baked-data.md)). A visitor call of an operation a plugin declares as a baked-data trigger records the page it changed (`page_id`, cms_public 0372). Since #1338 the gateway writes an op event for such a call only; any other visitor call writes none, because nobody reads it. The admin treats every row as untrusted, as below: a row counts only for a declared visitor trigger of a plugin the admin runs, under that plugin's own slug, and a main-line page that exists in `cms_admin`; it only marks that page for a re-render from authoritative state, and the build rewrites nothing but that plugin's own bake regions in the published files.
+The admin reads nothing from `gateway_plugin_op_events`, and since #1895 the gateway writes no op event for a visitor call: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)). The gateway still garbage-collects the table's old rows.
 
 ### Plugin tables in manifest format 2 (epic #1893)
 
@@ -104,9 +104,9 @@ Each public database has a `mail_outbox` (cms_public migration 0610): the visito
 
 The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail-outbox.md](./mail-outbox.md).
 
-Plugin op records from visitor calls go to `gateway_plugin_op_events`. They never go to `audit_events`: the public side must not be able to forge entries in the admin's audit trail.
+A visitor call never goes to `audit_events`: the public side must not be able to forge entries in the admin's audit trail. The gateway's request log records it.
 
-`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). A reader must still validate every row: a stale projection can list a plugin that `cms_admin` has since disabled or removed.
+`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). Nothing writes or reads op events since #1895.
 
 ### The visitor-AI ledger and key (#1654)
 

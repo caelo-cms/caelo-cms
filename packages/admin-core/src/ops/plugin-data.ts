@@ -11,8 +11,6 @@
  *
  *   - `operation`: the admin's own call of the trigger (the Owner's or the
  *     AI's moderation click), dispatched by the admin's plugin host;
- *   - `visitor`: a visitor op event the gateway recorded in cms_public,
- *     read back as an UNTRUSTED hint (plugin-data/visitor-hints.ts);
  *   - `page-data` (epic #1893): a change of a plugin table a page-data
  *     region shows, read from the change journal
  *     (plugin-data/page-data-marks.ts).
@@ -28,7 +26,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 
 /** Why a page was marked (`plugin_data_stale_pages.last_source`). */
-export type StaleMarkSource = "operation" | "visitor" | "page-data";
+export type StaleMarkSource = "operation" | "page-data";
 
 /**
  * Mark main-line pages of an active plugin stale. Ids that name no
@@ -70,7 +68,7 @@ export const markPluginDataPagesOp = defineOperation({
   name: "plugin_data.mark_pages",
   readScope: "request",
   // Why human-only: the plugin host's own bookkeeping after a declared
-  // trigger succeeded (or a validated visitor hint). Nobody decides it, and
+  // trigger succeeded. Nobody decides it, and
   // a mark only schedules a re-render of what is already published.
   actorScope: ["system"],
   database: "cms_admin",
@@ -78,7 +76,7 @@ export const markPluginDataPagesOp = defineOperation({
     .object({
       pluginId: z.string().uuid(),
       pageIds: z.array(z.string().uuid()).min(1).max(1000),
-      source: z.enum(["operation", "visitor"]),
+      source: z.literal("operation"),
     })
     .strict(),
   output: z.object({

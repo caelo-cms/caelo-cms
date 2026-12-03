@@ -189,5 +189,5 @@ Staging has data of its own: `cms_public_staging`, on the same server as the oth
 
 ## Fewer writes per request
 
-- Op events (`gateway_plugin_op_events`) are written only for a declared baked-data trigger (`bakedData`, #1155), the one thing the admin reads them for.
+- No op event (`gateway_plugin_op_events`) is written for a visitor call (#1895): the admin reads nothing back from them.
 - The GC deletes in batches of 1000 rows by primary key, each its own transaction, at most 10 batches per table per sweep; a full batch makes the next request sweep again (`gc.ts`).
