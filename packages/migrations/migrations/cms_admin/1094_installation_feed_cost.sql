@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1014 — the measurement before activation of a runtime-installed plugin,
+-- 1094 — the measurement before activation of a runtime-installed plugin,
 -- stored with its submission (#1845, review of #1843; decision 5).
 --
 --   plugin_installation_versions.feed_cost  what the submitted artifact's

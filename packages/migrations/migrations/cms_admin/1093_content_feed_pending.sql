@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1013 — the content feed's review fix round (#1843, PR #1845;
+-- 1093 — the content feed's review fix round (#1843, PR #1845;
 -- docs/content-feed.md "A Stage counts only what it committed"): nothing a
 -- running Stage writes for the feed reaches what an audit, a full pass or
 -- another Stage reads before the Stage commits.

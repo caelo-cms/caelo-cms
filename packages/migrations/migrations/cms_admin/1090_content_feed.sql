@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1010 — the content feed (#1843, docs/content-feed.md "Content
+-- 1090 — the content feed (#1843, docs/content-feed.md "Content
 -- feed"): Caelo reads once and hands every plugin what it subscribed to.
 -- It generalises the page-output observer (0721).
 --
