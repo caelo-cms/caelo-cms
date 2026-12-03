@@ -203,7 +203,7 @@ async function addContact(table: "recipients" | "notes"): Promise<string> {
 /** The table holding one "contact" row and nothing else. */
 async function seed(table: "recipients" | "notes"): Promise<string> {
   const q = await handle({ origin: "owner-panel", actorId });
-  const ids = ((await q.readAll<{ id: string }>(table)) ?? []).map((r) => r.id);
+  const ids = ((await q.readAll<string, { id: string }>(table)) ?? []).map((r) => r.id);
   if (ids.length > 0) await q.deleteMany(table, ids);
   return addContact(table);
 }

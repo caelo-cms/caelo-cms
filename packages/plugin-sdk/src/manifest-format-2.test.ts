@@ -176,11 +176,11 @@ describe("format-2 manifest", () => {
   describe('a table of writes: "approved"', () => {
     const recipients = {
       description: "Who gets a mail for each new message of a form.",
-      columns: { form_id: "uuid", addresses: { list: "email" as const, max: 5 } },
+      columns: { form_id: "uuid", addresses: { list: "email", max: 5 } },
       direction: { adminOnly: { draft: false } },
-      writes: "approved" as const,
+      writes: "approved",
       indexes: [["form_id"]],
-    };
+    } satisfies PluginTables[string];
     const gated = {
       ...base,
       tables: { ...tables, recipients },
