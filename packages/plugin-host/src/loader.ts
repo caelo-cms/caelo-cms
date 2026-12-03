@@ -101,6 +101,7 @@ import {
 } from "./runtime-health.js";
 import { runSandbox } from "./sandbox-runtime.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
+import { format2Tables } from "./tables/definition.js";
 import { provisionPluginStorage } from "./tables/provision.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
@@ -1489,7 +1490,13 @@ function preflightRegistration(
         `plugin "${def.slug}" subscribes to the draft feed without the cms_admin read grant — registration refused`,
       );
   }
-  if (def.renderOwnRows !== undefined && !grantedCaps.has("cms_admin_schema")) {
+  // Epic #1893 — a format-2 plugin's own `tables` are its base: rendering
+  // its own rows needs no grant (as makePluginContext hands it adminQuery).
+  if (
+    def.renderOwnRows !== undefined &&
+    format2Tables(def) === null &&
+    !grantedCaps.has("cms_admin_schema")
+  ) {
     throw new Error(
       `plugin "${def.slug}" declares renderOwnRows without the cms_admin_schema capability — registration refused`,
     );
