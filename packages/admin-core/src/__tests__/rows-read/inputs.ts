@@ -87,6 +87,23 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     input: (r) => ({ pageId: r.pageId }),
   },
   { op: "lists.get", ctx: "chat", input: (r) => ({ id: r.listId }) },
+  // #1882 — international-site's list resolve and reconcile ask about the
+  // list instances a render batch shows: their placements, never every
+  // module of the site. A plugin or system read (no chat actor may call it).
+  {
+    label: "pages.list_shared_content {listInstanceIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listInstanceIds: [r.instanceId] }),
+  },
+  {
+    label: "pages.list_shared_content {listPageIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listPageIds: [r.pageId] }),
+  },
   // #1323 — international-site reads the texts other plugins offer it.
   {
     op: "lists.plugin_source_texts",

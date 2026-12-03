@@ -110,7 +110,13 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "page_types.list": { measured: ["page_types.list"] },
     "pages.duplicate": { notBackground: "the create_variant tool duplicates one page" },
     "pages.list": { measured: ["pages.list {pageIds}"], pending: INTL_1255 },
-    "pages.list_shared_content": { pending: LIST_RESOLVE_1270 },
+    "pages.list_shared_content": {
+      measured: [
+        "pages.list_shared_content {listInstanceIds}",
+        "pages.list_shared_content {listPageIds}",
+      ],
+      pending: LIST_RESOLVE_1270,
+    },
     "quality_audits.staged_pages": {
       notBackground:
         "the Stage audit's batch calls read the pages each batch names, by the audit run (#1721)",

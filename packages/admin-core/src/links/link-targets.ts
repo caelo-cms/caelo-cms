@@ -98,9 +98,17 @@ export function linkTargetPagesOf(
 export async function loadLinkTargets(
   tx: TransactionRunner,
   chatBranchId: string | null,
-  opts: { readonly pageRows?: PageRows } = {},
+  opts: {
+    readonly pageRows?: PageRows;
+    /**
+     * The scope's target pages, when the caller read them already: the
+     * main line's chunked reference check reads them once without their
+     * properties and terms (#1882, `reference-chunks.ts`).
+     */
+    readonly targetPages?: readonly LinkTargetPage[];
+  } = {},
 ): Promise<LinkTargets> {
-  const pages = await loadLinkTargetPages(tx, chatBranchId, opts.pageRows);
+  const pages = opts.targetPages ?? (await loadLinkTargetPages(tx, chatBranchId, opts.pageRows));
   const media = (await tx.execute(sql`
     SELECT id::text AS id, slug FROM media_assets WHERE deleted_at IS NULL
   `)) as unknown as LinkIndexMedia[];
