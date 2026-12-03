@@ -28,8 +28,9 @@ export const E2E_FAKE_RELEASE = {
   published_at: "2026-10-01T00:00:00Z",
 } as const;
 
+// GitHub's releases list (#1910): the stand-in lists its one release.
 const fakeFetch: ReleaseFetch = async () =>
-  new Response(JSON.stringify(E2E_FAKE_RELEASE), {
+  new Response(JSON.stringify([E2E_FAKE_RELEASE]), {
     status: 200,
     headers: { "content-type": "application/json" },
   });
