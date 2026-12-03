@@ -59,7 +59,8 @@ import {
   chunkedFileStream,
   type DeployTarget,
   digestProfile,
-  hostingGzip,
+  gzipHostingBytes,
+  hostingGzipOf,
   readAssetReferences,
 } from "@caelo-cms/static-generator";
 import { bytesOfUpload, CPU_PARALLELISM, readBuildFiles, uniqueAssets } from "./build-files.js";
@@ -211,24 +212,17 @@ function hasRobotsHeader(config: FirebaseVersionConfig): boolean {
 }
 
 /**
- * Gzip in-memory bytes the way Hosting stores them (the hosting gzip of the
- * stored media digests) and hash the result: Hosting keys every file by the
- * sha256 of its gzipped body. Every file of a build passes here (#1271), and
- * `releaseAsTarget` patches robots.txt with it.
+ * Gzip in-memory bytes the way Hosting stores them and hash the result:
+ * Hosting keys every file by the sha256 of its gzipped body. Every file of a
+ * build passes here (#1271), and `releaseAsTarget` patches robots.txt with
+ * it. #1875 — one call at the hosting level (`gzipHostingBytes`), whose one
+ * result is both hashed and uploaded.
  */
-async function gzipAndHashBytes(input: Buffer): Promise<{ body: Buffer; sha256: string }> {
-  return await new Promise((resolve, reject) => {
-    const gz = hostingGzip();
-    const chunks: Buffer[] = [];
-    gz.on("data", (c: Buffer) => chunks.push(c));
-    gz.on("end", () => {
-      const body = Buffer.concat(chunks);
-      const sha256 = createHash("sha256").update(body).digest("hex");
-      resolve({ body, sha256 });
-    });
-    gz.on("error", reject);
-    gz.end(input);
-  });
+function gzipAndHashBytes(input: Buffer): { body: Buffer; sha256: string } {
+  const gz = gzipHostingBytes(input);
+  const body = Buffer.from(gz.buffer, gz.byteOffset, gz.byteLength);
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  return { body, sha256 };
 }
 
 interface CreateVersionResponse {
@@ -418,7 +412,7 @@ async function releasePluginDataVersion(args: {
         `firebase publisher: ${path} is not a file of the live version ${args.liveVersionName} — a plugin-data build only replaces files the build has`,
       );
     }
-    const { body: gzipped, sha256 } = await gzipAndHashBytes(body);
+    const { body: gzipped, sha256 } = gzipAndHashBytes(body);
     filesMap[key] = sha256;
     replaced.set(sha256, gzipped);
   }
@@ -506,7 +500,7 @@ async function releaseAsTarget(args: {
     },
     args.robotsRules,
   );
-  const { body: robotsGzipped, sha256: robotsSha256 } = await gzipAndHashBytes(
+  const { body: robotsGzipped, sha256: robotsSha256 } = gzipAndHashBytes(
     Buffer.from(robotsBody, "utf-8"),
   );
   const filesMap: Record<string, string> = {};
@@ -666,7 +660,7 @@ class FirebaseBuildUpload implements BuildUpload {
     if (file.relPath === SECURITY_HEADERS_BUILD_FILE) {
       this.#siteHeaders = parseSiteHeaderSet(raw.toString("utf8"));
     }
-    const { body, sha256 } = await gzipAndHashBytes(raw);
+    const { body, sha256 } = gzipAndHashBytes(raw);
     // #1330 — the slot keeps the plain bytes; the gzip hash names them.
     const type = file.contentType ?? contentTypeFor(file.relPath);
     await this.#slot?.take(file.relPath, { type, hash: sha256 }, (destination) =>
@@ -959,7 +953,8 @@ async function uploadAsset(
     },
   });
   const source = chunkedFileStream(absolutePath);
-  const gzipped = source.pipe(hostingGzip()).pipe(tap);
+  // Re-cut to the chunks its stored digest was gzipped from (#1875 review).
+  const gzipped = hostingGzipOf(source).pipe(tap);
   let readError: NodeJS.ErrnoException | null = null;
   source.on("error", (e: NodeJS.ErrnoException) => {
     readError = e;

@@ -34,9 +34,10 @@ export interface BuildFiles {
 }
 
 /**
- * Files hashed / gzipped at once. Gzip runs on the runtime's worker
- * threads, so this keeps every core busy; the bodies in flight are what
- * the step holds in memory (a few page-sized buffers each).
+ * Files hashed / gzipped at once. The one-shot gzip of a file in memory
+ * (`gzipHostingBytes`, #1875) runs on the calling thread; this bounds the
+ * bodies in flight, which are what the step holds in memory (a few
+ * page-sized buffers each), and overlaps the uploads' waiting.
  */
 export const CPU_PARALLELISM = Math.max(4, availableParallelism() * 2);
 

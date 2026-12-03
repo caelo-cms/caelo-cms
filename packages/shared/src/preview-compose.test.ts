@@ -961,3 +961,31 @@ describe("theme favicon in <head>", () => {
     expect(withLayout.html).toContain('src="data:text/javascript;base64,');
   });
 });
+
+describe("composePageWithLayout injects the head in one pass (#1875)", () => {
+  const layoutInput = (fontsCss: string) => ({
+    templateHtml: '<caelo-slot name="content"></caelo-slot>',
+    templateCss: "",
+    blocks: [],
+    layoutHtml:
+      '<html><head><title>t</title></head><body><caelo-slot name="content"></caelo-slot></body></html>',
+    layoutCss: "",
+    layoutBlocks: [],
+    fonts: { css: fontsCss, preloads: [] },
+  });
+
+  it("puts the site fragments and the module CSS before </head>, in order", () => {
+    const out = composePageWithLayout(layoutInput("@font-face{font-family:A}")).html;
+    const head = out.slice(0, out.indexOf("</head>"));
+    expect(head.indexOf('data-source="fonts"')).toBeLessThan(head.indexOf('data-source="base"'));
+    expect(out.indexOf("</head>")).toBe(out.lastIndexOf("</head>"));
+  });
+
+  it("injects one at a time, as before, when a fragment holds a </head> itself", () => {
+    // The fonts' CSS holds `</head>` in a comment: the next fragment lands
+    // before that one, inside the fonts' <style>, exactly as the
+    // one-at-a-time injection always put it.
+    const out = composePageWithLayout(layoutInput("/* </head> */ @font-face{font-family:A}")).html;
+    expect(out).toContain('<style data-source="fonts">/* <style data-source="base">');
+  });
+});
