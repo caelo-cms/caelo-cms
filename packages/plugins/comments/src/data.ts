@@ -98,7 +98,7 @@ const css = [
   ".comment-list{display:grid;gap:1em}",
   ".comment{border-top:1px solid;padding-top:.75em}",
   ".comment header{display:flex;flex-wrap:wrap;gap:.5em;font-size:.875em}",
-  ".comment-author{font-weight:600}",
+  ".comment-author{font-weight:700}",
   ".comment-body{white-space:pre-wrap;margin-top:.25em}",
   ".comment-form{display:grid;gap:.75em;max-width:40em}",
   ".comment-form label{display:grid;gap:.25em}",
