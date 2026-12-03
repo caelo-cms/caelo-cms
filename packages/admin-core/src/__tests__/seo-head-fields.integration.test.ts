@@ -19,7 +19,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localBuildPluginServices, resetPluginHost } from "@caelo-cms/plugin-host";
@@ -31,6 +31,7 @@ import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -548,7 +549,7 @@ describe("#1752 robots, data-nosnippet and preview == build", () => {
     expect(pages[1]?.html).toContain(
       '<meta name="robots" content="noindex, max-image-preview:large" />',
     );
-    const sitemap = readFileSync(join(buildDir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(buildDir)) ?? "";
     expect(sitemap).toContain(`${PFX}nofollow`);
     expect(sitemap).not.toContain(`${PFX}noindex`);
   });

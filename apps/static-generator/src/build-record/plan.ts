@@ -63,6 +63,11 @@ export interface PlanBase {
    * content instance's placement count (what observers are told).
    */
   readonly keyFacts: Readonly<Record<ReadKey, string>>;
+  /**
+   * #1879 — the hash of each sitemap part the build shipped, by file: a
+   * Stage keeps a part whose bytes it would write again.
+   */
+  readonly siteFiles: Readonly<Record<string, string>>;
 }
 
 /** One page of the record, as the planner needs it for every page. */

@@ -119,6 +119,15 @@ export {
   prepareSeoPass,
   readSeoSettings,
 } from "./seo-pass.js";
+// #1879 — the sitemap index and its parts, for every reader of the sitemap.
+export {
+  isSitemapPart,
+  patchIndexLastmod,
+  readWholeSitemap,
+  SITEMAP_INDEX_FILE,
+  sitemapPartFiles,
+  sitemapPartOf,
+} from "./sitemap-index.js";
 export { ExtraSitemaps } from "./structured-data-pass.js";
 // #1877 — the mirror into `current/` by hard links; the self-hosted
 // publisher's promote, rollback and plugin-data releases use it too.

@@ -117,7 +117,12 @@ export async function runSeoPass(args: {
     );
   }
   const sitemapEmitted = args.settings.sitemapEnabled && args.settings.siteBaseUrl.length > 0;
-  if (sitemapEmitted) await write("sitemap.xml", site.sitemapXml());
+  if (sitemapEmitted) {
+    // #1879 — the index and its parts, as the generator writes them.
+    const sitemap = site.sitemapFiles(args.settings.siteBaseUrl);
+    for (const [file, xml] of sitemap.parts) await write(file, xml);
+    await write("sitemap.xml", sitemap.index);
+  }
   // #1761 — the news and video sitemaps, as the generator writes them.
   const extraSitemaps = sitemapEmitted ? await extra.write(write) : [];
   return {

@@ -113,9 +113,13 @@ import {
   bakeRegion,
   type DeployTarget,
   findBakeRegions,
+  patchIndexLastmod,
   patchSitemapLastmod,
   pluginRegionsDigest,
   replaceBakeRegions,
+  SITEMAP_INDEX_FILE,
+  sitemapPartFiles,
+  sitemapPartOf,
   updateAtomFeed,
 } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
@@ -482,14 +486,38 @@ async function patchSearchFiles(args: {
       Buffer.from(setArticleModifiedTime(body.toString("utf8"), changedAt), "utf8"),
     );
   }
-  const files = await publisher.readLiveFiles({ target, live, paths: ["sitemap.xml", FEED_FILE] });
-  const sitemap = files.get("sitemap.xml");
-  if (sitemap) {
-    const next = patchSitemapLastmod(
-      sitemap.toString("utf8"),
-      new Map(changes.map((c) => [c.url, changedAt])),
-    );
-    bake.files.set("sitemap.xml", Buffer.from(next, "utf8"));
+  // #1879 — each page's entry lives in its part of the sitemap; the index
+  // dates each part by its latest entry.
+  const byPart = new Map<string, Map<string, string>>();
+  for (const c of changes) {
+    const part = sitemapPartOf(c.pageId);
+    const urls = byPart.get(part) ?? byPart.set(part, new Map()).get(part);
+    urls?.set(c.url, changedAt);
+  }
+  const files = await publisher.readLiveFiles({
+    target,
+    live,
+    paths: [SITEMAP_INDEX_FILE, ...byPart.keys(), FEED_FILE],
+  });
+  const index = files.get(SITEMAP_INDEX_FILE)?.toString("utf8");
+  if (index?.includes("<sitemapindex")) {
+    const listed = new Set(sitemapPartFiles(index));
+    const moved = new Map<string, string>();
+    for (const [part, urls] of byPart) {
+      const body = files.get(part);
+      if (!body || !listed.has(part)) continue;
+      const before = body.toString("utf8");
+      const next = patchSitemapLastmod(before, urls);
+      if (next === before) continue;
+      bake.files.set(part, Buffer.from(next, "utf8"));
+      moved.set(part, changedAt);
+    }
+    if (moved.size > 0)
+      bake.files.set(SITEMAP_INDEX_FILE, Buffer.from(patchIndexLastmod(index, moved), "utf8"));
+  } else if (index !== undefined) {
+    // A live build from before the index (#1879) has one sitemap file.
+    const next = patchSitemapLastmod(index, new Map(changes.map((c) => [c.url, changedAt])));
+    bake.files.set(SITEMAP_INDEX_FILE, Buffer.from(next, "utf8"));
   }
   const feed = files.get(FEED_FILE);
   if (feed) {

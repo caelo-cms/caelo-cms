@@ -17,6 +17,12 @@ import type { RenderFailure } from "../nested-modules-pass.js";
 import type { TruncatedListReport } from "../pagination-pass.js";
 import { type CspPageFacts, CspScanner } from "../security-headers-pass.js";
 import { SITEMAP_IMAGE_NS } from "../sitemap-images.js";
+import {
+  latestLastmod,
+  type SitemapPartRef,
+  sitemapIndexXml,
+  sitemapPartOf,
+} from "../sitemap-index.js";
 import type { ExtraSitemaps } from "../structured-data-pass.js";
 import type { PageEntries, PageMediaRef } from "./entries.js";
 
@@ -38,9 +44,17 @@ const byKey =
     return x < y ? -1 : x > y ? 1 : 0;
   };
 
+/** One page's sitemap entries, with its sort key and part. */
+interface SitemapEntry {
+  readonly path: string;
+  readonly part: string;
+  readonly xml: readonly string[];
+  readonly images: boolean;
+}
+
 /** Folds every built page's entries into the build's site files and reports. */
 export class SiteFiles {
-  readonly #sitemap: { path: string; xml: readonly string[]; images: boolean }[] = [];
+  readonly #sitemap: SitemapEntry[] = [];
   readonly #llms: {
     path: string;
     url: string;
@@ -76,6 +90,7 @@ export class SiteFiles {
       // The page id breaks a tie, so the order never depends on which pages a Stage built.
       this.#sitemap.push({
         path: `${e.path}\u0000${pageId}`,
+        part: sitemapPartOf(pageId),
         xml: e.sitemap,
         images: e.sitemapImages === true,
       });
@@ -110,19 +125,36 @@ export class SiteFiles {
   }
 
   /**
-   * The sitemap (`<urlset>` over every indexable page and its indexable
-   * follow-up pages, by path), or null when it has no page.
+   * #1879 — the sitemap: an index (`sitemap.xml`) and its parts by page-id
+   * bucket (sitemap-index.ts), each a `<urlset>` over its indexable pages
+   * and their indexable follow-up pages, by path.
    */
-  sitemapXml(): string {
-    const entries = [...this.#sitemap].sort(byKey((e) => e.path));
-    return [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      // #1762 — the image namespace only where an entry lists an image.
-      `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"${entries.some((e) => e.images) ? ` xmlns:image="${SITEMAP_IMAGE_NS}"` : ""}>`,
-      ...entries.flatMap((e) => e.xml),
-      "</urlset>",
-      "",
-    ].join("\n");
+  sitemapFiles(siteBaseUrl: string): { index: string; parts: Map<string, string> } {
+    const byPart = new Map<string, SitemapEntry[]>();
+    for (const e of this.#sitemap) {
+      const list = byPart.get(e.part);
+      if (list) list.push(e);
+      else byPart.set(e.part, [e]);
+    }
+    const parts = new Map<string, string>();
+    const refs: SitemapPartRef[] = [];
+    for (const [file, list] of [...byPart].sort(byKey(([file]) => file))) {
+      const entries = list.sort(byKey((e) => e.path));
+      const lines = entries.flatMap((e) => e.xml);
+      parts.set(
+        file,
+        [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          // #1762 — the image namespace only where an entry lists an image.
+          `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"${entries.some((e) => e.images) ? ` xmlns:image="${SITEMAP_IMAGE_NS}"` : ""}>`,
+          ...lines,
+          "</urlset>",
+          "",
+        ].join("\n"),
+      );
+      refs.push({ file, lastmod: latestLastmod(lines) });
+    }
+    return { index: sitemapIndexXml(siteBaseUrl, refs), parts };
   }
 
   /** #1763 — llms.txt's pages: indexable and self-canonical, by path. */

@@ -151,12 +151,6 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     // #1359 — restart a reporting job (the quality audit's) whose lease ran
     // out, start one for work that has none. Every tick: an audit waits.
     task("reporting-jobs", 0, () => runReportingJobBackstop({ adapter, registry })),
-    // #1878 — the Stage's change consumers read the journal every tick, so
-    // its horizon never waits on a site that stages rarely.
-    task("stage-build-changes", 0, async () => {
-      const v = await drainAllStageChanges({ adapter, registry });
-      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
-    }),
     // The WebSub pings and IndexNow submissions a Publish live could not
     // send at once (docs/dev/search-engine-feed.md). It announces what is
     // already live; it publishes nothing.
@@ -166,6 +160,13 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       return total > 0
         ? `${r.sent} sent, ${r.retrying} waiting for a retry, ${r.failed} failed`
         : undefined;
+    }),
+    // #1878 — the Stage's change consumers read the journal between Stages
+    // too, so its clean-up never waits on a site that stages rarely. Every
+    // Stage drains its own first; this only bounds the backlog.
+    task("stage-build-changes", 15 * MINUTE, async () => {
+      const v = await drainAllStageChanges({ adapter, registry });
+      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
     }),
     task("plugin-data-build", 5 * MINUTE, async () => {
       // The due-table spaces the runs; the op's own spacing would only

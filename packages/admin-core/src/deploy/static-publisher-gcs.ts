@@ -65,6 +65,7 @@ import {
   type AssetReferences,
   assetSourcePath,
   type DeployTarget,
+  isSitemapPart,
 } from "@caelo-cms/static-generator";
 import type { Bucket, File as GcsFile, Storage as StorageType } from "@google-cloud/storage";
 import { z } from "zod";
@@ -280,7 +281,13 @@ export function createGcsStaticPublisher(
       // PR #947 review — robots.txt advertises the build's sitemaps and feed:
       // one the manifest says is live but that was deleted outside Caelo is
       // copied again rather than advertised as a 404. A request or four.
-      const advertised = ["sitemap.xml", FEED_FILE, ...extraSitemapFiles((f) => f in staged.files)];
+      // #1879 — the sitemap index advertises its parts.
+      const advertised = [
+        "sitemap.xml",
+        ...Object.keys(staged.files).filter(isSitemapPart),
+        FEED_FILE,
+        ...extraSitemapFiles((f) => f in staged.files),
+      ];
       for (const path of advertised) {
         const entry = staged.files[path];
         if (!entry || changed.some(([p]) => p === path)) continue;
@@ -1145,7 +1152,7 @@ function cacheControlFor(key: string): string {
   if (key.endsWith(".json")) {
     return "public, max-age=60";
   }
-  if (key === "robots.txt" || key === "sitemap.xml") {
+  if (key === "robots.txt" || key === "sitemap.xml" || isSitemapPart(key)) {
     return "public, max-age=300";
   }
   // The WebSub hub fetches the feed right after the Publish live ping: a

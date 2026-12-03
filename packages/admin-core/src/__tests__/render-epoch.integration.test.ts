@@ -22,8 +22,9 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
-import { RENDER_EPOCH } from "@caelo-cms/static-generator";
+import { isSitemapPart, RENDER_EPOCH } from "@caelo-cms/static-generator";
 import { OracleSite } from "./fixtures/incremental-oracle.js";
+import { urlBlocksByLoc, wholeSitemap } from "./fixtures/sitemap.js";
 
 /**
  * The digest of the golden site's build at each epoch. When this test fails
@@ -31,7 +32,7 @@ import { OracleSite } from "./fixtures/incremental-oracle.js";
  * digest under the new epoch here, in the same change.
  */
 const GOLDEN: Readonly<Record<number, string>> = {
-  1: "29258ac1a8d3be8e4892aeb3359f0401248fcdea01e3eaa68591b3ed9bd54a59",
+  1: "d9443418e56f5bd38aff3023d81c9d0598332812194a172f78812d8cba034cd9",
 };
 
 let site: OracleSite;
@@ -71,11 +72,8 @@ const DAY = /\d{4}-\d{2}-\d{2}/g;
  */
 async function digestOf(dir: string): Promise<string> {
   const ids = new Map<string, string>();
-  const hash = createHash("sha256");
-  for (const rel of await filesOf(dir)) {
-    // Where this machine keeps media and fonts, not what the site serves.
-    if (rel === "_caelo-asset-references.json") continue;
-    const text = (await readFile(join(dir, rel), "utf8"))
+  const normal = (text: string) =>
+    text
       .replace(UUID, (id) => {
         let n = ids.get(id);
         if (n === undefined) {
@@ -86,8 +84,19 @@ async function digestOf(dir: string): Promise<string> {
       })
       .replace(ISO, "<time>")
       .replace(DAY, "<day>");
-    hash.update(`${rel.replace(UUID, "<id>")}\u0000${text}\u0000`);
+  const hash = createHash("sha256");
+  for (const rel of await filesOf(dir)) {
+    // Where this machine keeps media and fonts, not what the site serves.
+    if (rel === "_caelo-asset-references.json") continue;
+    // The sitemap's parts are named by the pages' (generated) ids: it is
+    // taken whole, below.
+    if (rel === "sitemap.xml" || isSitemapPart(rel)) continue;
+    hash.update(
+      `${rel.replace(UUID, "<id>")}\u0000${normal(await readFile(join(dir, rel), "utf8"))}\u0000`,
+    );
   }
+  const sitemap = (await wholeSitemap(dir)) ?? "";
+  hash.update(`sitemap\u0000${normal(urlBlocksByLoc(sitemap).join("\n"))}\u0000`);
   return hash.digest("hex");
 }
 

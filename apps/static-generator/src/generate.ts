@@ -7,6 +7,7 @@ import {
   placementKey,
 } from "@caelo-cms/plugin-host";
 import { PageOutputCollector } from "./page-output.js";
+import { SITEMAP_INDEX_FILE } from "./sitemap-index.js";
 
 /**
  * Static generator entry point. Takes a transaction handle on `cms_admin`
@@ -355,6 +356,8 @@ export interface BuildRecordSummary {
   readonly baseRunId: string | null;
   readonly siteKey: SiteKey;
   readonly keyFacts: Readonly<Record<string, string>>;
+  /** #1879 — the hash of each sitemap part this build shipped, by file. */
+  readonly siteFiles: Readonly<Record<string, string>>;
   /** The highest changed-key mark the plan read: the Stage clears the keys up to it. */
   readonly throughSeq: string | null;
 }
@@ -1957,8 +1960,29 @@ async function buildSite(
   // it; robots.txt follows `sitemapEmitted`.
   const sitemapEmitted =
     pageRows.length > 0 && seoSettings.sitemapEnabled && seoSettings.siteBaseUrl.length > 0;
+  // #1879 — an index and parts by page-id bucket; a part whose bytes the
+  // last Stage shipped is kept, so a one-page change writes its part and
+  // the index.
+  const sitemapHashes: Record<string, string> = {};
   if (sitemapEmitted) {
-    await writeBuildFile("sitemap.xml", siteFiles.sitemapXml());
+    const sitemap = siteFiles.sitemapFiles(seoSettings.siteBaseUrl);
+    const base = plan?.kind === "incremental" ? buildPlan?.base : null;
+    for (const [file, xml] of sitemap.parts) {
+      if (servedPaths.has(file))
+        throw new BuildRefusal(
+          `static-generator: a page is published at /${file}, where a part of the site's sitemap belongs. Give the page another URL, then Stage again.`,
+        );
+      const hash = fileHash(xml);
+      sitemapHashes[file] = hash;
+      if (base && base.siteFiles[file] === hash && output.keep) {
+        await output.keep(file, base.runId);
+        servedPaths.add(file);
+      } else {
+        await writeBuildFile(file, xml);
+      }
+      fileCount += 1;
+    }
+    await writeBuildFile(SITEMAP_INDEX_FILE, sitemap.index);
     fileCount += 1;
   }
   // #1761 — the news and video sitemaps, listed in robots.txt below. Gated
@@ -2221,6 +2245,7 @@ async function buildSite(
             baseRunId: buildPlan.base?.runId ?? null,
             siteKey,
             keyFacts,
+            siteFiles: sitemapHashes,
             throughSeq: buildPlan.throughSeq,
           }
         : null,

@@ -69,6 +69,7 @@ export const buildRecordSummarySchema = z
     baseRunId: z.string().uuid().nullable(),
     siteKey: z.object({ key: z.string().min(1).max(200), parts: z.record(z.string(), z.string()) }),
     keyFacts: z.record(z.string(), z.string()),
+    siteFiles: z.record(z.string(), z.string()),
     throughSeq: z.string().regex(/^\d+$/).nullable(),
   })
   .strict();
@@ -296,7 +297,7 @@ export async function applyBuildRecord(
       (target_id, base_run_id, site_key, site_key_parts, plugin_reads, build_facts, updated_at)
     VALUES (${target}::uuid, ${runId}::uuid, ${summary.siteKey.key},
             ${jsonbParam(summary.siteKey.parts)}, ${jsonbParam(pluginReads)},
-            ${jsonbParam({ keyFacts: summary.keyFacts })}, clock_timestamp())
+            ${jsonbParam({ keyFacts: summary.keyFacts, siteFiles: summary.siteFiles })}, clock_timestamp())
     ON CONFLICT (target_id) DO UPDATE SET
       base_run_id = EXCLUDED.base_run_id, site_key = EXCLUDED.site_key,
       site_key_parts = EXCLUDED.site_key_parts, plugin_reads = EXCLUDED.plugin_reads,

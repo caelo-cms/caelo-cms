@@ -43,7 +43,7 @@ export async function loadRecordBase(
     site_key: string;
     site_key_parts: Record<string, string>;
     plugin_reads: PlanBase["pluginReads"];
-    build_facts: { keyFacts?: Record<string, string> };
+    build_facts: { keyFacts?: Record<string, string>; siteFiles?: Record<string, string> };
   }[];
   const s = state[0];
   if (!s) return null;
@@ -58,6 +58,7 @@ export async function loadRecordBase(
       siteKeyParts: s.site_key_parts,
       pluginReads: s.plugin_reads,
       keyFacts: s.build_facts.keyFacts ?? {},
+      siteFiles: s.build_facts.siteFiles ?? {},
     },
     recorded: new Map(
       rows.map((r) => [

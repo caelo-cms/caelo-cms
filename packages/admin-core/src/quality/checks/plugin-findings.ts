@@ -27,6 +27,7 @@ import type {
   PluginAuditFindingsArgs,
   PluginAuditPageFacts,
 } from "@caelo-cms/plugin-sdk";
+import { readWholeSitemap } from "@caelo-cms/static-generator";
 import type { SiteCheck, StagedPage } from "./check.js";
 import type { Finding } from "./findings.js";
 import { siteHostsOf } from "./links-analysis.js";
@@ -253,7 +254,11 @@ export function createPluginAuditCheck(slug: string, source: PluginAuditSource):
           ]);
           return {
             hosts,
-            sitemap: parseSitemapAlternates(await build.text("/sitemap.xml"), hosts),
+            // #1879 — the index and every part it lists.
+            sitemap: parseSitemapAlternates(
+              await readWholeSitemap((rel) => build.text(`/${rel}`)),
+              hosts,
+            ),
           };
         })();
         const { hosts, sitemap } = await context;
