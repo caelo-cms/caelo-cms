@@ -285,7 +285,21 @@ export async function settleForLayout(options: {
     await frame();
   }
   const running = active().length;
-  return { settled: fontsLoaded && running === 0, fontsLoaded, running };
+  // Scrolling can reveal text in a font nothing used before (a section
+  // shown on scroll): it starts loading only now, so wait for the fonts
+  // again, within what is left of the budget.
+  document.body?.getBoundingClientRect();
+  const fontsAfter = await Promise.race([
+    document.fonts.ready.then(() => document.fonts.status === "loaded"),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => resolve(false), Math.max(0, Math.min(options.fontMs, left()))),
+    ),
+  ]);
+  return {
+    settled: fontsLoaded && fontsAfter && running === 0,
+    fontsLoaded: fontsLoaded && fontsAfter,
+    running,
+  };
 }
 
 /** Wait `ms` in the page (a page function: it references nothing outside its body). */

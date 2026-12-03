@@ -887,6 +887,20 @@ describe("measureClippedText — round 3", () => {
   });
 });
 
+describe("measureClippedText — Codex on 712f615a1", () => {
+  it("says the measurement is incomplete on a page with more elements than the walk reads", async () => {
+    if (!browser) return;
+    const filler = "<i></i>".repeat(50_100);
+    const { result } = await measure(
+      page(
+        ".cut{width:150px;overflow:hidden;white-space:nowrap}",
+        `<div>${filler}</div><div class="cut">A label far past the walk that is cut off</div>`,
+      ),
+    );
+    expect(result.truncated).toBe(true);
+  });
+});
+
 describe("measureClippedTextWhenFontsReady — the operator's capture frame", () => {
   // A real web font, served slowly: monospace `i` is twice as wide as a
   // serif one, so the line fits in the fallback and is cut in the font.
@@ -1085,6 +1099,43 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
         const w1280 = layout.widths.find((w) => w.width === 1280);
         expect(w1280?.measurement.clipped.map((c) => c.selector)).toEqual([selector]);
       }
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("waits again for a web font that text revealed on scroll starts loading", async () => {
+    if (!browser) return;
+    const font = readFileSync(
+      require.resolve("@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2"),
+    );
+    const revealed = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+@font-face{font-family:Wide;src:url(/font.woff2) format("woff2")}
+body{margin:0;font:16px serif} .spacer{height:2400px}
+.t{display:none;font:16px Wide, serif;width:150px;overflow:hidden;white-space:nowrap} .t.on{display:block}
+</style></head><body><div class="spacer"></div><div id="s">.</div><div class="t">${"i".repeat(20)}</div><script>
+const io = new IntersectionObserver((entries) => entries.forEach((e) => {
+  if (e.isIntersecting) document.querySelector(".t").classList.add("on");
+}));
+io.observe(document.getElementById("s"));
+</script></body></html>`;
+    const server = serve({
+      "/": () => htmlResponse(revealed),
+      "/font.woff2": () =>
+        new Promise<Response>((resolve) =>
+          setTimeout(
+            () => resolve(new Response(font, { headers: { "content-type": "font/woff2" } })),
+            1500,
+          ),
+        ),
+    });
+    try {
+      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      if (layout.kind !== "measured") throw new Error(layout.message);
+      const w1280 = layout.widths.find((w) => w.width === 1280);
+      // In the serif fallback the line fits; in the web font it is cut.
+      expect(w1280?.measurement.clipped.map((c) => c.selector)).toEqual([".t.on"]);
+      expect(w1280?.settled).toBe(true);
     } finally {
       server.stop();
     }

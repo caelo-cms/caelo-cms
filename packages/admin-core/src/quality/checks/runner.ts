@@ -193,9 +193,9 @@ export async function runRenderedChecks(
     else unmeasured.push(p);
   }
   const pageIds = new Set(measured.map((p) => p.pageId));
-  // A measurement that stopped early (more cut boxes than it reports)
-  // cannot vouch for the rest: a count the gate compares with an acceptance
-  // would hide every box past the cap.
+  // A measurement that stopped early (more cut boxes than it reports, or
+  // a page past the element walk) cannot vouch for the rest: a count the
+  // gate compares with an acceptance would hide every box past the cap.
   const incomplete = measured.filter((p) => p.layout.widths.some((w) => w.measurement.truncated));
   const settledPageIds = measured
     .filter((p) => !incomplete.includes(p) && p.layout.widths.every((w) => w.settled))
@@ -220,7 +220,7 @@ export async function runRenderedChecks(
         pageId: p.pageId,
         url: p.url,
         code: "check-incomplete",
-        message: `check '${entry.id}' on ${p.path}: the page cuts text in more boxes than one measurement reports at ${widths.join(" and ")}, so these findings are not the whole count and no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), then Stage again; the next audit names what is left.`,
+        message: `check '${entry.id}' on ${p.path}: the measurement at ${widths.join(" and ")} is not the whole count (the page cuts text in more boxes than one measurement reports, or has more than 50,000 elements outside inline SVG, more than it reads), so no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), or cut a page of that many elements down, then Stage again; the next audit names what is left.`,
       });
     }
     for (const p of unmeasured) {

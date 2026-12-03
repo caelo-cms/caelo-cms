@@ -123,10 +123,11 @@ export interface ClippedTextMeasurement {
     readonly culprits: readonly PageOverflowItem[];
   } | null;
   /**
-   * More cut boxes (errors and warnings) than `maxItems` were found, so
-   * `clipped` is not the whole count. An ellipsis (information) never
-   * counts; past the walk's element cap the measurement reads the first
-   * elements only (an inline SVG's shapes are not counted).
+   * The measurement is not the whole story: more cut boxes (errors and
+   * warnings) than `maxItems` were found, or the page has more elements
+   * than the walk reads (50,000, an inline SVG's shapes not counted), so a
+   * box past them was never looked at. An ellipsis (information) never
+   * counts toward `maxItems`.
    */
   readonly truncated: boolean;
 }
@@ -1052,7 +1053,7 @@ export function measureClippedText(
     viewportWidth: Math.min(MAX_PX, Math.max(1, Math.round(viewportWidth))),
     clipped: reported,
     pageOverflow,
-    truncated: cutBoxes.length > maxItems,
+    truncated: truncatedWalk || cutBoxes.length > maxItems,
   };
 }
 
