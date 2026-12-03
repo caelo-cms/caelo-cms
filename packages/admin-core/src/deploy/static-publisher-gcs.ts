@@ -271,6 +271,10 @@ export function createGcsStaticPublisher(
         if (!entry || changed.some(([p]) => p === path)) continue;
         if (!(await h.staticBucket.file(path).exists())[0]) changed.push([path, entry]);
       }
+      // Gone before the first live object changes: a Publish live that stops
+      // halfway leaves no manifest, and the next one copies everything and
+      // lists the bucket, so whatever this one left behind is pruned then.
+      await invalidateLiveManifest(h.staticBucket);
       let copied = 0;
       await runBatched(changed, PARALLEL_WRITES, async ([path, entry]) => {
         // The type the build gave the file (a bare-slug page's text/html,
@@ -425,6 +429,8 @@ export function createGcsStaticPublisher(
           `static-publisher-gcs: gs://${h.staticBucketName}/ serves build ${manifest.buildId}, but the last recorded production run put ${live.buildId} live — something was published outside Caelo. Publish live again; plugin data is not published on top of an unrecorded build.`,
         );
       }
+      // As in Publish live: no manifest while live objects change.
+      await invalidateLiveManifest(h.staticBucket);
       const replaced: Record<string, StagedFileEntry> = {};
       await runBatched([...files.entries()], PARALLEL_WRITES, async ([path, body]) => {
         const file = h.staticBucket.file(path);
@@ -478,6 +484,7 @@ export function createGcsStaticPublisher(
       }
       const h = await bucketHandles();
       const build = await readBuildFiles(sourceBuildDir);
+      await invalidateLiveManifest(h.staticBucket);
       const files = build.built;
       // v0.2.85 — same content-type-override pattern as publishStaging
       // so a rollback restores bare-slug pages with the right
@@ -894,6 +901,15 @@ async function listLiveManifest(staticBucket: Bucket, buildId: string): Promise<
     };
   }
   return { buildId, files };
+}
+
+/**
+ * Delete the live manifest before live objects change: the manifest must
+ * never claim more than is known about the bucket, or a change that stopped
+ * halfway would leave objects no later prune finds.
+ */
+async function invalidateLiveManifest(staticBucket: Bucket): Promise<void> {
+  await staticBucket.file(MANIFEST_KEY).delete({ ignoreNotFound: true });
 }
 
 async function writeLiveManifest(staticBucket: Bucket, manifest: LiveManifest): Promise<void> {
