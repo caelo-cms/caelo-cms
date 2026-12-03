@@ -43,7 +43,7 @@ import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   type BuildPluginServices,
@@ -84,7 +84,6 @@ import {
   pluginCspSourcesSchema,
   type RobotsRules,
   renderEveryPage,
-  runBatched,
   SECURITY_HEADERS_BUILD_FILE,
   type SiteHeaderSet,
   type SiteSecurityPolicy,
@@ -161,9 +160,6 @@ import {
   requireSiteLanguage,
 } from "./seo-pass.js";
 import { syncContents } from "./sync-contents.js";
-
-/** Page files written at once: bounded so a large site cannot exhaust file descriptors. */
-const WRITE_PARALLELISM = 32;
 
 /**
  * #1271 — pages loaded together (placements, variants, nested modules,
@@ -629,8 +625,9 @@ export async function generateSite(args: {
    * #1271 — where the served files go. Default: the build directory
    * ({@link DiskOutput}). An uploading publisher passes the stream to the
    * admin (`StreamOutput`, cli.ts): every file goes to the provider as it is
-   * written and only the build's description (`BUILD_INTERNAL_FILES`) stays
-   * in the build directory — on Cloud Run that directory is memory.
+   * written, and since #1877 so does the build's description
+   * (`BUILD_INTERNAL_FILES`): nothing is written locally, where on Cloud Run
+   * the disk is memory.
    */
   output?: BuildOutput;
 }): Promise<GenerateResult> {
@@ -667,8 +664,6 @@ async function buildSite(
   const robotsRules = await readRobotsRules(tx);
   // The feed every page links (docs/dev/search-engine-feed.md).
   const feed = siteFeedLink(seoSettings.feedEnabled, seoSettings.siteBaseUrl);
-
-  await mkdir(buildDir, { recursive: true });
 
   // Epic #1107 — lists of the whole build, loaded once: menus, page
   // queries and system sources resolve per page from this.
@@ -980,6 +975,10 @@ async function buildSite(
       'static-generator: a streamed build has no build directory to link media into or to mirror into current/ — pass mediaDelivery "reference" and syncCurrent false',
     );
   }
+  // #1877 — a streamed build writes nothing here: not a page, not its
+  // description (that goes over the stream too). On Cloud Run the disk is
+  // memory.
+  if (output.local) await mkdir(buildDir, { recursive: true });
   const mediaSettings = await readMediaSettings(tx);
   const mediaRoot = resolve(root, process.env.MEDIA_ROOT_DIR ?? "data/media");
   const media = new MediaPass({
@@ -1410,18 +1409,18 @@ async function buildSite(
           contentTypeOverrides[p.relPath] = "text/html; charset=utf-8";
         }
       }
-      // #1003 — the files in parallel batches: written one at a time this
-      // was seconds on a few thousand pages.
       // #1271 — on an uploading publisher each file goes to the provider
-      // as it is written (the stream output); WRITE_PARALLELISM files at once.
-      await runBatched(pages, WRITE_PARALLELISM, (p) =>
+      // as it is written (the stream output). #1877 — a write waits only
+      // for room in the output's window of files in flight, never for the
+      // destination: the next chunk composes while these upload.
+      for (const p of pages) {
         // The feed's placement stamps never reach a published file.
-        writeBuildFile(
+        await writeBuildFile(
           p.relPath,
           pageOutput ? stripContentInstances(p.html) : p.html,
           contentTypeOverrides[p.relPath],
-        ),
-      );
+        );
+      }
     });
     fileCount += pages.length;
     if (pageOutput) {
@@ -1735,14 +1734,19 @@ async function buildSite(
     fileCount += 1;
   }
 
-  // #1271 — the build's description, kept in the build directory on every
-  // provider: what the publisher delivers from the stores.
-  await writeFile(
-    join(buildDir, ASSET_REFERENCES_FILE),
-    serializeAssetReferences({ version: 1, mediaRoot, fontsCacheDir, assets }),
-    "utf8",
-  );
+  // #1271 — the build's description: what the publisher delivers from the
+  // stores. Through the output like every file (never served: it is one of
+  // BUILD_INTERNAL_FILES), so a streamed build writes nothing locally.
+  await output.write({
+    relPath: ASSET_REFERENCES_FILE,
+    content: serializeAssetReferences({ version: 1, mediaRoot, fontsCacheDir, assets }),
+  });
   timer.lap("manifests");
+  // #1877 — every file at its destination: on disk, or taken by the
+  // publisher's upload. Its time is how far the destination trailed the
+  // last page composed.
+  await output.flush();
+  timer.lap("flush");
   // Atomic-ish swap. `current/` is a regular directory (not a symlink)
   // because Docker Desktop / VirtioFS bind mounts on macOS don't follow
   // symlinks reliably across the host/container boundary. We sync the
@@ -1755,7 +1759,8 @@ async function buildSite(
     // longer stop it (cli.ts serving-guard.ts).
     args.onServing?.();
     await mkdir(currentLink, { recursive: true });
-    await syncContents(buildDir, currentLink);
+    // #1877 — by the files the build wrote and linked, without walking it.
+    await syncContents(buildDir, currentLink, [...servedPaths, ...assets.map((a) => a.path)]);
     timer.lap("sync-current");
   }
 

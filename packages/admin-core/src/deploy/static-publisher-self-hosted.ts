@@ -26,19 +26,24 @@
  * delivery), so promote, rollback and plugin-data builds work on complete
  * trees as before. The build's internal files (asset references, parity
  * digests) never reach `current/`.
+ *
+ * #1877 / #1884 — nothing is copied: `current/` names the build's files by
+ * hard links, promote's overlay and a plugin-data build name their source
+ * build's files the same way, and a file that changes is a new file renamed
+ * over the old name. A build directory is never written into once it is
+ * complete, so the archive a rollback restores stays as it was.
  */
 
 import { existsSync } from "node:fs";
 import {
   copyFile,
-  type FileHandle,
+  link,
   mkdir,
   open,
   readdir,
   readFile,
   rename,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
@@ -52,6 +57,7 @@ import {
   isSafeStagedPath,
   parseSiteHeaderSet,
   parseStaticFilesManifest,
+  runBatched,
   SECURITY_HEADERS_BUILD_FILE,
   type SiteHeaderSet,
   STATIC_FILES_MANIFEST_FILE,
@@ -60,7 +66,7 @@ import {
   stagedManifestKey,
   stagedManifestSchema,
 } from "@caelo-cms/shared";
-import { BUILD_INTERNAL_FILES } from "@caelo-cms/static-generator";
+import { BUILD_INTERNAL_FILES, syncContents } from "@caelo-cms/static-generator";
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
@@ -80,19 +86,19 @@ export const selfHostedStaticPublisher: StaticPublisher = {
    * we report what was synced and where for the Ops dashboard.
    */
   async publishStaging({ buildDir, runId, target }) {
-    const fileCount = await countFiles(buildDir);
     // #1330 — the staging gateway serves the build directory itself (its
     // container mounts the staging target's output directory read-only):
     // a run's directory is complete and never changes, so pointing staging
     // at it once it has its manifest is the whole publish.
-    const stagingLocation =
+    const staged =
       target.env === "staging" ? await writeBuildManifest(buildDir, runId, target) : null;
     return {
       provider: "self-hosted",
-      uploadedCount: fileCount,
+      // #1877 — the manifest's file count: one walk of the build, not two.
+      uploadedCount: staged?.fileCount ?? (await countFiles(buildDir)),
       skippedUnchangedCount: 0,
       location: `${target.outDir}/current/`,
-      ...(stagingLocation ? { stagingLocation } : {}),
+      ...(staged ? { stagingLocation: staged.location } : {}),
     };
   },
 
@@ -160,38 +166,52 @@ export const selfHostedStaticPublisher: StaticPublisher = {
     ) {
       throw envNoindexBuildError(basename(sourceBuildDir));
     }
-    await mkdir(overlayDir, { recursive: true });
-    await copyTreeExcept(sourceBuildDir, overlayDir, ["robots.txt", "routing-manifest.json"]);
-    // The env-level staging noindex lives in robots.txt + the staging
-    // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
-    // vhost sends no such header, so rewriting robots.txt for the
-    // destination is all promote has to do.
-    await writeFile(
-      join(overlayDir, "robots.txt"),
-      buildRobotsTxtWithSitemap(
-        toTarget.robotsDefault,
-        siteBaseUrl,
-        {
-          sitemap: existsSync(join(sourceBuildDir, "sitemap.xml")),
-          feed: existsSync(join(sourceBuildDir, FEED_FILE)),
-          extraSitemaps: extraSitemapFiles((f) => existsSync(join(sourceBuildDir, f))),
-        },
-        robotsRules,
-      ),
-      "utf8",
-    );
+    // #1877 — `current/` shares its files with the overlay it mirrors, so an
+    // overlay of the same build from an earlier Publish live (the build live
+    // now, maybe) is never rewritten in place, and never deleted before its
+    // successor is complete: the new overlay is built aside and renamed into
+    // place, and a copy that fails halfway leaves the archive as it was.
+    const next = `${overlayDir}.next-${process.pid}-${Date.now()}`;
+    await mkdir(next, { recursive: true });
     try {
-      const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
-      manifest.target = toTarget.name;
-      manifest.env = toTarget.env;
+      // #1884 — the overlay names the staged build's files, it does not copy
+      // them: a hard link each, then the two per-target files written anew.
+      await linkTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]);
+      // The env-level staging noindex lives in robots.txt + the staging
+      // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
+      // vhost sends no such header, so rewriting robots.txt for the
+      // destination is all promote has to do.
       await writeFile(
-        join(overlayDir, "routing-manifest.json"),
-        JSON.stringify(manifest, null, 2),
+        join(next, "robots.txt"),
+        buildRobotsTxtWithSitemap(
+          toTarget.robotsDefault,
+          siteBaseUrl,
+          {
+            sitemap: existsSync(join(sourceBuildDir, "sitemap.xml")),
+            feed: existsSync(join(sourceBuildDir, FEED_FILE)),
+            extraSitemaps: extraSitemapFiles((f) => existsSync(join(sourceBuildDir, f))),
+          },
+          robotsRules,
+        ),
         "utf8",
       );
-    } catch {
-      // Malformed manifest — overlay just won't have one.
+      try {
+        const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
+        manifest.target = toTarget.name;
+        manifest.env = toTarget.env;
+        await writeFile(
+          join(next, "routing-manifest.json"),
+          JSON.stringify(manifest, null, 2),
+          "utf8",
+        );
+      } catch {
+        // Malformed manifest — overlay just won't have one.
+      }
+    } catch (e) {
+      await rm(next, { recursive: true, force: true });
+      throw e;
     }
+    await replaceDirectory(overlayDir, next);
     await mkdir(toCurrent, { recursive: true });
     await syncContentsInto(overlayDir, toCurrent);
     const fileCount = await countFiles(overlayDir);
@@ -320,10 +340,15 @@ export const selfHostedStaticPublisher: StaticPublisher = {
       );
     }
     const buildDir = join(dirname(live.localBuildDir), runId);
+    // #1877 — a fresh tree: files `current/` may already share are never
+    // rewritten in place (see syncContentsInto).
+    await rm(buildDir, { recursive: true, force: true });
     await mkdir(buildDir, { recursive: true });
-    await copyTreeExcept(live.localBuildDir, buildDir, []);
+    // #1884 — links to the live build, and each re-baked file a new file
+    // renamed over its link: the live build's archive stays as it was.
+    await linkTreeExcept(live.localBuildDir, buildDir, []);
     for (const [path, body] of files) {
-      await overwriteExistingFile(insideBuild(buildDir, path), path, body);
+      await replaceExistingFile(insideBuild(buildDir, path), path, body);
     }
     const currentDir = join(dirname(dirname(live.localBuildDir)), "current");
     await mkdir(currentDir, { recursive: true });
@@ -361,15 +386,13 @@ export const selfHostedStaticPublisher: StaticPublisher = {
 };
 
 /**
- * Replaces the contents of a file the build already has. Opening with `r+`
- * (no create flag) makes "the file exists" and "write it" one step, so a
- * path the live build lacks fails here instead of being created between a
- * check and the write.
+ * Replaces a file the build already has with `body`: a new file renamed over
+ * it, so the file it was (a link into the live build's archive) is left as
+ * it was. A path the live build lacks fails instead of being created.
  */
-async function overwriteExistingFile(file: string, path: string, body: Buffer): Promise<void> {
-  let handle: FileHandle;
+async function replaceExistingFile(file: string, path: string, body: Buffer): Promise<void> {
   try {
-    handle = await open(file, "r+");
+    await (await open(file, "r")).close();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(
@@ -378,12 +401,23 @@ async function overwriteExistingFile(file: string, path: string, body: Buffer): 
     }
     throw err;
   }
-  try {
-    await handle.truncate(0);
-    await handle.writeFile(body);
-  } finally {
-    await handle.close();
-  }
+  const temporary = `${file}.caelo-replace-${process.pid}`;
+  await writeFile(temporary, body);
+  await rename(temporary, file);
+}
+
+/**
+ * Put the complete directory `next` at `dir`, replacing what was there:
+ * the old directory moves aside first and goes only once `next` is in
+ * place, so `dir` is never left half-written. Files `current/` links from
+ * the old directory stay readable through those links.
+ */
+async function replaceDirectory(dir: string, next: string): Promise<void> {
+  const old = `${dir}.old-${process.pid}-${Date.now()}`;
+  const hadOld = existsSync(dir);
+  if (hadOld) await rename(dir, old);
+  await rename(next, dir);
+  if (hadOld) await rm(old, { recursive: true, force: true });
 }
 
 /** `path` under `dir`, refusing anything that would leave it. */
@@ -414,13 +448,14 @@ function basename(p: string): string {
  * (`builds/<runId>.manifest.json`, next to the build in the staging
  * target's output directory) and return the build's location there. The
  * build's internal files are left out, so the gateway never serves them;
- * manifests of builds the generator has pruned are deleted.
+ * manifests of builds the generator has pruned are deleted. Returns the
+ * location and how many files it serves.
  */
 async function writeBuildManifest(
   buildDir: string,
   runId: string,
   target: { readonly pageUrlStyle?: "directory" | "no-extension" | null },
-): Promise<string> {
+): Promise<{ readonly location: string; readonly fileCount: number }> {
   const files = await listFiles(buildDir);
   for (const name of BUILD_INTERNAL_FILES) files.delete(name);
   const overrides: Record<string, string> = await readFile(
@@ -462,7 +497,7 @@ async function writeBuildManifest(
       await rm(join(buildsDir, entry), { force: true });
     }
   }
-  return location;
+  return { location, fileCount: Object.keys(entries).length };
 }
 
 /** Every file below `dir`, relative and `/`-separated; empty when `dir` is missing. */
@@ -494,12 +529,19 @@ async function countFiles(dir: string): Promise<number> {
   return n;
 }
 
+/** Links made at once: a syscall each, on the runtime's worker threads. */
+const LINK_PARALLELISM = 32;
+
 /**
- * Copy every file in `src` into `dst` at the same relative path,
- * skipping the names listed in `exceptNames` at the root level.
+ * Name every file of `src` in `dst` at the same relative path, skipping the
+ * names listed in `exceptNames` at the root level. #1884 — by a hard link
+ * (across filesystems the kernel copies), never by copying the bytes: a
+ * build directory is immutable once written, and whoever changes a file of
+ * `dst` replaces it by a rename ({@link replaceExistingFile}).
  */
-async function copyTreeExcept(src: string, dst: string, exceptNames: string[]): Promise<void> {
+async function linkTreeExcept(src: string, dst: string, exceptNames: string[]): Promise<void> {
   const skip = new Set(exceptNames);
+  const files: string[] = [];
   const walk = async (rel: string): Promise<void> => {
     const entries = await readdir(join(src, rel), { withFileTypes: true });
     for (const entry of entries) {
@@ -508,60 +550,34 @@ async function copyTreeExcept(src: string, dst: string, exceptNames: string[]): 
       if (entry.isDirectory()) {
         await mkdir(join(dst, childRel), { recursive: true });
         await walk(childRel);
-      } else {
-        await mkdir(join(dst, childRel, ".."), { recursive: true });
-        await copyFile(join(src, childRel), join(dst, childRel));
-      }
+      } else files.push(childRel);
     }
   };
   await walk("");
+  await runBatched(files, LINK_PARALLELISM, (rel) => linkFile(join(src, rel), join(dst, rel)));
+}
+
+/** Hard-link `from` at `to`; a copy across filesystems. */
+async function linkFile(from: string, to: string): Promise<void> {
+  try {
+    await link(from, to);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EXDEV" || code === "EPERM") await copyFile(from, to);
+    else throw e;
+  }
 }
 
 /**
- * Mirror `src` into `dst` so dst contains exactly src's tree, in
- * place — no rmtree of dst (which would break Caddy's bind-mount).
- * Used by promote and rollback.
+ * Mirror `src` into `dst` so dst contains exactly src's tree, in place — no
+ * rmtree of dst (which would break Caddy's bind-mount). Used by promote,
+ * rollback and the plugin-data release. #1877 — by hard links, as the
+ * generator mirrors a build (`syncContents`): nothing is copied, and a file
+ * of `dst` is replaced by a rename, never rewritten in place, so the
+ * archived build it shares its bytes with stays as it was.
  */
 async function syncContentsInto(src: string, dst: string): Promise<void> {
-  const tryRm = async (path: string, opts: Parameters<typeof rm>[1] = {}) => {
-    try {
-      await rm(path, opts);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "EFAULT" && code !== "ENOENT") throw e;
-    }
-  };
-  const srcFiles = new Set<string>();
-  const collect = async (rel: string): Promise<void> => {
-    const entries = await readdir(join(src, rel), { withFileTypes: true });
-    for (const entry of entries) {
-      const childRel = rel ? join(rel, entry.name) : entry.name;
-      if (entry.isDirectory()) await collect(childRel);
-      else srcFiles.add(childRel);
-    }
-  };
-  await collect("");
-  // Not part of the site (see the module comment).
-  for (const name of BUILD_INTERNAL_FILES) srcFiles.delete(name);
-  for (const rel of srcFiles) {
-    await mkdir(join(dst, rel, ".."), { recursive: true });
-    await copyFile(join(src, rel), join(dst, rel));
-  }
-  // Sweep dst for stale files no longer in src.
-  const sweep = async (rel: string): Promise<void> => {
-    const here = join(dst, rel);
-    if (!(await stat(here).catch(() => null))) return;
-    const entries = await readdir(here, { withFileTypes: true });
-    for (const entry of entries) {
-      const childRel = rel ? join(rel, entry.name) : entry.name;
-      if (entry.isDirectory()) {
-        await sweep(childRel);
-      } else if (!srcFiles.has(childRel)) {
-        await tryRm(join(dst, childRel));
-      }
-    }
-  };
-  await sweep("");
+  await syncContents(src, dst);
 }
 
 /** #1454 — the headers `dir` holds, or null for a build from before them. */

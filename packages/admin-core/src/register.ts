@@ -263,6 +263,7 @@ import { finishRollbackOp, rollbackDeployOp, startRollbackOp } from "./ops/deplo
 import {
   acquireLiveReleaseOp,
   acquireStagingPublicationOp,
+  acquireStagingSlotOp,
   failDeployRunOp,
   renewDeployRunLeaseOp,
 } from "./ops/deploy-run-lifecycle.js";
@@ -1263,6 +1264,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(finishPromoteOp);
   registry.register(recheckPublishAnywayOp);
   registry.register(acquireLiveReleaseOp);
+  // #1877 — the lease of one staging slot (a Stage fills it, a gcp Publish
+  // live copies it).
+  registry.register(acquireStagingSlotOp);
   registry.register(rollbackDeployOp);
   registry.register(startRollbackOp);
   registry.register(finishRollbackOp);

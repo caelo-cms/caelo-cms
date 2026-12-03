@@ -31,7 +31,10 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 // Snapshot the real module so afterAll can undo the process-global
 // mock.module below (issue #305 — same pattern as the promote test).
 import * as realGoogleAuth from "google-auth-library";
-import { writeAssetReferences } from "../../__tests__/fixtures/asset-references.js";
+import {
+  assetReferences,
+  writeAssetReferences,
+} from "../../__tests__/fixtures/asset-references.js";
 
 const realGoogleAuthExports = { ...realGoogleAuth };
 
@@ -170,19 +173,29 @@ const page = (i: number) => ({
 
 describe("Firebase build upload — #1632 token lifetime", () => {
   it("a build that outlasts its token asks for a new one and finishes", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const { firebaseHostingPublisher, POPULATE_BATCH } = await import(
+      "../static-publisher-firebase.js"
+    );
     const upload = await firebaseHostingPublisher.openBuildUpload({
       target: PRODUCTION,
       servedStagingLocation: null,
     });
-    // The first files go out while the first token is valid (one batch of 250).
-    for (let i = 0; i < 260; i++) await upload.put(page(i));
+    upload.describe(assetReferences(buildDir));
+    // The first files go out while the first token is valid: one full
+    // batch, told to Hosting and uploaded while the build goes on (#1877).
+    for (let i = 0; i < POPULATE_BATCH; i++) await upload.put(page(i));
+    const uploadsOf = (token: string) =>
+      hosting.seen.filter((s) => s.kind === "upload" && s.token === token).length;
+    for (let waited = 0; uploadsOf("token-1") < POPULATE_BATCH && waited < 5_000; waited += 10) {
+      await Bun.sleep(10);
+    }
     expect(hosting.seen.some((s) => s.kind === "populate" && s.token === "token-1")).toBe(true);
+    expect(uploadsOf("token-1")).toBe(POPULATE_BATCH);
 
     // Minutes later the token has expired; the client hands out a new one.
     hosting.expired.add("token-1");
     adc.token = "token-2";
-    for (let i = 260; i < 400; i++) await upload.put(page(i));
+    for (let i = POPULATE_BATCH; i < POPULATE_BATCH + 140; i++) await upload.put(page(i));
     await upload.put({ relPath: "_redirects", body: Buffer.from("# generated\n") });
     await upload.put({
       relPath: STATIC_FILES_MANIFEST_FILE,

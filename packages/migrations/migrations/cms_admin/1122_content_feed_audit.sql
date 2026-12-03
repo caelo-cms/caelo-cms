@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1097 — the Stage audit on the content feed (#1843, wave 2;
+-- 1122 — the Stage audit on the content feed (#1843, wave 2;
 -- docs/content-feed.md "Content feed", "The Stage audit").
 --
 --   plugin_feed_findings          per feed subscriber and staged page, the
@@ -15,7 +15,7 @@
 --                                 (head signals, headings, images, JSON-LD,
 --                                 social meta, alternates, links, texts),
 --                                 the feed's `audit` detail; the facts
---                                 themselves are in its facts set (1099).
+--                                 themselves are in its facts set (1124).
 --   plugin_feed_states.stage_error the error a subscriber's handler failed
 --                                 with on a Stage, and which Stage: the
 --                                 audit of that Stage names it.

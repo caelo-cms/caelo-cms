@@ -11,7 +11,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type ExecutionContext, screenshotTargetNotRendered } from "@caelo-cms/shared";
+import {
+  type ClippedTextMeasurement,
+  type ExecutionContext,
+  measureClippedText,
+  screenshotTargetNotRendered,
+} from "@caelo-cms/shared";
 import type { Screenshot, Screenshotter } from "@caelo-cms/site-importer";
 import {
   captureBackendFromEnv,
@@ -61,7 +66,31 @@ interface RecordedCapture {
   opts: Parameters<Screenshotter["capture"]>[1];
 }
 
-function installFakeScreenshotter(recorded: RecordedCapture[], finalStatus = 200): void {
+/** What the real-AI suite's homepage measured at 1280px (2026-12-02). */
+const CLIPPED_AT_1280: ClippedTextMeasurement = {
+  viewportWidth: 1280,
+  clipped: [
+    {
+      selector: ".feature-card__code code",
+      moduleId: "23d8a45e-c17f-4861-9b48-f8f41091490b",
+      component: null,
+      px: 19,
+      count: 2,
+      text: "$ caelo branch create pricing-refresh",
+      severity: "error",
+      axis: "x",
+      overflow: "auto",
+    },
+  ],
+  pageOverflow: null,
+  truncated: false,
+};
+
+function installFakeScreenshotter(
+  recorded: RecordedCapture[],
+  finalStatus = 200,
+  measured: unknown = { viewportWidth: 1280, clipped: [], pageOverflow: null, truncated: false },
+): void {
   const fake: Screenshotter = {
     async capture(url, opts) {
       recorded.push({ url, opts });
@@ -71,6 +100,7 @@ function installFakeScreenshotter(recorded: RecordedCapture[], finalStatus = 200
         height: opts?.height ?? 800,
         finalUrl: url,
         finalStatus,
+        ...(opts?.measure ? { measured } : {}),
       };
       return shot;
     },
@@ -184,6 +214,38 @@ describe("server-side backend selection", () => {
     expect(result.content).toContain(
       "1280×800px desktop preset — NOT necessarily the operator's view",
     );
+  });
+
+  it("measures clipped text on the same render and names each clipped element", async () => {
+    const recorded: RecordedCapture[] = [];
+    installFakeScreenshotter(recorded, 200, CLIPPED_AT_1280);
+    const result = await screenshotPageTool.handler(aiCtx, { pageId: PAGE_ID }, toolCtx());
+    expect(result.ok).toBe(true);
+    expect(recorded[0]?.opts?.measure).toBe(measureClippedText);
+    expect(result.content).toContain(
+      "Cut off at 1280px (a Stage blocks this as layout/clipped-text",
+    );
+    expect(result.content).toContain(
+      '- clipped text: `.feature-card__code code` in module 23d8a45e-c17f-4861-9b48-f8f41091490b, 19px at 1280 (2 boxes): <site-data>"$ caelo branch create pricing-refresh"</site-data>',
+    );
+  });
+
+  it("says so when the text fits, so a fix can be confirmed", async () => {
+    const recorded: RecordedCapture[] = [];
+    installFakeScreenshotter(recorded);
+    const result = await screenshotPageTool.handler(aiCtx, { pageId: PAGE_ID }, toolCtx());
+    expect(result.content).toContain("Text fits its boxes at 1280px");
+  });
+
+  it("names a measurement it could not read instead of reporting a clean page", async () => {
+    const recorded: RecordedCapture[] = [];
+    installFakeScreenshotter(recorded, 200, { clipped: "garbage" });
+    const result = await screenshotPageTool.handler(aiCtx, { pageId: PAGE_ID }, toolCtx());
+    expect(result.ok).toBe(true);
+    expect(result.content).toContain(
+      "Clipped text: not measured at 1280px (the measurement was malformed",
+    );
+    expect(result.content).not.toContain("Text fits its boxes");
   });
 
   it("forwards the selector for element crops", async () => {
@@ -307,6 +369,39 @@ describe("operator-browser path (SSE) + fallback", () => {
     expect(result.image?.base64).toBe("b64-from-operator-browser");
     // The server renderer stayed out of it.
     expect(recorded).toHaveLength(0);
+    // A tab from before the measurement sends none: nothing is claimed.
+    expect(result.content).not.toContain("Text fits");
+  });
+
+  it("names the clipped elements the operator's browser measured on its capture frame", async () => {
+    const events: Array<{ kind: string; requestId: string }> = [];
+    const pending = screenshotPageTool.handler(
+      aiCtx,
+      { pageId: PAGE_ID },
+      toolCtx({
+        pushClientEvent: (e) => events.push(e as { kind: string; requestId: string }),
+        operatorBrowserAttached: true,
+      }),
+    );
+    deliverScreenshot(events[0]?.requestId ?? "", {
+      base64: "b64-from-operator-browser",
+      mediaType: "image/jpeg",
+      meta: {
+        canvasWidth: 1280,
+        canvasHeight: 671,
+        pageWidth: 1280,
+        pageHeight: 1572,
+        viewportWidth: 1280,
+        viewportHeight: 671,
+        viewportSource: "operator-preview",
+      },
+      clippedText: { ok: true, measurement: CLIPPED_AT_1280 },
+    });
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(result.content).toContain(
+      "- clipped text: `.feature-card__code code` in module 23d8a45e-c17f-4861-9b48-f8f41091490b, 19px at 1280 (2 boxes)",
+    );
   });
 
   it("falls back to the server-side renderer when the browser capture times out", async () => {

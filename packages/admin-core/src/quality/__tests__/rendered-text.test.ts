@@ -3,8 +3,8 @@
 /**
  * Issue #1886 — a module's words in the browser against its words in the
  * HTML source. Pure: both documents are given as the browser serialises
- * them (rendered-text-capture.ts); the live-browser half is
- * rendered-text-capture.test.ts.
+ * them (page-browser.ts); the live-browser half is
+ * page-browser.test.ts.
  */
 
 import { describe, expect, it } from "bun:test";

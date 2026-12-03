@@ -29,6 +29,11 @@
  * and look at.
  */
 
+import {
+  type ClippedTextMeasurement,
+  clippedTextMeasurementSchema,
+  measureClippedText,
+} from "@caelo-cms/shared";
 import { captureBackend } from "../capture/capture-backend.js";
 import { captureServedPreview, type ServedPreviewSource } from "../capture/preview-capture.js";
 import { inlinePreviewFonts } from "../preview-document.js";
@@ -61,6 +66,13 @@ export type PreviewScreenshotResult =
       /** Layout viewport the page was rendered in (CSS px). */
       readonly viewportWidth: number;
       readonly viewportHeight: number;
+      /**
+       * Text cut off in its box and page overflow, measured on the same
+       * render (`measureClippedText`); `ok: false` names why it is missing.
+       */
+      readonly clippedText:
+        | { readonly ok: true; readonly measurement: ClippedTextMeasurement }
+        | { readonly ok: false; readonly message: string };
     }
   | {
       readonly ok: false;
@@ -139,7 +151,7 @@ export async function capturePreviewScreenshot(
         fullPage,
         ...(args.selector ? { selector: args.selector } : {}),
       });
-      return shotResult(shot.bytes, vp);
+      return shotResult(shot.bytes, vp, shot.measured);
     } catch (e) {
       return {
         ok: false,
@@ -181,6 +193,7 @@ export async function capturePreviewScreenshot(
         fullPage,
         ...(args.selector ? { selector: args.selector } : {}),
         sameOriginHeaders: { [PREVIEW_SCREENSHOT_TOKEN_HEADER]: token },
+        measure: measureClippedText,
       },
     );
     if (shot.finalStatus !== undefined && shot.finalStatus >= 400) {
@@ -193,7 +206,7 @@ export async function capturePreviewScreenshot(
         } — the page or branch may not exist`,
       };
     }
-    return shotResult(shot.bytes, vp);
+    return shotResult(shot.bytes, vp, shot.measured);
   } catch (e) {
     return {
       ok: false,
@@ -209,13 +222,24 @@ export async function capturePreviewScreenshot(
 function shotResult(
   bytes: Uint8Array,
   vp: { readonly width: number; readonly height: number },
+  measured: unknown,
 ): PreviewScreenshotResult {
   const dims = pngDimensions(bytes);
+  const parsed = clippedTextMeasurementSchema.safeParse(measured);
   return {
     ok: true,
     image: { base64: Buffer.from(bytes).toString("base64"), mediaType: "image/png" },
     ...(dims ? { widthPx: dims.width, heightPx: dims.height } : {}),
     viewportWidth: vp.width,
     viewportHeight: vp.height,
+    clippedText: parsed.success
+      ? { ok: true, measurement: parsed.data }
+      : {
+          ok: false,
+          message:
+            measured === undefined
+              ? "the renderer returned no measurement"
+              : `the measurement was malformed (${parsed.error.issues[0]?.message ?? "invalid"})`,
+        },
   };
 }

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1096 — the content feed (#1843, docs/content-feed.md "Content
+-- 1121 — the content feed (#1843, docs/content-feed.md "Content
 -- feed"): Caelo reads once and hands every plugin what it subscribed to.
 -- It generalises the page-output observer (0721).
 --
@@ -25,7 +25,7 @@
 --                                 source and facts hashes and placements,
 --                                 and the Stage whose facts set holds its
 --                                 output facts (stage_page_fact_sets,
---                                 1099): what a full pass and a handler's
+--                                 1124): what a full pass and a handler's
 --                                 `needs` read. Derived state: a Stage
 --                                 reads what is missing.
 --   stage_page_store              one row: whether a Stage filled the store
@@ -98,7 +98,7 @@ CREATE TABLE stage_page_facts (
   -- No foreign key: a Stage removes a page it no longer builds itself.
   page_id     uuid PRIMARY KEY,
   -- The Stage whose facts set of this page holds its facts
-  -- (stage_page_fact_sets, 1099): the facts stay where that Stage wrote
+  -- (stage_page_fact_sets, 1124): the facts stay where that Stage wrote
   -- them, so a commit moves no facts (#1845's flow budget). No foreign
   -- key: its index would change with every commit and make each row's
   -- update a non-HOT one (two index inserts per page of a Stage after a
