@@ -48,6 +48,7 @@
 import { type DefaultTreeAdapterTypes, defaultTreeAdapter, html as H, parseFragment } from "parse5";
 import { type HtmlToken, htmlTokens } from "./html-tokens.js";
 import { type CorePlace, type Neighbours, placeholderContexts } from "./template-contexts.js";
+import { forgetOnNewStore, verdictStore } from "./verdict-store.js";
 
 export type { CorePlace } from "./template-contexts.js";
 
@@ -261,10 +262,7 @@ function rememberedContentProblem(
   place: Extract<CorePlace, { kind: "content" }>,
   value: string,
 ): CoreValueProblem | null {
-  if (value.length > CORE_VERDICT_ENTRY_CHARS) {
-    contentChecks += 1;
-    return coreValueProblem(place, value);
-  }
+  if (value.length > CORE_VERDICT_ENTRY_CHARS) return storedContentProblem(place, value);
   let id = placeIds.get(place);
   if (id === undefined) {
     id = nextPlaceId;
@@ -278,8 +276,7 @@ function rememberedContentProblem(
     contentVerdicts.set(key, hit);
     return hit;
   }
-  contentChecks += 1;
-  const verdict = coreValueProblem(place, value);
+  const verdict = storedContentProblem(place, value);
   contentVerdicts.set(key, verdict);
   contentVerdictChars += key.length;
   for (const [oldest] of contentVerdicts) {
@@ -287,6 +284,29 @@ function rememberedContentProblem(
     contentVerdicts.delete(oldest);
     contentVerdictChars -= oldest.length;
   }
+  return verdict;
+}
+
+/**
+ * #1875 D2 — the verdict of a value in element content, from the build's
+ * stored clean verdicts when it has one (`verdict-store.ts`), else worked
+ * out (and handed to the store when clean). Its input is everything
+ * {@link contentProblem} reads: the place's `open`, `plain`, `after`,
+ * `valueAfter` and `inTable`, and the value.
+ */
+function storedContentProblem(
+  place: Extract<CorePlace, { kind: "content" }>,
+  value: string,
+): CoreValueProblem | null {
+  const store = verdictStore();
+  const input =
+    store === null
+      ? ""
+      : `${JSON.stringify([place.open, place.plain, place.after, place.valueAfter, place.inTable])}\u0000${value}`;
+  if (store?.knownClean("core-value-content", input)) return null;
+  contentChecks += 1;
+  const verdict = coreValueProblem(place, value);
+  if (store !== null && verdict === null) store.clean("core-value-content", input);
   return verdict;
 }
 
@@ -300,6 +320,7 @@ export function clearCoreVerdicts(): void {
   contentVerdicts.clear();
   contentVerdictChars = 0;
 }
+forgetOnNewStore(clearCoreVerdicts);
 
 // ── Element content ───────────────────────────────────────────────────
 

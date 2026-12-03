@@ -103,6 +103,7 @@ import {
   type ThemeDocument,
   themeFaviconRendition,
   trimSlashes,
+  useVerdictStore,
   WEBSUB_HUB_URL,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -110,6 +111,7 @@ import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-referen
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
+import { BuildVerdicts } from "./check-verdicts.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
@@ -641,6 +643,8 @@ export async function generateSite(args: {
     return await buildSite(args, start, timer);
   } finally {
     timer.close();
+    // #1875 D2 — a build that stopped leaves no store installed.
+    useVerdictStore(null);
   }
 }
 
@@ -1128,6 +1132,8 @@ async function buildSite(
   const pluginListNames = await args.plugins.declaredListSourceNames();
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
+  // #1875 D2 — the checks' clean verdicts of earlier builds (check-verdicts.ts).
+  const verdicts = await BuildVerdicts.open(tx);
   timer.lap("load-content");
 
   // issue #302 / #1257 — a page file that other pages need as a folder:
@@ -1524,6 +1530,8 @@ async function buildSite(
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
   timer.lapParts(parts, "batches");
+  // #1875 D2 — every page was rendered: the build may prune unused verdicts.
+  await verdicts.finish(tx, true);
   // P13 — every fresh plugin bake of the build, upserted in one order.
   await bakes.flush(tx);
   const pageOutputFinish = pageOutput ? await pageOutput.finish() : null;

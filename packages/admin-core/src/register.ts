@@ -126,6 +126,7 @@ import {
   releaseChatTurnLeaseOp,
   renewChatTurnLeaseOp,
 } from "./ops/chat/turn-leases.js";
+import { rebuildCheckVerdictsOp } from "./ops/check-verdicts.js";
 import { buildPageOp } from "./ops/content/build-page.js";
 import {
   listModulePeersOp,
@@ -1690,6 +1691,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listDigestTargetsOp);
   registry.register(storeDigestsOp);
   registry.register(rebuildMediaDigestsOp);
+  registry.register(rebuildCheckVerdictsOp);
   registry.register(mediaListMissingFilesOp);
   // P7 optimizations — focal-point/crops, processing status, alt proposals.
   registry.register(setFocalPointOp);

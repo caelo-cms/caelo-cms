@@ -52,6 +52,8 @@ Entity tables and snapshots in `cms_admin`, plugin storage rows and row snapshot
 
 Every derived structure ships a rebuild-from-source operation, a consistency test "maintained == rebuilt" over the integration fixtures, and a backfill in its migration. Changing a derived shape later is a new rebuild and a migration; source data is never lost. Forbidden: TTL caches, and "recompute if missing" (CLAUDE.md §2, no fallbacks) — drift fails loudly.
 
+One structure is keyed by its input instead of an entity: the build's check verdicts. A row says only "this check found this input clean", so it never goes stale, and an input without a row is checked as it always was: the check is the source, the row saves repeating it (not "recompute if missing": nothing is substituted or degraded).
+
 The derived structures on the journal today:
 
 | structure | kind | reads | rebuild |
@@ -68,6 +70,7 @@ The derived structures on the journal today:
 | list and module references (`list_refs`, `module_refs`, migration 0595) | synchronous, statement triggers on `lists` / `modules` | the reach's list and module-default parents, list usage's binding modules (`loadModulesInView({ referencing })`) | `content_instances.rebuild_refs`; maintained == rebuilt after every integration file |
 | page search words (`page_search_words`, `draft_pending_page_words`, migration 0612) | synchronous, statement triggers on `pages` and on the draft head `draft_pending_entities` | `pages.search` (word-prefix search over a `"C"`-collated btree: `^@` is leakproof and a range of the index, where `LIKE`/trigram are not) | `pages.rebuild_search_words`; maintained == rebuilt after every integration file |
 | content value hashes (`content_value_hashes`, `draft_pending_content_value_hashes`, migration 0658) | synchronous, statement triggers on `content_instances` and on the draft head `draft_pending_entities` | `content_instances.list_module_peers`, the repeated-value write hint (#1062): the instances holding a written field value by md5 of its jsonb text, a btree equality (leakproof under RLS, where `@>` on a GIN index is not) | `content_instances.rebuild_value_hashes`; maintained == rebuilt after every integration file |
+| check verdicts (`check_verdicts`, migration 1140, #1875 D2) | written by the build: the SHA-256 of each input the core-value structure check (#1748) or the rendered-end check (#1822) found clean, under a check version pinned to their sources | the static generator before it composes (`check-verdicts.ts`, shared `verdict-store.ts`): an input it holds is clean without a parse | `check_verdicts.rebuild` empties it and the next build of every page stores every key again (the backfill); a build of every page prunes the unused keys once they are half the table; maintained == rebuilt in `check-verdicts.integration.test.ts` |
 
 ## 4. Cursor semantics
 
