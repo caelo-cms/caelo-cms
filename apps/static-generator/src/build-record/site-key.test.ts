@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (#1881) — what moves the site key: a release with the same
+ * render epoch keeps every page; a plugin's new version or newly approved
+ * manifest builds every page.
+ */
+
+import { describe, expect, it } from "bun:test";
+import { RENDER_EPOCH, siteKeyOf } from "./site-key.js";
+
+const inputs = (active: unknown[]) => ({
+  target: { pageUrlStyle: "directory", baseUrl: "https://staging.example.com" },
+  settings: { language: "en" },
+  theme: { theme: { id: "t" }, fonts: null },
+  plugins: { assets: "a", lists: [], dormant: [], overlays: false, active },
+  media: { formats: ["webp"] },
+});
+
+const seo = { slug: "seo", version: "1.0.0", approved: "sha256:aaa" };
+
+describe("the site key (#1881)", () => {
+  it("is the same for the same inputs: a release that keeps the epoch keeps every page", () => {
+    expect(siteKeyOf(inputs([seo]))).toEqual(siteKeyOf(inputs([seo])));
+    expect(siteKeyOf(inputs([seo])).parts.epoch).toBe(String(RENDER_EPOCH));
+  });
+
+  it("moves its plugins part on a plugin's new version or newly approved manifest", () => {
+    const before = siteKeyOf(inputs([seo]));
+    for (const changed of [
+      { ...seo, version: "1.1.0" },
+      { ...seo, approved: "sha256:bbb" },
+    ]) {
+      const after = siteKeyOf(inputs([changed]));
+      expect(after.key).not.toBe(before.key);
+      expect(Object.keys(after.parts).filter((p) => after.parts[p] !== before.parts[p])).toEqual([
+        "plugins",
+      ]);
+    }
+  });
+});

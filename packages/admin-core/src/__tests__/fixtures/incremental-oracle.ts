@@ -42,6 +42,7 @@ export type OracleStagePlan =
   | {
       readonly kind: "incremental";
       readonly rendered: number;
+      readonly sampled: number;
       readonly kept: number;
       readonly removed: number;
     };
@@ -203,6 +204,11 @@ export class OracleSite {
    */
   async seed(): Promise<void> {
     const P = this.prefix;
+    // Layouts outlive the per-file reset: a fixed prefix finds its own.
+    await this.sql(async (tx) => {
+      await tx`DELETE FROM templates WHERE layout_id IN (SELECT id FROM layouts WHERE slug = ${`${P}-layout`})`;
+      await tx`DELETE FROM layouts WHERE slug = ${`${P}-layout`}`;
+    });
     const { layoutId } = await this.run<{ layoutId: string }>("layouts.create", {
       slug: `${P}-layout`,
       displayName: `${P} layout`,

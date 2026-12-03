@@ -22,7 +22,7 @@ import { stableJson } from "./faces.js";
  * The render epoch: a release that changes the bytes Caelo renders for the
  * same content bumps it, and the next Stage builds every page again. A
  * release that leaves it alone keeps every page the record says is
- * unchanged. `render-epoch.test.ts` builds a golden site and fails when its
+ * unchanged. `render-epoch.integration.test.ts` (admin-core) builds a golden site and fails when its
  * bytes change while this stays the same.
  */
 export const RENDER_EPOCH = 1;

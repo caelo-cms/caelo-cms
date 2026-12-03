@@ -49,6 +49,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   freezeRelease,
@@ -56,7 +57,11 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import { PluginRenderReads, pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import {
+  forgetPageOutputRun,
+  PluginRenderReads,
+  pluginHostBootstrapped,
+} from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -1197,30 +1202,66 @@ async function runTrigger(
     timer.lap("prepare");
 
     // #1878 — a Stage plans from its build record and writes it anew.
-    const pluginReads = new PluginRenderReads();
-    const subprocess = await runGenerator(registry, adapter, ctx, {
-      cliPath: resolveGeneratorCli(),
-      runId,
-      target,
-      repoRoot,
-      publishAt: plan.publishAt,
-      syncCurrent: mirrorsIntoCurrent(publisher, target),
-      retainBuilds: retainedBuildsFor(publisher),
-      mediaDelivery: mediaDeliveryFor(publisher),
-      ...(upload ? { upload } : {}),
-      signal: stop,
-      ...(plan.target.env === "staging"
-        ? {
-            record: {
-              targetId: plan.target.id,
-              force: input.rebuildAll
-                ? `it was asked for: ${input.rebuildAll.reason}`
-                : recordForce,
-              pluginReads,
-            },
-          }
-        : {}),
-    });
+    let pluginReads = new PluginRenderReads();
+    const builder = publisher;
+    const generate = (force: string | null) =>
+      runGenerator(registry, adapter, ctx, {
+        cliPath: resolveGeneratorCli(),
+        runId,
+        target,
+        repoRoot,
+        publishAt: plan.publishAt,
+        syncCurrent: mirrorsIntoCurrent(builder, target),
+        retainBuilds: retainedBuildsFor(builder),
+        mediaDelivery: mediaDeliveryFor(builder),
+        ...(upload ? { upload } : {}),
+        signal: stop,
+        ...(plan.target.env === "staging"
+          ? { record: { targetId: plan.target.id, force, pluginReads } }
+          : {}),
+      });
+    let subprocess = await generate(
+      input.rebuildAll ? `it was asked for: ${input.rebuildAll.reason}` : recordForce,
+    );
+    // #1881 — the sample check found kept pages that do not build as their
+    // record says: the planner missed a read. Filed as a Caelo bug, and the
+    // same Stage builds every page (the build stopped before it kept a file).
+    if (!subprocess.ok && subprocess.sampleMismatch) {
+      const mismatch = subprocess.sampleMismatch;
+      timer.lap("generator");
+      await reportRenderFault(
+        steps,
+        sys,
+        {
+          title: "A Stage's sample check found kept pages that differ from the build record",
+          expected:
+            "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
+        },
+        `${subprocess.message}\n${mismatch.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}`,
+      );
+      await upload?.abort();
+      upload = null;
+      await afterFailedStage({ adapter, registry }, sys, runId);
+      forgetPageOutputRun(runId);
+      const discarded = await execute(registry, adapter, sys, "stage_build.discard_run", { runId });
+      if (!discarded.ok)
+        return await fail(`the build record could not be reset: ${describeError(discarded.error)}`);
+      await rm(resolve(repoRoot, target.outDir, "builds", runId), { recursive: true, force: true });
+      try {
+        upload = publisher.openBuildUpload
+          ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
+          : null;
+      } catch (e) {
+        return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      pluginReads = new PluginRenderReads();
+      subprocess = await generate(
+        `the sample check built ${mismatch.length} kept page(s) differently from the build record (${mismatch
+          .slice(0, 3)
+          .map((m) => m.path)
+          .join(", ")}); a Caelo bug, filed`,
+      );
+    }
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);
     timer.lap("generator");
     if (!subprocess.ok) {

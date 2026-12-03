@@ -163,6 +163,40 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(staged);
   }, 180_000);
 
+  it("a planted mismatch: the sample check files a bug and the same Stage builds every page", async () => {
+    // The record claims a kept page built to other bytes: the planner's
+    // word for it is wrong, as when it misses a read.
+    await site.sql(
+      (tx) => tx`UPDATE stage_page_records SET files = jsonb_set(files, '{0,hash}', '"planted"')
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.team}::uuid`,
+    );
+    const before = await site.sql(
+      (tx) => tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%sample check%'`,
+    );
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1000";
+    try {
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "full" });
+      expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+        "the sample check built 1 kept page(s) differently",
+      );
+      await site.expectOracleEquals(staged);
+      const after = await site.sql(
+        (tx) => tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%sample check%'`,
+      );
+      expect((after[0] as { n: number }).n).toBe((before[0] as { n: number }).n + 1);
+      // The record is right again: the next Stage samples every kept page
+      // and finds them as recorded. (The pages it builds are the ones that
+      // never went live: they show this Stage's time.)
+      const next = await site.stage();
+      expect(next.plan).toMatchObject({ kind: "incremental", kept: 0 });
+      expect(next.plan.kind === "incremental" && next.plan.sampled).toBeGreaterThan(0);
+      await site.expectOracleEquals(next);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 300_000);
+
   it(`a seeded random sequence of ${STEPS} mutations (seed ${SEED})`, async () => {
     let state = SEED;
     const rand = (n: number): number => {

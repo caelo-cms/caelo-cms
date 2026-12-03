@@ -526,6 +526,15 @@ export async function finishPageOutput(
   }
 }
 
+/**
+ * #1881 — forget what a run offered and delivered so far: a Stage whose
+ * sample check failed builds every page again under the same run, after
+ * its deliveries were discarded (`page_output.discard_run`).
+ */
+export function forgetPageOutputRun(runId: string): void {
+  runs.delete(runId);
+}
+
 /** For tests: forget every run in flight. */
 export function resetPageOutputRuns(): void {
   runs.clear();

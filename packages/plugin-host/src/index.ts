@@ -310,6 +310,7 @@ export {
   type PageOutputFinish,
   pageOutputNeeds,
   pageOutputObservers,
+  forgetPageOutputRun,
   resetPageOutputRuns,
 } from "./page-output-host.js";
 export {

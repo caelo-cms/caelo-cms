@@ -123,6 +123,18 @@ interface SubprocessProgress {
  * The generator's final event. Parsed (not cast) — it crosses a process
  * boundary, and its link report feeds the Stage warning (#724).
  */
+/** #1881 — one sampled page that did not build as its record says. */
+const sampleMismatchSchema = z
+  .object({
+    pageId: z.string(),
+    path: z.string(),
+    differs: z.array(z.enum(["files", "entries"])).min(1),
+  })
+  .strict();
+
+/** #1881 — a page the sample check found different from its build record. */
+export type SampleMismatch = z.infer<typeof sampleMismatchSchema>;
+
 const subprocessDoneSchema = z.object({
   kind: z.literal("done"),
   pageCount: z.number().int(),
@@ -170,6 +182,8 @@ interface SubprocessError {
   renderFailures?: unknown;
   /** #1484 — the generator refused the site's content, it did not fail. */
   refusal?: true;
+  /** #1881 — the sample check found kept pages that differ from their record. */
+  sampleMismatch?: unknown;
 }
 /** #1271 — one served file the generator streams to the upload. */
 interface SubprocessFile {
@@ -321,6 +335,11 @@ export type GeneratorOutcome =
        * `message` names what to fix. Absent on every other failure.
        */
       readonly refusal?: true;
+      /**
+       * #1881 — the sample check found kept pages that did not build as
+       * their record says. The build stopped before it kept a file.
+       */
+      readonly sampleMismatch?: readonly SampleMismatch[];
     };
 
 /**
@@ -543,12 +562,14 @@ async function runGeneratorProcess(
         finish({ ok: true, result: finalEvent });
       } else if (finalEvent && finalEvent.kind === "error") {
         const failures = z.array(renderFailureSchema).safeParse(finalEvent.renderFailures);
+        const sample = z.array(sampleMismatchSchema).min(1).safeParse(finalEvent.sampleMismatch);
         finish({
           ok: false,
           message: finalEvent.message,
           stderr,
           ...(failures.success ? { renderFailures: failures.data } : {}),
           ...(finalEvent.refusal === true ? { refusal: true as const } : {}),
+          ...(sample.success ? { sampleMismatch: sample.data } : {}),
         });
       } else {
         finish({

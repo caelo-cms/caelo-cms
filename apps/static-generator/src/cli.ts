@@ -55,6 +55,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
+import { SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
@@ -234,6 +235,8 @@ main()
       message,
       ...(e instanceof RenderFailureError ? { renderFailures: e.failures } : {}),
       ...(e instanceof BuildRefusal ? { refusal: true } : {}),
+      // #1881 — the admin files it and builds every page in the same Stage.
+      ...(e instanceof SampleMismatchError ? { sampleMismatch: e.mismatches } : {}),
     });
     process.exit(1);
   });

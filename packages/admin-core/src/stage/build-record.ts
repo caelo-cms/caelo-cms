@@ -60,6 +60,7 @@ export const buildRecordSummarySchema = z
       z.object({
         kind: z.literal("incremental"),
         rendered: z.number().int().nonnegative(),
+        sampled: z.number().int().nonnegative(),
         kept: z.number().int().nonnegative(),
         removed: z.number().int().nonnegative(),
         reasons: z.record(z.string(), z.number().int().nonnegative()),
@@ -85,8 +86,8 @@ export type BuildPlanSummary = BuildRecordSummary["plan"];
 export function describeBuildPlan(plan: BuildPlanSummary | null): string | null {
   if (plan === null) return null;
   if (plan.kind === "full") return `Every page was built: ${plan.cause}.`;
-  const total = plan.rendered + plan.kept;
-  return `${plan.rendered} of ${total} page(s) were built — the ones the changes reach${plan.removed > 0 ? `, ${plan.removed} removed` : ""}; the others kept their files from the last Stage.`;
+  const total = plan.rendered + plan.sampled + plan.kept;
+  return `${plan.rendered} of ${total} page(s) were built — the ones the changes reach${plan.removed > 0 ? `, ${plan.removed} removed` : ""}; the others kept their files from the last Stage${plan.sampled > 0 ? `, ${plan.sampled} of them built again and found unchanged (the sample check)` : ""}.`;
 }
 
 /** The main line of the journal, every kind a Stage reads (classified in STAGE_CLASSES). */
@@ -313,6 +314,25 @@ export async function applyBuildRecord(
 export async function dropPendingRecord(tx: TransactionRunner, runId: string): Promise<void> {
   await tx.execute(sql`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`);
 }
+
+/**
+ * `stage_build.discard_run` — #1881: a Stage whose sample check failed
+ * builds every page again under the same run; what its first build wrote
+ * of the record goes first.
+ */
+export const discardStageRunRecordOp = defineOperation({
+  name: "stage_build.discard_run",
+  // Why human-only: a Stage's own step; nobody decides it.
+  actorScope: ["system"],
+  readScope: "request",
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid() }).strict(),
+  output: z.object({}),
+  handler: async (_ctx, input, tx) => {
+    await dropPendingRecord(tx, input.runId);
+    return ok({});
+  },
+});
 
 /** The union of two builds' plugin reads (an incremental Stage adds to its base's). */
 export function mergePluginReads(

@@ -128,6 +128,15 @@ import {
   type PendingRecordRow,
   writePendingRecords,
 } from "./build-record/record-io.js";
+import {
+  compareSample,
+  pickSample,
+  type RecordedOutput,
+  recordedOutputs,
+  type SampleMismatch,
+  SampleMismatchError,
+  samplePagesOf,
+} from "./build-record/sample.js";
 import { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
 import { type SiteKey, siteKeyOf } from "./build-record/site-key.js";
 import { BuildRefusal } from "./build-refusal.js";
@@ -334,7 +343,10 @@ export interface BuildRecordSummary {
     | { readonly kind: "full"; readonly cause: string }
     | {
         readonly kind: "incremental";
+        /** The pages the changes reach. */
         readonly rendered: number;
+        /** Kept pages built again by the sample check (and found as recorded). */
+        readonly sampled: number;
         readonly kept: number;
         readonly removed: number;
         readonly reasons: Readonly<Record<string, number>>;
@@ -1237,13 +1249,33 @@ async function buildSite(
       };
   }
   const plan = buildPlan?.plan ?? null;
+  // #1881 — the sample check: a few pages the plan keeps are built again
+  // and must come out as their record says (build-record/sample.ts).
+  const sample =
+    plan?.kind === "incremental" && recording !== null
+      ? await recordedOutputs(
+          tx,
+          recording.targetId,
+          pickSample(
+            pageRows.map((p) => p.page_id).filter((id) => !plan.render.has(id)),
+            samplePagesOf(process.env),
+          ),
+        )
+      : new Map<string, RecordedOutput>();
+  const sampleMismatches: SampleMismatch[] = [];
   // The pages this build renders: all of them, but on an incremental Stage.
   const renderRows =
-    plan?.kind === "incremental" ? pageRows.filter((p) => plan.render.has(p.page_id)) : pageRows;
+    plan?.kind === "incremental"
+      ? pageRows.filter((p) => plan.render.has(p.page_id) || sample.has(p.page_id))
+      : pageRows;
   const rowOf = new Map(pageRows.map((p) => [p.page_id, p]));
   const keptIds =
     plan?.kind === "incremental"
-      ? new Set(pageRows.filter((p) => !plan.render.has(p.page_id)).map((p) => p.page_id))
+      ? new Set(
+          pageRows
+            .filter((p) => !plan.render.has(p.page_id) && !sample.has(p.page_id))
+            .map((p) => p.page_id),
+        )
       : new Set<string>();
 
   const seo = await prepareSeoPass({
@@ -1690,6 +1722,14 @@ async function buildSite(
           if (entries.ogImage) reads.key(readKey.media(entries.ogImage));
           const face = buildPlan.faces.get(pageId);
           if (!face) throw new Error(`static-generator: page ${pageId} has no face`);
+          const recorded = sample.get(pageId);
+          if (recorded) {
+            const mismatch = compareSample(pageId, row.current_path, recorded, {
+              files: files.map((f) => ({ path: f.relPath, hash: hashOf.get(f) ?? "" })),
+              entries,
+            });
+            if (mismatch !== null) sampleMismatches.push(mismatch);
+          }
           await recordRow({
             pageId,
             faceDigest: face.digest,
@@ -1790,6 +1830,9 @@ async function buildSite(
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
   timer.lapParts(parts, "batches");
+  // #1881 — before a single file is kept: a sampled page that did not build
+  // as its record says stops the Stage, and the admin builds every page.
+  if (sampleMismatches.length > 0) throw new SampleMismatchError(sampleMismatches);
   // P13 — every fresh plugin bake of the build, upserted in one order.
   await bakes.flush(tx);
 
@@ -2169,7 +2212,8 @@ async function buildSite(
                 ? { kind: "full", cause: buildPlan.plan.cause }
                 : {
                     kind: "incremental",
-                    rendered: renderRows.length,
+                    rendered: renderRows.length - sample.size,
+                    sampled: sample.size,
                     kept: keptIds.size,
                     removed: buildPlan.plan.remove.size,
                     reasons: buildPlan.plan.reasons,

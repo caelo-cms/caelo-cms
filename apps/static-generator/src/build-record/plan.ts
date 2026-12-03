@@ -140,8 +140,10 @@ export type StagePlan =
       readonly reasons: Readonly<Record<PlanReason, number>>;
     };
 
-/** Why a page is in an incremental plan. */
-/** `observers`: a kept page a page-output observer needs again (generate.ts). */
+/**
+ * Why a page is in an incremental plan. `observers`: a kept page a
+ * page-output observer needs again (generate.ts).
+ */
 export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "observers";
 
 /** The site key parts a person recognises, for the full-build cause. */
@@ -151,7 +153,8 @@ const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
   settings:
     "a site setting every page shows changed (base URL, language, name, title template, Organization, feed)",
   theme: "the theme or its fonts changed",
-  plugins: "a plugin's files, data lists or build data changed",
+  plugins:
+    "a plugin was activated, updated or newly approved, or its files, data lists or build data changed",
   media: "the media settings changed",
 };
 
