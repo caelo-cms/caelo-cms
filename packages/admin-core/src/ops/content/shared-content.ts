@@ -253,19 +253,26 @@ export const listSharedContentOp = defineOperation({
       };
     });
 
+    // #1882 — the synced placements through their partial index (1111),
+    // grouped by instance on the narrow rows; each instance's values and
+    // module fields are joined once, not carried through the grouping of
+    // every placement of the site.
     const instanceRows = (await tx.execute(sql`
+      WITH synced AS (
+        SELECT pm.content_instance_id AS id, array_agg(DISTINCT pm.page_id::text) AS page_ids
+        FROM page_modules pm
+        JOIN pages p ON p.id = pm.page_id
+        WHERE pm.sync_mode = 'synced' ${onPages}
+          AND p.deleted_at IS NULL AND ${visible("p")}
+        GROUP BY pm.content_instance_id
+      )
       SELECT ci.id::text AS id, ci.slug, ci."values" AS values,
              m.id::text AS module_id, m.slug AS module_slug, m.display_name AS module_name,
-             m.fields,
-             array_agg(DISTINCT pm.page_id::text) AS page_ids
-      FROM page_modules pm
-      JOIN content_instances ci ON ci.id = pm.content_instance_id
+             m.fields, s.page_ids
+      FROM synced s
+      JOIN content_instances ci ON ci.id = s.id
       JOIN modules m ON m.id = ci.module_id
-      JOIN pages p ON p.id = pm.page_id
-      WHERE pm.sync_mode = 'synced' ${onPages}
-        AND ci.deleted_at IS NULL AND ${visible("ci")}
-        AND p.deleted_at IS NULL AND ${visible("p")}
-      GROUP BY ci.id, ci.slug, ci."values", m.id, m.slug, m.display_name, m.fields
+      WHERE ci.deleted_at IS NULL AND ${visible("ci")}
       ORDER BY ci.id
     `)) as unknown as {
       id: string;
@@ -333,22 +340,33 @@ async function listInstancePages(
             WHERE on_page.page_id = ANY(${uuidArray(only.pageIds)})
               AND on_page.content_instance_id IS NOT NULL
           )`;
-  const listRows = (await tx.execute(sql`
-    SELECT pm.content_instance_id::text AS id,
-           array_agg(DISTINCT pm.page_id::text) AS page_ids
-    FROM page_modules pm
-    JOIN content_instances ci ON ci.id = pm.content_instance_id
-    JOIN modules m ON m.id = ci.module_id
-    JOIN pages p ON p.id = pm.page_id
-    WHERE ci.deleted_at IS NULL AND ${visible("ci")}
-      AND p.deleted_at IS NULL AND ${visible("p")}
-      ${scope}
-      AND EXISTS (
+  // #1882 — from the modules that have a local list field (a design-sized
+  // set, read first so the planner sees how few they are) to their
+  // instances and their placements, by index: the read is the list-bearing
+  // placements, not every placement and instance of the site with each
+  // one's module fields unpacked.
+  const listModules = (
+    (await tx.execute(sql`
+      SELECT m.id::text AS id FROM modules m
+      WHERE EXISTS (
         SELECT 1 FROM jsonb_array_elements(
           CASE WHEN jsonb_typeof(m.fields) = 'array' THEN m.fields ELSE '[]'::jsonb END
         ) f
         WHERE f->>'kind' = 'list' AND COALESCE(f->>'bind', 'local') = 'local'
       )
+    `)) as unknown as { id: string }[]
+  ).map((r) => r.id);
+  if (listModules.length === 0) return [];
+  const listRows = (await tx.execute(sql`
+    SELECT pm.content_instance_id::text AS id,
+           array_agg(DISTINCT pm.page_id::text) AS page_ids
+    FROM content_instances ci
+    JOIN page_modules pm ON pm.content_instance_id = ci.id
+    JOIN pages p ON p.id = pm.page_id
+    WHERE ci.module_id = ANY(${uuidArray(listModules)})
+      AND ci.deleted_at IS NULL AND ${visible("ci")}
+      AND p.deleted_at IS NULL AND ${visible("p")}
+      ${scope}
     GROUP BY pm.content_instance_id
     ORDER BY pm.content_instance_id
   `)) as unknown as { id: string; page_ids: string[] | string }[];
