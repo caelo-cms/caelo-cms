@@ -4,14 +4,16 @@
  * Who gets a mail for each new message of a form (`form_notifications`,
  * `tables.ts`; the mail is `mails.ts`).
  *
- * Sending visitors' messages to an address is the Owner's decision: a
+ * Sending visitors' messages to an address is a person's decision: a
  * wrong address hands visitor data to a stranger, and a mail cannot be
- * called back. So a write comes only from a call the Owner approved in
- * the chat (`set_form_notifications`, approval-gated) or from the Owner's
- * own panel; every other origin is refused here. The table has no draft:
- * an approved change is stored at once, and the release freezes it for
- * the gateway, so mails go to the new addresses from the next Publish live
- * (the staging site from the next Stage).
+ * called back. The table says so (`writes: "approved"`, `tables.ts`), and
+ * the host refuses every write that does not come from a call a person
+ * approved in the chat (`set_form_notifications`, approval-gated) or from
+ * the plugin's admin page (`set_form_notifications_panel`,
+ * `clear_form_notifications`). The table has no draft: an approved change
+ * is stored at once, and the release freezes it for the gateway, so mails
+ * go to the new addresses from the next Publish live (the staging site
+ * from the next Stage).
  */
 
 import type { PluginContextTier1 } from "@caelo-cms/plugin-sdk";
@@ -25,9 +27,6 @@ const TABLE = "form_notifications";
 export const MAX_NOTIFY_ITEMS = 50;
 /** Most rows the list answers (one per form). */
 const MAX_ROWS = 500;
-
-/** The origins that carry the Owner's decision. */
-const OWNER_ORIGINS = new Set(["approved", "owner-panel"]);
 
 const formSlug = z.string().min(1).max(MAX_SLUG_LENGTH).regex(FORM_SLUG_RE, "a form slug");
 const address = z.string().trim().toLowerCase().email().max(254);
@@ -63,20 +62,12 @@ interface FormSlugRow {
   readonly slug: string;
 }
 
-function assertOwnerDecision(ctx: PluginContextTier1, op: string): void {
-  if (OWNER_ORIGINS.has(ctx.invocation.origin)) return;
-  throw new Error(
-    `${op}: who receives visitors' messages is the Owner's decision. Call the set_form_notifications tool, which asks the Owner to approve it, or let the Owner set it in Form submissions → Mail notifications. Nothing was changed.`,
-  );
-}
-
 /** Store each form's addresses; an empty list stops its mails. */
 async function store(
   ctx: PluginContextTier1,
   op: string,
   items: readonly { readonly formSlug: string; readonly addresses: readonly string[] }[],
 ) {
-  assertOwnerDecision(ctx, op);
   const q = storageOf(ctx, op);
   const slugs = [...new Set(items.map((i) => i.formSlug))];
   if (slugs.length !== items.length) {
