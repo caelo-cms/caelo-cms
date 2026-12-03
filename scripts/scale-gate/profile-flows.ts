@@ -9,10 +9,22 @@
  * The scale gate (run.ts) measures latency under 25 concurrent clients;
  * this measures the database work behind one flow, so a statement whose
  * cost follows the site or the edit history shows by name. Before each
- * flow it resets `pg_stat_statements` and the table statistics, runs the
- * flow alone, waits for the admin to go quiet and reads: statements, rows
- * returned, buffers touched, temp bytes written, execution time, the
- * statements with the most buffers and the tables read sequentially.
+ * flow it vacuums the site's databases, resets `pg_stat_statements` and the
+ * table statistics, runs the flow alone, waits for the admin to go quiet
+ * and reads: statements, rows returned, buffers touched, temp bytes
+ * written, execution time, the statements with the most buffers and the
+ * tables read sequentially.
+ *
+ * #1853 — a flow's buffers are the blocks of the site's own tables,
+ * indexes and TOAST it read or wrote, in all three databases
+ * (`pg_statio_user_tables`), not the statements' buffers: those also count
+ * the system catalog a connection reads when it first opens a table or runs
+ * a function (a cold pooled connection cost `caelo_branch_visible` 200
+ * buffers a call, a warm one 64), so the same code measured 24 % apart from
+ * run to run. And every database is vacuumed before each flow (autovacuum is
+ * off in the job), so the dead rows earlier flows and the plugin heartbeats
+ * left do not make a later flow read more. `statementBuffers` keeps the
+ * statements' count, for reading a profile.
  *
  *   bun scripts/scale-gate/profile-flows.ts --fixture fixture.json \
  *     --base-url http://localhost:4391 --out flows.json [--baseline before.json] \
@@ -74,7 +86,16 @@ export interface FlowCost {
   readonly wallMs: number;
   readonly statements: number;
   readonly rows: number;
+  /**
+   * Blocks of the site's tables, indexes and TOAST the flow read or wrote,
+   * in all three databases (`pg_statio_user_tables`): its data work, without
+   * the system catalog a cold connection reads.
+   */
   readonly buffers: number;
+  /** The statements' own buffers (`pg_stat_statements`), catalog reads included. */
+  readonly statementBuffers: number;
+  /** The eight tables (with their indexes and TOAST) the flow touched the most blocks of. */
+  readonly bufferTables: Readonly<Record<string, number>>;
   readonly tempBytes: number;
   readonly execMs: number;
   /** Rows read by sequential scans, per table (the five largest). */
@@ -116,6 +137,24 @@ function arg(flag: string, fallback?: string): string {
   if (v !== undefined) return v;
   if (fallback !== undefined) return fallback;
   throw new Error(`${flag} is required`);
+}
+
+/**
+ * The superuser URL of each of the site's databases (cms_admin, cms_public,
+ * cms_public_staging): `superUrl` with the database of each admin URL.
+ */
+function siteDatabases(superUrl: string): string[] {
+  return [
+    "ADMIN_DATABASE_URL",
+    "PUBLIC_ADMIN_DATABASE_URL",
+    "PUBLIC_STAGING_ADMIN_DATABASE_URL",
+  ].map((name) => {
+    const from = process.env[name];
+    if (!from) throw new Error(`${name} is required: the profile reads each site database`);
+    const url = new URL(superUrl);
+    url.pathname = new URL(from).pathname;
+    return url.toString();
+  });
 }
 
 const BLOCK_BYTES = 8192;
@@ -172,6 +211,14 @@ async function main(): Promise<void> {
     throw new Error("PG_SUPERUSER_URL and CAELO_INTERNAL_SECRET are required");
   const pg = new SQL(superUrl, { max: 1 });
   await pg.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+  // #1853 — the site's three databases, as a superuser: each is vacuumed
+  // before a flow, and its table statistics are reset and read around it.
+  const databases = siteDatabases(superUrl).map((url) => new SQL(url, { max: 1 }));
+  /** Send this connection's pending statistics now, not when it next idles. */
+  const flushStats = async (db: SQL): Promise<void> => {
+    await db`SELECT pg_stat_force_next_flush()`;
+    await db`SELECT 1`;
+  };
   // The profiler's own statements (its waits, its checks, this role's) are
   // no part of any flow: only what the admin's roles sent is counted.
   const own = (await pg`SELECT oid::text AS oid FROM pg_roles WHERE rolname = current_user`) as {
@@ -274,12 +321,19 @@ async function main(): Promise<void> {
     // Everything before the flow has sent its table statistics, so none
     // of it is counted after the reset.
     await quiet(STATS_FLUSH_MS);
+    // No dead rows of earlier flows or heartbeats left to read (autovacuum
+    // is off in the job). Not ANALYZE: the plans stay the seeded ones.
+    for (const db of databases) {
+      await db.unsafe("VACUUM");
+      await flushStats(db);
+    }
     await settleHeartbeat();
+    await flushStats(pg);
     await pg`SELECT pg_stat_statements_reset()`;
     // The reset is not the admin's doing: the wait after the flow starts
     // from the admin's own last statement.
     seenCalls = 0;
-    await pg`SELECT pg_stat_reset()`;
+    for (const db of databases) await db`SELECT pg_stat_reset()`;
     if (undeclaredFile) await Bun.write(undeclaredFile, "");
     // A marker in the server log: with auto_explain on, plan-scans.ts
     // reads which flow each logged plan belongs to from it.
@@ -302,6 +356,19 @@ async function main(): Promise<void> {
              COALESCE(sum(temp_blks_written) FILTER (WHERE toplevel), 0)::bigint AS temp,
              COALESCE(sum(total_exec_time) FILTER (WHERE toplevel), 0)::float8 AS ms
         FROM pg_stat_statements WHERE userid <> ${ownRole}`) as Record<string, string | number>[];
+    // Per table, with its indexes and TOAST, in every site database.
+    const blocksByTable = new Map<string, number>();
+    for (const db of databases) {
+      const rows = (await db`
+        SELECT current_database() || ':' || schemaname || '.' || relname AS t,
+               (COALESCE(heap_blks_hit, 0) + COALESCE(heap_blks_read, 0)
+                + COALESCE(idx_blks_hit, 0) + COALESCE(idx_blks_read, 0)
+                + COALESCE(toast_blks_hit, 0) + COALESCE(toast_blks_read, 0)
+                + COALESCE(tidx_blks_hit, 0) + COALESCE(tidx_blks_read, 0))::bigint AS b
+          FROM pg_statio_user_tables`) as { t: string; b: string }[];
+      for (const r of rows) if (Number(r.b) > 0) blocksByTable.set(r.t, Number(r.b));
+    }
+    const dataBuffers = [...blocksByTable.values()].reduce((sum, b) => sum + b, 0);
     const top = (await pg`
       SELECT calls::bigint AS calls, rows::bigint AS rows,
              (shared_blks_hit + shared_blks_read)::bigint AS buffers,
@@ -408,7 +475,11 @@ async function main(): Promise<void> {
       wallMs,
       statements: Number(t.statements ?? 0),
       rows: Number(t.rows ?? 0),
-      buffers: Number(t.buffers ?? 0),
+      buffers: dataBuffers,
+      statementBuffers: Number(t.buffers ?? 0),
+      bufferTables: Object.fromEntries(
+        [...blocksByTable.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      ),
       tempBytes: Number(t.temp ?? 0) * BLOCK_BYTES,
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
@@ -425,7 +496,8 @@ async function main(): Promise<void> {
     };
     const f = flows[name];
     console.log(
-      `[flow] ${name}: ${f?.statements} statements, ${f?.rows} rows, ${f?.buffers} buffers, ` +
+      `[flow] ${name}: ${f?.statements} statements, ${f?.rows} rows, ${f?.buffers} buffers ` +
+        `(${f?.statementBuffers} by the statements), ` +
         `${f?.tempBytes} temp bytes, ${f?.execMs} ms in the database, ${wallMs} ms wall, ` +
         `${f?.jit.statements} statements planned above the JIT threshold (${f?.jit.calls} calls)` +
         `${f?.undeclaredReads?.length ? `, undeclared reads: ${f.undeclaredReads.join(", ")}` : ""}${note ? ` — ${note}` : ""}`,
@@ -717,6 +789,7 @@ async function main(): Promise<void> {
   console.log(lines.join("\n"));
   if (out) await Bun.write(out, JSON.stringify(flows, null, 2));
   await pg.end();
+  for (const db of databases) await db.end();
   // A failed step makes its flow cheaper: the profile is written for the
   // record and the run fails.
   const failed = Object.entries(flows).filter(([, f]) => f.note?.startsWith("failed"));
