@@ -237,8 +237,9 @@ outside after the last run, and when the door closed in the last 24 hours.
 
 **Panels.** A table section over a collect or both table declares
 `environments: { arg }`. The generic renderer marks each staging row "Test
-data" and adds a Live/Test filter whose choice goes to `arg`. The staging
-inbox clearing at a Stage stays for format 1 only.
+data" and adds a Live/Test filter whose choice goes to `arg`. A Stage does
+not clear the staging rows (the format-1 staging inbox clearing is gone,
+#1896): retention deletes them after 7 days.
 
 ### 2.10 Legacy data
 

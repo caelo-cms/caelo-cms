@@ -11,8 +11,7 @@
  *   - each environment gets its own cookie secret — the two databases share
  *     none;
  *   - redirects reach the staging database through the projection only;
- *   - a team post is published to both, never through the inbox;
- *   - the staging inbox is cleared, the live one and visitor state are not.
+ *   - a team post is published to both, never through the inbox.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -30,7 +29,6 @@ import {
   publishProjectionOnce,
   stagingPublicAdapter,
 } from "../public-projection.js";
-import { clearStagingInbox } from "../stage/staging-inbox.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -426,45 +424,6 @@ describe("the immediate sections (#1329)", () => {
         await tx`DELETE FROM audit_events WHERE actor_id = ${human}::uuid`;
         await tx`DELETE FROM actors WHERE id = ${human}::uuid`;
       });
-    }
-  });
-});
-
-describe("the staging inbox (#1329)", () => {
-  const INBOX_SCHEMA = "plugin_t1329_inbox";
-  it("is cleared at a Stage; the live inbox is not touched", async () => {
-    for (const db of [live, stagingDb]) {
-      await db(async (tx) => {
-        await tx.unsafe(`DROP SCHEMA IF EXISTS "${INBOX_SCHEMA}" CASCADE`);
-        await tx.unsafe(`CREATE SCHEMA "${INBOX_SCHEMA}"`);
-        await tx.unsafe(
-          `CREATE TABLE "${INBOX_SCHEMA}".entries (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), note text)`,
-        );
-        await tx.unsafe(`INSERT INTO "${INBOX_SCHEMA}".entries (note) VALUES ('test')`);
-      });
-    }
-    try {
-      const cleared = await clearStagingInbox(staging, [
-        { pluginId, schema: INBOX_SCHEMA, table: "entries" },
-        // Not provisioned (yet): skipped, not an error.
-        { pluginId, schema: INBOX_SCHEMA, table: "missing" },
-      ]);
-      expect(cleared).toEqual([`${INBOX_SCHEMA}.entries`]);
-      const count = async (db: typeof live) =>
-        (
-          (await db(
-            async (tx) =>
-              await tx.unsafe(`SELECT count(*)::int AS n FROM "${INBOX_SCHEMA}".entries`),
-          )) as { n: number }[]
-        )[0]?.n;
-      expect(await count(stagingDb)).toBe(0);
-      expect(await count(live)).toBe(1);
-    } finally {
-      for (const db of [live, stagingDb]) {
-        await db(async (tx) => {
-          await tx.unsafe(`DROP SCHEMA IF EXISTS "${INBOX_SCHEMA}" CASCADE`);
-        });
-      }
     }
   });
 });

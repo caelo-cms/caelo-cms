@@ -53,7 +53,7 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import { forgetFeedStageRun, pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import { forgetFeedStageRun } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -152,7 +152,6 @@ import { applyLiveChanges, recordStagedChanges } from "../search-feed/live-versi
 import { queueSearchNotifications } from "../search-feed/notifications.js";
 import { sendSearchNotificationsAfterPublish } from "../search-feed/notify.js";
 import { jsonbParam } from "../sql-helpers.js";
-import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate, type RecordedReferenceCheck } from "./content/link-integrity.js";
 
@@ -1071,29 +1070,6 @@ async function runTrigger(
     const servedByGenerator = publisher.servesCurrentDir;
 
     if (stop.aborted && !servedByGenerator) return await fail(abortMessage(stop));
-
-    // #1329 — staging starts from what this Stage publishes: the test
-    // inbox (comments, votes, form submissions sent on staging) goes. Part
-    // of the Stage's success, and before the build is published: a Stage
-    // reported done serves its build from a cleared inbox, and a failure
-    // here leaves staging on the previous build.
-    if (plan.target.env === "staging") {
-      const inbox = loadedInboxTables();
-      const stagingDb = pluginHostBootstrapped()?.infra.stagingAdapter;
-      if (inbox.length > 0 && !stagingDb) {
-        return await fail(
-          "the plugin host has no staging database adapter, so the staging inbox could not be cleared and this build was not published. Check PUBLIC_STAGING_ADMIN_DATABASE_URL and the admin's boot log, then Stage again.",
-        );
-      }
-      try {
-        if (stagingDb) await clearStagingInbox(stagingDb, inbox);
-      } catch (e) {
-        return await fail(
-          `the staging inbox could not be cleared, so this build was not published: ${e instanceof Error ? e.message : String(e)}. Stage again.`,
-        );
-      }
-      timer.lap("clear-staging-inbox");
-    }
 
     // v0.2.78 — hand off to the per-provider StaticPublisher. Self-hosted
     // is a no-op (the generator already synced into current/); cloud
