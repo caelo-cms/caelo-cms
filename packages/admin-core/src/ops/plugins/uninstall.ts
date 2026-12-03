@@ -46,6 +46,7 @@ import {
 import { applyUrlMigrationDiff, computeUrlMigrationDiff } from "../content/url_migrations.js";
 import { applyRevokeCapabilityProposal } from "./capability_proposals.js";
 import { afterPluginUninstallCommit } from "./host-sync.js";
+import { type ManifestTableFields, manifestTableNames } from "./manifest-tables.js";
 import { applyApproveReleaseProposal } from "./release_approval.js";
 
 /** Schema-drop hooks, configured by the host at bootstrap (the ops
@@ -101,30 +102,36 @@ export const proposeUninstallPluginOp = defineOperation({
         message: dependentsMessage(input.slug, dependents, "uninstalled"),
       });
     }
-    const manifest = (plugin.manifest_json ?? {}) as {
-      schema?: Record<string, unknown>;
-      adminSchema?: Record<string, unknown>;
+    const manifest = (plugin.manifest_json ?? {}) as ManifestTableFields & {
       urlContributions?: Array<{ slot: string }>;
       tools?: unknown[];
       workers?: unknown[];
     };
+    const tableNames = manifestTableNames(manifest);
 
     // Data-loss preview: admin-side row counts are queryable here; the
     // cms_public tables are named from the manifest (its rows live on
     // the other pool — named, not counted, but unambiguously "dropped").
+    // Counted as the plugin (its tables' row policy), a table not
+    // provisioned (yet) as 0.
     const schemaName = pluginSchemaName(input.slug);
     const adminTables: Record<string, number> = {};
-    for (const table of Object.keys(manifest.adminSchema ?? {})) {
+    await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${plugin.id}, true)`);
+    for (const table of tableNames.admin) {
       if (!/^[a-z_][a-z0-9_]*$/.test(table)) continue;
-      try {
-        const c = (await tx.execute(
-          sql.raw(`SELECT COUNT(*)::int AS n FROM "${schemaName}"."${table}"`),
-        )) as unknown as { n: number }[];
-        adminTables[table] = c[0]?.n ?? 0;
-      } catch {
+      const exists = (await tx.execute(
+        sql`SELECT to_regclass(${`"${schemaName}"."${table}"`}) IS NOT NULL AS ok`,
+      )) as unknown as { ok: boolean }[];
+      if (!exists[0]?.ok) {
         adminTables[table] = 0;
+        continue;
       }
+      const c = (await tx.execute(
+        sql.raw(`SELECT COUNT(*)::int AS n FROM "${schemaName}"."${table}"`),
+      )) as unknown as { n: number }[];
+      adminTables[table] = c[0]?.n ?? 0;
     }
+    await tx.execute(sql`SELECT set_config('caelo.plugin_id', '', true)`);
     const skills = (await tx.execute(sql`
       SELECT slug FROM skills WHERE plugin_id = ${plugin.id}::uuid AND status != 'archived'
     `)) as unknown as { slug: string }[];
@@ -134,7 +141,7 @@ export const proposeUninstallPluginOp = defineOperation({
       slug: input.slug,
       dataLoss: true,
       adminSchemaTables: adminTables,
-      publicSchemaTables: Object.keys(manifest.schema ?? {}),
+      publicSchemaTables: tableNames.public,
       urlSlotsReleased: (manifest.urlContributions ?? []).map((c) => c.slot),
       skillsArchived: skills.map((s) => s.slug),
       toolsRemoved: (manifest.tools ?? []).length,
