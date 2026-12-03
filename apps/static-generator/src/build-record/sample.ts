@@ -19,7 +19,7 @@ import { sql } from "drizzle-orm";
 import { stableJson } from "./faces.js";
 
 /** How many kept pages a Stage builds again to check them. */
-export const SAMPLE_PAGES = 3;
+const SAMPLE_PAGES = 3;
 
 /**
  * The sample size of this run: {@link SAMPLE_PAGES}, or the count

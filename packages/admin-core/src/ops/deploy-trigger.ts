@@ -165,7 +165,11 @@ import { applyLiveChanges, recordStagedChanges } from "../search-feed/live-versi
 import { queueSearchNotifications } from "../search-feed/notifications.js";
 import { sendSearchNotificationsAfterPublish } from "../search-feed/notify.js";
 import { jsonbParam } from "../sql-helpers.js";
-import { applyBuildRecord, buildRecordSummarySchema } from "../stage/build-record.js";
+import {
+  applyBuildRecord,
+  buildRecordSummarySchema,
+  hasBuildRecord,
+} from "../stage/build-record.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
@@ -466,8 +470,14 @@ export const startTriggerOp = defineOperation({
     // the quality gate: a publish-anyway override is about a failed
     // Lighthouse run, never about missing SEO. Recorded as a failed run so
     // Ops and the bell show it. Dev builds stay unchecked — they are local
-    // previews, never served to visitors.
-    if (target.env === "staging" || target.env === "production") {
+    // previews, never served to visitors. #1882 — a Stage of a target with a
+    // build record checks the pages it builds, in the generator once it
+    // planned (its refusal below): a page it keeps had a description when a
+    // Stage last built it.
+    if (
+      target.env === "production" ||
+      (target.env === "staging" && !(await hasBuildRecord(tx, target.id)))
+    ) {
       const missingSeo = describeMissingMetaDescriptions(await pagesMissingMetaDescription(tx));
       if (missingSeo) {
         await recordBlockedRun(tx, ctx, {
@@ -1264,6 +1274,11 @@ async function runTrigger(
     }
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);
     timer.lap("generator");
+    if (!subprocess.ok && subprocess.missingSeo) {
+      // #1882 — the Stage's SEO fill-once gate, by reach: as the start gate words it.
+      const missingSeo = describeMissingMetaDescriptions(subprocess.missingSeo) as string;
+      return await fail(`Blocked, missing SEO: ${missingSeo}`, missingSeo, true);
+    }
     if (!subprocess.ok) {
       // #1240 — a render failure carries its structure: it reaches a person
       // in their words, and a link among them is a Caelo fault.

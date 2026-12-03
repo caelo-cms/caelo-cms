@@ -312,6 +312,14 @@ export async function applyBuildRecord(
 }
 
 /** A failed Stage leaves no record rows behind (its build is not what staging serves). */
+/** True when the staging target has a build record a Stage plans from. */
+export async function hasBuildRecord(tx: TransactionRunner, targetId: string): Promise<boolean> {
+  const rows = (await tx.execute(sql`
+    SELECT 1 AS one FROM stage_build_state WHERE target_id = ${targetId}::uuid
+  `)) as unknown as unknown[];
+  return rows.length > 0;
+}
+
 export async function dropPendingRecord(tx: TransactionRunner, runId: string): Promise<void> {
   await tx.execute(sql`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`);
 }

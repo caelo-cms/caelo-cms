@@ -87,6 +87,11 @@ export {
 } from "./live-search-files.js";
 // #1271 — the build's media pass (references by stored digest).
 export { type MediaDelivery, MediaPass } from "./media-pass.js";
+// SEO fill-once at the build: the admin's start gate and a Stage by reach (#1882).
+export {
+  type MissingMetaDescriptions,
+  pagesMissingMetaDescription,
+} from "./missing-meta-descriptions.js";
 // #802 — the file the designated 404 page ships as (the quality audit
 // loads it there, not at the page's own path).
 export { NOT_FOUND_PAGE_FILE } from "./not-found-page.js";

@@ -47,7 +47,7 @@ import {
   robotsRulesSchema,
   siteHeaderSetSchema,
 } from "@caelo-cms/shared";
-import type { DeployTarget } from "@caelo-cms/static-generator";
+import type { DeployTarget, MissingMetaDescriptions } from "@caelo-cms/static-generator";
 import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
@@ -132,6 +132,23 @@ const sampleMismatchSchema = z
   })
   .strict();
 
+/** #1882 — the pages a Stage would build without a meta description. */
+const missingSeoSchema = z
+  .object({
+    count: z.number().int().positive(),
+    pages: z.array(
+      z
+        .object({
+          id: z.string(),
+          title: z.string(),
+          path: z.string(),
+          alreadyAutofilled: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+
 /** #1881 — a page the sample check found different from its build record. */
 export type SampleMismatch = z.infer<typeof sampleMismatchSchema>;
 
@@ -184,6 +201,8 @@ interface SubprocessError {
   refusal?: true;
   /** #1881 — the sample check found kept pages that differ from their record. */
   sampleMismatch?: unknown;
+  /** #1882 — pages the Stage builds have no meta description. */
+  missingSeo?: unknown;
 }
 /** #1271 — one served file the generator streams to the upload. */
 interface SubprocessFile {
@@ -340,6 +359,8 @@ export type GeneratorOutcome =
        * their record says. The build stopped before it kept a file.
        */
       readonly sampleMismatch?: readonly SampleMismatch[];
+      /** #1882 — pages the Stage builds have no meta description (a refusal). */
+      readonly missingSeo?: MissingMetaDescriptions;
     };
 
 /**
@@ -563,6 +584,7 @@ async function runGeneratorProcess(
       } else if (finalEvent && finalEvent.kind === "error") {
         const failures = z.array(renderFailureSchema).safeParse(finalEvent.renderFailures);
         const sample = z.array(sampleMismatchSchema).min(1).safeParse(finalEvent.sampleMismatch);
+        const seo = missingSeoSchema.safeParse(finalEvent.missingSeo);
         finish({
           ok: false,
           message: finalEvent.message,
@@ -570,6 +592,7 @@ async function runGeneratorProcess(
           ...(failures.success ? { renderFailures: failures.data } : {}),
           ...(finalEvent.refusal === true ? { refusal: true as const } : {}),
           ...(sample.success ? { sampleMismatch: sample.data } : {}),
+          ...(seo.success ? { missingSeo: seo.data } : {}),
         });
       } else {
         finish({

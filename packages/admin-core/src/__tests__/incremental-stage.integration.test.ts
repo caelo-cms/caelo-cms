@@ -150,6 +150,27 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
   }, 180_000);
 
+  it("a page's meta description cleared: the Stage refuses, naming it, from its reach (#1882)", async () => {
+    await site.run("pages_seo.set_many", {
+      items: [{ pageId: site.ids.team, metaDescription: "" }],
+    });
+    let refusal = "";
+    try {
+      await site.stage();
+    } catch (e) {
+      refusal = e instanceof Error ? e.message : String(e);
+    }
+    expect(refusal).toContain("1 page(s) would go live without a meta description");
+    expect(refusal).toContain(`pageId ${site.ids.team}`);
+    await mutateAndCompare(
+      () =>
+        site.run("pages_seo.set_many", {
+          items: [{ pageId: site.ids.team, metaDescription: "The team behind it." }],
+        }),
+      incremental(),
+    );
+  }, 180_000);
+
   it("the header module's markup: every page", async () => {
     await mutateAndCompare(
       () =>

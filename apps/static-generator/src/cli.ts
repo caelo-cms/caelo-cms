@@ -59,6 +59,7 @@ import { SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
+import { MissingMetaDescriptionRefusal } from "./missing-meta-descriptions.js";
 import { RenderFailureError } from "./nested-modules-pass.js";
 import { installServingGuard } from "./serving-guard.js";
 
@@ -237,6 +238,8 @@ main()
       ...(e instanceof BuildRefusal ? { refusal: true } : {}),
       // #1881 — the admin files it and builds every page in the same Stage.
       ...(e instanceof SampleMismatchError ? { sampleMismatch: e.mismatches } : {}),
+      // #1882 — the admin words the SEO refusal.
+      ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
     });
     process.exit(1);
   });

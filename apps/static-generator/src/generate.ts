@@ -6,6 +6,10 @@ import {
   type PageOutputFinish,
   placementKey,
 } from "@caelo-cms/plugin-host";
+import {
+  MissingMetaDescriptionRefusal,
+  pagesMissingMetaDescription,
+} from "./missing-meta-descriptions.js";
 import { PageOutputCollector } from "./page-output.js";
 import { SITEMAP_INDEX_FILE } from "./sitemap-index.js";
 
@@ -1266,6 +1270,20 @@ async function buildSite(
         )
       : new Map<string, RecordedOutput>();
   const sampleMismatches: SampleMismatch[] = [];
+  // SEO fill-once (CLAUDE.md §2), by reach (#1882): a Stage refuses a page it
+  // builds without a meta description. A page it keeps had one when a Stage
+  // last built it, and a page whose description changed since is built.
+  if (recording !== null) {
+    const missing = await pagesMissingMetaDescription(
+      tx,
+      plan?.kind === "incremental"
+        ? pageRows
+            .filter((p) => plan.render.has(p.page_id) || sample.has(p.page_id))
+            .map((p) => p.page_id)
+        : null,
+    );
+    if (missing.count > 0) throw new MissingMetaDescriptionRefusal(missing);
+  }
   // The pages this build renders: all of them, but on an incremental Stage.
   const renderRows =
     plan?.kind === "incremental"
