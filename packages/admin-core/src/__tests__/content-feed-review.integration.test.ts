@@ -651,6 +651,36 @@ describe("placement counts reach the store (#1845 review, X10)", () => {
   });
 });
 
+describe("the sweep reads the store one window at a time (#1845)", () => {
+  it("compares a window per call, names what left the store at the last one", async () => {
+    await fresh(["w0", "w1", "w2", "w3", "w4"]);
+    const [w0, w1, , w3, w4] = ids as [string, string, string, string, string];
+    const [state] = (await sqlSystem(
+      async (tx) => tx`SELECT digest FROM plugin_feed_states WHERE plugin_id = ${pluginId}::uuid`,
+    )) as { digest: string }[];
+    type Sweep = { owed: string[]; stepsMoved: string[]; next: string | null; removed: string[] };
+    const sweep = (after: string | null) =>
+      op<Sweep>("content_feed.sweep", {
+        pluginId,
+        digest: state?.digest,
+        after,
+        window: 2,
+      });
+    // A page that left the store, a page a Stage changed after the walk.
+    await sqlSystem(async (tx) => {
+      await tx`DELETE FROM stage_page_facts WHERE page_id = ${w4}::uuid`;
+      await tx`UPDATE stage_page_facts SET source_hash = ${hex("html w0 changed")} WHERE page_id = ${w0}::uuid`;
+    });
+    const first = await sweep(null);
+    expect(first).toMatchObject({ owed: [w0], next: w1, removed: [] });
+    const second = await sweep(w1);
+    expect(second).toMatchObject({ owed: [], next: w3, removed: [] });
+    // The last window is short: only it names the pages that left.
+    const last = await sweep(w3);
+    expect(last).toMatchObject({ owed: [], next: null, removed: [w4] });
+  });
+});
+
 describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
   it("asks while a pass runs do not restart it: they bring one more pass, and the hold says when they repeat", async () => {
     const titles = Array.from({ length: 150 }, (_, i) => `a${String(i).padStart(3, "0")}`);

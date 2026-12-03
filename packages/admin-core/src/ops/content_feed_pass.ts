@@ -280,12 +280,20 @@ export const contentFeedReadOp = defineOperation({
   },
 });
 
+/** Most pages one sweep call compares (one window of the store, by its primary key). */
+export const SWEEP_WINDOW_MAX = 2000;
+
 export const contentFeedSweepOp = defineOperation({
   name: "content_feed.sweep",
-  // At the end of a full pass: the store's pages the plugin has not
-  // received under the pass's digest (a Stage changed them after the walk
-  // passed them), and the pages it received that are gone.
-  // Why site-wide: the whole store against its deliveries, once per pass end.
+  // At the end of a full pass, one window of the staged page store at a
+  // time (`after`, `window`): the pages the plugin has not received under
+  // the pass's digest (a Stage changed them after the walk passed them),
+  // and, with placement steps, those whose steps moved. The call after the
+  // last window also names the pages the plugin received that are gone,
+  // and the placement counts that changed.
+  // Why site-wide: at the last window, one anti-join of the plugin's page
+  // deliveries against the store (the pages that left it), once per sweep
+  // round; every other call reads one window by the primary key.
   readScope: "site",
   // Why system-only: the full pass's own bookkeeping.
   actorScope: ["system"],
@@ -294,14 +302,19 @@ export const contentFeedSweepOp = defineOperation({
     .object({
       pluginId: uuid,
       digest: hash,
-      limit: z.number().int().min(1).max(500),
+      /** The last page of the previous window; null at the start of a round. */
+      after: uuid.nullable(),
+      window: z.number().int().min(1).max(SWEEP_WINDOW_MAX),
       /**
        * The plugin's placement steps (Codex on #1845): a page whose modules
        * changed step after the walk passed it (a Stage moved a placement
        * count) is owed too, though its HTML is the same. Its item hash is
        * computed as delivery computes it: `pageCount` is the page count the
        * pass delivers under, `settingsHash` the hash of the settings of a
-       * page the plugin keeps none for ("" without page settings).
+       * page the plugin keeps none for ("" without page settings). The
+       * pages it keeps settings for carry theirs, which only the host
+       * reads: the host skips them in `stepsMoved` and offers them again
+       * itself.
        */
       steps: z
         .object({
@@ -312,75 +325,85 @@ export const contentFeedSweepOp = defineOperation({
         })
         .strict()
         .optional(),
-      /**
-       * The pages the step check skips: those the plugin keeps settings
-       * for (their hash carries settings only the host reads) and those
-       * this tick already offered again with their steps; each of them was
-       * delivered with its item hash as the host computes it.
-       */
-      stepsChecked: z.array(uuid).max(100_000).optional(),
     })
     .strict(),
   output: z.object({
+    /** The window's pages not received under the digest, or with another source. */
     owed: z.array(z.string()),
+    /** The window's pages received as they are, whose placement steps moved. */
+    stepsMoved: z.array(z.string()),
+    /** The window's last page, to continue after; null when this was the last window. */
+    next: z.string().nullable(),
+    /** At the last window: the pages the plugin received that left the store. */
     removed: z.array(z.string()),
-    /** With nothing owed: the placement counts that changed since the plugin last received the site. */
+    /** At the last window: the placement counts that changed since the plugin last received the site. */
     placementChanges: z.array(
       z.object({ moduleId: z.string(), before: z.number().int(), after: z.number().int() }),
     ),
   }),
   handler: async (_ctx, input, tx) => {
-    // Both sides read whole and compared here: a join of the two would be
-    // a filtered scan of the store, the plain reads use their keys.
     const { steps } = input;
+    const columns = steps
+      ? sql`page_id::text AS page_id, source_hash, placements`
+      : sql`page_id::text AS page_id, source_hash`;
+    // One statement per form, so each reads the primary key in order.
     const store = (await tx.execute(
-      steps
-        ? sql`SELECT page_id::text AS page_id, source_hash, placements FROM stage_page_facts`
-        : sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+      input.after === null
+        ? sql`SELECT ${columns} FROM stage_page_facts ORDER BY page_id LIMIT ${input.window}`
+        : sql`SELECT ${columns} FROM stage_page_facts WHERE page_id > ${input.after}::uuid
+              ORDER BY page_id LIMIT ${input.window}`,
     )) as unknown as { page_id: string; source_hash: string; placements?: [string, number][] }[];
-    const received = (await tx.execute(sql`
-      SELECT item_id::text AS item_id, source_hash, item_hash, digest FROM plugin_feed_deliveries
-      WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
-    `)) as unknown as {
-      item_id: string;
-      source_hash: string;
-      item_hash: string;
-      digest: string;
-    }[];
+    const received =
+      store.length === 0
+        ? []
+        : ((await tx.execute(sql`
+            SELECT item_id::text AS item_id, source_hash, item_hash, digest FROM plugin_feed_deliveries
+            WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
+              AND item_id = ANY(${uuidArray(store.map((f) => f.page_id))})
+          `)) as unknown as {
+            item_id: string;
+            source_hash: string;
+            item_hash: string;
+            digest: string;
+          }[]);
     const got = new Map(received.map((r) => [r.item_id, r] as const));
-    const checked = new Set((input.stepsChecked ?? []).map((id) => id.toLowerCase()));
-    // The item hash as delivery computes it: same thresholds, page count
-    // and settings, the placements the Stage stored.
-    const stepsMoved = (f: (typeof store)[number], itemHash: string): boolean =>
-      steps !== undefined &&
-      !checked.has(f.page_id) &&
-      itemHash !==
-        itemHashOf(
-          f.source_hash,
-          steps.settingsHash,
-          stepsKeyOf(steps, f.placements ?? [], steps.pageCount),
-        );
-    const owed = store
-      .filter((f) => {
-        const d = got.get(f.page_id);
-        return (
-          !d ||
-          d.digest !== input.digest ||
-          d.source_hash !== f.source_hash ||
-          stepsMoved(f, d.item_hash)
-        );
-      })
-      .map((f) => f.page_id)
-      .sort()
-      .slice(0, input.limit);
-    if (owed.length > 0) return ok({ owed, removed: [], placementChanges: [] });
-    const inStore = new Set(store.map((f) => f.page_id));
+    const owed: string[] = [];
+    const stepsMoved: string[] = [];
+    for (const f of store) {
+      const d = got.get(f.page_id);
+      if (!d || d.digest !== input.digest || d.source_hash !== f.source_hash) owed.push(f.page_id);
+      // The item hash as delivery computes it: same thresholds, page count
+      // and settings, the placements the Stage stored.
+      else if (
+        steps &&
+        d.item_hash !==
+          itemHashOf(
+            f.source_hash,
+            steps.settingsHash,
+            stepsKeyOf(steps, f.placements ?? [], steps.pageCount),
+          )
+      )
+        stepsMoved.push(f.page_id);
+    }
+    if (store.length === input.window) {
+      const last = store[store.length - 1] as (typeof store)[number];
+      return ok({ owed, stepsMoved, next: last.page_id, removed: [], placementChanges: [] });
+    }
+    // The last window: the pages that left the store, by the store's key.
+    const removed = (await tx.execute(sql`
+      SELECT d.item_id::text AS item_id FROM plugin_feed_deliveries d
+      WHERE d.plugin_id = ${input.pluginId}::uuid AND d.item_kind = 'page'
+        AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = d.item_id)
+      ORDER BY d.item_id
+    `)) as unknown as { item_id: string }[];
     const [meta] = (await tx.execute(
       sql`SELECT module_counts FROM stage_page_store WHERE id = true`,
     )) as unknown as { module_counts: Record<string, number> }[];
     return ok({
-      owed: [],
-      removed: received.map((r) => r.item_id).filter((id) => !inStore.has(id)),
+      owed,
+      stepsMoved,
+      next: null,
+      removed: removed.map((r) => r.item_id),
       placementChanges: moduleCountChanges(
         await storedModuleCounts(tx, input.pluginId),
         new Map(Object.entries(meta?.module_counts ?? {})),

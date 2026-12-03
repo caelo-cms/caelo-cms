@@ -179,6 +179,19 @@ export async function runContentFeedPasses(opts: {
   }
   const skip = new Set<string>();
   /**
+   * Plugins whose current sweep round delivered pages, so one more round
+   * follows. A round resumed from an earlier tick counts as such: what its
+   * windows before delivered is not known here.
+   */
+  const dirtyRound = new Set<string>(
+    passing
+      .map((p) => p.sub.plugin.pluginId)
+      .filter((id) => {
+        const s = states.get(id) as PassState;
+        return s.passPhase === "sweep" && s.passCursor !== null;
+      }),
+  );
+  /**
    * Per plugin, the pages this tick offered again in its sweep: those it
    * keeps settings for, then those the sweep found owed. Each was
    * delivered with its item hash as the host computes it, settings
@@ -380,29 +393,51 @@ export async function runContentFeedPasses(opts: {
           pageCount: store.pageCount,
           settingsHash,
         },
-        stepsChecked: [...swept],
       };
     }
+    // One window of the store per call (#1845): the sweep reads the
+    // store's pages in order, never the whole store at once.
+    const at = (cursor.get(pluginId) as { at: string | null }).at;
     const owed = await op<{
       owed: string[];
+      stepsMoved: string[];
+      next: string | null;
       removed: string[];
       placementChanges: PlacementChange[];
     }>("content_feed.sweep", {
       pluginId,
       digest: target.digest,
-      limit: PASS_CHUNK_PAGES,
+      after: at,
+      window: SWEEP_WINDOW_PAGES,
       ...steps,
     });
-    if (owed.owed.length > 0) {
+    // A page with own settings, or one this tick offered again, carries
+    // the hash the host computed with its settings: not owed for its steps.
+    const due = [...owed.owed, ...owed.stepsMoved.filter((id) => !swept.has(id))];
+    let ok = true;
+    for (let i = 0; i < due.length && ok; i += PASS_CHUNK_PAGES) {
+      const ids = due.slice(i, i + PASS_CHUNK_PAGES);
       const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
-        pageIds: owed.owed,
+        pageIds: ids,
         pluginIds: [pluginId],
       });
-      const ok = await deliver([pluginId], read.pages, read.deliveries);
-      if (ok.has(pluginId)) {
-        for (const id of owed.owed) swept.add(id);
-        await step([pluginId], "sweep", null, read.pages.length);
+      ok = (await deliver([pluginId], read.pages, read.deliveries)).has(pluginId);
+      if (ok) {
+        for (const id of ids) swept.add(id);
+        await step([pluginId], "sweep", at, read.pages.length);
       }
+    }
+    if (!ok) continue;
+    if (due.length > 0) dirtyRound.add(pluginId);
+    if (owed.next !== null) {
+      await step([pluginId], "sweep", owed.next, 0);
+      continue;
+    }
+    // A round that delivered anything is followed by one more: the pass
+    // ends on a round that found every page received as it is.
+    if (dirtyRound.has(pluginId)) {
+      dirtyRound.delete(pluginId);
+      await step([pluginId], "sweep", null, 0);
       continue;
     }
     const error = await callFinal(
@@ -435,6 +470,9 @@ export async function runContentFeedPasses(opts: {
 
 /** Pages one store read takes by id. */
 const SETTINGS_READ_PAGES = 1000;
+
+/** Pages one sweep call compares: one window of the store, read by its primary key. */
+const SWEEP_WINDOW_PAGES = 1000;
 
 /** No page has this id: its settings are those of a page with none of its own. */
 const NO_PAGE = "00000000-0000-0000-0000-000000000000";
