@@ -22,7 +22,8 @@ import { localBuildPluginServices } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { type ExecutionContext, VERDICT_CHECKS_FINGERPRINT } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
+import { sql } from "drizzle-orm";
+import { storeVerdicts, storeVerdictsAfterBuild, type VerdictWrites } from "./check-verdicts.js";
 import { generateSite } from "./generate.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -98,7 +99,7 @@ async function build(runId: string): Promise<Map<string, string>> {
     }),
   );
   // The build's own transaction wrote no verdict: they go in their own.
-  await adapter.withAdminTransaction(SYSTEM, (tx) => storeVerdicts(tx, result.verdicts));
+  await storeVerdicts((fn) => adapter.withAdminTransaction(SYSTEM, fn), result.verdicts);
   const dir = join(root, "out", "builds", runId);
   const files = new Map<string, string>();
   const walk = (d: string): void => {
@@ -258,16 +259,16 @@ describe("#1875 D2: the build's stored check verdicts", () => {
       stats: { loaded: 0, hits: 0 },
     };
     const two: VerdictWrites = { ...one, added: [...keys].reverse() };
-    await Promise.all([
+    // Each writer holds every transaction open a while after its statement.
+    const slow = <T>(
+      fn: (tx: Parameters<Parameters<typeof adapter.withAdminTransaction>[1]>[0]) => Promise<T>,
+    ) =>
       adapter.withAdminTransaction(SYSTEM, async (tx) => {
-        await storeVerdicts(tx, one);
+        const r = await fn(tx);
         await Bun.sleep(200);
-      }),
-      adapter.withAdminTransaction(SYSTEM, async (tx) => {
-        await storeVerdicts(tx, two);
-        await Bun.sleep(200);
-      }),
-    ]);
+        return r;
+      });
+    await Promise.all([storeVerdicts(slow, one), storeVerdicts(slow, two)]);
     expect((await storedKeys()).length).toBe(keys.length);
   }, 120_000);
 
@@ -282,5 +283,70 @@ describe("#1875 D2: the build's stored check verdicts", () => {
       (tx) => tx`SELECT count(*)::int AS n FROM check_verdicts WHERE checks = ${other}`,
     )) as { n: number }[];
     expect(left[0]?.n).toBe(0);
+  }, 120_000);
+
+  it("never fails the build when the write cannot run, and never waits on a row another holds", async () => {
+    await asSystem((tx) => tx`DELETE FROM check_verdicts`);
+    const keys = Array.from({ length: 20 }, (_, i) =>
+      new Bun.CryptoHasher("sha256").update(`held ${i}`).digest("base64"),
+    );
+    const writes: VerdictWrites = {
+      added: keys,
+      unused: [],
+      everyPage: false,
+      stats: { loaded: 0, hits: 0 },
+    };
+    // A table held by another transaction: the write times out and says so.
+    const holder = new SQL(process.env.ADMIN_DATABASE_URL as string);
+    let release: () => void = () => {};
+    const held = holder.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx.unsafe("LOCK TABLE check_verdicts IN ACCESS EXCLUSIVE MODE");
+      await new Promise<void>((r) => {
+        release = r;
+      });
+    });
+    await Bun.sleep(100);
+    const stored = await storeVerdictsAfterBuild(
+      (fn) =>
+        adapter.withAdminTransaction(SYSTEM, async (tx) => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '200ms'`);
+          return fn(tx);
+        }),
+      writes,
+    );
+    release();
+    await held;
+    await holder.end();
+    expect(stored.stored).toBe(false);
+    expect(await storedKeys()).toEqual([]);
+    // Stored now; a row another transaction holds is skipped by a prune, never waited on.
+    await storeVerdicts((fn) => adapter.withAdminTransaction(SYSTEM, fn), writes);
+    const holder2 = new SQL(process.env.ADMIN_DATABASE_URL as string);
+    let release2: () => void = () => {};
+    const held2 = holder2.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx`SELECT 1 FROM check_verdicts WHERE input_hash = decode(${keys[0] as string}, 'base64') FOR UPDATE`;
+      await new Promise<void>((r) => {
+        release2 = r;
+      });
+    });
+    await Bun.sleep(100);
+    const started = performance.now();
+    await storeVerdicts(
+      (fn) =>
+        adapter.withAdminTransaction(SYSTEM, async (tx) => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+          return fn(tx);
+        }),
+      { added: [], unused: keys, everyPage: true, stats: { loaded: keys.length, hits: 0 } },
+    );
+    const tookMs = performance.now() - started;
+    release2();
+    await held2;
+    await holder2.end();
+    expect(tookMs).toBeLessThan(1500);
+    // Every key but the held one is gone.
+    expect((await storedKeys()).length).toBe(1);
   }, 120_000);
 });

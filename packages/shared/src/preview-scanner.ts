@@ -118,10 +118,17 @@ export function extractInnerOfTopLevelContentSlot(html: string): string | null {
 export interface SlotReplacement {
   /** Inner HTML for each `<caelo-slot name="…">`. */
   readonly contentByName: ReadonlyMap<string, string>;
+  /**
+   * #1929 review — offsets in the template's own text (outside any slot's
+   * inner HTML) whose place in the output is wanted (`ScanResult.anchorsAt`).
+   */
+  readonly anchors?: readonly number[];
 }
 
 export interface ScanResult {
   readonly html: string;
+  /** Where each of `SlotReplacement.anchors` stands in `html`, in the same order. */
+  readonly anchorsAt: readonly number[];
   readonly replacedSlots: readonly string[];
   readonly missingSlots: readonly string[];
 }
@@ -209,19 +216,29 @@ export function applySlotReplacements(
   const parts: string[] = [];
   const replaced: string[] = [];
   const missing: string[] = [];
+  const anchors = replacement.anchors ?? [];
+  const anchorsAt = [...anchors];
   let cursor = 0;
   for (const range of ranges) {
     parts.push(templateHtml.slice(cursor, range.innerStart));
+    // A filled slot's inner HTML becomes its content; a missing one's goes.
+    let grew = -(range.innerEnd - range.innerStart);
     if (replacement.contentByName.has(range.name)) {
-      parts.push(replacement.contentByName.get(range.name) ?? "");
+      const content = replacement.contentByName.get(range.name) ?? "";
+      parts.push(content);
       replaced.push(range.name);
+      grew += content.length;
     } else {
       missing.push(range.name);
+    }
+    // An anchor after this slot moves by what the slot's content added.
+    for (const [k, a] of anchors.entries()) {
+      if (a >= range.innerEnd) anchorsAt[k] = (anchorsAt[k] as number) + grew;
     }
     cursor = range.innerEnd;
   }
   parts.push(templateHtml.slice(cursor));
-  return { html: parts.join(""), replacedSlots: replaced, missingSlots: missing };
+  return { html: parts.join(""), anchorsAt, replacedSlots: replaced, missingSlots: missing };
 }
 
 /** Where a template's own body content stands ({@link templateBodyRegion}). */
@@ -273,4 +290,53 @@ export function templateBodyRegion(html: string): TemplateBodyRegion | null {
     if (oldest !== undefined) BODY_REGIONS.delete(oldest);
   }
   return region;
+}
+
+/** Where a frame's own `</head>` and `</body>` end tags stand ({@link frameCloses}). */
+export interface FrameCloses {
+  readonly head: number | null;
+  readonly body: number | null;
+}
+
+const FRAME_CLOSES = new Map<string, FrameCloses>();
+
+/**
+ * #1929 review — the offsets of a layout's own `</head>` and `</body>` end
+ * tags, found by the tokenizer in the layout itself (never in a rendered
+ * page, where a module's `<script>` string may hold either as text). The
+ * composer injects the head fragments and the module script there. Null
+ * where the layout has no such tag. Worked out once per layout text.
+ */
+export function frameCloses(html: string): FrameCloses {
+  const hit = FRAME_CLOSES.get(html);
+  if (hit !== undefined) return hit;
+  let head: number | null = null;
+  let body: number | null = null;
+  const parser = new Parser(
+    {
+      onclosetag(name) {
+        if (name !== "head" && name !== "body") return;
+        // An implied close (at the end of the text, or the head's before
+        // the body) is no end tag in the layout.
+        if (
+          html.slice(parser.startIndex, parser.startIndex + 2 + name.length).toLowerCase() !==
+          `</${name}`
+        ) {
+          return;
+        }
+        if (name === "head" && head === null) head = parser.startIndex;
+        if (name === "body" && body === null) body = parser.startIndex;
+      },
+    },
+    { lowerCaseTags: true, recognizeSelfClosing: false },
+  );
+  parser.write(html);
+  parser.end();
+  const closes = { head, body };
+  FRAME_CLOSES.set(html, closes);
+  if (FRAME_CLOSES.size > BODY_REGION_CACHE_SIZE) {
+    const oldest = FRAME_CLOSES.keys().next().value;
+    if (oldest !== undefined) FRAME_CLOSES.delete(oldest);
+  }
+  return closes;
 }

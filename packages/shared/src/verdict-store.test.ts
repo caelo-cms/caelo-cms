@@ -15,7 +15,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { clearCoreVerdicts, coreValueProblem, coreValueProblemAt } from "./core-value-structure.js";
 import { type CorePlace, placeholderContexts } from "./template-contexts.js";
@@ -202,53 +202,66 @@ describe("#1875 D2: a stored clean verdict is the check's own", () => {
 /**
  * Every source file the two stored checks run (the import closure of
  * `core-value-structure.ts` and `template-verification.ts` inside this
- * package, this store's own file aside: it holds the fingerprint), and the
- * packages they import, with their installed versions.
+ * package, this store's own file aside: it holds the fingerprint), read with
+ * Bun's own import scanner (static, side-effect and dynamic imports alike),
+ * and every package they import with every package those depend on, by
+ * installed version.
  */
-function checksClosure(): { readonly files: string[]; readonly packages: string[] } {
+function checksClosure(): { readonly files: string[]; readonly packages: Map<string, string> } {
   const dir = import.meta.dir;
+  const root = join(dir, "../../..", "node_modules");
+  const scanner = new Bun.Transpiler({ loader: "ts" });
   const files = new Set<string>();
-  const packages = new Set<string>();
+  const bare = new Set<string>();
   const visit = (rel: string): void => {
     if (files.has(rel) || rel === "verdict-store.ts") return;
     files.add(rel);
-    const source = readFileSync(join(dir, rel), "utf8");
-    for (const m of source.matchAll(/(?:^|\n)\s*(?:import|export)[^;]*?from\s+"([^"]+)"/g)) {
-      const spec = m[1] as string;
-      if (spec.startsWith(".")) {
-        visit(join(dirname(rel), spec).replace(/\.js$/, ".ts"));
-      } else {
-        packages.add(
+    for (const imp of scanner.scanImports(readFileSync(join(dir, rel), "utf8"))) {
+      const spec = imp.path;
+      if (spec.startsWith(".")) visit(join(dirname(rel), spec).replace(/\.js$/, ".ts"));
+      else
+        bare.add(
           spec.startsWith("@")
             ? spec.split("/").slice(0, 2).join("/")
             : (spec.split("/")[0] as string),
         );
-      }
     }
   };
   visit("core-value-structure.ts");
   visit("template-verification.ts");
-  return { files: [...files].sort(), packages: [...packages].sort() };
+  const packages = new Map<string, string>();
+  const addPackage = (name: string, from: string): void => {
+    if (packages.has(name) || name.startsWith("node:") || name === "bun") return;
+    // A dependency nested under its dependent wins over the hoisted one.
+    const nested = join(from, "node_modules", name, "package.json");
+    const file = existsSync(nested) ? nested : join(root, name, "package.json");
+    const pkg = JSON.parse(readFileSync(file, "utf8")) as {
+      version: string;
+      dependencies?: Record<string, string>;
+    };
+    packages.set(name, pkg.version);
+    for (const dep of Object.keys(pkg.dependencies ?? {})) addPackage(dep, dirname(file));
+  };
+  for (const name of [...bare].sort()) addPackage(name, root);
+  return { files: [...files].sort(), packages };
 }
 
 describe("#1875 D2: the fingerprint follows the checks", () => {
   it("is the SHA-256 of the checks' import closure and the packages it imports", () => {
     const { files, packages } = checksClosure();
-    // The closure reaches past the two files (a hand list missed some).
+    // The closure reaches past the two files (a hand list missed some), and
+    // into what the parser depends on.
     expect(files).toContain("lists/plugin-values.ts");
     expect(files).toContain("rendered-reading.ts");
-    expect(packages).toContain("parse5");
+    expect(packages.has("parse5")).toBe(true);
+    expect(packages.has("entities")).toBe(true);
     const dir = import.meta.dir;
-    const root = join(dir, "../../..", "node_modules");
     const hasher = new Bun.CryptoHasher("sha256");
     for (const f of files) {
       hasher.update(`${f}\u0000`);
       hasher.update(readFileSync(join(dir, f), "utf8"));
     }
-    for (const pkg of packages) {
-      const { version } = JSON.parse(readFileSync(join(root, pkg, "package.json"), "utf8")) as {
-        version: string;
-      };
+    for (const [pkg, version] of [...packages].sort(([a], [b]) => (a < b ? -1 : 1))) {
       hasher.update(`\u0000${pkg}@${version}`);
     }
     // A change to a check's code, or to a parser it runs on, is a new

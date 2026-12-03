@@ -18,6 +18,9 @@ import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 
+/** Rows one statement of the rebuild deletes. */
+const REBUILD_CHUNK = 10_000;
+
 /** `check_verdicts.rebuild` — empty the stored verdicts; the next full build stores them again. */
 export const rebuildCheckVerdictsOp = defineOperation({
   name: "check_verdicts.rebuild",
@@ -34,10 +37,23 @@ export const rebuildCheckVerdictsOp = defineOperation({
     removed: z.number().int().nonnegative(),
   }),
   handler: async (_ctx, _input, tx) => {
-    const rows = (await tx.execute(sql`
-      WITH gone AS (DELETE FROM check_verdicts RETURNING 1)
-      SELECT count(*)::int AS n FROM gone
-    `)) as unknown as { n: number }[];
-    return ok({ removed: rows[0]?.n ?? 0 });
+    // In chunks, each statement short, skipping a row a build is writing
+    // now (a fresh clean verdict: keeping it is as good as rebuilding it).
+    let removed = 0;
+    for (;;) {
+      const rows = (await tx.execute(sql`
+        WITH doomed AS (
+          SELECT c.ctid AS row FROM check_verdicts c
+          LIMIT ${REBUILD_CHUNK}
+          FOR UPDATE SKIP LOCKED
+        ),
+        gone AS (DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed) RETURNING 1)
+        SELECT count(*)::int AS n FROM gone
+      `)) as unknown as { n: number }[];
+      const n = rows[0]?.n ?? 0;
+      removed += n;
+      if (n < REBUILD_CHUNK) break;
+    }
+    return ok({ removed });
   },
 });

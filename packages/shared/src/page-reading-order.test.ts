@@ -422,6 +422,41 @@ describe("#1875 D1: an open part refuses only the plugin values after it", () =>
     expect(out.moduleFailures).toEqual([]);
   });
 
+  it("puts the head fragments and the module script at the layout's own end tags, not in a script string (#1929 review)", () => {
+    const out = composePageWithLayout({
+      layoutHtml:
+        '<!doctype html><html><head><title>t</title></head><body><caelo-slot name="content"></caelo-slot><footer>f</footer></body></html>',
+      layoutCss: "",
+      layoutBlocks: [],
+      templateHtml: '<caelo-slot name="main"></caelo-slot>',
+      templateCss: "",
+      blocks: [
+        {
+          blockName: "main",
+          modules: [
+            {
+              moduleId: "a",
+              slug: "a",
+              displayName: "a",
+              html: "<p>x</p><script>var s = '</body></head>'; render(s);</script>",
+              css: ".a{color:red}",
+              js: "console.log(1)",
+            },
+          ],
+        },
+      ],
+    });
+    // The module's script is whole; the bundle follows the footer.
+    expect(out.html).toContain("<script>var s = '</body></head>'; render(s);</script>");
+    const bundle = out.html.indexOf('<script defer data-source="modules">');
+    expect(bundle).toBeGreaterThan(out.html.indexOf("<footer>f</footer>"));
+    expect(out.html.indexOf("</body></html>")).toBeGreaterThan(bundle);
+    // The module CSS stands in the head, before the layout's own </head>.
+    expect(out.html.indexOf('<style data-source="modules">')).toBeLessThan(
+      out.html.indexOf("</head><body>"),
+    );
+  });
+
   it("reads no part after the last plugin value", () => {
     // A header with a value, then a body module whose render would have to
     // be read: it stands after every value, so it is never read.

@@ -61,6 +61,7 @@ import {
 import {
   applySlotReplacements,
   extractInnerOfTopLevelContentSlot,
+  frameCloses,
   listSlotNames,
   templateBodyRegion,
 } from "./preview-scanner.js";
@@ -315,20 +316,12 @@ function injectBefore(source: string, marker: RegExp, fragment: string): string 
 }
 
 /**
- * #1875 — `fragments` injected before `marker` one after the other, with one
- * copy of `source`: each lands right after the one before it, unless a
- * fragment itself holds the marker (an injection then lands inside it), in
- * which case they go in one at a time, exactly as before.
+ * `fragment` inserted at `at` (the layout's own end tag), or appended when
+ * the layout has none, as the regex insertion did when it found none.
  */
-function injectAllBefore(source: string, marker: RegExp, fragments: readonly string[]): string {
-  if (fragments.length === 0) return source;
-  const intact = fragments.slice(0, -1).every((f) => !marker.test(f));
-  if (!intact) {
-    let out = source;
-    for (const f of fragments) out = injectBefore(out, marker, f);
-    return out;
-  }
-  return injectBefore(source, marker, fragments.join(""));
+function insertAt(source: string, at: number | null, fragment: string): string {
+  if (fragment.length === 0) return source;
+  return at === null ? source + fragment : source.slice(0, at) + fragment + source.slice(at);
 }
 
 /** The head fragments every page of a theme and font set carries, per theme and fonts object. */
@@ -1034,6 +1027,7 @@ function bodyInner(
   const names = whole.missingSlots;
   return {
     html: body.html,
+    anchorsAt: [],
     replacedSlots: names.filter((n) => contentByName.has(n)),
     missingSlots: names.filter((n) => !contentByName.has(n)),
     inner: extractInnerOfTopLevelContentSlot(body.html) ?? body.html,
@@ -1297,10 +1291,20 @@ function composePageWithLayoutOnce(
   //    preview's missing-content surface; the static build refuses it).
   const layoutLinkMarkers: string[] = [];
   const layoutHtml = resolveLinkRefsInHtml(input.layoutHtml, input.linkResolver, layoutLinkMarkers);
+  // #1929 review — the layout's own `</head>` and `</body>`, read from its
+  // structure and followed through the slot replacement: the head
+  // fragments and the module script go there, never before the first
+  // `</head>` or `</body>` a regex finds in the page, which may be inside a
+  // module's `<script>` string (the rest of the page then ran as, or showed
+  // as, that script's text).
+  const closes = frameCloses(layoutHtml);
   const replaced = applySlotReplacements(layoutHtml, {
     contentByName: layoutContentByName,
+    anchors: [closes.head ?? -1, closes.body ?? -1],
   });
   let html = replaced.html;
+  const headAt = closes.head === null ? null : (replaced.anchorsAt[0] as number);
+  let bodyAt = closes.body === null ? null : (replaced.anchorsAt[1] as number);
 
   // issue #160 — every vetted interaction the page's markup asks for
   // (`data-caelo-ui="…"`, from modules, the layout or the template,
@@ -1317,18 +1321,20 @@ function composePageWithLayoutOnce(
   // CSS, which overrides it trivially. #1875 — the site-wide fragments are
   // built once per theme and fonts, and all go in with one insertion.
   const site = siteHeadFragments(input.theme, input.fonts);
-  html = injectAllBefore(html, HEAD_CLOSE_RE, [
+  const head = [
     ...site,
     ...(cssParts.length > 0
       ? [`<style data-source="modules">\n${escapeStyleText(cssParts.join("\n"))}\n</style>`]
       : []),
-  ]);
+  ].join("");
+  html = insertAt(html, headAt, head);
+  if (bodyAt !== null && headAt !== null && headAt <= bodyAt) bodyAt += head.length;
   if (jsParts.length > 0) {
     const joinedJs = jsParts.join("\n");
     const scriptTag = scriptNeedsEncoding(joinedJs)
       ? `<script defer data-source="modules" src="data:text/javascript;base64,${utf8ToBase64(joinedJs)}"></script>`
       : `<script defer data-source="modules">\n${joinedJs}\n</script>`;
-    html = injectBefore(html, BODY_CLOSE_RE, scriptTag);
+    html = insertAt(html, bodyAt, scriptTag);
   }
 
   // De-duplicate slot accounting across both passes — the template's

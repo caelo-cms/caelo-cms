@@ -17,14 +17,10 @@
  * build (#1271): a write there would hold row locks another build (a Stage
  * next to an Owner's production build) could wait on, or deadlock with.
  * Instead {@link BuildVerdicts.finish} hands back what to write, and the
- * generator writes it in one short transaction after its build
- * ({@link storeVerdicts}): the new keys inserted in key order, skipping one
- * another build stored meanwhile; on a build of every page, when the stored
- * keys it did not use are at least half of what it read, those keys deleted
- * in key order, and the keys of other fingerprints. Two writers take their
- * row locks in the same order, so neither can deadlock the other, and a key
- * one deletes that another still uses only costs that other's next build one
- * check.
+ * generator writes it after its build in short transactions of their own
+ * ({@link storeVerdicts}). A failure there never fails the build, which has
+ * committed ({@link storeVerdictsAfterBuild}): the generator reports it, and
+ * the next build checks what was not stored.
  *
  * The key is SHA-256 of the check's name, the fingerprint and the input,
  * the whole input each check reads (`verdict-store.ts` says why that skips
@@ -178,50 +174,99 @@ function sortedKeys(keys: readonly string[]): string[] {
     .map((b) => b.toString("base64"));
 }
 
-const CHUNK = 20_000;
+const INSERT_CHUNK = 20_000;
+const DELETE_CHUNK = 10_000;
+/** At most this many deletion chunks a build makes; the rest wait for the next one. */
+const DELETE_CHUNKS_PER_BUILD = 50;
+
+/** Run `fn` in a short transaction of its own. */
+export type VerdictTransaction = <T>(fn: (tx: TransactionRunner) => Promise<T>) => Promise<T>;
 
 /**
- * Write what a build left (`writes`) in `tx`, a short transaction of its own
- * after the build: the new keys in key order, then on a build of every page
- * its unused keys and the keys of other fingerprints. Every row lock is
- * taken in key order, so two writers never deadlock.
+ * Write what a build left (`writes`), after the build, each chunk in a
+ * short transaction of its own (`inTx`): the new keys in key order with
+ * `ON CONFLICT DO NOTHING`; then, on a build of every page, its unused keys
+ * and the keys of other fingerprints, at most {@link DELETE_CHUNK} rows per
+ * statement and {@link DELETE_CHUNKS_PER_BUILD} statements per build, each
+ * skipping a row another transaction holds (`SKIP LOCKED`). The deletions
+ * are optional (a stale key is only space, an unused one only a later
+ * check), so they never wait on a concurrent build or a rebuild; the
+ * inserts take their locks in key order, so two writers never deadlock. A
+ * committed chunk stays, so a large deletion after a new fingerprint makes
+ * progress across builds instead of repeating.
  */
-export async function storeVerdicts(tx: TransactionRunner, writes: VerdictWrites): Promise<void> {
+export async function storeVerdicts(
+  inTx: VerdictTransaction,
+  writes: VerdictWrites,
+): Promise<void> {
   const added = sortedKeys(writes.added);
-  for (let i = 0; i < added.length; i += CHUNK) {
-    await tx.execute(sql`
-      INSERT INTO check_verdicts (checks, input_hash)
-      SELECT ${VERDICT_CHECKS_FINGERPRINT}, decode(t.k, 'base64')
-      FROM unnest(${textArray(added.slice(i, i + CHUNK))}) WITH ORDINALITY AS t(k, n)
-      ORDER BY t.n
-      ON CONFLICT DO NOTHING
-    `);
+  for (let i = 0; i < added.length; i += INSERT_CHUNK) {
+    const chunk = added.slice(i, i + INSERT_CHUNK);
+    await inTx((tx) =>
+      tx.execute(sql`
+        INSERT INTO check_verdicts (checks, input_hash)
+        SELECT ${VERDICT_CHECKS_FINGERPRINT}, decode(t.k, 'base64')
+        FROM unnest(${textArray(chunk)}) WITH ORDINALITY AS t(k, n)
+        ORDER BY t.n
+        ON CONFLICT DO NOTHING
+      `),
+    );
   }
   if (!writes.everyPage) return;
+  let chunks = 0;
   const unused = sortedKeys(writes.unused);
-  for (let i = 0; i < unused.length; i += CHUNK) {
-    // Locked in key order first (FOR UPDATE under the sort), then deleted.
-    await tx.execute(sql`
-      WITH doomed AS (
-        SELECT c.ctid AS row FROM check_verdicts c
-        WHERE c.checks = ${VERDICT_CHECKS_FINGERPRINT}
-          AND c.input_hash IN (
-            SELECT decode(k, 'base64') FROM unnest(${textArray(unused.slice(i, i + CHUNK))}) AS k
-          )
-        ORDER BY c.input_hash
-        FOR UPDATE OF c
-      )
-      DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed)
-    `);
+  for (let i = 0; i < unused.length && chunks < DELETE_CHUNKS_PER_BUILD; i += DELETE_CHUNK) {
+    chunks += 1;
+    const chunk = unused.slice(i, i + DELETE_CHUNK);
+    await inTx((tx) =>
+      tx.execute(sql`
+        WITH doomed AS (
+          SELECT c.ctid AS row FROM check_verdicts c
+          WHERE c.checks = ${VERDICT_CHECKS_FINGERPRINT}
+            AND c.input_hash IN (SELECT decode(k, 'base64') FROM unnest(${textArray(chunk)}) AS k)
+          FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed)
+      `),
+    );
   }
-  // Keys of another fingerprint (checks that no longer run), in key order too.
-  await tx.execute(sql`
-    WITH doomed AS (
-      SELECT c.ctid AS row FROM check_verdicts c
-      WHERE c.checks < ${VERDICT_CHECKS_FINGERPRINT} OR c.checks > ${VERDICT_CHECKS_FINGERPRINT}
-      ORDER BY c.checks, c.input_hash
-      FOR UPDATE OF c
-    )
-    DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed)
-  `);
+  // Keys of another fingerprint: checks that no longer run.
+  while (chunks < DELETE_CHUNKS_PER_BUILD) {
+    chunks += 1;
+    const rows = (await inTx((tx) =>
+      tx.execute(sql`
+        WITH doomed AS (
+          SELECT c.ctid AS row FROM check_verdicts c
+          WHERE c.checks < ${VERDICT_CHECKS_FINGERPRINT} OR c.checks > ${VERDICT_CHECKS_FINGERPRINT}
+          LIMIT ${DELETE_CHUNK}
+          FOR UPDATE SKIP LOCKED
+        ),
+        gone AS (DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed) RETURNING 1)
+        SELECT count(*)::int AS n FROM gone
+      `),
+    )) as unknown as { n: number }[];
+    if ((rows[0]?.n ?? 0) < DELETE_CHUNK) break;
+  }
+}
+
+/** What storing a build's verdicts came to. */
+export type VerdictsStored =
+  | { readonly stored: true }
+  | { readonly stored: false; readonly error: string };
+
+/**
+ * {@link storeVerdicts} after a build that committed: a failure (a statement
+ * or lock timeout, a lost connection) is returned, never thrown. The build
+ * stands; the next build checks what this one could not store.
+ */
+export async function storeVerdictsAfterBuild(
+  inTx: VerdictTransaction,
+  writes: VerdictWrites,
+): Promise<VerdictsStored> {
+  try {
+    await storeVerdicts(inTx, writes);
+    return { stored: true };
+  } catch (e) {
+    return { stored: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }

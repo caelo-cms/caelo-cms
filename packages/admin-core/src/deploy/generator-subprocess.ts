@@ -153,6 +153,14 @@ const subprocessDoneSchema = z.object({
     .nullable(),
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */
   searchFeed: buildSearchFeedSchema,
+  /**
+   * #1875 D2 — whether the build's check verdicts were stored after it. A
+   * failure there never fails the build, which committed; it is logged.
+   */
+  verdicts: z.union([
+    z.object({ stored: z.literal(true) }),
+    z.object({ stored: z.literal(false), error: z.string() }),
+  ]),
 });
 
 /** What a finished generator run reports. */
@@ -471,6 +479,11 @@ async function runGeneratorProcess(
         progress.offer({ pagesDone: ev.pagesDone, pagesTotal: ev.pagesTotal });
       } else if (ev.kind === "done") {
         const done = subprocessDoneSchema.safeParse(ev);
+        if (done.success && !done.data.verdicts.stored) {
+          console.warn(
+            `[deploy] the build's check verdicts were not stored (the build stands; the next one checks again): ${done.data.verdicts.error}`,
+          );
+        }
         finalEvent = done.success
           ? done.data
           : {

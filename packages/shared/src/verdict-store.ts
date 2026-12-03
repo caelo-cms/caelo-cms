@@ -26,9 +26,10 @@
  * render is another key and is checked. A problem is never stored, so a
  * failure is always the check's own, worked out where it is reported. The
  * fingerprint is the SHA-256 of the checks' source files (the import
- * closure of `core-value-structure.ts` and `template-verification.ts`) and
- * the versions of the packages they import (`verdict-store.test.ts`
- * computes it and fails until it is recorded here): a change to any of them
+ * closure of `core-value-structure.ts` and `template-verification.ts`, read
+ * with Bun's import scanner) and the versions of the packages they import
+ * and of every package those depend on (`verdict-store.test.ts` computes it
+ * and fails until it is recorded here): a change to any of them
  * is a new fingerprint, so every old key stops matching by itself.
  *
  * The editor preview installs no store: it renders one page and checks
@@ -41,13 +42,14 @@ export type VerdictCheck = "core-value-content" | "rendered-end";
 /**
  * SHA-256 of the stored checks' code: every source file in the import
  * closure of `core-value-structure.ts` and `template-verification.ts`
- * (this file aside), and the versions of the packages they import. Part of
+ * (this file aside), and the versions of the packages they import and of
+ * every package those depend on (`entities` under `parse5`). Part of
  * every stored key, so a change to the checks invalidates every verdict on
  * its own. `verdict-store.test.ts` computes it and fails until this value
  * is the computed one.
  */
 export const VERDICT_CHECKS_FINGERPRINT =
-  "207ec63e53b13d0921db830f7b0380d168e6d5f29b93b89e48c254d0c8ab0dcd";
+  "d001ad6fdacb41a4b5c9019a4749e8dd8630b5cc5a5b57235b13afedba248187";
 
 /** Clean verdicts known before a check runs, and the place new ones go. */
 export interface VerdictStore {

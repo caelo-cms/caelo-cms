@@ -315,7 +315,7 @@ async function build(runId: string) {
       retainBuilds: 5,
     }),
   );
-  await buildAdapter.withAdminTransaction(FLOW_SYSTEM, (tx) => storeVerdicts(tx, result.verdicts));
+  await storeVerdicts((fn) => buildAdapter.withAdminTransaction(FLOW_SYSTEM, fn), result.verdicts);
   return result;
 }
 

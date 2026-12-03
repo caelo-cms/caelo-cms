@@ -409,7 +409,7 @@ describe("complete passes over a page (#1875)", () => {
       // stored (check-verdicts.ts), as on every Stage but a site's first.
       const first = await stage(`${PFX}-first`);
       // As the generator does after its build (check-verdicts.ts).
-      await adapter.withAdminTransaction(SYSTEM, (tx) => storeVerdicts(tx, first.verdicts));
+      await storeVerdicts((fn) => adapter.withAdminTransaction(SYSTEM, fn), first.verdicts);
       const { counts, where } = await countPagePasses(async () => {
         await stage(`${PFX}-run`);
       });

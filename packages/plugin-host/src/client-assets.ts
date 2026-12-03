@@ -164,13 +164,18 @@ export function plainJsonProblem(value: unknown, path = "data", depth = 0): stri
 }
 
 /**
- * JSON safe inside a data block: `<` escaped, so no `</script` or `<!--`
- * in the data can end or change the element, and the two line separators
- * JavaScript treats as line breaks escaped too.
+ * JSON safe inside a data block: `<`, `>` and `&` escaped, so no
+ * `</script`, `<!--` or `-->` in the data can end or change the element,
+ * and nothing in it reads as markup or a character reference if the block
+ * ever stands somewhere else (#1929 review: defence in depth); the two line
+ * separators JavaScript treats as line breaks are escaped too. The escapes
+ * are JSON's own, so the data parses to the same value.
  */
 export function dataBlockJson(value: unknown): string {
   return JSON.stringify(value)
     .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
 }
@@ -409,7 +414,6 @@ export async function collectBuildAssets(scope: RenderScope): Promise<PluginClie
 }
 
 const HEAD_CLOSE_RE = /<\/head\s*>/i;
-const BODY_CLOSE_RE = /<\/body\s*>/i;
 
 /**
  * CSS files up to this size are inlined as `<style>` even on a deployed
@@ -471,7 +475,8 @@ export function injectPluginAssets(
     // plugin content as replacement patterns.
     out = out.replace(HEAD_CLOSE_RE, () => `${block}\n</head>`);
   }
-  if ((js.length > 0 || data.length > 0) && BODY_CLOSE_RE.test(out)) {
+  const bodyClose = js.length > 0 || data.length > 0 ? lastBodyClose(out) : -1;
+  if (bodyClose !== -1) {
     // Data blocks first: a deferred script runs after parsing, when every
     // block is in the document.
     const block = [
@@ -481,9 +486,32 @@ export function injectPluginAssets(
       ),
       ...js.map((a) => scriptTag(a, mode)),
     ].join("\n");
-    out = out.replace(BODY_CLOSE_RE, () => `${block}\n</body>`);
+    out = `${out.slice(0, bodyClose)}${block}\n${out.slice(bodyClose)}`;
   }
   return out;
+}
+
+const BODY_CLOSE_ALL_RE = /<\/body\s*>/gi;
+
+/**
+ * #1929 review — where the layout's own `</body>` stands: the last one in
+ * the page, never the first. A layout places its blocks and the page's
+ * content inside its `<body>` (the composer reads that body from the
+ * layout's own structure, shared `templateBodyRegion`), so all module
+ * content, a `<script>` string holding `</body>` included, comes before the
+ * layout's `</body>`, and after it there is only the layout's own closing
+ * text. The first match could be inside such a string, and a data block or
+ * script put there would become part of that script's source. A layout
+ * with a slot after its `</body>` would break this, which no layout the
+ * editor writes has. -1 when the page has none.
+ */
+function lastBodyClose(html: string): number {
+  let at = -1;
+  BODY_CLOSE_ALL_RE.lastIndex = 0;
+  for (let m = BODY_CLOSE_ALL_RE.exec(html); m !== null; m = BODY_CLOSE_ALL_RE.exec(html)) {
+    at = m.index;
+  }
+  return at;
 }
 
 /**

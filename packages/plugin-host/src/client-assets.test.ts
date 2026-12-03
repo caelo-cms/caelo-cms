@@ -244,3 +244,36 @@ describe("#1729 — consent-gated scripts and build data", () => {
     else expect(found).toStartWith(problem);
   });
 });
+
+/**
+ * #1929 review — the data block and the scripts go before the layout's own
+ * `</body>`, the last one in the page, never into a module's `<script>`
+ * string that holds `</body>` as text; and the data's JSON is escaped for
+ * an HTML script context, so it is inert wherever it stands.
+ */
+describe("plugin client assets — where the body ends (#1929 review)", () => {
+  const page =
+    "<html><head></head><body><p>x</p><script>var s = '</body>'; render(s);</script><p>after</p></body></html>";
+
+  it("puts the data block and the scripts after a module script whose string holds </body>", () => {
+    const data = asset({
+      kind: "data",
+      fileName: "data.json",
+      content: dataBlockJson({ latest: "nice';alert(1)//" }),
+    });
+    const out = injectPluginAssets(page, [data, asset()], "linked");
+    // The module's script is untouched: its string still ends where it did.
+    expect(out).toContain("<script>var s = '</body>'; render(s);</script><p>after</p>");
+    const block = out.indexOf('<script type="application/json" data-caelo-plugin-data=');
+    expect(block).toBeGreaterThan(out.indexOf("<p>after</p>"));
+    expect(out.indexOf("</body></html>")).toBeGreaterThan(block);
+    expect(out.slice(block)).toContain('<script defer src="/_caelo/plugin/');
+  });
+
+  it("escapes <, >, & and the line separators in a data block, which parses to the same value", () => {
+    const value = { a: "</script><!-- -->", b: "x & y", c: "\u2028\u2029", d: "nice';alert(1)//`" };
+    const json = dataBlockJson(value);
+    expect(json).not.toMatch(/[<>&\u2028\u2029]/);
+    expect(JSON.parse(json)).toEqual(value);
+  });
+});
