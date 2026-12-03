@@ -629,14 +629,14 @@ export function createSiteLinkIndex(input: SiteLinkIndexInput): SiteLinkIndex {
       if (!asset) return { status: "missing" };
       return { status: "resolved", url: buildMediaUrl(asset.slug, ref.variant ?? "orig") };
     }
-    // The target's path, status, language and group are its face; a sibling
-    // lookup reads who is in the target's group.
-    reads.key(readKey.entry(ref.pageId));
+    // The target's path, status, language and group (its link face); a
+    // sibling lookup reads who is in the target's group.
+    reads.key(readKey.target(ref.pageId));
     if (!pages.has(ref.pageId)) return { status: "missing" };
     const group = variants.get(ref.pageId)?.group ?? null;
     if (group !== null && variant !== null) reads.key(readKey.group(group));
     const pageId = pageInVariant(ref.pageId, variant);
-    if (pageId !== null && pageId !== ref.pageId) reads.key(readKey.entry(pageId));
+    if (pageId !== null && pageId !== ref.pageId) reads.key(readKey.target(pageId));
     const page = pageId === null ? undefined : pages.get(pageId);
     if (pageId === null || !page) {
       const referenced = pages.get(ref.pageId);

@@ -7,11 +7,11 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { type ListRenderData, readKey } from "@caelo-cms/shared";
+import { type ListRenderData, readKey, sortsBefore } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { ContentStates } from "../content-states.js";
 import type { BuildLinkIndex } from "../link-index.js";
-import { faceDigest, type PageFace, setFaceOf, stableJson } from "./faces.js";
+import { faceDigest, linkDigestOf, type PageFace, setFaceOf, stableJson } from "./faces.js";
 import { type PlanBase, type PlanNow, planStage, type StagePlan } from "./plan.js";
 import { loadChanges, loadRecordBase, recordReader } from "./record-io.js";
 import type { SiteKey } from "./site-key.js";
@@ -97,7 +97,10 @@ export interface BuildPlan {
   /** The highest changed-key mark the plan read (the Stage clears up to it). */
   readonly throughSeq: string | null;
 
-  readonly faces: ReadonlyMap<string, { readonly digest: string; readonly face: PageFace }>;
+  readonly faces: ReadonlyMap<
+    string,
+    { readonly digest: string; readonly linkDigest: string; readonly face: PageFace }
+  >;
 }
 
 /** Plan a Stage of `targetId`. */
@@ -119,13 +122,20 @@ export async function planBuild(
   const loaded = await loadRecordBase(tx, args.targetId);
   const changes = await loadChanges(tx, args.targetId);
   const faces = new Map(
-    [...args.faces].map(([id, face]) => [id, { digest: faceDigest(face), face }] as const),
+    [...args.faces].map(
+      ([id, face]) =>
+        [id, { digest: faceDigest(face), linkDigest: linkDigestOf(face), face }] as const,
+    ),
   );
+  const collator = new Intl.Collator(args.listData.siteLanguage);
   const now: PlanNow = {
     siteKey: args.siteKey.key,
     siteKeyParts: args.siteKey.parts,
     faces: new Map(
-      [...faces].map(([id, f]) => [id, { digest: f.digest, setFace: setFaceOf(f.face) }]),
+      [...faces].map(([id, f]) => [
+        id,
+        { digest: f.digest, linkDigest: f.linkDigest, setFace: setFaceOf(f.face) },
+      ]),
     ),
     built: args.built,
     keyFacts: args.keyFacts,
@@ -135,6 +145,13 @@ export async function planBuild(
     listTypeSlugs: new Map([...args.listData.listTypes.values()].map((t) => [t.id, t.def.slug])),
     pageTypeSlugs: new Map([...args.listData.pageTypes.values()].map((t) => [t.id, t.def.slug])),
     mediaSlugs: args.mediaSlugs,
+    sortsBefore: (window, pageId) => {
+      const page = args.listData.pages.get(pageId);
+      return (
+        page !== undefined &&
+        sortsBefore(window.order as Parameters<typeof sortsBefore>[0], window.last, page, collator)
+      );
+    },
   };
   let force = args.force;
   if (force === null && loaded !== null && !(await args.canKeepFrom(loaded.base.runId))) {

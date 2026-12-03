@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS stage_page_records (
   page_id       uuid NOT NULL,
   run_id        uuid NOT NULL,
   face_digest   text NOT NULL CHECK (char_length(face_digest) BETWEEN 1 AND 100),
+  -- What a link renders of the page (address, status, language, group).
+  link_digest   text NOT NULL CHECK (char_length(link_digest) BETWEEN 1 AND 100),
   set_face      jsonb NOT NULL CHECK (jsonb_typeof(set_face) = 'object'),
   built         boolean NOT NULL,
   -- [{path, hash}] of the files the page ships (page 1 and follow-up pages).
@@ -88,6 +90,7 @@ CREATE TABLE IF NOT EXISTS stage_page_records_pending (
   -- True: the page leaves the record (deleted, or no longer live).
   removed       boolean NOT NULL DEFAULT false,
   face_digest   text NULL CHECK (face_digest IS NULL OR char_length(face_digest) BETWEEN 1 AND 100),
+  link_digest   text NULL CHECK (link_digest IS NULL OR char_length(link_digest) BETWEEN 1 AND 100),
   set_face      jsonb NULL,
   built         boolean NULL,
   files         jsonb NULL,
@@ -97,7 +100,8 @@ CREATE TABLE IF NOT EXISTS stage_page_records_pending (
   entries       jsonb NULL,
   PRIMARY KEY (run_id, page_id),
   CHECK (removed = (face_digest IS NULL)),
-  CHECK (removed OR (set_face IS NOT NULL AND built IS NOT NULL AND deps IS NOT NULL AND clock IS NOT NULL))
+  CHECK (removed OR (link_digest IS NOT NULL AND set_face IS NOT NULL AND built IS NOT NULL
+                     AND deps IS NOT NULL AND clock IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS stage_page_records_pending_target_idx
   ON stage_page_records_pending (target_id);

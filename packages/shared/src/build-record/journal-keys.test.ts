@@ -64,7 +64,9 @@ describe("the Stage's journal classification (#1878)", () => {
   it("builds everything on a change the record cannot follow, and names it", () => {
     const plugin = changeKeys(change("plugins"));
     expect("fullBuild" in plugin && plugin.fullBuild).toContain("plugin");
-    expect(changeKeys({ table: "x", kind: "not_a_kind", rowId: id, parentId: null, pluginId: null })).toEqual({
+    expect(
+      changeKeys({ table: "x", kind: "not_a_kind", rowId: id, parentId: null, pluginId: null }),
+    ).toEqual({
       fullBuild: "a change of an unknown kind (not_a_kind)",
     });
   });

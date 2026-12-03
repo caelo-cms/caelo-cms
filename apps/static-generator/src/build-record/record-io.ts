@@ -47,9 +47,9 @@ export async function loadRecordBase(
   const s = state[0];
   if (!s) return null;
   const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, face_digest, built
+    SELECT page_id::text AS page_id, face_digest, link_digest, built
     FROM stage_page_records WHERE target_id = ${targetId}::uuid
-  `)) as unknown as { page_id: string; face_digest: string; built: boolean }[];
+  `)) as unknown as { page_id: string; face_digest: string; link_digest: string; built: boolean }[];
   return {
     base: {
       runId: s.base_run_id,
@@ -58,7 +58,12 @@ export async function loadRecordBase(
       pluginReads: s.plugin_reads,
       keyFacts: s.build_facts.keyFacts ?? {},
     },
-    recorded: new Map(rows.map((r) => [r.page_id, { faceDigest: r.face_digest, built: r.built }])),
+    recorded: new Map(
+      rows.map((r) => [
+        r.page_id,
+        { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built },
+      ]),
+    ),
   };
 }
 
@@ -134,6 +139,7 @@ export interface PendingRecordRow {
   readonly pageId: string;
   readonly removed?: true;
   readonly faceDigest?: string;
+  readonly linkDigest?: string;
   readonly setFace?: StoredSetFace;
   readonly built?: boolean;
   readonly files?: readonly { readonly path: string; readonly hash: string }[];
@@ -158,6 +164,7 @@ export async function writePendingRecords(
       page_id: r.pageId,
       removed: r.removed === true,
       face_digest: r.faceDigest ?? null,
+      link_digest: r.linkDigest ?? null,
       set_face: r.setFace ?? null,
       built: r.built ?? null,
       files: r.files ?? null,
@@ -168,15 +175,16 @@ export async function writePendingRecords(
     }));
     await tx.execute(sql`
       INSERT INTO stage_page_records_pending
-        (run_id, target_id, page_id, removed, face_digest, set_face, built, files, deps,
-         page_sets, clock, entries)
-      SELECT ${runId}::uuid, ${targetId}::uuid, r.page_id, r.removed, r.face_digest, r.set_face,
-             r.built, r.files, r.deps, r.page_sets, r.clock, r.entries
+        (run_id, target_id, page_id, removed, face_digest, link_digest, set_face, built, files,
+         deps, page_sets, clock, entries)
+      SELECT ${runId}::uuid, ${targetId}::uuid, r.page_id, r.removed, r.face_digest,
+             r.link_digest, r.set_face, r.built, r.files, r.deps, r.page_sets, r.clock, r.entries
       FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb) AS r(
-        page_id uuid, removed boolean, face_digest text, set_face jsonb, built boolean,
-        files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb)
+        page_id uuid, removed boolean, face_digest text, link_digest text, set_face jsonb,
+        built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb)
       ON CONFLICT (run_id, page_id) DO UPDATE SET
         removed = EXCLUDED.removed, face_digest = EXCLUDED.face_digest,
+        link_digest = EXCLUDED.link_digest,
         set_face = EXCLUDED.set_face, built = EXCLUDED.built, files = EXCLUDED.files,
         deps = EXCLUDED.deps, page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock,
         entries = EXCLUDED.entries

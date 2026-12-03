@@ -42,8 +42,13 @@ const byKey =
 /** Folds every built page's entries into the build's site files and reports. */
 export class SiteFiles {
   readonly #sitemap: { path: string; xml: readonly string[]; images: boolean }[] = [];
-  readonly #llms: { path: string; url: string; title: string; metaDescription: string; pageId: string }[] =
-    [];
+  readonly #llms: {
+    path: string;
+    url: string;
+    title: string;
+    metaDescription: string;
+    pageId: string;
+  }[] = [];
   readonly #routing: RoutingPage[] = [];
   readonly #csp: { path: string; facts: CspPageFacts }[] = [];
   readonly #failures: { path: string; failure: RenderFailure }[] = [];
@@ -72,7 +77,10 @@ export class SiteFiles {
       this.#sitemap.push({ path: e.path, xml: e.sitemap, images: e.sitemapImages === true });
     }
     if (e.news || e.video) {
-      this.extra.add({ ...(e.news ? { news: e.news } : {}), ...(e.video ? { video: e.video } : {}) });
+      this.extra.add({
+        ...(e.news ? { news: e.news } : {}),
+        ...(e.video ? { video: e.video } : {}),
+      });
     }
     if (e.llms) this.#llms.push({ path: e.path, pageId, ...e.llms });
     this.#routing.push({
@@ -90,7 +98,8 @@ export class SiteFiles {
     for (const l of e.crossVariantLinks ?? []) this.#crossVariant.push({ path: e.path, link: l });
     for (const t of e.truncatedLists ?? []) this.#truncated.push({ path: e.path, list: t });
     if (kept) {
-      for (const m of e.media) this.keptMedia.set(`${m.isSlug ? "s" : "i"}:${m.ref}:${m.variant}`, m);
+      for (const m of e.media)
+        this.keptMedia.set(`${m.isSlug ? "s" : "i"}:${m.ref}:${m.variant}`, m);
       if (e.ogImage) this.keptOgImages.add(e.ogImage);
       for (const s of e.scripts) this.keptScripts.add(s);
     }

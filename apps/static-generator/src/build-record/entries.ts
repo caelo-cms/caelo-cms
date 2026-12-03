@@ -50,7 +50,11 @@ export interface PageEntries {
   readonly news?: NewsEntryFacts;
   readonly video?: VideoEntryFacts;
   /** llms.txt: an indexable page whose canonical is its own URL. */
-  readonly llms?: { readonly url: string; readonly title: string; readonly metaDescription: string };
+  readonly llms?: {
+    readonly url: string;
+    readonly title: string;
+    readonly metaDescription: string;
+  };
   /** The media its HTML references and its share image's asset. */
   readonly media: readonly PageMediaRef[];
   readonly ogImage?: string;

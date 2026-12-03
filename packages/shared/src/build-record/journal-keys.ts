@@ -144,7 +144,8 @@ export function changeKeys(change: StageJournalChange): StageChangeMeaning {
     case "fullBuild":
       return { fullBuild: cls.cause };
     case "plugin": {
-      if (change.pluginId === null) return { fullBuild: `plugin data without its plugin (${change.table})` };
+      if (change.pluginId === null)
+        return { fullBuild: `plugin data without its plugin (${change.table})` };
       // plugin_row is keyed on its row, its table is the parent.
       const table =
         change.kind === "plugin_row"

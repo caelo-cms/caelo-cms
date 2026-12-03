@@ -8,12 +8,19 @@ import {
   type StoredSetFace,
   viewOfStoredFace,
 } from "@caelo-cms/shared";
-import { type PlanBase, type PlanChanges, type PlanNow, planStage, type StagePlan } from "./plan.js";
+import {
+  type PlanBase,
+  type PlanChanges,
+  type PlanNow,
+  planStage,
+  type StagePlan,
+} from "./plan.js";
 
 /** One page of a test site: its face and, when built, its record. */
 interface TestPage {
   readonly face: StoredSetFace;
   readonly digest: string;
+  readonly linkDigest?: string;
   readonly built: boolean;
   readonly deps?: readonly ReadKey[];
   readonly sets?: readonly PageSetPredicate[];
@@ -43,7 +50,10 @@ const base: PlanBase = {
 /** Plan with the record `recorded` and the site as it is now (`now`, digests by page). */
 function plan(args: {
   readonly recorded: Record<string, TestPage>;
-  readonly now: Record<string, { digest: string; face: StoredSetFace; built: boolean }>;
+  readonly now: Record<
+    string,
+    { digest: string; linkDigest?: string; face: StoredSetFace; built: boolean }
+  >;
   readonly keys?: readonly ReadKey[];
   readonly base?: Partial<PlanBase> | null;
   readonly changes?: Partial<PlanChanges>;
@@ -51,13 +61,19 @@ function plan(args: {
   readonly force?: string | null;
 }): Promise<StagePlan> {
   const recorded = new Map(
-    Object.entries(args.recorded).map(([id, p]) => [id, { faceDigest: p.digest, built: p.built }]),
+    Object.entries(args.recorded).map(([id, p]) => [
+      id,
+      { faceDigest: p.digest, linkDigest: p.linkDigest ?? "link", built: p.built },
+    ]),
   );
   const now: PlanNow = {
     siteKey: "k",
     siteKeyParts: { epoch: "1", theme: "t" },
     faces: new Map(
-      Object.entries(args.now).map(([id, p]) => [id, { digest: p.digest, setFace: p.face }]),
+      Object.entries(args.now).map(([id, p]) => [
+        id,
+        { digest: p.digest, linkDigest: p.linkDigest ?? "link", setFace: p.face },
+      ]),
     ),
     built: Object.entries(args.now)
       .filter(([, p]) => p.built)
@@ -67,6 +83,7 @@ function plan(args: {
     listTypeSlugs: new Map([["lt1", "navigation"]]),
     pageTypeSlugs: new Map([["pt1", "news"]]),
     mediaSlugs: new Map([["m1", "hero.jpg"]]),
+    sortsBefore: () => false,
     ...args.nowOver,
   };
   return planStage({
@@ -77,7 +94,9 @@ function plan(args: {
     changes: { rebuildPending: false, keys: args.keys ?? [], fullBuild: [], ...args.changes },
     reader: {
       async setFaces(ids) {
-        return new Map(ids.flatMap((id) => (args.recorded[id] ? [[id, args.recorded[id].face]] : [])));
+        return new Map(
+          ids.flatMap((id) => (args.recorded[id] ? [[id, args.recorded[id].face]] : [])),
+        );
       },
       async readersOf(keys) {
         return new Set(
@@ -130,7 +149,10 @@ describe("the Stage planner (#1878, #1881)", () => {
       kind: "full",
       cause: "there is no record of an earlier build to keep pages from",
     });
-    const theme = await plan({ ...s, nowOver: { siteKey: "k2", siteKeyParts: { epoch: "1", theme: "t2" } } });
+    const theme = await plan({
+      ...s,
+      nowOver: { siteKey: "k2", siteKeyParts: { epoch: "1", theme: "t2" } },
+    });
     expect(theme.kind === "full" && theme.cause).toContain("theme");
     const lost = await plan({ ...s, changes: { rebuildPending: true } });
     expect(lost.kind === "full" && lost.cause).toContain("lost");
@@ -189,8 +211,49 @@ describe("the Stage planner (#1878, #1881)", () => {
     const t = site(4);
     (t.recorded.p0 as { sets: PageSetPredicate[] }).sets = [events];
     t.recorded.p3 = { ...(t.recorded.p3 as TestPage), face: face({ path: "/p3", t: "doc" }) };
-    t.now.p3 = { face: face({ path: "/p3", t: "doc", terms: ["x"] }), digest: "retitled", built: true };
+    t.now.p3 = {
+      face: face({ path: "/p3", t: "doc", terms: ["x"] }),
+      digest: "retitled",
+      built: true,
+    };
     expect(rendered(await plan(t))).toEqual(["p3"]);
+  });
+
+  it("builds a page that links to a changed page only when what the link renders changed", async () => {
+    const s = site(3);
+    (s.recorded.p0 as { deps: string[] }).deps = ["page:p0", "target:p2"];
+    // A content edit moves the face (its date), not the address.
+    s.now.p2 = { ...s.now.p2, digest: "edited" } as never;
+    expect(rendered(await plan(s))).toEqual(["p2"]);
+    // A new address reaches the page that links to it.
+    s.now.p2 = { ...s.now.p2, digest: "moved", linkDigest: "new-path" } as never;
+    expect(rendered(await plan(s))).toEqual(["p0", "p2"]);
+  });
+
+  it("builds a cut list's reader when a page it did not show may now sort into it", async () => {
+    const s = site(4);
+    const latest: PageSetPredicate = {
+      variant: null,
+      pageType: "news",
+      window: { order: "published_desc", last: { id: "p1", f: "2026-01-01", u: "x", t: "p1" } },
+    };
+    (s.recorded.p0 as { sets: PageSetPredicate[] }).sets = [latest];
+    s.now.p3 = { ...s.now.p3, digest: "edited" } as never;
+    // p3 stays in the set; it does not sort before the last page shown.
+    expect(rendered(await plan(s))).toEqual(["p3"]);
+    // It does now: it may enter what p0 shows.
+    expect(
+      rendered(await plan({ ...s, nowOver: { sortsBefore: (_w, id) => id === "p3" } })),
+    ).toEqual(["p0", "p3"]);
+  });
+
+  it("builds a paginated list's reader whenever a page of its set changed", async () => {
+    const s = site(3);
+    (s.recorded.p0 as { sets: PageSetPredicate[] }).sets = [
+      { variant: null, pageType: "news", window: "paged" },
+    ];
+    s.now.p2 = { ...s.now.p2, digest: "edited" } as never;
+    expect(rendered(await plan(s))).toEqual(["p0", "p2"]);
   });
 
   it("builds the pages that show the run's start time at every Stage", async () => {
@@ -220,12 +283,24 @@ describe("the Stage planner (#1878, #1881)", () => {
   it("builds everything when a plugin changed data its page output read, and nothing for data it did not read", async () => {
     const s = site(3);
     const reads = { plug: { slug: "seo", tables: ["authors"], coreOps: [] } };
-    const read = await plan({ ...s, base: { pluginReads: reads }, keys: ["pluginTable:plug/authors"] });
+    const read = await plan({
+      ...s,
+      base: { pluginReads: reads },
+      keys: ["pluginTable:plug/authors"],
+    });
     expect(read.kind === "full" && read.cause).toContain("seo plugin changed data");
-    const unread = await plan({ ...s, base: { pluginReads: reads }, keys: ["pluginTable:plug/facts"] });
+    const unread = await plan({
+      ...s,
+      base: { pluginReads: reads },
+      keys: ["pluginTable:plug/facts"],
+    });
     expect(rendered(unread)).toEqual([]);
     // Its settings are read by every render point.
-    const settings = await plan({ ...s, base: { pluginReads: reads }, keys: ["pluginTable:plug/caelo_config"] });
+    const settings = await plan({
+      ...s,
+      base: { pluginReads: reads },
+      keys: ["pluginTable:plug/caelo_config"],
+    });
     expect(settings.kind).toBe("full");
   });
 
@@ -238,16 +313,35 @@ describe("the Stage planner (#1878, #1881)", () => {
   });
 
   it("evaluates a stored face exactly like the resolver's filter", () => {
-    const f = face({ b: true, v: "de", t: "news", p: "parent", terms: ["t1", "t2"], refs: { authors: ["a1"] } });
+    const f = face({
+      b: true,
+      v: "de",
+      t: "news",
+      p: "parent",
+      terms: ["t1", "t2"],
+      refs: { authors: ["a1"] },
+    });
     const view = viewOfStoredFace(f);
-    expect(pageSetMatches({ variant: "de", pageType: "news", parent: "parent" }, "x", view)).toBe(true);
+    expect(pageSetMatches({ variant: "de", pageType: "news", parent: "parent" }, "x", view)).toBe(
+      true,
+    );
     expect(pageSetMatches({ variant: "en" }, "x", view)).toBe(false);
     expect(pageSetMatches({ variant: null, exclude: "x" }, "x", view)).toBe(false);
-    expect(pageSetMatches({ variant: null, terms: { ids: ["t1", "t3"], mode: "any" } }, "x", view)).toBe(true);
-    expect(pageSetMatches({ variant: null, terms: { ids: ["t1", "t3"], mode: "all" } }, "x", view)).toBe(false);
     expect(
-      pageSetMatches({ variant: null, refersTo: { property: "authors", targets: ["a1"] } }, "x", view),
+      pageSetMatches({ variant: null, terms: { ids: ["t1", "t3"], mode: "any" } }, "x", view),
     ).toBe(true);
-    expect(pageSetMatches({ variant: null }, "x", viewOfStoredFace(face({ b: false })))).toBe(false);
+    expect(
+      pageSetMatches({ variant: null, terms: { ids: ["t1", "t3"], mode: "all" } }, "x", view),
+    ).toBe(false);
+    expect(
+      pageSetMatches(
+        { variant: null, refersTo: { property: "authors", targets: ["a1"] } },
+        "x",
+        view,
+      ),
+    ).toBe(true);
+    expect(pageSetMatches({ variant: null }, "x", viewOfStoredFace(face({ b: false })))).toBe(
+      false,
+    );
   });
 });

@@ -258,12 +258,15 @@ export async function applyBuildRecord(
   if (full) await tx.execute(sql`DELETE FROM stage_page_records WHERE target_id = ${target}::uuid`);
   await tx.execute(sql`
     INSERT INTO stage_page_records
-      (target_id, page_id, run_id, face_digest, set_face, built, files, deps, page_sets, clock, entries)
-    SELECT target_id, page_id, run_id, face_digest, set_face, built, files, deps, page_sets, clock, entries
+      (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files, deps,
+       page_sets, clock, entries)
+    SELECT target_id, page_id, run_id, face_digest, link_digest, set_face, built, files, deps,
+           page_sets, clock, entries
     FROM stage_page_records_pending
     WHERE run_id = ${runId}::uuid AND NOT removed
     ON CONFLICT (target_id, page_id) DO UPDATE SET
-      run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest, set_face = EXCLUDED.set_face,
+      run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest,
+      link_digest = EXCLUDED.link_digest, set_face = EXCLUDED.set_face,
       built = EXCLUDED.built, files = EXCLUDED.files, deps = EXCLUDED.deps,
       page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries
   `);

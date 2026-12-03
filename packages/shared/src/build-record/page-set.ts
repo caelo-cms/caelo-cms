@@ -32,6 +32,27 @@ export interface PageSetView {
   refs(): ReadonlyMap<string, readonly string[]>;
 }
 
+/**
+ * What of a page a query's order reads: enough to tell whether a page sorts
+ * before the last one a cut list showed.
+ */
+export interface PageSortKey {
+  readonly id: string;
+  readonly f: string | null;
+  readonly u: string;
+  readonly t: string;
+  /** The property a `prop_*` order sorts by. */
+  readonly p?: unknown;
+}
+
+/**
+ * How much of the set the reader showed: `paged` — one page of a paginated
+ * list (every matching page can move the window); a cut — the first pages
+ * in `order`, up to the page with sort key `last`. Absent: every page of
+ * the set (the reader recorded each as an `entry:`).
+ */
+export type PageSetWindow = "paged" | { readonly order: string; readonly last: PageSortKey };
+
 /** The filter of one scan over the pages (see the file header). */
 export interface PageSetPredicate {
   /** The rendering page's variant: only pages of it qualify. Null: any page. */
@@ -44,6 +65,8 @@ export interface PageSetPredicate {
   readonly refersTo?: { readonly property: string; readonly targets: readonly string[] };
   /** A page left out (the rendering page itself). */
   readonly exclude?: string;
+  /** How much of the set the reader showed (not part of the filter). */
+  readonly window?: PageSetWindow;
 }
 
 /** Whether `page` (with id `pageId`) is in the set `p`: the resolver's filter. */
@@ -73,6 +96,7 @@ export function pageSetKey(p: PageSetPredicate): string {
     p.terms ? [p.terms.mode, [...p.terms.ids].sort()] : null,
     p.refersTo ? [p.refersTo.property, [...p.refersTo.targets].sort()] : null,
     p.exclude ?? null,
+    p.window ?? null,
   ]);
 }
 

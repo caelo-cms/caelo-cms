@@ -67,6 +67,14 @@ export function faceDigest(face: PageFace): string {
   return createHash("sha256").update(stableJson(face)).digest("base64url").slice(0, 32);
 }
 
+/** What a link renders of a page: the part of its face `target:` keys read. */
+export function linkDigestOf(face: PageFace): string {
+  return createHash("sha256")
+    .update(stableJson([face.inBuild, face.status, face.path, face.variant, face.group]))
+    .digest("base64url")
+    .slice(0, 32);
+}
+
 /** The part of a face page sets read (stored for the planner's "did it leave the set?"). */
 export function setFaceOf(face: PageFace): StoredSetFace {
   return storedSetFace({

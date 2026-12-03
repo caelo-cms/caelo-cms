@@ -1665,6 +1665,7 @@ async function buildSite(
           await recordRow({
             pageId,
             faceDigest: face.digest,
+            linkDigest: face.linkDigest,
             setFace: setFaceOf(face.face),
             built: true,
             files: files.map((f) => ({ path: f.relPath, hash: hashOf.get(f) ?? "" })),
@@ -1834,6 +1835,7 @@ async function buildSite(
       await recordRow({
         pageId,
         faceDigest: face.digest,
+        linkDigest: face.linkDigest,
         setFace: setFaceOf(face.face),
         built: false,
         deps: [],

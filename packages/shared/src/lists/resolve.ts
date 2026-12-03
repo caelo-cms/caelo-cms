@@ -18,7 +18,12 @@
  * raw.
  */
 
-import { type PageSetPredicate, pageSetMatches } from "../build-record/page-set.js";
+import {
+  type PageSetPredicate,
+  type PageSetWindow,
+  type PageSortKey,
+  pageSetMatches,
+} from "../build-record/page-set.js";
 import { NO_READS, type RenderReadSink, readKey } from "../build-record/reads.js";
 import { recordingListData } from "../build-record/recording-data.js";
 import type { LinkResolver } from "../link-refs.js";
@@ -701,13 +706,14 @@ function createPageContext(
     reads.key(group === null ? readKey.entry(id) : readKey.group(group));
     return s.versionsOf(id);
   };
-  /** The pages of `candidates` in the set `predicate`, recorded as a page-set read. */
+  /** The filter each scan's hits came from, recorded once the reader knows what it shows. */
+  const scanned = new WeakMap<readonly ListPageRecord[], PageSetPredicate>();
+  /** The pages of `candidates` in the set `predicate` (see {@link recordScan}). */
   const scan = (
     candidates: readonly ListPageRecord[],
     predicate: PageSetPredicate,
   ): ListPageRecord[] => {
-    reads.pageSet(predicate);
-    return candidates.filter((p) =>
+    const hits = candidates.filter((p) =>
       pageSetMatches(predicate, p.id, {
         inBuild: p.inBuild,
         variant: variantOfPage(p.id),
@@ -717,6 +723,21 @@ function createPageContext(
         refs: () => pageRefsOfProperties(p.properties),
       }),
     );
+    scanned.set(hits, predicate);
+    return hits;
+  };
+  /**
+   * #1878 — record a scan as a page-set read, with how much of it the reader
+   * shows (`window`); the pages it shows are recorded as entries.
+   */
+  const recordScan = (hits: readonly ListPageRecord[], window: PageSetWindow | null): void => {
+    const predicate = scanned.get(hits);
+    if (predicate) reads.pageSet(window === null ? predicate : { ...predicate, window });
+  };
+  /** A scan the reader shows whole (children, siblings), recorded. */
+  const shownWhole = (hits: ListPageRecord[]): ListPageRecord[] => {
+    recordScan(hits, null);
+    return hits;
   };
   const overlay = variant === null ? undefined : s.overlays.get(variant);
   const resolver = opts.linkResolver;
@@ -1094,6 +1115,8 @@ function createPageContext(
     ancestor?: (p: ListPageRecord, index: number) => boolean,
   ): ScopeEntry[] =>
     pages.map((p, index) => {
+      // #1878 — a page shown is a page read: its face is in the record.
+      reads.key(readKey.entry(p.id));
       const get = pageValue(p);
       const pos = { index, count: pages.length, depth: 1 };
       const isAncestor = ancestor ? bool(ancestor(p, index)) : undefined;
@@ -1232,11 +1255,22 @@ function createPageContext(
         : {}),
     });
     hits.sort(pageOrder(q.order, s.collator));
+    orderOf.set(hits, q.order);
     return hits;
   };
 
+  /** The order each sorted scan's hits are in. */
+  const orderOf = new WeakMap<readonly ListPageRecord[], PageQuery["order"]>();
   /** The first `limit` hits; a cut is recorded, never silent (#1257). */
   const cutAt = (hits: readonly ListPageRecord[], limit: number, field: string): ScopeValue => {
+    const last = hits[limit - 1];
+    const order = orderOf.get(hits);
+    recordScan(
+      hits,
+      hits.length > limit && last !== undefined && order !== undefined
+        ? { order, last: pageSortKeyOf(order, last) }
+        : null,
+    );
     if (hits.length > limit) {
       const key = `${field}:${limit}:${hits.length}`;
       if (!truncated.has(key))
@@ -1271,6 +1305,7 @@ function createPageContext(
       pageCount: pageCountOf(hits.length, eff.perPage),
       followUps: eff.followUps,
     };
+    recordScan(hits, "paged");
     const from = (requestedPage - 1) * eff.perPage;
     pagedListed = hits.slice(from, from + eff.perPage).map((h) => h.id);
     return listValue(pageEntries(hits.slice(from, from + eff.perPage)));
@@ -1279,11 +1314,13 @@ function createPageContext(
   /** Hits of the term_pages source for `terms`. */
   const termPageHits = (terms: readonly string[]): ListPageRecord[] => {
     if (terms.length === 0) return [];
-    return scan(s.pageList, {
+    const hits = scan(s.pageList, {
       variant,
       terms: { ids: terms, mode: "any" },
       ...(pageId !== null ? { exclude: pageId } : {}),
     }).sort(byTitle);
+    orderOf.set(hits, "title_asc");
+    return hits;
   };
 
   /**
@@ -1434,13 +1471,17 @@ function createPageContext(
       case "children": {
         if (!current) return EMPTY_LIST;
         return listValue(
-          pageEntries(scan(s.pageList, { variant: null, parent: current.id }).sort(byTitle)),
+          pageEntries(
+            shownWhole(scan(s.pageList, { variant: null, parent: current.id }).sort(byTitle)),
+          ),
         );
       }
       case "siblings": {
         if (!current) return EMPTY_LIST;
         return listValue(
-          pageEntries(scan(s.pageList, { variant: null, parent: current.parentId }).sort(byTitle)),
+          pageEntries(
+            shownWhole(scan(s.pageList, { variant: null, parent: current.parentId }).sort(byTitle)),
+          ),
         );
       }
       case "page_terms": {
@@ -1805,6 +1846,42 @@ function normaliseUrl(url: string): string {
 
 function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * #1878 — what of `p` the order `order` sorts by (the build record keeps the
+ * last page a cut list showed, to tell whether a changed page moves in).
+ */
+export function pageSortKeyOf(order: PageQuery["order"], p: ListPageRecord): PageSortKey {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  return {
+    id: p.id,
+    f: p.firstPublishedAt,
+    u: p.updatedAt,
+    t: p.title,
+    ...(prop !== null ? { p: p.properties[prop] ?? null } : {}),
+  };
+}
+
+/**
+ * #1878 — whether `p` sorts before the page with sort key `last` under
+ * `order` (the resolver's own order, so the planner and the render agree).
+ */
+export function sortsBefore(
+  order: PageQuery["order"],
+  last: PageSortKey,
+  p: ListPageRecord,
+  collator: Intl.Collator,
+): boolean {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  const lastRecord = {
+    id: last.id,
+    firstPublishedAt: last.f,
+    updatedAt: last.u,
+    title: last.t,
+    properties: prop !== null ? { [prop]: last.p } : {},
+  } as unknown as ListPageRecord;
+  return pageOrder(order, collator)(p, lastRecord) < 0;
 }
 
 /** Sort order of a query. Pages without the sort key sort last; ties break by id (deterministic). */

@@ -16,6 +16,7 @@
  * unrecorded data instead.
  */
 
+import type { LinkPageVariant } from "../link-refs.js";
 import type {
   ListMediaRecord,
   ListPageRecord,
@@ -24,7 +25,6 @@ import type {
   LoadedListType,
   LoadedPageType,
 } from "../lists/render-data.js";
-import type { LinkPageVariant } from "../link-refs.js";
 import { type RenderReadSink, readKey } from "./reads.js";
 
 /** Catch-all keys of an iterated map: any change of the kind reaches the reader. */

@@ -63,6 +63,13 @@ export const readKey = {
   mediaSlug: (slug: string): ReadKey => `mediaSlug:${slug}`,
   /** Another page's face (faces.ts): its title, path, dates, terms, language, … */
   entry: (pageId: string): ReadKey => `entry:${pageId}`,
+  /**
+   * A link to another page: only what a link renders of it (its address,
+   * whether it is published, its language and group), so a page edit that
+   * leaves those alone reaches the pages that show it, not every page that
+   * links to it.
+   */
+  target: (pageId: string): ReadKey => `target:${pageId}`,
   /** The members of a language group (`link-resolve`): a page joining or leaving it reaches the reader. */
   group: (groupId: string): ReadKey => `group:${groupId}`,
   /** A literal site path the page links to: the page served there now. */

@@ -66,6 +66,7 @@ export interface PlanBase {
 /** One page of the record, as the planner needs it for every page. */
 export interface RecordedPage {
   readonly faceDigest: string;
+  readonly linkDigest: string;
   readonly built: boolean;
 }
 
@@ -85,8 +86,11 @@ export interface RecordReader {
 export interface PlanNow {
   readonly siteKey: string;
   readonly siteKeyParts: Readonly<Record<string, string>>;
-  /** Every live main-line page: its face digest and the part page sets read. */
-  readonly faces: ReadonlyMap<string, { readonly digest: string; readonly setFace: StoredSetFace }>;
+  /** Every live main-line page: its face and link digests and the part page sets read. */
+  readonly faces: ReadonlyMap<
+    string,
+    { readonly digest: string; readonly linkDigest: string; readonly setFace: StoredSetFace }
+  >;
   /** The pages this build ships (published). */
   readonly built: readonly string[];
   /** As {@link PlanBase.keyFacts}, now. */
@@ -97,6 +101,14 @@ export interface PlanNow {
   readonly pageTypeSlugs: ReadonlyMap<string, string>;
   /** Media assets by id, with their slugs as they are now. */
   readonly mediaSlugs: ReadonlyMap<string, string>;
+  /**
+   * Whether page `pageId`, as it is now, sorts before the last page a cut
+   * list showed (`window`): a page that does may move into it.
+   */
+  readonly sortsBefore: (
+    window: Exclude<NonNullable<PageSetPredicate["window"]>, "paged">,
+    pageId: string,
+  ) => boolean;
 }
 
 /** What the change consumer collected since the record. */
@@ -133,7 +145,8 @@ export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock";
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
   epoch: "Caelo changed how pages are rendered (a new render epoch)",
   target: "the staging target's address or URL style changed",
-  settings: "a site setting every page shows changed (base URL, language, name, title template, Organization, feed)",
+  settings:
+    "a site setting every page shows changed (base URL, language, name, title template, Organization, feed)",
   theme: "the theme or its fonts changed",
   plugins: "a plugin's files, data lists or build data changed",
   media: "the media settings changed",
@@ -167,10 +180,12 @@ export async function planStage(args: {
   if (changes.rebuildPending) {
     return {
       kind: "full",
-      cause: "the record of what changed since the last Stage was lost (it was not read before the change journal was trimmed)",
+      cause:
+        "the record of what changed since the last Stage was lost (it was not read before the change journal was trimmed)",
     };
   }
-  if (changes.fullBuild.length > 0) return { kind: "full", cause: [...new Set(changes.fullBuild)].sort().join("; ") };
+  if (changes.fullBuild.length > 0)
+    return { kind: "full", cause: [...new Set(changes.fullBuild)].sort().join("; ") };
 
   const keys = new Set<ReadKey>();
   for (const key of changes.keys) {
@@ -195,6 +210,10 @@ export async function planStage(args: {
   const oldFaces = await reader.setFaces([...changedFaces].filter((id) => recorded.has(id)));
   for (const pageId of changedFaces) {
     keys.add(readKey.entry(pageId));
+    // A link reads only the address, status, language and group.
+    if (recorded.get(pageId)?.linkDigest !== now.faces.get(pageId)?.linkDigest) {
+      keys.add(readKey.target(pageId));
+    }
     for (const face of [oldFaces.get(pageId), now.faces.get(pageId)?.setFace]) {
       if (face === undefined) continue;
       if (face.g !== null) keys.add(readKey.group(face.g));
@@ -233,16 +252,31 @@ export async function planStage(args: {
   for (const pageId of changedFaces) add(pageId, "face");
   if (keys.size > 0) for (const pageId of await reader.readersOf([...keys])) add(pageId, "keys");
   if (changedFaces.size > 0) {
-    const faces = [...changedFaces].flatMap((id) =>
-      [oldFaces.get(id), now.faces.get(id)?.setFace].flatMap((f) =>
-        f === undefined ? [] : [{ id, view: viewOfStoredFace(f) }],
-      ),
-    );
+    const faces = [...changedFaces].map((id) => {
+      const before = oldFaces.get(id);
+      const after = now.faces.get(id)?.setFace;
+      return {
+        id,
+        before: before ? viewOfStoredFace(before) : null,
+        after: after ? viewOfStoredFace(after) : null,
+      };
+    });
+    /**
+     * Whether a changed page reaches a reader through one of its page sets:
+     * it entered or left the set, or it stayed in a set the reader shows
+     * only part of and may have moved into what it shows. A page that stayed
+     * in a set the reader shows whole is one of its entries (`entry:` keys).
+     */
+    const reaches = (set: PageSetPredicate, f: (typeof faces)[number]): boolean => {
+      const before = f.before !== null && pageSetMatches(set, f.id, f.before);
+      const after = f.after !== null && pageSetMatches(set, f.id, f.after);
+      if (before !== after) return true;
+      if (!after || set.window === undefined) return false;
+      return set.window === "paged" || now.sortsBefore(set.window, f.id);
+    };
     for (const [reader_, sets] of await reader.pageSetReaders()) {
       if (render.has(reader_)) continue;
-      if (sets.some((set) => faces.some((f) => pageSetMatches(set, f.id, f.view)))) {
-        add(reader_, "pageSets");
-      }
+      if (sets.some((set) => faces.some((f) => reaches(set, f)))) add(reader_, "pageSets");
     }
   }
   for (const pageId of await reader.clockPages()) add(pageId, "clock");
@@ -299,7 +333,11 @@ function pluginTableHit(key: ReadKey, base: PlanBase): string | null {
   const table = rest.slice(slash + 1);
   const reads = base.pluginReads[pluginId];
   if (reads === undefined) return null;
-  if (!reads.tables.includes("*") && !reads.tables.includes(table) && !PLUGIN_CONFIG_TABLES.has(table)) {
+  if (
+    !reads.tables.includes("*") &&
+    !reads.tables.includes(table) &&
+    !PLUGIN_CONFIG_TABLES.has(table)
+  ) {
     return null;
   }
   return `the ${reads.slug} plugin changed data its page output reads (${table}), and it does not yet say which pages that data reaches (#1880)`;
