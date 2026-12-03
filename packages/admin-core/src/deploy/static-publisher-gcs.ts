@@ -654,10 +654,10 @@ class GcsBuildUpload implements BuildUpload {
           try {
             await pipeline(
               createReadStream(absolutePath),
+              // Streamed from the store: the library checks its CRC32C.
               destination.createWriteStream({
                 contentType: type,
                 resumable: false,
-                validation: false,
                 metadata: { cacheControl: "no-store" },
               }),
             );

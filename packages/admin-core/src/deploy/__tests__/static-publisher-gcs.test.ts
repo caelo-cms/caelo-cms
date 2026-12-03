@@ -920,7 +920,9 @@ describe("gcsStaticPublisher — referenced media (#1271)", () => {
     const streamed = stagingBucket.uploadOptions.find(
       (o) => o.contentType === "image/png" && !o.metadata?.crc32c,
     );
-    expect(streamed).toMatchObject({ resumable: false, validation: false });
+    // One request; streamed from the store, so the library checks its CRC32C.
+    expect(streamed?.resumable).toBe(false);
+    expect(streamed?.validation).toBeUndefined();
     // The slot's manifest (what Publish live keeps live) carries it, named
     // by its path; the build's description does not reach the slot.
     expect(slotManifest().files[PATH]?.hash).toBe(`name:${PATH}`);

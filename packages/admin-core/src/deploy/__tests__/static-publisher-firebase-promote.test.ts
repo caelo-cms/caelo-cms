@@ -1080,6 +1080,13 @@ describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 revie
     for (let i = 0; i < 10; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
     }
+    // Each slot save is one request with the body's CRC32C for the server to check.
+    for (const o of slow.writeOptions) {
+      expect(o).toMatchObject({ resumable: false, validation: false });
+      expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
+        /^[A-Za-z0-9+/]{6}==$/,
+      );
+    }
     await upload.abort();
     expect(slow.writes.filter((w) => w.startsWith("_slots/a/p"))).toHaveLength(10);
     expect(fake.versions.size).toBe(0);

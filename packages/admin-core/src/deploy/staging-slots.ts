@@ -37,6 +37,7 @@ import {
   stagingSlotLocation,
 } from "@caelo-cms/shared";
 import type { Bucket, File } from "@google-cloud/storage";
+import { StagedRunError } from "./staged-build-files.js";
 
 const PARALLEL_DELETES = 100;
 /**
@@ -269,9 +270,22 @@ export async function readStagedSlotManifest(
       `the staging slot ${location} has no manifest (a Stage is resyncing it), so the files of build ${runId} cannot be read. Stage again.`,
     );
   }
-  const manifest = stagedManifestSchema.parse(
-    JSON.parse((await file.download())[0].toString("utf8")),
-  );
+  let parsed: ReturnType<typeof stagedManifestSchema.safeParse>;
+  try {
+    parsed = stagedManifestSchema.safeParse(
+      JSON.parse((await file.download())[0].toString("utf8")),
+    );
+  } catch (e) {
+    throw new StagedRunError(
+      `the manifest of staging slot ${location} is not JSON (${e instanceof Error ? e.message : String(e)}), so build ${runId} cannot be read. Stage again.`,
+    );
+  }
+  if (!parsed.success) {
+    throw new StagedRunError(
+      `the manifest of staging slot ${location} is not a staged-build manifest (${parsed.error.issues[0]?.message ?? "invalid"}), so build ${runId} cannot be read. Stage again.`,
+    );
+  }
+  const manifest = parsed.data;
   if (manifest.runId !== runId) {
     throw new Error(
       `the staging slot ${location} holds build ${manifest.runId}, not ${runId}: a later Stage replaced it. Stage again.`,

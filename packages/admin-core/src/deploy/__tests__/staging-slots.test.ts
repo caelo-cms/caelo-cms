@@ -126,3 +126,26 @@ describe("#1330 GcsSlotSync", () => {
     expect(b.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
   });
 });
+
+describe("readStagedSlotManifest", () => {
+  it("turns a manifest that is not JSON, or not a manifest, into a Stage-again refusal", async () => {
+    const { readStagedSlotManifest } = await import("../staging-slots.js");
+    const { StagedRunError } = await import("../staged-build-files.js");
+    const location = stagingSlotLocation("a");
+    for (const body of ["{not json", JSON.stringify({ version: 1, files: {} })]) {
+      const bucket = {
+        file: () => ({
+          async exists() {
+            return [true];
+          },
+          async download() {
+            return [Buffer.from(body)];
+          },
+        }),
+      } as unknown as Bucket;
+      const read = readStagedSlotManifest(bucket, location, RUN_A);
+      await expect(read).rejects.toBeInstanceOf(StagedRunError);
+      await expect(readStagedSlotManifest(bucket, location, RUN_A)).rejects.toThrow(/Stage again/);
+    }
+  });
+});
