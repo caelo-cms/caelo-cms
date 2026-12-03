@@ -202,8 +202,8 @@ beforeAll(async () => {
   });
 
   const report = await bootstrap({
-    // A Stage clears the plugins' staging inbox, so the host needs the
-    // staging database like the admin's (#1329).
+    // Every load provisions the plugins' tables in the staging database
+    // too, so the host needs it like the admin's (#1329).
     infra: { adapter, registry, stagingAdapter, lockPluginRow },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
