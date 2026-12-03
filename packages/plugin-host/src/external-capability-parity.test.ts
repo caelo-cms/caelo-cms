@@ -126,15 +126,6 @@ async function fixtureManifest(): Promise<PluginManifest> {
   return {
     ...search,
     ...assistant,
-    // Format 1's mail templates: no shipped plugin declares them any more
-    // (epic #1893), and the brokering stays until the format-1 paths go.
-    mailTemplates: {
-      confirm_subscription: {
-        subject: "Confirm your newsletter subscription",
-        body: ["Please confirm that you want to receive this site's newsletter."],
-        link: { operation: "confirm", label: "Confirm subscription", done: "Confirmed." },
-      },
-    },
     mailUnsubscribe: newsletter.mailUnsubscribe,
     // Epic #1893 part C — the newsletter's declared mails (format 2).
     mails: (
@@ -343,7 +334,7 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(externalDeclarations({ ...probe, listTypes }).listTypes).toEqual(listTypes);
   },
   // #1729 — the install's AI through the host handle (which reserves under
-  // the plugin's caps), and its mail templates (queue and link, no send).
+  // the plugin's caps), and (#1735) its declared mails, nothing else.
   ai_provider: async () => {
     const fake = fakeHandle(["complete", "generateObject"], { text: "hi" });
     expect(
@@ -355,16 +346,15 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(fake.calls).toEqual(["complete"]);
   },
   email: async () => {
-    const fake = fakeHandle(["queue", "unsubscribeLink", "send"], { sent: 1, skipped: {} });
+    const fake = fakeHandle(["send"], { sent: 1, skipped: {} });
     expect(
       await sandboxed(
-        `await ctx.email.queue({ template: "confirm_subscription", to: "a@example.com" });
-         return ctx.email.send({ mail: "campaign", to: "a@example.com", values: { subject: "Hi", body: "<p>Hi</p>" }, unsubscribeRecipientId: "${ID}" });`,
+        `return ctx.email.send({ mail: "campaign", to: "a@example.com", values: { subject: "Hi", body: "<p>Hi</p>" }, unsubscribeRecipientId: "${ID}" });`,
         { email: fake.handle },
         { origin: "worker", actorId: ID },
       ),
     ).toEqual({ sent: 1, skipped: {} });
-    expect(fake.calls).toEqual(["queue", "send"]);
+    expect(fake.calls).toEqual(["send"]);
     // #1735 — a free-form mail never crosses the wire: `send` takes a declared mail only.
     await expect(
       sandboxed(
@@ -373,11 +363,12 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
         { origin: "worker", actorId: ID },
       ),
     ).rejects.toThrow();
-    expect(fake.calls).toEqual(["queue", "send"]);
-    const { mailTemplates, mailUnsubscribe, mails } = await fixtureManifest();
-    expect(externalDeclarations({ ...probe, mailTemplates, mailUnsubscribe, mails })).toMatchObject(
-      { mailTemplates, mailUnsubscribe, mails },
-    );
+    expect(fake.calls).toEqual(["send"]);
+    const { mailUnsubscribe, mails } = await fixtureManifest();
+    expect(externalDeclarations({ ...probe, mailUnsubscribe, mails })).toMatchObject({
+      mailUnsubscribe,
+      mails,
+    });
   },
   list_sources: async () => {
     const listSources = (await fixtureManifest()).listSources;

@@ -91,12 +91,9 @@ export const sandboxMethod = z.enum([
   "collections.setProfile",
   // #1655 — the declared tools of the plugin's own conversations.
   "chatTools.run",
-  // #1729 — the install's AI under the plugin's caps (`ai_provider`), and
-  // its reviewed mail templates (`email`).
+  // #1729 — the install's AI under the plugin's caps (`ai_provider`).
   "ai.complete",
   "ai.generateObject",
-  "email.queue",
-  "email.unsubscribeLink",
   // Epic #1893 part C (#1735) — one of the plugin's declared `mails`, sent
   // by the host within the ledger's caps; never a free-form mail.
   "email.send",

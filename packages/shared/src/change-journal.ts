@@ -275,12 +275,11 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   ai_budgets: "Owner AI budgets; read per call, nothing is derived from it",
   ai_pricing: "Owner AI pricing; read per call, nothing is derived from it",
   email_config: "Owner email configuration; read per send",
-  mail_delivery_caps:
-    "#1337: the Owner's delivery caps of the public mail outboxes; read per drain",
+  mail_delivery_caps: "#1337: the Owner's caps on the mails the admin sends; read per send",
   visitor_ai_settings:
     "#1654: the Owner's visitor-AI settings; read per call, and published to the gateways by its projection trigger",
   public_mail_deliveries:
-    "#1337: the ledger of mails the admin sent from the public mail outboxes; only counted for the delivery caps",
+    "#1337, #1896: the ledger of the mails the admin sent; only counted for the delivery caps",
   gateway_mail_config:
     "#1896: the Owner's gateway mail settings; read per send by the gateways through the settings section, nothing is derived from it",
   telemetry_settings: "the install's telemetry consent",

@@ -38,7 +38,7 @@
 
 import { EMBEDDING_MODEL_IDS } from "@caelo-cms/shared/embedding-models";
 import { z } from "zod";
-import { MAIL_RECIPIENT_MAX, MAIL_RECIPIENT_RE } from "./mail-templates.js";
+import { MAIL_RECIPIENT_MAX, MAIL_RECIPIENT_RE } from "./mail-links.js";
 
 /** What a change of a field touches. */
 export const CONFIG_EFFECTS = ["none", "query", "pages", "rebuild"] as const;

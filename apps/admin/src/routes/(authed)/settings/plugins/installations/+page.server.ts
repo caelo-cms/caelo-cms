@@ -91,24 +91,15 @@ export const load: PageServerLoad = async ({ locals }) => {
         // #1729 (Q8 A) — the daily AI spending the Owner approves with this
         // exact package, in dollars; the ledger holds the plugin to it.
         aiDailyCapUsd: dollars(manifest.capabilityConstraints?.ai_provider?.maxDailyCostMicrocents),
-        // #1729 — every mail the plugin can send, as its recipient reads it:
-        // its templates, and (#1735) its declared mails with who gets them.
-        mails: [
-          ...Object.entries(manifest.mailTemplates ?? {}).map(([name, t]) => ({
-            name,
-            to: null,
-            subject: t.subject,
-            body: t.body,
-            linkLabel: t.link?.label ?? null,
-          })),
-          ...Object.entries(manifest.mails ?? {}).map(([name, m]) => ({
-            name,
-            to: mailRecipientLabel(m.to),
-            subject: m.template.subject,
-            body: m.template.text,
-            linkLabel: typeof m.link === "object" ? m.link.label : null,
-          })),
-        ],
+        // #1735 — every mail the plugin can send, as its recipient reads it,
+        // with who gets it.
+        mails: Object.entries(manifest.mails ?? {}).map(([name, m]) => ({
+          name,
+          to: mailRecipientLabel(m.to),
+          subject: m.template.subject,
+          body: m.template.text,
+          linkLabel: typeof m.link === "object" ? m.link.label : null,
+        })),
         // #1735 — how many declared mails it may send in any 24 hours.
         mailDailyCap: manifest.capabilityConstraints?.email?.maxDailySends ?? null,
         // The editor toolbar items, with the text their "ask the AI"

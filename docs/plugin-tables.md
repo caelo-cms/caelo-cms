@@ -23,8 +23,9 @@ gets one issue: "set manifestFormat: 2".
 With format 2, the format-1 fields are refused, each with its next step:
 `schema` (when not empty), `adminSchema`, `tableKinds`,
 `visitorProjection`, the manifest-level `indexes`, `hasStaticRender: true`,
-`bakedData`, `mailTemplates`, `workers[].publicDatabases` and the
-`cms_admin_schema` capability. Own tables need no grant.
+`bakedData`, `workers[].publicDatabases` and the
+`cms_admin_schema` capability. Own tables need no grant. `mailTemplates`
+is refused in every manifest (#1896): mails are declared in `mails`.
 
 Package D makes `manifestFormat` required and removes the old fields from
 the SDK.

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The delivery caps of the public mail outboxes (#1337, maintainer decision
+ * The Owner's caps on the mails the admin sends (#1337, maintainer decision
  * 2026-11-04): how many mails one recipient gets per 24 hours and how many
- * the site sends per hour, live and staging (migration 0611,
- * `mail_delivery_caps`). The drain counts its ledger against them
- * (`public_mail_deliveries.reserve_many`).
+ * the site sends per hour (migration 0611, `mail_delivery_caps`). The
+ * admin's sender counts its ledger against them
+ * (`public_mail_deliveries.reserve_declared`, docs/dev/mail.md); the
+ * gateways' mail has caps of its own (`gateway_mail_config`). The staging
+ * cap counted the staging outbox, which is gone.
  *
  * They are money and abuse knobs: a raised cap spends the provider's quota
  * and the sending domain's reputation before anyone notices. So
@@ -27,6 +29,9 @@ import {
   queueProposal,
   type Tx,
 } from "./owner_settings_queue.js";
+
+/** The window of the per-recipient cap: `perRecipientPerDay` counts the last this many hours. */
+export const RECIPIENT_WINDOW_HOURS = 24;
 
 /** The caps as the ops read and write them (bounds = migration 0611's CHECKs). */
 export const mailCapsShape = z

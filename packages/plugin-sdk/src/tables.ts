@@ -812,7 +812,6 @@ export function checkManifestFormat(
     readonly indexes?: unknown;
     readonly hasStaticRender?: boolean;
     readonly bakedData?: unknown;
-    readonly mailTemplates?: Readonly<Record<string, unknown>>;
     readonly workers?: ReadonlyArray<{ readonly publicDatabases?: unknown }>;
     readonly requestedCapabilities?: ReadonlyArray<string>;
     readonly tables?: unknown;
@@ -859,7 +858,6 @@ export function checkManifestFormat(
       m.bakedData !== undefined,
       "a declared list source's regions are re-rendered when its rows change",
     ],
-    ["mailTemplates", m.mailTemplates !== undefined, "declare mails"],
   ];
   for (const [field, present, next] of old) {
     if (present) issue([field], `${field} is manifest format 1: ${next} (docs/plugin-tables.md)`);

@@ -248,11 +248,8 @@ function feedContext(
     ...(granted.has("email")
       ? {
           email: {
-            queue: refuse(
-              `ctx.email.queue: plugin "${manifest.slug}" cannot mail from a feed call — send it from a worker, the Owner panel or an approved tool call`,
-            ),
-            unsubscribeLink: refuse(
-              `ctx.email.unsubscribeLink: plugin "${manifest.slug}" cannot mail from a feed call`,
+            send: refuse(
+              `ctx.email.send: plugin "${manifest.slug}" cannot mail from a feed call — send it from a worker, the Owner panel or an approved tool call`,
             ),
           },
         }

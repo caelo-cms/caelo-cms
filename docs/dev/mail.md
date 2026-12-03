@@ -1,6 +1,6 @@
 # Declared mails
 
-How a plugin's mails are written, look like the site, and get sent (epic #1893 part C, #1896). A plugin declares its mails in its manifest (format 2, [plugin-tables.md](../plugin-tables.md) §5); the framework renders and sends them. Plugins on manifest format 1 still mail through the public outbox ([mail-outbox.md](./mail-outbox.md)) until package D moves them over.
+How a plugin's mails are written, look like the site, and get sent (epic #1893 part C, #1896). A plugin declares its mails in its manifest (format 2, [plugin-tables.md](../plugin-tables.md) §5); the framework renders and sends them. It is the only way a plugin mails: the format-1 path (`mailTemplates` queued into a public mail outbox the admin drained, #1337) and the free-form `ctx.email.send` are gone (#1896).
 
 ## Who sends what
 
@@ -28,7 +28,7 @@ A mail to an address a visitor typed (`field`, `request`) carries only template 
 
 ## The gateway sends inside the request
 
-The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `createGatewayMailHook` in `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation, and the mails a core block named. It is the gateway's only way to mail: no plugin code runs there (#1340), so `ctx.email.send` has no sender on the gateway and refuses.
+The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `createGatewayMailHook` in `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation, and the mails a core block named. It is the gateway's only way to mail: no plugin code runs there (#1340), and no plugin gets a `ctx.email` there.
 
 - **Bounded.** All sends of one request share 5 seconds. A send cut off is recorded as failed. A mail never changes the visitor's answer.
 - **Read fresh.** Each send reads what the admin published for this environment (settings, design, the plugin's templates and team rows, `published.ts`) and parses it: the public database is attacker-writable, so a broken row is refused, never sent.
@@ -40,7 +40,7 @@ The gateway registers its sender as a visitor-write hook (`registerVisitorWriteH
 
 ## The admin sends from decided calls only
 
-`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/mail-queue.ts`). It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel, an approved tool call or a system call sends. A mail declared `on` an insert the team makes in the admin goes out by itself once `insert` or `insertMany` of a format-2 table stored the row (`plugin-host/src/mail/team-insert.ts`): the storage handle hands each row to the sender, `unless` is honoured, and a team lookup matches that row. The same origin rule holds, a data import's rows mail no one, and without the `email` grant nothing is sent. A mail that fails is in the ledger (or the log, when the sender refuses it); the insert keeps its result. Because the host sends every mail declared `on` an insert or an operation (without a link), `ctx.email.send` refuses those names: sent from code as well, they would arrive twice. Code sends only `on: { send: true }` mails and mails with a link whose token it holds. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ([mail-outbox.md](./mail-outbox.md), "Unsubscribe links"). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
+`createAdminMailSender` (`admin-core/src/email/declared-send.ts`) is wired in `apps/admin/src/hooks.server.ts`: as the `mail` operation hook and as the sender behind `ctx.email.send({ mail, … })` (`plugin-host/src/email-handle.ts`). It sends nothing for a render, a feed, a batch job or a chat call (their work waits on a branch or before Publish live); a worker, the Owner panel, an approved tool call or a system call sends. A mail declared `on` an insert the team makes in the admin goes out by itself once `insert` or `insertMany` of a format-2 table stored the row (`plugin-host/src/mail/team-insert.ts`): the storage handle hands each row to the sender, `unless` is honoured, and a team lookup matches that row. The same origin rule holds, a data import's rows mail no one, and without the `email` grant nothing is sent. A mail that fails is in the ledger (or the log, when the sender refuses it); the insert keeps its result. Because the host sends every mail declared `on` an insert or an operation (without a link), `ctx.email.send` refuses those names: sent from code as well, they would arrive twice. Code sends only `on: { send: true }` mails and mails with a link whose token it holds. A campaign mail gets its own signed unsubscribe link and the `List-Unsubscribe` headers ("Unsubscribe links" below). Without a transport, each mail is recorded as `not-set-up`, so Settings → Email can say mails are missed.
 
 ## One send for every plugin (#1735)
 
@@ -54,7 +54,52 @@ A shipped and a runtime-installed plugin send the same declared mails under the 
 
 The gateway's mails are declared too, but no plugin code runs there (#1340): a visitor's write sends them, and the gateway's ledger caps them per address, per hour for the site and per team. The plugin's daily cap counts the admin's sends, the only ones a plugin starts itself.
 
-The free-form `send({ to, subject, html })` stays for shipped format-1 plugins until package D moves them to `mails`; a runtime-installed plugin never gets it.
+There is no other way to mail (#1896): the free-form `send({ to, subject, html })`, `queue` (format-1 `mailTemplates` into the public outbox) and `unsubscribeLink` are gone, for shipped and installed plugins alike. A list recipient's unsubscribe link is the host's: the plugin passes `unsubscribeRecipientId`, the sender signs the link and adds the RFC 8058 headers. The gateway gives no plugin a `ctx.email`.
+
+## The confirmation page
+
+A mail's link opens the gateway's confirmation page, `GET /api/_caelo/mail-link/<slug>/<operation>?token=…` (api-gateway `mail-link.ts`), on the environment's own host. Opening it changes nothing, because mail scanners open links. A click solves the operation's proof-of-work and calls `POST /api/plugin/<slug>/<operation>` with `{ token, …fields }`, an ordinary visitor call under every gateway rule (JSON only, the Origin rule, input schema, captcha, rate limits). A link may ask for password fields (the password reset); the manifest lint makes the operation require `token` and every field, and a field may not be named `token`. The auth plugin's verification link also asks for the password chosen at that sign-up, so the inbox owner cannot be tricked into completing someone else's earlier sign-up of their address.
+
+## Unsubscribe links (#1432)
+
+A mail to a list's recipients (a newsletter campaign, `to: { recipient: true }`) carries an unsubscribe link of its own.
+
+- **Declared once.** The plugin declares `mailUnsubscribe: { operation, label, done }`. The operation must be a public write that requires `token` and nothing else (manifest lint), and no mail's `link` may name it. The field is part of the public-surface snapshot, so the Owner sees it at approval.
+- **The host makes the link.** The plugin passes the recipient's row id as `unsubscribeRecipientId` to `ctx.email.send`; it never handles a link. The admin's sender signs the token, builds `<live origin>/api/_caelo/mail-link/<slug>/<operation>?token=…` (the origin is `site_defaults.site_base_url`; without it the send throws, naming the setting) and puts it into `{{mail.unsubscribe_url}}` and the `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` headers. A plugin never sets a mail header itself. The mail provider DKIM-signs what it sends (Resend always, an SMTP provider once DKIM is set up for the domain), and RFC 8058 requires the signature to cover both headers, so check them in a received mail once per sending domain.
+- **The token is signed and scoped.** `<recipient UUID>_<base64url HMAC-SHA256>` over plugin, operation and recipient (plugin-host `mail-link-token.ts`). The admin creates and holds the key in cms_admin (`site_settings.mail_link_key` and `mail_link_staging_key`, migration 0635), signs with it, and publishes each environment's own into `published_gateway_settings.mail_link_key` (cms_public migration 0632), one way like every published column. The gateway checks with its copy; the admin never reads the key from the public side. It is not the gateway's cookie secret because that rotates, and a link in a sent mail must keep working: unsubscribe tokens do not expire. A compromised public side can read its copy and forge an unsubscribe of a row in its own database, which it can write anyway.
+- **Dispatch checks the signature on every visitor route.** `runPluginOperation` refuses the declared operation without a token the host signed, before it runs, so the `mail.unsubscribe` block only reads the recipient out of it (`mailUnsubscribeRecipient`). No entry point can skip it.
+- **Two ways in, one operation.**
+  - The link in the footer opens the confirmation page. Opening changes nothing, however often a mail scanner does it; the button solves the proof-of-work and calls the JSON route, like every other mail link.
+  - The mail client's own button sends RFC 8058's `POST` to the same URL with the form body `List-Unsubscribe=One-Click`: no cookie, no Origin, no JSON, no proof-of-work. The gateway serves it only for a declared `mailUnsubscribe` operation and with exactly that body, so a scanner following links gets nowhere. It sets no cookie.
+- **CLAUDE.md §7 on that POST.** A public write needs a CAPTCHA or proof-of-work, rate limits and a honeypot. One-click is a server-to-server call that can solve nothing, so the host-signed token stands in for the proof: it is stronger, since only the recipient of the mail has one, and a manifest alone cannot open the path. The rate limit is the operation's own, per recipient rather than per client address: a mailbox provider posts for all its users from few addresses, and a token cannot be minted to get a fresh budget. A junk POST costs one key read behind the per-client memory limiter and writes nothing. A honeypot has no meaning without a form.
+- **The token names the recipient's id in the approved run.** The public side can rewrite a subscriber's other columns, but a sent link keeps naming the row it was made for.
+- **Unsubscribing is idempotent.** A compare-and-swap keeps the first date under concurrent POSTs. A second press, or a subscriber who is gone, is a success: the signature already proved the link is real, and RFC 8058 clients treat an error as "still subscribed".
+
+## The admin's caps
+
+The admin's ledger (`public_mail_deliveries`, cms_admin 0610; the SHA-256 of an address, never the address) is counted against the Owner's caps (`mail_delivery_caps`, migration 0611, seeded 5 per recipient per 24 hours and 200 per hour for the site; Settings → Email): `mail_caps.set` is human-only, the AI proposes through the owner-settings gate (`propose_set_mail_caps` → `owner_settings.execute_proposal`, approver needs `settings.write`). A missing row fails loudly; there is no default at read time. The gateways' mail has caps of its own (below).
+
+## No transport, no half-working plugin
+
+- `plugins.activate` and `plugins.approve_capabilities` refuse a plugin that `requires: ["email"]` while the transport is `none`, naming the setup step. So do `plugins.approve_installation` and `plugins.finalize_installation` for a runtime-installed plugin (#1729).
+- `email_config.set` refuses to switch the transport to `none` while such a plugin is active, naming it.
+- A transport is saved only with settings it can send with (#1836): `email_config.set` and `email_config.propose_set` refuse incomplete or contradictory SMTP settings (a login without its password, port 465 without `secure`, 587 with it, port 25 on Google Cloud) and SES, naming the field. `emailDeliveryProblem` applies the same check to the stored row, so a row saved before that reads as a named problem.
+- If the transport breaks anyway (a revoked API key), each mail is recorded as failed in the ledger, and Settings → Email shows it.
+
+## The sending domain
+
+A provider delivers for a domain only once its DNS says so (SPF, DKIM, a return-path MX). `email_config.sender_domain` (Settings → Email "Sending domain", the AI's `check_email_domain`) lists the records Resend asks for with their status, and with `verify` asks Resend to check again; with SMTP the mail provider's own panel lists them.
+
+Two transports are implemented (`packages/plugin-host/src/mail/transports/`):
+
+- **Resend** (`index.ts`), one HTTPS call per mail. Its free plan sends 3,000 mails a month and 100 a day, its paid plans start at 50,000 a month (pricing checked 2026-11-04 at resend.com/pricing).
+- **SMTP** (`smtp.ts`, #1836), any mail provider's submission port through nodemailer, one connection per mail and none kept open between requests. Settings: `{ host, port, secure, auth?: { user, pass } }` (`smtp-config.ts`). Mail leaves only encrypted: `secure: true` speaks TLS from the first byte (465), `secure: false` must upgrade with STARTTLS (587) or the send fails, because reset and confirmation links are credentials. The exception is a relay at a loopback address (a sidecar, a local Postfix), where nothing leaves the machine. Certificates are always verified. Port 25 is refused on Google Cloud, which blocks it; elsewhere a failed connection to it names the submission ports. A failed send names the next step (login refused, host unreachable or unresolvable, TLS) and starts with `smtp send failed (<code>)`; the password never appears in it. No address and no transport error text is logged (#763 M7): an SMTP send that got no reply logs nodemailer's error code, `ECONNECTION`.
+
+SES is not implemented: every write path refuses it and points at SES's SMTP interface, which the SMTP transport speaks. The recommendation per provider (E12) is SES on aws and Communication Services on azure, which do not have transports of their own yet.
+
+## The ledgers and the change journal
+
+[state-and-changes.md](./state-and-changes.md) allows one mechanism for "what changed" in cms_admin. The admin's `public_mail_deliveries` is a ledger the caps count, exempt from the journal with that reason (`packages/shared/src/change-journal.ts`); the gateway's `gateway_mail_deliveries` lives in each public database, outside the journal, which covers cms_admin only.
 
 ## Settings → Email: the gateways' mail
 
@@ -79,4 +124,9 @@ The free-form `send({ to, subject, html })` stays for shipped format-1 plugins u
 - `admin-core/src/__tests__/external-plugin-declared-mail.integration.test.ts`: an installed plugin, approved and activated, sends its campaign through the sandbox in the live design; adversarial: a mail it did not declare, a recipient on its team mail, a free-form mail, a `<script>` in an HTML value, a render and a feed call, past its daily cap, parallel sends, a package without a cap (not staged), no cap approved.
 - `plugin-host/src/sandbox-ai-email.test.ts`, `capabilities-brokered-calls.test.ts`, `external-capability-parity.test.ts`: the wire carries a declared mail only; the handle's rules for both provenances.
 - `apps/admin/e2e/settings-email-gateway-mail.browser.ts`: Settings → Email.
+- `apps/api-gateway/src/mail-unsubscribe.integration.test.ts`: a campaign mail from the admin through the gateway with its real identity: the link and the headers, a plugin naming only the recipient, opening changes nothing, one-click in both encodings, forged and transplanted tokens, the budget per recipient, the proof-of-work still required of a browser call, the key's one-way publication to both public databases.
+- `apps/api-gateway/src/mail-link.test.ts`, `packages/plugin-sdk/src/mail-links.test.ts`: the confirmation page, the unsubscribe link's manifest checks, the refusal of `mailTemplates`.
+- `apps/api-gateway/src/external-plugin-mail.integration.test.ts`: a runtime-installed plugin's double opt-in through the gateway.
+- `packages/admin-core/src/__tests__/mail-settings.integration.test.ts`: the transport guard, the sending-domain records, the Owner's caps and their proposal gate.
+- `packages/plugin-host/src/mail/transports/smtp.test.ts`, `smtp-config.test.ts` and `packages/admin-core/src/__tests__/email-config-smtp.integration.test.ts`: the SMTP transport against an in-process SMTP server (login, envelope, headers, refused login and sender, unreachable host, STARTTLS required off loopback), the settings checks, and the set, propose, approve and test-send ops with SMTP.
 - `packages/plugins/{forms,comments,newsletter,auth}/src/mails.test.ts`: the plugins' declarations pass the manifest checks.

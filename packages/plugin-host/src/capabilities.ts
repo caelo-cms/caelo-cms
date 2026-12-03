@@ -52,6 +52,7 @@ import {
   type PluginHostInfra,
   type VisitorCaptchaVerdict,
 } from "./dispatch.js";
+import { makePluginEmail } from "./email-handle.js";
 import { operatorCanAuthor } from "./external-authorization.js";
 import { makePluginFonts } from "./fonts.js";
 import type { HostAdminQuery } from "./host-admin-query.js";
@@ -63,7 +64,6 @@ import {
   makePluginImports,
 } from "./import-rows.js";
 import { sendTeamInsertMails } from "./mail/team-insert.js";
-import { makePluginEmail } from "./mail-queue.js";
 import { makePluginAi } from "./plugin-ai.js";
 import { timedPluginOpCall } from "./plugin-runtime-stats.js";
 import { makePluginPrivateFiles } from "./private-files.js";
@@ -269,15 +269,6 @@ export async function makePluginContext(
       if (grantedStorage && Object.keys(visitorProjectionOf(plugin.definition)).length > 0) {
         gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
       }
-      // #1729 — the declared mail blocks (double opt-in, visitor accounts)
-      // queue the plugin's reviewed templates; no plugin code runs here.
-      if (approval.capabilities.includes("email")) {
-        gatewayCtx.email = makePluginEmail(plugin, infra, {
-          publicAdapter: infra.adapter,
-          publicSide: true,
-          invocation,
-        });
-      }
       return gatewayCtx;
     }
     // #1729 (§7.1) — core operations through the cms_admin broker: only
@@ -373,20 +364,14 @@ export async function makePluginContext(
     // the gateway's own registry (core ops backed by cms_public). Handles
     // that need the authoring database (events, AI, files,
     // fonts, media) are not attached at all, so a visitor operation that
-    // reaches for one fails at the plugin, by name.
+    // reaches for one fails at the plugin, by name. Neither is mail: the
+    // gateway sends a visitor write's declared mails itself.
     if (requested.has("cms_admin")) tier1.cms = makePluginCms(plugin, infra, invocation, {});
     if (
       requested.has("cms_admin_schema") ||
       (ownTables && Object.keys(visitorProjectionOf(plugin.definition)).length > 0)
     ) {
       tier1.adminQuery = makeProjectedAdminQuery(plugin, infra);
-    }
-    if (requested.has("email")) {
-      tier1.email = makePluginEmail(plugin, infra, {
-        publicAdapter: infra.adapter,
-        publicSide: true,
-        invocation,
-      });
     }
     return tier1;
   }
@@ -402,14 +387,7 @@ export async function makePluginContext(
   if (requested.has("ai_provider") && infra.aiProvider) {
     tier1.ai = makePluginAi(plugin, infra, invocation);
   }
-  if (requested.has("email")) {
-    // #1337 — on the admin side a queued mail goes to the live outbox.
-    tier1.email = makePluginEmail(plugin, infra, {
-      publicAdapter: infra.adapter,
-      publicSide: false,
-      invocation,
-    });
-  }
+  if (requested.has("email")) tier1.email = makePluginEmail(plugin, infra, invocation);
   // Shipped plugins get private files on the same author terms as installed ones.
   if (
     requested.has("private_files") &&
@@ -446,10 +424,10 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 /**
  * #1729 — the brokered call handles of a runtime-installed plugin on the
  * admin side, from its receipts: `ctx.ai` (`ai_provider`) and `ctx.email`
- * (`email`, queue and unsubscribe link only, decision Q5 A). They hold the
- * same checks as a shipped plugin's (principle 1): the AI one refuses a
- * render and spends under the plugin's caps, the email one refuses the
- * origins no mail may come from.
+ * (`email`, its declared mails only, #1735). They hold the same checks as
+ * a shipped plugin's (principle 1): the AI one refuses a render and spends
+ * under the plugin's caps, the email one refuses the origins no mail may
+ * come from and sends within the plugin's daily cap.
  */
 function withExternalCallHandles(
   ctx: PluginContext,
@@ -462,13 +440,7 @@ function withExternalCallHandles(
   if (capabilities.includes("ai_provider") && infra.aiProvider) {
     handles.ai = makePluginAi(plugin, infra, invocation);
   }
-  if (capabilities.includes("email")) {
-    handles.email = makePluginEmail(plugin, infra, {
-      publicAdapter: infra.adapter,
-      publicSide: false,
-      invocation,
-    });
-  }
+  if (capabilities.includes("email")) handles.email = makePluginEmail(plugin, infra, invocation);
   return { ...ctx, ...handles };
 }
 

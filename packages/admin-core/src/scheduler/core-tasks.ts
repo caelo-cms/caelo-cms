@@ -10,7 +10,6 @@
  * | projection outbox backstop   | every tick  |
  * | redirect sync retry          | every tick  |
  * | bug forwarding (send)        | every tick  |
- * | public mail outboxes (#1337) | every tick  |
  * | reporting jobs (#1359)       | every tick  |
  * | search engine notify retry   | every tick  |
  * | content-feed full passes     | every tick  |
@@ -53,7 +52,6 @@ import { sweepChangeJournal } from "../change-journal-gc-worker.js";
 import { sweepChatImagesOnce } from "../chat-image-gc-worker.js";
 import { runCollectionsGc } from "../collections/gc.js";
 import { sweepExpiredDataUploads } from "../data-imports/uploads-gc.js";
-import { describeDrain, drainPublicOutboxes } from "../email/outbox.js";
 import { type AutoUpdateSchedulerOpts, runAutoUpdateTick } from "../platform-updates/scheduler.js";
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
 import { sweepStaleProposals } from "../proposal-gc-worker.js";
@@ -86,12 +84,6 @@ export interface CoreTaskDeps {
    * leaves the task out (`CAELO_UPDATE_SCHEDULER=off` for test runs).
    */
   readonly autoUpdate: Omit<AutoUpdateSchedulerOpts, "adapter" | "registry"> | null;
-  /**
-   * #1337 — the admin's adapter on cms_public_staging, for the staging
-   * mail outbox. Defaults to the plugin host's (the admin process always
-   * has one); a test passes its own.
-   */
-  readonly stagingAdapter?: () => DatabaseAdapter | null;
 }
 
 /** Epic #1893 — how long one tick collects visitor rows (and prunes them, daily). */
@@ -158,21 +150,6 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("bug-forwarding-send", 0, async () => {
       const sent = await forwardDueReports(bug);
       return sent > 0 ? `${sent} report(s) handled` : undefined;
-    }),
-    // #1337 — the mail the public gateways queued (double opt-in, password
-    // reset), live then staging. Every tick: a confirmation link is waited for.
-    task("mail-outbox", 0, async () => {
-      const reports = await drainPublicOutboxes({
-        registry,
-        adapter,
-        targets: {
-          live: adapter,
-          staging: deps.stagingAdapter
-            ? deps.stagingAdapter()
-            : (pluginHostBootstrapped()?.infra.stagingAdapter ?? null),
-        },
-      });
-      return describeDrain(reports);
     }),
     // #1843 — the content feed's full passes ("all pages again"), a slice
     // per tick; a pass interrupted goes on from its cursor next tick. Before

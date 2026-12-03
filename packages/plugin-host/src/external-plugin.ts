@@ -206,10 +206,8 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
       : {}),
     ...(manifest.tableKinds ? { tableKinds: manifest.tableKinds } : {}),
     ...(manifest.requires ? { requires: manifest.requires } : {}),
-    // #1729 — reviewed manifest data: the only mail an installed plugin can
-    // queue (the outbox drain renders it from here), and the unsubscribe
-    // link its tokens are signed for.
-    ...(manifest.mailTemplates ? { mailTemplates: manifest.mailTemplates } : {}),
+    // #1432 — reviewed manifest data: the unsubscribe link its tokens are
+    // signed for.
     ...(manifest.mailUnsubscribe ? { mailUnsubscribe: manifest.mailUnsubscribe } : {}),
     // Epic #1893 part C (#1735) — the declared mails: the host sends them
     // on the plugin's inserts and operations and on `ctx.email.send`, the

@@ -2,7 +2,7 @@
 
 /**
  * Epic #1893 — the mails declared on an insert the team makes in the
- * admin: who may trigger them (the origins of mail-queue.ts, no import,
+ * admin: who may trigger them (the origins of email-handle.ts, no import,
  * the `email` grant) and what reaches the sender (each mail with its row,
  * `unless` honoured, a link mail left to the code). The wiring through the
  * storage handle runs on Postgres in team-insert.integration.test.ts.

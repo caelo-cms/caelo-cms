@@ -98,11 +98,11 @@ A compromised gateway can write whatever the visitor grants allow into an
 outside twin. The collect parses every column; a row that does not fit is
 dropped and counted, and nothing from outside becomes an instruction.
 
-### The mail outbox (#1337)
+### Mail (#1896)
 
-Each public database has a `mail_outbox` (cms_public migration 0610): the visitor role may insert a row naming a declared mail template of an active plugin, one recipient and one token, and nothing more. The admin drains it on its scheduler tick and sends the mail with the transport configured in cms_admin, which the public side never holds. Text, link and link host come from the plugin's manifest and cms_admin; per-recipient and site-wide caps count a cms_admin ledger; mail from the staging database goes only to cms_admin users. Details: [mail-outbox.md](./mail-outbox.md).
+Nothing a visitor writes makes the admin send mail. The gateway sends a visitor write's declared mails itself, inside the request, with a send-only key of its own environment and caps in its own ledger; the templates, the frame and the team addresses come from the release the admin published, read fresh and parsed as untrusted. The admin sends only from decided calls (a worker, the Owner panel, an approved call) with its own transport. The public mail outbox the admin used to drain (#1337) is gone. Details: [mail.md](./mail.md).
 
-The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail-outbox.md](./mail-outbox.md).
+The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail.md](./mail.md) "Unsubscribe links".
 
 Plugin op records from visitor calls go to `gateway_plugin_op_events`. They never go to `audit_events`: the public side must not be able to forge entries in the admin's audit trail.
 

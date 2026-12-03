@@ -291,7 +291,7 @@ export async function prepareShippedPluginSite(
         adapter: adminAdapter,
         stagingAdapter: staging,
         registry: adminRegistry,
-        mailLinks: async () => ({ origin: SITE, key: await mailLinkKey(), environment: "live" }),
+        mailLinks: async () => ({ key: await mailLinkKey(), environment: "live" }),
         mailSender: sender.sender,
       },
       pluginsRoot: "/dev/null/unused",

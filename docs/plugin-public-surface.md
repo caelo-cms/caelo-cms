@@ -113,11 +113,11 @@ Published rows are written by the admin only: by the plugin's own operations in 
 
 `requires: ["email"]` says the plugin cannot work without a mail transport. `plugins.activate` and "Approve this release" refuse it while none is configured, `email_config.set` refuses to switch the transport off while it runs, and each error names the step (CLAUDE.md §2: no half-working plugin).
 
-## Mail templates
+## Mails
 
-A plugin mails visitors only through `mailTemplates` (#1337): a subject, plain-text paragraphs and at most one link to one of its public write operations, which the visitor confirms on the gateway's confirmation page. A visitor operation queues one with `ctx.email.queue({ template, to, token })`; the admin sends it. The row in the outbox chooses the template, the recipient and a token, never text or a host, and the admin caps the mails per recipient and site (Owner settings, Settings → Email). See [dev/mail-outbox.md](./dev/mail-outbox.md). The templates are part of the public-surface snapshot below.
+A plugin mails only the mails it declares in `mails` (manifest format 2, [dev/mail.md](./dev/mail.md)): when each goes out, to whom, its subject and text. The gateway sends the mails declared on a visitor's insert or operation, and the ones a core block names (a sign-up confirmation, a password reset, a double opt-in), inside the visitor's request with its own key; plugin code never sends one there. The declarations are part of the public-surface snapshot below. `mailTemplates` and the public mail outbox were removed (#1896): a manifest that names `mailTemplates` is refused with the next step.
 
-Mail a plugin sends itself with `ctx.email.send` (an approved campaign) declares its unsubscribe link as `mailUnsubscribe` (#1432): a public write operation that requires `token` and nothing else. The host signs the token per recipient and refuses that operation without one, on every route; a mail client's one-click POST (RFC 8058) reaches it without a proof-of-work on that signature. It is in the snapshot too. See [dev/mail-outbox.md](./dev/mail-outbox.md).
+A mail to a list's recipients (`to: { recipient: true }`, sent with `ctx.email.send` from a worker or an approved call, such as a campaign) declares its unsubscribe link as `mailUnsubscribe` (#1432): a public write operation that requires `token` and nothing else. The host signs the token per recipient (the send's `unsubscribeRecipientId`) and refuses that operation without one, on every route; a mail client's one-click POST (RFC 8058) reaches it without a proof-of-work on that signature. It is in the snapshot too. See [dev/mail.md](./dev/mail.md).
 
 ## Approval is bound to the manifest
 

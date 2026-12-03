@@ -75,7 +75,6 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     ...(m.requiresPlugins ? { requiresPlugins: m.requiresPlugins } : {}),
     ...(m.consentPurposes ? { consentPurposes: m.consentPurposes } : {}),
     ...(m.consentProvider ? { consentProvider: m.consentProvider } : {}),
-    ...(m.mailTemplates ? { mailTemplates: m.mailTemplates } : {}),
     ...(m.mailUnsubscribe ? { mailUnsubscribe: m.mailUnsubscribe } : {}),
     // Epic #1893 part C — the mails the gateway sends on a visitor's write
     // and for a block (a shipped and an installed plugin alike).

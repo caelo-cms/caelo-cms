@@ -3,9 +3,9 @@
 /**
  * The admin's ledger of the declared mails it sends itself (epic #1893
  * part C, docs/dev/mail.md): mails of admin operations, campaigns and test
- * mails, counted in `public_mail_deliveries` (cms_admin 0610, 1058) with
- * the outbox's mails, so one per-recipient cap and one hourly cap hold for
- * every road the admin sends on.
+ * mails, counted in `public_mail_deliveries` (cms_admin 0610, 1058), so one
+ * per-recipient cap and one hourly cap hold for every road the admin sends
+ * on.
  *
  * - A mail to an address (`field`, `request`, `recipient`) counts against
  *   that address's cap per 24 hours (`mail_delivery_caps`).
@@ -26,8 +26,7 @@ import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { readMailCaps } from "../mail_caps.js";
-import { RECIPIENT_WINDOW_HOURS } from "../mail_outbox.js";
+import { RECIPIENT_WINDOW_HOURS, readMailCaps } from "../mail_caps.js";
 
 const entry = z
   .object({
@@ -99,8 +98,8 @@ export const reserveDeclaredMailOp = defineOperation({
       .strict(),
   ]),
   handler: async (_ctx, input, tx) => {
-    // The outbox drain's lock: both roads book against one cap, and
-    // parallel sends of one plugin cannot overshoot its daily cap.
+    // One lock for every booking: parallel sends cannot take the last slot
+    // of a cap twice, nor overshoot a plugin's daily cap.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('public_mail_deliveries:live'))`);
     if (input.kind !== "test") {
       const cap = await readPluginMailCap(tx, input.pluginId);

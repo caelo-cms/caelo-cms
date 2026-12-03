@@ -8,9 +8,9 @@
  * row, so a team lookup matches it. The gateway's mail hook does the same
  * for a visitor's insert, so a mail on insert goes out whoever inserted
  * the row, and the plugin's code never sends it itself (`ctx.email.send`
- * refuses it, mail-queue.ts).
+ * refuses it, email-handle.ts).
  *
- * Whoever decided the insert decides whether it mails (mail-queue.ts): a
+ * Whoever decided the insert decides whether it mails (email-handle.ts): a
  * worker, the Owner panel, an approved call or the system do; a chat (its
  * rows wait on its branch), a render, a feed or a batch do not, and
  * neither do a data import's rows (an import fills a table, it notifies no
@@ -21,7 +21,7 @@
 
 import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
 import type { LoadedPlugin, PluginHostInfra } from "../dispatch.js";
-import { mailRefusal } from "../mail-queue.js";
+import { mailRefusal } from "../email-handle.js";
 import { mailsOnInsert } from "./declared.js";
 
 /** Whether the plugin's running version holds the `email` grant. */
@@ -47,7 +47,7 @@ export async function sendTeamInsertMails(
 ): Promise<void> {
   const mails = plugin.definition.mails;
   if (!mails || invocation.importId !== undefined) return;
-  if (mailRefusal("send", plugin, invocation) !== null || !holdsEmailGrant(plugin)) return;
+  if (mailRefusal(plugin, invocation) !== null || !holdsEmailGrant(plugin)) return;
   for (const row of rows) {
     for (const mail of mailsOnInsert(mails, table, row)) {
       if (!infra.mailSender) {

@@ -2,10 +2,11 @@
 
 /**
  * P12 review pass — Owner-only email transport config.
- * Edits the singleton `email_config` row every mail is sent with (the
- * plugin host's `ctx.email.send`, the mail outbox, reset links): SMTP,
- * Resend or none. `email_config.set` checks the settings and names what is
- * missing, so this action only shapes the form into the stored config.
+ * Edits the singleton `email_config` row every mail the admin sends goes
+ * out with (plugins' declared mails, reset links, test mails): SMTP,
+ * Resend or none. The gateways' visitor mail has its own keys (below).
+ * `email_config.set` checks the settings and names what is missing, so
+ * this action only shapes the form into the stored config.
  */
 
 import { describeError, removeGatewayMailKey, storeGatewayMailKey } from "@caelo-cms/admin-core";

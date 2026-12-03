@@ -18,6 +18,7 @@ import {
   recordGatewayMailKeyOp,
   setGatewayMailOp,
 } from "./gateway.js";
+import { mailLinkKeyOp } from "./link-key.js";
 import { liveMailDesignOp } from "./live.js";
 
 /** Register every mail op. */
@@ -31,6 +32,7 @@ export function registerMailOps(registry: OperationRegistry): void {
   registry.register(previewMailOp);
   registry.register(sendTestMailOp);
   registry.register(liveMailDesignOp);
+  registry.register(mailLinkKeyOp);
   registry.register(getGatewayMailOp);
   registry.register(gatewayMailHealthOp);
   registry.register(setGatewayMailOp);

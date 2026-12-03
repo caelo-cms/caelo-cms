@@ -432,7 +432,6 @@ describe("checkManifestFormat", () => {
       indexes: {},
       hasStaticRender: true,
       bakedData: {},
-      mailTemplates: {},
       workers: [{ publicDatabases: "each" }],
       requestedCapabilities: ["cms_admin_schema"],
     });
@@ -444,7 +443,6 @@ describe("checkManifestFormat", () => {
       "indexes",
       "hasStaticRender",
       "bakedData",
-      "mailTemplates",
       "workers.0.publicDatabases",
       "requestedCapabilities",
     ])

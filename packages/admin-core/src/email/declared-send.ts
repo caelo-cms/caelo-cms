@@ -16,7 +16,7 @@
  *
  * An operation called from a chat, a render, a feed or a Stage's batch
  * mails no one: that work waits on a branch or is staged, and a mail
- * cannot (mail-queue.ts holds the same rule for `ctx.email`).
+ * cannot (email-handle.ts holds the same rule for `ctx.email`).
  */
 
 import {

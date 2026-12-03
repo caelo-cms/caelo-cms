@@ -399,6 +399,36 @@ describe("checkMails: links and subjects (part C)", () => {
     expect(out).toEqual([]);
   });
 
+  it("needs the link's operation to require every field the page sends", () => {
+    const link = {
+      operation: "confirm",
+      label: "Set password",
+      done: "Done.",
+      fields: [{ name: "newPassword", label: "New password", type: "password" }],
+    };
+    const linking = { ...receipt, link, template: { subject: "x", text: ["{{link.url}}"] } };
+    expect(
+      problems({ reset: linking }).some(
+        (p) => p.startsWith("mails.reset.link:") && p.includes('"newPassword"'),
+      ),
+    ).toBe(true);
+    const takesIt = {
+      name: "confirm",
+      kind: "write",
+      inputJsonSchema: {
+        type: "object",
+        properties: { token: { type: "string" }, newPassword: { type: "string" } },
+        required: ["token", "newPassword"],
+      },
+    };
+    expect(
+      problems(
+        { reset: linking },
+        { publicOperations: [...publicOperations.filter((o) => o.name !== "confirm"), takesIt] },
+      ),
+    ).toEqual([]);
+  });
+
   it("needs {{link.url}} in the text of a linking mail", () => {
     const out = problems({
       htmlonly: {
