@@ -36,7 +36,12 @@ import { z } from "zod";
 import { lookupPricing } from "../ai/pricing-cache.js";
 import { recordAudit } from "../audit.js";
 import { requiresApproverPermission } from "./_approver-permission.js";
-import { gatewaySettingsInput, getGatewaySettingsOp, setGatewaySettingsOp } from "./gateway.js";
+import {
+  gatewaySettingsInput,
+  getGatewaySettingsOp,
+  powCostText,
+  setGatewaySettingsOp,
+} from "./gateway.js";
 import { applyGatewayMailProposal } from "./mail/gateway.js";
 import { applyMailCapsProposal } from "./mail_caps.js";
 import {
@@ -325,7 +330,22 @@ export const proposeSetGatewaySettingsOp = defineOperation({
     const summary = Object.entries(changes)
       .map(([k, c]) => `${k}: ${JSON.stringify(c.from)} → ${JSON.stringify(c.to)}`)
       .join("; ");
-    return queueProposal(tx, ctx, "set_gateway_settings", input, { changes, summary }, op, summary);
+    // #1864 — the Owner approves the wait a visitor gets, not a hex string.
+    const powCost =
+      m.merged.captchaProvider === "pow" &&
+      (changes.captchaPowTargetPrefix !== undefined || changes.captchaProvider !== undefined)
+        ? powCostText(m.merged.captchaPowTargetPrefix)
+        : null;
+    const shown = powCost ? `${summary} (proof-of-work ${powCost})` : summary;
+    return queueProposal(
+      tx,
+      ctx,
+      "set_gateway_settings",
+      input,
+      { changes, summary: shown, ...(powCost ? { powCost } : {}) },
+      op,
+      shown,
+    );
   },
 });
 

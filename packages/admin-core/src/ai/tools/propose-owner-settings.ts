@@ -20,7 +20,7 @@
  */
 
 import { z } from "zod";
-import type { getGatewaySettingsOp } from "../../ops/gateway.js";
+import { type getGatewaySettingsOp, powCostText } from "../../ops/gateway.js";
 import { proposeMailCapsInput } from "../../ops/mail_caps.js";
 import {
   proposeAiBudgetInput,
@@ -71,7 +71,7 @@ export const proposeSetGatewaySettingsTool = makeProposeTool({
   when:
     "Propose public API gateway settings: captcha / proof-of-work on visitor writes (forms, comments, signups) and max body size.\n" +
     "DO NOT USE FOR: per-plugin rate limits -> `tune_rate_limit`.\n" +
-    "CORE RULES: read current values (`get_gateway_settings`), send ONLY what changes (rest kept); fails if nothing would change.",
+    "CORE RULES: read current values (`get_gateway_settings`), send ONLY what changes (rest kept); fails if nothing would change. A proof-of-work target is a wait for every visitor write: a lower value or more digits is harder (000fff ≈ 4,096 tries, 0000 ≈ 65,536, each extra 0 x16); name the wait from the proposal's powCost to the operator.",
   schema: proposeGatewaySettingsInput,
   summarize: (_input, preview) => `gateway: ${String(preview.summary ?? "settings change")}`,
 });
@@ -178,13 +178,15 @@ export const listAiPricingTool = makeReadTool({
 export const getGatewaySettingsTool = makeReadTool({
   name: "get_gateway_settings",
   description:
-    "Read public API gateway settings (captcha, proof-of-work, max body) and `refreshPings`: per gateway, whether it took the admin's last refresh ping after a publish (lastErrorAt later than lastOkAt = it missed it and may serve older published state; tell the operator the reason). Use before `propose_set_gateway_settings`.",
+    "Read public API gateway settings (captcha, proof-of-work with `powCost`: the tries and the wait a target costs a visitor on a phone, max body) and `refreshPings`: per gateway, whether it took the admin's last refresh ping after a publish (lastErrorAt later than lastOkAt = it missed it and may serve older published state; tell the operator the reason). Use before `propose_set_gateway_settings`.",
   opName: "gateway.get_settings",
   input: noInput,
   format: (value) => {
     const v = value as OpValue<typeof getGatewaySettingsOp>;
     const { cookieSecretSet: _secret, ...s } = v.settings;
-    return JSON.stringify({ ...s, refreshPings: v.refreshPings });
+    // #1864 — what the proof-of-work target costs a visitor, in words.
+    const powCost = s.captchaProvider === "pow" ? powCostText(s.captchaPowTargetPrefix) : null;
+    return JSON.stringify({ ...s, ...(powCost ? { powCost } : {}), refreshPings: v.refreshPings });
   },
 });
 

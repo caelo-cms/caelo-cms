@@ -6538,7 +6538,7 @@
     },
     {
       "name": "get_gateway_settings",
-      "description": "Read public API gateway settings (captcha, proof-of-work, max body) and `refreshPings`: per gateway, whether it took the admin's last refresh ping after a publish (lastErrorAt later than lastOkAt = it missed it and may serve older published state; tell the operator the reason). Use before `propose_set_gateway_settings`.",
+      "description": "Read public API gateway settings (captcha, proof-of-work with `powCost`: the tries and the wait a target costs a visitor on a phone, max body) and `refreshPings`: per gateway, whether it took the admin's last refresh ping after a publish (lastErrorAt later than lastOkAt = it missed it and may serve older published state; tell the operator the reason). Use before `propose_set_gateway_settings`.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -6722,7 +6722,7 @@
     },
     {
       "name": "propose_set_gateway_settings",
-      "description": "Propose public API gateway settings: captcha / proof-of-work on visitor writes (forms, comments, signups) and max body size.\nDO NOT USE FOR: per-plugin rate limits -> `tune_rate_limit`.\nCORE RULES: read current values (`get_gateway_settings`), send ONLY what changes (rest kept); fails if nothing would change.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
+      "description": "Propose public API gateway settings: captcha / proof-of-work on visitor writes (forms, comments, signups) and max body size.\nDO NOT USE FOR: per-plugin rate limits -> `tune_rate_limit`.\nCORE RULES: read current values (`get_gateway_settings`), send ONLY what changes (rest kept); fails if nothing would change. A proof-of-work target is a wait for every visitor write: a lower value or more digits is harder (000fff ≈ 4,096 tries, 0000 ≈ 65,536, each extra 0 x16); name the wait from the proposal's powCost to the operator.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6745,7 +6745,7 @@
           "captchaPowTargetPrefix": {
             "type": "string",
             "pattern": "^[0-9a-f]{1,16}$",
-            "description": "Proof-of-work difficulty: the hash's first hex digits must be at most this. Each leading 0 makes it 16x harder (000fff: 1 hash in 4,096 qualifies)."
+            "description": "Proof-of-work difficulty (hex). A visitor's browser tries hashes until one's first digits, as many as this has, are at most this number: on average 16^length / (value + 1) tries. 000fff = 4,096 tries (well under a second on a mid-range phone); 0000 = 65,536 (about 3 s); each extra leading 0 is 16x more. Fewer digits or a higher value is easier. Stay at or below about 100,000 tries: the visitor waits that long on every form, comment or sign-up."
           }
         },
         "additionalProperties": false

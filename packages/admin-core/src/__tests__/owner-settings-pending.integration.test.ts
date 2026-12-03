@@ -608,6 +608,25 @@ describe("owner_settings — gateway settings", () => {
     expect(JSON.stringify(noop)).toContain("nothing to change");
   });
 
+  it("shows the Owner the wait a proof-of-work target costs a visitor (#1864)", async () => {
+    const proposed = value<{ preview: { summary: string; powCost?: string } }>(
+      await execute(registry, adapter, AI, "owner_settings.propose_set_gateway_settings", {
+        captchaProvider: "pow",
+        captchaPowTargetPrefix: "00000",
+      }),
+    );
+    expect(proposed.preview.powCost).toBe(
+      "00000: about 1,048,576 tries per visitor write, about 52 s on a mid-range phone (too long: visitors give up)",
+    );
+    expect(proposed.preview.summary).toContain("proof-of-work 00000: about 1,048,576 tries");
+    const body = value<{ preview: { powCost?: string } }>(
+      await execute(registry, adapter, AI, "owner_settings.propose_set_gateway_settings", {
+        maxBodyBytes: 47_000,
+      }),
+    );
+    expect(body.preview.powCost).toBeUndefined();
+  });
+
   it("applies only the proposed fields, merged onto the row as it is at approve time", async () => {
     const before = value<{ settings: Record<string, unknown> }>(
       await execute(registry, adapter, OWNER, "gateway.get_settings", {}),
