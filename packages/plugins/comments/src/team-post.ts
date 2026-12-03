@@ -15,8 +15,7 @@
  * (`pages.search`): the panel's user knows the page, not its id.
  */
 
-import type { PluginAdminQuery, PluginContextTier1 } from "@caelo-cms/plugin-sdk";
-import { z } from "zod";
+import { type PluginAdminQuery, type PluginContextTier1, z } from "@caelo-cms/plugin-sdk";
 import { MAX_AUTHOR_LENGTH, MAX_CONTENT_LENGTH } from "./runtime.js";
 
 /** Markup in a team post: the page shows text, so tags would show as text. */

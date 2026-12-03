@@ -60,7 +60,13 @@ const OUTDATED_MARKUP_1893: Readonly<Record<string, Classification>> = {
 
 /** Every (plugin, core op) pair a shipped plugin names, classified. */
 const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classification>>>> = {
-  comments: OUTDATED_MARKUP_1893,
+  comments: {
+    ...OUTDATED_MARKUP_1893,
+    "pages.search": {
+      notBackground:
+        "post_team (#1329): the Owner's panel form or the chat tool finds the page a team post goes under by its words, once per post",
+    },
+  },
   "consent-manager": {
     // #1843 — its draft-feed handler reads no instance: the feed hands them.
     "modules.list": {

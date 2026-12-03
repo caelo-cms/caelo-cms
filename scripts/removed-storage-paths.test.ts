@@ -52,6 +52,10 @@ type RemovedName = keyof typeof REMOVED;
 
 /** Files that must still name a removed thing, by name, and why. */
 const ALLOWED: Readonly<Record<string, Partial<Record<RemovedName, string>>>> = {
+  "packages/admin-core/src/__tests__/contract-1079-cms-admin-schema-grants.integration.test.ts": {
+    cms_admin_schema:
+      "replays the contract migration 1079 that deletes the retired capability's receipts",
+  },
   "packages/plugin-sdk/src/index.ts": {
     adminSchema: "the manifest refuses the field with its next step (z.never)",
     tableKinds: "the manifest refuses the field with its next step (z.never)",

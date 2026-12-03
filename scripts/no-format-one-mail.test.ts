@@ -60,6 +60,9 @@ const ALLOWED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "packages/plugin-host/src/tables/tables-gateway.integration.test.ts": {
     confirm_token: "seeds the format-1 rows the legacy step moves into the format-2 table",
   },
+  "packages/plugin-sdk/src/removed-storage-fields.test.ts": {
+    mailTemplates: "tests that a stored manifest naming it is read as a removed declaration",
+  },
   "scripts/no-format-one-mail.test.ts": {
     mail_outbox: "this guard",
     "email/outbox": "this guard",
