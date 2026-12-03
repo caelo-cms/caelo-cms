@@ -208,7 +208,7 @@ export function columnValueSchema(spec: TableColumnSpec): z.ZodType<unknown> {
 }
 
 /** Whether a column may hold NULL on the admin twin (only `timestamp` is required there). */
-function nullable(spec: TableColumnSpec): boolean {
+export function columnAcceptsNull(spec: TableColumnSpec): boolean {
   return columnKind(spec) !== "timestamp";
 }
 
@@ -227,7 +227,7 @@ export function tableValueProblem(
     const spec = decl.columns[column];
     if (spec === undefined) continue;
     if (value === null) {
-      if (nullable(spec)) continue;
+      if (columnAcceptsNull(spec)) continue;
       return `${table}.${column} may not be null`;
     }
     const parsed = columnValueSchema(spec).safeParse(value);

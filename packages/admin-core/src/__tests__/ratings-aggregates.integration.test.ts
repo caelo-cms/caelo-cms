@@ -7,8 +7,8 @@
  *
  * - the legacy step takes over a 1.x install: the old public averages are
  *   copied into the admin's `rating_aggregates` once and the public tables
- *   are dropped from both databases; the votes in the old inbox are
- *   collected;
+ *   are dropped from both databases; the votes in the old inbox move into
+ *   the admin with their time before the inbox becomes the outside twin;
  * - the visitor roles may only add a vote: no read, change or delete of a
  *   vote, and no average outside at all;
  * - the worker collects first and counts live votes only (a consented

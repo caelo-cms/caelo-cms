@@ -5,8 +5,9 @@
  * Postgres, through the real loader:
  *
  *   - the legacy step moves a format-1 install: the registered forms stay
- *     in the admin (`forms` gains `mail_answers`), and the old public inbox
- *     is altered in place and collected into the admin, the live site's;
+ *     in the admin (`forms` gains `mail_answers`), and the old public
+ *     inbox's messages move into the admin as the live site's, with their
+ *     date and the status the team set, before the inbox is altered in place;
  *   - `save_forms` reads a form module through the plugin's `modules.list`
  *     grant and stores its fields and mail setting in the `forms` table;
  *     a change of the module replaces them on the next save;
@@ -261,7 +262,7 @@ afterAll(async () => {
 setDefaultTimeout(120_000);
 
 describe("forms on the admin (#1829, epic #1893)", () => {
-  it("moves a format-1 install: the forms stay registered, the old inbox is collected as the live site's", async () => {
+  it("moves a format-1 install: the forms stay registered, the old inbox moves in as the live site's, with its date and status", async () => {
     await seedFormatOne();
     // The new version waits for the Owner's approval; nothing of it runs before.
     await boot(formsPlugin);
@@ -279,7 +280,7 @@ describe("forms on the admin (#1829, epic #1893)", () => {
         fields: ["message (textarea, required)"],
       }),
     ]);
-    // The panel's read collects what waits outside first.
+    // The message sent on 1 October and marked read stays so.
     const inbox = (await op(OWNER, "list_submissions", {})) as {
       submissions: {
         id: string;
@@ -287,11 +288,31 @@ describe("forms on the admin (#1829, epic #1893)", () => {
         page_id: string;
         environment: string;
         data: unknown;
+        status: string;
+        created_at: string;
       }[];
     };
     expect(
-      inbox.submissions.map((s) => [s.id, s.form_slug, s.page_id, s.environment, s.data]),
-    ).toEqual([[OLD_ID, FORM_SLUG, PAGE_ID, "live", { message: "From the old inbox." }]]);
+      inbox.submissions.map((s) => [
+        s.id,
+        s.form_slug,
+        s.page_id,
+        s.environment,
+        s.data,
+        s.status,
+        new Date(s.created_at).toISOString(),
+      ]),
+    ).toEqual([
+      [
+        OLD_ID,
+        FORM_SLUG,
+        PAGE_ID,
+        "live",
+        { message: "From the old inbox." },
+        "read",
+        "2026-10-01T12:00:00.000Z",
+      ],
+    ]);
     // Nothing waits outside any more, and a second load moves nothing twice.
     const left = await as(PUBLIC_URL as string, (tx) =>
       tx.unsafe(`SELECT count(*)::int AS n FROM "${SCHEMA}".form_submissions`),

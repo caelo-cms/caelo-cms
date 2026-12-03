@@ -9,17 +9,14 @@
  * Then the shipped format-2 plugin loads in its place, and the loader's
  * legacy step (`plugin-host/src/tables/legacy.ts`) moves the data:
  *
- * - the old inbox `search_events` is altered in place and its rows are
- *   collected like new ones, the staging site's marked as test data;
+ * - the old inbox `search_events` has its rows copied into the admin with
+ *   their time, the staging site's marked as test data
+ *   (`plugin-host/src/tables/legacy-history.ts`), then is altered in place;
  * - the admin tables keep their names and rows (now without a draft).
  *
- * What the legacy step does not keep (the known host behaviour, not fixed
- * here): a collected legacy row's `created_at` is clamped into the collect
- * window, so a search older than a day reads as about a day old. The test
- * asserts the rows and their values, never their old times. The format-1
- * `public_settings` table is not declared any more and stays behind
- * unused in the admin database; its published copy is left to the final
- * clean-up of the epic.
+ * The format-1 `public_settings` table is not declared any more and stays
+ * behind unused in the admin database; its published copy is left to the
+ * final clean-up of the epic.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -223,12 +220,14 @@ beforeAll(async () => {
   await asVisitor(VISITOR_URL as string, search("Preise", 3));
   await asVisitor(VISITOR_URL as string, search("Rabattcode", 0));
   await asVisitor(STAGING_VISITOR_URL as string, search("Testsuche", 1));
-  // A search counted three days ago (its time is clamped on the way in).
-  await as(PUBLIC_URL as string, "system", (tx) =>
-    tx.unsafe(
+  // A search counted three days ago (it keeps its time through the update).
+  const formatOneId = await pluginId();
+  await as(PUBLIC_URL as string, "system", async (tx) => {
+    await tx`SELECT set_config('caelo.plugin_id', ${formatOneId}, true)`;
+    await tx.unsafe(
       `UPDATE plugin_site_search.search_events SET created_at = now() - interval '3 days' WHERE text = 'Rabattcode'`,
-    ),
-  );
+    );
+  });
   // The admin rows, written as the plugin wrote them (its own storage, main line).
   const id = await pluginId();
   await as(ADMIN_URL as string, "plugin", async (tx) => {
@@ -293,6 +292,14 @@ describe("the site search's data after the move to manifest format 2 (#1893)", (
       { text: "Rabattcode", environment: "live", results: 0, lang: "de", day: "2026-11-30" },
       { text: "Testsuche", environment: "staging", results: 1, lang: "de", day: "2026-11-30" },
     ]);
+    // The search counted three days ago is still three days old.
+    const id = await pluginId();
+    const [rabattcode] = (await as(ADMIN_URL as string, "system", async (tx) => {
+      await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
+      return tx`SELECT created_at FROM plugin_site_search.search_events WHERE text = 'Rabattcode'`;
+    })) as { created_at: Date }[];
+    const age = Date.now() - (rabattcode?.created_at.getTime() ?? Date.now());
+    expect(age).toBeGreaterThan(71 * 60 * 60 * 1000);
     // Nothing waits outside any more.
     for (const url of [PUBLIC_URL, STAGING_URL]) {
       const [left] = (await as(url as string, "system", (tx) =>
