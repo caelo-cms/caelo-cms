@@ -72,6 +72,7 @@ describe("#1845 — a plugin that runs without part of its release", () => {
     expect(m).toContain('"old-notes" (its approved release declares changeConsumer');
     expect(m).toContain("reload_plugin");
     expect(m).toContain("have the Owner approve it");
+    expect(m).toContain("or deactivate it (Settings → Plugins), which lifts this block");
     const only = describePluginProblems([partly]);
     expect(only).not.toContain("not running");
     expect(only).not.toContain("reload_plugin");

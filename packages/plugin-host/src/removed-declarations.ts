@@ -2,10 +2,12 @@
 
 /**
  * #1843, #1845 — manifest fields Caelo removed that an installed plugin's
- * approved release may still declare: `changeConsumer` (an installed plugin
- * could declare one since #1729) and `auditFindingsOperation`. The SDK
- * refuses both, so a new submission or a new version that names one is
- * refused when it is staged, with the next step.
+ * approved release may still declare: `changeConsumer` and
+ * `pageOutputObserver` (an installed plugin could declare them since #1729,
+ * with the `change_journal` and `page_output` grants) and
+ * `auditFindingsOperation`. The SDK refuses all three, so a new submission
+ * or a new version that names one is refused when it is staged, with the
+ * next step.
  *
  * An update must not stop a plugin that runs (the coordinating session's
  * decision on #1845, for the maintainer to confirm; the host never switches
@@ -25,13 +27,15 @@
  */
 
 /** A field #1843 removed from the plugin manifest. */
-export type RemovedDeclaration = "auditFindingsOperation" | "changeConsumer";
+export type RemovedDeclaration = "auditFindingsOperation" | "changeConsumer" | "pageOutputObserver";
 
 /** Each removed field, and what of the plugin does not run without it. */
 const REMOVED: Readonly<Record<RemovedDeclaration, string>> = {
   auditFindingsOperation: "its Stage-audit page checks (auditFindingsOperation)",
   changeConsumer:
     "its change consumer (changeConsumer), so the rows it derives from site changes are not kept current",
+  pageOutputObserver:
+    "its page-output observer (pageOutputObserver), so the rows or search entries it derives from the staged pages are not kept current",
 };
 
 /** The removed fields `manifest` declares, in name order. */
@@ -71,10 +75,22 @@ export function runsWithoutReason(removed: readonly RemovedDeclaration[]): strin
           'page findings from a stage subscription with details ["audit"], and checks across pages in siteAuditOperation, in place of auditFindingsOperation',
         ]
       : []),
+    ...(removed.includes("pageOutputObserver")
+      ? [
+          'a stage subscription to the pages (feed: "stage", details: ["output"]) in place of pageOutputObserver',
+        ]
+      : []),
   ];
+  // What it renders from rows those kept current (its page output, its
+  // baked data) shows them as they were when they stopped.
+  const stale =
+    removed.includes("changeConsumer") || removed.includes("pageOutputObserver")
+      ? "What it shows from those rows (its page output, its baked data) stays as it was until then. "
+      : "";
   return (
-    `its approved release declares ${fields}, which Caelo removed (#1843), so it runs without ${lacks}. ` +
-    `Ship a version on the content feed (${steps.join("; ")}) with submit_plugin, and the Owner approves it.`
+    `its approved release declares ${fields}, which Caelo removed (#1843), so it runs without ${lacks}. ${stale}` +
+    `Ship a version on the content feed (${steps.join("; ")}) with submit_plugin, and the Owner approves it. ` +
+    "Until then Publish live refuses; deactivating the plugin (Settings → Plugins) lifts that."
   );
 }
 

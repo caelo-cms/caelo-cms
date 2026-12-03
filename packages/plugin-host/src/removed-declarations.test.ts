@@ -31,11 +31,16 @@ const approved = {
     lines: "main",
   },
   auditFindingsOperation: "findings",
+  pageOutputObserver: { operation: "onChanges" },
 };
 
 describe("an approved release that declares removed fields (#1845)", () => {
   it("names them, and loads without them where the SDK refuses them", () => {
-    expect(removedDeclarationsOf(approved)).toEqual(["auditFindingsOperation", "changeConsumer"]);
+    expect(removedDeclarationsOf(approved)).toEqual([
+      "auditFindingsOperation",
+      "changeConsumer",
+      "pageOutputObserver",
+    ]);
     expect(pluginManifest.safeParse(approved).success).toBe(false);
     const parsed = pluginManifest.parse(withoutRemovedDeclarations(approved));
     expect(parsed.operations).toEqual(["onChanges", "rebuild", "findings"]);
@@ -44,7 +49,12 @@ describe("an approved release that declares removed fields (#1845)", () => {
   });
 
   it("leaves a manifest without them as it is", () => {
-    const { changeConsumer: _c, auditFindingsOperation: _a, ...current } = approved;
+    const {
+      changeConsumer: _c,
+      auditFindingsOperation: _a,
+      pageOutputObserver: _o,
+      ...current
+    } = approved;
     expect(removedDeclarationsOf(current)).toEqual([]);
     expect(withoutRemovedDeclarations(current)).toBe(current);
     for (const odd of [null, "x", [1]]) expect(removedDeclarationsOf(odd)).toEqual([]);
@@ -56,7 +66,11 @@ describe("an approved release that declares removed fields (#1845)", () => {
     expect(reason).toContain('feed: "draft"');
     expect(reason).not.toContain("auditFindingsOperation");
     expect(reason).toContain("submit_plugin");
+    expect(reason).toContain("deactivating the plugin (Settings → Plugins) lifts that");
+    expect(reason).toContain("stays as it was");
+    expect(runsWithoutReason(["auditFindingsOperation"])).not.toContain("stays as it was");
     expect(runsWithoutReason(["auditFindingsOperation"])).toContain("siteAuditOperation");
+    expect(runsWithoutReason(["pageOutputObserver"])).toContain('feed: "stage"');
   });
 
   it("keeps one note per loaded plugin, cleared by a load without them", () => {

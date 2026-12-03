@@ -3,8 +3,8 @@
 /**
  * #1845 — an update does not stop an installed plugin's visitor operations.
  *
- * #1843 removed `changeConsumer` and `auditFindingsOperation` from the
- * plugin manifest. A runtime-installed plugin whose release an Owner
+ * #1843 removed `changeConsumer`, `pageOutputObserver` and
+ * `auditFindingsOperation` from the plugin manifest. A runtime-installed plugin whose release an Owner
  * approved before that still declares them; the SDK refuses both, and the
  * gateway used to parse the published manifest with it, so after the update
  * it no longer attached the plugin and every visitor call of it failed.
@@ -99,6 +99,7 @@ const REMOVED = {
     lines: "main",
   },
   auditFindingsOperation: "findings",
+  pageOutputObserver: { operation: "onChanges" },
 };
 
 let adminAdapter: DatabaseAdapter;

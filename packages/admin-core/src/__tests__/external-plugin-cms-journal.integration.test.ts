@@ -15,7 +15,8 @@
  *   - a draft subscription without the cms_admin receipt is refused, and so
  *     is a manifest that still declares the removed `changeConsumer`;
  *   - #1845: a plugin whose release, approved before the update, still
- *     declares `changeConsumer` and `auditFindingsOperation` keeps running
+ *     declares `changeConsumer`, `pageOutputObserver` and
+ *     `auditFindingsOperation` keeps running
  *     after it, without them: the error is recorded and shown, Publish live
  *     refuses with the next step, and its version on the content feed,
  *     approved by the Owner, clears it.
@@ -550,18 +551,17 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     tier: 2,
     schema: {},
     adminSchema: { notes: { body: "text" } },
-    operations: ["add", "count", ...(feed ? ["feed"] : ["onChanges", "rebuild", "findings"])],
-    requestedCapabilities: [
-      "cms_admin_schema",
-      "change_journal",
-      "cms_admin",
-      ...(feed ? ["page_output"] : []),
+    operations: [
+      "add",
+      "count",
+      ...(feed ? ["feed"] : ["onChanges", "rebuild", "findings", "observe"]),
     ],
+    requestedCapabilities: ["cms_admin_schema", "change_journal", "cms_admin", "page_output"],
     capabilityReasons: {
       cms_admin_schema: "Keep notes",
       change_journal: "Follow its notes",
       cms_admin: "The draft feed reads through it",
-      ...(feed ? { page_output: "Receive its notes through the content feed" } : {}),
+      page_output: "Read the staged pages",
     },
     capabilityConstraints: { cms_admin: { operations: ["modules.list"] } },
     ...(feed
@@ -579,7 +579,7 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     `export default {slug:"${SLUG}",version:"${version}",tier:2,operations:{
       add: async (ctx, args) => ctx.adminQuery.insert("notes", { body: args.body }),
       count: async (ctx) => ({ n: (await ctx.adminQuery.list("notes", { limit: 100 })).length }),
-      ${feed ? "feed: async () => undefined," : "onChanges: async () => ({}), rebuild: async () => ({}), findings: async () => ({ findings: [] }),"}
+      ${feed ? "feed: async () => undefined," : "onChanges: async () => ({}), rebuild: async () => ({}), findings: async () => ({ findings: [] }), observe: async () => ({}),"}
     }};`;
   /** What main's release approved: the same artifact with the two fields #1843 removed. */
   const REMOVED = {
@@ -591,6 +591,7 @@ describe("#1845 — an update keeps running an installed plugin whose release de
       lines: "main",
     },
     auditFindingsOperation: "findings",
+    pageOutputObserver: { operation: "observe" },
   };
   /** The superuser: approved artifacts and their receipts are immutable by trigger. */
   const superuserUrl = () => {
@@ -651,7 +652,7 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     await run(SLUG, "add", { body: "after the update" }, main);
     expect(await run<{ n: number }>(SLUG, "count", {}, main)).toEqual({ n: 1 });
     expect(pluginsRunningWithout().map((p) => [p.slug, p.removed])).toEqual([
-      [SLUG, ["auditFindingsOperation", "changeConsumer"]],
+      [SLUG, ["auditFindingsOperation", "changeConsumer", "pageOutputObserver"]],
     ]);
     const errors = await adapter.withAdminTransaction(system, (tx) =>
       tx.execute(sql`
@@ -660,7 +661,12 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ phase: "register", error_class: "plugin" });
     const recorded = String((errors[0] as { message: string }).message);
-    for (const part of ["changeConsumer", "auditFindingsOperation", "submit_plugin"])
+    for (const part of [
+      "changeConsumer",
+      "auditFindingsOperation",
+      "pageOutputObserver",
+      "submit_plugin",
+    ])
       expect(recorded).toContain(part);
     const got = (await call("plugins.get", { slug: SLUG })) as {
       plugin: {
@@ -676,6 +682,7 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     expect(got.plugin.health.runsWithout?.declarations).toEqual([
       "auditFindingsOperation",
       "changeConsumer",
+      "pageOutputObserver",
     ]);
     expect(got.plugin.health.runsWithout?.reason).toContain("Ship a version on the content feed");
     expect(got.plugin.health.recentErrors.map((e) => e.message)).toEqual([recorded]);

@@ -158,7 +158,9 @@ export function describePluginProblems(problems: ReadonlyArray<DeployPluginProbl
         ]
       : []),
     ...(partly.length > 0
-      ? ["ship the version on the content feed it names and have the Owner approve it"]
+      ? [
+          "ship the version on the content feed it names and have the Owner approve it, or deactivate it (Settings → Plugins), which lifts this block",
+        ]
       : []),
   ];
   return (
