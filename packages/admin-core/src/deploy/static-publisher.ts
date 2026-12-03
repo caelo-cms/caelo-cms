@@ -31,7 +31,7 @@
  */
 
 import type { PhaseTiming, RedirectTableRow, RobotsRules } from "@caelo-cms/shared";
-import type { DeployTarget } from "@caelo-cms/static-generator";
+import type { AssetReferences, DeployTarget } from "@caelo-cms/static-generator";
 import type { UnservedRedirectTarget } from "./redirect-sync-plan.js";
 
 /**
@@ -105,6 +105,15 @@ export interface StaticPublisher {
   readonly servesCurrentDir: boolean;
 
   /**
+   * #1877 — true when Publish live copies the staged build from the staging
+   * slot the Stage filled (GCS). The promote then holds the staging
+   * publication lease while it copies, so no Stage refills that slot
+   * meanwhile. Absent: the staged build lives where no Stage writes (a
+   * Hosting version, a self-hosted build directory).
+   */
+  readonly promoteReadsStagingSlot?: true;
+
+  /**
    * #1271 — start putting a build into the provider while the generator
    * writes it: each served file goes to the provider's staging version as it
    * is written, so no build ever lands on the admin's disk (`/tmp` is memory
@@ -148,10 +157,11 @@ export interface StaticPublisher {
 
   /**
    * Promote the staged build into the destination target. For
-   * self-hosted this is the existing copyTreeExcept + syncContents
-   * sequence into `<dst.outDir>/current/`. For cloud this is a
-   * cross-bucket server-side object copy from the private staging
-   * bucket to the public static bucket. Per-target overrides
+   * self-hosted an overlay of hard links to the staged build, mirrored
+   * into `<dst.outDir>/current/` by links (#1884: nothing is copied). For
+   * GCS a server-side copy of what differs from the live manifest, out of
+   * the staging slot (#1877); for Firebase a release of a copy of the staged
+   * Hosting version. Per-target overrides
    * (robots.txt, routing-manifest.json) are applied so production's
    * robots reads `index` — with the `Sitemap:` line when the build
    * carries a sitemap.xml — even when promoting a `noindex` staging
@@ -345,14 +355,27 @@ export interface BuildUploadFile {
   readonly alwaysUpload?: true;
 }
 
-/** A build being put into the provider as it is written (#1271). */
+/**
+ * A build being put into the provider as it is written (#1271).
+ *
+ * #1877 — `put` takes a file into the upload's bounded window and returns;
+ * the uploads run behind it, many at once, while the generator composes
+ * the next pages. A failed upload fails the next `put` and the publish.
+ */
 export interface BuildUpload {
   /**
-   * Take one served file. Resolves once the provider has it or knows it,
-   * or once it is queued within the upload's bounded batch — never after
-   * holding more than that batch.
+   * Take one served file. Resolves once the upload holds it within its
+   * bounded window of uploads in flight, not once the provider has it —
+   * never after holding more than that window. Rejects with the first
+   * failure of an earlier file.
    */
   put(file: BuildUploadFile): Promise<void>;
+  /**
+   * #1877 — the build's description, streamed with its files instead of
+   * written to disk: the media and fonts it references, which the publish
+   * delivers from their stores.
+   */
+  describe(references: AssetReferences): void;
   /** Give the upload up (the build failed); nothing it took is served. */
   abort(): Promise<void>;
 }

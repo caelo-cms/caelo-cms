@@ -32,6 +32,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +52,7 @@ import * as realGcsStorage from "@google-cloud/storage";
 import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
 import { mediaDeliveryFor, retainedBuildsFor } from "../deploy/build-cleanup.js";
+import { uploadOutput } from "../deploy/build-upload-intake.js";
 import { setStagingBucketForTests } from "../deploy/staging-slots.js";
 import type { BuildUpload, StaticPublisher } from "../deploy/static-publisher.js";
 import { firebaseHostingPublisher } from "../deploy/static-publisher-firebase.js";
@@ -249,24 +251,12 @@ async function stageAndPublish(h: Harness): Promise<Published> {
       retainBuilds: retainedBuildsFor(publisher),
       mediaDelivery: mediaDeliveryFor(publisher),
       // The admin side of the generator's file stream (generator-subprocess.ts).
-      ...(upload
-        ? {
-            output: {
-              local: false,
-              write: (f) =>
-                h.inEnv(() =>
-                  upload.put({
-                    relPath: f.relPath,
-                    body: typeof f.content === "string" ? Buffer.from(f.content) : f.content,
-                    ...(f.contentType ? { contentType: f.contentType } : {}),
-                    ...(f.alwaysUpload ? { alwaysUpload: true } : {}),
-                  }),
-                ),
-            },
-          }
-        : {}),
+      ...(upload ? { output: uploadOutput(upload, h.inEnv) } : {}),
     }),
   );
+  // #1877 — an uploading publisher's build writes nothing to the local
+  // disk (memory on Cloud Run): not a page, not its description.
+  if (upload) expect(existsSync(built.buildDir)).toBe(false);
   return h.inEnv(async () => {
     const staged = await publisher.publishStaging({
       buildDir: built.buildDir,

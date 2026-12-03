@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncContents } from "./sync-contents.js";
@@ -78,5 +78,47 @@ describe("syncContents", () => {
     expect(await readFile(join(dst, "p-299/index.html"), "utf8")).toBe("new 299");
     expect(await readFile(join(dst, "p-0/index.html"), "utf8")).toBe("new 0");
     expect(await readFile(join(dst, "deep/a/b/leaf"), "utf8")).toBe("file now");
+  });
+
+  it("#1877 links every file instead of copying it, and keeps what is already the same file", async () => {
+    const src = await tree({ "index.html": "home", "p/index.html": "page" });
+    const dst = await tree({ "index.html": "old home" });
+    const first = await syncContents(src, dst);
+    expect(first).toEqual({ linked: 2, kept: 0, removed: 0 });
+    // The same file under two names: nothing was copied.
+    for (const rel of ["index.html", "p/index.html"]) {
+      const [a, b] = await Promise.all([stat(join(src, rel)), stat(join(dst, rel))]);
+      expect(b.ino).toBe(a.ino);
+    }
+    // Synced again (a rollback to the build `dst` mirrors): nothing to do.
+    expect(await syncContents(src, dst)).toEqual({ linked: 0, kept: 2, removed: 0 });
+    expect(await listing(dst)).toEqual(["index.html", "p/", "p/index.html"]);
+  });
+
+  it("#1877 replaces a file by a rename, so the build it came from stays as it was", async () => {
+    const first = await tree({ "index.html": "build 1" });
+    const second = await tree({ "index.html": "build 2" });
+    const dst = await tree({});
+    await syncContents(first, dst);
+    await syncContents(second, dst);
+    expect(await readFile(join(dst, "index.html"), "utf8")).toBe("build 2");
+    // A copy over the shared file would have rewritten build 1's archive.
+    expect(await readFile(join(first, "index.html"), "utf8")).toBe("build 1");
+    // No temporary name is left behind.
+    expect(await listing(dst)).toEqual(["index.html"]);
+  });
+
+  it("#1877 takes the source's files from the caller, without walking it", async () => {
+    const src = await tree({ "a.html": "a", "b/index.html": "b", "not-listed.html": "x" });
+    const dst = await tree({ "stale.html": "s" });
+    const summary = await syncContents(src, dst, ["a.html", "b/index.html"]);
+    expect(summary).toEqual({ linked: 2, kept: 0, removed: 1 });
+    expect(await listing(dst)).toEqual(["a.html", "b/", "b/index.html"]);
+  });
+
+  it("refuses to mirror a source that does not exist (it would empty what is served)", async () => {
+    const dst = await tree({ "index.html": "served" });
+    await expect(syncContents(join(dst, "missing-build"), dst)).rejects.toThrow();
+    expect(await readFile(join(dst, "index.html"), "utf8")).toBe("served");
   });
 });

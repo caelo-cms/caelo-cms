@@ -8,12 +8,21 @@
 
 import { Writable } from "node:stream";
 import type { Bucket, File } from "@google-cloud/storage";
+import { crc32cBase64 } from "../../deploy/crc32c.js";
 
 /** The fake and what was written into it. */
 export interface FakeStagingBucket {
   readonly bucket: Bucket;
   readonly objects: Map<string, Buffer>;
   readonly writes: string[];
+  /** #1877 — the options of every write (`save` or a write stream), in order. */
+  readonly writeOptions: Record<string, unknown>[];
+  /** #1877 — `getFiles` calls: a listing of the slot. */
+  readonly listings: { count: number };
+  /** #1877 — the most writes in flight at once. */
+  readonly peak: { writes: number };
+  /** #1877 — statuses the next writes fail with, one each, in order (a 429 under load). */
+  readonly faults: number[];
 }
 
 /**
@@ -25,8 +34,30 @@ export function fakeStagingBucket(
   opts: {
     keepBodies?: boolean;
     onSave?: (name: string, body: string | Buffer | Uint8Array) => void;
+    /** #1877 — how long each write takes, so writes in flight overlap. */
+    latencyMs?: number;
   } = {},
 ): FakeStagingBucket {
+  const writeOptions: Record<string, unknown>[] = [];
+  const faults: number[] = [];
+  const listings = { count: 0 };
+  const peak = { writes: 0 };
+  let inFlight = 0;
+  /** One write, counted in flight from its start to its end. */
+  const asWrite = async (run: () => void): Promise<void> => {
+    inFlight += 1;
+    peak.writes = Math.max(peak.writes, inFlight);
+    try {
+      if (opts.latencyMs) await Bun.sleep(opts.latencyMs);
+      const fault = faults.shift();
+      if (fault !== undefined) {
+        throw Object.assign(new Error(`fake staging bucket: HTTP ${fault}`), { code: fault });
+      }
+      run();
+    } finally {
+      inFlight -= 1;
+    }
+  };
   const keep = (name: string) => opts.keepBodies !== false || name.endsWith(".manifest.json");
   const objects = new Map<string, Buffer>();
   const generations = new Map<string, number>();
@@ -58,13 +89,24 @@ export function fakeStagingBucket(
         }
         return [{ generation: String(generations.get(name)) }];
       },
-      async save(body: string | Buffer | Uint8Array) {
+      async save(body: string | Buffer | Uint8Array, options: Record<string, unknown> = {}) {
         opts.onSave?.(name, body);
-        writes.push(name);
-        stored(name, keep(name) ? Buffer.from(body) : Buffer.alloc(0));
+        writeOptions.push(options);
+        await asWrite(() => {
+          // As Cloud Storage: a CRC32C sent along must be the body's.
+          const sent = (options.metadata as { crc32c?: string } | undefined)?.crc32c;
+          if (sent !== undefined && sent !== crc32cBase64(Buffer.from(body))) {
+            throw Object.assign(new Error(`fake staging bucket: wrong CRC32C for ${name}`), {
+              code: 400,
+            });
+          }
+          writes.push(name);
+          stored(name, keep(name) ? Buffer.from(body) : Buffer.alloc(0));
+        });
         return [{}];
       },
-      createWriteStream() {
+      createWriteStream(options: Record<string, unknown> = {}) {
+        writeOptions.push(options);
         const chunks: Buffer[] = [];
         return new Writable({
           write(chunk, _enc, done) {
@@ -72,9 +114,10 @@ export function fakeStagingBucket(
             done();
           },
           final(done) {
-            writes.push(name);
-            stored(name, keep(name) ? Buffer.concat(chunks) : Buffer.alloc(0));
-            done();
+            asWrite(() => {
+              writes.push(name);
+              stored(name, keep(name) ? Buffer.concat(chunks) : Buffer.alloc(0));
+            }).then(() => done(), done);
           },
         });
       },
@@ -83,8 +126,9 @@ export function fakeStagingBucket(
     name: "fake-staging",
     file,
     async getFiles({ prefix }: { prefix?: string } = {}) {
+      listings.count += 1;
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes };
+  return { bucket, objects, writes, writeOptions, listings, peak, faults };
 }
