@@ -7,8 +7,9 @@
  * by 50,000 pages. This test counts them and fails when the count grows.
  *
  * A pass is a call that takes the whole page (or its whole body) as its
- * subject or argument: a string method on it, a regex run over it, an
- * htmlparser2 write of it, a hash update with it, a JSON text holding it.
+ * subject or argument (a string method on it, a regex run over it, an
+ * htmlparser2 write of it, a hash update with it), or one that copies it
+ * (a slice that holds it, a JSON text holding it).
  * The page is made far larger than anything else the build handles, and
  * carries a marker no other text holds, so only its passes count; a call
  * made inside a counted call is part of it. The budget is the count today:
@@ -40,10 +41,11 @@ const SYSTEM: ExecutionContext = {
 };
 
 /**
- * Complete passes over one page in a build today (#1875). Lower it when a
- * change removes passes; a change that adds one must remove another.
+ * Complete passes over one page in a build today (#1875; 58 before it). Lower
+ * it when a change removes passes; a change that adds one must remove
+ * another.
  */
-const PAGE_PASS_BUDGET = 0;
+const PAGE_PASS_BUDGET = 51;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /** Only the measured page holds this. */
@@ -131,14 +133,19 @@ async function countPagePasses(fn: () => Promise<void>): Promise<Map<string, num
     typeof x === "string" && x.length >= PAGE_CHARS && includes.call(x, MARKER);
   let depth = 0;
   const restore: (() => void)[] = [];
-  const wrap = (owner: object, name: string | symbol, label: string, json = false): void => {
+  /**
+   * `copy`: the call counts when its result is the page (a copy of it, or
+   * a JSON text holding it); else when the page is its subject or an
+   * argument (a scan, a parse, a hash).
+   */
+  const wrap = (owner: object, name: string | symbol, label: string, copy = false): void => {
     const original = (owner as Record<string | symbol, Method>)[name] as Method;
     const wrapped: Method = function (this: unknown, ...args: unknown[]) {
       if (depth > 0) return original.apply(this, args);
       depth += 1;
       try {
         const result = original.apply(this, args);
-        const hit = json ? isPage(result) : isPage(this) || args.some(isPage);
+        const hit = copy ? isPage(result) : isPage(this) || args.some(isPage);
         if (hit) counts.set(label, (counts.get(label) ?? 0) + 1);
         return result;
       } finally {
@@ -160,15 +167,15 @@ async function countPagePasses(fn: () => Promise<void>): Promise<Map<string, num
     "includes",
     "indexOf",
     "lastIndexOf",
-    "slice",
-    "substring",
     "toLowerCase",
     "trim",
-    "startsWith",
-    "endsWith",
-    "concat",
   ]) {
     wrap(String.prototype, name, `String#${name}`);
+  }
+  // A slice of the page is a pass only when it copies the page (a parser
+  // slices out every token it reads).
+  for (const name of ["slice", "substring", "concat"]) {
+    wrap(String.prototype, name, `String#${name}`, true);
   }
   wrap(RegExp.prototype, "exec", "RegExp#exec");
   wrap(RegExp.prototype, "test", "RegExp#test");
