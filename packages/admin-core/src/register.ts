@@ -7,9 +7,7 @@ import {
   readFontOp,
   resolveFontOp,
 } from "@caelo-cms/font-service";
-// The gateway runs these too, so they live in plugin-host (gateway-ops.ts, #634).
 import {
-  commentArchiveListForPageOp,
   registerImportRowOps,
   registerTableImportOps,
   setModuleTemplateValidator,
@@ -512,13 +510,6 @@ import {
   listPluginCapabilityGrantsOp,
   proposeRevokePluginCapabilityOp,
 } from "./ops/plugins/capability_proposals.js";
-import {
-  commentArchiveImportManyOp,
-  commentArchiveInsertOp,
-  commentArchivePostTeamOp,
-  commentArchiveRemoveImportOp,
-  commentArchiveStatsManyOp,
-} from "./ops/plugins/comment_archive.js";
 import { getDraftRowsOp, unseenDraftRowsOp } from "./ops/plugins/draft-rows.js";
 import {
   approvePluginInstallationOp,
@@ -1778,12 +1769,4 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rejectPluginOp);
   registry.register(revalidatePluginOp);
   registry.register(reloadPluginOp);
-  // v0.2.18 — comments long-term archive (cms_public is now ephemeral
-  // after moderation; long-term store + static-render reads land here).
-  registry.register(commentArchiveInsertOp);
-  registry.register(commentArchivePostTeamOp);
-  registry.register(commentArchiveListForPageOp);
-  registry.register(commentArchiveStatsManyOp);
-  registry.register(commentArchiveImportManyOp);
-  registry.register(commentArchiveRemoveImportOp);
 }

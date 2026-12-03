@@ -11,7 +11,6 @@
  *   - each environment gets its own cookie secret — the two databases share
  *     none;
  *   - redirects reach the staging database through the projection only;
- *   - a team post is published to both, never through the inbox;
  *   - the staging inbox is cleared, the live one and visitor state are not.
  */
 
@@ -24,7 +23,6 @@ import {
 } from "@caelo-cms/migrations/public-projection";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { SQL } from "bun";
-import { commentArchivePostTeamOp } from "../ops/plugins/comment_archive.js";
 import {
   drainProjectionOnce,
   publishProjectionOnce,
@@ -47,7 +45,6 @@ let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
 let pluginId = "";
 let pluginActorId = "";
-let pageId = "";
 
 async function onDb<T>(url: string, fn: (tx: SQL) => Promise<T>): Promise<T> {
   const client = new SQL(url);
@@ -133,18 +130,6 @@ beforeAll(async () => {
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(), label text,
       caelo_deleted_at timestamptz, caelo_chat_branch_id uuid)`);
     await tx.unsafe(`INSERT INTO "${SCHEMA}".cfg (label) VALUES ('v1')`);
-    const [tpl] = (await tx`
-      SELECT t.id::text AS id FROM templates t
-       WHERE t.deleted_at IS NULL
-         AND (SELECT count(*) FROM page_types pt
-               WHERE pt.deleted_at IS NULL AND pt.chat_branch_id IS NULL
-                 AND pt.definition->'templates' ? t.id::text) = 1
-       ORDER BY t.slug LIMIT 1`) as { id: string }[];
-    const [page] = (await tx`
-      INSERT INTO pages (slug, title, template_id, current_path, page_type_confirmed)
-      VALUES ('t1329-page', 'P', ${tpl?.id}::uuid, '/t1329-page', true)
-      RETURNING id::text AS id`) as { id: string }[];
-    pageId = page?.id ?? "";
     return id;
   });
   await publishProjectionOnce(adapter, staging, { declarations: DECLARATIONS });
@@ -153,8 +138,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await admin(async (tx) => {
     await tx`DELETE FROM projection_release_pointers`;
-    await tx`DELETE FROM comment_archive WHERE page_id = ${pageId}::uuid`;
-    await tx`DELETE FROM pages WHERE id = ${pageId}::uuid`;
     await tx`DELETE FROM redirects WHERE from_path = '/t1329-old'`;
     await tx`DELETE FROM actors WHERE id = ${pluginActorId}::uuid`;
     await tx`DELETE FROM plugins WHERE id = ${pluginId}::uuid`;
@@ -325,7 +308,7 @@ describe("a plugin's actor in a release a person or the AI starts (#1587)", () =
 
 describe("the immediate sections (#1329)", () => {
   it("each environment has its own cookie secret: the two databases share none", async () => {
-    await publishProjectionOnce(adapter, staging, { declarations: DECLARATIONS, comments: false });
+    await publishProjectionOnce(adapter, staging, { declarations: DECLARATIONS });
     const secret = async (db: typeof live) =>
       (
         (await db(
@@ -360,7 +343,6 @@ describe("the immediate sections (#1329)", () => {
       });
       await publishProjectionOnce(adapter, staging, {
         declarations: DECLARATIONS,
-        comments: false,
       });
       expect(await settingsOf(stagingDb)).toEqual({ rows: 0, marked: 0 });
       expect(await settingsOf(live)).toEqual({ rows: 1, marked: 1 });
@@ -370,7 +352,6 @@ describe("the immediate sections (#1329)", () => {
       });
       await publishProjectionOnce(adapter, staging, {
         declarations: DECLARATIONS,
-        comments: false,
       });
     }
     expect(await settingsOf(stagingDb)).toEqual({ rows: 1, marked: 1 });
@@ -389,44 +370,6 @@ describe("the immediate sections (#1329)", () => {
       )) as { to_path: string }[];
     expect(await found(stagingDb)).toEqual([{ to_path: "/t1329-new" }]);
     expect(await found(live)).toEqual([]);
-  });
-
-  it("a team post is written as approved under the user's name and published to both", async () => {
-    const human = await admin(async (tx) => {
-      const [a] = (await tx`
-        INSERT INTO actors (kind, display_name) VALUES ('human', 'Team Member')
-        RETURNING id::text AS id`) as { id: string }[];
-      return a?.id ?? "";
-    });
-    try {
-      const r = await adapter.runOperation(
-        commentArchivePostTeamOp,
-        { actorId: human, actorKind: "human", requestId: "t1329-post" },
-        { pageId, content: "Thanks for asking!" },
-      );
-      expect(r.ok).toBe(true);
-      await drainProjectionOnce(adapter, staging);
-      for (const db of [live, stagingDb]) {
-        const rows = (await db(
-          async (tx) =>
-            await tx`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid`,
-        )) as { author_name: string }[];
-        expect(rows).toEqual([{ author_name: "Team Member" }]);
-      }
-      // Only a human team member's actor can post as the team.
-      const notHuman = await adapter.runOperation(
-        commentArchivePostTeamOp,
-        { actorId: SYSTEM_ID, actorKind: "human", requestId: "t1329-system" },
-        { pageId, content: "forged" },
-      );
-      expect(notHuman.ok).toBe(false);
-    } finally {
-      await admin(async (tx) => {
-        await tx`DELETE FROM comment_archive WHERE page_id = ${pageId}::uuid`;
-        await tx`DELETE FROM audit_events WHERE actor_id = ${human}::uuid`;
-        await tx`DELETE FROM actors WHERE id = ${human}::uuid`;
-      });
-    }
   });
 });
 

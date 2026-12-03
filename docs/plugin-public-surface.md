@@ -59,7 +59,6 @@ The core building blocks (`PUBLIC_BLOCKS`, contracts in `PUBLIC_BLOCK_CONTRACTS`
 | `visitor-auth.signup`, `.verify-email`, `.login`, `.logout`, `.me`, `.request-password-reset`, `.reset-password` | Visitor accounts and sessions (#1334): mandatory e-mail verification, argon2id bounded per process, no account enumeration, single-use tokens, the per-account login throttle, cookie-only sessions. Locked from AI regeneration (CLAUDE.md §2). | `public_users`, `visitor_sessions`, `password_reset_tokens`, `email_verification_tokens`, `login_throttle` (visitor-state), `auth_config` (published), the `email` capability and the `verify_email` / `signup_existing_account` / `password_reset` templates |
 | `double-opt-in.subscribe`, `double-opt-in.confirm` | An address stored unconfirmed and a confirmation link mailed (one answer for every address, a still valid link mailed again), then redeemed before it expires (#1337). | `options.table` (visitor-state, with `email`, `email_hash`, `confirm_token`, `confirm_expires_at`, `confirmed_at`, `unsub_token`), `options.template`, `options.hours` |
 | `mail.unsubscribe` | The host-signed link of a mail the plugin sent (#1432): sets `options.column` of the row the token names, once. | `options.table`, `options.column` |
-| `comment-thread.read` | A page's approved comments from what the admin publishes after moderation. | the `cms_admin` capability |
 
 The manifest lint (`checkPublicRun`) refuses a run that reaches beyond the plugin: a table it does not declare (another plugin's, a core one), a column a table does not declare, a table of a kind the action may not touch, an admin table or column `visitorProjection` does not publish, a block whose tables, indexes, capability or templates are missing, reads and writes that do not cover the run, and a public operation that is also a code operation.
 
@@ -85,8 +84,9 @@ in `plugin-sdk/src/public-run-tables.ts`; the lint names what a table lacks):
 
 A block's mails are declared `on: { send: true }, to: { recipient: true }`.
 The block names each mail on the visitor-write hook event (`blockMails`);
-the gateway's mail hook sends it. `comment-thread.*` has no format-2 form:
-comments are page data.
+the gateway's mail hook sends it. `comment-thread.read` was removed
+(#1895): comments are page data, and a run naming it is refused with that
+next step.
 
 An account's address reaches the admin with the next collect; outside
 stay the hash, the password hash and the time it was confirmed. A

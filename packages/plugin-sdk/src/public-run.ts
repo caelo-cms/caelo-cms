@@ -149,7 +149,6 @@ export const PUBLIC_BLOCKS = [
   "double-opt-in.subscribe",
   "double-opt-in.confirm",
   "mail.unsubscribe",
-  "comment-thread.read",
 ] as const;
 export type PublicBlock = (typeof PUBLIC_BLOCKS)[number];
 
@@ -240,7 +239,13 @@ export const publicRun = z.discriminatedUnion("action", [
   z
     .object({
       action: z.literal("block"),
-      block: z.enum(PUBLIC_BLOCKS),
+      block: z.enum(PUBLIC_BLOCKS, {
+        // #1895 — the one block a release removed, refused with its next step.
+        error: (issue) =>
+          issue.input === "comment-thread.read"
+            ? "comment-thread.read was removed (#1895): approved comments are page data — declare a list source over the comments table and show it with a module template (docs/plugin-page-data.md)"
+            : undefined,
+      }),
       /** The block's settings (see its contract); validated by the block. */
       options: z.record(z.string(), z.union([jsonScalar, z.array(jsonScalar).max(32)])).optional(),
     })
@@ -401,7 +406,6 @@ export const PUBLIC_BLOCK_CONTRACTS: Readonly<Record<PublicBlock, PublicBlockCon
     templates: [],
     capabilities: [],
   },
-  "comment-thread.read": { tables: {}, options: {}, templates: [], capabilities: ["cms_admin"] },
 };
 
 /** The tables a block reaches, with its options' names filled in. */

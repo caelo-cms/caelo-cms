@@ -8,17 +8,15 @@
  * refused.
  *
  * Drives each path through `handleRequest` exactly as production wires it
- * since #635: public_role on cms_public and no cms_admin login at all, the
- * registry from `registerGatewayOperations`, the real comments plugin
+ * since #635: public_role on cms_public and no cms_admin login at all, an
+ * operation registry with no core operation, the real comments plugin
  * attached by the dispatch-only host.
  *
  * Epic #1893 — comments 2.0 (manifest format 2): a visitor's comment lands
  * in the outside twin of the plugin's collect table, the gateway can read
  * none back, and the admin collects it into the moderation queue. The
  * approved comments are page data in the HTML: the visitor read
- * `list_approved` is gone. Core's published comment set (`comment_archive`
- * → `published_comments`) still exists until the epic's final step; the
- * adversarial block keeps proving only approved comments cross there.
+ * `list_approved` and core's published comment set are gone (#1895).
  *
  * Core A/B testing is gone (epic #676, migration 0259): the gateway serves
  * no `/api/variant*` route and its registry holds no experiment operation.
@@ -37,7 +35,6 @@ import {
   bootstrapDispatchOnly,
   collectNow,
   registerCollectOps,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
@@ -91,7 +88,6 @@ async function cleanup(): Promise<void> {
   resetPluginHost();
   resetDispatchOnlyHost();
   await asAdmin(async (tx) => {
-    await tx`DELETE FROM comment_archive WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${P}-%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${P}-%`}`;
     await tx`DELETE FROM audit_events WHERE actor_id IN (
       SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = 'comments'))`;
@@ -227,13 +223,8 @@ beforeAll(async () => {
       VALUES (${`${P}-page`}, 'Comments page', ${tpl.id}::uuid, ${`/${P}-page`}, true)
       RETURNING id::text AS id`) as { id: string }[];
     pageId = page?.id ?? "";
-    await tx`
-      INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-      VALUES (gen_random_uuid(), ${pageId}::uuid, 'Ada', 'Lovely post', 'approved', now() - interval '1 hour'),
-             (gen_random_uuid(), ${pageId}::uuid, 'Spammer', 'buy now', 'spam', now()),
-             (gen_random_uuid(), ${pageId}::uuid, 'Troll', 'rejected text', 'rejected', now())`;
   });
-  // The migration job / admin boot publish (#635), approved comments included.
+  // The migration job / admin boot publish (#635).
   await registerTestLiveOrigin(ADMIN_URL as string);
   // #1329 — the registry follows the release: published once released.
   await releaseProjectionForTests(
@@ -255,7 +246,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();
@@ -428,24 +418,6 @@ describe("only approved comments cross to the public side (#634, #635, adversari
     }
   }
 
-  it("sees the approved comment only, and cannot write the published set", async () => {
-    const rows = await attempt(
-      sql`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid`,
-      "plugin",
-    );
-    expect(rows).toEqual([{ author_name: "Ada" }]);
-    expect(
-      await attempt(
-        sql`INSERT INTO published_comments (id, public_row_id, page_id, author_name, content, submitted_at, archived_at)
-            VALUES (gen_random_uuid(), gen_random_uuid(), ${pageId}::uuid, 'x', 'y', now(), now())`,
-        "plugin",
-      ),
-    ).toMatch(/permission denied/);
-    expect(await attempt(sql`UPDATE published_comments SET content = 'x'`, "plugin")).toMatch(
-      /permission denied/,
-    );
-  });
-
   it("reads no comment of the plugin's collect table back and cannot set a status (epic #1893)", async () => {
     expect(await attempt(sql`SELECT content FROM plugin_comments.comments`, "plugin")).toMatch(
       /permission denied/,
@@ -464,12 +436,5 @@ describe("only approved comments cross to the public side (#634, #635, adversari
 
   it("there is no authoring table to reach on its connection", async () => {
     expect(await attempt(sql`SELECT id FROM pages LIMIT 1`)).toMatch(/does not exist/);
-    expect(await attempt(sql`SELECT id FROM comment_archive LIMIT 1`)).toMatch(/does not exist/);
-  });
-
-  it("the registry holds only the gateway's operations — a plugin cannot reach the archive write", async () => {
-    const registry = new OperationRegistry();
-    registerGatewayOperations(registry);
-    expect([...registry.names()].sort()).toEqual(["comment_archive.list_for_page"]);
   });
 });

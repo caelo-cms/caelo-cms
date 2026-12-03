@@ -64,15 +64,16 @@
  *     garbage-collects it itself;
  *   - what it needs from authoring state (its settings, the staging gate,
  *     rate-limit overrides, the active-plugin registry, each plugin's
- *     declared `visitorProjection`, approved comments) the admin PUBLISHES
+ *     released rows) the admin PUBLISHES
  *     into cms_public (`@caelo-cms/migrations/public-projection`), one way,
  *     and NOTIFYs `caelo_gateway_settings` there.
  *
  * Its plugin host only attaches what the admin published as active
  * (plugin-host gateway-attach.ts); it never registers, provisions or
- * activates anything itself. Its OperationRegistry holds only the core
- * operations visitor paths call, all on cms_public (plugin-host
- * gateway-ops.ts).
+ * activates anything itself. Its OperationRegistry holds no core operation:
+ * a visitor call runs a plugin's declared public operation with core code
+ * (#1340), which reads cms_public directly (#1895 retired the last one,
+ * the published comment thread).
  *
  * The gateway runs on request-billed CPU (#1141, #1361): it does nothing
  * between requests, and a request that starts after an idle stretch
@@ -88,7 +89,6 @@ import {
   loadedPlugins,
   markDispatchRegistryStale,
   pluginDeclaresConsentPurpose,
-  registerGatewayOperations,
   registerVisitorWriteHook,
   runPluginOperation,
   servesVisitorOperations,
@@ -1982,9 +1982,8 @@ if (import.meta.main) {
       `the API gateway's database login is not isolated from cms_admin (CLAUDE.md §2):\n${lines}\nRun the migrations (their role audit names the fix) or \`cms-provision upgrade\`.`,
     );
   }
-  // Exactly the core operations visitor paths need (#634), all on cms_public.
+  // No core operation (#1895): declared public operations run as core code.
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(adapter);
   // #1330 — the staging gateway serves the staged site from staging storage,
   // behind the gate; the live gateway has none.

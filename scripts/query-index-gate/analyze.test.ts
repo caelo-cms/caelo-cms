@@ -230,10 +230,10 @@ describe("query index gate analyzer (#1293)", () => {
   });
 
   it("a policy's literal does not exempt an op's predicate with another value", () => {
-    const own = ["comment_archive"];
+    const own = ["form_submissions"];
     const terms = policyTermsOf(["(status = 'approved'::text)"], own);
-    expect(normaliseFilter("(comment_archive.status = 'approved'::text)", own, terms)).toBe("");
-    expect(normaliseFilter("(comment_archive.status = 'rejected'::text)", own, terms)).toBe(
+    expect(normaliseFilter("(form_submissions.status = 'approved'::text)", own, terms)).toBe("");
+    expect(normaliseFilter("(form_submissions.status = 'rejected'::text)", own, terms)).toBe(
       "(status = ?)",
     );
     // A literal holding " AND " or "::" is not split or cast-stripped.

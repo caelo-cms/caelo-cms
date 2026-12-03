@@ -420,16 +420,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     reason:
       "subagent run ledger for the chat UI; spawn_subagent(s) returns the child's result to the AI",
   },
-  "comment_archive.insert": {
-    kind: "internal",
-    reason:
-      "plugin-owned moderation path: reached through the comments plugin's own tool when that plugin is active",
-  },
-  "comment_archive.list_for_page": {
-    kind: "internal",
-    reason:
-      "plugin-owned moderation path: reached through the comments plugin's own tool when that plugin is active",
-  },
   // Data imports (docs/data-imports.md): the pipeline's steps. The AI
   // reaches them through import_<kind> and undo_data_import, which run the
   // whole pipeline (data-imports/run.ts) in one call.
@@ -465,10 +455,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "data_uploads.get": {
     kind: "internal",
     reason: "the import pipeline reads the uploads import_<kind> names",
-  },
-  "comment_archive.stats_many": {
-    kind: "internal",
-    reason: "the comments plugin's bake and signature read it during a build; no AI tool needs it",
   },
   "telemetry.get": {
     kind: "internal",

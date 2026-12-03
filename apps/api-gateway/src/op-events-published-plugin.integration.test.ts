@@ -32,7 +32,6 @@ import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
@@ -244,7 +243,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();

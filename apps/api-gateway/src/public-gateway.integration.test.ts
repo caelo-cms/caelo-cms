@@ -527,7 +527,6 @@ describe("/api/* served from cms_public alone (#635)", () => {
     } finally {
       await publishProjectionOnce(adminAdapter, STAGING_ADAPTER, {
         declarations: DECLARATIONS,
-        comments: false,
       });
       resetDispatchOnlyHost();
       const report = await bootstrapDispatchOnly({
@@ -674,7 +673,6 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
             header_enabled, header_name, ip_allowlist, gate_secret)
           VALUES (1, true, false, 'x', false, 'X', '[]', 'forged')`,
       sql`DELETE FROM published_projection_sections`,
-      sql`DELETE FROM published_comments`,
     ]) {
       expect(await attempt(q)).toMatch(/permission denied/);
     }
@@ -724,7 +722,6 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
     } finally {
       await publishProjectionOnce(adminAdapter, STAGING_ADAPTER, {
         declarations: DECLARATIONS,
-        comments: false,
       });
       invalidateGatewaySettings();
     }

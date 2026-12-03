@@ -218,7 +218,7 @@ what a plugin's table lacks.
 
 - `visitor-auth.*` (format 2, `public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are shared with format 1 (`visitor-auth-core.ts`, maintainer approval of 2026-12-02, E5).
 - `double-opt-in.subscribe` / `.confirm` (`public-blocks/opt-in-tables.ts`): one both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at` and `confirmed_at`. The token is stored only as its hash, so a repeated sign-up issues a new one and the earlier link stops working.
-- `mail.unsubscribe` as in format 1. `comment-thread.*` does not exist in format 2: comments are page data.
+- `mail.unsubscribe` as in format 1. `comment-thread.read` was removed (#1895): comments are page data.
 
 A block's mails must be declared `on: { send: true }, to: { recipient: true }`.
 A block does not send them itself: it names each one on the visitor-write

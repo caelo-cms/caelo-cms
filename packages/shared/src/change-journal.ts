@@ -234,7 +234,7 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   operator_access_sync_runs: LOG,
   link_migration_runs: LOG,
   comment_archive:
-    "visitor comments copied from cms_public: untrusted visitor data, nothing is derived from it",
+    "retired with core's comment path (#1895): nothing reads or writes it; a contract release copies it into plugin_legacy_rows and drops it",
 
   chat_sessions:
     "conversation metadata; what a chat changed is journaled through its snapshots, its run state reaches editors as the `agents` topic",

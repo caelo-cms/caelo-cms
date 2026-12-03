@@ -71,7 +71,8 @@ removes them. Text with HTML tags is refused.
   by the loader's legacy step (the table keeps its name). They arrive
   waiting, with their page, name and text; their original submission time
   is lost (they are dated when collected).
-- Approved comments lived in core's `comment_archive`. The contract
+- Approved comments lived in core's comment archive (`comment_archive`,
+  retired with #1895). The contract
   migration copies them into `plugin_legacy_rows` (table `comments`, values
   named like the columns, plus `created_at` and `caelo_import_id`), and the
   loader drains them into the table on the first load.

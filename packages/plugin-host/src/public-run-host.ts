@@ -43,7 +43,6 @@ import {
   type PublicValueRef,
   tableDirectionKind,
 } from "@caelo-cms/plugin-sdk";
-import { COMMENT_THREAD_BLOCKS } from "./public-blocks/comment-thread.js";
 import { MAIL_BLOCKS } from "./public-blocks/mail-blocks.js";
 import { OPT_IN_TABLE_BLOCKS } from "./public-blocks/opt-in-tables.js";
 import { VISITOR_AUTH_BLOCKS } from "./public-blocks/visitor-auth.js";
@@ -69,7 +68,6 @@ type BlockFn = (
 const BLOCKS: Readonly<Record<PublicBlock, BlockFn>> = {
   ...VISITOR_AUTH_BLOCKS,
   ...MAIL_BLOCKS,
-  ...COMMENT_THREAD_BLOCKS,
 };
 
 /** Every core building block of manifest format 2, by name. */

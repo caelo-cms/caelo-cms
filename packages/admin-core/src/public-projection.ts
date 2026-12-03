@@ -124,22 +124,17 @@ export function projectionDatabases(
 }
 
 /**
- * Publish every section once — including, with `comments: true`, the full
- * approved-comment set — and consume the outbox. For one-shot callers
+ * Publish every section once and consume the outbox. For one-shot callers
  * (tooling, tests); the admin process uses {@link createPublicProjectionPublisher}.
  */
 export function publishProjectionOnce(
   adapter: DatabaseAdapter,
   stagingAdapter: DatabaseAdapter,
-  opts: {
-    readonly declarations?: VisitorProjectionDeclarations;
-    readonly comments?: boolean;
-  } = {},
+  opts: { readonly declarations?: VisitorProjectionDeclarations } = {},
 ): Promise<PublishReport> {
   return publishPublicProjection(
     projectionDatabases(adapter, stagingAdapter),
     opts.declarations ?? loadedVisitorProjections(),
-    { comments: opts.comments ?? true },
   );
 }
 
@@ -251,7 +246,7 @@ export function createPublicProjectionPublisher(opts: {
         let report: PublishReport;
         const loaded = declarations();
         try {
-          report = await publishPublicProjection(dbs, loaded, { comments: false });
+          report = await publishPublicProjection(dbs, loaded);
         } catch (e) {
           fullPublishDue = true;
           throw e;
