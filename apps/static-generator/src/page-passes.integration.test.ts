@@ -61,8 +61,16 @@ const SYSTEM: ExecutionContext = {
  * c4844a3e9). Lower it when a change removes passes; a change that adds
  * one must remove another. CI runs the branch merged with main, so record
  * it on a branch that has main merged in.
+ *
+ * 74 since #1875 D2, counted on a Stage after another (the steady state):
+ * the build hashes the page's rich text once to look its stored verdict up
+ * (`Hash#update`, now counted for Bun's hasher too). The 73 before counted
+ * a build whose rich text this test process had just checked when the
+ * page was written, so the check's in-process memo answered it; a Stage's
+ * own generator process has no such memo and parsed it, six passes more
+ * (79), which the stored verdict now saves.
  */
-const PAGE_PASS_BUDGET = 73;
+const PAGE_PASS_BUDGET = 74;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**
@@ -337,6 +345,8 @@ async function countPagePasses(
   wrap(RegExp.prototype, "test", "RegExp#test");
   wrap(Parser.prototype, "write", "htmlparser2.write");
   wrap(Object.getPrototypeOf(createHash("sha256")) as object, "update", "Hash#update");
+  // #1875 D2 — the key of a check's stored verdict (check-verdicts.ts).
+  wrap(Bun.CryptoHasher.prototype, "update", "Hash#update");
   wrap(TextEncoder.prototype, "encode", "TextEncoder#encode");
   wrap(JSON, "stringify", "JSON.stringify", true);
   try {
@@ -373,25 +383,30 @@ describe("complete passes over a page (#1875)", () => {
     if (!home.ok) throw new Error(`set_home_page: ${JSON.stringify(home.error)}`);
 
     const root = mkdtempSync(join(tmpdir(), "caelo-page-passes-"));
+    const stage = (runId: string) =>
+      adapter.withAdminTransaction(SYSTEM, (tx) =>
+        generateSite({
+          publishAt: new Date().toISOString(),
+          tx,
+          plugins: knownPlugin,
+          target: {
+            id: "00000000-0000-0000-0000-0000000000a9",
+            name: "staging",
+            env: "staging",
+            outDir: "out",
+            baseUrl: "https://passes.example",
+            robotsDefault: "noindex",
+          },
+          runId,
+          repoRoot: root,
+        }),
+      );
     try {
+      // #1875 D2 — a Stage after another: what the first one checked is
+      // stored (check-verdicts.ts), as on every Stage but a site's first.
+      await stage(`${PFX}-first`);
       const { counts, where } = await countPagePasses(async () => {
-        await adapter.withAdminTransaction(SYSTEM, (tx) =>
-          generateSite({
-            publishAt: new Date().toISOString(),
-            tx,
-            plugins: knownPlugin,
-            target: {
-              id: "00000000-0000-0000-0000-0000000000a9",
-              name: "staging",
-              env: "staging",
-              outDir: "out",
-              baseUrl: "https://passes.example",
-              robotsDefault: "noindex",
-            },
-            runId: `${PFX}-run`,
-            repoRoot: root,
-          }),
-        );
+        await stage(`${PFX}-run`);
       });
       const total = [...counts.values()].reduce((a, b) => a + b, 0);
       console.log(
