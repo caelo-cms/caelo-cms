@@ -17,7 +17,7 @@
  * list of served paths are complete by construction.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 /** One file the build writes. */
@@ -44,6 +44,14 @@ export interface BuildOutput {
   readonly local: boolean;
   /** Write one served file. Resolves once the destination accepted it. */
   write(file: BuildFileWrite): Promise<void>;
+  /**
+   * Epic #1872 (#1881) — whether this output can take a file over from an
+   * earlier build unread ({@link keep}); a Stage builds every page where it
+   * cannot. Undefined: it cannot.
+   */
+  canKeepFrom?(runId: string): Promise<boolean>;
+  /** Take `relPath` over, byte for byte, from the build of run `runId`. */
+  keep?(relPath: string, runId: string): Promise<void>;
 }
 
 /** Writes every file into the build directory. */
@@ -58,6 +66,50 @@ export class DiskOutput implements BuildOutput {
     }
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, file.content);
+  }
+
+  /** The earlier build lies beside this one (`builds/<runId>/`), as self-hosted keeps them. */
+  #baseDir(runId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(runId))
+      throw new Error(`static-generator: invalid run id "${runId}"`);
+    return resolve(this.buildDir, "..", runId);
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    try {
+      return (await stat(this.#baseDir(runId))).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A hard link to the earlier build's file: no byte is read or written, and
+   * neither build directory is ever written in place, so both stay intact.
+   */
+  async keep(relPath: string, runId: string): Promise<void> {
+    const base = this.#baseDir(runId);
+    const from = resolve(base, relPath);
+    const to = resolve(this.buildDir, relPath);
+    if (!from.startsWith(`${base}/`) || !to.startsWith(`${this.buildDir}/`)) {
+      throw new Error(`static-generator: kept path "${relPath}" escapes its build directory`);
+    }
+    await mkdir(dirname(to), { recursive: true });
+    try {
+      await link(from, to);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EXDEV") {
+        await copyFile(from, to);
+        return;
+      }
+      if (code === "ENOENT") {
+        throw new Error(
+          `static-generator: the build record keeps ${relPath} from build ${runId}, but that file is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll), which writes every file anew.`,
+        );
+      }
+      throw e;
+    }
   }
 }
 

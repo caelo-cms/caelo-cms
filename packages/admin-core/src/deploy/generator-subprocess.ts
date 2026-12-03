@@ -26,6 +26,8 @@ import { resolve } from "node:path";
 import {
   decodeBuildPayload,
   encodeBuildPayload,
+  localBuildPluginServicesFor,
+  type PluginRenderReads,
   serveBuildPluginCall,
 } from "@caelo-cms/plugin-host";
 import {
@@ -49,6 +51,7 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
+import { buildRecordSummarySchema } from "../stage/build-record.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
 import type { BuildUpload, BuildUploadFile } from "./static-publisher.js";
@@ -152,6 +155,8 @@ const subprocessDoneSchema = z.object({
     .nullable(),
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */
   searchFeed: buildSearchFeedSchema,
+  /** #1878 — a Stage's build record: how it was planned; null for other builds. */
+  record: buildRecordSummarySchema.nullable(),
 });
 
 /** What a finished generator run reports. */
@@ -253,6 +258,16 @@ export interface GeneratorRunArgs {
    * on the build is being published and runs to its end.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Epic #1872 (#1878) — a Stage of a target with a build record: the
+   * generator plans from the record (see generateSite's `record`), and what
+   * the plugins' per-page calls read is noted in `pluginReads` for it.
+   */
+  readonly record?: {
+    readonly targetId: string;
+    readonly force: string | null;
+    readonly pluginReads: PluginRenderReads;
+  };
 }
 
 /** Answers a build's plugin calls (see {@link pluginCallChannel}). */
@@ -390,15 +405,20 @@ async function runGeneratorProcess(
         ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
         mediaDelivery: args.mediaDelivery,
         ...(args.upload ? { outputMode: "stream" } : {}),
+        ...(args.record
+          ? { record: { targetId: args.record.targetId, force: args.record.force } }
+          : {}),
       })}\n`,
     );
+    // #1878 — a Stage notes what the plugins' per-page calls read.
+    const services = args.record ? localBuildPluginServicesFor(args.record.pluginReads) : undefined;
     // Answer one plugin call with THIS process's plugin host — the same
     // resolvers the editor preview uses. A failure is handed back to the
     // generator, which fails the build with it.
     const answerPluginCall = async (call: SubprocessPluginCall): Promise<void> => {
       let reply: Record<string, unknown>;
       try {
-        const value = await channel(() => serveBuildPluginCall(call.method, call.args));
+        const value = await channel(() => serveBuildPluginCall(call.method, call.args, services));
         reply = { kind: "plugin-result", id: call.id, ok: true, value };
       } catch (e) {
         reply = {

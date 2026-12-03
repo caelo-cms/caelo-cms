@@ -39,6 +39,7 @@
  * keeps none.
  */
 
+import { RenderReads } from "./build-record/reads.js";
 import type { LinkRef, LinkResolver } from "./link-refs.js";
 import type {
   ListFieldResolution,
@@ -65,6 +66,14 @@ export interface ChromeRender {
 export interface ChromeRenderInputs {
   readonly lists?: ListPageContext;
   readonly linkResolver?: LinkResolver;
+  /**
+   * Epic #1872 (#1878) — the page's build record: what a render read is
+   * captured with the kept render and handed to every page that reuses it,
+   * so a reused render leaves the record a fresh one would have. Not
+   * passed on to `renderWith`: the render reports through the page's list
+   * view and resolvers, which write into it.
+   */
+  readonly reads?: RenderReads;
 }
 
 /** A render kept for the pages that render it alike. */
@@ -72,6 +81,8 @@ interface Kept {
   readonly render: ChromeRender;
   /** Every reference the render resolved, in order (replayed per page). */
   readonly links: readonly LinkRef[];
+  /** What the render read besides the references (lists, nested modules, …). */
+  readonly reads: RenderReads;
 }
 
 /**
@@ -143,6 +154,7 @@ export class ChromeRenders {
       this.#reused += 1;
       // The page's link record gets what the render's resolutions left.
       for (const ref of kept.links) inputs.linkResolver?.resolve(ref);
+      inputs.reads?.absorb(kept.reads);
       return kept.render;
     }
     this.#renders += 1;
@@ -153,14 +165,17 @@ export class ChromeRenders {
     };
     const links: LinkRef[] = [];
     const issuesBefore = inputs.lists?.overlayIssues().length ?? 0;
-    const render = renderWith({
-      ...(inputs.lists ? { lists: watchPageReads(inputs.lists, read) } : {}),
-      ...(inputs.linkResolver ? { linkResolver: recordLinks(inputs.linkResolver, links) } : {}),
-    });
+    const captured = new RenderReads();
+    const run = (): ChromeRender =>
+      renderWith({
+        ...(inputs.lists ? { lists: watchPageReads(inputs.lists, read) } : {}),
+        ...(inputs.linkResolver ? { linkResolver: recordLinks(inputs.linkResolver, links) } : {}),
+      });
+    const render = inputs.reads ? inputs.reads.teeInto(captured, run) : run();
     // An overlay the page's list view refused is recorded on that view.
     if ((inputs.lists?.overlayIssues().length ?? 0) !== issuesBefore) readsPage = true;
     if (readsPage) this.#pageBound.add(full);
-    else this.#kept.set(full, { render, links });
+    else this.#kept.set(full, { render, links, reads: captured });
     return render;
   }
 

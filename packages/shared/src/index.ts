@@ -10,6 +10,7 @@ export * from "./base-css.js";
 export * from "./body-cap.js";
 export * from "./bug-intake.js";
 export * from "./build-page.js";
+export * from "./build-record/index.js";
 export * from "./cap-failures.js";
 export * from "./change-journal.js";
 export * from "./chrome-renders.js";

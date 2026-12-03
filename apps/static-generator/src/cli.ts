@@ -72,6 +72,8 @@ interface CliInput {
   mediaDelivery?: MediaDelivery;
   /** #1271 — "stream": hand every served file to the admin (see generateSite's `output`). */
   outputMode?: "stream";
+  /** #1878 — a Stage of a target with a build record (see generateSite's `record`). */
+  record?: { targetId: string; force: string | null };
 }
 
 interface FileAck {
@@ -183,6 +185,7 @@ async function main(): Promise<void> {
           retainBuilds: input.retainBuilds,
           mediaDelivery: input.mediaDelivery,
           ...(input.outputMode === "stream" ? { output: stream } : {}),
+          ...(input.record ? { record: input.record } : {}),
           onProgress: (p) => emit({ kind: "progress", ...p }),
           onServing: () => {
             servingGuard.markServing();

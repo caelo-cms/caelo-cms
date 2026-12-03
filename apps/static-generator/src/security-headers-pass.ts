@@ -66,6 +66,21 @@ export function inlineScriptHash(body: string): string {
   return `'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`;
 }
 
+/**
+ * Epic #1872 (#1879) — what one page adds to the site's CSP, as the build
+ * record keeps it: a Stage that keeps the page's file merges these facts
+ * instead of reading the page again.
+ */
+export interface CspPageFacts {
+  /** Origins by source kind. */
+  readonly o: Readonly<Record<string, readonly string[]>>;
+  readonly obj: readonly string[];
+  readonly h: readonly string[];
+  readonly ob: readonly string[];
+  /** Blockers: kind and detail (the page is the one the facts belong to). */
+  readonly b: readonly { readonly k: CspBlocker["kind"]; readonly d: string }[];
+}
+
 /** Scans the pages of one build. */
 export class CspScanner {
   readonly #selfOrigin: string;
@@ -277,6 +292,36 @@ export class CspScanner {
     }
     const type = (el.attribs.type ?? "").trim().toLowerCase();
     if (EXECUTABLE_SCRIPT_TYPES.has(type)) this.#noteInlineScript(el.text);
+  }
+
+  /** What this scanner saw, as one page's facts (the scanner scanned one page). */
+  pageFacts(): CspPageFacts {
+    const o: Record<string, string[]> = {};
+    for (const [kind, set] of this.#origins) o[kind] = [...set].sort();
+    return {
+      o,
+      obj: [...this.#objects].sort(),
+      h: [...this.#hashes].sort(),
+      ob: [...this.#originBound],
+      b: [...this.#blockers.values()].map((b) => ({ k: b.kind, d: b.detail })),
+    };
+  }
+
+  /**
+   * Take in one page's facts ({@link pageFacts}), as if this scanner had read
+   * the page at `path`. A build merges every page's facts in path order, so
+   * the capped lists are the same whichever pages it rendered.
+   */
+  mergePage(facts: CspPageFacts, path: string): void {
+    for (const [kind, origins] of Object.entries(facts.o)) {
+      for (const origin of origins) this.#note(kind as CspSourceKind, origin);
+    }
+    for (const origin of facts.obj) this.#objects.add(origin);
+    for (const hash of facts.h) this.#hashes.add(hash);
+    for (const body of facts.ob) {
+      if (this.#originBound.size < MAX_ORIGIN_BOUND_SCRIPTS) this.#originBound.add(body);
+    }
+    for (const b of facts.b) this.#blocker(b.k, b.d, path);
   }
 
   /** Take in what a plugin says its client code reaches. */

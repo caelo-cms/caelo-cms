@@ -58,6 +58,7 @@ import { retryRedirectSync } from "../redirect-sync-worker.js";
 import { type ReleaseCheckOpts, runReleaseCheck } from "../release-check-worker.js";
 import { runReportingJobBackstop, sweepFinishedReportingJobs } from "../reporting-jobs/backstop.js";
 import { sendSearchNotifications } from "../search-feed/notify.js";
+import { drainAllStageChanges } from "../stage/build-record.js";
 import { DEFAULT_TASK_LEASE_SECONDS, type ScheduledTask } from "./task.js";
 
 const MINUTE = 60;
@@ -190,6 +191,12 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("rate-limit-gc", HOUR, async () => {
       await sweepExpiredRateLimitBuckets(adapter);
       return undefined;
+    }),
+    // #1878 — the Stage's change consumers read the journal every tick, so
+    // its horizon never waits on a site that stages rarely.
+    task("stage-build-changes", 0, async () => {
+      const v = await drainAllStageChanges({ adapter, registry });
+      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
     }),
     task("change-journal-gc", HOUR, async () => {
       await sweepChangeJournal({ adapter, registry });

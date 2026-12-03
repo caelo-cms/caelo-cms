@@ -59,6 +59,7 @@ import { timedPluginOpCall } from "./plugin-runtime-stats.js";
 import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
+import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
@@ -671,6 +672,12 @@ function makeScopedQuery(
     // Registered on first use, not at construction: building a context
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
+    // #1878 — a build's per-page render call notes the tables it read.
+    const reads = invocationReads(invocation);
+    if (reads && (opName === ops.list || opName === STORAGE_OPS.public.list)) {
+      const table = String((input as { table?: unknown }).table ?? "*");
+      reads.table(plugin.pluginId, plugin.slug, scope.pool === "admin" ? table : `public:${table}`);
+    }
     const r = await timedPluginOpCall(plugin.slug, opName, () =>
       execute(infra.registry, scope.adapter ?? infra.adapter, ctx, opName, input),
     );
@@ -1178,6 +1185,8 @@ function makePluginCms(
       registerPluginChangeOps(infra.registry);
       const refused = pluginCmsRefusal(infra.registry, plugin.slug, opName, invocation, options);
       if (refused) throw new Error(refused);
+      // #1878 — a build's per-page render call that asks core for data.
+      invocationReads(invocation)?.coreOp(plugin.pluginId, plugin.slug, opName);
       // #1390 — counted per plugin and operation for plugin health; never acted on.
       const r = await timedPluginOpCall(plugin.slug, opName, () =>
         execute(

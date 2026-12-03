@@ -218,6 +218,26 @@ export class PageOutputCollector {
     );
   }
 
+  /**
+   * Epic #1872 (#1878) — the placement counts the observers are told (a
+   * module's over the published pages, a shared instance's): the build
+   * record keeps them, so a page that shows a module whose count moved is
+   * offered again even when nothing of the page itself changed.
+   */
+  counts(): { modules: Map<string, number>; instances: Map<string, number> } {
+    return {
+      modules: new Map(
+        [...this.modules].filter(([, m]) => m.count > 0).map(([id, m]) => [id, m.count]),
+      ),
+      instances: new Map(this.instances),
+    };
+  }
+
+  /** #1881 — pages a Stage keeps: still built, so no observer forgets them. */
+  keep(pageIds: readonly string[]): void {
+    this.built.push(...pageIds);
+  }
+
   /** Offers one chunk's pages and delivers the facts the observers need. */
   async chunk(pages: readonly OutputPage[]): Promise<void> {
     const firsts = pages.filter((p) => !p.followUp);

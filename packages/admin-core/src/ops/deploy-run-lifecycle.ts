@@ -41,6 +41,7 @@ import {
   renewStagingPublication,
 } from "../deploy/staging-publication-lock.js";
 import { jsonbParam } from "../sql-helpers.js";
+import { dropPendingRecord } from "../stage/build-record.js";
 
 /** What a run that died mid-build says, and what to do about it. */
 export const ORPHANED_RUN_MESSAGE =
@@ -359,6 +360,9 @@ export const failDeployRunOp = defineOperation({
     `);
     await releaseStagingPublication(tx, input.runId);
     await releaseLiveRelease(tx, input.runId);
+    // #1878 — a failed Stage's build is not what staging serves: its record
+    // rows never become the record.
+    await dropPendingRecord(tx, input.runId);
     return ok({});
   },
 });

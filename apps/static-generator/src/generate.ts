@@ -46,7 +46,7 @@ import { PageOutputCollector } from "./page-output.js";
  * offline. The build's page record is its `routing-manifest.json`.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
@@ -54,7 +54,7 @@ import {
   injectPluginAssets,
   withAssetContent,
 } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
+import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
 import {
   type BuildSearchFeed,
   buildMediaUrl,
@@ -78,6 +78,7 @@ import {
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
+  type MediaRef,
   makeDateFormatter,
   type PaginationRequest,
   type PartTiming,
@@ -86,7 +87,9 @@ import {
   type PluginCspSources,
   pagedPath,
   pluginCspSourcesSchema,
+  RenderReads,
   type RobotsRules,
+  readKey,
   renderEveryPage,
   runBatched,
   SECURITY_HEADERS_BUILD_FILE,
@@ -110,6 +113,18 @@ import { sql } from "drizzle-orm";
 import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-references.js";
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
+import {
+  type BuildPlan,
+  frameKeys,
+  keyFactsOf,
+  loadFaces,
+  planBuild,
+} from "./build-record/build-plan.js";
+import type { PageEntries, PageMediaRef } from "./build-record/entries.js";
+import { setFaceOf } from "./build-record/faces.js";
+import { keptPages, type PendingRecordRow, writePendingRecords } from "./build-record/record-io.js";
+import { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
+import { type SiteKey, siteKeyOf } from "./build-record/site-key.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
@@ -164,6 +179,7 @@ import {
   readSeoSettings,
   requireSiteLanguage,
 } from "./seo-pass.js";
+import { ExtraSitemaps } from "./structured-data-pass.js";
 import { syncContents } from "./sync-contents.js";
 
 /** Page files written at once: bounded so a large site cannot exhaust file descriptors. */
@@ -297,6 +313,33 @@ export interface GenerateResult {
    * Publish live that ships the build makes it the live record.
    */
   readonly searchFeed: BuildSearchFeed;
+  /**
+   * Epic #1872 (#1878, #1881) — a Stage's build record: how the build was
+   * planned and what the next Stage plans from (its rows are pending under
+   * the run until `deploy.finish_trigger` makes them the record). Null for
+   * every other build.
+   */
+  readonly record: BuildRecordSummary | null;
+}
+
+/** How a Stage's build was planned, and the record's state it leaves (see GenerateResult.record). */
+export interface BuildRecordSummary {
+  readonly targetId: string;
+  readonly plan:
+    | { readonly kind: "full"; readonly cause: string }
+    | {
+        readonly kind: "incremental";
+        readonly rendered: number;
+        readonly kept: number;
+        readonly removed: number;
+        readonly reasons: Readonly<Record<string, number>>;
+      };
+  /** The run whose record and files this build started from; null: none. */
+  readonly baseRunId: string | null;
+  readonly siteKey: SiteKey;
+  readonly keyFacts: Readonly<Record<string, string>>;
+  /** The highest changed-key mark the plan read: the Stage clears the keys up to it. */
+  readonly throughSeq: string | null;
 }
 
 /** One page linking to a page this build does not ship. */
@@ -637,6 +680,14 @@ export async function generateSite(args: {
    * in the build directory — on Cloud Run that directory is memory.
    */
   output?: BuildOutput;
+  /**
+   * Epic #1872 (#1878, #1881) — a Stage of a target with a build record:
+   * plan from the record and the changes since, build only what they reach,
+   * keep every other page's files and write the record for the next Stage.
+   * `force`: "Build everything again", with the reason a person or the AI
+   * gave. Absent (production, dev, a test): build every page, no record.
+   */
+  record?: { readonly targetId: string; readonly force: string | null };
 }): Promise<GenerateResult> {
   const start = Date.now();
   const timer = PhaseTimer.withMemory();
@@ -1068,8 +1119,7 @@ async function buildSite(
       : null;
   const unpublishedLinkTargets: UnpublishedLinkTarget[] = [];
   const crossVariantLinks: CrossVariantLink[] = [];
-  // #1257 — paginated overviews: their follow-up files, and lists cut at the cap.
-  const followUpOutputPaths = new Map<string, string[]>();
+  // #1257 — lists cut at the cap.
   const truncatedLists: TruncatedListReport[] = [];
   // Every page path of the build's env, for the follow-up collision check —
   // read once, when the first paginated overview is met.
@@ -1081,24 +1131,6 @@ async function buildSite(
   // What production serves per page, to tell what this build changes
   // (docs/dev/search-engine-feed.md), the pages it no longer ships included.
   const contentStates = await ContentStates.load(tx, { publishAt: args.publishAt });
-  const seo = await prepareSeoPass({
-    tx,
-    plugins: args.plugins,
-    media,
-    pageIds: pageRows.map((p) => p.page_id),
-    settings: seoSettings,
-    pageUrlStyle,
-    notFoundPageId,
-    siteShareImageAssetId: tr?.social_share_media_id ?? null,
-    contentStates,
-    pageDates: {
-      firstPublishedAt: (pageId) => listData.pages.get(pageId)?.firstPublishedAt ?? null,
-      formatDate,
-    },
-    feed,
-  });
-  // #1719 — on a Stage, the pages whose share image could not be published.
-  renderFailures.push(...seo.renderFailures);
   // #449 / #1729 — plugin client assets: each plugin's reviewed files,
   // written under `_caelo/plugin/<slug>/` with the content hash in the
   // name and referenced from every page, and its build data (one call per
@@ -1115,7 +1147,8 @@ async function buildSite(
       return [minifyPluginAsset(file).then((content) => withAssetContent(file, content))];
     }),
   );
-  // #1454 — what the build ships, for the CSP of its pages.
+  // #1454 — what the build ships, for the CSP of its pages: the plugins'
+  // sources now, every page's facts once all are known (SiteFiles).
   const csp = new CspScanner(seoSettings.siteBaseUrl);
   for (const asset of builtAssets) {
     if (asset.kind === "csp") csp.addPlugin(asset.pluginSlug, parsePluginCspSources(asset));
@@ -1129,12 +1162,115 @@ async function buildSite(
   const pluginListNames = await args.plugins.declaredListSourceNames();
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
+
+  // Epic #1872 (#1878, #1881) — a Stage of a target with a build record
+  // plans what it builds: the pages the changes since the last Stage reach.
+  // Every other page keeps its files; the record says what each showed.
+  const recording = args.record !== undefined && target.env === "staging" ? args.record : null;
+  let buildPlan: BuildPlan | null = null;
+  let siteKey: SiteKey | null = null;
+  let keyFacts: Record<string, string> = {};
+  if (recording !== null) {
+    siteKey = siteKeyOf({
+      target: {
+        env: target.env,
+        pageUrlStyle,
+        baseUrl: target.baseUrl,
+        robots: target.robotsDefault,
+      },
+      settings: {
+        seo: seoSettings,
+        home: listData.homePageId,
+        notFound: notFoundPageId,
+        language: listData.siteLanguage,
+      },
+      theme: { theme: activeTheme ?? null, fonts: themeFonts ?? null },
+      plugins: {
+        assets: createHash("sha256").update(JSON.stringify(builtAssets)).digest("base64url"),
+        lists: pluginListNames,
+        dormant: dormantSources,
+        overlays: listOverlays !== null,
+        active: await loadActivePlugins(tx),
+      },
+      media: mediaSettings,
+    });
+    keyFacts = keyFactsOf(deferredModules, pageOutput?.counts() ?? null);
+    buildPlan = await planBuild(tx, {
+      targetId: recording.targetId,
+      force: recording.force,
+      siteKey,
+      faces: await loadFaces(tx, { listData, linkIndex, contentStates }),
+      built: pageRows.map((p) => p.page_id),
+      keyFacts,
+      listData,
+      mediaSlugs: linkIndex.mediaSlugs,
+      canKeepFrom: async (runId) =>
+        output.keep !== undefined && output.canKeepFrom !== undefined
+          ? output.canKeepFrom(runId)
+          : false,
+    });
+  }
+  const plan = buildPlan?.plan ?? null;
+  // The pages this build renders: all of them, but on an incremental Stage.
+  const renderRows =
+    plan?.kind === "incremental" ? pageRows.filter((p) => plan.render.has(p.page_id)) : pageRows;
+  const rowOf = new Map(pageRows.map((p) => [p.page_id, p]));
+  const keptIds =
+    plan?.kind === "incremental"
+      ? new Set(pageRows.filter((p) => !plan.render.has(p.page_id)).map((p) => p.page_id))
+      : new Set<string>();
+
+  const seo = await prepareSeoPass({
+    tx,
+    plugins: args.plugins,
+    media,
+    pageIds: renderRows.map((p) => p.page_id),
+    settings: seoSettings,
+    pageUrlStyle,
+    notFoundPageId,
+    siteShareImageAssetId: tr?.social_share_media_id ?? null,
+    contentStates,
+    pageDates: {
+      firstPublishedAt: (pageId) => listData.pages.get(pageId)?.firstPublishedAt ?? null,
+      formatDate,
+    },
+    feed,
+    ...(recording !== null && keptIds.size > 0
+      ? {
+          keptCrumbs: (ids: readonly string[]) =>
+            loadKeptCrumbs(
+              tx,
+              recording.targetId,
+              ids.filter((id) => keptIds.has(id)),
+              (id) => listData.pages.get(id)?.shortTitle ?? null,
+            ),
+        }
+      : {}),
+  });
+  // #1719 — on a Stage, the pages whose share image could not be published.
+  renderFailures.push(...seo.renderFailures);
   timer.lap("load-content");
 
   // issue #302 / #1257 — a page file that other pages need as a folder:
   // named before any page is written (follow-up pages are added per batch).
   for (const p of pageRows) outputPaths.add(outputPathOf(p));
   outputPaths.assertNone();
+
+  // #1879 — the site files are assembled from every built page's entries:
+  // this build's for what it renders, the record's for what it keeps.
+  const extraSitemaps = new ExtraSitemaps(seoSettings.siteName);
+  const siteFiles = new SiteFiles(extraSitemaps);
+  /** Per page this build renders: what its render read (a Stage's record). */
+  const pageReads = new Map<string, RenderReads>();
+  /** The record rows not written yet (written 500 at a time, pending under the run). */
+  const pendingRows: PendingRecordRow[] = [];
+  const recordRow = async (row: PendingRecordRow): Promise<void> => {
+    if (recording === null) return;
+    pendingRows.push(row);
+    if (pendingRows.length >= 500) {
+      await writePendingRecords(tx, runId, recording.targetId, pendingRows.splice(0));
+    }
+  };
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
@@ -1168,17 +1304,43 @@ async function buildSite(
         `static-generator: page slug=${page.slug}: its template or layout was not loaded`,
       );
     }
+    // #1878 — a Stage's record: what this page's render reads, every
+    // render of it (a paginated overview renders several) in one record.
+    const reads = recording !== null ? new RenderReads() : undefined;
+    if (reads) pageReads.set(page.page_id, reads);
+    const nestedModules = reads
+      ? recordingNested(loaded.nestedModules, reads)
+      : loaded.nestedModules;
+    if (reads) {
+      for (const key of frameKeys({
+        pageId: page.page_id,
+        templateId: page.template_id,
+        layoutId: page.layout_id,
+        group: listData.pageVariants?.get(page.page_id)?.group ?? null,
+      })) {
+        reads.key(key);
+      }
+      for (const b of blocks) {
+        for (const m of b.modules) {
+          reads.key(readKey.module(m.moduleId));
+          if (m.contentInstanceId) reads.key(readKey.instance(m.contentInstanceId));
+        }
+      }
+      for (const b of layoutBlocks)
+        for (const m of b.modules) reads.key(readKey.module(m.moduleId));
+    }
     // P6.7.6 — composer throws ComposeError on layout misconfiguration
     // (e.g. layout HTML missing the required `content` slot). Surface
     // it with the page slug so the deploy operator can locate the
     // offending row, rather than silently emitting a body-less page.
     const renderAt = (pagination?: PaginationRequest) => {
-      const linkResolver = linkIndex.forPage(page.page_id);
+      const linkResolver = linkIndex.forPage(page.page_id, reads);
       const lists = listContext.forPage(page.page_id, {
         linkResolver,
         pluginSources: loaded.sources.get(page.page_id) ?? {},
         pageUrlStyle,
         ...(pagination ? { pagination } : {}),
+        ...(reads ? { reads } : {}),
       });
       try {
         const composed = composePageWithLayout({
@@ -1193,7 +1355,7 @@ async function buildSite(
           layoutSlug: layout.slug,
           lists,
           deferredModules,
-          nestedModules: loaded.nestedModules,
+          nestedModules,
           linkResolver,
           // Epic #1644 — observers tell two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
@@ -1201,6 +1363,7 @@ async function buildSite(
           // #1875 — the layout's header, footer and menus render once per
           // batch and variant where they read nothing of the page.
           chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
+          ...(reads ? { reads } : {}),
         });
         return { composed, lists, linkResolver };
       } catch (e) {
@@ -1301,14 +1464,6 @@ async function buildSite(
       if (cut.limit < LIST_QUERY_MAX_LIMIT) continue;
       truncatedLists.push({ pageSlug: page.slug, pagePath: page.current_path, ...cut });
     }
-    if (renders.length > 1) {
-      followUpOutputPaths.set(
-        page.page_id,
-        renders
-          .slice(1)
-          .map((_, i) => pageOutputPath(pagedPath(page.current_path, i + 2), target.pageUrlStyle)),
-      );
-    }
     // P13 — record per-page bake target for the plugin render pass.
     bakeTargets.set(page.page_id, { pageId: page.page_id, slug: page.slug });
   };
@@ -1367,6 +1522,8 @@ async function buildSite(
     // docs/dev/search-engine-feed.md — the live comparison reads the final
     // page, plugin regions included.
     seo.recordStates(pages);
+    // #1879 — what each page gives the site files, now that it is dated.
+    const seoEntries = await seo.entriesOf(pages);
     await timer.measure(parts, "plugin-assets", () => {
       // Runs AFTER the plugin render pass so a runtime that hydrates baked
       // markup is guaranteed to find it already in the document.
@@ -1401,9 +1558,13 @@ async function buildSite(
     await timer.measure(parts, "minify", () => minifyPageAssets(pages, minifyCache));
     // #1454 — last: the scan reads what visitors get.
     await timer.measure(parts, "page-scripts", () => pageScripts.externalize(pages));
+    // #1879 — per file, so a Stage that keeps a page merges its facts unread.
+    const cspOf = new Map<BuiltPage, ReturnType<typeof pageCspFacts>>();
     await timer.measure(parts, "csp-scan", () => {
-      for (const p of pages) csp.scanPage(p.html, `/${p.relPath}`);
+      for (const p of pages)
+        cspOf.set(p, pageCspFacts(seoSettings.siteBaseUrl, p.html, `/${p.relPath}`));
     });
+    const hashOf = new Map<BuiltPage, string>();
     await timer.measure(parts, "write", async () => {
       // v0.2.85 — per-key Content-Type sidecar: bare-slug pages
       // ('no-extension') cannot be typed from the extension.
@@ -1416,14 +1577,12 @@ async function buildSite(
       // was seconds on a few thousand pages.
       // #1271 — on an uploading publisher each file goes to the provider
       // as it is written (the stream output); WRITE_PARALLELISM files at once.
-      await runBatched(pages, WRITE_PARALLELISM, (p) =>
+      await runBatched(pages, WRITE_PARALLELISM, async (p) => {
         // The observers' placement stamps never reach a published file.
-        writeBuildFile(
-          p.relPath,
-          pageOutput ? stripContentInstances(p.html) : p.html,
-          contentTypeOverrides[p.relPath],
-        ),
-      );
+        const content = pageOutput ? stripContentInstances(p.html) : p.html;
+        if (recording !== null) hashOf.set(p, fileHash(content));
+        await writeBuildFile(p.relPath, content, contentTypeOverrides[p.relPath]);
+      });
     });
     fileCount += pages.length;
     if (pageOutput) {
@@ -1441,6 +1600,83 @@ async function buildSite(
         ),
       );
     }
+    await timer.measure(parts, "record", async () => {
+      const failuresOf = groupBy(renderFailures, (f) => f.pageId);
+      for (const [pageId, files] of groupBy(pages, (p) => p.pageId)) {
+        const first = files.find((p) => !p.followUp) ?? files[0];
+        const row = rowOf.get(pageId);
+        if (!first || !row) continue;
+        const seoEntry = seoEntries.get(pageId);
+        const entries: PageEntries = {
+          slug: row.slug,
+          path: row.current_path,
+          url: seoEntry?.url ?? seo.publicUrl(pageId),
+          outputPath: first.relPath,
+          ...(files.length > 1
+            ? { followUps: files.filter((f) => f !== first).map((f) => f.relPath) }
+            : {}),
+          ...(seoEntry?.state ? { state: seoEntry.state } : {}),
+          ...(seoEntry?.sitemap
+            ? { sitemap: seoEntry.sitemap, sitemapImages: seoEntry.sitemapImages === true }
+            : {}),
+          ...(seoEntry?.news ? { news: seoEntry.news } : {}),
+          ...(seoEntry?.video ? { video: seoEntry.video } : {}),
+          ...(seoEntry?.llms ? { llms: seoEntry.llms } : {}),
+          ...(seoEntry?.ogImage ? { ogImage: seoEntry.ogImage } : {}),
+          // #1879 — the media each file names, as its HTML wrote it (the
+          // media pass noted them): a Stage that keeps the page publishes
+          // them again without reading the page.
+          media: uniqueRefs(
+            files.flatMap((f) =>
+              (f.mediaRefs ?? []).map((r) => ({
+                ref: r.ref,
+                isSlug: r.isSlug,
+                variant: r.variant,
+              })),
+            ),
+          ),
+          scripts: [...new Set(files.flatMap((f) => f.scripts ?? []))].sort(),
+          csp: files.map((f) => ({ path: `/${f.relPath}`, facts: cspOf.get(f) ?? emptyCsp() })),
+          ...nonEmpty("failures", failuresOf.get(pageId)),
+          ...nonEmpty(
+            "unpublishedLinks",
+            unpublishedLinkTargets.filter((l) => l.pagePath === row.current_path),
+          ),
+          ...nonEmpty(
+            "crossVariantLinks",
+            crossVariantLinks.filter((l) => l.pageId === pageId),
+          ),
+          ...nonEmpty(
+            "truncatedLists",
+            truncatedLists.filter((l) => l.pagePath === row.current_path),
+          ),
+        };
+        siteFiles.add(pageId, entries, false);
+        const reads = pageReads.get(pageId);
+        if (recording !== null && reads && buildPlan) {
+          for (const ref of entries.media) {
+            if (ref.isSlug) reads.key(readKey.mediaSlug(ref.ref));
+            const asset = ref.isSlug ? media.assetIdOf(ref.ref) : ref.ref;
+            if (asset !== null) reads.key(readKey.media(asset));
+          }
+          if (entries.ogImage) reads.key(readKey.media(entries.ogImage));
+          const face = buildPlan.faces.get(pageId);
+          if (!face) throw new Error(`static-generator: page ${pageId} has no face`);
+          await recordRow({
+            pageId,
+            faceDigest: face.digest,
+            setFace: setFaceOf(face.face),
+            built: true,
+            files: files.map((f) => ({ path: f.relPath, hash: hashOf.get(f) ?? "" })),
+            deps: reads.keys(),
+            pageSets: reads.pageSets().length > 0 ? reads.pageSets() : null,
+            clock: reads.readsClock() || entries.state?.changedAt === contentStates.publishAt,
+            entries,
+          });
+          pageReads.delete(pageId);
+        }
+      }
+    });
     args.onProgress?.({ pagesDone, pagesTotal: pageRows.length });
     // #1271 — a full collection after each chunk. What the chunk held is
     // garbage now, but the engine grows its heap with the allocation rate,
@@ -1482,8 +1718,8 @@ async function buildSite(
       ];
     });
 
-  for (let at = 0; at < pageRows.length; at += PAGE_BATCH) {
-    const batch = pageRows.slice(at, at + PAGE_BATCH);
+  for (let at = 0; at < renderRows.length; at += PAGE_BATCH) {
+    const batch = renderRows.slice(at, at + PAGE_BATCH);
     const loaded = await timer.measure(parts, "load-batch", () =>
       loadBatch({
         tx,
@@ -1527,10 +1763,102 @@ async function buildSite(
   timer.lapParts(parts, "batches");
   // P13 — every fresh plugin bake of the build, upserted in one order.
   await bakes.flush(tx);
+
+  // #1881 — the pages this Stage keeps: their files are taken over from the
+  // last Stage's build, unread, and their entries from the record.
+  if (recording !== null && plan?.kind === "incremental" && buildPlan?.base) {
+    const baseRunId = buildPlan.base.runId;
+    const keep = output.keep?.bind(output);
+    if (!keep)
+      throw new Error("static-generator: an incremental Stage needs an output that keeps files");
+    const keptOverviews: { path: string; slug: string }[] = [];
+    for await (const chunk of keptPages(tx, recording.targetId, keptIds)) {
+      for (const k of chunk) {
+        const entries = k.entries as PageEntries;
+        siteFiles.add(k.pageId, entries, true);
+        if (entries.state) contentStates.keep(k.pageId, entries.state);
+        if (entries.followUps && entries.followUps.length > 0) {
+          keptOverviews.push({ path: entries.path, slug: entries.slug });
+          for (const f of entries.followUps) outputPaths.add(f);
+        }
+      }
+      await runBatched(
+        chunk.flatMap((k) => k.files),
+        WRITE_PARALLELISM,
+        async (f) => {
+          await keep(f.path, baseRunId);
+          servedPaths.add(f.path);
+          if (target.pageUrlStyle === "no-extension" && !f.path.endsWith(".html")) {
+            contentTypeOverrides[f.path] = "text/html; charset=utf-8";
+          }
+        },
+      );
+      fileCount += chunk.reduce((n, k) => n + k.files.length, 0);
+      pageOutput?.keep(chunk.map((k) => k.pageId));
+    }
+    // #1257 — a kept overview's follow-up pages still need their folders.
+    if (keptOverviews.length > 0) {
+      allPagePaths ??= await loadAllPagePaths(tx, statusFilter);
+      const collision = followUpCollisionError(keptOverviews, allPagePaths);
+      if (collision !== null) throw new BuildRefusal(collision);
+    }
+    outputPaths.assertNone();
+    // What the kept pages reference stays part of the build: their media
+    // (every variant, as when they were rendered), share images and scripts.
+    await media.retain([...siteFiles.keptMedia.values()]);
+    for (const id of [...siteFiles.keptOgImages].sort()) {
+      const og = await media.publishOgImage(id);
+      if (og.kind !== "published") {
+        throw new Error(
+          `static-generator: the share image ${id} of a page this Stage keeps can no longer be published (${og.kind}). Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+    }
+    for (const script of [...siteFiles.keptScripts].sort()) {
+      if (pageScripts.wrote(script)) continue;
+      await keep(script, baseRunId);
+      servedPaths.add(script);
+      fileCount += 1;
+    }
+  }
+  timer.lap("kept-pages");
+
+  // #1878 — the rest of the record: pages that are not built (their faces:
+  // drafts are linked to) and pages that left it.
+  if (recording !== null && buildPlan !== null) {
+    const recordedIds = new Set(pageRows.map((p) => p.page_id));
+    const full = plan?.kind !== "incremental";
+    for (const [pageId, face] of buildPlan.faces) {
+      if (recordedIds.has(pageId)) continue;
+      if (!full && !(plan?.kind === "incremental" && plan.changedFaces.has(pageId))) continue;
+      await recordRow({
+        pageId,
+        faceDigest: face.digest,
+        setFace: setFaceOf(face.face),
+        built: false,
+        deps: [],
+        pageSets: null,
+        clock: false,
+      });
+    }
+    if (plan?.kind === "incremental") {
+      for (const pageId of plan.changedFaces) {
+        if (!buildPlan.faces.has(pageId)) await recordRow({ pageId, removed: true });
+      }
+    }
+    if (pendingRows.length > 0) {
+      await writePendingRecords(tx, runId, recording.targetId, pendingRows.splice(0));
+    }
+  }
+  timer.lap("record");
+
   const pageOutputFinish = pageOutput ? await pageOutput.finish() : null;
 
+  // The Stage's reports cover every built page: what it rendered now, and
+  // what the pages it kept reported when they were rendered.
+  const reports = siteFiles.reports();
   const reportedRenderFailures = reportsRenderFailures
-    ? stagedRenderFailures(renderFailures)
+    ? stagedRenderFailures(reports.failures)
     : null;
   if (reportedRenderFailures === null) assertNoRenderFailures(renderFailures);
   // A `list-resolve` overlay entry the resolver refused (unknown address,
@@ -1547,11 +1875,20 @@ async function buildSite(
     await args.plugins.reportListOverlayIssues(overlayReport.sources, overlayReport.issues);
   }
 
-  const sitemapEmitted = await seo.writeSitemap(writeBuildFile);
-  if (sitemapEmitted) fileCount += 1;
-  // #1761 — the news and video sitemaps, listed in robots.txt below.
-  const extraSitemaps = await seo.writeExtraSitemaps(writeBuildFile);
-  fileCount += extraSitemaps.length;
+  // sitemap.xml — written for every env (see seo-pass.ts): staging never
+  // references it (no `Sitemap:` line in its robots.txt, `X-Robots-Tag:
+  // noindex`), and promote ships it as-is. #567 — the Owner's toggle gates
+  // it; robots.txt follows `sitemapEmitted`.
+  const sitemapEmitted =
+    pageRows.length > 0 && seoSettings.sitemapEnabled && seoSettings.siteBaseUrl.length > 0;
+  if (sitemapEmitted) {
+    await writeBuildFile("sitemap.xml", siteFiles.sitemapXml());
+    fileCount += 1;
+  }
+  // #1761 — the news and video sitemaps, listed in robots.txt below. Gated
+  // with sitemap.xml: robots.txt lists them next to it.
+  const extraSitemapFiles = sitemapEmitted ? await extraSitemaps.write(writeBuildFile) : [];
+  fileCount += extraSitemapFiles.length;
   // docs/dev/search-engine-feed.md — what this build changes live, the feed
   // of the latest changes, and the IndexNow key file. The run that ships the
   // build to production records the changes and announces them.
@@ -1596,7 +1933,7 @@ async function buildSite(
   if ((await args.plugins.resolveAgentFiles()).llmsTxt) {
     await writeSearchFile(
       LLMS_TXT_FILE,
-      await buildLlmsTxt(tx, seo, {
+      await buildLlmsTxt(tx, siteFiles.llmsPages(), {
         siteBaseUrl: seoSettings.siteBaseUrl,
         sitemap: sitemapEmitted,
       }),
@@ -1613,7 +1950,7 @@ async function buildSite(
     buildRobotsTxtWithSitemap(
       target.robotsDefault,
       seoSettings.siteBaseUrl,
-      { sitemap: sitemapEmitted, feed: feed !== null, extraSitemaps },
+      { sitemap: sitemapEmitted, feed: feed !== null, extraSitemaps: extraSitemapFiles },
       robotsRules,
     ),
   );
@@ -1658,18 +1995,9 @@ async function buildSite(
     // #1155 — `pageId` lets a plugin-data build find a page's file in the
     // build that is live, without reading the (possibly unpublished)
     // current page paths from cms_admin.
-    pages: pageRows.map((p) => {
-      const followUps = followUpOutputPaths.get(p.page_id);
-      return {
-        pageId: p.page_id,
-        slug: p.slug,
-        path: p.current_path,
-        url: seo.publicUrl(p.page_id),
-        outputPath: outputPathOf(p),
-        // #1257 — the files of pages 2… of a paginated overview.
-        ...(followUps ? { followUpOutputPaths: followUps } : {}),
-      };
-    }),
+    // #1879 — from every built page's entry: rendered now or kept. #1257 —
+    // `followUpOutputPaths`: the files of pages 2… of a paginated overview.
+    pages: siteFiles.routingPages(),
     // #802 — the error page every provider serves for unknown URLs, or
     // null when none is designated (the host's generic page answers).
     notFoundPage:
@@ -1713,6 +2041,7 @@ async function buildSite(
   fileCount += pageScripts.fileCount;
   // #1454 — every page is scanned now. `alwaysUpload`: a publisher's
   // promote reads it from the build, also when it equals the live file.
+  siteFiles.mergeCsp(csp);
   const securityHeaders = composeSiteHeaders(await readSiteSecurityPolicy(tx), csp.facts());
   const securityHeadersJson = JSON.stringify(securityHeaders, null, 2);
   await writeBuildFile(SECURITY_HEADERS_BUILD_FILE, securityHeadersJson, undefined, {
@@ -1778,9 +2107,9 @@ async function buildSite(
     buildDir,
     // maxRSS is in KiB on Linux and macOS alike under Bun.
     peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
-    unpublishedLinkTargets,
-    crossVariantLinks,
-    truncatedLists,
+    unpublishedLinkTargets: reports.unpublishedLinkTargets,
+    crossVariantLinks: reports.crossVariantLinks,
+    truncatedLists: reports.truncatedLists,
     renderFailures: reportedRenderFailures?.failures ?? [],
     renderFailureCount: reportedRenderFailures?.total ?? 0,
     pageOutput: pageOutputFinish,
@@ -1792,7 +2121,121 @@ async function buildSite(
       feedUrl: feed?.url ?? null,
       indexNowKey,
     },
+    record:
+      recording !== null && buildPlan !== null && siteKey !== null
+        ? {
+            targetId: recording.targetId,
+            plan:
+              buildPlan.plan.kind === "full"
+                ? { kind: "full", cause: buildPlan.plan.cause }
+                : {
+                    kind: "incremental",
+                    rendered: renderRows.length,
+                    kept: keptIds.size,
+                    removed: buildPlan.plan.remove.size,
+                    reasons: buildPlan.plan.reasons,
+                  },
+            baseRunId: buildPlan.base?.runId ?? null,
+            siteKey,
+            keyFacts,
+            throughSeq: buildPlan.throughSeq,
+          }
+        : null,
   };
+}
+
+/** The content hash a page file's record entry carries (`stage_page_records.files`). */
+function fileHash(content: string | Uint8Array): string {
+  return createHash("sha256").update(content).digest("base64url").slice(0, 32);
+}
+
+/** `items` grouped by `key`, in first-seen order. */
+function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const item of items) {
+    const k = key(item);
+    const list = out.get(k);
+    if (list) list.push(item);
+    else out.set(k, [item]);
+  }
+  return out;
+}
+
+/** Media references without repeats, in a stable order. */
+function uniqueRefs(refs: readonly PageMediaRef[]): PageMediaRef[] {
+  const seen = new Map<string, PageMediaRef>();
+  for (const r of refs) seen.set(`${r.isSlug ? "s" : "i"}:${r.ref}:${r.variant}`, r);
+  return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, r]) => r);
+}
+
+/** `{ [name]: values }` when there are values, else nothing (entries stay small). */
+function nonEmpty<K extends string, T>(
+  name: K,
+  values: readonly T[] | undefined,
+): { [P in K]?: readonly T[] } {
+  return values && values.length > 0 ? ({ [name]: values } as { [P in K]: readonly T[] }) : {};
+}
+
+/** The CSP facts of a file that adds nothing. */
+function emptyCsp(): ReturnType<typeof pageCspFacts> {
+  return { o: {}, obj: [], h: [], ob: [], b: [] };
+}
+
+/**
+ * #1878 — the batch's nested modules as one page's render reads them: every
+ * module and content instance it looks up lands in the page's record.
+ */
+function recordingNested(
+  nested: LoadedBatch["nestedModules"],
+  reads: RenderReads,
+): LoadedBatch["nestedModules"] {
+  return {
+    modules: nested.modules,
+    contentInstanceIds: nested.contentInstanceIds,
+    getModule(id) {
+      reads.key(readKey.module(id));
+      return nested.getModule(id);
+    },
+    getContentInstance(id) {
+      reads.key(readKey.instance(id));
+      return nested.getContentInstance(id);
+    },
+  };
+}
+
+/**
+ * #1878 — what of the plugins reaches every page: which are active, at
+ * which version and approved release. Part of the site key.
+ */
+async function loadActivePlugins(tx: TransactionRunner): Promise<unknown[]> {
+  return (await tx.execute(sql`
+    SELECT slug, version, approved_manifest_digest
+    FROM plugins WHERE status = 'active' ORDER BY slug
+  `)) as unknown as unknown[];
+}
+
+/**
+ * #1881 — the breadcrumb entries of built pages a Stage keeps: their short
+ * title, and the public URL the record holds for them.
+ */
+async function loadKeptCrumbs(
+  tx: TransactionRunner,
+  targetId: string,
+  pageIds: readonly string[],
+  shortTitleOf: (pageId: string) => string | null,
+): Promise<Map<string, { name: string; url: string }>> {
+  if (pageIds.length === 0) return new Map();
+  const rows = (await tx.execute(sql`
+    SELECT page_id::text AS page_id, entries->>'url' AS url FROM stage_page_records
+    WHERE target_id = ${targetId}::uuid AND built
+      AND page_id = ANY(${uuidArray(pageIds)})
+  `)) as unknown as { page_id: string; url: string | null }[];
+  const out = new Map<string, { name: string; url: string }>();
+  for (const r of rows) {
+    const name = shortTitleOf(r.page_id);
+    if (r.url !== null && name !== null) out.set(r.page_id, { name, url: r.url });
+  }
+  return out;
 }
 
 /** #1454 — a plugin's `csp-sources.json`, checked: it widens the site's CSP. */
@@ -1912,6 +2355,10 @@ interface BuiltPage {
   followUp?: { page: number; indexable: boolean };
   /** #1647 — the modules the composition placed, with their zone (page 1 only). */
   composed?: ComposedModuleRef[];
+  /** #1879 — the page-script files it references (set by the page-scripts pass). */
+  scripts?: string[];
+  /** #1879 — the media its HTML names (set by the media pass). */
+  mediaRefs?: MediaRef[];
 }
 
 /** Builds a self-hosted target keeps under `builds/` for rollback. */

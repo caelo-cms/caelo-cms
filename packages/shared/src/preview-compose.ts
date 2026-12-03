@@ -26,6 +26,7 @@
  */
 
 import { BASE_TECHNICAL_CSS } from "./base-css.js";
+import type { RenderReads } from "./build-record/reads.js";
 import type { ChromeRender, ChromeRenderInputs, ChromeRenders } from "./chrome-renders.js";
 import type { ModuleFieldKind } from "./content.js";
 import { findInteractionIds, interactionAssets } from "./interactions.js";
@@ -923,6 +924,12 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * Absent: every layout module renders for this page (the editor preview).
    */
   readonly chrome?: { readonly renders: ChromeRenders; readonly variant: string };
+  /**
+   * Epic #1872 (#1878) — the page's build record. The page's list view and
+   * resolvers write into it; a layout module render kept across pages
+   * (`chrome`) hands its captured reads to every page that reuses it.
+   */
+  readonly reads?: RenderReads;
 }
 
 /**
@@ -1069,7 +1076,11 @@ function composePageWithLayoutOnce(
         ? renderModuleFields(m, input, refusal)
         : chrome.renders.render(
             chromeKey(chrome.renders, blockName, m, refusal, chrome.variant),
-            { lists: input.lists, linkResolver: input.linkResolver },
+            {
+              lists: input.lists,
+              linkResolver: input.linkResolver,
+              ...(input.reads ? { reads: input.reads } : {}),
+            },
             (reads: ChromeRenderInputs) =>
               renderModuleFields(
                 m,

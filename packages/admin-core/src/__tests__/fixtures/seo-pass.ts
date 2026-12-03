@@ -14,8 +14,10 @@ import { makeDateFormatter, type PageUrlStyle, type SiteSeoSettings } from "@cae
 import {
   bodyContentDigests,
   ContentStates,
+  ExtraSitemaps,
   MediaPass,
   prepareSeoPass,
+  SiteFiles,
 } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../../deploy/render-failures.js";
 
@@ -95,9 +97,29 @@ export async function runSeoPass(args: {
   });
   const write = (rel: string, content: string) =>
     writeFile(join(args.buildDir, rel), content, "utf8");
-  const sitemapEmitted = await seo.writeSitemap(write);
+  // #1879 — the site files from the pages' entries, as the generator writes them.
+  const extra = new ExtraSitemaps(args.settings.siteName ?? null);
+  const site = new SiteFiles(extra);
+  for (const [pageId, e] of await seo.entriesOf(pages)) {
+    const page = pages.find((p) => p.pageId === pageId);
+    site.add(
+      pageId,
+      {
+        slug: page?.pageSlug ?? pageId,
+        path: `/${page?.pageSlug ?? pageId}`,
+        outputPath: `${page?.pageSlug ?? pageId}/index.html`,
+        media: [],
+        scripts: [],
+        csp: [],
+        ...e,
+      },
+      false,
+    );
+  }
+  const sitemapEmitted = args.settings.sitemapEnabled && args.settings.siteBaseUrl.length > 0;
+  if (sitemapEmitted) await write("sitemap.xml", site.sitemapXml());
   // #1761 — the news and video sitemaps, as the generator writes them.
-  const extraSitemaps = await seo.writeExtraSitemaps(write);
+  const extraSitemaps = sitemapEmitted ? await extra.write(write) : [];
   return {
     sitemapEmitted,
     extraSitemaps,

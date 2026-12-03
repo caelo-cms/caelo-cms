@@ -18,6 +18,13 @@ export {
   neutralizeBakeMarkers,
   replaceBakeRegions,
 } from "./bake-regions.js";
+// Epic #1872 (#1878–#1881) — the Stage's build record: the site files
+// assembled from every built page's entries, and how a Stage plans.
+export type { PageEntries } from "./build-record/entries.js";
+export type { PlanReason, StagePlan } from "./build-record/plan.js";
+export { stageConsumerName } from "./build-record/record-io.js";
+export { SiteFiles } from "./build-record/site-files.js";
+export { RENDER_EPOCH } from "./build-record/site-key.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
   type BodyDigests,
@@ -43,6 +50,7 @@ export {
   type ResolveThemeFontsArgs,
   resolveThemeFonts,
 } from "./fonts-resolver.js";
+export type { BuildRecordSummary } from "./generate.js";
 export {
   buildRobotsTxt,
   type DeployTarget,
@@ -104,3 +112,4 @@ export {
   prepareSeoPass,
   readSeoSettings,
 } from "./seo-pass.js";
+export { ExtraSitemaps } from "./structured-data-pass.js";

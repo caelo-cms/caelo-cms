@@ -551,6 +551,21 @@ export async function finishConsumerRebuild(
 }
 
 /**
+ * Epic #1872 (#1878) — whether a consumer's rebuild is pending, and its
+ * cursor; null when the consumer does not exist.
+ */
+export async function consumerRebuildState(
+  tx: TransactionRunner,
+  name: string,
+): Promise<{ readonly rebuildPending: boolean; readonly cursor: string } | null> {
+  const rows = (await tx.execute(sql`
+    SELECT rebuild_pending, cursor_snapshot::text AS cursor FROM change_consumers WHERE name = ${name}
+  `)) as unknown as { rebuild_pending: boolean; cursor: string }[];
+  const r = rows[0];
+  return r ? { rebuildPending: r.rebuild_pending, cursor: r.cursor } : null;
+}
+
+/**
  * {@link finishConsumerRebuild} for a claim holder, answering instead of
  * throwing: false (and nothing changes) when `holder`'s claim lapsed or
  * was taken over during the rebuild, which then stays pending.

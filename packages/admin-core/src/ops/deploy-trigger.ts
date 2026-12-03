@@ -53,7 +53,7 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import { pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import { PluginRenderReads, pluginHostBootstrapped } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -153,6 +153,7 @@ import { applyLiveChanges, recordStagedChanges } from "../search-feed/live-versi
 import { queueSearchNotifications } from "../search-feed/notifications.js";
 import { sendSearchNotificationsAfterPublish } from "../search-feed/notify.js";
 import { jsonbParam } from "../sql-helpers.js";
+import { applyBuildRecord, buildRecordSummarySchema } from "../stage/build-record.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
@@ -218,6 +219,16 @@ const triggerInput = z.strictObject({
    * Only for staging targets.
    */
   qualityAudit: stagingAuditRequestSchema.optional(),
+  /**
+   * Epic #1872 (#1881) — "Build everything again": a Stage normally builds
+   * only the pages its changes reach and keeps every other page's files;
+   * this builds every page and writes the build record anew, for the
+   * reason a person or the AI gives. Only for staging targets.
+   */
+  rebuildAll: z
+    .object({ reason: z.string().trim().min(3).max(500) })
+    .strict()
+    .optional(),
 });
 
 /** The audit request a staging build without an explicit one records. */
@@ -286,6 +297,12 @@ const triggerOutput = z.object({
    * planned: they stay Staged for the next Publish live, and this says why.
    */
   redirectsNote: z.string().optional(),
+  /**
+   * Epic #1872 (#1881) — how a Stage was planned: the pages its changes
+   * reached (built) and the pages it kept, or why it built every page.
+   * Null for every build that is no Stage.
+   */
+  buildPlan: buildRecordSummarySchema.shape.plan.nullable(),
 });
 
 /** What deploy.start_trigger hands the rest of the run. */
@@ -386,6 +403,13 @@ export const startTriggerOp = defineOperation({
         message: input.targetName
           ? `target not found: ${input.targetName}`
           : "no default target configured",
+      });
+    }
+    if (input.rebuildAll !== undefined && target.env !== "staging") {
+      return err({
+        kind: "HandlerError",
+        operation: "deploy.trigger",
+        message: `target "${target.name}" is a ${target.env} target — only a Stage keeps pages from its last build, so rebuildAll applies to the staging target only (every other build builds every page). Drop it.`,
       });
     }
     if (input.qualityAudit !== undefined && target.env !== "staging") {
@@ -666,6 +690,22 @@ export const finishTriggerOp = defineOperation({
        * live, a production build makes it the live record.
        */
       searchFeed: buildSearchFeedSchema,
+      /**
+       * #1878 — a Stage's build record (how it was planned) and what the
+       * plugins' per-page calls read: applied with the Stage. Null for
+       * every other build.
+       */
+      record: buildRecordSummarySchema.nullable().default(null),
+      pluginReads: z
+        .record(
+          z.string(),
+          z.object({
+            slug: z.string(),
+            tables: z.array(z.string()),
+            coreOps: z.array(z.string()),
+          }),
+        )
+        .default({}),
     })
     .strict(),
   output: z.object({
@@ -785,6 +825,14 @@ export const finishTriggerOp = defineOperation({
         targetId: input.targetId,
         feed: input.searchFeed,
       });
+      // #1878 — the record now describes what staging serves.
+      if (input.record !== null) {
+        await applyBuildRecord(tx, {
+          runId: input.runId,
+          summary: input.record,
+          pluginReads: input.pluginReads,
+        });
+      }
     }
     if (input.env === "production") {
       const { announced } = await applyLiveChanges(tx, {
@@ -892,6 +940,40 @@ async function reportRenderFault(
   if (!r.ok) console.error("[deploy] could not file the render fault", { error: r.error });
 }
 
+/** How often a Stage tries to drain its change consumer while another instance holds it. */
+const DRAIN_ATTEMPTS = 20;
+const DRAIN_RETRY_MS = 500;
+
+/**
+ * #1878 — drain the target's Stage consumer before the build plans. Returns
+ * null when everything that changed is in the changed keys, else why the
+ * Stage builds every page instead (the consumer stayed busy, or its drain
+ * failed): a plan from an incomplete change record could keep a page that
+ * changed.
+ */
+async function drainForStage(
+  steps: OperationSteps,
+  sys: ExecutionContext,
+  targetId: string,
+): Promise<string | null> {
+  for (let attempt = 0; attempt < DRAIN_ATTEMPTS; attempt += 1) {
+    const r = await execute(steps.registry, steps.adapter, sys, "stage_build.drain_changes", {
+      targetId,
+    });
+    if (!r.ok) {
+      console.error("[deploy] the Stage's change record could not be read", {
+        targetId,
+        error: describeError(r.error),
+      });
+      return `the record of what changed since the last Stage could not be read (${describeError(r.error)})`;
+    }
+    const status = (r.value as { status: "drained" | "busy" | "more" }).status;
+    if (status === "drained") return null;
+    if (status === "busy") await new Promise((done) => setTimeout(done, DRAIN_RETRY_MS));
+  }
+  return "the record of what changed since the last Stage was still being read by another instance";
+}
+
 /** The body of deploy.trigger (see the module comment). */
 async function runTrigger(
   ctx: ExecutionContext,
@@ -983,6 +1065,8 @@ async function runTrigger(
     // the same slot at once would mix their files. The served location is
     // read with the lease held; nobody changes it until this run releases it.
     let servedStagingLocation: string | null = null;
+    /** #1878 — why a Stage builds every page although nobody asked (null: it plans). */
+    let recordForce: string | null = null;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1002,6 +1086,10 @@ async function runTrigger(
       if (!slot.ok) return await fail(slot.message);
       heartbeat.expectPublication(true);
       servedStagingLocation = slot.value.servedLocation;
+      // #1878 — with the staging publication held, everything that changed
+      // up to now goes into the Stage's changed keys before the build plans.
+      recordForce = await drainForStage(steps, sys, plan.target.id);
+      timer.lap("record-drain");
     }
     // The active theme's raster favicon ships as its 64 px rendition
     // (ops/media_favicon.ts). One bound before that rule has none: create
@@ -1041,6 +1129,8 @@ async function runTrigger(
     }
     timer.lap("prepare");
 
+    // #1878 — a Stage plans from its build record and writes it anew.
+    const pluginReads = new PluginRenderReads();
     const subprocess = await runGenerator(registry, adapter, ctx, {
       cliPath: resolveGeneratorCli(),
       runId,
@@ -1052,6 +1142,17 @@ async function runTrigger(
       mediaDelivery: mediaDeliveryFor(publisher),
       ...(upload ? { upload } : {}),
       signal: stop,
+      ...(plan.target.env === "staging"
+        ? {
+            record: {
+              targetId: plan.target.id,
+              force: input.rebuildAll
+                ? `it was asked for: ${input.rebuildAll.reason}`
+                : recordForce,
+              pluginReads,
+            },
+          }
+        : {}),
     });
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);
     timer.lap("generator");
@@ -1256,6 +1357,8 @@ async function runTrigger(
       redirectChanges,
       redirectLiveFingerprint: redirectFingerprint,
       searchFeed: built.searchFeed,
+      record: built.record,
+      pluginReads: pluginReads.toJSON(),
     });
     if (!finished.ok) return await fail(describeError(finished.error));
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
@@ -1315,6 +1418,7 @@ async function runTrigger(
       renderReport,
       pluginProblems: plan.pluginProblems,
       ...(redirectNote !== null ? { redirectsNote: redirectNote } : {}),
+      buildPlan: built.record?.plan ?? null,
     });
   } catch (e) {
     // A throw past the steps above is a bug; the run still ends failed and

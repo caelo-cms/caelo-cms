@@ -372,6 +372,11 @@ export interface ExtraSitemapPage {
 }
 
 /** The news and video sitemaps of one build, collected batch by batch. */
+/** #1761 — one page's entry of the news sitemap, as the build record keeps it. */
+export type NewsEntryFacts = NewsSitemapEntry;
+/** #1761 — one page's entry of the video sitemap, as the build record keeps it. */
+export type VideoEntryFacts = VideoSitemapEntry;
+
 export class ExtraSitemaps {
   readonly #news: NewsSitemapEntry[] = [];
   readonly #videos: VideoSitemapEntry[] = [];
@@ -379,16 +384,23 @@ export class ExtraSitemaps {
   /** @param siteName the publication's name (`sitemap-entries` refuses news without one). */
   constructor(private readonly siteName: string | null) {}
 
-  /** Add one page's entries. */
-  add(b: FailurePage, page: ExtraSitemapPage): void {
+  /**
+   * One page's entries (#1879: the build record keeps them, and the files
+   * are assembled from every built page's entries with {@link add}).
+   */
+  entriesOf(
+    b: FailurePage,
+    page: ExtraSitemapPage,
+  ): { news?: NewsEntryFacts; video?: VideoEntryFacts } {
+    const out: { news?: NewsEntryFacts; video?: VideoEntryFacts } = {};
     if (page.news && this.siteName !== null) {
-      this.#news.push({
+      out.news = {
         loc: page.loc,
         title: page.news.title,
         publicationName: this.siteName,
         language: page.language,
         publicationDate: page.publishedAt,
-      });
+      };
     }
     const videos: VideoSitemapVideo[] = [];
     for (const v of page.videos ?? []) {
@@ -410,18 +422,29 @@ export class ExtraSitemaps {
         publicationDate: page.publishedAt,
       });
     }
-    if (videos.length > 0) this.#videos.push({ loc: page.loc, videos });
+    if (videos.length > 0) out.video = { loc: page.loc, videos };
+    return out;
+  }
+
+  /** Add one page's entries ({@link entriesOf}). */
+  add(entries: { readonly news?: NewsEntryFacts; readonly video?: VideoEntryFacts }): void {
+    if (entries.news) this.#news.push(entries.news);
+    if (entries.video) this.#videos.push(entries.video);
   }
 
   /** Write the sitemaps that have entries; returns their files. */
   async write(write: (relPath: string, content: string) => Promise<void>): Promise<string[]> {
     const files: string[] = [];
+    // By address: the build record hands kept pages' entries in another
+    // order than a build of every page renders them (#1879).
+    const byLoc = (a: { loc: string }, b: { loc: string }) =>
+      a.loc < b.loc ? -1 : a.loc > b.loc ? 1 : 0;
     if (this.#news.length > 0) {
-      await write(SITEMAP_KIND_FILES.news, renderNewsSitemap(this.#news));
+      await write(SITEMAP_KIND_FILES.news, renderNewsSitemap([...this.#news].sort(byLoc)));
       files.push(SITEMAP_KIND_FILES.news);
     }
     if (this.#videos.length > 0) {
-      await write(SITEMAP_KIND_FILES.video, renderVideoSitemap(this.#videos));
+      await write(SITEMAP_KIND_FILES.video, renderVideoSitemap([...this.#videos].sort(byLoc)));
       files.push(SITEMAP_KIND_FILES.video);
     }
     return files;
