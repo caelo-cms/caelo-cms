@@ -57,7 +57,7 @@ const TEXT_OVERHEAD_MS = 5_000;
 
 /**
  * The longest one page's pass takes, every wait at its ceiling: the text
- * read's load and waits, and every width's (layout-width.ts), about 213 s.
+ * read's load and waits, and every width's (layout-width.ts), about 313 s.
  * The audit budgets count it once per page (lighthouse-runner.ts
  * `auditTimeoutMs`, parallel-runner.ts `parallelAuditTimeoutMs`).
  */
