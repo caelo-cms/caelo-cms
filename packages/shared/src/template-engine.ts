@@ -137,6 +137,7 @@ export {
   describeUndeclaredSections,
   type FieldPathProblem,
   fieldPathProblems,
+  listRenderCount,
   type UndeclaredSection,
   undeclaredSectionsInMarkup,
 } from "./template-sections.js";

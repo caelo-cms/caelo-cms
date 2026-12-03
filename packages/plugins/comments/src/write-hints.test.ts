@@ -60,6 +60,32 @@ describe("comments write hints (#1511, epic #1893)", () => {
     expect(commentsModuleHints(nested)[0]).toContain("top-level");
   });
 
+  it("knows the newest-open, older-collapsed split and says when a copy leaves comments out (#1893)", () => {
+    expect(TEMPLATE).toContain("{{#approved_comments.first_10}}");
+    expect(TEMPLATE).toContain('{{#approved_comments.after_10}}<details class="comment-older">');
+    // One plain loop (every comment open, the shape of an earlier copy) shows them all.
+    const plain = TEMPLATE.replace(
+      /\{\{#approved_comments\.first_10\}\}.*\{\{\/approved_comments\.after_10\}\}/,
+      "{{#approved_comments}}<p>{{content}}</p>{{/approved_comments}}",
+    );
+    expect(plain).not.toContain(".after_10");
+    expect(commentsModuleHints(plain)).toEqual([]);
+    const newestOnly = TEMPLATE.replace(
+      /\{\{#approved_comments\.after_10\}\}.*\{\{\/approved_comments\.after_10\}\}/,
+      "",
+    );
+    expect(commentsModuleHints(newestOnly)[0]).toContain(
+      "leaves out every comment after the newest 10",
+    );
+    const gap = TEMPLATE.replaceAll("approved_comments.first_10", "approved_comments.first_5");
+    expect(commentsModuleHints(gap)[0]).toContain("leaves out comments 6 to 10");
+    const nested = TEMPLATE.replace(
+      "{{#approved_comments.after_10}}",
+      "{{#show}}{{#approved_comments.after_10}}",
+    ).replace("{{/approved_comments.after_10}}", "{{/approved_comments.after_10}}{{/show}}");
+    expect(commentsModuleHints(nested)[0]).toContain("top-level");
+  });
+
   it("lists every missing part of the form in one hint", () => {
     const html =
       "<section data-comments><div>{{#approved_comments}}<p>{{content}}</p>{{/approved_comments}}</div>" +

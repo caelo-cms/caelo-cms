@@ -12,25 +12,40 @@
 
 import { describe, expect, it } from "bun:test";
 import { HONEYPOT_FIELD_NAME } from "@caelo-cms/plugin-component-kit";
-import { APPROVED_COMMENTS_SOURCE, COMMENT_SECTION } from "./data.js";
+import { APPROVED_COMMENTS_SOURCE, COMMENT_SECTION, OPEN_COMMENTS } from "./data.js";
 import plugin from "./index.js";
 import { El, fakeDocument, parseInto } from "./test-dom.js";
 
 const PAGE_ID = "11111111-1111-4111-8111-111111111111";
 const SOURCE = APPROVED_COMMENTS_SOURCE.name;
 
-/** The template as a page shows it: fields at their defaults, two approved comments. */
+/** `html` without the section `name` and everything in it. */
+function withoutSection(html: string, name: string): string {
+  const start = html.indexOf(`{{#${name}}}`);
+  const close = `{{/${name}}}`;
+  const end = html.indexOf(close);
+  return start === -1 || end === -1 ? html : html.slice(0, start) + html.slice(end + close.length);
+}
+
+/**
+ * The template as a page shows it: fields at their defaults, two approved
+ * comments, so the open window shows both and the older one renders nothing.
+ */
 function renderedSection(html = COMMENT_SECTION.html): string {
   const entry = (n: number) =>
     `<article class="comment"><header><span class="comment-author">Author ${n}</span> <time datetime="2026-01-0${n}T00:00:00.000Z">January ${n}, 2026</time></header><div class="comment-body">Comment ${n}</div></article>`;
+  const openWindow = `${SOURCE}.first_${OPEN_COMMENTS}`;
+  const shown = withoutSection(html, `${SOURCE}.after_${OPEN_COMMENTS}`)
+    .replace(`{{#${openWindow}}}`, "")
+    .replace(`{{/${openWindow}}}`, "");
   const open = `{{#${SOURCE}}}`;
   const close = `{{/${SOURCE}}}`;
-  const start = html.indexOf(open);
-  const end = html.indexOf(close);
+  const start = shown.indexOf(open);
+  const end = shown.indexOf(close);
   const withEntries =
     start === -1 || end === -1
-      ? html
-      : html.slice(0, start) + entry(2) + entry(1) + html.slice(end + close.length);
+      ? shown
+      : shown.slice(0, start) + entry(2) + entry(1) + shown.slice(end + close.length);
   const defaults = new Map(COMMENT_SECTION.fields.map((f) => [f.name, String(f.default ?? "")]));
   return withEntries
     .replaceAll("{{page.id}}", PAGE_ID)

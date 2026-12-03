@@ -144,6 +144,42 @@ describe("page-data regions in the section pass", () => {
     }
   });
 
+  it("a window over the source is a region of its own, the list inside it is read from the same rows (#1893 decision 10)", () => {
+    const { templates, regions, out } = render(
+      "{{#t_comments.first_1}}<ol>{{#t_comments}}<li>{{author}}</li>{{/t_comments}}</ol>{{/t_comments.first_1}}" +
+        "{{#t_comments.after_1}}<details><summary>{{older}}</summary>{{#t_comments}}<p>{{author}}</p>{{/t_comments}}</details>{{/t_comments.after_1}}",
+      [{ name: "older", kind: "text" }],
+      { older: "Older" },
+    );
+    expect(out.missingSlots).toEqual([]);
+    // Two regions, one per window; the loops inside are part of them.
+    expect(out.html).toBe("<!--stand-in:0--><!--stand-in:1-->");
+    expect(templates).toHaveLength(2);
+    const [open, older] = templates as [string, string];
+    expect(open).toStartWith("{{#t_comments.first_1}}<ol>{{#t_comments}}");
+    expect(older).toStartWith("{{#t_comments.after_1}}<details><summary>Older</summary>");
+    expect(older).toContain("{{#t_comments}}<p>{{author}}</p>{{/t_comments}}");
+    expect(regions.get("<!--stand-in:0-->")).toBe("<ol><li>Ann</li></ol>");
+    expect(regions.get("<!--stand-in:1-->")).toBe(
+      "<details><summary>Older</summary><p>Ben &lt;b&gt;</p></details>",
+    );
+    // The plugin-data build renders the stored window again from new rows:
+    // the disclosure goes when the older entries go, and grows with them.
+    const again = (entries: readonly PluginSourceEntry[]) =>
+      renderSourceRegion({
+        template: older,
+        source: SOURCE,
+        entries,
+        pageId: PAGE.home,
+        siteLanguage: "en",
+      }).html;
+    expect(again(ENTRIES)).toBe(regions.get("<!--stand-in:1-->") as string);
+    expect(again(ENTRIES.slice(0, 1))).toBe("");
+    expect(again([...ENTRIES, entry("c3", "Cy")])).toBe(
+      "<details><summary>Older</summary><p>Ben &lt;b&gt;</p><p>Cy</p></details>",
+    );
+  });
+
   it("a section inside another list's entry renders in place", () => {
     const rec = recorder(ENTRIES);
     const lists = createListRenderContext(fixtureData()).forPage(PAGE.home, {

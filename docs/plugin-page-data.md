@@ -32,6 +32,14 @@ reader. The editor preview, `preview_list_source` and the build all use it.
   shows `max`, and the Stage warns (`truncatedLists` with `pluginSource`,
   `deploy/truncated-lists.ts`), once per site source, once per page
   otherwise.
+- **Long lists: everything up to the cap in the HTML, the newest open,
+  the older collapsed** (decision 10). A plugin declares one source with
+  the cap it can show; the module template splits it with windows
+  (`{{#approved_comments.first_10}}`, `{{#approved_comments.after_10}}`
+  around a `<details>`, [lists.md](./lists.md) §8 "Windows"). The split is
+  the template's: the source is still read with one statement per batch,
+  each row once, and the cut above is the source's, whatever windows show
+  it. No script builds or reveals the older entries.
 - **Values are checked** like every plugin value (`plugin-values.ts`):
   text is escaped, links keep to safe schemes. A page link to a page the
   build does not ship is dropped, never rendered as a broken link.
@@ -49,9 +57,14 @@ a plugin-data build can refresh it without a Publish live.
 
 **When a section becomes a region** (`template-sections.ts`,
 `regionSection`): the section is top-level in the module (not inside
-another list's entry), sits in element content (never in an attribute),
-and iterates a source that reads a table without a draft and has no
-`when`. Every other section renders in place, as before.
+another list's entry or a window), sits in element content (never in an
+attribute), and iterates a source that reads a table without a draft and
+has no `when`. A window over such a source (`{{#approved_comments.after_10}}`)
+is a region the same way, with the source's own sections inside it kept in
+its template, so a page that split its comments has two regions over one
+source (the open part and the `<details>`), each re-rendered from the same
+rows, and the `<details>` appears with the first older comment. Every
+other section renders in place, as before.
 
 **What the region stores.** The section's body as a template, with every
 outer value it uses frozen in: page fields (`{{page.title}}`), site texts

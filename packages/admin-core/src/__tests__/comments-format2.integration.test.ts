@@ -19,7 +19,11 @@
  *   approval or a removal reaches the live page with the next plugin-data
  *   tick; a staging comment never shows, even approved;
  * - an import of kind `comments` lands in the same table, stamped, hidden
- *   until the Stage that releases it.
+ *   until the Stage that releases it;
+ * - a long thread (decision 10): every approved comment up to the source's
+ *   cap is in the page, the newest ten open and the older ones inside a
+ *   `<details>`, both kept current by the tick; a page past the cap is a
+ *   Stage warning, and still shows the cap's worth.
  *
  * The test page is the site root (slug `home`): the build refuses a site
  * without one.
@@ -43,12 +47,13 @@ import {
 } from "@caelo-cms/plugin-host";
 import { type PluginContextTier1, publicOperationOf } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { type ExecutionContext, findSourceRegions } from "@caelo-cms/shared";
+import { type ExecutionContext, findSourceRegions, type SourceRegion } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { insertModuleTemplateTool } from "../ai/tools/insert-module-template.js";
 import { type PluginOperationRunner, pluginImportKind } from "../data-imports/kinds.js";
 import { type DataImportDeps, runDataImport } from "../data-imports/run.js";
+import type { TruncatedListReport } from "../deploy/truncated-lists.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
 import { releaseProjectionForTests, stagingPublicAdapter } from "../public-projection.js";
@@ -287,11 +292,14 @@ async function seedFormatOne(): Promise<void> {
 }
 
 /** Stage, pass its audit, Publish live. */
-async function stageAndPublish(): Promise<{ stagedId: string }> {
-  const staged = await ok<{ runId: string }>("deploy.trigger", {
-    targetName: "staging",
-    repoRoot: testRoot,
-  });
+async function stageAndPublish(): Promise<{
+  stagedId: string;
+  truncatedLists: TruncatedListReport[];
+}> {
+  const staged = await ok<{ runId: string; truncatedLists: TruncatedListReport[] }>(
+    "deploy.trigger",
+    { targetName: "staging", repoRoot: testRoot },
+  );
   await admin(
     (tx) => tx`
       INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification, finished_at)
@@ -312,7 +320,7 @@ async function stageAndPublish(): Promise<{ stagedId: string }> {
       `deploy.promote failed: ${JSON.stringify(promoted.error)}; render report: ${JSON.stringify(report)}`,
     );
   }
-  return { stagedId: staged.runId };
+  return { stagedId: staged.runId, truncatedLists: staged.truncatedLists };
 }
 
 async function livePage(): Promise<string> {
@@ -325,13 +333,92 @@ async function livePage(): Promise<string> {
   return readFile(join(dir, page.outputPath), "utf8");
 }
 
-/** The authors the live page's comments region shows, top to bottom. */
-async function liveAuthors(): Promise<string[]> {
-  const region = findSourceRegions(await livePage()).find((r) => r.source === "approved_comments");
-  if (!region) throw new Error("no approved_comments region on the live page");
-  return [...region.inner.matchAll(/<span class="comment-author">([^<]*)<\/span>/g)].map(
+/** The comment authors in `html`, top to bottom. */
+function authorsIn(html: string): string[] {
+  return [...html.matchAll(/<span class="comment-author">([^<]*)<\/span>/g)].map(
     (m) => m[1] as string,
   );
+}
+
+/**
+ * The live page's comments regions, top to bottom: the newest comments
+ * (open) and the older ones (collapsed), one region each.
+ */
+async function liveRegions(): Promise<{ open: SourceRegion; older: SourceRegion }> {
+  const regions = findSourceRegions(await livePage()).filter(
+    (r) => r.source === "approved_comments",
+  );
+  const [open, older] = regions;
+  if (regions.length !== 2 || !open || !older)
+    throw new Error(
+      `expected 2 approved_comments regions on the live page, found ${regions.length}`,
+    );
+  return { open, older };
+}
+
+/** The authors the live page's comments show, top to bottom, open and collapsed alike. */
+async function liveAuthors(): Promise<string[]> {
+  const { open, older } = await liveRegions();
+  return [...authorsIn(open.inner), ...authorsIn(older.inner)];
+}
+
+/** The page's approved comments the live site shows, newest first, as the source orders them. */
+async function shownAuthors(): Promise<string[]> {
+  const rows = await admin(
+    (tx) => tx`SELECT author_name FROM plugin_comments.comments
+               WHERE status = 'approved' AND environment = 'live' AND caelo_deleted_at IS NULL
+                 AND id <> ${LEGACY_IMPORTED}::uuid
+               ORDER BY submitted_at DESC, id ASC`,
+  );
+  return (rows as { author_name: string }[]).map((r) => r.author_name);
+}
+
+/** Import `rows` approved comments of another site onto the page (released by the next Stage). */
+async function importComments(
+  rows: { sourceKey: string; authorName: string; submittedAt: string }[],
+) {
+  const decl = commentsPlugin.imports?.[0];
+  if (!decl) throw new Error("no import kind");
+  const deps: DataImportDeps = {
+    registry,
+    adapter,
+    storage: () => undefined as never,
+    kinds: () => [
+      pluginImportKind(
+        "comments",
+        decl,
+        (opts) => runPluginOperation(opts) as ReturnType<PluginOperationRunner>,
+      ),
+    ],
+  };
+  const run = await runDataImport(
+    deps,
+    { ctx: HUMAN, invocation: { origin: "owner-panel", actorId: HUMAN.actorId } },
+    {
+      kind: "comments",
+      sourceLabel: "forum",
+      rows: rows.map((r) => ({ ...r, page: pageId, content: `Said by ${r.authorName}` })),
+    },
+  );
+  if (!run.ok) throw new Error(run.message);
+  expect(run.report.counts.imported).toBe(rows.length);
+}
+
+/** `n` comments of another site, one day apart, the newest on `newest`. */
+function oldComments(prefix: string, n: number, newest: string) {
+  return Array.from({ length: n }, (_, i) => ({
+    sourceKey: `${prefix}:${i}`,
+    authorName: `${prefix} ${String(i + 1).padStart(3, "0")}`,
+    submittedAt: new Date(Date.parse(newest) - i * 86_400_000).toISOString(),
+  }));
+}
+
+/** The most approved comments the comments source shows on one page (its declared `max`). */
+function approvedCommentsMax(): number {
+  const source = commentsPlugin.listSources?.find((s) => s.name === "approved_comments");
+  if (!source || !("from" in source) || !("table" in source.from))
+    throw new Error("comments declares no approved_comments table source");
+  return source.from.max;
 }
 
 async function tick() {
@@ -644,5 +731,73 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     await stageAndPublish();
     expect(await liveAuthors()).toContain("Wendy");
     expect((await liveAuthors()).at(-1)).toBe("Wendy");
+  });
+});
+
+describe("a long thread: the newest comments open, the older ones collapsed (epic #1893 decision 10)", () => {
+  it("shows 15 approved comments as 10 open and 5 inside <details>, all in the page, after Stage + Publish live", async () => {
+    // Older than every comment on the page so far (Wendy's import is from 2018).
+    await importComments(oldComments("Forum", 11, "2017-12-31T00:00:00Z"));
+    const shown = await shownAuthors();
+    expect(shown).toHaveLength(15);
+    const { truncatedLists } = await stageAndPublish();
+    // Under the cap: no warning.
+    expect(truncatedLists.filter((l) => l.pluginSource !== undefined)).toEqual([]);
+    const html = await livePage();
+    const { open, older } = await liveRegions();
+    expect(authorsIn(open.inner)).toEqual(shown.slice(0, 10));
+    expect(open.inner).toStartWith('<div class="comment-list"><article class="comment">');
+    expect(older.inner).toStartWith(
+      '<details class="comment-older"><summary>Older comments</summary><div class="comment-list">',
+    );
+    expect(older.inner).toEndWith("</div></details>");
+    expect(authorsIn(older.inner)).toEqual(shown.slice(10));
+    // The heading, the open comments, the older ones, then the form; no script builds any of it.
+    const at = (text: string) => html.indexOf(text);
+    expect(at(">Kommentare</h2>")).toBeLessThan(at(open.text));
+    expect(at(open.text)).toBeLessThan(at(older.text));
+    expect(at(older.text)).toBeLessThan(at("<form"));
+    expect(authorsIn(html)).toHaveLength(15);
+  });
+
+  it("the tick moves the tenth comment into the disclosure when a newer one is approved", async () => {
+    await visitorSubmit("live", { pageId, authorName: "Nina", content: "The newest" });
+    const pending = await panel<{ comments: { id: string; author_name: string }[] }>(
+      "list_pending",
+      { environment: "live" },
+    );
+    const nina = pending.comments.find((c) => c.author_name === "Nina");
+    if (!nina) throw new Error("Nina's comment was not collected");
+    const before = await shownAuthors();
+    await panel("moderate", { commentId: nina.id, decision: "approved" });
+    expect((await tick()).outcome).toBe("built");
+    const shown = await shownAuthors();
+    expect(shown[0]).toBe("Nina");
+    const { open, older } = await liveRegions();
+    expect(authorsIn(open.inner)).toEqual(shown.slice(0, 10));
+    expect(authorsIn(older.inner)).toEqual(shown.slice(10));
+    expect(authorsIn(older.inner)[0]).toBe(before[9] as string);
+  });
+
+  it("warns at the Stage when a page has more approved comments than the source's cap, and shows the cap's worth", async () => {
+    const max = approvedCommentsMax();
+    // 16 shown now; the rest up to one past the cap, older still.
+    await importComments(oldComments("Archive", max + 1 - 16, "2010-01-01T00:00:00Z"));
+    const shown = await shownAuthors();
+    expect(shown).toHaveLength(max + 1);
+    const { truncatedLists } = await stageAndPublish();
+    expect(truncatedLists).toContainEqual(
+      expect.objectContaining({
+        pagePath: expect.any(String),
+        field: "approved_comments",
+        shown: max,
+        pluginSource: { plugin: "comments", source: "approved_comments" },
+      }),
+    );
+    const { open, older } = await liveRegions();
+    expect(authorsIn(open.inner)).toEqual(shown.slice(0, 10));
+    expect(authorsIn(older.inner)).toEqual(shown.slice(10, max));
+    // The oldest one is past the cap: in no part of the page.
+    expect(await livePage()).not.toContain(shown.at(-1) as string);
   });
 });

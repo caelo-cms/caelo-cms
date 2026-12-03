@@ -22,3 +22,4 @@ export * from "./render-deps.js";
 export * from "./resolve.js";
 export { parseLinkFieldValue } from "./resolve-values.js";
 export * from "./scope.js";
+export * from "./windows.js";

@@ -22,7 +22,8 @@ mechanisms it uses.
    a comment waits, then `approved`, `rejected` or `spam`. Visitors never
    write `status`: a compromised gateway cannot approve its own comment.
 4. **The page shows it.** `approved_comments` is a page-keyed list source
-   over the table (approved, newest first, at most 200 per page). The build
+   over the table (approved, newest first, at most 200 per page: the newest
+   10 open, the older ones in a `<details>`, all in the HTML). The build
    renders it into every page that carries the comments section, and the
    plugin-data tick re-renders that region when a decision changes it, so
    an approval reaches the live page within minutes without Publish live.
@@ -44,9 +45,14 @@ the site's language and adapts its look. The write hints
 
 The template's contract (`src/data.ts`, `src/runtime.ts`):
 
-- `{{#approved_comments}}…{{/approved_comments}}` with `author_name`,
+- two windows over the source at the top level of the module, in element
+  content: `{{#approved_comments.first_10}}` (the newest, open) and
+  `{{#approved_comments.after_10}}` (the older ones, inside `<details>` with
+  the `older_label` summary), each with its
+  `{{#approved_comments}}…{{/approved_comments}}` loop over `author_name`,
   `content` and `submitted_at` (`{{submitted_at.formatted}}` is the date in
-  the site's language), at the top level of the module, in element content;
+  the site's language). A copy may show more or fewer open by changing both
+  numbers alike; the write hints say when windows leave comments out;
 - `form[data-comment-form][data-page-id="{{page.id}}"]` (hidden until the
   runtime can send it) with fields `authorName` and `content`, a submit
   button and `[data-comment-status]` holding `[data-comment-busy]`,

@@ -673,6 +673,7 @@ live refuses (`docs/quality-checks.md`, check `render`).
 |---|---|
 | `{{#f}}…{{/f}}` | iterate list `f` (any binding); over a non-list value: conditional (unchanged) |
 | `{{^f}}…{{/f}}` | inverted: renders when the list is empty or the value is absent/false |
+| `{{#f.first_N}}…{{/f.first_N}}`, `{{#f.after_N}}…{{/f.after_N}}` | a window over list `f` (N = 1–999): the body once when the first N entries / the entries after them exist (`{{^…}}`: when none do); inside it `{{#f}}` iterates only the window (below) |
 | `{{#kids}}` inside an entry | iterate that entry's children (name from `children.name`) |
 | `{{#items}}` inside a source node | iterate the generated entries |
 | `{{>recurse}}` | inside a children section of a recursive type: render the current entry's children with the enclosing section's block (bounded by `max_depth`) |
@@ -685,6 +686,33 @@ live refuses (`docs/quality-checks.md`, check `render`).
 | `{{page.title}}`, `{{page.props.x}}`, `{{#page.terms.tags}}` | the page being rendered (any module) |
 | `{{#page.props.authors}}{{title}}{{/page.props.authors}}` | the pages a `page` property names, in order, as page-shaped entries (#1754) |
 | `{{site_text.<key>}}` | the site text with that key in the rendering page's variant (any module, #1142) |
+
+**Windows: newest open, the rest collapsed (epic #1893 decision 10,
+`lists/windows.ts`).** A long list keeps every entry in the HTML (crawlers
+and LLMs read no script output) but shows only the first ones open. A
+window section names part of any list a section iterates (a module list
+field, a plugin's source, a query, `page.terms.tags`, an entry's
+children): `f.first_N` the first N entries, `f.after_N` the entries after
+them. It renders its body once when its part holds entries, so the wrapper
+around the older entries appears only when there are any, and inside the
+body `{{#f}}` iterates only that part, with `index`, `first` and `last`
+counted inside it. No script is needed: `<details>` opens by itself.
+
+```html
+{{#comments.first_10}}<ol>{{#comments}}<li>{{text}}</li>{{/comments}}</ol>{{/comments.first_10}}
+{{#comments.after_10}}<details><summary>{{older_label}}</summary>
+  <ol>{{#comments}}<li>{{text}}</li>{{/comments}}</ol></details>{{/comments.after_10}}
+```
+
+The split is the template's, never the data's: the list is resolved and a
+declared plugin source read once whatever windows its sections take, and
+a cap is reported for the list (a plugin source at its `max`, a query at
+50), never for a window. A window over a plugin source's region-capable
+section becomes a region of its own (docs/plugin-page-data.md §2). A
+window over a field that is no list is a path the field cannot answer
+(`modules.create` refuses it). The write hint and the Stage check for a
+list rendered twice count the entries a window writes, so `first_10` with
+`after_10` is one render.
 
 Lookup inside an entry: the entry's own keys first, then the enclosing
 entries outwards, then the module's fields. A key found nowhere stays raw
