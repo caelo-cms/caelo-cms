@@ -1011,3 +1011,27 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
     expect(saved?.byteOffset).toBe(bytes.byteOffset);
   });
 });
+
+describe("gcsStaticPublisher — a given-up Stage (#1877 review)", () => {
+  it("abort waits for the slot writes in flight, and the upload takes nothing after it", async () => {
+    stagingBucket.latencyMs = 40;
+    const pub = await publisher();
+    const upload = await pub.openBuildUpload!({
+      runId: run("run-gone"),
+      target: TARGET,
+      servedStagingLocation: null,
+    });
+    for (let i = 0; i < 20; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
+    }
+    await upload.abort();
+    // Every write it started has landed: none can land in the next Stage's slot.
+    expect(stagingBucket.files.has("_slots/a/p19/index.html")).toBe(true);
+    const written = stagingBucket.requests.upload;
+    await expect(upload.put({ relPath: "late.html", body: Buffer.from("x") })).rejects.toThrow(
+      /aborted/,
+    );
+    await Bun.sleep(60);
+    expect(stagingBucket.requests.upload).toBe(written);
+  });
+});

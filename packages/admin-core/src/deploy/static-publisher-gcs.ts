@@ -712,10 +712,14 @@ class GcsBuildUpload implements BuildUpload {
   /**
    * Nothing a given-up upload put into the slot is served: the slot's
    * manifest was deleted when the sync opened, and the next Stage into it
-   * writes it anew.
+   * writes it anew. Resolves once every slot write in flight ended: the
+   * Stage gives its staging publication lease up only after this, so a
+   * write of this run cannot land in the next Stage's build.
    */
   async abort(): Promise<void> {
-    if (this.#state === "open") this.#state = "aborted";
+    if (this.#state !== "open") return;
+    this.#state = "aborted";
+    await this.#slot.abort();
   }
 }
 

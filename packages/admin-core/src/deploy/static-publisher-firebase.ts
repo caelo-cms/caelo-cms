@@ -756,33 +756,41 @@ class FirebaseBuildUpload implements BuildUpload {
     this.#inFlight.add(job);
   }
 
-  async #sendBatch(batch: readonly PendingFile[]): Promise<void> {
-    let pending = batch;
+  /**
+   * Tell Hosting about `batch` and upload what it lacks. This owns `batch`
+   * ({@link #launch} handed it over) and takes each file out of it when it
+   * releases the file's bytes, so {@link HELD_BYTES} counts every gzipped
+   * body still referenced, not only those still uploading.
+   */
+  async #sendBatch(batch: PendingFile[]): Promise<void> {
+    let required: Set<string>;
     try {
-      const required = await this.#populates.run(() =>
+      required = await this.#populates.run(() =>
         this.#populate(batch.map((f) => [f.path, f.sha256])),
       );
-      const toUpload: PendingFile[] = [];
-      const done: PendingFile[] = [];
-      for (const f of batch) (required.has(f.sha256) ? toUpload : done).push(f);
-      for (const f of done) this.#release(f.gzipped.byteLength);
-      pending = toUpload;
-      await Promise.all(
-        toUpload.map((f) =>
-          this.#uploads
-            .run(async () => {
-              if (this.#failure) throw this.#failure;
-              await uploadGzippedFile(this.#url(), f.sha256, f.gzipped, await this.#token());
-              this.#uploaded += 1;
-            })
-            .finally(() => this.#release(f.gzipped.byteLength)),
-        ),
-      );
-      pending = [];
-    } finally {
+    } catch (e) {
       // A failed batch lets its bytes go too: the upload is failed anyway.
-      if (pending === batch) for (const f of batch) this.#release(f.gzipped.byteLength);
+      for (const f of batch.splice(0)) this.#release(f.gzipped.byteLength);
+      throw e;
     }
+    // One upload per distinct hash Hosting lacks (two pages can be the same
+    // bytes); every other file's bytes go now.
+    const toUpload = new Map<string, PendingFile>();
+    for (const f of batch.splice(0)) {
+      if (required.has(f.sha256) && !toUpload.has(f.sha256)) toUpload.set(f.sha256, f);
+      else this.#release(f.gzipped.byteLength);
+    }
+    await Promise.all(
+      [...toUpload.values()].map((f) =>
+        this.#uploads
+          .run(async () => {
+            if (this.#failure) throw this.#failure;
+            await uploadGzippedFile(this.#url(), f.sha256, f.gzipped, await this.#token());
+            this.#uploaded += 1;
+          })
+          .finally(() => this.#release(f.gzipped.byteLength)),
+      ),
+    );
   }
 
   /**
@@ -968,9 +976,19 @@ class FirebaseBuildUpload implements BuildUpload {
     };
   }
 
+  /**
+   * Give the upload up: no new request starts, and this resolves only once
+   * every request in flight ended, the staging slot's writes included. The
+   * Stage gives its staging publication lease up after this, and a later
+   * Stage refills the same slot: a write of this one landing after that
+   * would mix the two builds.
+   */
   async abort(): Promise<void> {
     if (this.#state !== "open") return;
     this.#state = "aborted";
+    this.#fail(new Error("the upload was given up"));
+    await this.#slot?.abort();
+    while (this.#inFlight.size > 0) await Promise.all(this.#inFlight);
     try {
       await firebaseFetch(`sites/${this.#site}/versions/${this.#versionId}`, {
         method: "DELETE",

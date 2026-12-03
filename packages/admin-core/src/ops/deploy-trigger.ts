@@ -961,6 +961,11 @@ async function runTrigger(
     reply: string = stored,
     refusal = false,
   ): Promise<Result<TriggerOutput, QueryError>> => {
+    // A given-up upload serves nothing (no-op once publishStaging finished
+    // it). #1877 — given up BEFORE the run records its failure, which
+    // releases the staging publication lease: abort waits for the slot
+    // writes still in flight, and the next Stage refills the same slot.
+    await upload?.abort();
     const r = await execute(registry, adapter, sys, "deploy.fail_run", {
       runId,
       message: stored,
@@ -970,8 +975,6 @@ async function runTrigger(
     if (!r.ok) console.error("[deploy] could not record the failed run", { runId, error: r.error });
     // #1647 — a failed Stage delivered no page output: its pages go again next time.
     if (plan.target.env === "staging") await afterFailedStage({ adapter, registry }, sys, runId);
-    // A given-up upload serves nothing (no-op once publishStaging finished it).
-    await upload?.abort();
     logRunTimings(runKind, runId, timer, { status: "failed" }, { message: stored, refusal });
     return err({
       kind: "HandlerError",

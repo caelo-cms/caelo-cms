@@ -68,7 +68,7 @@ export class GcsSlotSync {
   #failure: Error | null = null;
   #written = 0;
   #unchanged = 0;
-  #state: "open" | "finished" = "open";
+  #state: "open" | "finished" | "aborted" = "open";
 
   private constructor(bucket: Bucket, location: string, previous: StagedManifest | null) {
     this.#bucket = bucket;
@@ -120,7 +120,7 @@ export class GcsSlotSync {
     entry: StagedFileEntry,
     write: (destination: File) => Promise<void>,
   ): Promise<void> {
-    if (this.#state !== "open") throw new Error("slot sync is finished");
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#files.has(path)) throw new Error(`staging slot: ${path} was taken twice`);
     this.#files.set(path, entry);
     if (!this.needs(path, entry.hash)) {
@@ -143,6 +143,20 @@ export class GcsSlotSync {
   }
 
   /**
+   * #1877 — give the sync up: no write starts any more, and this resolves
+   * once every write in flight ended (their failures no longer matter). The
+   * slot keeps no manifest, so nothing serves it, and the Stage that gives
+   * up releases its staging publication lease only after this: the next
+   * Stage refills the same slot, and a write of this one landing after that
+   * would mix the two builds.
+   */
+  async abort(): Promise<void> {
+    if (this.#state === "finished") return;
+    this.#state = "aborted";
+    await Promise.allSettled(this.#inflight);
+  }
+
+  /**
    * Delete what the build no longer has, then write the manifest that makes
    * the slot complete. Only after this may the slot be served.
    */
@@ -152,7 +166,7 @@ export class GcsSlotSync {
     /** #1454 — the headers of the build's pages. */
     siteHeaders: SiteHeaderSet | null;
   }): Promise<SlotSyncSummary> {
-    if (this.#state !== "open") throw new Error("slot sync is finished");
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     this.#state = "finished";
     await Promise.all(this.#inflight);
     if (this.#failure) {
