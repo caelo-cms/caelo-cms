@@ -593,6 +593,17 @@ describe("#1853 — lists.list counts tagged pages for vocabularies only", () =>
     expect(usageOf(news.vocabId)?.taggedPageCount).toBe(1);
     const got = await op<{ list: { usage: Usage } }>(SYS, "lists.get", { id: menuId });
     expect(got.list.usage.taggedPageCount).toBe(1);
+    // A read of every list's entries (a plugin's, after every content
+    // write) counts none, the vocabulary neither: it reads the entries.
+    const withItems = await op<{ lists: { id: string; usage: Usage; items?: unknown[] }[] }>(
+      SYS,
+      "lists.list",
+      { includeItems: true },
+    );
+    const vocabulary = withItems.lists.find((l) => l.id === news.vocabId);
+    expect(vocabulary?.items?.length).toBeGreaterThan(0);
+    expect(vocabulary?.usage.taggedPageCount).toBeNull();
+    expect(withItems.lists.find((l) => l.id === menuId)?.usage.taggedPageCount).toBeNull();
   });
 });
 

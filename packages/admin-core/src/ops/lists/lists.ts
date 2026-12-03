@@ -132,7 +132,10 @@ export const listListsOp = withHumanisedLinks(
         /**
          * Return every list's entries too. For a translation plugin that
          * resolves every list of a render in one read (docs/lists.md §9);
-         * the AI reads one list's entries with lists.get.
+         * the AI reads one list's entries with lists.get. #1853 — such a
+         * read counts no list's tagged pages (`taggedPageCount` null): the
+         * plugins that read every list's entries run it after every content
+         * write and read only the entries; `lists.get` counts one list.
          */
         includeItems: z.boolean().optional(),
       })
@@ -154,12 +157,13 @@ export const listListsOp = withHumanisedLinks(
         }
         return true;
       });
-      // Every list of the site: count tagged pages for the vocabularies only.
+      // Every list of the site: count tagged pages for the vocabularies
+      // only, and for none in a read of every list's entries.
       const usage = await loadListUsage(
         tx,
         branchId,
         lists.map((l) => l.id),
-        { termProbe: "vocabularies" },
+        { termProbe: input.includeItems ? "none" : "vocabularies" },
       );
       return ok({
         lists: lists.map((l) => {

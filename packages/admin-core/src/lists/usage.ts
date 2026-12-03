@@ -64,7 +64,8 @@ const SAMPLE_PAGES = 3;
  * @param options.termProbe which lists' tagged pages are counted:
  *   `"every"` (the default) asks for each list; `"vocabularies"` only for
  *   the lists a page type uses as a vocabulary (#1853), and leaves the
- *   others' count null (not counted). A page's terms are checked against
+ *   others' count null (not counted); `"none"` counts no list (a read of
+ *   every list's entries, which a plugin runs after every content write). A page's terms are checked against
  *   its type's vocabularies on every write, so a menu or a footer list
  *   carries none; a list that stopped being a vocabulary may still be on
  *   pages, so its count is not reported as 0: `lists.list`, which asks for
@@ -75,7 +76,7 @@ export async function loadListUsage(
   tx: TransactionRunner,
   branchId: string | null,
   listIds: readonly string[],
-  options: { readonly termProbe?: "every" | "vocabularies" } = {},
+  options: { readonly termProbe?: "every" | "vocabularies" | "none" } = {},
 ): Promise<Map<string, ListUsage>> {
   const out = new Map<string, ListUsage>();
   if (listIds.length === 0) return out;
@@ -157,7 +158,11 @@ export async function loadListUsage(
     pageTypes.flatMap((pt) => pt.state.definition.vocabularies.map((v) => v.list)),
   );
   const probed = new Set(
-    options.termProbe === "vocabularies" ? listIds.filter((id) => vocabularies.has(id)) : listIds,
+    options.termProbe === "none"
+      ? []
+      : options.termProbe === "vocabularies"
+        ? listIds.filter((id) => vocabularies.has(id))
+        : listIds,
   );
   const tagged = await countPagesTaggedWithLists(tx, branchId, [...probed]);
 
