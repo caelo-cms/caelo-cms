@@ -3,8 +3,9 @@
 /**
  * Epic #1893 part B — the declared page data of one batch of pages
  * (docs/plugin-page-data.md). The batch's markup says which declared
- * sources its pages show (`{{#name}}`, a list field over the source, a
- * shared list type whose node generates from it); those are read with
+ * sources its pages show (`{{#name}}` or a window of it, `{{#name.after_N}}`,
+ * a list field over the source, a shared list type whose node generates
+ * from it); those are read with
  * `readDeclaredSources`, one statement per source for the whole batch,
  * in the build's own transaction. No plugin code runs.
  *
@@ -19,7 +20,12 @@ import {
   readDeclaredSources,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
-import { type ListTypeDef, type PageUrlStyle, pageHrefForStyle } from "@caelo-cms/shared";
+import {
+  LIST_WINDOW_SUFFIX,
+  type ListTypeDef,
+  type PageUrlStyle,
+  pageHrefForStyle,
+} from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { PUBLISHED_PAGES_FILTER } from "./page-output.js";
 
@@ -49,9 +55,13 @@ export interface PageDataPage {
   }>;
 }
 
-const SECTION_OPEN_RE = /\{\{\s*[#^]\s*([a-z][a-z0-9_]*)\s*\}\}/g;
+/** A section's open tag and the list it reads: `{{#name}}`, or a window of it (`{{#name.after_10}}`). */
+const SECTION_OPEN_RE = new RegExp(
+  `\\{\\{\\s*[#^]\\s*([a-z][a-z0-9_]*)(?:${LIST_WINDOW_SUFFIX})?\\s*\\}\\}`,
+  "g",
+);
 
-/** The declared source names `html` opens a section over. */
+/** The declared source names `html` opens a section (or a window) over. */
 export function sectionNamesIn(html: string, names: ReadonlySet<string>): string[] {
   const out = new Set<string>();
   SECTION_OPEN_RE.lastIndex = 0;

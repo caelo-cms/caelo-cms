@@ -84,6 +84,7 @@ import {
   type SiteSecurityPolicy,
   STATIC_FILES_MANIFEST_FILE,
   type StaticFileContentType,
+  sectionListName,
   servableRedirectTargetIssue,
   siteFeedLink,
   siteSecurityPolicySchema,
@@ -552,7 +553,9 @@ export function pluginMarkerHits<P extends { readonly pageSlug: string; readonly
   for (const page of pages) {
     const found = new Set<string>();
     for (const m of page.html.matchAll(/\{\{\s*[#^/]\s*([A-Za-z0-9_.-]+)\s*\}\}/g)) {
-      if (m[1] && names.has(m[1])) found.add(m[1]);
+      // A window of the list (`{{#name.after_10}}`) is the list's marker too.
+      const name = m[1] === undefined ? undefined : sectionListName(m[1]);
+      if (name !== undefined && names.has(name)) found.add(name);
     }
     if (found.size > 0) hits.push({ page, names: [...found].sort() });
   }
