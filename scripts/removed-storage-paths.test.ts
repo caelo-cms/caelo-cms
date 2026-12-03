@@ -35,14 +35,16 @@ const REMOVED: Readonly<Record<string, RegExp>> = {
   cms_admin_schema: /cms_admin_schema/,
   "format-1 emitters":
     /\bschemaFromSpec\b|\badminSchemaFromSpec\b|VISITOR_TABLE_PRIVILEGES|publicTableGrants|provisionPluginPublicSchemas|dropPluginPublicSchemas|public-schemas\.js/,
-  "format-1 column maps": /\bpluginSchemaMap\b|\bPluginSchemaMap\b|\bpluginColumnSpec\b|\bpluginColumnType\b/,
+  "format-1 column maps":
+    /\bpluginSchemaMap\b|\bPluginSchemaMap\b|\bpluginColumnSpec\b|\bpluginColumnType\b/,
   "format-1 indexes":
     /\bpluginIndexes\b|\bPluginIndexes\b|\bPluginIndexMap\b|\bnormalizePluginIndexes\b|\bautomaticIndexColumns\b|\bcheckPluginIndexes\b|\bdeclaredIndexLeads\b|\bPluginStorageZone\b/,
   "run of": /\bof:\s*["'](schema|adminSchema)["']/,
   "form-fields check": /["']form-fields["']/,
   "format-1 public-run lint":
     /PUBLIC_BLOCK_CONTRACTS|\bPublicBlockContract\b|\bcheckPublicRun\b|\brunTables\b|\bblockTables\b/,
-  "format switches": /\bformat2Tables\b|\bcheckManifestFormat\b|\badminTablesOf\b|\bholdsOwnStorage\b/,
+  "format switches":
+    /\bformat2Tables\b|\bcheckManifestFormat\b|\badminTablesOf\b|\bholdsOwnStorage\b/,
   publicTarget: /\bpublicTarget\b/,
 };
 

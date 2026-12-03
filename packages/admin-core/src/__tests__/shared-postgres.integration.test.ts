@@ -38,7 +38,10 @@ import {
 } from "@caelo-cms/migrations/role-audit";
 import { INSTALL_SECRETS, installFromTemplate } from "@caelo-cms/migrations/template-install";
 import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
-import { adminTablesFromSpec, outsideTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
+import {
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
 import type { PluginTables } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import {

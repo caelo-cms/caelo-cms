@@ -187,12 +187,18 @@ describe("#1895 — a manifest of format 1 is refused with the rebuild", () => {
       expect(stored.refusal).toContain("submit_plugin");
     }
 
-    const again = await execute(registry, adapter, await flow.owner(), "plugins.approve_installation", {
-      installationId: pending.id,
-      artifactDigest: pending.artifactDigest,
-      expectedStateDigest: pending.currentStateDigest,
-      capabilities: [],
-    });
+    const again = await execute(
+      registry,
+      adapter,
+      await flow.owner(),
+      "plugins.approve_installation",
+      {
+        installationId: pending.id,
+        artifactDigest: pending.artifactDigest,
+        expectedStateDigest: pending.currentStateDigest,
+        capabilities: [],
+      },
+    );
     expect(again.ok).toBe(false);
     if (!again.ok) {
       expect(again.error.kind).toBe("HandlerError");
