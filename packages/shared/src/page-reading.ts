@@ -76,7 +76,7 @@ import {
   parse,
   parseFragment,
 } from "parse5";
-import { listSlotNames } from "./preview-scanner.js";
+import { listSlotNames, templateBodyRegion } from "./preview-scanner.js";
 import { placeholderContexts } from "./template-contexts.js";
 import { renderedEndsInContent } from "./template-verification.js";
 
@@ -99,7 +99,7 @@ export interface FrameReading {
   readonly slotOrder: readonly string[] | null;
   /**
    * The same for the slots in the region a layout takes of a template (its
-   * `<body>`'s content, `extractBodyInner`), null as well when a slot
+   * `<body>`'s content, `templateBodyRegion`), null as well when a slot
    * stands outside it.
    */
   readonly bodySlotOrder: readonly string[] | null;
@@ -174,14 +174,10 @@ function slotsOutside(html: string): Set<string> {
   return new Set(filled.filter((name) => outside.has(name) || !inContent.has(name)));
 }
 
-const BODY_OPEN_RE = /<body\b[^>]*>/i;
-const BODY_CLOSE_RE = /<\/body\s*>/i;
-
 /**
  * #1875 D1 — the frame's slots in the order they stand ({@link FrameReading.slotOrder}):
  * every slot, or (`body`) the ones inside the region a layout takes of a
- * template, found as the composer finds it (`extractBodyInner`: the first
- * `<body …>` to the first `</body>`, the whole text without them). Slots
+ * template, found as the composer finds it (`templateBodyRegion`). Slots
  * are found as `applySlotReplacements` finds them.
  */
 function slotOrder(html: string, body: boolean): string[] | null {
@@ -199,11 +195,9 @@ function slotOrder(html: string, body: boolean): string[] | null {
   const names = new Set(slots.map((s) => s.name));
   if (names.size !== slots.length) return null;
   if (body) {
-    const open = BODY_OPEN_RE.exec(html);
-    const close = BODY_CLOSE_RE.exec(html);
-    if (open && close && close.index >= open.index) {
-      const from = open.index + open[0].length;
-      if (slots.some((s) => s.at < from || s.at >= close.index)) return null;
+    const region = templateBodyRegion(html);
+    if (region !== null && slots.some((s) => s.at < region.start || s.at >= region.end)) {
+      return null;
     }
   }
   return slots.map((s) => s.name);

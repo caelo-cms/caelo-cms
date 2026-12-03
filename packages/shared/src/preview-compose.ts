@@ -62,6 +62,7 @@ import {
   applySlotReplacements,
   extractInnerOfTopLevelContentSlot,
   listSlotNames,
+  templateBodyRegion,
 } from "./preview-scanner.js";
 import { escapeStyleText, scriptNeedsEncoding, utf8ToBase64 } from "./raw-text-escape.js";
 import { stripCdataGuards } from "./strip-cdata.js";
@@ -1005,36 +1006,38 @@ export class ComposeError extends Error {
   }
 }
 
-const BODY_OPEN_RE = /<body\b[^>]*>/i;
-
 /**
- * Extract the inner body HTML from a fully rendered template document.
- * If the template HTML has no <body> (legacy fragment templates), the
- * whole composed string is returned as-is — the layout's
- * `<caelo-slot name="content">` becomes a generic mount point and the
- * layout owns <html><head><body>.
+ * The page's own body: the template's body region (`templateBodyRegion`,
+ * read from the template itself) with its slots filled, and a redundant
+ * top-level `<caelo-slot name="content">` peeled off (legacy templates wrap
+ * their slot in it; the peel uses the same htmlparser2 Parser as
+ * `applySlotReplacements`, so quoting and attribute order never matter).
  *
- * Legacy templates often wrap their slot in `<body><caelo-slot
- * name="content">…</caelo-slot></body>` — peel off the redundant
- * `<caelo-slot>` so we don't end up with the layout's own slot
- * containing yet another `<caelo-slot>`. The peel uses the same
- * htmlparser2 Parser as `applySlotReplacements` so quoting / attribute
- * ordering / whitespace variations are handled uniformly (the previous
- * regex silently fell through on `name='content'`, attr reordering,
- * etc., producing nested-slot output).
+ * #1875 review — before, the body was cut out of the rendered template at
+ * the first `</body>` a regex found, which could be inside a module's
+ * `<script>` string: the rest of the page fell off, and a later part's
+ * plugin value landed in the script's text while every reading said the
+ * page ended in content.
  */
-function extractBodyInner(composedHtml: string): string {
-  const open = BODY_OPEN_RE.exec(composedHtml);
-  const close = BODY_CLOSE_RE.exec(composedHtml);
-  let inner: string;
-  if (!open || !close || close.index < open.index) {
-    inner = composedHtml;
-  } else {
-    const start = open.index + open[0].length;
-    inner = composedHtml.slice(start, close.index);
-  }
-  const peeled = extractInnerOfTopLevelContentSlot(inner);
-  return peeled ?? inner;
+function bodyInner(
+  templateHtml: string,
+  contentByName: ReadonlyMap<string, string>,
+): ReturnType<typeof applySlotReplacements> & { readonly inner: string } {
+  const region = templateBodyRegion(templateHtml);
+  // Every slot, for the accounting, and the template's own errors (an
+  // unterminated or nested slot) wherever they stand.
+  const whole = applySlotReplacements(templateHtml, { contentByName: new Map() });
+  const body = applySlotReplacements(
+    region === null ? templateHtml : templateHtml.slice(region.start, region.end),
+    { contentByName },
+  );
+  const names = whole.missingSlots;
+  return {
+    html: body.html,
+    replacedSlots: names.filter((n) => contentByName.has(n)),
+    missingSlots: names.filter((n) => !contentByName.has(n)),
+    inner: extractInnerOfTopLevelContentSlot(body.html) ?? body.html,
+  };
 }
 
 /** {@link composePageWithLayout}'s result. */
@@ -1262,10 +1265,8 @@ function composePageWithLayoutOnce(
     for (const m of block.modules) collectAssets(m);
     flushNestedAssets();
   }
-  const renderedTemplate = applySlotReplacements(input.templateHtml, {
-    contentByName: templateContentByName,
-  });
-  const innerBody = extractBodyInner(renderedTemplate.html);
+  const renderedTemplate = bodyInner(input.templateHtml, templateContentByName);
+  const innerBody = renderedTemplate.inner;
 
   // 2. Build per-layout-block contents (header / footer / etc.) +
   //    aggregate their CSS/JS at module specificity (already higher

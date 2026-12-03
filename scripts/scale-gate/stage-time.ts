@@ -8,7 +8,9 @@
  * costs in time, which is what the epic's target is about (50,000 pages in
  * five minutes on the smallest install). Against a running admin on the
  * seeded fixture (`fixture.ts`), it stages `--runs` times, each after a
- * change to one page (every Stage builds every page today), reads each run's
+ * change to the article module every page shows (so every Stage builds
+ * every page, also once a Stage builds only the pages a change reaches,
+ * #1927), reads each run's
  * phases (`deploy_runs.phase_timings`) and the wall time from the tool call
  * until the build order is done, and compares the median of the runs after
  * the first (which also writes what a first Stage writes) with the budget:
@@ -17,9 +19,11 @@
  *   - `generator`: the generator's own phase per page;
  *   - `compose`: the generator's compose phase per page.
  *
- * A value over its budget by more than the budget's `tolerance` fails. A
- * value well under it (by more than twice the tolerance) fails too, asking
- * for the budget to be recorded lower: budgets only shrink.
+ * A value over its budget by more than the budget's `tolerance` fails. There
+ * is no "well under" check: CI's runners differ by more than half in speed
+ * (the five runs the budget was recorded from: compose 0.62 to 1.02 ms per
+ * page), so a lower bound would fail on a fast runner, not on a win. A win
+ * is kept by recording the budget again (`--record`), never by this check.
  *
  *   bun scripts/scale-gate/stage-time.ts --fixture f.json --base-url URL \
  *     --runs 4 --out stage-time.json [--budget scripts/scale-gate/stage-time-budget.json]
@@ -80,10 +84,6 @@ export function judge(result: StageTimeResult, budget: StageTimeBudget): string[
     if (got > limit * (1 + budget.tolerance)) {
       out.push(
         `${k}: ${got.toFixed(2)} ms per page, over its budget of ${limit.toFixed(2)} (+${(budget.tolerance * 100).toFixed(0)} %)`,
-      );
-    } else if (got < limit * (1 - 2 * budget.tolerance)) {
-      out.push(
-        `${k}: ${got.toFixed(2)} ms per page, well under its budget of ${limit.toFixed(2)}: record it lower (--record)`,
       );
     }
   }
@@ -166,24 +166,21 @@ async function measure(argv: readonly string[]): Promise<StageTimeResult> {
       return body.content;
     }
   };
-  const pages = (await pg`
-    SELECT id::text AS id FROM pages
-     WHERE deleted_at IS NULL AND chat_branch_id IS NULL AND status = 'published'
-     ORDER BY slug LIMIT 1`) as { id: string }[];
-  const pageId = pages[0]?.id;
-  if (!pageId) throw new Error("the fixture has no published page");
+  const modules = (await pg`
+    SELECT id::text AS id FROM modules
+     WHERE slug = 'sg-article' AND deleted_at IS NULL AND chat_branch_id IS NULL`) as {
+    id: string;
+  }[];
+  const moduleId = modules[0]?.id;
+  if (!moduleId) throw new Error("the fixture has no sg-article module");
   const measured: (StageTimes & { readonly wallMs: number })[] = [];
   for (let r = 0; r < runs; r += 1) {
-    await tool("set_page_module_content_many", {
+    // The module every page shows: every page is built again.
+    await tool("update_modules_many", {
       items: [
         {
-          pageId,
-          blockName: "content",
-          position: 0,
-          contentValues: {
-            heading: `Timed Stage ${r}`,
-            body: `<p>Run ${r} of the timed Stage.</p>`,
-          },
+          moduleId,
+          html: `<article class="timed-${r}"><h1>{{heading}}</h1><div class="body">{{body}}</div></article>`,
         },
       ],
     });

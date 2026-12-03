@@ -44,6 +44,7 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import { type ExecutionContext, PhaseTimer } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { Parser } from "htmlparser2";
+import { storeVerdicts } from "./check-verdicts.js";
 import { generateSite } from "./generate.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -62,15 +63,17 @@ const SYSTEM: ExecutionContext = {
  * one must remove another. CI runs the branch merged with main, so record
  * it on a branch that has main merged in.
  *
- * 74 since #1875 D2, counted on a Stage after another (the steady state):
- * the build hashes the page's rich text once to look its stored verdict up
- * (`Hash#update`, now counted for Bun's hasher too). The 73 before counted
- * a build whose rich text this test process had just checked when the
- * page was written, so the check's in-process memo answered it; a Stage's
- * own generator process has no such memo and parsed it, six passes more
- * (79), which the stored verdict now saves.
+ * 71 since #1875 D2 and the #1929 review, counted on a Stage after
+ * another (the steady state): the build hashes the page's rich text once to
+ * look its stored verdict up (`Hash#update`, counted for Bun's hasher too)
+ * instead of parsing it, and the page's body is cut from the template's own
+ * structure (`templateBodyRegion`) instead of two regex scans and a copy of
+ * the rendered page. The 73 before counted a build whose rich text this test
+ * process had just checked when the page was written, so the check's
+ * in-process memo answered it; a Stage's own generator process has no such
+ * memo and parsed it, six passes more (79).
  */
-const PAGE_PASS_BUDGET = 74;
+const PAGE_PASS_BUDGET = 71;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**
@@ -404,7 +407,9 @@ describe("complete passes over a page (#1875)", () => {
     try {
       // #1875 D2 — a Stage after another: what the first one checked is
       // stored (check-verdicts.ts), as on every Stage but a site's first.
-      await stage(`${PFX}-first`);
+      const first = await stage(`${PFX}-first`);
+      // As the generator does after its build (check-verdicts.ts).
+      await adapter.withAdminTransaction(SYSTEM, (tx) => storeVerdicts(tx, first.verdicts));
       const { counts, where } = await countPagePasses(async () => {
         await stage(`${PFX}-run`);
       });

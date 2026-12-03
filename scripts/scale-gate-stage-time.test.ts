@@ -41,8 +41,8 @@ describe("the timed full Stage", () => {
     expect(lines[0]).toContain("stage: 25.00 ms per page, over its budget of 20.00");
   });
 
-  it("asks for a lower budget when a run is well under it", () => {
-    expect(judge(result(20, 15, 2), budget)[0]).toContain("record it lower");
+  it("never fails a run for being fast (runners differ; a win is recorded with --record)", () => {
+    expect(judge(result(5, 3, 1), budget)).toEqual([]);
   });
 
   it("refuses a run of another page count", () => {

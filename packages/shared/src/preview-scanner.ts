@@ -223,3 +223,54 @@ export function applySlotReplacements(
   parts.push(templateHtml.slice(cursor));
   return { html: parts.join(""), replacedSlots: replaced, missingSlots: missing };
 }
+
+/** Where a template's own body content stands ({@link templateBodyRegion}). */
+export interface TemplateBodyRegion {
+  /** Offset right after its `<body …>` start tag. */
+  readonly start: number;
+  /** Offset of its `</body>` end tag. */
+  readonly end: number;
+}
+
+const BODY_REGIONS = new Map<string, TemplateBodyRegion | null>();
+const BODY_REGION_CACHE_SIZE = 256;
+
+/**
+ * #1875 review — the region of a template's own markup between its `<body …>`
+ * start tag and its `</body>` end tag, found by the HTML tokenizer in the
+ * template itself (never by a regex over a rendered page, where a module's
+ * `<script>` string or comment could hold `</body>` text); null when the
+ * template has no explicit pair, and the whole text is its body. The layout
+ * takes this region of the rendered template, its slots filled, as the
+ * page's body. Worked out once per template text (the recent ones kept).
+ */
+export function templateBodyRegion(html: string): TemplateBodyRegion | null {
+  const hit = BODY_REGIONS.get(html);
+  if (hit !== undefined) return hit;
+  let start = -1;
+  let end = -1;
+  const parser = new Parser(
+    {
+      onopentag(name) {
+        if (name === "body" && start === -1) start = parser.endIndex + 1;
+      },
+      onclosetag(name) {
+        if (name !== "body" || start === -1 || end !== -1) return;
+        // An implied close at the end of the text is no `</body>` in it.
+        if (html.slice(parser.startIndex, parser.startIndex + 6).toLowerCase() === "</body") {
+          end = parser.startIndex;
+        }
+      },
+    },
+    { lowerCaseTags: true, recognizeSelfClosing: false },
+  );
+  parser.write(html);
+  parser.end();
+  const region = start !== -1 && end >= start ? { start, end } : null;
+  BODY_REGIONS.set(html, region);
+  if (BODY_REGIONS.size > BODY_REGION_CACHE_SIZE) {
+    const oldest = BODY_REGIONS.keys().next().value;
+    if (oldest !== undefined) BODY_REGIONS.delete(oldest);
+  }
+  return region;
+}
