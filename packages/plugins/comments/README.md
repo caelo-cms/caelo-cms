@@ -27,7 +27,14 @@ mechanisms it uses.
    renders it into every page that carries the comments section, and the
    plugin-data tick re-renders that region when a decision changes it, so
    an approval reaches the live page within minutes without Publish live.
-5. **The team hears about it.** The `new_comment` mail goes to the
+5. **The team can answer.** A team post is a comment the team writes from
+   the admin: the moderation panel's "Write as the team" form or the chat
+   tool `post_team_comment` (operation `post_team`; the page is named by id
+   or by words through `pages.search`). It goes straight into the table,
+   approved, with `team_post` set and `posted_by` naming who wrote it, never
+   through the outside twin, and the template shows it with a team badge
+   (`team_label`). Visitors never write these two columns.
+6. **The team hears about it.** The `new_comment` mail goes to the
    addresses in the `notify` setting (type `emails`, released with Publish
    live; changing it needs the Owner's approval) for each comment that
    waits, with its text marked as visitor input. The host sends it; at most
@@ -73,15 +80,17 @@ removes them. Text with HTML tags is refused.
 
 ## Data from comments 1.x
 
-- Comments that waited for moderation in the old public inbox are collected
-  by the loader's legacy step (the table keeps its name). They arrive
-  waiting, with their page, name and text; their original submission time
-  is lost (they are dated when collected).
+- Comments of the old public inbox are copied straight into the admin table
+  by the loader's legacy step (the table keeps its name), each with its
+  original time, its status (an old `pending` arrives as waiting), its
+  `submitted_at` and its `parent_id`; the staging database's ones arrive as
+  test data. A row the new table cannot hold is dropped, counted and logged.
 - Approved comments lived in core's comment archive (`comment_archive`,
   retired with #1895). The contract
-  migration copies them into `plugin_legacy_rows` (table `comments`, values
-  named like the columns, plus `created_at` and `caelo_import_id`), and the
-  loader drains them into the table on the first load.
+  migration 1076 copies them into `plugin_legacy_rows` (table `comments`,
+  values named like the columns, plus `created_at` and `caelo_import_id`; a
+  team post keeps `team_post` and `posted_by`), and the loader drains them
+  into the table on the first load.
 - A module that still carries `data-caelo-plugin="comments"` shows nothing.
   The Stage audit names each placed one (`comment-section-outdated`, an
   error, so Publish live waits) with the pages, layouts or modules that

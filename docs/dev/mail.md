@@ -26,6 +26,10 @@ A mail has three layers: the site's **frame** (logo, colours, footer, with the b
 
 A mail to an address a visitor typed (`field`, `request`) carries only template text and site values: otherwise a form relays whatever a stranger writes to whatever address they give. Only a team mail with `rowValues` may show the visitor's input (`{{visitor_input}}`, `{{row.<column>}}`), text-escaped under "From a visitor — unverified". The subject never carries visitor text. A template that no longer fits its declaration (an update dropped a column it names) is refused with the problems and recorded as failed, never sent half-rendered.
 
+### Who a team mail goes to
+
+A team mail (`to: { team }`) never goes to an address a visitor chose. Its addresses come from a plugin setting of type `emails` (release scope, never visitor-visible: comments' `notify`, which only the Owner's approval changes) or from a lookup in one of the plugin's tables that visitors do not write (forms' `form_notifications`, up to 5 addresses per form, declared `writes: "approved"`, so only a person's approval or the Owner's panel changes it, [plugin-tables.md](../plugin-tables.md) §2.12). `checkMails` refuses a lookup in a collect or both table. A Stage freezes the addresses of every team mail into the release (`caelo_mail_team`), so the staging gateway mails a changed list from the next Stage and the live gateway from the next Publish live, also when the table itself has no draft. `replyTo` names a row field (forms' answer `email`), so the team answers the visitor directly.
+
 ## The gateway sends inside the request
 
 The gateway registers its sender as a visitor-write hook (`registerVisitorWriteHook`, `createGatewayMailHook` in `apps/api-gateway/src/mail/sender.ts`). After a visitor's write stored a row or ran an operation, it sends the mails declared `on` that insert or operation, and the mails a core block named. It is the gateway's only way to mail: no plugin code runs there (#1340), and no plugin gets a `ctx.email` there.
@@ -122,6 +126,8 @@ SES is not implemented: every write path refuses it and points at SES's SMTP int
 - `plugin-host/src/mail/team-insert.test.ts` and `team-insert.integration.test.ts`: a team insert's mails (origins, imports, the grant, `unless`, `insertMany`) through the storage handle.
 - `admin-core/src/__tests__/mail-release.integration.test.ts`: a Stage and Publish live carry the frame, templates, team rows and staging hashes; the admin's operation hook and campaign sends.
 - `admin-core/src/__tests__/gateway-mail-settings.integration.test.ts`: the settings, the proposal gate, the key store, the health line.
+- `admin-core/src/__tests__/plugin-mail-cap.integration.test.ts` and `apps/admin/e2e/settings-plugin-mail-cap.browser.ts`: the Owner's lower daily cap per plugin (human-only, never above the approved cap, the lower one binds, the refusal names it) and its card in Settings → Plugins.
+- `apps/api-gateway/src/mail/comments-mail.integration.test.ts`: the comments plugin's team mail through the gateway.
 - `admin-core/src/__tests__/external-plugin-declared-mail.integration.test.ts`: an installed plugin, approved and activated, sends its campaign through the sandbox in the live design; adversarial: a mail it did not declare, a recipient on its team mail, a free-form mail, a `<script>` in an HTML value, a render and a feed call, past its daily cap, parallel sends, a package without a cap (not staged), no cap approved.
 - `plugin-host/src/sandbox-ai-email.test.ts`, `capabilities-brokered-calls.test.ts`, `external-capability-parity.test.ts`: the wire carries a declared mail only; the handle's rules for both provenances.
 - `apps/admin/e2e/settings-email-gateway-mail.browser.ts`: Settings → Email.
