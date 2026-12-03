@@ -332,11 +332,11 @@ export function reportedLighthouseReserve(reporter: JobReporter): LighthouseRese
 /** Core's checks over reported sources, plus one check per contributing plugin. */
 function auditChecks(
   reporter: JobReporter,
+  sources: ReturnType<typeof reportedCheckSources>,
   lane: PluginCallLane,
   run: ClaimedAuditRun,
   contributors: readonly string[],
 ): CheckRegistry {
-  const sources = reportedCheckSources(reporter);
   const core = createCoreCheckRegistry({
     lighthouse: lighthouseRunnerFromEnv(process.env, reportedLighthouseReserve(reporter)),
     structure: sources.structure,
@@ -396,12 +396,18 @@ export async function runQualityAuditJob(
   // raced read ends before the end of the attempt.
   const spoiled: { by: string | null } = { by: null };
   try {
+    const sources = reportedCheckSources(watched.reporter);
     const checks =
       typeof deps.checks === "function"
         ? deps.checks(watched.reporter, lane)
-        : (deps.checks ?? auditChecks(watched.reporter, lane, start.run, start.pluginContributors));
+        : (deps.checks ??
+          auditChecks(watched.reporter, sources, lane, start.run, start.pluginContributors));
     report = await auditClaimedRun(start.run, {
       checks,
+      // #1886 — names for the measured text findings; the structure check
+      // read the same modules already, so this is answered from its memo.
+      moduleNames: async () =>
+        new Map((await sources.structure.modules()).map((m) => [m.id, m.displayName])),
       ...(deps.runJob ? { runJob: deps.runJob } : {}),
       ...(deps.fetchPage ? { fetchPage: deps.fetchPage } : {}),
       ...(deps.env ? { env: deps.env } : {}),

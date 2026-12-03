@@ -85,17 +85,21 @@ export function evaluateCheckFindings(
  * Acceptances the ratchet tightens after this measurement: rule id → the
  * new accepted count (0 = spent, revoke it). Only rules of checks that
  * actually measured here (`measuredCheckIds`) move — a check that failed
- * measured nothing, and its acceptances stay as they are.
+ * measured nothing, and its acceptances stay as they are. The same holds
+ * for a rule of a measuring check that was not measured here
+ * (`unmeasuredRuleIds`, #1886: a rule the audit browser measures, on a
+ * page Lighthouse did not audit this time).
  */
 export function tightenedAcceptances(
   acceptedCounts: ReadonlyMap<string, number>,
   findings: readonly Finding[],
   measuredCheckIds: ReadonlySet<string>,
+  unmeasuredRuleIds: ReadonlySet<string> = new Set(),
 ): Map<string, number> {
   const measured = errorsByRule(findings);
   const next = new Map<string, number>();
   for (const [ruleId, accepted] of acceptedCounts) {
-    if (!measuredCheckIds.has(checkIdOfRule(ruleId))) continue;
+    if (!measuredCheckIds.has(checkIdOfRule(ruleId)) || unmeasuredRuleIds.has(ruleId)) continue;
     const count = measured.get(ruleId)?.length ?? 0;
     if (count < accepted) next.set(ruleId, count);
   }

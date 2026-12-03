@@ -88,5 +88,6 @@ export async function readReleaseFacts(
     advisories: m.advisories,
     contractMigrations,
     infraChange,
+    withdrawn: (m.withdrawn ?? []).map((w) => w.version),
   };
 }

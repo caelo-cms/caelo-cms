@@ -37,6 +37,7 @@ import {
   err,
   isNewerVersion,
   ok,
+  PLUGIN_MANIFEST_DIGEST,
   type ReleasePlugin,
   ReleasePluginSchema,
 } from "@caelo-cms/shared";
@@ -112,6 +113,68 @@ function brokenEntry(entry: ReleasePlugin, digest: string): boolean {
     entry.manifest.version !== entry.version ||
     entry.manifest.slug !== entry.slug
   );
+}
+
+/**
+ * #1910 — one shipped plugin of a release the auto-update scheduler weighs,
+ * reduced to what the decision needs: the digest recomputed from the
+ * manifest text (never the entry's own field) and whether the entry is
+ * consistent. Computed outside the transaction from the manifest the
+ * scheduler read (`candidatePluginEntry`).
+ */
+export const candidatePluginEntrySchema = z
+  .object({
+    slug: z.string().min(1).max(55),
+    digest: z.string().regex(PLUGIN_MANIFEST_DIGEST),
+    broken: z.boolean(),
+  })
+  .strict();
+export type CandidatePluginEntry = z.infer<typeof candidatePluginEntrySchema>;
+
+/** Reduce a release manifest's plugin entry to a {@link CandidatePluginEntry}. */
+export function candidatePluginEntry(entry: ReleasePlugin): CandidatePluginEntry {
+  const digest = releaseManifestDigest(entry.manifest);
+  return { slug: entry.slug, digest, broken: brokenEntry(entry, digest) };
+}
+
+/**
+ * #1910 — what one release changes of the shipped plugins this install
+ * runs, as the scheduler weighs it: the same rules as the offered release
+ * (an inactive plugin stops nothing, an unchanged manifest needs nothing,
+ * a pre-approved digest is approved). `entries` null: the release's
+ * manifest names no plugins, so its changes are not known.
+ */
+export async function pluginChangesForCandidate(
+  tx: Tx,
+  entries: readonly CandidatePluginEntry[] | null,
+): Promise<AutoUpdatePluginChanges> {
+  if (entries === null) return { known: false, awaitingApproval: [], unapprovable: [] };
+  const slugs = entries.map((e) => e.slug);
+  if (slugs.length === 0) return { known: true, awaitingApproval: [], unapprovable: [] };
+  const approved = new Map(
+    (
+      (await tx.execute(sql`
+        SELECT slug, approved_manifest_digest FROM plugins
+         WHERE tier = 1 AND status = 'active' AND slug = ANY(${textArray(slugs)})
+      `)) as unknown as { slug: string; approved_manifest_digest: string | null }[]
+    ).map((r) => [r.slug, r.approved_manifest_digest]),
+  );
+  const preapproved = new Set(
+    (
+      (await tx.execute(sql`
+        SELECT slug, manifest_digest FROM plugin_release_preapprovals
+         WHERE slug = ANY(${textArray(slugs)})
+      `)) as unknown as { slug: string; manifest_digest: string }[]
+    ).map((r) => `${r.slug}\n${r.manifest_digest}`),
+  );
+  const awaitingApproval: string[] = [];
+  const unapprovable: string[] = [];
+  for (const e of [...entries].sort((a, b) => a.slug.localeCompare(b.slug))) {
+    if (!approved.has(e.slug) || approved.get(e.slug) === e.digest) continue;
+    if (e.broken) unapprovable.push(e.slug);
+    else if (!preapproved.has(`${e.slug}\n${e.digest}`)) awaitingApproval.push(e.slug);
+  }
+  return { known: true, awaitingApproval, unapprovable };
 }
 
 async function readOffered(tx: Tx): Promise<Offered> {
@@ -192,9 +255,9 @@ async function readOffered(tx: Tx): Promise<Offered> {
 
 /**
  * The offered release's changes to the shipped plugins this install runs,
- * with what is approved. Every surface reads this: Settings → Updates, the
- * AI (`get_caelo_update`) and the auto-update scheduler, which waits while
- * a change still {@link OFFERED_PLUGIN_STATES needs approval}.
+ * with what is approved. Settings → Updates and the AI (`get_caelo_update`)
+ * read this; the auto-update scheduler weighs every release it may install
+ * with {@link pluginChangesForCandidate} under the same rules.
  */
 export async function readOfferedPluginChanges(tx: Tx): Promise<OfferedPluginChanges> {
   const offered = await readOffered(tx);
@@ -202,21 +265,6 @@ export async function readOfferedPluginChanges(tx: Tx): Promise<OfferedPluginCha
     release: offered.release,
     listed: offered.listed,
     plugins: offered.entries.map((e) => e.change),
-  };
-}
-
-/**
- * The offered release's plugin changes as the auto-update scheduler weighs
- * them (`decideAutoUpdate`). With no newer release offered there is
- * nothing to weigh, which counts as known.
- */
-export function pluginChangesForScheduler(changes: OfferedPluginChanges): AutoUpdatePluginChanges {
-  const slugs = (state: OfferedPluginChange["state"]) =>
-    changes.plugins.filter((p) => p.state === state).map((p) => p.slug);
-  return {
-    known: changes.release === null || changes.listed,
-    awaitingApproval: slugs("needs_approval"),
-    unapprovable: slugs("broken"),
   };
 }
 
