@@ -26,6 +26,7 @@
  */
 
 import { BASE_TECHNICAL_CSS } from "./base-css.js";
+import type { ChromeRender, ChromeRenderInputs, ChromeRenders } from "./chrome-renders.js";
 import type { ModuleFieldKind } from "./content.js";
 import { findInteractionIds, interactionAssets } from "./interactions.js";
 import { type LinkResolver, resolveLinkRefsInHtml } from "./link-refs.js";
@@ -291,6 +292,54 @@ function injectBefore(source: string, marker: RegExp, fragment: string): string 
 }
 
 /**
+ * #1875 — `fragments` injected before `marker` one after the other, with one
+ * copy of `source`: each lands right after the one before it, unless a
+ * fragment itself holds the marker (an injection then lands inside it), in
+ * which case they go in one at a time, exactly as before.
+ */
+function injectAllBefore(source: string, marker: RegExp, fragments: readonly string[]): string {
+  if (fragments.length === 0) return source;
+  const intact = fragments.slice(0, -1).every((f) => !marker.test(f));
+  if (!intact) {
+    let out = source;
+    for (const f of fragments) out = injectBefore(out, marker, f);
+    return out;
+  }
+  return injectBefore(source, marker, fragments.join(""));
+}
+
+/** The head fragments every page of a theme and font set carries, per theme and fonts object. */
+const siteHeads = new WeakMap<object, WeakMap<object, readonly string[]>>();
+/** Key for an absent theme or fonts. */
+const NONE = {};
+
+/**
+ * #1875 — the site-wide head fragments, in order: the favicon link, the
+ * fonts (preloads and `@font-face`), the theme's CSS variables and the
+ * technical baseline. Worked out once per theme and fonts object (a build
+ * passes the same two for every page) instead of once per page.
+ */
+function siteHeadFragments(
+  theme: ComposeTheme | undefined,
+  fonts: ComposeFonts | undefined,
+): readonly string[] {
+  const byFonts = siteHeads.get(theme ?? NONE) ?? new WeakMap<object, readonly string[]>();
+  siteHeads.set(theme ?? NONE, byFonts);
+  const hit = byFonts.get(fonts ?? NONE);
+  if (hit !== undefined) return hit;
+  const out: string[] = [];
+  const themeHeadLinks = themeHeadFragment(theme);
+  if (themeHeadLinks !== null) out.push(themeHeadLinks);
+  const fontsFragment = fontsHeadFragment(fonts);
+  if (fontsFragment !== null) out.push(fontsFragment);
+  const themeCss = renderThemeCss(theme);
+  if (themeCss !== null) out.push(`<style data-source="theme">${themeCss}</style>`);
+  out.push(`<style data-source="base">${BASE_TECHNICAL_CSS}</style>`);
+  byFonts.set(fonts ?? NONE, out);
+  return out;
+}
+
+/**
  * issue #150 — head fragment for resolved web fonts: preload links (the
  * `crossorigin` attribute is REQUIRED for font preloads even same-origin,
  * per the fetch spec's font-destination CORS rule) + the @font-face
@@ -485,16 +534,7 @@ function renderThemeCss(theme: ComposeTheme | undefined): string | null {
 }
 
 /** What rendering one placed module's fields produced. */
-interface RenderedModuleFields {
-  readonly html: string;
-  readonly failures: readonly NestedRenderFailure[];
-  /** Nested modules rendered inside it, in first-seen order. */
-  readonly nestedModuleIds: readonly string[];
-  /** #1822 — a plugin's value renders in it (or in a module nested in it). */
-  readonly pluginValues: boolean;
-  /** #1822 — set when the render verified plugin values: whether its HTML ends in plain content. */
-  readonly endsInContent?: boolean;
-}
+type RenderedModuleFields = ChromeRender;
 
 /**
  * Substitute `{{name}}` placeholders and `{{#name}}…{{/name}}`
@@ -698,6 +738,31 @@ class RenderedTemplates {
   }
 }
 
+/**
+ * #1875 — what a layout module's render reads besides the page's list view
+ * and link resolver (`chrome-renders.ts`): the module (its id, template
+ * text and fields), its content values, its block, the rule its plugin
+ * values are refused with, and the page's variant.
+ */
+function chromeKey(
+  renders: ChromeRenders,
+  blockName: string,
+  m: ComposeModule,
+  refusal: string | undefined,
+  variant: string,
+): string {
+  return JSON.stringify([
+    blockName,
+    m.moduleId,
+    renders.moduleKey(m.html, m.fields),
+    m.rendered === true,
+    m.contentInstanceId ?? null,
+    refusal ?? null,
+    variant,
+    m.contentValues ?? null,
+  ]);
+}
+
 function recordFailures(
   out: ComposeModuleFailure[],
   blockName: string,
@@ -850,6 +915,14 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * render (`readRenderedParts`).
    */
   readonly pluginValues?: boolean;
+  /**
+   * #1875 — the layout modules' renders the caller keeps for its pages
+   * (`chrome-renders.ts`), and the page's variant (its language, as the
+   * list view and the link resolver read it). A page whose layout module
+   * renders as on an earlier page of the same variant gets that render.
+   * Absent: every layout module renders for this page (the editor preview).
+   */
+  readonly chrome?: { readonly renders: ChromeRenders; readonly variant: string };
 }
 
 /**
@@ -989,7 +1062,21 @@ function composePageWithLayoutOnce(
     const deferral = input.deferredModules?.[m.moduleId];
     // Nested modules rendered inside THIS placement when it is withheld.
     const gatedNestedIds = new Set<string>();
-    const rendered = renderModuleFields(m, input, frame.refusalFor(blockName, inLayout, open));
+    const refusal = frame.refusalFor(blockName, inLayout, open);
+    const chrome = inLayout ? input.chrome : undefined;
+    const rendered =
+      chrome === undefined
+        ? renderModuleFields(m, input, refusal)
+        : chrome.renders.render(
+            chromeKey(chrome.renders, blockName, m, refusal, chrome.variant),
+            { lists: input.lists, linkResolver: input.linkResolver },
+            (reads: ChromeRenderInputs) =>
+              renderModuleFields(
+                m,
+                { ...input, lists: reads.lists, linkResolver: reads.linkResolver },
+                refusal,
+              ),
+          );
     used.add(m, rendered);
     const baseHtml = rendered.html;
     recordFailures(moduleFailures, blockName, m, rendered.failures);
@@ -1105,36 +1192,19 @@ function composePageWithLayoutOnce(
   cssParts.push(...interactions.css);
   jsParts.push(...interactions.js);
 
-  // Theme brand metadata (favicon) — see composePagePreview.
-  const themeHeadLinks = themeHeadFragment(input.theme);
-  if (themeHeadLinks !== null) {
-    html = injectBefore(html, HEAD_CLOSE_RE, themeHeadLinks);
-  }
-
-  // issue #150 — fonts first (URL discovery), then theme vars, then
-  // aggregated CSS; source order in <head> mirrors injection order.
-  const fontsFragment = fontsHeadFragment(input.fonts);
-  if (fontsFragment !== null) {
-    html = injectBefore(html, HEAD_CLOSE_RE, fontsFragment);
-  }
-  const themeCss = renderThemeCss(input.theme);
-  if (themeCss !== null) {
-    html = injectBefore(html, HEAD_CLOSE_RE, `<style data-source="theme">${themeCss}</style>`);
-  }
-  // issue #151 — invisible technical baseline (reset only, zero design
-  // opinion); module CSS follows and overrides trivially.
-  html = injectBefore(
-    html,
-    HEAD_CLOSE_RE,
-    `<style data-source="base">${BASE_TECHNICAL_CSS}</style>`,
-  );
-  if (cssParts.length > 0) {
-    html = injectBefore(
-      html,
-      HEAD_CLOSE_RE,
-      `<style data-source="modules">\n${escapeStyleText(cssParts.join("\n"))}\n</style>`,
-    );
-  }
+  // Theme brand metadata (favicon) — see composePagePreview. issue #150 —
+  // fonts first (URL discovery), then theme vars, then aggregated CSS;
+  // source order in <head> mirrors this order. issue #151 — the invisible
+  // technical baseline (reset only, zero design opinion) before the module
+  // CSS, which overrides it trivially. #1875 — the site-wide fragments are
+  // built once per theme and fonts, and all go in with one insertion.
+  const site = siteHeadFragments(input.theme, input.fonts);
+  html = injectAllBefore(html, HEAD_CLOSE_RE, [
+    ...site,
+    ...(cssParts.length > 0
+      ? [`<style data-source="modules">\n${escapeStyleText(cssParts.join("\n"))}\n</style>`]
+      : []),
+  ]);
   if (jsParts.length > 0) {
     const joinedJs = jsParts.join("\n");
     const scriptTag = scriptNeedsEncoding(joinedJs)

@@ -85,6 +85,8 @@ export {
   digestFile,
   digestProfile,
   digestStream,
+  gzipHostingBytes,
+  HOSTING_GZIP_LEVEL,
   hostingGzip,
   type PublishedDigest,
 } from "./published-digest.js";

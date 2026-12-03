@@ -58,6 +58,7 @@ import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import {
   type BuildSearchFeed,
   buildMediaUrl,
+  ChromeRenders,
   ComposeError,
   type ComposeFonts,
   type ComposeTheme,
@@ -1108,6 +1109,16 @@ async function buildSite(
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
+  /**
+   * #1875 — the variant a page's layout modules render for: the language its
+   * list view (site texts, list overlays) and its link resolver read. Two
+   * pages of one variant see the same of both.
+   */
+  const chromeVariant = (pageId: string): string =>
+    JSON.stringify([
+      listData.pageVariants?.get(pageId)?.variant ?? null,
+      linkIndex.variantOf(pageId),
+    ]);
 
   /** Compose one page (a paginated overview: every page of it) into `chunk`. */
   const composePage = (
@@ -1115,6 +1126,7 @@ async function buildSite(
     loaded: LoadedBatch,
     listContext: ListRenderContext,
     chunk: PageChunk,
+    chromeRenders: ChromeRenders,
   ): void => {
     const { pages, bakeTargets, paginatedOverviews } = chunk;
     const composeInput = loaded.composeInputs.get(page.page_id);
@@ -1157,6 +1169,9 @@ async function buildSite(
           // Epic #1644 — observers tell two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
+          // #1875 — the layout's header, footer and menus render once per
+          // batch and variant where they read nothing of the page.
+          chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
         });
         return { composed, lists, linkResolver };
       } catch (e) {
@@ -1465,9 +1480,14 @@ async function buildSite(
     // The batch's pages go through the passes CHUNK_HTML_CHARS of HTML at
     // a time (see there): a batch of large pages is several chunks.
     let chunk = newPageChunk();
+    // #1875 — the layout modules' renders, kept for the batch: its list
+    // context, nested modules and plugin answers are the batch's.
+    const chromeRenders = new ChromeRenders();
     for (const page of batch) {
       chunk.pageCount += 1;
-      await timer.measure(parts, "compose", () => composePage(page, loaded, listContext, chunk));
+      await timer.measure(parts, "compose", () =>
+        composePage(page, loaded, listContext, chunk, chromeRenders),
+      );
       if (chunk.htmlChars >= CHUNK_HTML_CHARS) {
         await finishChunk(chunk);
         chunk = newPageChunk();

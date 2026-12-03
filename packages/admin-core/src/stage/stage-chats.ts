@@ -44,6 +44,7 @@ import type { LinkNotice } from "../links/link-notice.js";
 import { STAGE_CHANGED_PREFIX } from "../ops/chat/publish.js";
 import type { StagedBy } from "../quality/chat-feedback.js";
 import { mergeWithReferencesLeftToBuild } from "./references-checked-by-build.js";
+import { buildWithStagePhases } from "./stage-phases-of-build.js";
 
 /** Registry + adapter the flow executes ops through. */
 export interface StageFlowDeps {
@@ -378,30 +379,31 @@ export async function stageChatSessions(
     classified[0]?.chatSessionId ??
     null;
   // #1211 — deploy.trigger holds no transaction while it builds; the
-  // signal reaches its generator.
-  const deployed = await execute(
-    registry,
-    adapter,
-    ctx,
-    "deploy.trigger",
-    {
-      targetName: "staging",
-      ...(options.deployRunId ? { runId: options.deployRunId } : {}),
-      // #1873 — the run records the whole Stage, its merge included.
-      stagePhases: timer.phases(),
-      qualityAudit:
-        feedbackChat === null
-          ? { chatSessionId: null, branch: null }
-          : {
-              chatSessionId: feedbackChat,
-              branch: combineStageClassifications(classified.map((c) => c.value)),
-              stagedBy,
-            },
-    },
-    options.abortSignal ? { signal: options.abortSignal } : {},
+  // signal reaches its generator. #1873 — the run records the whole Stage,
+  // its merge included (out of band: no caller can set them, #1875).
+  const deployed = await buildWithStagePhases(timer.phases(), () =>
+    execute(
+      registry,
+      adapter,
+      ctx,
+      "deploy.trigger",
+      {
+        targetName: "staging",
+        ...(options.deployRunId ? { runId: options.deployRunId } : {}),
+        qualityAudit:
+          feedbackChat === null
+            ? { chatSessionId: null, branch: null }
+            : {
+                chatSessionId: feedbackChat,
+                branch: combineStageClassifications(classified.map((c) => c.value)),
+                stagedBy,
+              },
+      },
+      options.abortSignal ? { signal: options.abortSignal } : {},
+    ),
   );
   if (deployed.ok) {
-    // The run's list starts with this Stage's own steps (stagePhases above).
+    // The run's list starts with this Stage's own steps (buildWithStagePhases above).
     const phases = (deployed.value as { phases: PhaseTiming[] }).phases;
     timer.include(
       "deploy",
