@@ -38,7 +38,7 @@ import {
 } from "../data-imports/kinds.js";
 import { stampImportsForRun } from "../data-imports/release.js";
 import { type DataImportDeps, runDataImport, undoDataImport } from "../data-imports/run.js";
-import { loadedVisitorProjections, stagingPublicAdapter } from "../public-projection.js";
+import { loadedReleaseProjections, stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -179,7 +179,7 @@ async function stage(startedAt: string): Promise<string> {
     await freezeRelease(tx, {
       runId,
       reason: "stage",
-      declarations: loadedVisitorProjections(),
+      declarations: loadedReleaseProjections(),
       completeness: "as-loaded",
     });
   });
@@ -275,7 +275,6 @@ beforeAll(async () => {
           tier: 1,
           version: "1.0.0",
           manifestFormat: 2,
-          schema: {},
           tables: TABLES,
           requestedCapabilities: ["chat_runner_tools"],
           imports: IMPORTS,
@@ -350,7 +349,7 @@ describe("an import into a collect table and a draft (publish release) table", (
       freezeRelease(tx, {
         runId: waiting,
         reason: "stage",
-        declarations: loadedVisitorProjections(),
+        declarations: loadedReleaseProjections(),
         completeness: "as-loaded",
       }),
     );

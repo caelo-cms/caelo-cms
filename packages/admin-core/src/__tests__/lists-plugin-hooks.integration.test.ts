@@ -240,7 +240,8 @@ beforeAll(async () => {
           slug: PLUGIN,
           version: "0.1.0",
           tier: 1,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           requestedCapabilities: ["list_sources", "list_types", "list_resolve", "link_resolve"],
           listSources: [
             {
@@ -382,7 +383,8 @@ describe("plugin list sources", () => {
             slug: NOGRANT,
             version: "0.1.0",
             tier: 1,
-            schema: {},
+            manifestFormat: 2,
+            tables: {},
             listSources: [
               {
                 name: "t1114_nogrant",

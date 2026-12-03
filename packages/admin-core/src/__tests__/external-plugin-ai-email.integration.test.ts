@@ -145,7 +145,8 @@ function aiPlugin(slug: string, capMicrocents: number) {
       slug,
       version: "1.0.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: ["ask", "shape"],
       requestedCapabilities: ["ai_provider"],
       capabilityReasons: { ai_provider: "Summarise the operator's notes" },
@@ -365,11 +366,17 @@ describe("#1729 ai_provider — an installed plugin spends under the cap approve
         slug: "ext-ai-none",
         version: "1.0.0",
         tier: 2,
-        schema: {},
-        adminSchema: { notes: { body: "text" } },
+        manifestFormat: 2,
+        tables: {
+          notes: {
+            description: "notes.",
+            columns: { body: "text" },
+            direction: { adminOnly: { draft: true } },
+          },
+        },
         operations: ["noop"],
-        requestedCapabilities: ["cms_admin_schema"],
-        capabilityReasons: { cms_admin_schema: "Keep notes" },
+        requestedCapabilities: [],
+        capabilityReasons: {},
       },
       `export default {slug:"ext-ai-none",version:"1.0.0",tier:2,operations:{noop:async()=>null}};`,
     );
@@ -441,7 +448,6 @@ describe("#1729 email — an installed plugin's mail needs a transport and its o
     version: "1.0.0",
     tier: 2,
     manifestFormat: 2,
-    schema: {},
     tables: {
       subscribers: {
         description: "Who gets the plugin's note.",

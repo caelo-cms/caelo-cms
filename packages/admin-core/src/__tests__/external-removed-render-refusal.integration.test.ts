@@ -43,7 +43,8 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["ping"],
   requestedCapabilities: [] as string[],
 };

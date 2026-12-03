@@ -71,23 +71,34 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: {
-    entries: { lang: "string", address: "text", value: "text", created_at: "timestamp" },
-    loose: { name: "string", value: "text" },
-    typed: { page_id: "uuid", n: "int", note: "text", created_at: "timestamp" },
-    // A table may declare its primary key; an upsert still never writes it.
-    ided: { id: "uuid", name: "string", note: "text" },
-  },
-  aiReadableTables: ["entries"],
-  indexes: {
-    adminSchema: {
-      entries: [["lang", "address"]],
-      typed: [["page_id", "n"], ["created_at"]],
-      ided: [["name"]],
+  manifestFormat: 2,
+  tables: {
+    entries: {
+      description: "entries.",
+      columns: { lang: "string", address: "text", value: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["lang", "address"]],
+    },
+    loose: {
+      description: "loose.",
+      columns: { name: "string", value: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+    typed: {
+      description: "typed.",
+      columns: { page_id: "uuid", n: "int", note: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id", "n"], ["created_at"]],
+    },
+    ided: {
+      description: "ided.",
+      columns: { name: "string", note: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["name"]],
     },
   },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin"],
+  aiReadableTables: ["entries"],
+  requestedCapabilities: ["cms_admin"],
   operations: {
     upsert: async (ctx, args) => {
       const a = args as EntryArgs;

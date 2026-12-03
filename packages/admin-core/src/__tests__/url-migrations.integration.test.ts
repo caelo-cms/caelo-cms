@@ -40,7 +40,8 @@ const intlPlugin = definePlugin({
   slug: "t390-intl",
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: {
     url_annotations: async (_ctx, args) => {
       const { pageIds } = args as { pageIds: string[] };

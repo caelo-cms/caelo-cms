@@ -72,15 +72,28 @@ const fixture = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: { notes: { id: "uuid", visitor_id: "string", message: "string" } },
-  tableKinds: { notes: "visitor-state" },
-  adminSchema: {
-    settings: { label: "string", internal_note: "string" },
-    drafts: { body: "string" },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "Visitors' notes.",
+      columns: { visitor_id: "string", message: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["visitor_id", "message"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+    settings: {
+      description: "settings.",
+      columns: { label: "string", internal_note: "string" },
+      direction: { publish: { when: "release", columns: ["label"] } },
+    },
+    drafts: {
+      description: "drafts.",
+      columns: { body: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  // Only `settings.label` crosses to the public side.
-  visitorProjection: { settings: ["label"] },
-  requestedCapabilities: ["cms_admin_schema"],
+  requestedCapabilities: [],
   // #1340 — declarations the host runs; no plugin code answers a visitor.
   publicOperations: [
     {
@@ -88,7 +101,7 @@ const fixture = definePlugin({
       kind: "write" as const,
       captcha: "none" as const,
       input: z.looseObject({}),
-      reads: ["notes"],
+      reads: [],
       writes: ["notes"],
       run: {
         action: "insert" as const,
@@ -111,7 +124,6 @@ const fixture = definePlugin({
       run: {
         action: "list" as const,
         table: "settings",
-        of: "adminSchema" as const,
         limit: 1,
         columns: ["id", "label"],
         as: "settings",
@@ -413,26 +425,24 @@ describe("/api/* served from cms_public alone (#635)", () => {
       declaring({
         action: "list",
         table: "drafts",
-        of: "adminSchema",
         limit: 1,
         columns: ["body"],
         as: "x",
       }),
-    ).toThrow("visitorProjection does not publish");
+    ).toThrow("a visitor call reads only publish tables");
     // A column of a published table that is not published itself.
     expect(
       declaring({
         action: "list",
         table: "settings",
-        of: "adminSchema",
         limit: 1,
         columns: ["internal_note"],
         as: "x",
       }),
-    ).toThrow("visitorProjection does not publish");
-    // No action writes private storage: an insert names only a public table.
+    ).toThrow("which a visitor call cannot read");
+    // No action writes the admin's tables: an insert names only a collect or both table.
     expect(declaring({ action: "insert", table: "settings", values: {}, answer: {} })).toThrow(
-      "not a table of this plugin's schema",
+      "visitors insert only into collect and both tables",
     );
   });
 

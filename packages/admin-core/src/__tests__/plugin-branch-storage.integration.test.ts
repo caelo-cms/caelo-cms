@@ -74,11 +74,16 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { notes: { label: "string" } },
-  // #1292 — the reads below order and filter by label.
-  indexes: { adminSchema: { notes: [["label"]] } },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin", "list_sources"],
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { label: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["label"]],
+    },
+  },
+  requestedCapabilities: ["cms_admin", "list_sources"],
   listSources: [
     {
       name: "pbs_notes",

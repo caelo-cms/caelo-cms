@@ -15,10 +15,16 @@ test("Owner uploads a package, explicitly grants each capability, and revokes pr
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: { notes: { body: "text" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { body: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: ["read"],
-    requestedCapabilities: ["cms_admin_schema", "chat_runner_tools", "companion_skills"],
+    requestedCapabilities: ["chat_runner_tools", "companion_skills"],
     skills: [
       {
         slug: `${slug}-guide`,
@@ -30,7 +36,6 @@ test("Owner uploads a package, explicitly grants each capability, and revokes pr
     ],
     capabilityReasons: {
       companion_skills: "Teach the authoring workflow",
-      cms_admin_schema: "Store unpublished notes",
       chat_runner_tools: "Read notes from author chat",
     },
     tools: [
@@ -76,11 +81,10 @@ test("Owner uploads a package, explicitly grants each capability, and revokes pr
   await expect(skillList).toContainText(`Guide ${slug}`);
   await skillList.getByText("Full instructions").click();
   await expect(skillList).toContainText("Use the private notes tool in author chat.");
-  const privateAccess = review.getByRole("checkbox", { name: /cms_admin_schema/ });
+  // Its own tables need no grant (epic #1893): only the tools and the skill are asked for.
   const tools = review.getByRole("checkbox", { name: /chat_runner_tools/ });
   const companion = review.getByRole("checkbox", { name: /companion_skills/ });
   await expect(companion).not.toBeChecked();
-  await expect(privateAccess).not.toBeChecked();
   await expect(tools).not.toBeChecked();
   // Bypass browser required-field validation to prove server-side enforcement too.
   await review.locator("input[required]").evaluateAll((elements) =>
@@ -88,12 +92,11 @@ test("Owner uploads a package, explicitly grants each capability, and revokes pr
       element.removeAttribute("required");
     }),
   );
-  await privateAccess.check();
+  await tools.check();
   await review.getByRole("button", { name: "Approve selected access and activate" }).click();
   await expect(page.getByRole("alert")).toContainText(
     "Select every requested capability explicitly",
   );
-  await privateAccess.check();
   await tools.check();
   await companion.check();
   await review.getByRole("button", { name: "Approve selected access and activate" }).click();
@@ -102,7 +105,7 @@ test("Owner uploads a package, explicitly grants each capability, and revokes pr
   await page.goto("/settings/skills");
   await expect(page.getByText(`Guide ${slug}`, { exact: true })).toBeVisible();
   await page.goto("/settings/plugins/installations");
-  await review.getByRole("button", { name: "Revoke cms_admin_schema", exact: true }).click();
+  await review.getByRole("button", { name: "Revoke chat_runner_tools", exact: true }).click();
   await acceptConfirm(page);
   await expect(page.getByRole("status")).toContainText(
     "Access revoked. The plugin is disabled; its data is preserved.",
@@ -120,7 +123,8 @@ test("an upload that asks for access no runtime-installed plugin can have is ref
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: ["noop"],
     // Never offered to a runtime-installed plugin (#1729 Q7 A), whatever
     // capabilities are still planned.
@@ -156,7 +160,8 @@ test("the review shows the AI spending cap a package is approved with (#1729)", 
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: ["noop"],
     requestedCapabilities: ["ai_provider"],
     capabilityReasons: { ai_provider: "Summarise notes" },
@@ -190,7 +195,7 @@ test("the review shows a package's declared mails, who gets them and its daily m
     version: "1.0.0",
     tier: 2,
     manifestFormat: 2,
-    schema: {},
+    tables: {},
     operations: ["noop"],
     requires: ["email"],
     requestedCapabilities: ["email"],

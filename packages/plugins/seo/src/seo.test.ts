@@ -51,12 +51,9 @@ describe("seo plugin definition", () => {
       expect(manifest.operations).toContain(tool.operationName);
   });
 
-  it("is manifest format 2 with admin-only tables and no format-1 field (epic #1893)", () => {
+  it("is manifest format 2 with admin-only tables (epic #1893)", () => {
     const manifest = pluginManifest.parse(manifestFromDefinition(seo));
     expect(manifest.manifestFormat).toBe(2);
-    expect(manifest.requestedCapabilities).not.toContain("cms_admin_schema");
-    for (const field of ["adminSchema", "tableKinds", "visitorProjection", "indexes"] as const)
-      expect(manifest[field]).toBeUndefined();
     const tables = Object.entries(manifest.tables ?? {});
     expect(tables.map(([name]) => name).sort()).toEqual([
       "author_refs",

@@ -133,12 +133,12 @@ describe("#1536 — shipped plugins' test stores apply the host's read rule", ()
   it("accepts a store handed to indexCheckedQuery, also through a cast", () => {
     expect(
       uncheckedStores(
-        'const q = indexCheckedQuery(plugin, "adminSchema", {\n  list: async () => rows,\n});',
+        'const q = indexCheckedQuery(plugin, "tables", {\n  list: async () => rows,\n});',
       ),
     ).toEqual([]);
     expect(
       uncheckedStores(
-        'const q = indexCheckedQuery(plugin, "schema", { list: async () => rows } as unknown as Q);',
+        'const q = indexCheckedQuery(plugin, "outside", { list: async () => rows } as unknown as Q);',
       ),
     ).toEqual([]);
     // A call to list() is a read, not a definition.

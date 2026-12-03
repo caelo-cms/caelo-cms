@@ -325,8 +325,8 @@ beforeAll(async () => {
           slug: PLUGIN,
           version: "0.1.0",
           tier: 1,
-          schema: { hits: { query: "text" } },
-          tableKinds: { hits: "published" },
+          manifestFormat: 2,
+          tables: {},
           requestedCapabilities: ["collections", "page_output"],
           collections: {
             pages: {
@@ -426,7 +426,13 @@ beforeAll(async () => {
                 .filter((p) => p.settings?.page?.excluded === true)
                 .map((p) => p.pageId);
 
-              if (writePublic) await ctx.query.insert("hits", { query: "staged" });
+              // Epic #1893 — plugin code holds no handle on outside tables.
+              if (writePublic)
+                throw new Error(
+                  "query" in ctx
+                    ? "t1893: a feed call holds ctx.query"
+                    : "t1893: no outside-table handle in a feed call",
+                );
               const collections = (ctx as { collections?: PluginCollections }).collections;
               const pages = collections?.pages;
               const semantic = collections?.semantic;
@@ -703,14 +709,14 @@ describe("page output and collections through Stage and Publish live", () => {
     await ok("pages.update", { pageId: pageIds.get(PAGES[1] as string), status: "published" });
   });
 
-  it("a handler that writes a public table is refused, and a failing handler blocks Publish live", async () => {
+  it("a handler holds no outside-table handle, and a failing handler blocks Publish live", async () => {
     writePublic = true;
     await setText(PAGES[0] as string, "Neue Preise ab Januar.");
     const run = await stage();
     writePublic = false;
     const index = await indexState(run);
     expect(index.state).toBe("failed");
-    expect(index.error).toContain("cannot write its public tables");
+    expect(index.error).toContain("no outside-table handle in a feed call");
     const refused = await execute(registry, adapter, HUMAN, "deploy.promote", {
       fromTarget: "staging",
       toTarget: "production",

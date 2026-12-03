@@ -74,7 +74,8 @@ describe("requires: [email] (#1332)", () => {
       slug: SLUG,
       version: "1.0.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       requires: ["email"],
       operations: { noop: async () => ({}) },
     });

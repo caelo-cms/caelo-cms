@@ -40,7 +40,7 @@ const mailer = definePlugin<PluginContextTier1>({
   version: "1.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
+  tables: {},
   requires: ["email"],
   requestedCapabilities: ["email"],
   operations: {},

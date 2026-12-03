@@ -57,7 +57,8 @@ function plugin(version: string, extra: Record<string, unknown> = {}) {
     slug: SLUG,
     version,
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     config: {
       results: {
         type: "int",

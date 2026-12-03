@@ -67,16 +67,14 @@ const helloManifest = {
   slug: PLUGIN_SLUG,
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
 };
 const helloSource = `
@@ -85,19 +83,17 @@ export default definePlugin({
   slug: "${PLUGIN_SLUG}",
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: {
-    submit: async ({ query }, data) => query.insert("greetings", data),
-    list: async ({ query }, args) => query.list("greetings", args),
+    submit: async ({ adminQuery }, data) => adminQuery.insert("greetings", data),
+    list: async ({ adminQuery }, args) => adminQuery.list("greetings", args),
   },
 });
 `;

@@ -78,14 +78,22 @@ const groupsPlugin = definePlugin<PluginContextTier1>({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {},
-  adminSchema: {
-    members: { page_id: "uuid", family: "string", created_at: "timestamp" },
-    // A table that grows with what editors enter, read whole once per run.
-    terms: { word: "string", note: "text", created_at: "timestamp" },
+  manifestFormat: 2,
+  tables: {
+    members: {
+      description: "members.",
+      columns: { page_id: "uuid", family: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"], ["family"]],
+    },
+    terms: {
+      description: "terms.",
+      columns: { word: "string", note: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["word"]],
+    },
   },
-  indexes: { adminSchema: { members: [["page_id"], ["family"]], terms: [["word"]] } },
-  requestedCapabilities: ["page_output", "cms_admin_schema"],
+  requestedCapabilities: ["page_output"],
   contentFeed: {
     operation: "feed",
     subscriptions: [

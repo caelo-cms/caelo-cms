@@ -111,7 +111,7 @@ function newsPlugin(slug: string, cap: number) {
       version: "1.0.0",
       tier: 2,
       manifestFormat: 2,
-      schema: {},
+      tables: {},
       operations: ["campaign", "foreign", "team_to", "free", "close"],
       requires: ["email"],
       requestedCapabilities: ["email"],

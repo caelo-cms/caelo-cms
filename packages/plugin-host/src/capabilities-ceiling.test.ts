@@ -7,7 +7,7 @@
  * capabilities still receives ONLY the sandbox base context.
  *
  * No DB: makePluginContext builds closures without touching the
- * adapter; only actual ctx.query/cms calls would.
+ * adapter; only actual ctx.adminQuery/cms calls would.
  */
 
 import { describe, expect, it } from "bun:test";
