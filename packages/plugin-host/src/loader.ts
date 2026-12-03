@@ -90,7 +90,6 @@ import { CONFIG_OPS } from "./plugin-config.js";
 import { inactiveRequiredPlugins, requirementsMessage } from "./plugin-dependencies.js";
 import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
-import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
 import {
   configureRuntimeHeartbeat,
   inPhase,
@@ -1822,21 +1821,6 @@ async function registerPluginSurfaces(
     pluginListSourcesRegistry.register(def.slug, codeSources, def.listSourcesOperation);
   }
   registerPageDataSources(lp);
-  for (const renderer of def.promptContext ?? []) {
-    pluginPromptContextRegistry.register({
-      pluginSlug: def.slug,
-      label: renderer.label,
-      render: () =>
-        // Render with a fresh ctx every turn — handles get the live infra.
-        Promise.resolve(
-          makePluginContext({
-            plugin: lp,
-            infra: host.infra,
-            invocation: { origin: "system", actorId: hostSystemActorId() },
-          }),
-        ).then((ctx) => Promise.resolve(renderer.render(ctx as PluginContext))),
-    });
-  }
   // Always, also without workers: scheduling replaces what an earlier load
   // of the plugin registered, so a release that drops a worker (or fixes
   // the cron of one that was off the schedule, #1728) leaves nothing stale.
@@ -1873,7 +1857,6 @@ export function resetPluginHost(): void {
   pluginWorkerScheduler.shutdown();
   pluginToolsRegistry.reset();
   pluginListSourcesRegistry.reset();
-  pluginPromptContextRegistry.reset();
   urlContributionsRegistry.reset();
   loadedPlugins.reset();
   // Audit fix #2: also clear the disabled-flags set so a previous test's

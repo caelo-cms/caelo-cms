@@ -34,4 +34,3 @@ The admin applies four mechanisms across these paths:
 | Plugin-data hints, staging (#1329) | none | — | `plugin-data/visitor-hints.ts` reads `gateway_plugin_op_events` through the admin's live `cms_public` adapter only; op events of the staging gateway (#1330) never feed the live plugin-data build. |
 
 **Test data (#1330, epic #1893):** a format-2 plugin's collect reads what reviewers sent on staging from `cms_public_staging` with the same parsing as live rows (the collect row above), and its panels mark those rows "Test data". Format-1 plugins have no test-data view.
-| `promptContext` of comments and forms | pending counts, form slugs (format-1 declarations; neither plugin declares one since epic #1893) | Nothing: the registry is never rendered | Dormant. If it is ever wired, its values must go through (2). |

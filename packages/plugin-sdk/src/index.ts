@@ -3053,16 +3053,6 @@ export interface PluginContextTier1 extends PluginContext {
   readonly consentPurposes?: PluginConsentPurposes;
 }
 
-/** Tier 1 only — declarative prompt-context renderer. Each entry on
- *  `PluginDefinition.promptContext[]` is invoked by the chat-runner
- *  every turn; non-empty output is folded into the system-prompt
- *  volatile chunks. Failure of one renderer doesn't affect others. */
-export interface PluginPromptContextSpec<C extends PluginContext = PluginContext> {
-  /** Stable label per (plugin, renderer). Used for ordering + audit logs. */
-  readonly label: string;
-  readonly render: (ctx: C) => Promise<string> | string;
-}
-
 /** Frontend mount context — same shape both tiers. */
 export interface PluginFrontendContext {
   readonly theme: PluginTheme;
@@ -3303,9 +3293,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *  (needs the `chat_runner_tools` grant). Each dispatches to the named
    *  operation. */
   readonly tools?: ReadonlyArray<PluginToolSpec>;
-  /** Tier 1 only. Plugin-emitted system-prompt blocks rendered every
-   *  turn. */
-  readonly promptContext?: ReadonlyArray<PluginPromptContextSpec<C>>;
   /** #390 — pure URL-slot contributions (release-signed only). Each
    *  entry's slot must also be claimed in the manifest. */
   readonly urlContributions?: ReadonlyArray<UrlContributionDef>;

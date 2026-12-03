@@ -12,7 +12,6 @@
 
 import { loadedPlugins, setPluginDisabled } from "./dispatch.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
-import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
@@ -47,7 +46,6 @@ export function deregisterPlugin(slug: string): void {
   // holding `{{#its_list}}` renders "plugin switched off" instead of
   // "unknown field".
   pluginListSourcesRegistry.unregisterPlugin(slug);
-  pluginPromptContextRegistry.unregisterPlugin(slug);
   urlContributionsRegistry.unregisterPlugin(slug);
   loadedPlugins.unload(slug);
 }
