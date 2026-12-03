@@ -21,14 +21,12 @@
  * guard test `font-usage-sources.test.ts` asserts it sets no font weight,
  * so a future Tier-1 plugin that does fails CI instead of being missed.
  *
- * Only the texts the scan can draw anything from are read
+ * Only the texts the scan can draw anything from are kept
  * (`fontUsageRelevant`: they contain `font` or `--`); the scan of those is
- * the scan of all. Those texts are kept in `font_usage_sources` (#1882,
- * migration 1110), synchronous derived state the source tables' triggers
- * maintain, so a read of the site's texts is a read of the few relevant
- * ones: the build runs in a fresh process, and before it read every
- * module, template, layout, content instance and placement row of every
- * branch on every Stage to keep a handful.
+ * the scan of all. The content instances' relevant texts are kept by the
+ * database in `content_font_texts` (#1882, migration 1110), so a whole read
+ * reads those instead of every instance of the site: the build runs in a
+ * fresh process and read the site's whole copy at every Stage.
  *
  * Carried forward, not re-read (issue #1270). The first scan of a process
  * reads every row once; it records the journal mark it read at (#1267,
@@ -43,7 +41,7 @@
  * the same way, so both give the same result (the maintained == rebuilt
  * test in `font-reads.integration.test.ts`).
  *
- * A reader reads all the texts instead when a delta cannot be exact or
+ * A reader reads the whole site instead when a delta cannot be exact or
  * would not be cheaper: it already wrote scanned rows itself (a dirty
  * mark: a rollback would leave no journal row), its snapshot does not
  * follow the cached mark (an older transaction must not see newer rows), the
@@ -84,21 +82,59 @@ const FONT_USAGE_FILTER: JournalFilter = {
 };
 
 /**
- * The tables the scan reads, in the order it sees their texts (by table,
- * then by row id), so a whole read and a delta agree on the first
- * uncertainty reasons the result names. Their relevant texts, with the
- * label the scan names them by, are kept in `font_usage_sources` (#1882,
- * migration 1110): what each row contributes is defined there.
+ * One scanned table: the label and text the scan reads per row, and the
+ * rows that count. Their order is the order the scan sees the texts in
+ * (by table, then by row id), so a whole read and a delta agree on the
+ * first uncertainty reasons the result names.
  */
-const TABLE_ORDER = [
-  "modules",
-  "templates",
-  "layouts",
-  "content_instances",
-  "page_module_content",
-  "plugins",
-] as const;
-const SCANNED_TABLES: ReadonlySet<string> = new Set(TABLE_ORDER);
+interface ScannedTable {
+  readonly label: SQL;
+  readonly text: SQL;
+  readonly where: SQL;
+  /** Where the rows are read; the table itself unless a derived table holds its texts. */
+  readonly from?: SQL;
+  /** The row id column of `from`. */
+  readonly id?: SQL;
+}
+
+const SCANNED_TABLES: Readonly<Record<string, ScannedTable>> = {
+  modules: {
+    label: sql`'module:' || slug`,
+    text: sql`html || E'\n' || css || E'\n' || js || E'\n' || fields::text`,
+    where: sql`deleted_at IS NULL`,
+  },
+  templates: {
+    label: sql`'template:' || slug`,
+    text: sql`html || E'\n' || css`,
+    where: sql`deleted_at IS NULL`,
+  },
+  layouts: {
+    label: sql`'layout:' || slug`,
+    text: sql`html || E'\n' || css`,
+    where: sql`deleted_at IS NULL`,
+  },
+  // #1882 — the one source that grows with the site's pages: its texts that
+  // can name a font are kept in `content_font_texts` (migration 1110) with
+  // this table's label and text, so a whole read is a read of the few.
+  content_instances: {
+    label: sql`label`,
+    text: sql`text`,
+    where: sql`true`,
+    from: sql`content_font_texts`,
+    id: sql`content_instance_id`,
+  },
+  page_module_content: {
+    label: sql`'placement:' || id::text`,
+    text: sql`content_values::text`,
+    where: sql`true`,
+  },
+  plugins: {
+    label: sql`'plugin:' || slug`,
+    text: sql`source_code`,
+    where: sql`source_code IS NOT NULL`,
+  },
+};
+const TABLE_ORDER = Object.keys(SCANNED_TABLES);
 
 /**
  * Above this many journal rows a reader reads the whole site instead: the
@@ -132,30 +168,26 @@ function usageKey(tokens: ThemeDocument, extraSources: readonly FontUsageSource[
   return hash.digest("hex");
 }
 
-/**
- * The relevant texts of the rows `ids` names per table, or of every row
- * when `ids` is null. They come from `font_usage_sources`, the derived
- * table the source tables' triggers keep in the writer's transaction, so at
- * any snapshot it holds exactly the relevant texts of the rows that
- * snapshot sees; a named row without a relevant text has no row there.
- */
+/** The rows of `ids` per table (every row of a table when its list is null). */
 async function readRows(
   tx: TransactionRunner,
-  ids: ReadonlyMap<string, readonly string[]> | null,
+  ids: ReadonlyMap<string, readonly string[] | null>,
 ): Promise<{ key: string; label: string; text: string }[]> {
-  const columns = sql`source_table || ':' || row_id::text AS key, label, text`;
-  if (ids === null) {
-    return (await tx.execute(sql`
-      SELECT ${columns} FROM font_usage_sources
-    `)) as unknown as { key: string; label: string; text: string }[];
-  }
   const parts: SQL[] = [];
   for (const table of TABLE_ORDER) {
-    const rowIds = ids.get(table);
-    if (rowIds === undefined) continue;
+    if (!ids.has(table)) continue;
+    const t = SCANNED_TABLES[table] as ScannedTable;
+    const rowIds = ids.get(table) ?? null;
+    const id = t.id ?? sql`id`;
+    const only = rowIds === null ? sql`` : sql` AND ${id} = ANY(${uuidArray(rowIds)})`;
+    // No text filter here: the whole read runs once per process, and a
+    // filter on the text would make it a filtered full scan the index gate
+    // rejects (docs/dev/query-index-gate.md). The caller keeps the relevant
+    // texts (`relevantOf`).
     parts.push(sql`
-      SELECT ${columns} FROM font_usage_sources
-       WHERE source_table = ${table} AND row_id = ANY(${uuidArray(rowIds)})`);
+      SELECT ${table}::text || ':' || ${id}::text AS key, ${t.label} AS label, ${t.text} AS text
+        FROM ${t.from ?? sql.identifier(table)}
+       WHERE ${t.where}${only}`);
   }
   if (parts.length === 0) return [];
   return (await tx.execute(sql.join(parts, sql` UNION ALL `))) as unknown as {
@@ -177,7 +209,7 @@ function relevantOf(
 
 async function readWhole(tx: TransactionRunner): Promise<Map<string, FontUsageSource>> {
   reads.whole += 1;
-  return relevantOf(await readRows(tx, null));
+  return relevantOf(await readRows(tx, new Map(TABLE_ORDER.map((t) => [t, null]))));
 }
 
 /**
@@ -204,7 +236,7 @@ async function readDelta(
     // The kinds also journal their snapshot tables (`module_snapshots`, …),
     // which the scan does not read: a pending state is rendered from its
     // row, and the row's own change arrives on its table.
-    if (!SCANNED_TABLES.has(c.table)) continue;
+    if (SCANNED_TABLES[c.table] === undefined) continue;
     let rows = ids.get(c.table);
     if (rows === undefined) {
       rows = new Set();
@@ -239,8 +271,7 @@ async function readDelta(
 
 /** The texts in the order the scan reads them: by table, then by row id (code unit). */
 function ordered(sources: ReadonlyMap<string, FontUsageSource>): FontUsageSource[] {
-  const rank = (key: string) =>
-    TABLE_ORDER.indexOf(key.slice(0, key.indexOf(":")) as (typeof TABLE_ORDER)[number]);
+  const rank = (key: string) => TABLE_ORDER.indexOf(key.slice(0, key.indexOf(":")));
   return [...sources]
     .sort(([a], [b]) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0))
     .map(([, source]) => source);

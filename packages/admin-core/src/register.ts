@@ -237,6 +237,7 @@ import {
   proposeUrlMigrationOp,
   rejectUrlMigrationOp,
 } from "./ops/content/url_migrations.js";
+import { rebuildContentFontTextsOp } from "./ops/content-font-texts.js";
 import { issueCredentialOp, listCredentialHandoffsOp } from "./ops/credential_handoffs.js";
 import { DATA_IMPORT_OPS } from "./ops/data-import-ops.js";
 import {
@@ -782,7 +783,6 @@ import {
   listSubagentRunsOp,
 } from "./ops/subagents/runs.js";
 import { themeFontDeliveryOp } from "./ops/theme-font-delivery.js";
-import { rebuildFontUsageSourcesOp } from "./ops/theme-font-usage-sources.js";
 import {
   duplicateThemeOp,
   exportThemeDtcgOp,
@@ -1000,7 +1000,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rebuildPageSearchWordsOp);
   registry.register(listModulePeersOp);
   registry.register(rebuildContentValueHashesOp);
-  registry.register(rebuildFontUsageSourcesOp);
+  registry.register(rebuildContentFontTextsOp);
   registry.register(getContentInstanceOp);
   registry.register(createContentInstanceOp);
   registry.register(createContentInstancesManyOp);

@@ -122,11 +122,6 @@ export const ADMIN_PRESERVE: ReadonlySet<string> = new Set([
   "email_config",
   "layout_blocks",
   "layouts",
-  // Derived from preserved and truncated tables alike (#1882, migration
-  // 1110): the source tables' truncate triggers drop the rows of the
-  // tables the reset empties, and the rows of the preserved ones
-  // (templates, layouts) must stay with them.
-  "font_usage_sources",
   // Seed-bearing since 0611 (#1337): the Owner's caps on visitor mail.
   // Tests that change them restore them (mail-outbox.integration.test.ts).
   "mail_delivery_caps",
@@ -508,28 +503,28 @@ async function assertContentInstanceRefsExact(url: string): Promise<void> {
 }
 
 /**
- * #1882 — rule 3 for the font usage texts of migration 1110: after each
- * integration file `font_usage_sources` equals what its definitions derive
- * from the six source tables now. The SQL mirrors `fontUsageSourcesDrift`
- * (admin-core theme-font-usage-sources.ts), which the rebuild op reports.
+ * #1882 — rule 3 for the content font texts of migration 1110: after each
+ * integration file `content_font_texts` equals what its definition derives
+ * from content_instances now. The SQL mirrors `contentFontTextsDrift`
+ * (admin-core content-font-texts.ts), which the rebuild op reports.
  */
-async function assertFontUsageSourcesExact(url: string): Promise<void> {
+async function assertContentFontTextsExact(url: string): Promise<void> {
   const sql = new SQL(url, { max: 1 });
   try {
     const drift = (await sql.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
       return tx.unsafe(`
-        WITH expected AS (SELECT * FROM caelo_font_usage_sources_expected()),
-             maintained AS (SELECT source_table, row_id, label, text FROM font_usage_sources)
+        WITH expected AS (SELECT * FROM caelo_content_font_texts_expected()),
+             maintained AS (SELECT content_instance_id, label, text FROM content_font_texts)
         SELECT (SELECT count(*)::int FROM (SELECT * FROM expected EXCEPT SELECT * FROM maintained) d) AS missing,
                (SELECT count(*)::int FROM (SELECT * FROM maintained EXCEPT SELECT * FROM expected) d) AS extra`);
     })) as { missing: number; extra: number }[];
     const d = drift[0];
     if (d && (d.missing > 0 || d.extra > 0)) {
       throw new Error(
-        `font_usage_sources drifted from its source tables (#1882): ${d.missing} missing, ${d.extra} extra. ` +
+        `content_font_texts drifted from content_instances (#1882): ${d.missing} missing, ${d.extra} extra. ` +
           "A write went past the triggers of migration 1110 " +
-          "(a disabled trigger, a write into the table itself); themes.rebuild_font_usage_sources repairs it.",
+          "(a disabled trigger, a write into the table itself); themes.rebuild_content_font_texts repairs it.",
       );
     }
   } finally {
@@ -553,7 +548,7 @@ if (ADMIN_URL && PUBLIC_URL && RESET_OPTED_IN) {
       assertSnapshotRefsExact(ADMIN_URL),
       assertPageSearchWordsExact(ADMIN_URL),
       assertContentValueHashesExact(ADMIN_URL),
-      assertFontUsageSourcesExact(ADMIN_URL),
+      assertContentFontTextsExact(ADMIN_URL),
     ]);
   });
 } else if (ADMIN_URL && PUBLIC_URL) {
