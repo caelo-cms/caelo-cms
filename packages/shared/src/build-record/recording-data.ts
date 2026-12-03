@@ -56,7 +56,7 @@ function recordingMap<K, V>(
     },
     forEach(cb: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown) {
       onScan();
-      inner.forEach((v, k) => cb.call(thisArg, v, k, this));
+      for (const [k, v] of inner) cb.call(thisArg, v, k, this);
     },
     entries() {
       onScan();

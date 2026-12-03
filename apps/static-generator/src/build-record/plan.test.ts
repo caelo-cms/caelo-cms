@@ -304,7 +304,22 @@ describe("the Stage planner (#1878, #1881)", () => {
     expect(settings.kind).toBe("full");
   });
 
-  it("builds everything on any change when a plugin's page output asked core for data", async () => {
+  it("builds everything when a plugin's page output read core data that changed, and only then", async () => {
+    const s = site(3);
+    const reads = {
+      plug: { slug: "international-site", tables: [], coreOps: ["pages.resolve_public_urls"] },
+    };
+    // A content edit moves no address: the plugin's answers stand.
+    expect(rendered(await plan({ ...s, base: { pluginReads: reads }, keys: ["page:p1"] }))).toEqual(
+      ["p1"],
+    );
+    // A moved page does.
+    s.now.p2 = { ...s.now.p2, digest: "moved", linkDigest: "new-path" } as never;
+    const p = await plan({ ...s, base: { pluginReads: reads } });
+    expect(p.kind === "full" && p.cause).toContain("pages.resolve_public_urls");
+  });
+
+  it("builds everything on any change when a plugin's page output called an operation of unknown reach", async () => {
     const s = site(3);
     const reads = { plug: { slug: "international-site", tables: [], coreOps: ["pages.list"] } };
     expect(rendered(await plan({ ...s, base: { pluginReads: reads } }))).toEqual([]);

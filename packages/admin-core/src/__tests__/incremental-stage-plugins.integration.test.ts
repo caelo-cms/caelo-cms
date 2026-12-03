@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (#1878, #1881) — the oracle of `incremental-stage.integration.test.ts`
+ * with every shipped plugin active and a second language: an incremental
+ * Stage equals a build of every page, byte for byte and record for record,
+ * whatever the plugins add to pages (head entries, language links,
+ * structured data, sitemap entries, consent, observers).
+ *
+ * A plugin whose page output read data that changed builds every page
+ * (until it says which pages its data reaches, #1880); the plan names it.
+ * The test logs each plan, so its reach on a two-language site is visible.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import authPlugin from "@caelo-cms/plugin-auth";
+import commentsPlugin from "@caelo-cms/plugin-comments";
+import consentPlugin from "@caelo-cms/plugin-consent-manager";
+import formsPlugin from "@caelo-cms/plugin-forms";
+import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
+import intlPlugin from "@caelo-cms/plugin-international-site";
+import newsletterPlugin from "@caelo-cms/plugin-newsletter";
+import ratingsPlugin from "@caelo-cms/plugin-ratings";
+import seoPlugin from "@caelo-cms/plugin-seo";
+import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
+import siteSearchPlugin from "@caelo-cms/plugin-site-search";
+import { SQL } from "bun";
+import { stagingPublicAdapter } from "../public-projection.js";
+import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
+
+const PFX = `t1881p-${Date.now().toString(36)}`;
+const PLUGINS = [
+  intlPlugin,
+  consentPlugin,
+  authPlugin,
+  commentsPlugin,
+  formsPlugin,
+  newsletterPlugin,
+  ratingsPlugin,
+  seoPlugin,
+  siteSearchPlugin,
+  siteAssistantPlugin,
+] as const;
+
+let site: OracleSite;
+
+async function dropPluginSchemas(): Promise<void> {
+  const db = new SQL(process.env.ADMIN_DATABASE_URL as string);
+  const pub = new SQL(process.env.PUBLIC_ADMIN_DATABASE_URL as string);
+  try {
+    for (const p of PLUGINS) {
+      const schema = `plugin_${p.slug.replaceAll("-", "_")}`;
+      await db.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await pub.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    }
+  } finally {
+    await db.end();
+    await pub.end();
+  }
+}
+
+beforeAll(async () => {
+  resetPluginHost();
+  await dropPluginSchemas();
+  site = await OracleSite.open(PFX);
+  const report = await bootstrap({
+    infra: {
+      adapter: site.adapter,
+      registry: site.registry,
+      stagingAdapter: stagingPublicAdapter(process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL as string),
+    },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: ORACLE_SYS.actorId,
+    testPlugins: PLUGINS.map((definition) => ({ definition })),
+  });
+  if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
+  const locales = await runPluginOperation({
+    invocation: { origin: "system", actorId: ORACLE_SYS.actorId },
+    pluginSlug: "international-site",
+    operationName: "set_locales",
+    args: {
+      locales: [
+        { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
+        { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
+      ],
+    },
+  });
+  if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+  await site.seed();
+  // The German version of the about page, in its language group.
+  site.ids.ueber = await site.page("ueber");
+  await site.body(site.ids.ueber, "Über uns", site.ids.team ?? null);
+  const plugin = (
+    (await site.sql(
+      (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`,
+    )) as { id: string }[]
+  )[0]?.id as string;
+  await site.sql(async (tx) => {
+    // Live before the record began, like every page of the site.
+    await tx`UPDATE pages SET first_published_at = now() - interval '2 days' WHERE id = ${site.ids.ueber}::uuid`;
+    await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin}', true)`);
+    await tx`
+      INSERT INTO plugin_international_site.page_variants
+        (group_id, page_id, locale_code, translation_status, created_at)
+      VALUES (gen_random_uuid(), ${site.ids.about}::uuid, 'en', 'source', now())`;
+    await tx`
+      INSERT INTO plugin_international_site.page_variants
+        (group_id, page_id, locale_code, translation_status, created_at)
+      SELECT group_id, ${site.ids.ueber}::uuid, 'de', 'up_to_date', now()
+      FROM plugin_international_site.page_variants WHERE page_id = ${site.ids.about}::uuid`;
+  });
+}, 300_000);
+
+afterAll(async () => {
+  resetPluginHost();
+  await site.close();
+  await dropPluginSchemas();
+});
+
+/** Stage after `mutate` and compare the Stage with the oracle; returns the plan. */
+async function mutateAndCompare(mutate: () => Promise<unknown>): Promise<OracleStagePlan> {
+  await mutate();
+  const staged = await site.stage();
+  console.log(`[t1881p] plan: ${JSON.stringify(staged.plan)}`);
+  await site.expectOracleEquals(staged);
+  return staged.plan;
+}
+
+describe("#1881 — with every shipped plugin and two languages, an incremental Stage equals a build of every page", () => {
+  it("the first Stage", async () => {
+    const plan = await mutateAndCompare(async () => {});
+    expect(plan.kind).toBe("full");
+  }, 300_000);
+
+  it("nothing changed: nothing is built", async () => {
+    expect(await mutateAndCompare(async () => {})).toMatchObject({
+      kind: "incremental",
+      rendered: 0,
+    });
+  }, 300_000);
+
+  it("one page's content", async () => {
+    await mutateAndCompare(() => site.body(site.ids.team as string, "The team, again", null));
+  }, 300_000);
+
+  it("the translated page's title", async () => {
+    await mutateAndCompare(() =>
+      site.run("pages.update", { pageId: site.ids.about, title: "About the company" }),
+    );
+  }, 300_000);
+
+  it("a new page", async () => {
+    await mutateAndCompare(async () => {
+      site.ids.n9 = await site.page("n9", { parentPageId: site.ids.news });
+    });
+  }, 300_000);
+
+  it("the shared menu", async () => {
+    await mutateAndCompare(() =>
+      site.run("lists.upsert_many", {
+        lists: [site.menu([["Start", site.ids.home as string]])],
+      }),
+    );
+  }, 300_000);
+});

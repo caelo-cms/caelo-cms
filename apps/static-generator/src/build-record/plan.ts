@@ -28,6 +28,8 @@
  */
 
 import {
+  CATCH_ALL,
+  CORE_OP_READS,
   type PageSetPredicate,
   pageSetMatches,
   type ReadKey,
@@ -195,6 +197,12 @@ export async function planStage(args: {
     keys.add(key);
     expandKey(key, now, keys);
   }
+  // A change of a kind reaches every reader of the whole kind.
+  for (const key of [...keys]) {
+    const kind = splitKey(key)[0];
+    const all = CATCH_ALL_OF[kind];
+    if (all !== undefined) keys.add(all);
+  }
   // The facts the build takes over the whole site: a module whose verdict
   // or placement count moved reaches the pages that show it.
   for (const key of new Set([...Object.keys(base.keyFacts), ...Object.keys(now.keyFacts)])) {
@@ -208,11 +216,13 @@ export async function planStage(args: {
   }
   for (const pageId of recorded.keys()) if (!now.faces.has(pageId)) changedFaces.add(pageId);
   const oldFaces = await reader.setFaces([...changedFaces].filter((id) => recorded.has(id)));
+  if (changedFaces.size > 0) keys.add(CATCH_ALL.pages);
   for (const pageId of changedFaces) {
     keys.add(readKey.entry(pageId));
     // A link reads only the address, status, language and group.
     if (recorded.get(pageId)?.linkDigest !== now.faces.get(pageId)?.linkDigest) {
       keys.add(readKey.target(pageId));
+      keys.add(CATCH_ALL.targets);
     }
     for (const face of [oldFaces.get(pageId), now.faces.get(pageId)?.setFace]) {
       if (face === undefined) continue;
@@ -221,19 +231,29 @@ export async function planStage(args: {
     }
   }
 
-  // A plugin whose page output asked core for data can show any of it: the
-  // record cannot say which pages a change reaches through it (#1880).
+  // A plugin whose page output asked core for data shows what that data
+  // is on every page it answered for: a change to it builds every page, and
+  // an operation of unknown reach counts as reading everything (#1880).
   if (keys.size > 0 || changedFaces.size > 0) {
-    const opaque = Object.values(base.pluginReads)
-      .filter((r) => r.coreOps.length > 0)
-      .sort((a, b) => (a.slug < b.slug ? -1 : 1));
-    if (opaque.length > 0) {
+    const hits = Object.values(base.pluginReads)
+      .flatMap((r) =>
+        r.coreOps
+          .filter((op) => {
+            const reads = CORE_OP_READS[op];
+            return reads === undefined || reads.some((k) => keys.has(k));
+          })
+          .map((op) => ({ slug: r.slug, op })),
+      )
+      .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : a.op < b.op ? -1 : 1));
+    if (hits.length > 0) {
+      const bySlug = new Map<string, string[]>();
+      for (const h of hits) bySlug.set(h.slug, [...(bySlug.get(h.slug) ?? []), h.op]);
       return {
         kind: "full",
-        cause: opaque
+        cause: [...bySlug]
           .map(
-            (r) =>
-              `the ${r.slug} plugin's page output reads site data through ${r.coreOps.join(", ")}, so any change can reach any page until it says which pages its data reaches (#1880)`,
+            ([slug, ops]) =>
+              `the ${slug} plugin's page output reads site data that changed (through ${ops.join(", ")}), and it does not yet say which pages that data reaches (#1880)`,
           )
           .join("; "),
       };
@@ -311,6 +331,19 @@ function expandKey(key: ReadKey, now: PlanNow, into: Set<ReadKey>): void {
     if (slug !== undefined) into.add(readKey.mediaSlug(slug));
   }
 }
+
+/** The catch-all key a change of each key kind also names. */
+const CATCH_ALL_OF: Readonly<Record<string, string>> = {
+  page: CATCH_ALL.placements,
+  instance: CATCH_ALL.instances,
+  module: CATCH_ALL.modules,
+  template: CATCH_ALL.templates,
+  layout: CATCH_ALL.layouts,
+  list: CATCH_ALL.lists,
+  listType: CATCH_ALL.listTypes,
+  pageType: CATCH_ALL.pageTypes,
+  media: CATCH_ALL.media,
+};
 
 function splitKey(key: ReadKey): [string, string] {
   const at = key.indexOf(":");

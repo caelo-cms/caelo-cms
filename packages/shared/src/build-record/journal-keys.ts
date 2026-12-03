@@ -27,6 +27,7 @@
 
 import type { JournalKind } from "../change-journal.js";
 import { JOURNALED_TABLES } from "../change-journal.js";
+import { CATCH_ALL } from "./core-op-reads.js";
 import { type ReadKey, readKey } from "./reads.js";
 
 /** How a Stage treats a journaled kind (see the file header). */
@@ -62,10 +63,10 @@ export const STAGE_CLASSES: Readonly<Record<JournalKind, StageClass>> = {
   media_crop: page,
   theme: { class: "siteKey", why: "the active theme's tokens and assets render into every page" },
   font: { class: "siteKey", why: "the resolved font set renders into every page" },
-  site_defaults: {
-    class: "siteKey",
-    why: "the rendered site defaults (base URL, language, home and 404 page, Organization JSON-LD, title template, feed and sitemap switches) render into every page",
-  },
+  // The rendered site defaults (base URL, language, home and 404 page,
+  // Organization JSON-LD, title template, feed and sitemap switches) are in
+  // the site key; the row's key is for plugins that read it whole.
+  site_defaults: page,
   site_settings: {
     class: "siteKey",
     why: "the security headers render into the build's headers file; the other columns are gateway settings",
@@ -193,6 +194,8 @@ function pageKeys(c: StageJournalChange): ReadKey[] {
       return [readKey.media(c.rowId), "media:*"];
     case "media_crop":
       return c.parentId === null ? ["media:*"] : [readKey.media(c.parentId), "media:*"];
+    case "site_defaults":
+      return [CATCH_ALL.siteDefaults];
     default:
       return [];
   }
