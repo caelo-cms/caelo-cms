@@ -10,9 +10,9 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import type { PageUrlStyle, SiteSeoSettings } from "@caelo-cms/shared";
+import { makeDateFormatter, type PageUrlStyle, type SiteSeoSettings } from "@caelo-cms/shared";
 import {
-  bodyContentDigest,
+  bodyContentDigests,
   ContentStates,
   MediaPass,
   prepareSeoPass,
@@ -43,6 +43,11 @@ export async function runSeoPass(args: {
   feed?: { readonly url: string; readonly title: string } | null;
   /** `report` builds as a Stage does (#1719); default `refuse`, as every other build. */
   unresolved?: "refuse" | "report";
+  /**
+   * #1900 — the first publication `{{page.updated_at}}` falls back to for a
+   * page outside the record; by default no page of a fixture shows one.
+   */
+  firstPublishedAt?: (pageId: string) => string | null;
 }): Promise<{
   sitemapEmitted: boolean;
   extraSitemaps: string[];
@@ -66,12 +71,20 @@ export async function runSeoPass(args: {
     notFoundPageId: args.notFoundPageId,
     siteShareImageAssetId: args.siteShareImageAssetId ?? null,
     contentStates: await ContentStates.load(args.tx, { publishAt: new Date().toISOString() }),
+    pageDates: {
+      firstPublishedAt:
+        args.firstPublishedAt ??
+        ((pageId) => {
+          throw new Error(`fixture: page ${pageId} shows {{page.updated_at}}; pass firstPublishedAt`);
+        }),
+      formatDate: makeDateFormatter(args.settings.siteLanguage),
+    },
     feed: args.feed ?? null,
   });
   const pages = args.pages.map((p) => ({
     ...p,
     pageTitle: p.pageTitle ?? p.pageSlug,
-    bodyDigest: bodyContentDigest(p.html),
+    bodyDigests: bodyContentDigests(p.html),
   }));
   // #1753 — what the batch's structured data could not carry as given.
   const batchFailures = await seo.apply(pages);

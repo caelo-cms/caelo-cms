@@ -37,7 +37,7 @@ config:
   caelo-azure:flexibleServerSku:
     type: string
     default: Standard_B2s
-    description: Postgres flexible-server SKU. B2s = burstable; bump to GP_Standard_D2s_v3 for production.
+    description: Postgres flexible-server SKU. B2s = burstable; bump to GP_Standard_D2s_v3 for production. Its memory sizes the connection pools and how many replicas the admin-side apps may scale to (docs/dev/connection-budget.md) — B2s holds three each.
   caelo-azure:maxConnections:
     type: string
     default: "429"

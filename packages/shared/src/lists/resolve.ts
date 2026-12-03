@@ -37,6 +37,7 @@ import {
 } from "./list-type.js";
 import { type PagePropertyIndex, pagePropertyIndex, pagePropUnknownMarker } from "./page-props.js";
 import { pageRefsOfProperties, parsePageRef } from "./page-refs.js";
+import { makeDateFormatter, pageUpdatedToken } from "./page-updated.js";
 import {
   type EffectivePagination,
   effectivePagination,
@@ -81,6 +82,7 @@ import {
   mediaValue,
   plainValue,
   positionValue,
+  record,
   selectFlag,
   text,
   untypedValue,
@@ -635,27 +637,6 @@ interface SharedState {
   readonly pageProps: PagePropertyIndex;
 }
 
-function makeDateFormatter(language: string): (iso: string) => string {
-  let fmt: Intl.DateTimeFormat;
-  try {
-    fmt = new Intl.DateTimeFormat(language, { dateStyle: "long", timeZone: "UTC" });
-  } catch {
-    // An invalid BCP-47 tag in site_settings is caught on write; the
-    // render must not crash on stored data, so format in the root locale.
-    fmt = new Intl.DateTimeFormat("und", { dateStyle: "long", timeZone: "UTC" });
-  }
-  const cache = new Map<string, string>();
-  return (iso) => {
-    let out = cache.get(iso);
-    if (out === undefined) {
-      const t = Date.parse(iso);
-      out = Number.isNaN(t) ? iso : fmt.format(new Date(t));
-      cache.set(iso, out);
-    }
-    return out;
-  };
-}
-
 /** Where a stored tree lives — decides item attributes, overlays and markers. */
 interface TreeCtx {
   readonly type: ListTypeDef;
@@ -1012,7 +993,14 @@ function createPageContext(
             ? dateValue("", valueEnv)
             : dateValue(p.firstPublishedAt, valueEnv);
         case "updated_at":
-          return dateValue(p.updatedAt, valueEnv);
+          // #1900 — when what the page shows last changed live: a token the
+          // caller dates once the page is (lists/page-updated.ts). A page
+          // that never went live and does not go live has none.
+          return p.firstPublishedAt === null
+            ? dateValue("", valueEnv)
+            : record(pageUpdatedToken(p.id, "iso"), true, {
+                formatted: text(pageUpdatedToken(p.id, "formatted")),
+              });
         case "summary":
           return text(p.summary ?? "");
         case "image":

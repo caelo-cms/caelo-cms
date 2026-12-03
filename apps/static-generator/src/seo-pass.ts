@@ -85,12 +85,18 @@ import {
   seoOriginsSchema,
   seoTitleVariableMarker,
   setArticleModifiedTime,
+  setPageUpdatedDates,
   type TitleTemplateVariable,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { BuildRefusal } from "./build-refusal.js";
-import { pageContentFingerprint, pluginRegionsDigest } from "./content-fingerprint.js";
+import {
+  type BodyDigests,
+  pageContentFingerprint,
+  pageContentFingerprintV1,
+  pluginRegionsDigest,
+} from "./content-fingerprint.js";
 import type { ContentStates } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
@@ -128,11 +134,11 @@ export interface SeoPagesContext {
   pageTitle: string;
   html: string;
   /**
-   * The digest of what the page's own body shows (`bodyContentDigest` of
+   * The digests of what the page's own body shows (`bodyContentDigests` of
    * the composed `contentHtml`); null on a follow-up page, which shares
    * page 1's state.
    */
-  bodyDigest: string | null;
+  bodyDigests: BodyDigests | null;
   /** #1142 — the trail the page's breadcrumbs rendered (`ListPageContext.breadcrumbTrail`). */
   breadcrumbTrail?: readonly string[] | null;
   /** #1759 — the pages its page queries showed (`ListPageContext.listedPages`). */
@@ -308,6 +314,15 @@ export async function prepareSeoPass(args: {
   siteShareImageAssetId: string | null;
   /** The live record every indexable page is compared with (docs/dev/search-engine-feed.md). */
   contentStates: ContentStates;
+  /**
+   * #1900 — what `{{page.updated_at}}` needs besides the record: a page's
+   * first publication as the build's list data has it (this build's date
+   * for a page it ships first), and the render's date format.
+   */
+  pageDates: {
+    readonly firstPublishedAt: (pageId: string) => string | null;
+    readonly formatDate: (iso: string) => string;
+  };
   /** The feed every page links, or null when the site has none. */
   feed: { readonly url: string; readonly title: string } | null;
 }): Promise<SeoPass> {
@@ -535,6 +550,29 @@ export async function prepareSeoPass(args: {
   const languageOf = (pageId: string): string =>
     contributions.lang.get(pageId) ?? settings.siteLanguage;
 
+  /**
+   * #1900 — the date `{{page.updated_at}}` shows for `pageId` on the page
+   * `rendering` (lists/page-updated.ts): the rendering page's own date as
+   * this build records it; any other page's as the record held it when the
+   * build started — never as another page of the same build dated it, which
+   * would depend on the order pages render in; a page outside the record
+   * (noindex, the not-found page, one that goes live with this build) its
+   * first publication.
+   */
+  const updatedDateOf = (rendering: string, pageId: string): string => {
+    const own = pageId === rendering ? contentStates.recordedAt(pageId) : undefined;
+    if (own !== undefined) return own;
+    const live = contentStates.liveChangedAt(pageId);
+    if (live !== null) return live;
+    const first = args.pageDates.firstPublishedAt(pageId);
+    if (first === null) {
+      throw new Error(
+        `seo-pass: page ${rendering} shows the updated date of page ${pageId}, which has never been live and is not in this build`,
+      );
+    }
+    return first;
+  };
+
   return {
     renderFailures,
 
@@ -549,26 +587,30 @@ export async function prepareSeoPass(args: {
           }
           continue;
         }
-        if (p.bodyDigest === null) {
+        if (p.bodyDigests === null) {
           throw new Error(`seo-pass: page ${bundle.pageId} was composed without a body digest`);
         }
+        // #1752 — the `<title>` search results show; #1900 — it, not the
+        // page title, is what the page shows of its title: the feed entry
+        // carries it and the fingerprint takes it.
+        const headTitle = headOf(bundle, false).title.value;
+        const shown = {
+          headTitle,
+          metaDescription: bundle.metaDescription,
+          bodyDigests: p.bodyDigests,
+        };
         contentStates.record({
           pageId: bundle.pageId,
           // The feed and IndexNow need an absolute address; a canonical
           // override may be written relative to the site.
           url: new URL(publicUrlOf(bundle), settings.siteBaseUrl).href,
-          // #1752 — the `<title>` search results show is part of what the
-          // page shows, next to its title (the feed and JSON-LD name).
-          fingerprint: pageContentFingerprint({
-            title: bundle.title,
-            headTitle: headOf(bundle, false).title.value,
-            metaDescription: bundle.metaDescription,
-            bodyDigest: p.bodyDigest,
-          }),
+          fingerprint: pageContentFingerprint(shown),
+          // A live row of the older formula is compared under it (#1900).
+          legacyFingerprints: { 1: pageContentFingerprintV1({ ...shown, title: bundle.title }) },
           // What the plugins baked into it (comments): the same digest the
           // plugin-data build takes from the live file it re-bakes.
           pluginFingerprint: pluginRegionsDigest(p.html),
-          title: bundle.title,
+          title: headTitle,
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,
           updatedAt: bundle.updatedAt,
@@ -584,6 +626,15 @@ export async function prepareSeoPass(args: {
             `seo-pass: page ${bundle.pageId} still carries an undated modified date after dating it`,
           );
         }
+      }
+      // #1900 — `{{page.updated_at}}`, now that the chunk's pages are dated
+      // (a follow-up page shares its page 1's date, recorded above).
+      for (const p of pages) {
+        p.html = setPageUpdatedDates(
+          p.html,
+          (pageId) => updatedDateOf(p.pageId, pageId),
+          args.pageDates.formatDate,
+        );
       }
     },
 

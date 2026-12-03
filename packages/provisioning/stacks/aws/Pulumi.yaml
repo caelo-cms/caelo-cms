@@ -27,19 +27,19 @@ config:
   caelo-aws:rdsInstanceClass:
     type: string
     default: db.t4g.small
-    description: RDS instance class. db.t4g.small is the cheapest Multi-AZ-capable Graviton class.
+    description: RDS instance class. db.t4g.small is the cheapest Multi-AZ-capable Graviton class. Its memory sizes the connection pools and the admin's task count (docs/dev/connection-budget.md) — a db.t3 / db.t4g class or a db.m* / db.r* class.
   caelo-aws:maxConnections:
     type: string
     default: "100"
     description: RDS max_connections (parameter group); every service's pool size is computed from it (docs/dev/connection-budget.md).
   caelo-aws:adminMaxInstances:
     type: string
-    default: "4"
-    description: Most admin tasks at once; part of the connection budget.
+    default: ""
+    description: Most admin tasks at once; part of the connection budget. Empty (the default) on purpose — unset, the most the instance class's connections and memory hold, up to 4 (docs/dev/connection-budget.md). A set count the server cannot hold fails at preview.
   caelo-aws:gatewayMaxInstances:
     type: string
-    default: "10"
-    description: Most gateway tasks at once; part of the connection budget (2 connections each).
+    default: ""
+    description: Most gateway tasks at once; part of the connection budget (2 connections each). Empty (the default) on purpose — unset, up to 10, fewer only when the instance class could not hold one admin task next to them.
   caelo-aws:fargateCpu:
     type: string
     default: "512"

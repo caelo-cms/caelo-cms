@@ -27,8 +27,9 @@
  *     timeout, in the same `services update`.
  *   - {@link planCpuIdle}: request-based CPU where the contract wants it
  *     (`SERVICE_CPU_IDLE`), in the same `services update`.
- *   - {@link planMaxInstances} (#1463): a gateway's scale-out down to what
- *     the connection budget allows, in the same `services update`.
+ *   - {@link planMaxInstances} (#1463, #1772): the admin's and a gateway's
+ *     scale-out down to what the connection budget allows, in the same
+ *     `services update`.
  */
 
 import { isIpLiteral } from "@caelo-cms/shared";
@@ -1363,17 +1364,90 @@ export function liveMaxInstances(serviceJson: string): number | null {
 }
 
 /**
- * `--max-instances=<ceiling>` when the service may start more instances than
- * the connection budget has room for (#1463). Never raises the value: a roll
- * cannot see the stack's `gatewayMaxInstances`, and a lower live value is the
- * operator's. An unset or unreadable value counts as above the ceiling.
+ * The instances a described service keeps warm: the revision template's
+ * `autoscaling.knative.dev/minScale` annotation. Null without one, which is
+ * none (scale to zero).
  */
-export function planMaxInstances(live: number | null, ceiling: number): RollAdditionsPlan {
-  if (live !== null && live <= ceiling) return { ok: true, flags: [], changes: [] };
+export function liveMinInstances(serviceJson: string): number | null {
+  const svc = JSON.parse(serviceJson) as {
+    spec?: { template?: { metadata?: { annotations?: Record<string, string> } } };
+  };
+  const raw = svc.spec?.template?.metadata?.annotations?.["autoscaling.knative.dev/minScale"];
+  return raw === undefined ? null : Number(raw);
+}
+
+/**
+ * The labels of a described service (`metadata.labels`). gcloud copies a
+ * service's labels onto each new revision, so the service's are the ones
+ * to read.
+ */
+export function liveLabels(serviceJson: string): Map<string, string> {
+  const svc = JSON.parse(serviceJson) as { metadata?: { labels?: Record<string, string> } };
+  return new Map(Object.entries(svc.metadata?.labels ?? {}));
+}
+
+/**
+ * `--update-labels=…` for the labels of `wanted` the service does not carry
+ * with that value; no flag when it carries them all.
+ */
+export function planLabels(
+  live: ReadonlyMap<string, string>,
+  wanted: Readonly<Record<string, string>>,
+): string[] {
+  const missing = Object.entries(wanted).filter(([key, value]) => live.get(key) !== value);
+  return missing.length === 0
+    ? []
+    : [`--update-labels=${missing.map(([key, value]) => `${key}=${value}`).join(",")}`];
+}
+
+/**
+ * `--max-instances=<most>` when the service may start more instances than
+ * the connection budget has room for (#1463, #1772).
+ *
+ * As a ceiling (the default) it never raises the value: a lower live value
+ * stays. An unset or unreadable value counts as above the ceiling. With
+ * `opts.exact` the service gets exactly `most`, up or down: the caller
+ * decided whose value it is (pool-budget-stack.ts `liveScaleOut`).
+ *
+ * Both are the REVISION's maximum, the one the stacks set. A service-level
+ * maximum (`--max`, the console's service scaling) is neither read nor
+ * written: Cloud Run applies the smaller of the two, so one set there only
+ * lowers what runs, and the budget, sized for the revision's count, is
+ * never exceeded.
+ *
+ * @param opts.why what set the number, for the line the roll prints.
+ * @param opts.liveMin the instances the revision keeps warm now
+ *   ({@link liveMinInstances}). A revision's minimum above its maximum is
+ *   refused by the API (`max_instance_count` must be greater than or equal
+ *   to `min_instance_count`, an Error 400 reported in
+ *   hashicorp/terraform-provider-google#18969; Google's documentation has
+ *   no line for it), so a minimum above the new maximum comes down with it
+ *   in the same update. The service-level minimum (`--min`) is left alone:
+ *   "If service min is 10 but revision max is 5, the revision is strictly
+ *   capped at 5 instances" (Cloud Run, "Set minimum instances for
+ *   services"), so it needs no change, and lowering it would outlast a
+ *   database that grows again.
+ */
+export function planMaxInstances(
+  live: number | null,
+  most: number,
+  opts: {
+    readonly why?: string;
+    readonly liveMin?: number | null;
+    readonly exact?: boolean;
+  } = {},
+): RollAdditionsPlan {
+  const asIs = opts.exact ? live === most : live !== null && live <= most;
+  if (asIs) return { ok: true, flags: [], changes: [] };
+  const min = opts.liveMin ?? null;
+  const lowerMin = min !== null && Number.isInteger(min) && min > most;
   return {
     ok: true,
-    flags: [`--max-instances=${ceiling}`],
-    changes: [`max instances: ${live ?? "(default 100)"} → ${ceiling}`],
+    flags: [`--max-instances=${most}`, ...(lowerMin ? [`--min-instances=${most}`] : [])],
+    changes: [
+      `max instances: ${live ?? "(default 100)"} → ${most}${opts.why ? ` (${opts.why})` : ""}`,
+      ...(lowerMin ? [`min instances: ${min} → ${most} (no more than the maximum)`] : []),
+    ],
   };
 }
 
