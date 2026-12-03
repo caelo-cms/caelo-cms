@@ -280,19 +280,22 @@ export function createGcsStaticPublisher(
       });
       // PR #947 review — robots.txt advertises the build's sitemaps and feed:
       // one the manifest says is live but that was deleted outside Caelo is
-      // copied again rather than advertised as a 404. A request or four.
-      // #1879 — the sitemap index advertises its parts.
+      // copied again rather than advertised as a 404. #1879 — the sitemap
+      // index advertises its parts (up to 256): asked side by side.
       const advertised = [
         "sitemap.xml",
         ...Object.keys(staged.files).filter(isSitemapPart),
         FEED_FILE,
         ...extraSitemapFiles((f) => f in staged.files),
       ];
-      for (const path of advertised) {
+      const changing = new Set(changed.map(([p]) => p));
+      const missing: [string, StagedFileEntry][] = [];
+      await runBatched(advertised, 32, async (path) => {
         const entry = staged.files[path];
-        if (!entry || changed.some(([p]) => p === path)) continue;
-        if (!(await h.staticBucket.file(path).exists())[0]) changed.push([path, entry]);
-      }
+        if (!entry || changing.has(path)) return;
+        if (!(await h.staticBucket.file(path).exists())[0]) missing.push([path, entry]);
+      });
+      changed.push(...missing.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
       // Gone before the first live object changes: a Publish live that stops
       // halfway leaves no manifest, and the next one copies everything and
       // lists the bucket, so whatever this one left behind is pruned then.
