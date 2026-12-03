@@ -487,8 +487,13 @@ jobs:
             # next size would be measured against the first size's admin).
             (
               cd apps/admin
+              # #1881 — plugin collections have their store, as on an install:
+              # without it site-search's page-output observer fails every
+              # Stage, and a Stage builds every page again for it.
               PORT=4391 NODE_ENV=development \
                 CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+                CAELO_COLLECTIONS_STAGING_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-staging-$pages" \
+                CAELO_COLLECTIONS_LIVE_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-live-$pages" \
                 CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
                 CAELO_SEARCH_NOTIFY=off \
                 bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
