@@ -1,0 +1,73 @@
+# Automatic updates: what the scheduler installs, and when
+
+The Owner's update policy (Settings → Updates) can install Caelo releases
+by itself: security fixes, patch and minor releases, and, with a second
+switch, releases that change the cloud setup (epic #696, #819). The admin
+decides when to ask; the upgrader job (or the converge job) verifies the
+signed release manifest and does the install.
+
+## Who decides, how often
+
+- `core:update-scheduler`, a task on the scheduler tick
+  (`admin-core scheduler/core-tasks.ts`, [scheduler-tick.md](./scheduler-tick.md)),
+  every 15 minutes (`AUTO_UPDATE_TICK_MS`).
+- Its body is `runAutoUpdateTick` (`admin-core platform-updates/scheduler.ts`):
+  it reads the releases the release check cached, reads their manifests
+  (network, outside any transaction), and runs
+  `platform_updates.scheduler_tick`, which decides inside one transaction,
+  queues the install and writes the Owner's emails.
+- The op's lease (`platform_update_scheduler.last_run_at`) keeps two
+  instances from deciding twice in one interval. It asks for
+  `AUTO_UPDATE_LEASE_SECONDS`, the interval minus the due-table's slack
+  (`TASK_DUE_SLACK_SECONDS`), because the task may start up to a minute
+  early and the op stamps its run only after the manifests are read. A
+  lease of the full interval refused every run that came out a few seconds
+  short, so the scheduler decided every 30 minutes instead of 15 (#1911).
+
+## Which release (#1910)
+
+The release check reads GitHub's list of releases
+(`release-check.ts`, `GITHUB_RELEASES_URL`) and keeps the newest stable
+release (what Settings → Updates offers) and the recent stable releases
+with their publish dates (`release_check_cache.recent_releases`).
+
+The scheduler weighs every stable release newer than the running one, at
+most `AUTO_UPDATE_MAX_CANDIDATES`, newest first (`autoUpdateCandidates`,
+shared `auto-update.ts`). Each gets the same rules (policy, kind, cloud
+setup, destructive migrations, pause, plugin approvals, soak, maintenance
+window). Then `decideAutoUpdate` picks:
+
+1. an automatic install already under way;
+2. the newest release the rules install now;
+3. the wait that ends first (a tie goes to the newer release);
+4. the newest wait without an end (paused, waiting for a plugin approval);
+5. otherwise the newest release's decision.
+
+So a new release no longer pushes back an update that is due: with
+v0.12.22 out for 30 hours and v0.12.24 for 10, v0.12.22 installs now and
+v0.12.24 follows after its own soak.
+
+Left out before the pick:
+
+- releases the newest release's manifest withdraws (`withdrawn`,
+  [release-manifest.md](./release-manifest.md#withdrawn-releases-withdrawn-1910));
+- the release the Owner skipped ("Skip this time", #868) and every older
+  one. A newer release installs automatically again;
+- a release older than the newest one whose shipped-plugin changes wait
+  for the Owner's approval: Settings → Updates offers the newest release's
+  approvals only (#1894).
+
+When the newest release's manifest cannot be read, nothing older is chosen
+either, because its withdrawals are unknown.
+
+One automatic attempt per release: a failed, refused or cancelled attempt
+is not repeated, and the scheduler moves on to the next candidate.
+
+## What the upgrader re-checks
+
+The admin reads manifests without checking their signature, so its
+decision is only when to ask. The upgrader job verifies the signed
+manifest and refuses an automatic request that the policy, the
+infrastructure contract or destructive migrations forbid
+(`provisioning upgrader-assess.ts`). It accepts any signed release newer
+than the installed one; soak and withdrawals are the scheduler's.

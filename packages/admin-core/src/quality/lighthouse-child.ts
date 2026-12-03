@@ -78,6 +78,8 @@ async function main(): Promise<void> {
         }
         const { measurement, performanceRuns } = combineRuns(runs);
         const finalUrl = runs[0]?.finalUrl;
+        // #1886 — after the runs, so it never shares the CPU with one.
+        const renderedText = await session.renderedText(url);
         report({
           kind: "page",
           pageId: page.pageId,
@@ -85,6 +87,7 @@ async function main(): Promise<void> {
           ...(finalUrl ? { finalUrl } : {}),
           measurement: wirePageMeasurement(measurement),
           performanceRuns,
+          renderedText,
         });
       } catch (e) {
         report({

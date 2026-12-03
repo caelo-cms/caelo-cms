@@ -12,6 +12,7 @@ import { z } from "zod";
 import { PERFORMANCE_METRICS } from "./lighthouse-metrics.js";
 import { failingAuditSchema, flaggedElementSchema } from "./lighthouse-protocol.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
+import { renderedTextCaptureSchema } from "./rendered-text.js";
 import { stagedBuildSourceSchema } from "./staged-build-source.js";
 
 /**
@@ -110,7 +111,15 @@ export const runMeasurementSchema = z
   .strict();
 
 export const auditTaskResultSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("run"), taskId: z.string(), run: runMeasurementSchema }).strict(),
+  z
+    .object({
+      kind: z.literal("run"),
+      taskId: z.string(),
+      run: runMeasurementSchema,
+      /** #1886 — the page's text after its scripts ran; on the full run only. */
+      renderedText: renderedTextCaptureSchema.optional(),
+    })
+    .strict(),
   /** Lighthouse could not measure the page (unreachable, 404, …). */
   z
     .object({
