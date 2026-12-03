@@ -146,6 +146,19 @@ export function remoteBatchContext(order: BatchOrder, call: Call): PluginContext
                 call("adminQuery.readByKeysPage", [table, column, values, cursor]),
               ),
             collectNow: (table: string) => call("adminQuery.collectNow", [table]),
+            // #1843's other bulk calls, one report each as in the sandbox:
+            // a write stays one statement and one change.
+            distinct: (table: string, column: string, filter?: unknown) =>
+              call("adminQuery.distinct", [table, column, filter ?? {}]),
+            insertMany: (table: string, rows: readonly unknown[]) =>
+              call("adminQuery.insertMany", [table, rows]),
+            upsertMany: (table: string, rows: readonly unknown[], options?: unknown) =>
+              call(
+                "adminQuery.upsertMany",
+                options === undefined ? [table, rows] : [table, rows, options],
+              ),
+            deleteMany: (table: string, ids: readonly string[]) =>
+              call("adminQuery.deleteMany", [table, ids]),
           }),
         }
       : {}),
