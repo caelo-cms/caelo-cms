@@ -887,6 +887,21 @@ describe("measureClippedText — round 3", () => {
   });
 });
 
+describe("measureClippedText — Codex on 29fc3f273", () => {
+  it("reports a line centred in a box too narrow for it, cut at both ends", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".t{width:150px;overflow:hidden;white-space:nowrap;display:flex;justify-content:center}",
+        `<div class="t"><span>A title that is far too long for its box</span></div>`,
+      ),
+    );
+    expect(result.clipped.map((c) => c.selector)).toEqual([".t"]);
+    // Both hidden ends count: about 47px on each side of a 244px line.
+    expect(result.clipped[0]?.px).toBeGreaterThan(80);
+  });
+});
+
 describe("measureClippedText — Codex on 712f615a1", () => {
   it("says the measurement is incomplete on a page with more elements than the walk reads", async () => {
     if (!browser) return;

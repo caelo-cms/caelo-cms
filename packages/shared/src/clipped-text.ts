@@ -579,8 +579,13 @@ export function measureClippedText(
     f.rtl
       ? b.right <= f.clipRight + TOLERANCE && b.right > f.clipLeft + TOLERANCE
       : b.left >= f.clipLeft - TOLERANCE && b.left < f.clipRight - TOLERANCE;
+  // The part of a line the box hides, on either side: a line centred in a
+  // box too narrow for it (`justify-content: center`) loses both ends.
   const cutOf = (f: Frame, b: { left: number; right: number }): number =>
-    f.rtl ? f.clipLeft - b.left : b.right - f.clipRight;
+    Math.max(0, f.clipLeft - b.left) + Math.max(0, b.right - f.clipRight);
+  // Some of the line shows inside the box.
+  const showsIn = (f: Frame, b: { left: number; right: number }): boolean =>
+    Math.min(b.right, f.clipRight) - Math.max(b.left, f.clipLeft) > TOLERANCE;
 
   // The block a line of text belongs to: the nearest ancestor that is not
   // inline-level (syntax tokens and inline-blocks sit on their parent's line).
@@ -936,7 +941,7 @@ export function measureClippedText(
             if (b.bottom > f.clipBottom + TOLERANCE) placedY = true;
           }
           if (!f.cutsX) continue;
-          if (!startsInside(f, b) && !rowStartsInside(node, parent, f, line)) {
+          if (!startsInside(f, b) && !showsIn(f, b) && !rowStartsInside(node, parent, f, line)) {
             settled = true;
             break;
           }
@@ -952,7 +957,13 @@ export function measureClippedText(
         // box inside cut already.
         if (settled || !viewportCuts) continue;
         const b = screen.local(line);
-        if (!startsInside(screen, b) && !rowStartsInside(node, parent, screen, line)) continue;
+        if (
+          !startsInside(screen, b) &&
+          !showsIn(screen, b) &&
+          !rowStartsInside(node, parent, screen, line)
+        ) {
+          continue;
+        }
         const cut = cutOf(screen, b);
         if (cut < MIN_CUT || cut <= motionOf(parent).x || movesWholeItem(parent, screen, line)) {
           continue;
