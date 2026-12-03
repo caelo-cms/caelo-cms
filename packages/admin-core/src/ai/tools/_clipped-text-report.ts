@@ -90,10 +90,20 @@ export function clippedTextReport(
   }
   for (const item of clipped) lines.push(itemLine(item, width, names));
   const errors = clipped.some((c) => c.severity === "error") || pageOverflow !== null;
-  if (lines.length === 0)
-    return `\nText fits its boxes at ${width}px (nothing clipped, no sideways scroll).`;
+  // A measurement that stopped early vouches for nothing past where it
+  // stopped: never a confirmation, and said alongside what it found
+  // (Codex on fb4403518).
+  const partial = result.measurement.truncated
+    ? `\n- measured incompletely at ${width}px: the page has more elements than the measurement reads (50,000 outside inline SVG) or cuts text in more boxes than it lists, so boxes past those were not checked; screenshot the section you changed by selector to check it`
+    : "";
+  if (lines.length === 0) {
+    return partial
+      ? `\nClipped text: not confirmed at ${width}px.${partial}`
+      : `\nText fits its boxes at ${width}px (nothing clipped, no sideways scroll).`;
+  }
   const shown = lines.slice(0, MAX_LINES);
-  const more = lines.length > MAX_LINES ? `\n- and ${lines.length - MAX_LINES} more` : "";
+  const more =
+    (lines.length > MAX_LINES ? `\n- and ${lines.length - MAX_LINES} more` : "") + partial;
   const head = errors
     ? `\nCut off at ${width}px (a Stage blocks this as layout/clipped-text or layout/page-wider-than-screen). Fix it with edit_content on the module's css: let the text wrap (white-space: normal; overflow-wrap: anywhere) or give the box room at every width, and let a fixed-height box grow (min-height); then re-screenshot that section by selector at both widths:`
     : `\nAt ${width}px:`;

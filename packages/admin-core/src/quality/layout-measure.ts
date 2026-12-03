@@ -322,6 +322,112 @@ export async function settleForLayout(options: {
   };
 }
 
+/**
+ * One step of the scroll-through, box by box (a page function: it
+ * references nothing outside its body; layout-width.ts). `first` holds the
+ * cuts the step's first measurement found (`measureClippedText`'s
+ * `accumulate` store, one per box), `second` those of its measurement a
+ * moment later, or null when no box needed one. A box's cut counts only
+ * when both saw it at the same place (within a pixel), or when it is
+ * already confirmed in `into` at that place; then it is added to `into`.
+ * An ellipsis (information) is added as it is. Each box stands on its own,
+ * so a box a script still moves never takes another box of its selector
+ * with it (Codex on fb4403518). Clears both step stores.
+ *
+ * @returns `same`: every cut of the step was confirmed (a box a script
+ *   still moves makes the width unsettled).
+ */
+export function confirmCuts(o: {
+  readonly first: string;
+  readonly second: string | null;
+  readonly into: string;
+}): { same: boolean } {
+  interface Cut {
+    px: number;
+    text: string;
+    severity: "error" | "warning" | "info";
+    overflow: string;
+  }
+  interface Store {
+    x: Map<Element, Cut>;
+    y: Map<Element, Cut>;
+    truncated: boolean;
+  }
+  const holder = window as unknown as Record<string, Store | undefined>;
+  const first = holder[o.first];
+  const second = o.second === null ? undefined : holder[o.second];
+  let into = holder[o.into];
+  if (!into) {
+    into = { x: new Map(), y: new Map(), truncated: false };
+    holder[o.into] = into;
+  }
+  const near = (a: Cut, b: Cut): boolean => a.severity === b.severity && Math.abs(a.px - b.px) <= 1;
+  const add = (store: Store, axis: "x" | "y", el: Element, cut: Cut): void => {
+    const known = store[axis].get(el);
+    if (!known) {
+      store[axis].set(el, { ...cut });
+      return;
+    }
+    known.px = Math.max(known.px, cut.px);
+    if (cut.severity === "error") known.severity = "error";
+  };
+  let same = true;
+  for (const axis of ["x", "y"] as const) {
+    for (const [el, cut] of first?.[axis] ?? []) {
+      if (cut.severity === "info") {
+        add(into, axis, el, cut);
+        continue;
+      }
+      const again = second?.[axis].get(el);
+      const confirmed = into[axis].get(el);
+      if (again && near(cut, again)) add(into, axis, el, again);
+      else if (!second && confirmed && near(cut, confirmed)) continue;
+      else same = false;
+    }
+    for (const [el, cut] of second?.[axis] ?? []) {
+      if (cut.severity !== "info" && !first?.[axis].has(el)) same = false;
+    }
+  }
+  if (first?.truncated || second?.truncated) into.truncated = true;
+  delete holder[o.first];
+  if (o.second !== null) delete holder[o.second];
+  return { same };
+}
+
+/**
+ * Whether a step's first measurement found a cut not yet confirmed at that
+ * place (a page function, layout-width.ts): only then is the step measured
+ * a second time, so a fixed bar confirmed once does not cost a pause at
+ * every step.
+ */
+export function needsSecondLook(o: { readonly first: string; readonly into: string }): boolean {
+  interface Cut {
+    px: number;
+    severity: "error" | "warning" | "info";
+  }
+  interface Store {
+    x: Map<Element, Cut>;
+    y: Map<Element, Cut>;
+  }
+  const holder = window as unknown as Record<string, Store | undefined>;
+  const first = holder[o.first];
+  const into = holder[o.into];
+  for (const axis of ["x", "y"] as const) {
+    for (const [el, cut] of first?.[axis] ?? []) {
+      if (cut.severity === "info") continue;
+      const confirmed = into?.[axis].get(el);
+      if (
+        !confirmed ||
+        confirmed.severity !== cut.severity ||
+        Math.abs(confirmed.px - cut.px) > 1
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Wait `ms` in the page (a page function: it references nothing outside its body). */
 export function pauseInPage(ms: number): Promise<boolean> {
   return new Promise((resolve) => setTimeout(() => resolve(true), ms));

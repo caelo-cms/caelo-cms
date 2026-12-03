@@ -1426,6 +1426,26 @@ ${sections}
     }
   }, 120_000);
 
+  it("confirms each box on its own: a box a script still moves never hides a steady cut of its selector (Codex on fb4403518)", async () => {
+    if (!browser) return;
+    // Two pills of one selector in one module: the first one's text is
+    // moved by a script on every frame, the second is cut by a steady 20px
+    // or so.
+    const html = page(
+      ".pill{display:block;width:200px;overflow:hidden;white-space:nowrap;margin:16px;font:16px monospace}",
+      `<div data-caelo-module-id="${CARD_MODULE_ID}"><span class="pill"><span class="moving">$ caelo branch create pricing-refresh</span></span><span class="pill">$ caelo branch create x</span></div>`,
+    ).replace(
+      "</body>",
+      "<script>var m=document.querySelector('.moving');m.style.display='inline-block';requestAnimationFrame(function f(t){m.style.marginLeft=Math.round(40*Math.sin(t/37))+'px';requestAnimationFrame(f)});</script></body>",
+    );
+    const w = await widthOf(html, PHONE);
+    const pills = w.measurement.clipped.filter((c) => c.selector === ".pill");
+    expect(pills).toHaveLength(1);
+    expect(pills[0]?.count).toBe(1);
+    expect(pills[0]?.px).toBeGreaterThan(10);
+    expect(w.settled).toBe(false);
+  }, 120_000);
+
   it("leaves a large heading pulled out by its side bearing alone, and still finds a real start-edge cut", async () => {
     if (!browser) return;
     // Optical alignment: 6px of a 72px heading's line box, no ink.

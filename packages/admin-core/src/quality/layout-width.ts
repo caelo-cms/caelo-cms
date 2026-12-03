@@ -27,10 +27,11 @@
  * the screen (`rootMargin: "0px 0px -30% 0px"`, `threshold: 0.5`, GSAP
  * `start: "top 70%"`) has run where its lines are judged.
  *
- * A step whose cuts grew (an ellipsis is information and does not count)
- * is measured once more a moment later, and a cut counts only when both
- * measurements report it (`steadyMeasurement`): what a script still moves
- * gives no finding. The steps are bounded in number, never in time, so the
+ * A step that found a cut not confirmed yet (an ellipsis is information
+ * and does not count) is measured once more a moment later, and a box's
+ * cut counts only when both measurements saw it at the same place
+ * (`confirmCuts`, box by box): what a script still moves gives no finding,
+ * and never takes another box of its selector with it. The steps are bounded in number, never in time, so the
  * result does not depend on the CPU; past the last one, the rest of the
  * page is measured in one final pass at its end, as one measurement of the
  * whole page reads it, so a long page is measured in full and a real cut
@@ -44,10 +45,12 @@
 import { clippedTextMeasurementSchema, measureClippedText } from "@caelo-cms/shared";
 import { type IsolatedWorldPage, openIsolatedWorld } from "@caelo-cms/site-importer";
 import {
+  confirmCuts,
   FONT_MS,
   LAYOUT_MAX_ITEMS,
   type LayoutWidth,
   type Measurement,
+  needsSecondLook,
   type PageLayout,
   pauseInPage,
   REMEASURE_MS,
@@ -80,9 +83,10 @@ const BAND_TOP = 0.15;
 const NO_EDGE = 1e9;
 /** Context start and close, the final pass and the two re-measurements, per width. */
 const WIDTH_OVERHEAD_MS = 15_000;
-/** Where the two measurements of the scroll-through keep their cuts. */
-const FIRST = "__caeloLayoutCutsFirst";
-const SECOND = "__caeloLayoutCutsSecond";
+/** Where a step's two measurements keep their cuts, and the confirmed ones. */
+const STEP_FIRST = "__caeloLayoutStepFirst";
+const STEP_SECOND = "__caeloLayoutStepSecond";
+const STABLE = "__caeloLayoutConfirmed";
 
 /** The longest one width takes, every wait at its ceiling (about 128 s). */
 export const LAYOUT_WIDTH_BUDGET_MS =
@@ -184,35 +188,21 @@ export async function measureLayoutWidth(
       // step, not again at every step.
       const stepFontMs = settling.fontsLoaded ? STEP_SETTLE_MS : 0;
       let settled = settling.settled;
-      // The two measurements' running totals, and the cuts the last step saw.
-      const seen: { first: Measurement | null; second: Measurement | null; before: string } = {
-        first: null,
-        second: null,
-        before: "",
-      };
-      const measure = async (
-        accumulate: string,
-        band: { top: number; bottom: number },
-      ): Promise<Measurement> => {
+      const measure = async (options: {
+        readonly accumulate: string;
+        readonly band?: { top: number; bottom: number };
+        readonly judgeText?: boolean;
+      }): Promise<Measurement> => {
         const parsed = clippedTextMeasurementSchema.safeParse(
-          await world.evaluate(measureClippedText, {
-            maxItems: LAYOUT_MAX_ITEMS,
-            band,
-            accumulate,
-          }),
+          await world.evaluate(measureClippedText, { maxItems: LAYOUT_MAX_ITEMS, ...options }),
         );
         if (!parsed.success) {
           throw new Error(`the measurement returned an invalid result: ${parsed.error.message}`);
         }
         return parsed.data;
       };
-      /** Scroll to `at`, settle, and measure the band (document px) there. */
-      const stepAt = async (
-        at: number,
-        top: number,
-        bottom: number,
-        last: boolean,
-      ): Promise<void> => {
+      /** Scroll to `at`, settle, and judge the band (document px) there, box by box. */
+      const stepAt = async (at: number, top: number, bottom: number): Promise<void> => {
         const reached = await world.evaluate(settleForLayout, {
           maxMs: STEP_SETTLE_MS,
           fontMs: stepFontMs,
@@ -224,44 +214,43 @@ export async function measureLayoutWidth(
           top: top === -NO_EDGE ? -NO_EDGE : top - reached.scrollTop,
           bottom: bottom === NO_EDGE ? NO_EDGE : bottom - reached.scrollTop,
         };
-        const first = await measure(FIRST, band);
-        seen.first = first;
-        // An ellipsis is information, not a cut: it never makes a step
-        // measure twice.
-        const now = JSON.stringify(first.clipped.filter((c) => c.severity !== "info"));
-        // Twice, a moment apart, where this step found a new cut, and at
-        // the end: what a script still moves (a requestAnimationFrame
-        // tween the settle step cannot see) differs between the two and is
-        // no finding.
-        if (now !== seen.before || last) {
+        await measure({ accumulate: STEP_FIRST, band });
+        // Twice, a moment apart, where the step found a cut not confirmed
+        // yet: what a script still moves (a requestAnimationFrame tween the
+        // settle step cannot see) differs between the two and is no
+        // finding. An ellipsis never asks for it.
+        const again = await world.evaluate(needsSecondLook, { first: STEP_FIRST, into: STABLE });
+        if (again) {
           await world.evaluate(pauseInPage, REMEASURE_MS);
-          seen.second = await measure(SECOND, band);
+          await measure({ accumulate: STEP_SECOND, band });
         }
-        seen.before = now;
+        const step = await world.evaluate(confirmCuts, {
+          first: STEP_FIRST,
+          second: again ? STEP_SECOND : null,
+          into: STABLE,
+        });
+        settled &&= step.same;
       };
-      for (let i = 0; i < steps.length; i += 1) {
-        const step = steps[i] as (typeof steps)[number];
-        await stepAt(step.at, step.top, step.bottom, !capped && i === steps.length - 1);
-      }
+      for (const step of steps) await stepAt(step.at, step.top, step.bottom);
       if (capped) {
         // Past the last step: the rest of the page in one pass at its end,
         // as one measurement of the whole page reads it, so a cut there is
         // never missed (a reveal that hides again off screen may be read
         // hidden there, which only a page this long risks).
         const lastStep = steps[steps.length - 1] as (typeof steps)[number];
-        await stepAt(settling.maxScroll, lastStep.bottom, NO_EDGE, true);
+        await stepAt(settling.maxScroll, lastStep.bottom, NO_EDGE);
       }
-      if (!seen.first || !seen.second) {
-        return { ok: false, message: "the page gave no step to measure" };
-      }
-      const stable = steadyMeasurement(seen.first, seen.second);
+      // The confirmed boxes, grouped, and the page's width, twice: a page
+      // wider than the screen counts when both see it.
+      const reported = await measure({ accumulate: STABLE, judgeText: false });
+      await world.evaluate(pauseInPage, REMEASURE_MS);
+      const stable = steadyMeasurement(
+        reported,
+        await measure({ accumulate: STABLE, judgeText: false }),
+      );
       return {
         ok: true,
-        width: {
-          width: w.width,
-          measurement: stable.measurement,
-          settled: settled && stable.same,
-        },
+        width: { width: w.width, measurement: stable.measurement, settled: settled && stable.same },
       };
     } finally {
       await world.close().catch(() => undefined);

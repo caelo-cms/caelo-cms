@@ -83,6 +83,13 @@ export interface ClippedTextOptions {
    * world, where the page's scripts cannot reach them).
    */
   readonly accumulate?: string;
+  /**
+   * False: judge no text at all, only report the cuts `accumulate` holds
+   * (grouped as any measurement groups them) and the page's width. The
+   * audit's scroll-through confirms each box's cut on its own and then
+   * reports the confirmed ones this way (quality/layout-width.ts).
+   */
+  readonly judgeText?: boolean;
 }
 
 /** The largest pixel value a measurement reports (the wire schema's bound). */
@@ -957,7 +964,7 @@ export function measureClippedText(
     record("x", f.el, cut, text, scrollingListing(from, f.el) ? "warning" : "error", s.overflowX);
   };
 
-  for (const root of roots) {
+  for (const root of options.judgeText === false ? [] : roots) {
     const walker = d.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
     const range = d.createRange();
     const parentRendered = new Map<Element, boolean>();

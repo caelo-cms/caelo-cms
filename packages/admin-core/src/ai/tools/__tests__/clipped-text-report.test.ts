@@ -153,6 +153,35 @@ describe("clippedTextReport", () => {
     );
   });
 
+  it("never confirms a measurement that stopped early, and says so beside what it found (Codex on fb4403518)", () => {
+    const empty = clippedTextReport(measured({ truncated: true }), 1280, names);
+    expect(empty).not.toContain("Text fits its boxes");
+    expect(empty).toContain("not confirmed at 1280px");
+    expect(empty).toContain("measured incompletely at 1280px");
+    const found = clippedTextReport(
+      measured({
+        truncated: true,
+        clipped: [
+          {
+            selector: ".pill",
+            moduleId: CARD,
+            component: null,
+            px: 9,
+            count: 1,
+            text: "$ caelo branch create",
+            severity: "error",
+            axis: "x",
+            overflow: "auto",
+          },
+        ],
+      }),
+      1280,
+      names,
+    );
+    expect(found).toContain("`.pill`");
+    expect(found).toContain("measured incompletely at 1280px");
+  });
+
   it("is a short confirmation when everything fits, and names a missing measurement", () => {
     expect(clippedTextReport(measured({}), 375, names)).toBe(
       "\nText fits its boxes at 375px (nothing clipped, no sideways scroll).",
