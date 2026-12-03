@@ -184,7 +184,6 @@ export default definePlugin<PluginContextTier1>({
   version: "2.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: RATINGS_TABLES,
   listSources: [RATING_SUMMARY_SOURCE],
   moduleTemplates: [PAGE_RATING],

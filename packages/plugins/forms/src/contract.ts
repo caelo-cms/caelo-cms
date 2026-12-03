@@ -97,7 +97,7 @@ export type FormFieldType =
 
 /**
  * One field of a stored definition (`schema_json.fields`), the shape the
- * host's `form-fields` check reads. `label` is the field's name: the
+ * host's check of a `fields` column reads. `label` is the field's name: the
  * visible label is a site text the module renders, and the inbox shows
  * submissions by field name.
  */

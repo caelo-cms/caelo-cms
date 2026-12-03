@@ -64,7 +64,6 @@ export default definePlugin<PluginContextTier1>({
   },
   // No visitor-facing surface: everything this plugin knows reaches a page
   // as data core serializes.
-  schema: {},
   publicOperations: [],
   // Admin-only, with a draft like every table of the plugin before #1893:
   // a chat's mapping waits on its branch; the Stage feed writes the main line.

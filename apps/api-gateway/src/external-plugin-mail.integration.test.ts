@@ -79,7 +79,6 @@ const manifest = {
   version: "1.0.0",
   tier: 2,
   manifestFormat: 2,
-  schema: {},
   tables: {
     subscribers: {
       description: "Who signed up for the letter.",

@@ -28,18 +28,16 @@ export {
 } from "./collect-ops.js";
 export {
   adminSchemaMapOf,
-  format2Tables,
   outsideReadableColumns,
   outsideSchemaMapOf,
   releaseProjectionOf,
   tableValueProblem,
-  visitorProjectionOf,
 } from "./definition.js";
 export { isTooManyTodayError, TOO_MANY_TODAY_MESSAGE, TooManyTodayError } from "./door.js";
 export { registerTableImportOps, removeImportRowsOp, TABLE_IMPORT_OPS } from "./imports.js";
 export { LEGACY_OPS, registerLegacyOps } from "./legacy.js";
 export type { StorageDeclaration, StorageProvisioning } from "./provision.js";
-export { provisionPluginStorage } from "./provision.js";
+export { dropPluginOutsideSchemas, provisionPluginStorage } from "./provision.js";
 export type { PublishedTable, PublishNowReport } from "./publish-now.js";
 export {
   drainPublishNow,

@@ -4,7 +4,7 @@ import { describe, expect, it } from "bun:test";
 import { manifestTableNames } from "./manifest-tables.js";
 
 describe("the tables a manifest provisions (activation and uninstall previews)", () => {
-  it("names format 1's schema and adminSchema", () => {
+  it("names a stored format-1 manifest's schema and adminSchema (installed before #1893)", () => {
     expect(manifestTableNames({ schema: { votes: {} }, adminSchema: { settings: {} } })).toEqual({
       admin: ["settings"],
       public: ["votes"],
@@ -14,7 +14,6 @@ describe("the tables a manifest provisions (activation and uninstall previews)",
   it("names every format-2 table in the admin, and the outside twins in public (#1893)", () => {
     expect(
       manifestTableNames({
-        schema: {},
         tables: {
           questions: { direction: { collect: { within: "1h" } } },
           subscribers: { direction: { both: { within: "1h", checks: {} } } },

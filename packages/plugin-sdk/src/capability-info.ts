@@ -19,11 +19,6 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
     label: "Site content",
     allows: "Read and change your pages, modules and other content through Caelo's own operations.",
   },
-  cms_admin_schema: {
-    label: "Private data storage",
-    allows:
-      "Keep its own tables in the authoring database. Visitors reach only the fields it declares for them.",
-  },
   ai_provider: {
     label: "AI calls",
     allows: "Call your AI provider. These calls count towards your AI spend.",

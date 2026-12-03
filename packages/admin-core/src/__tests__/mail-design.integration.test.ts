@@ -48,7 +48,7 @@ const plugin = definePlugin({
   version: "1.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
+  tables: {},
   requires: ["email"],
   requestedCapabilities: ["email"],
   capabilityConstraints: { email: { maxDailySends: 100 } },

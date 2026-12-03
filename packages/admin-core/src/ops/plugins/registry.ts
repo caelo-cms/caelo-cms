@@ -38,10 +38,10 @@ import {
   externalArtifactDigest,
   publicGrantTargets,
   releaseManifestDigest,
-  schemaFromSpec,
   validatePlugin,
 } from "@caelo-cms/plugin-sandbox";
-import type { PluginIndexes, PluginTableKinds } from "@caelo-cms/plugin-sdk";
+import { outsideTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
+import { pluginManifest } from "@caelo-cms/plugin-sdk";
 import { defineOperation } from "@caelo-cms/query-api";
 import { err, installNamesFromEnv, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -665,26 +665,25 @@ export const preparePluginActivationOp = defineOperation({
         provisionedByLoader: true,
       });
     }
-    const manifest = r.manifest_json as {
-      schema?: Record<string, Record<string, string>>;
-      indexes?: PluginIndexes;
-      tableKinds?: PluginTableKinds;
-    };
-    if (!manifest?.schema || typeof manifest.schema !== "object") {
+    // Epic #1893 — the outside twins of the plugin's tables in the live
+    // public database; the loader provisions the rest (admin twins, the
+    // staging twins) when the caller loads the plugin.
+    const manifest = pluginManifest.safeParse(r.manifest_json);
+    if (!manifest.success) {
       return err({
         kind: "HandlerError",
         operation: "plugins.prepare_activation",
-        message: "manifest missing `schema` — add it to the manifest",
+        message: `the stored manifest is not one this release runs (${manifest.error.issues
+          .map((i) => i.message)
+          .join("; ")}) — submit a rebuilt version of the plugin (submit_plugin)`,
       });
     }
     let emitted: EmittedSchema;
     try {
-      emitted = schemaFromSpec({
+      emitted = outsideTablesFromSpec({
         pluginId: r.id,
         slug: input.slug,
-        schema: manifest.schema,
-        indexes: manifest.indexes?.schema,
-        tableKinds: manifest.tableKinds,
+        tables: manifest.data.tables,
         // #1689 — the install's own live roles: the caller provisions this
         // DDL through the same process's adapter, which reads the same map.
         target: publicGrantTargets(installNamesFromEnv().roles).live,

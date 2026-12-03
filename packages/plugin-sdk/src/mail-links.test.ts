@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { z } from "zod";
-import { manifestFromDefinition, pluginManifest } from "./index.js";
+import { manifestFromDefinition, type PluginTables, pluginManifest } from "./index.js";
 import {
   MAIL_RECIPIENT_RE,
   MAIL_TOKEN_RE,
@@ -20,8 +20,17 @@ const base = {
   slug: "mailer",
   version: "1.0.0",
   tier: 1 as const,
-  schema: { subs: { id: "uuid", unsub_at: "timestamp_nullable" } },
-  tableKinds: { subs: "visitor-state" as const },
+  manifestFormat: 2 as const,
+  tables: {
+    subs: {
+      description: "Who receives the plugin's mails.",
+      columns: { email: "email", unsub_at: "timestamp_nullable" },
+      direction: { both: { within: "1h", checks: { unsub_at: "row" } } },
+      visitors: { insert: ["email"], update: ["unsub_at"] },
+      retention: { live: "forever" },
+      dailyCap: 100,
+    },
+  } satisfies PluginTables,
   operations: { other: async () => ({}) },
 };
 
@@ -30,6 +39,7 @@ const confirmOp = {
   name: "confirm",
   kind: "write" as const,
   input: z.object({ token: z.string().min(16).max(128) }).strict(),
+  reads: ["subs"],
   writes: ["subs"],
   run: {
     action: "block" as const,
@@ -41,17 +51,14 @@ const confirmOp = {
 describe("mailTemplates is gone (#1896)", () => {
   it("is refused in any manifest, naming the next step", () => {
     const manifest = manifestFromDefinition({ ...base, operations: {} });
-    for (const format of [{}, { manifestFormat: 2 as const, schema: {} }]) {
-      const r = pluginManifest.safeParse({
-        ...manifest,
-        ...format,
-        mailTemplates: { note: { subject: "S", body: ["B"] } },
-      });
-      expect(r.success).toBe(false);
-      const messages = r.error?.issues.map((i) => i.message).join(" ") ?? "";
-      expect(messages).toContain("mailTemplates was removed (#1896)");
-      expect(messages).toContain("declare each mail in `mails`");
-    }
+    const r = pluginManifest.safeParse({
+      ...manifest,
+      mailTemplates: { note: { subject: "S", body: ["B"] } },
+    });
+    expect(r.success).toBe(false);
+    const messages = r.error?.issues.map((i) => i.message).join(" ") ?? "";
+    expect(messages).toContain("mailTemplates was removed (#1896)");
+    expect(messages).toContain("declare each mail in `mails`");
   });
 });
 

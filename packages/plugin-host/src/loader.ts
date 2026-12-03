@@ -98,17 +98,24 @@ import {
 } from "./runtime-health.js";
 import { runSandbox } from "./sandbox-runtime.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
-import { format2Tables } from "./tables/definition.js";
 import { provisionPluginStorage } from "./tables/provision.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
 import { declaredUrlContributions } from "./url-tables.js";
 
-/** The tables of an approved release's manifest (see the update check in activation). */
-const previousTables = z.object({
-  schema: pluginManifest.shape.schema,
-  adminSchema: pluginManifest.shape.adminSchema,
-});
+/**
+ * The tables of an approved release's manifest (see the update check in
+ * activation): each table's columns, read loosely, because an older
+ * manifest may carry fields this release refuses. A manifest of format 1
+ * has none; the legacy step moves its data (tables/legacy.ts).
+ */
+const previousTables = z
+  .object({
+    tables: z
+      .record(z.string(), z.object({ columns: z.record(z.string(), z.unknown()) }).loose())
+      .optional(),
+  })
+  .loose();
 
 export interface BootstrapOpts {
   readonly infra: PluginHostInfra;
@@ -608,15 +615,13 @@ async function loadTier2Row(
   // Both the registry and in-chat activation paths use this idempotent
   // provisioning, in both public databases (#1329).
   // #1645 — a declared configuration adds the host's config tables; epic
-  // #1893 — a format-2 plugin's `tables` (tables/provision.ts).
+  // #1893 — the plugin's `tables` (tables/provision.ts).
   const emitted = await inPhase("provision", async () => {
     const provisioned = await provisionPluginStorage(opts.infra, {
       pluginId: row.id,
       slug: row.slug,
       declaration: definition,
-      publicAlways: true,
     });
-    if (!provisioned.live) throw new Error("provisionPluginStorage: no public DDL was emitted");
     return provisioned.live;
   });
   const actorId = await opts.infra.adapter.withAdminTransaction(
@@ -902,12 +907,13 @@ export async function activateApprovedExternalPlugin(
     // refusing it here would make the plugin impossible to update.
     const previous = previousTables.parse(artifact.previousManifest);
     // Do not silently change existing column types or remove author data on an update.
-    for (const key of ["schema", "adminSchema"] as const) {
-      for (const [table, columns] of Object.entries(previous[key] ?? {})) {
-        for (const [column, type] of Object.entries(columns)) {
-          if (manifest[key]?.[table]?.[column] !== type)
-            throw new Error(`Incompatible schema update: ${key}.${table}.${column}`);
-        }
+    for (const [table, decl] of Object.entries(previous.tables ?? {})) {
+      for (const [column, spec] of Object.entries(decl.columns)) {
+        const next = manifest.tables[table]?.columns[column];
+        if (JSON.stringify(next) !== JSON.stringify(spec))
+          throw new Error(
+            `Incompatible tables update: tables.${table}.columns.${column} changed or was removed — keep it as declared, or add a new column beside it`,
+          );
       }
     }
     for (const tool of manifest.tools ?? []) {
@@ -938,7 +944,8 @@ export async function activateApprovedExternalPlugin(
           slug: manifest.slug,
           version: manifest.version,
           tier: 2,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           operations: {},
         },
       },
@@ -966,7 +973,6 @@ export async function activateApprovedExternalPlugin(
       pluginId: artifact.pluginId,
       slug: manifest.slug,
       declaration: manifest,
-      publicAlways: true,
     });
     const finalized = await execute(
       opts.infra.registry,
@@ -1235,7 +1241,7 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
     // #1332 — the same gate for the whole manifest: a release that changes
-    // what the plugin declares (its visitor operations, table kinds, tools)
+    // what the plugin declares (its visitor operations, tables, tools)
     // is a new artifact and waits for the Owner (CLAUDE.md §2).
     if (approvedDigest !== manifestDigest) {
       console.warn(
@@ -1259,19 +1265,19 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
   // plugin is loaded (registerPluginSurfaces).
   assertUrlSlotsClaimable(def);
 
-  // #387 — provision the plugin's declared cms_public schema at load.
-  // Before this, only the sandboxed activation path ran `schemaFromSpec`,
-  // so release-signed plugins booted `active` with `ctx.query` pointing
-  // at tables that did not exist ("relation does not exist" on first
-  // use, i.e. a fresh-install break). The emitted DDL is fully
-  // IF-NOT-EXISTS guarded, so re-provisioning on every boot is an
-  // idempotent no-op for an already-provisioned schema. #1329: in both
+  // #387 — provision the plugin's declared tables at load, for every
+  // plugin: provisioning only on the sandboxed activation path once let
+  // release-signed plugins boot `active` against tables that did not exist
+  // ("relation does not exist" on first use, i.e. a fresh-install break).
+  // The emitted DDL is fully IF-NOT-EXISTS guarded, so re-provisioning on
+  // every boot is an idempotent no-op for an already-provisioned schema.
+  // #1329: in both
   // public databases — the first boot after the upgrade that brings the
   // staging database backfills every active plugin's tables there.
   // #389 — and the plugin's OWN cms_admin schema. The emitted DDL adds the
   // columns a version bump declares and drops the ones it no longer
   // declares (#1146, pre-1.0; audited), host caelo_ columns untouched.
-  // Epic #1893 — a format-2 plugin's `tables` (tables/provision.ts).
+  // Epic #1893 — the plugin's `tables` (tables/provision.ts).
   await timedStep("provision", () =>
     inPhase("provision", () =>
       provisionPluginStorage(opts.infra, { pluginId, slug: def.slug, declaration: def }),
@@ -1484,17 +1490,6 @@ function preflightRegistration(
       throw new Error(
         `plugin "${def.slug}" subscribes to the draft feed without the cms_admin read grant — registration refused`,
       );
-  }
-  // Epic #1893 — a format-2 plugin's own `tables` are its base: rendering
-  // its own rows needs no grant (as makePluginContext hands it adminQuery).
-  if (
-    def.renderOwnRows !== undefined &&
-    format2Tables(def) === null &&
-    !grantedCaps.has("cms_admin_schema")
-  ) {
-    throw new Error(
-      `plugin "${def.slug}" declares renderOwnRows without the cms_admin_schema capability — registration refused`,
-    );
   }
   // #1654 — a visitor conversation spends the Owner's visitor-AI budget.
   if ((def.aiChatOperations?.length ?? 0) > 0 && !grantedCaps.has("visitor_ai")) {

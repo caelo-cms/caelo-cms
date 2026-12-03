@@ -206,12 +206,7 @@ describe("the manifest", () => {
   it("is manifest format 2 with no format-1 field left (epic #1893)", () => {
     const m = pluginManifest.parse(manifestFromDefinition(plugin as never));
     expect(m.manifestFormat).toBe(2);
-    expect(m.schema).toEqual({});
-    for (const field of ["adminSchema", "tableKinds", "visitorProjection", "indexes"])
-      expect((m as Record<string, unknown>)[field]).toBeUndefined();
-    expect(m.requestedCapabilities).not.toContain("cms_admin_schema");
     expect(m.requestedCapabilities).toContain("list_sources");
-    for (const w of m.workers ?? []) expect(w).not.toHaveProperty("publicDatabases");
     // The format-1 names, so an install's rows move with the legacy step.
     expect(Object.keys(m.tables ?? {}).sort()).toEqual([
       "index_report",

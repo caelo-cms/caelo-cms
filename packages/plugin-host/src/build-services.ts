@@ -232,19 +232,32 @@ function localServices(base: RenderScope): BuildPluginServices {
 export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_RENDER);
 
 /**
- * #1843 — the plugin host of this process for ONE build: every render
- * point then carries `passId` as `invocation.buildPassId`, so a plugin
- * reads what does not depend on the page batch once per build and shares
- * what several points need of the same pages. Without it each point of
- * each batch asked alone. The admin answers a generator subprocess with
- * these (generator-subprocess.ts), by the run's id.
+ * The render scope of one build's plugin calls: main, the run's id as the
+ * pass id (`invocation.buildPassId`), and the imported rows that run
+ * carries (`invocation.importView`, docs/data-imports.md), so a plugin's
+ * code reading its own tables in a build shows what the declared sources'
+ * reader shows: never an import a later Stage stamped, never one only the
+ * editors' draft holds.
+ */
+export function buildRenderScope(runId: string): RenderScope {
+  return { ...MAIN_RENDER, buildPassId: runId, importView: { kind: "build", runId } };
+}
+
+/**
+ * #1843 — the plugin host of this process for ONE build, the run `runId`:
+ * every render point then carries the run's id as `invocation.buildPassId`,
+ * so a plugin reads what does not depend on the page batch once per build
+ * and shares what several points need of the same pages ({@link
+ * buildRenderScope}). Without it each point of each batch asked alone.
+ * The admin answers a generator subprocess with these
+ * (generator-subprocess.ts).
  *
  * A function beside the services, not a method on them: services are
  * passed around as copies with single methods replaced (tests, wrappers),
  * and a method that returned fresh services would drop the replacements.
  */
-export function localBuildPluginServicesFor(passId: string): BuildPluginServices {
-  return localServices({ ...MAIN_RENDER, buildPassId: passId });
+export function localBuildPluginServicesFor(runId: string): BuildPluginServices {
+  return localServices(buildRenderScope(runId));
 }
 
 /** The method names a build may call — the RPC's whole surface. */

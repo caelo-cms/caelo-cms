@@ -2,14 +2,13 @@
 
 /**
  * Epic #1893 — the `tables` declaration: its schema, its helpers and every
- * lint rule of `checkTables` and `checkManifestFormat`.
+ * lint rule of `checkTables`.
  */
 
 import { describe, expect, it } from "bun:test";
 import {
   approvedWriteTables,
   checkColumns,
-  checkManifestFormat,
   checkTables,
   durationMinutes,
   normalizeTableIndexes,
@@ -494,43 +493,5 @@ describe("checkTables", () => {
     );
     expect(out.length).toBe(1);
     expect(out[0]).toStartWith("urlTables.values.table:");
-  });
-});
-
-describe("checkManifestFormat", () => {
-  const run = (m: Parameters<typeof checkManifestFormat>[0]) => {
-    const out: string[] = [];
-    checkManifestFormat(m, (path, message) => out.push(`${path.join(".")}: ${message}`));
-    return out;
-  };
-
-  it("asks for manifestFormat: 2 when a format-2 field is used", () => {
-    expect(run({ tables: {} })[0]).toContain("set manifestFormat: 2");
-    expect(run({ listSources: [{ name: "x", from: {} }] })[0]).toContain("set manifestFormat: 2");
-    expect(run({ schema: { a: {} } })).toEqual([]);
-  });
-
-  it("refuses format-1 fields in a format-2 manifest, naming the replacement", () => {
-    const out = run({
-      manifestFormat: 2,
-      schema: { a: {} },
-      adminSchema: {},
-      tableKinds: {},
-      visitorProjection: {},
-      indexes: {},
-      workers: [{ publicDatabases: "each" }],
-      requestedCapabilities: ["cms_admin_schema"],
-    });
-    for (const field of [
-      "schema",
-      "adminSchema",
-      "tableKinds",
-      "visitorProjection",
-      "indexes",
-      "workers.0.publicDatabases",
-      "requestedCapabilities",
-    ])
-      expect(out.some((p) => p.startsWith(`${field}:`))).toBe(true);
-    expect(run({ manifestFormat: 2, schema: {} })).toEqual([]);
   });
 });

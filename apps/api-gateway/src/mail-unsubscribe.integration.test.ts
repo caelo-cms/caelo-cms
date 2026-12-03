@@ -66,7 +66,6 @@ const fixture = definePlugin<PluginContextTier1>({
   version: "1.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: {
     recipients: {
       description: "Who gets the letter.",

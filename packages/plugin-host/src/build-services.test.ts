@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 import {
   BUILD_PLUGIN_METHODS,
   type BuildPluginServices,
+  buildRenderScope,
   decodeBuildPayload,
   encodeBuildPayload,
   remoteBuildPluginServices,
@@ -77,5 +78,16 @@ describe("remote ↔ served build plugin calls", () => {
     await expect(serveBuildPluginCall("resolveListSources", "not-an-array", echo)).rejects.toThrow(
       "must be an array",
     );
+  });
+});
+
+describe("a build's render scope (docs/data-imports.md)", () => {
+  it("carries the run as the pass id and shows the imported rows that run carries", () => {
+    const runId = "11111111-1111-4111-8111-111111111111";
+    expect(buildRenderScope(runId)).toEqual({
+      chatBranchId: null,
+      buildPassId: runId,
+      importView: { kind: "build", runId },
+    });
   });
 });

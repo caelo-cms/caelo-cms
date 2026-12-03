@@ -37,8 +37,12 @@ import {
   assertRoleIsolation,
 } from "@caelo-cms/migrations/role-audit";
 import { INSTALL_SECRETS, installFromTemplate } from "@caelo-cms/migrations/template-install";
-import { provisionPluginPublicSchemas } from "@caelo-cms/plugin-host";
-import { adminGrantTarget, adminSchemaFromSpec } from "@caelo-cms/plugin-sandbox";
+import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
+import {
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
+import type { PluginTables } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import {
   DEFAULT_INSTALL_NAMES,
@@ -605,24 +609,45 @@ describe("two installs on one server (#1689)", () => {
       names: B,
       expectedRoles: { admin: null, public: [B.roles.admin] },
     });
+    // A table visitors read, one they write and one only the admin has.
+    const tables: PluginTables = {
+      notes: {
+        description: "Notes visitors read.",
+        columns: { body: "text" },
+        direction: { publish: { when: "now", columns: ["body"] } },
+      },
+      inbox: {
+        description: "What visitors send.",
+        columns: { body: "text" },
+        direction: { collect: { within: "1h" } },
+        visitors: { insert: ["body"] },
+        retention: { live: "30d" },
+        dailyCap: 100,
+      },
+      settings: {
+        description: "The plugin's settings.",
+        columns: { label: "string" },
+        direction: { adminOnly: { draft: false } },
+      },
+    };
+    const slug = "ci1689-probe";
+    const targets = publicGrantTargets(adapter.installNames.roles);
     try {
-      await provisionPluginPublicSchemas(
-        { adapter, stagingAdapter },
-        {
-          pluginId,
-          slug: "ci1689-probe",
-          schema: { notes: { body: "text" }, inbox: { body: "text" } },
-          indexes: undefined,
-          tableKinds: { notes: "published", inbox: "inbox" },
-        },
-      );
+      await adapter.provisionPluginPublicSchema({
+        pluginId,
+        sql: outsideTablesFromSpec({ pluginId, slug, tables, target: targets.live }).sql,
+      });
+      await stagingAdapter.provisionPluginPublicSchema({
+        pluginId,
+        sql: outsideTablesFromSpec({ pluginId, slug, tables, target: targets.staging }).sql,
+      });
       await adapter.provisionPluginAdminSchema({
         pluginId,
-        sql: adminSchemaFromSpec({
+        sql: adminTablesFromSpec({
           pluginId,
-          slug: "ci1689-probe",
-          adminSchema: { settings: { label: "string" } },
-          indexes: undefined,
+          slug,
+          tables,
+          sources: [],
           target: adminGrantTarget(adapter.installNames.roles),
         }).sql,
       });

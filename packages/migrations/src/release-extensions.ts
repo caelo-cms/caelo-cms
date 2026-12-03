@@ -21,7 +21,7 @@
  *     staging database only). The staging gateway mails no one else.
  *
  * Identifiers from a manifest are checked before they reach SQL, as the
- * publisher checks a `visitorProjection` (public-projection.ts): the
+ * publisher checks a release projection (public-projection.ts): the
  * migration job reads declarations straight from the database.
  *
  * Every read is a main-line read of the plugin's own schema under its id

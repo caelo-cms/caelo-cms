@@ -141,7 +141,7 @@ import {
   withBuiltLinks,
 } from "../links/link-notice.js";
 import { enqueueStageBatches } from "../plugin-batches/triggers.js";
-import { loadedVisitorProjections } from "../public-projection.js";
+import { loadedReleaseProjections } from "../public-projection.js";
 import { startQualityAuditJob } from "../quality/start-audit-job.js";
 import { loadStagedChanges } from "../redirects/model.js";
 import {
@@ -554,7 +554,7 @@ export const startTriggerOp = defineOperation({
         await freezeRelease(tx, {
           runId: input.runId,
           reason: target.env === "staging" ? "stage" : "production-build",
-          declarations: loadedVisitorProjections(),
+          declarations: loadedReleaseProjections(),
           // A plugin not running here is recorded with the run (#1008) and
           // Publish live refuses the Stage; staging shows it unpublished.
           completeness: "as-loaded",

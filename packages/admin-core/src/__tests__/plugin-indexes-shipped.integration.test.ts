@@ -423,7 +423,7 @@ async function plan(
     const refusal = listIndexRefusal({
       label: "probe.list",
       // The host names an admin twin's read like a private one.
-      zone: "adminSchema",
+      zone: "tables",
       table,
       leads: await indexLeadColumns(tx, t.schema, table),
       access: listAccessOf(parsed),

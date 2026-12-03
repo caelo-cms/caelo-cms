@@ -17,14 +17,9 @@ import {
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { sql } from "drizzle-orm";
 import { registerAdminOps } from "../register.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -96,25 +91,6 @@ beforeAll(async () => {
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: authPlugin }],
   });
-  // Provision schemas after rows exist.
-  for (const p of [authPlugin]) {
-    const id = await adapter.withAdminTransaction(SYSTEM_CTX, async (tx) => {
-      const rows = (await tx.execute(
-        sql`SELECT id::text AS id FROM plugins WHERE slug = ${p.slug}`,
-      )) as unknown as { id: string }[];
-      return rows[0]?.id;
-    });
-    if (!id) throw new Error(`no plugin row for ${p.slug}`);
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: p.tableKinds,
-      pluginId: id,
-      slug: p.slug,
-      schema: p.schema,
-      indexes: p.indexes?.schema,
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: id, sql: emitted.sql });
-  }
 });
 
 afterAll(async () => {

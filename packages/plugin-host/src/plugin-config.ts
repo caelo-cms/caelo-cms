@@ -35,6 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
+import type { HostTableIndexes, HostTables } from "@caelo-cms/plugin-sandbox/schema";
 import {
   applyConfigPatch,
   type ConfigEntityKind,
@@ -48,8 +49,6 @@ import {
   MAX_EMAILS_LEAF_ADDRESSES,
   type PluginConfigSchema,
   type PluginEntityConfigSchema,
-  type PluginIndexMap,
-  type PluginSchemaMap,
   patchedLeaves,
   pluginConfigSchema,
   pluginEntityConfigSchema,
@@ -146,8 +145,8 @@ export function parsedConfigOf(def: ConfigDeclaration): ParsedConfig {
 
 /** The host tables a plugin's admin schema gains for its configuration and its mails. */
 export function hostConfigTables(def: ConfigDeclaration): {
-  tables: PluginSchemaMap;
-  indexes: PluginIndexMap;
+  tables: HostTables;
+  indexes: HostTableIndexes;
 } {
   const tables: Record<string, Record<string, string>> = {};
   const indexes: Record<string, { columns: string[] }[]> = {};
@@ -159,20 +158,6 @@ export function hostConfigTables(def: ConfigDeclaration): {
   if (def.mails && typeof def.mails === "object" && Object.keys(def.mails).length > 0)
     tables[MAIL_TEMPLATES_TABLE] = { ...MAIL_TEMPLATE_COLUMNS };
   return { tables, indexes };
-}
-
-/** The plugin's admin schema with the host tables added, for provisioning. */
-export function withHostConfigTables(
-  def: ConfigDeclaration,
-  adminSchema: PluginSchemaMap | undefined,
-  indexes: PluginIndexMap | undefined,
-): { adminSchema: PluginSchemaMap; indexes: PluginIndexMap | undefined } {
-  const host = hostConfigTables(def);
-  if (Object.keys(host.tables).length === 0) return { adminSchema: adminSchema ?? {}, indexes };
-  return {
-    adminSchema: { ...(adminSchema ?? {}), ...host.tables },
-    indexes: { ...(indexes ?? {}), ...host.indexes },
-  };
 }
 
 function schemaName(slug: string): string {

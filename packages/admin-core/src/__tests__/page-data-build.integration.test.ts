@@ -98,7 +98,6 @@ const comments = definePlugin({
   tier: 1,
   manifestFormat: 2,
   requestedCapabilities: ["list_sources"],
-  schema: {},
   operations: {},
   tables: TABLES,
   listSources: [source(10)],

@@ -967,7 +967,6 @@ export default definePlugin<PluginContextTier1>({
   // `tables`; no cms_public tables — the language switcher is a declared
   // list source over `page_variants`, built into each page.
   manifestFormat: 2,
-  schema: {},
   /** #1387 — translation settings and copy; no column here is personal or secret. */
   aiReadableTables: [
     "locales",

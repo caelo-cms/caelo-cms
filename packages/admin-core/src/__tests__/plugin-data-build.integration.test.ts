@@ -148,7 +148,6 @@ const guestbook = definePlugin({
   tier: 1,
   manifestFormat: 2,
   requestedCapabilities: ["list_sources"],
-  schema: {},
   tables: TABLES,
   listSources: [entriesSource, linksSource(10)],
   operations: {

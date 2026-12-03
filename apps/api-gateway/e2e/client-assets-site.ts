@@ -63,7 +63,8 @@ const probeOpen = definePlugin({
   slug: "probe-open",
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["client_assets"],
   capabilityConstraints: {
     client_assets: { origins: { connect: ["https://approved.example"] } },
@@ -77,7 +78,8 @@ const probeGated = definePlugin({
   slug: "probe-gated",
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["client_assets"],
   requiresPlugins: ["consent-manager"],
   consentPurposes: [

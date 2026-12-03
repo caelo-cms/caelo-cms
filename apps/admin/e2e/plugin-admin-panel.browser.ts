@@ -35,8 +35,14 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: { items: { id: "uuid", title: "string", status: "enum:new,archived" } },
-  tableKinds: { items: "visitor-state" },
+  manifestFormat: 2,
+  tables: {
+    items: {
+      description: "Items the Owner keeps.",
+      columns: { title: "string", status: "enum:new,archived" },
+      direction: { adminOnly: { draft: false } },
+    },
+  },
   operations: ["list", "add", "archive"],
   adminPanels: [
     {
@@ -88,16 +94,16 @@ const source = `export default {
   slug: ${JSON.stringify(SLUG)},
   version: "1.0.0",
   tier: 2,
-  schema: { items: { id: "uuid", title: "string", status: "enum:new,archived" } },
-  tableKinds: { items: "visitor-state" },
+  manifestFormat: 2,
+  tables: {},
   operations: {
-    list: async (ctx) => ({ items: await ctx.query.list("items", { limit: 100 }) }),
+    list: async (ctx) => ({ items: await ctx.adminQuery.list("items", { limit: 100 }) }),
     add: async (ctx, args) => {
-      await ctx.query.insert("items", { title: args.title, status: "new" });
+      await ctx.adminQuery.insert("items", { title: args.title, status: "new" });
       return { title: args.title };
     },
     archive: async (ctx, args) => {
-      await ctx.query.update("items", args.id, { status: "archived" });
+      await ctx.adminQuery.update("items", args.id, { status: "archived" });
       return { id: args.id };
     },
   },

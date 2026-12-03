@@ -96,7 +96,6 @@ const PLUGIN = definePlugin<PluginContextTier1>({
   tier: 1,
   version: "1.0.0",
   manifestFormat: 2,
-  schema: {},
   tables: {
     teams: {
       description: "Who hears about each form.",

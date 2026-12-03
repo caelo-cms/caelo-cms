@@ -30,7 +30,6 @@ import {
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
 import {
   definePlugin,
   manifestFromDefinition,
@@ -39,10 +38,10 @@ import {
   type PluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
+import { rewindAdminTableToFormatOne, rewindToFormatOne } from "./fixtures/format-one-table.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -148,78 +147,56 @@ async function registerForm(html = FORM_HTML): Promise<string> {
 }
 
 /**
- * The forms plugin as format 1 declared its storage (2.1.0): the
- * registered forms in private storage, the inbox a public table the
- * gateway inserted into. Only what the legacy step reads is declared.
+ * What a format-1 install of forms 2.1.0 held, built by SQL (format-1
+ * plugins no longer load): one registered form in its private storage,
+ * without `mail_answers`, and one message in the old public inbox of the
+ * live site, which the team had marked read. 2.1.0 asked for no
+ * capability the update keeps, and the Owner had approved its manifest.
  */
-const FORMAT_ONE = definePlugin<PluginContextTier1>({
-  slug: SLUG,
-  version: "2.1.0",
-  tier: 1,
-  requestedCapabilities: ["cms_admin_schema"],
-  capabilityReasons: { cms_admin_schema: "Keeps each form's fields as draft data." },
-  schema: {
-    form_submissions: {
-      id: "uuid",
-      form_slug: "string",
-      page_id: "string",
-      data: "jsonb",
-      status: "enum:new,read,archived,spam",
-      submitted_at: "timestamp",
-    },
-  },
-  adminSchema: {
-    forms: {
-      slug: "string",
-      schema_json: "jsonb",
-      module_id: "string",
-      updated_at: "timestamp",
-      created_at: "timestamp",
-    },
-  },
-  indexes: {
-    schema: { form_submissions: [["submitted_at"]] },
-    adminSchema: { forms: [["slug"]] },
-  },
-  tableKinds: { form_submissions: "inbox" },
-  visitorProjection: { forms: ["slug", "schema_json"] },
-  operations: {},
-});
-
-/** What a format-1 install held: one registered form, one message in the live inbox. */
 async function seedFormatOne(): Promise<void> {
-  await boot(FORMAT_ONE);
+  await boot(formsPlugin);
   const pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
-  const emitted = schemaFromSpec({
-    target: publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live,
-    tableKinds: { form_submissions: "inbox" },
-    pluginId,
-    slug: SLUG,
-    schema: FORMAT_ONE.schema,
-    indexes: FORMAT_ONE.indexes?.schema,
-  });
-  await adapter.provisionPluginPublicSchema({ pluginId, sql: emitted.sql });
-  const fields = [{ name: "message", label: "message", type: "textarea", required: true }];
-  await as(
-    ADMIN_URL as string,
-    (tx) =>
-      tx.unsafe(
-        `INSERT INTO "${SCHEMA}".forms (slug, schema_json, module_id, updated_at, created_at)
-         VALUES ('${FORM_SLUG}', '${JSON.stringify({ fields })}'::jsonb, '5d1f0c3a-8b2e-4c7d-9a61-182900000002', now(), now())`,
-      ),
-    pluginId,
-  );
-  await as(
-    PUBLIC_URL as string,
-    (tx) =>
-      tx.unsafe(
-        `INSERT INTO "${SCHEMA}".form_submissions (id, form_slug, page_id, data, status, submitted_at)
-         VALUES ('${OLD_ID}', '${FORM_SLUG}', '${PAGE_ID}', '{"message":"From the old inbox."}'::jsonb,
-                 'read', '2026-10-01T12:00:00Z')`,
-      ),
-    pluginId,
-  );
   resetPluginHost();
+  await rewindToFormatOne({
+    slug: SLUG,
+    pluginId,
+    table: "form_submissions",
+    columns: `form_slug text, page_id text, data jsonb,
+      status text CHECK (status IN ('new', 'read', 'archived', 'spam')),
+      submitted_at timestamptz NOT NULL DEFAULT now()`,
+    rows: {
+      live: [
+        {
+          id: OLD_ID,
+          form_slug: FORM_SLUG,
+          page_id: PAGE_ID,
+          data: { message: "From the old inbox." },
+          status: "read",
+          submitted_at: "2026-10-01T12:00:00Z",
+        },
+      ],
+      staging: [],
+    },
+  });
+  const fields = [{ name: "message", label: "message", type: "textarea", required: true }];
+  await rewindAdminTableToFormatOne({
+    slug: SLUG,
+    pluginId,
+    table: "forms",
+    drop: ["mail_answers", "caelo_import_id"],
+    rows: [
+      {
+        id: crypto.randomUUID(),
+        slug: FORM_SLUG,
+        schema_json: { fields },
+        module_id: "5d1f0c3a-8b2e-4c7d-9a61-182900000002",
+      },
+    ],
+  });
+  await as(ADMIN_URL as string, async (tx) => {
+    await tx`UPDATE plugins SET version = '2.1.0', approved_capabilities = '{}',
+      approved_manifest_digest = ${"0".repeat(64)} WHERE slug = ${SLUG}`;
+  });
 }
 
 /**
@@ -366,7 +343,6 @@ describe("forms on the admin (#1829, epic #1893)", () => {
       version: "1.0.0",
       tier: 1,
       manifestFormat: 2,
-      schema: {},
       tables,
       operations: {
         peek: async (ctx) =>

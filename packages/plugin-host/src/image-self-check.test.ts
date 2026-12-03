@@ -45,7 +45,8 @@ describe("checkPluginRuntime", () => {
       slug: "forms",
       version: "1.0.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: [],
     });
     const report = await checkPluginRuntime({

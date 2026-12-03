@@ -8,6 +8,7 @@ import {
   inactiveRequiredPlugins,
   measureSubmittedFeedCost,
   requirementsMessage,
+  storedManifestOf,
 } from "@caelo-cms/plugin-host";
 import {
   externalArtifactDigest,
@@ -489,7 +490,16 @@ export function approvePluginInstallationOp(registry: OperationRegistry) {
           operation: "plugins.approve_installation",
           message: "This artifact is already active",
         });
-      const manifest = pluginManifest.parse(version.manifest_json);
+      // Epic #1893 — an artifact staged before this release may be of
+      // manifest format 1: refused with the rebuild, never a failure.
+      const stored = storedManifestOf(version.manifest_json);
+      if (!stored.ok)
+        return err({
+          kind: "HandlerError",
+          operation: "plugins.approve_installation",
+          message: stored.refusal,
+        });
+      const manifest = stored.manifest;
       try {
         validateSelectedGrants(manifest, input.capabilities);
         assertCallableAllowlist(registry, manifest);
@@ -593,8 +603,15 @@ export const getApprovedPluginInstallationOp = defineOperation({
     const grants = (await tx.execute(
       sql`SELECT id::text AS id, capability FROM plugin_capability_grants WHERE plugin_id=${row.plugin_id}::uuid AND artifact_digest=${row.artifact_digest} AND revoked_at IS NULL ORDER BY id`,
     )) as unknown as { id: string; capability: z.infer<typeof pluginCapability> }[];
+    const stored = storedManifestOf(row.manifest_json);
+    if (!stored.ok)
+      return err({
+        kind: "HandlerError",
+        operation: "plugins.get_approved_installation",
+        message: stored.refusal,
+      });
     validateSelectedGrants(
-      pluginManifest.parse(row.manifest_json),
+      stored.manifest,
       grants.map((g) => g.capability),
     );
     return ok({
@@ -672,7 +689,14 @@ export function finalizePluginInstallationOp(registry: OperationRegistry) {
           operation: "plugins.finalize_installation",
           message: "Grant receipts changed during preparation",
         });
-      const manifest = pluginManifest.parse(row.manifest_json);
+      const stored = storedManifestOf(row.manifest_json);
+      if (!stored.ok)
+        return err({
+          kind: "HandlerError",
+          operation: "plugins.finalize_installation",
+          message: stored.refusal,
+        });
+      const manifest = stored.manifest;
       const missing = await inactiveRequiredPlugins(tx, manifest.requiresPlugins ?? []);
       if (missing.length > 0)
         return err({

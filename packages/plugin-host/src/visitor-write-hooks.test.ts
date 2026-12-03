@@ -8,8 +8,9 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { type PluginContextTier1, type PublicOperationDef, z } from "@caelo-cms/plugin-sdk";
-import { runDeclaredPublicOperation } from "./public-run-host.js";
+import { type PluginTables, type PublicOperationDef, z } from "@caelo-cms/plugin-sdk";
+import type { PublicRunContext } from "./public-run-context.js";
+import { runDeclaredPublicOperation as runOn } from "./public-run-host.js";
 import {
   registerVisitorWriteHook,
   runVisitorWriteHooks,
@@ -20,7 +21,33 @@ import {
 
 type Row = Record<string, unknown>;
 
-function fakeCtx(tables: Record<string, Row[]> = {}): PluginContextTier1 {
+/** A collect table visitors write and a published one they list. */
+const TABLES = {
+  notes: {
+    description: "What visitors sent.",
+    columns: { text: "text", spam: "bool" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["text", "spam"] },
+    retention: { live: "30d" },
+    dailyCap: 1000,
+  },
+  recent_notes: {
+    description: "Notes visitors may read.",
+    columns: { text: "text" },
+    direction: { publish: { when: "now", columns: ["text"] } },
+  },
+} satisfies PluginTables;
+
+/** A declared run on {@link TABLES}. */
+const runDeclaredPublicOperation = (
+  op: PublicOperationDef,
+  ctx: PublicRunContext,
+  args: unknown,
+  pluginId: string,
+  visitorWrite?: { readonly pluginId: string; readonly pluginSlug: string },
+) => runOn(op, ctx, args, pluginId, visitorWrite, TABLES);
+
+function fakeCtx(tables: Record<string, Row[]> = {}): PublicRunContext {
   let n = 0;
   return {
     query: {
@@ -29,7 +56,7 @@ function fakeCtx(tables: Record<string, Row[]> = {}): PluginContextTier1 {
     },
     visitor: { id: null, publicUserId: null, ipHash: "", sessionToken: null },
     invocation: { origin: "visitor", actorId: "anonymous-visitor" },
-  } as unknown as PluginContextTier1;
+  } as unknown as PublicRunContext;
 }
 
 const sendOp: PublicOperationDef = {
@@ -164,10 +191,10 @@ describe("declared public writes fire the hooks", () => {
       name: "recent",
       kind: "read",
       input: z.object({}).passthrough(),
-      reads: ["notes"],
-      run: { action: "list", table: "notes", columns: ["text"], limit: 5, as: "notes" },
+      reads: ["recent_notes"],
+      run: { action: "list", table: "recent_notes", columns: ["text"], limit: 5, as: "notes" },
     };
-    await runDeclaredPublicOperation(listOp, fakeCtx({ notes: [] }), {}, "p-1", VISITOR);
+    await runDeclaredPublicOperation(listOp, fakeCtx({ recent_notes: [] }), {}, "p-1", VISITOR);
     expect(seen).toEqual([]);
   });
 });

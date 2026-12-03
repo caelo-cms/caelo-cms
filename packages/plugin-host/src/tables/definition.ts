@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 — what the host reads from a format-2 plugin's `tables`
+ * Epic #1893 — what the host reads from a plugin's `tables`
  * (docs/plugin-tables.md): which tables a handle reaches, the column map
  * the storage operations bind values by, the Zod schema each column's
  * values must fit, and the projection a `publish release` table freezes.
@@ -15,7 +15,6 @@ import {
   columnKind,
   enumValues,
   MAIL_RECIPIENT_RE,
-  MANIFEST_FORMAT,
   outsideTableColumns,
   type PluginTableDecl,
   type PluginTables,
@@ -32,15 +31,9 @@ import {
 } from "@caelo-cms/shared/plugin-tables";
 import { z } from "zod";
 
-/** The part of a plugin definition this file reads. */
+/** The part of a plugin definition the table rules read. */
 export interface TablesDeclaring {
-  readonly manifestFormat?: number;
-  readonly tables?: PluginTables;
-}
-
-/** The plugin's `tables` when it is a format-2 plugin, else null. */
-export function format2Tables(def: TablesDeclaring): PluginTables | null {
-  return def.manifestFormat === MANIFEST_FORMAT ? (def.tables ?? {}) : null;
+  readonly tables: PluginTables;
 }
 
 /** The column type string the storage operations bind and cast a value by. */
@@ -67,7 +60,7 @@ export function adminColumnMap(decl: PluginTableDecl): Record<string, string> {
   return out;
 }
 
-/** Table → admin column map, for every table of a format-2 plugin. */
+/** Table → admin column map, for every table of a plugin. */
 export function adminSchemaMapOf(tables: PluginTables): Record<string, Record<string, string>> {
   return Object.fromEntries(Object.entries(tables).map(([t, d]) => [t, adminColumnMap(d)]));
 }
@@ -107,10 +100,9 @@ export function outsideReadableColumns(decl: PluginTableDecl): readonly string[]
 }
 
 /**
- * Epic #1893 — the release projection of a format-2 plugin: each
- * `publish release` table with its published columns. It takes the place
- * of format 1's `visitorProjection` in the freeze, the projection
- * triggers and the published reader.
+ * Epic #1893 — the release projection of a plugin: each `publish release`
+ * table with its published columns. The freeze, the projection triggers
+ * and the published reader read it.
  */
 export function releaseProjectionOf(tables: PluginTables): Record<string, string[]> {
   const out: Record<string, string[]> = {};
@@ -119,20 +111,6 @@ export function releaseProjectionOf(tables: PluginTables): Record<string, string
     if ("publish" in d && d.publish.when === "release") out[table] = [...d.publish.columns];
   }
   return out;
-}
-
-/**
- * The projection the release freezes for a plugin definition of either
- * format: `visitorProjection` in format 1, the `publish release` tables
- * in format 2.
- */
-export function visitorProjectionOf(def: {
-  readonly manifestFormat?: number;
-  readonly tables?: PluginTables;
-  readonly visitorProjection?: Readonly<Record<string, readonly string[]>>;
-}): Readonly<Record<string, readonly string[]>> {
-  const tables = format2Tables(def);
-  return tables ? releaseProjectionOf(tables) : (def.visitorProjection ?? {});
 }
 
 // ---------------------------------------------------------------------------

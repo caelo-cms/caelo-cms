@@ -174,9 +174,15 @@ const storePlugin = definePlugin<PluginContextTier1>({
   slug: PLUGIN_SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { items: { payload: "jsonb", created_at: "timestamp" } },
-  requestedCapabilities: ["cms_admin_schema"],
+  manifestFormat: 2,
+  tables: {
+    items: {
+      description: "items.",
+      columns: { payload: "jsonb" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: [],
   operations: {
     put: async (ctx, args) => {
       const q = ctx.adminQuery;

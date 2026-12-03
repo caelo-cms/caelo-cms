@@ -214,7 +214,8 @@ describe("cms_admin through the broker (#1729 §7.1)", () => {
         slug: SLUG,
         version: "1.0.0",
         tier: 2,
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: ["call"],
         requestedCapabilities: ["cms_admin"],
         capabilityReasons: { cms_admin: "Read and rename pages" },
@@ -276,17 +277,24 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
         slug: SLUG,
         version: "1.0.0",
         tier: 2,
-        schema: {},
-        adminSchema: {
-          notes: { body: "text" },
-          seen: { note_id: "text", branch: "text" },
+        manifestFormat: 2,
+        tables: {
+          notes: {
+            description: "notes.",
+            columns: { body: "text" },
+            direction: { adminOnly: { draft: true } },
+          },
+          seen: {
+            description: "seen.",
+            columns: { note_id: "text", branch: "text" },
+            direction: { adminOnly: { draft: true } },
+            indexes: [["note_id"]],
+          },
         },
-        indexes: { adminSchema: { seen: [["note_id"]] } },
         operations: ["add", "feed", "seen"],
-        requestedCapabilities: ["cms_admin", "cms_admin_schema", "change_journal", "page_output"],
+        requestedCapabilities: ["cms_admin", "change_journal", "page_output"],
         capabilityReasons: {
           cms_admin: "The draft feed reads through it",
-          cms_admin_schema: "Keep notes and what it saw",
           change_journal: "Follow its own notes",
           page_output: "Receive them through the content feed",
         },
@@ -351,12 +359,17 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
           slug: "b1-no-read",
           version: "1.0.0",
           tier: 2,
-          schema: {},
-          adminSchema: { notes: { body: "text" } },
+          manifestFormat: 2,
+          tables: {
+            notes: {
+              description: "notes.",
+              columns: { body: "text" },
+              direction: { adminOnly: { draft: true } },
+            },
+          },
           operations: ["feed"],
-          requestedCapabilities: ["cms_admin_schema", "change_journal", "page_output"],
+          requestedCapabilities: ["change_journal", "page_output"],
           capabilityReasons: {
-            cms_admin_schema: "Keep notes",
             change_journal: "Follow page changes",
             page_output: "Receive them through the content feed",
           },
@@ -375,13 +388,18 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
       slug,
       version: "1.0.0",
       tier: 2,
-      schema: {},
-      adminSchema: { page_index: { page_id: "text", title: "text" } },
-      indexes: { adminSchema: { page_index: [["page_id"]] } },
+      manifestFormat: 2,
+      tables: {
+        page_index: {
+          description: "page index.",
+          columns: { page_id: "text", title: "text" },
+          direction: { adminOnly: { draft: true } },
+          indexes: [["page_id"]],
+        },
+      },
       operations: ["feed"],
-      requestedCapabilities: ["cms_admin_schema", "page_output"],
+      requestedCapabilities: ["page_output"],
       capabilityReasons: {
-        cms_admin_schema: "Keep a page index",
         page_output: "Read the staged pages",
       },
       contentFeed: {
@@ -431,7 +449,7 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
         installationId: staged.installationId,
         artifactDigest: staged.artifactDigest,
         expectedStateDigest: stateDigest,
-        capabilities: ["cms_admin_schema", "page_output"],
+        capabilities: ["page_output"],
       });
     const refused = await approve(grows, item?.currentStateDigest ?? "");
     expect(refused.ok).toBe(false);
@@ -473,11 +491,17 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
       slug: "b1-legacy",
       version,
       tier: 2,
-      schema: {},
-      adminSchema: { notes: { body: "text" } },
+      manifestFormat: 2,
+      tables: {
+        notes: {
+          description: "notes.",
+          columns: { body: "text" },
+          direction: { adminOnly: { draft: true } },
+        },
+      },
       operations: ["noop"],
-      requestedCapabilities: ["cms_admin_schema"],
-      capabilityReasons: { cms_admin_schema: "Keep notes" },
+      requestedCapabilities: [],
+      capabilityReasons: {},
     });
     const source = (version: string) =>
       `export default {slug:"b1-legacy",version:"${version}",tier:2,operations:{ noop: async () => ({}) }};`;
@@ -508,7 +532,8 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
           slug: "b1-old-consumer",
           version: "1.0.0",
           tier: 2,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           operations: ["onChanges", "rebuild"],
           requestedCapabilities: ["change_journal"],
           capabilityReasons: { change_journal: "React to page changes" },

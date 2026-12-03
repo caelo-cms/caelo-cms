@@ -19,17 +19,11 @@
  */
 
 import {
-  automaticIndexColumns,
-  normalizePluginIndexes,
-  PLUGIN_INDEX_MAX_COLUMNS,
-  type PluginIndexes,
-  type PluginStorageZone,
-} from "./indexes.js";
-import {
   columnKind,
   normalizeTableIndexes,
   type PluginTableDecl,
   type PluginTables,
+  TABLE_INDEX_MAX_COLUMNS,
   tableHasDraft,
   tableHasEnvironment,
   tableHasOutsideTwin,
@@ -94,38 +88,6 @@ export interface IndexLeads {
 }
 
 /**
- * The first columns of the indexes the host builds for one table from the
- * manifest: the primary key `id`, every declared index, and in private
- * storage each `ref:` column and the branch column — the set the
- * database catalog holds after provisioning (`emitIndexes`,
- * `plugin-sandbox/src/schema.ts`).
- */
-export function declaredIndexLeads(args: {
-  readonly zone: PluginStorageZone;
-  readonly columns: Readonly<Record<string, string>>;
-  readonly indexes: PluginIndexes | undefined;
-  readonly table: string;
-}): IndexLeads {
-  const any = new Set<string>(["id"]);
-  const ordered = new Set<string>(["id"]);
-  for (const index of normalizePluginIndexes(args.indexes?.[args.zone]?.[args.table])) {
-    const lead = index.columns[0];
-    if (lead === undefined) continue;
-    any.add(lead);
-    if (index.method === "btree") ordered.add(lead);
-  }
-  const automatic = [
-    ...automaticIndexColumns(args.zone, args.columns),
-    ...(args.zone === "adminSchema" ? ["caelo_chat_branch_id"] : []),
-  ];
-  for (const c of automatic) {
-    any.add(c);
-    ordered.add(c);
-  }
-  return { any, ordered };
-}
-
-/**
  * Why no index can drive this read, or null when one can. The message
  * names the index to declare and where.
  *
@@ -135,7 +97,8 @@ export function declaredIndexLeads(args: {
  */
 export function listIndexRefusal(args: {
   readonly label: string;
-  readonly zone: PluginStorageZone;
+  /** Which twin the read reaches: the admin's (`ctx.adminQuery`) or the outside one (a visitor call). */
+  readonly zone: IndexCheckedZone;
   readonly table: string;
   readonly leads: IndexLeads;
   readonly access: ListIndexAccess;
@@ -156,12 +119,16 @@ export function listIndexRefusal(args: {
   const usable = (c: string) =>
     filtered.length > 0 && !isNull.has(c) ? args.leads.any.has(c) : args.leads.ordered.has(c);
   if (driving.some(usable)) return null;
-  const suggestion = [...filtered, ...ordered].slice(0, PLUGIN_INDEX_MAX_COLUMNS);
+  const suggestion = [...filtered, ...ordered].slice(0, TABLE_INDEX_MAX_COLUMNS);
+  const declare =
+    args.zone === "outside"
+      ? `{ columns: ${JSON.stringify(suggestion)}, outside: true }`
+      : JSON.stringify(suggestion);
   return (
     `${args.label}: no index covers this read of "${args.table}" (it ${filtered.length > 0 ? "filters" : "orders"} by ${driving.join(", ")}). ` +
-    `Declare one in the plugin's manifest — indexes: { ${args.zone}: { ${args.table}: [${JSON.stringify(suggestion)}] } } — ` +
+    `Declare one on the table — tables.${args.table}.indexes: [${declare}] — ` +
     "and ship it as a new version. A filtered read needs an index whose first column is one of its filter columns; an unfiltered ordered or since/before read one led by its order column (created_at for since/before). id" +
-    (args.zone === "adminSchema" ? " and ref: columns are" : " is") +
+    (args.zone === "tables" ? ", ref: columns and environment (on a table with one) are" : " is") +
     " indexed automatically."
   );
 }
@@ -224,42 +191,42 @@ const LIST_RESERVED_KEYS: ReadonlySet<string> = new Set([
   "afterId",
 ]);
 
+/**
+ * The twin of a table a read reaches: `"tables"`, the admin twin
+ * (`ctx.adminQuery`); `"outside"`, the outside twin a visitor call reads.
+ */
+export type IndexCheckedZone = "tables" | "outside";
+
 /** The parts of a plugin definition the read rule needs. */
 export interface IndexedStorageManifest {
-  readonly schema: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  readonly adminSchema?: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  readonly indexes?: PluginIndexes;
-  /** Manifest format 2: the plugin's tables (zone `"tables"`). */
-  readonly tables?: PluginTables;
+  readonly tables: PluginTables;
 }
 
 /**
- * For a plugin's unit tests: `inner` (a fake `ctx.query` or
- * `ctx.adminQuery`) with the host's read rule in front of `list()` and
+ * For a plugin's unit tests: `inner` (a fake `ctx.adminQuery`, or of the
+ * gateway's handle on the outside twins) with the host's read rule in front of `list()` and
  * of `upsert()`, whose key the host reads the same way (#1659). A read no
  * index of the manifest can drive throws the message the host's storage
  * operation fails with, so a test that reaches the read fails before the
  * plugin ships (#1536). Other methods pass through.
  *
- * A plugin of manifest format 2 passes the zone `"tables"` for its
- * `ctx.adminQuery`, which reads every one of its `tables`
- * ({@link tableIndexLeads}), and `"outside"` for a visitor call's
- * `ctx.query`, which reads the outside twins ({@link outsideTableIndexLeads}).
+ * The zone `"tables"` stands for the plugin's `ctx.adminQuery`, which
+ * reads every one of its `tables` ({@link tableIndexLeads}); `"outside"`
+ * for a visitor call's read of an outside twin
+ * ({@link outsideTableIndexLeads}).
  *
  * @example
  * ```ts
  * import plugin from "./index.js";
- * const q = indexCheckedQuery(plugin, "adminSchema", { list: async () => rows });
- * const t = indexCheckedQuery(plugin, "tables", { list: async () => rows }); // format 2
+ * const q = indexCheckedQuery(plugin, "tables", { list: async () => rows });
  * ```
  */
 export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promise<unknown> }>(
   manifest: IndexedStorageManifest,
-  zone: PluginStorageZone | "tables" | "outside",
+  zone: IndexCheckedZone,
   inner: Q,
 ): Q {
-  const family =
-    zone === "schema" || zone === "outside" ? "plugin_public_storage" : "plugin_storage";
+  const family = zone === "outside" ? "plugin_public_storage" : "plugin_storage";
   /**
    * The host's column rule for `ctx.adminQuery.list` on a format-2 table:
    * a filter names declared columns, `created_at` and (on a table with
@@ -271,7 +238,7 @@ export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promis
     table: string,
     filter: Readonly<Record<string, unknown>>,
   ) => {
-    const decl = manifest.tables?.[table];
+    const decl = manifest.tables[table];
     if (!decl) return;
     const columns = new Set([
       ...Object.keys(decl.columns),
@@ -292,17 +259,12 @@ export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promis
     }
   };
   const leadsOf = (label: string, table: string): IndexLeads => {
-    if (zone === "tables" || zone === "outside") {
-      const decl = manifest.tables?.[table];
-      if (!decl || (zone === "outside" && !tableHasOutsideTwin(decl)))
-        throw new Error(
-          `${label}: table "${table}" is not declared in tables${zone === "outside" ? " with an outside twin" : ""}`,
-        );
-      return zone === "tables" ? tableIndexLeads(decl) : outsideTableIndexLeads(decl);
-    }
-    const columns = (zone === "schema" ? manifest.schema : (manifest.adminSchema ?? {}))[table];
-    if (!columns) throw new Error(`${label}: table "${table}" is not declared in ${zone}`);
-    return declaredIndexLeads({ zone, columns, indexes: manifest.indexes, table });
+    const decl = manifest.tables[table];
+    if (!decl || (zone === "outside" && !tableHasOutsideTwin(decl)))
+      throw new Error(
+        `${label}: table "${table}" is not declared in tables${zone === "outside" ? " with an outside twin" : ""}`,
+      );
+    return zone === "tables" ? tableIndexLeads(decl) : outsideTableIndexLeads(decl);
   };
   const check = (label: string, table: string, filter: Readonly<Record<string, unknown>>) => {
     if (zone === "tables") checkAdminColumns(label, table, filter);
@@ -311,8 +273,7 @@ export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promis
     if (readsByColumn(access)) {
       const refusal = listIndexRefusal({
         label,
-        // The host words a format-2 refusal as the zone its handle reaches.
-        zone: zone === "tables" ? "adminSchema" : zone === "outside" ? "schema" : zone,
+        zone,
         table,
         leads,
         access,

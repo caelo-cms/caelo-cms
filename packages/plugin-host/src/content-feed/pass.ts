@@ -44,7 +44,6 @@ import {
   feedConfigReader,
   feedDigestOf,
   feedHash,
-  holdsOwnStorage,
   placementThresholdsOf,
   stableJson,
   stagePageSubscribers,
@@ -135,7 +134,7 @@ export async function runContentFeedPasses(opts: {
       reader,
       digest: await feedDigestOf(sub.plugin, reader),
       steps: await placementThresholdsOf(sub, reader),
-      query: holdsOwnStorage(sub.plugin) ? feedAdminQuery(sub.plugin, null) : null,
+      query: feedAdminQuery(sub.plugin, null),
     });
   }
   const ensured = await op<{ states: PassState[] }>("content_feed.ensure_passes", {

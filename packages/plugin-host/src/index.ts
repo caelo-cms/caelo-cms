@@ -232,7 +232,7 @@ export {
   toolArgsProblem,
   type VisitorDispatchContext,
 } from "./dispatch.js";
-export { operatorHasPermission } from "./external-authorization.js";
+export { operatorHasPermission, storedManifestOf } from "./external-authorization.js";
 export { resolvePreviewFonts } from "./font-preview.js";
 export {
   bootstrapDispatchOnly,
@@ -404,11 +404,6 @@ export {
 } from "./public-contract.js";
 // #1340 — public operations run as declarations (core code), never plugin code.
 export { runDeclaredPublicOperation } from "./public-run-host.js";
-export {
-  dropPluginPublicSchemas,
-  type PluginPublicSchemaSpec,
-  provisionPluginPublicSchemas,
-} from "./public-schemas.js";
 export {
   type PublicUrlContext,
   type PublicUrlPage,

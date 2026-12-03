@@ -70,7 +70,6 @@ const DEFINITION = definePlugin<PluginContextTier1>({
   tier: 1,
   version: "2.0.0",
   manifestFormat: 2,
-  schema: {},
   tables: TABLES,
   operations: { probe: async () => true },
 });

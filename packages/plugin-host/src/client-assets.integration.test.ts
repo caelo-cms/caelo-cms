@@ -72,7 +72,8 @@ function fixture(
     slug: SLUG,
     version: "0.1.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: [...(opts.capabilities ?? ["client_assets"])],
     ...(opts.origins
       ? { capabilityConstraints: { client_assets: { origins: opts.origins } } }
@@ -233,7 +234,8 @@ describe("collectBuildAssets", () => {
       slug: `${SLUG}-chat`,
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       requestedCapabilities: ["collections", "visitor_ai"],
       requires: ["visitor-ai"],
       collections: {
@@ -327,7 +329,8 @@ describe("collectBuildAssets", () => {
         slug: SLUG,
         version: "0.1.0",
         tier: 1,
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: { noop: async () => ({}) },
       }),
     );

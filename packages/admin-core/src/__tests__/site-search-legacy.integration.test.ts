@@ -2,21 +2,19 @@
 
 /**
  * Epic #1893 — an install's site search data survives the move to manifest
- * format 2. The format-1 plugin (fixture below: its tables exactly as
- * version 1.1.0 declared them) is loaded first and given rows the way it
- * wrote them: counted searches in the public inbox of the live and the
- * staging site, and the moderation and report rows in its admin tables.
- * Then the shipped format-2 plugin loads in its place, and the loader's
- * legacy step (`plugin-host/src/tables/legacy.ts`) moves the data:
+ * format 2. Format-1 plugins no longer load, so the state version 1.1.0
+ * left behind is built by SQL (`fixtures/format-one-table.ts`, its tables
+ * exactly as 1.1.0 declared them): counted searches in the old public
+ * inbox of the live and the staging site, and the moderation and report
+ * rows in its admin tables, which had no `created_at`. The release that
+ * moves to format 2 asks for one new capability and loads once the Owner
+ * approves it; the loader's legacy step
+ * (`plugin-host/src/tables/legacy.ts`) moves the data:
  *
  * - the old inbox `search_events` has its rows copied into the admin with
  *   their time, the staging site's marked as test data
  *   (`plugin-host/src/tables/legacy-history.ts`), then is altered in place;
  * - the admin tables keep their names and rows (now without a draft).
- *
- * The format-1 `public_settings` table is not declared any more and stays
- * behind unused in the admin database; its published copy is left to the
- * final clean-up of the epic.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -27,99 +25,20 @@ import {
   runPluginOperation,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
-import { definePlugin } from "@caelo-cms/plugin-sdk";
 import siteSearch from "@caelo-cms/plugin-site-search";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
+import { rewindAdminTableToFormatOne, rewindToFormatOne } from "./fixtures/format-one-table.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 const STAGING_URL = process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
-const VISITOR_URL = process.env.PUBLIC_DATABASE_URL;
-const STAGING_VISITOR_URL = process.env.PUBLIC_STAGING_DATABASE_URL;
-if (!ADMIN_URL || !PUBLIC_URL || !STAGING_URL || !VISITOR_URL || !STAGING_VISITOR_URL)
-  throw new Error("DB URLs required");
+if (!ADMIN_URL || !PUBLIC_URL || !STAGING_URL) throw new Error("DB URLs required");
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 const SLUG = "site-search";
-
-/** The site search as version 1.1.0 declared its storage (manifest format 1). */
-const formatOne = definePlugin({
-  slug: SLUG,
-  version: "1.1.0",
-  tier: 1,
-  requestedCapabilities: [
-    "cms_admin",
-    "cms_admin_schema",
-    "page_output",
-    "collections",
-    "batch_jobs",
-    "client_assets",
-    "chat_runner_tools",
-    "companion_skills",
-    "list_types",
-    "ai_provider",
-    "background_workers",
-  ],
-  schema: {
-    search_events: {
-      id: "uuid",
-      kind: "enum:search,click",
-      text: "string",
-      lang: "string",
-      day: "string",
-      results: "int",
-      target: "string",
-      previous: "string",
-      created_at: "timestamp",
-    },
-  },
-  tableKinds: { search_events: "inbox" },
-  adminSchema: {
-    module_counting: {
-      module_id: "string",
-      name: "string",
-      zone: "string",
-      placement: "int",
-      weighting: "string",
-      reason: "string",
-      run_id: "string",
-    },
-    index_report: { notes: "text", run_id: "string" },
-    popular_queries: {
-      text: "string",
-      lang: "string",
-      key: "string",
-      status: "enum:pending,approved,rejected",
-      searches: "int",
-      days: "int",
-      reason: "text",
-      decided_by: "string",
-    },
-    insights: {
-      kind: "enum:zero_results,reformulation",
-      key: "string",
-      query: "string",
-      alternative: "string",
-      lang: "string",
-      count: "int",
-      status: "enum:open,dismissed",
-    },
-    public_settings: { counting: "bool" },
-  },
-  visitorProjection: { public_settings: ["counting"] },
-  indexes: {
-    schema: { search_events: [["created_at"]] },
-    adminSchema: {
-      module_counting: [["module_id"]],
-      popular_queries: [["status", "lang"], ["key"]],
-      insights: [["status"], ["key"]],
-    },
-  },
-  operations: {},
-});
 
 let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
@@ -146,21 +65,6 @@ async function pluginId(): Promise<string> {
     if (!row) throw new Error("site-search is not registered");
     return row.id;
   });
-}
-
-/** Run `fn` as a visitor of `url`'s site, scoped to the plugin. */
-async function asVisitor(url: string, fn: (tx: Bun.SQL) => Promise<void>): Promise<void> {
-  const id = await pluginId();
-  const sql = new SQL(url);
-  try {
-    await sql.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'visitor'");
-      await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
-      await fn(tx as unknown as Bun.SQL);
-    });
-  } finally {
-    await sql.end();
-  }
 }
 
 async function plugin<T>(operation: string, args: unknown): Promise<T> {
@@ -211,39 +115,91 @@ beforeAll(async () => {
   registry = new OperationRegistry();
   registerAdminOps(registry);
 
-  // Version 1.1.0 runs and writes what it wrote.
-  await load(formatOne as unknown as typeof siteSearch);
-  const search = (text: string, results: number) => async (tx: Bun.SQL) => {
-    await tx`INSERT INTO plugin_site_search.search_events (kind, text, lang, day, results, target, previous)
-             VALUES ('search', ${text}, 'de', '2026-11-30', ${results}, '', '')`;
-  };
-  await asVisitor(VISITOR_URL as string, search("Preise", 3));
-  await asVisitor(VISITOR_URL as string, search("Rabattcode", 0));
-  await asVisitor(STAGING_VISITOR_URL as string, search("Testsuche", 1));
-  // A search counted three days ago (it keeps its time through the update).
-  const formatOneId = await pluginId();
-  await as(PUBLIC_URL as string, "system", async (tx) => {
-    await tx`SELECT set_config('caelo.plugin_id', ${formatOneId}, true)`;
-    await tx.unsafe(
-      `UPDATE plugin_site_search.search_events SET created_at = now() - interval '3 days' WHERE text = 'Rabattcode'`,
-    );
-  });
-  // The admin rows, written as the plugin wrote them (its own storage, main line).
+  await load(siteSearch);
   const id = await pluginId();
-  await as(ADMIN_URL as string, "plugin", async (tx) => {
-    await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
-    await tx.unsafe(`
-      INSERT INTO plugin_site_search.popular_queries (text, lang, key, status, searches, days, reason, decided_by)
-        VALUES ('Preise', 'de', 'de|preise', 'approved', 7, 3, 'approved by a person', 'owner'),
-               ('Spam', 'de', 'de|spam', 'rejected', 9, 4, 'not about the site', 'ai');
-      INSERT INTO plugin_site_search.insights (kind, key, query, alternative, lang, count, status)
-        VALUES ('zero_results', 'z:de|rabattcode', 'Rabattcode', '', 'de', 4, 'open');
-      INSERT INTO plugin_site_search.module_counting (module_id, name, zone, placement, weighting, reason, run_id)
-        VALUES ('11111111-1111-4111-8111-111111111111', 'Footer', 'layout', 40, 'never', 'chrome', 'r1');
-      INSERT INTO plugin_site_search.index_report (notes, run_id) VALUES ('["The synonyms list is empty."]', 'r1');
-      INSERT INTO plugin_site_search.public_settings (counting) VALUES (true);`);
+  const HOUR = 60 * 60 * 1000;
+  const search = (text: string, results: number, ageHours = 0) => ({
+    id: crypto.randomUUID(),
+    kind: "search",
+    text,
+    lang: "de",
+    day: "2026-11-30",
+    results,
+    target: "",
+    previous: "",
+    created_at: new Date(Date.now() - ageHours * HOUR).toISOString(),
   });
-
+  // What version 1.1.0 left behind; a search counted three days ago keeps its time.
+  await rewindToFormatOne({
+    slug: SLUG,
+    pluginId: id,
+    table: "search_events",
+    columns: `kind text CHECK (kind IN ('search', 'click')), text text, lang text, day text,
+      results integer, target text, previous text, created_at timestamptz NOT NULL DEFAULT now()`,
+    rows: {
+      live: [search("Preise", 3), search("Rabattcode", 0, 72)],
+      staging: [search("Testsuche", 1)],
+    },
+  });
+  // The admin rows, as the plugin wrote them (its own storage, main line).
+  const admin = (table: string, rows: Record<string, unknown>[]) =>
+    rewindAdminTableToFormatOne({
+      slug: SLUG,
+      pluginId: id,
+      table,
+      drop: ["created_at", "caelo_import_id"],
+      rows: rows.map((r) => ({ id: crypto.randomUUID(), ...r })),
+    });
+  await admin("popular_queries", [
+    {
+      text: "Preise",
+      lang: "de",
+      key: "de|preise",
+      status: "approved",
+      searches: 7,
+      days: 3,
+      reason: "approved by a person",
+      decided_by: "owner",
+    },
+    {
+      text: "Spam",
+      lang: "de",
+      key: "de|spam",
+      status: "rejected",
+      searches: 9,
+      days: 4,
+      reason: "not about the site",
+      decided_by: "ai",
+    },
+  ]);
+  await admin("insights", [
+    {
+      kind: "zero_results",
+      key: "z:de|rabattcode",
+      query: "Rabattcode",
+      alternative: "",
+      lang: "de",
+      count: 4,
+      status: "open",
+    },
+  ]);
+  await admin("module_counting", [
+    {
+      module_id: "11111111-1111-4111-8111-111111111111",
+      name: "Footer",
+      zone: "layout",
+      placement: 40,
+      weighting: "never",
+      reason: "chrome",
+      run_id: "r1",
+    },
+  ]);
+  await admin("index_report", [{ notes: '["The synonyms list is empty."]', run_id: "r1" }]);
+  // Version 1.1.0 did not read page data.
+  await as(ADMIN_URL as string, "system", (tx) =>
+    tx.unsafe(`UPDATE plugins SET approved_capabilities = array_remove(approved_capabilities, 'list_sources')
+      WHERE slug = '${SLUG}'`),
+  );
   // The release that moves to format 2. It asks for one new capability
   // (list_sources, its page data), so it waits for the Owner's approval
   // like any release that does; approved, it loads and the legacy step runs.

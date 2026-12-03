@@ -47,9 +47,7 @@ import { manifestTableNames } from "./manifest-tables.js";
 
 /** What the manifest tells us a plugin will contribute once it runs. */
 interface ActivationManifest {
-  schema?: Record<string, unknown>;
-  adminSchema?: Record<string, unknown>;
-  /** Epic #1893 — manifest format 2's tables. */
+  /** Epic #1893 — the plugin's tables. */
   tables?: Record<string, unknown>;
   urlContributions?: Array<{ slot: string }>;
   tools?: Array<{ name?: string }>;

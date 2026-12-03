@@ -81,7 +81,7 @@ const base = {
   /**
    * Epic #1893 — false for a table without a draft: the write acts on main
    * at once, without a row lock or snapshot, also from a chat
-   * ({@link withDraftRule}). Omitted: the table has a draft (format 1).
+   * ({@link withDraftRule}). Omitted: the table has a draft.
    */
   draft: z.boolean().optional(),
 };
@@ -98,7 +98,7 @@ const insertInput = z
      */
     dailyCap: z.number().int().min(1).max(1_000_000).optional(),
     /**
-     * Epic #1893 — public zone: a format-2 outside twin grants visitors
+     * Epic #1893 — public zone: an outside twin grants visitors
      * `INSERT` on their columns and `SELECT (id)`, not `INSERT (id)`: the
      * database picks the id and the insert reads it back.
      */
@@ -116,14 +116,14 @@ const listInput = z
     ...base,
     filter: z.record(z.string(), z.unknown()).optional(),
     /**
-     * Epic #1893 — private zone, a format-2 table: which imported rows the
+     * Epic #1893 — private zone: which imported rows the
      * read shows (`importedRowShownSql`); rows no import wrote always.
      */
     importView: importViewSchema.optional(),
     /**
-     * Epic #1893 — public zone: the columns to read. A format-2 outside
-     * twin grants the visitor login SELECT on some columns only, so its
-     * reads name them; omitted, every column is read (format 1).
+     * Epic #1893 — public zone: the columns to read. An outside twin
+     * grants the visitor login SELECT on some columns only, so its reads
+     * name them; omitted, every column is read.
      */
     select: z.array(ident).min(1).max(65).optional(),
   })
@@ -508,7 +508,7 @@ function makeOps(zone: Zone, locker: PluginRowLocker | undefined) {
       if (readsByColumn(access)) {
         const unindexed = listIndexRefusal({
           label: op,
-          zone: zone === "private" ? "adminSchema" : "schema",
+          zone: zone === "private" ? "tables" : "outside",
           table: input.table,
           leads: await rememberedIndexLeadColumns(
             tx,
@@ -702,7 +702,7 @@ function makeUpsertOp(locker: PluginRowLocker | undefined) {
       // #1292 — the key is read like a list filter: an index must drive it.
       const unindexed = listIndexRefusal({
         label: op,
-        zone: "adminSchema",
+        zone: "tables",
         table: input.table,
         leads: await rememberedIndexLeadColumns(
           tx,

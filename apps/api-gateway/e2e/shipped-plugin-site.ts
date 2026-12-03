@@ -138,6 +138,21 @@ export interface ShippedPluginSite {
   /** Run `fn` on a database as the system, scoped to the plugin. */
   onAdmin<T>(fn: (tx: SQL) => Promise<T>): Promise<T>;
   onPublic<T>(fn: (tx: SQL) => Promise<T>): Promise<T>;
+  /**
+   * Epic #1893 — put one table of the loaded plugin back the way a
+   * format-1 install held it, by SQL (format-1 plugins no longer load;
+   * admin-core's `__tests__/fixtures/format-one-table.ts` is the same for
+   * the admin's tests): no admin twin of that name, and in each public
+   * database the old table as the format-1 emitter created it (`id uuid
+   * PRIMARY KEY` plus `columns`), with row security on the plugin and the
+   * rows each database held. The provisioning digests go, so the next
+   * {@link admin} runs the legacy step and the DDL.
+   */
+  formatOne(
+    table: string,
+    columns: string,
+    rows: { readonly live: readonly object[]; readonly staging: readonly object[] },
+  ): Promise<void>;
   /** Put back what the site changed and drop the plugin. */
   restore(): Promise<void>;
 }
@@ -475,6 +490,35 @@ export async function prepareShippedPluginSite(
     },
     async onPublic(fn) {
       return system(urls.publicAdmin, await pluginId(), fn);
+    },
+    async formatOne(table, columns, rows) {
+      const id = await pluginId();
+      const schema = `plugin_${slug.replaceAll("-", "_")}`;
+      const fq = `"${schema}"."${table}"`;
+      await system(urls.admin, id, async (tx) => {
+        await tx.unsafe(`DROP TABLE IF EXISTS ${fq}`);
+        await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${schema}`;
+      });
+      const scope = `caelo_setting_is('caelo.plugin_id', '${id}')`;
+      for (const [url, held] of [
+        [urls.publicAdmin, rows.live],
+        [urls.stagingAdmin, rows.staging],
+      ] as const)
+        await system(url, id, async (tx) => {
+          await tx.unsafe(`DROP TABLE IF EXISTS ${fq}`);
+          await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${schema}`;
+          await tx.unsafe(`
+            CREATE TABLE ${fq} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), ${columns});
+            ALTER TABLE ${fq} ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE ${fq} FORCE ROW LEVEL SECURITY;
+            CREATE POLICY "${schema}_${table}_plugin_scope" ON ${fq}
+              USING (${scope}) WITH CHECK (${scope});`);
+          if (held.length > 0)
+            await tx.unsafe(
+              `INSERT INTO ${fq} SELECT * FROM jsonb_populate_recordset(NULL::${fq}, ($1::text)::jsonb)`,
+              [JSON.stringify(held)],
+            );
+        });
     },
     async restore() {
       unregisterVisitorWriteHook("mail");

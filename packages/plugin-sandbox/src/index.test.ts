@@ -14,17 +14,17 @@ import {
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import {
   adminGrantTarget,
-  adminSchemaFromSpec,
   generateManifestKeyPair,
+  hostTablesFromSpec,
   privateReadColumns,
   publicGrantTargets,
-  schemaFromSpec,
   signManifest,
   validateManifest,
   validatePlugin,
   validateSource,
   verifyManifestSignature,
 } from "./index.js";
+import { adminTablesFromSpec, outsideTablesFromSpec } from "./tables-schema.js";
 
 const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 const ADMIN_TARGET = adminGrantTarget(DEFAULT_INSTALL_NAMES.roles);
@@ -33,16 +33,14 @@ const helloWorldManifest = {
   slug: "hello-world",
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings the editors write.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
 };
 
@@ -53,19 +51,17 @@ export default definePlugin({
   slug: "hello-world",
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings the editors write.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: {
-    submit: async ({ query }, data) => query.insert("greetings", data),
-    list: async ({ query }, args) => query.list("greetings", args),
+    submit: async ({ adminQuery }, data) => adminQuery.insert("greetings", data),
+    list: async ({ adminQuery }, args) => adminQuery.list("greetings", args),
   },
   component: defineComponent({
     tag: "cms-hello-world",
@@ -96,9 +92,6 @@ describe("validateManifest", () => {
     const hints = (extra: Record<string, unknown>) =>
       validateManifest({ ...helloWorldManifest, ...extra }).failures.map((f) => f.hint);
     // Brokered: request it and go through the installation review.
-    expect(hints({ adminSchema: { notes: { body: "text" } } }).join(" ")).toContain(
-      "`adminSchema` needs the `cms_admin_schema` grant: add it to `requestedCapabilities`",
-    );
     expect(hints({ contributes: ["head"] }).join(" ")).toContain(
       "`contributes` needs the `head_contributions` grant",
     );
@@ -115,7 +108,7 @@ describe("validateManifest", () => {
         `\`${capability}\` (${PLUGIN_CAPABILITY_INFO[capability].label}) is not available to runtime-installed plugins yet`,
       );
     }
-    expect(hints({ requestedCapabilities: ["cms_admin_schema"] }).join(" ")).toContain(
+    expect(hints({ requestedCapabilities: ["private_files"] }).join(" ")).toContain(
       "submit it with submit_plugin",
     );
   });
@@ -137,7 +130,7 @@ describe("validateSource", () => {
       import { definePlugin } from "@caelo-cms/plugin-sdk";
       export default definePlugin({
         slug: "x", version: "1.0.0", tier: 2,
-        schema: {}, operations: {
+        manifestFormat: 2, tables: {}, operations: {
           run: async () => { await fetch("https://evil.com"); }
         }
       });
@@ -269,50 +262,6 @@ describe("validatePlugin", () => {
   });
 });
 
-describe("schemaFromSpec", () => {
-  it("emits a schema name from the slug", () => {
-    const out = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: { greetings: "visitor-state" },
-      pluginId: "00000000-0000-0000-0000-000000000001",
-      slug: "hello-world",
-      schema: { greetings: { id: "uuid", page_id: "string", locale: "string", message: "string" } },
-      indexes: undefined,
-    });
-    expect(out.schemaName).toBe("plugin_hello_world");
-    expect(out.sql).toContain('CREATE SCHEMA IF NOT EXISTS "plugin_hello_world"');
-    expect(out.sql).toContain('CREATE TABLE IF NOT EXISTS "plugin_hello_world"."greetings"');
-    expect(out.sql).toContain("FORCE  ROW LEVEL SECURITY");
-    expect(out.sql).toContain(
-      "USING (caelo_setting_is('caelo.plugin_id', '00000000-0000-0000-0000-000000000001'))",
-    );
-  });
-
-  it("emits enum CHECK constraints", () => {
-    const out = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: { comments: "visitor-state" },
-      pluginId: "00000000-0000-0000-0000-000000000002",
-      slug: "comments",
-      schema: { comments: { status: "enum:pending,approved,rejected" } },
-      indexes: undefined,
-    });
-    expect(out.sql).toContain("CHECK (\"status\" IN ('pending', 'approved', 'rejected'))");
-  });
-
-  it("auto-adds an id column when not declared", () => {
-    const out = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: { rows: "visitor-state" },
-      pluginId: "00000000-0000-0000-0000-000000000003",
-      slug: "empty",
-      schema: { rows: { name: "string" } },
-      indexes: undefined,
-    });
-    expect(out.sql).toContain("id uuid PRIMARY KEY DEFAULT gen_random_uuid()");
-  });
-});
-
 describe("manifest signing + verification", () => {
   it("round-trips a generated key pair against a manifest", async () => {
     const keys = await generateManifestKeyPair();
@@ -388,14 +337,17 @@ describe("validateSource — host-filesystem escapes via the bundler (#473 revie
 describe("plugin storage host columns (docs/branch-aware-plugin-storage.md)", () => {
   const PID = "11111111-1111-4111-8111-111111111111";
 
-  it("adds the host-owned branch + history columns to every private table", () => {
-    const { sql } = adminSchemaFromSpec({
+  it("adds the host-owned branch + history columns to every host table of the admin schema", () => {
+    const { sql } = hostTablesFromSpec({
       target: ADMIN_TARGET,
       pluginId: PID,
       slug: "probe",
-      adminSchema: { settings: { id: "uuid", label: "string" } },
-      indexes: undefined,
+      tables: { caelo_config: { id: "uuid", values: "jsonb" } },
+      indexes: {},
     });
+    expect(sql).toContain('CREATE SCHEMA IF NOT EXISTS "plugin_probe"');
+    expect(sql).toContain("FORCE  ROW LEVEL SECURITY");
+    expect(sql).toContain(`USING (caelo_setting_is('caelo.plugin_id', '${PID}'))`);
     for (const col of [
       "caelo_chat_branch_id uuid NULL",
       "caelo_deleted_at timestamptz NULL",
@@ -407,52 +359,24 @@ describe("plugin storage host columns (docs/branch-aware-plugin-storage.md)", ()
       expect(sql).toContain(`ADD COLUMN IF NOT EXISTS ${col}`);
     }
   });
-
-  it("does not add them to public tables", () => {
-    const { sql } = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: { signups: "visitor-state" },
-      pluginId: PID,
-      slug: "probe",
-      schema: { signups: { id: "uuid", email: "string" } },
-      indexes: undefined,
-    });
-    expect(sql).not.toContain("caelo_chat_branch_id");
-  });
-
-  it("rejects a manifest declaring a caelo_ column, in either zone", () => {
-    expect(() =>
-      adminSchemaFromSpec({
-        target: ADMIN_TARGET,
-        pluginId: PID,
-        slug: "probe",
-        adminSchema: { t: { id: "uuid", caelo_chat_branch_id: "uuid" } },
-        indexes: undefined,
-      }),
-    ).toThrow("reserved");
-    expect(() =>
-      schemaFromSpec({
-        target: LIVE_TARGET,
-        tableKinds: { t: "visitor-state" },
-        pluginId: PID,
-        slug: "probe",
-        schema: { t: { id: "uuid", caelo_x: "string" } },
-        indexes: undefined,
-      }),
-    ).toThrow("reserved");
-  });
 });
 
 describe("private storage and the former gateway_role (#613, #635)", () => {
   const spec = {
     pluginId: "11111111-1111-4111-8111-111111111111",
     slug: "probe",
-    adminSchema: { settings: { label: "string" }, categories: { key: "string" } },
-    indexes: undefined,
-  };
+    tables: {
+      settings: {
+        description: "What the Owner set.",
+        columns: { label: "string" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
+    sources: [],
+  } as const;
 
   it("grants the public side nothing and revokes what the former gateway_role held", () => {
-    const { sql } = adminSchemaFromSpec({ ...spec, target: ADMIN_TARGET });
+    const { sql } = adminTablesFromSpec({ ...spec, target: ADMIN_TARGET });
     expect(sql).not.toMatch(/GRANT [^;]*(gateway_role|public_role)/);
     expect(sql).toContain('REVOKE ALL ON ALL TABLES IN SCHEMA "plugin_probe" FROM gateway_role;');
     expect(sql).toContain('REVOKE ALL ON SCHEMA "plugin_probe" FROM gateway_role;');
@@ -474,12 +398,12 @@ describe("private storage and the former gateway_role (#613, #635)", () => {
 describe("identifiers past Postgres' 63-byte limit (#515 review)", () => {
   it("refuses them instead of letting Postgres truncate them into a shared name", () => {
     expect(() =>
-      adminSchemaFromSpec({
+      hostTablesFromSpec({
         target: ADMIN_TARGET,
         pluginId: "11111111-1111-4111-8111-111111111111",
         slug: "probe",
-        adminSchema: { [`t${"x".repeat(64)}`]: { body: "text" } },
-        indexes: undefined,
+        tables: { [`t${"x".repeat(64)}`]: { body: "text" } },
+        indexes: {},
       }),
     ).toThrow("63-byte");
   });
@@ -554,24 +478,28 @@ describe("security hardening — AST escapes and schema pluginId validation", ()
     expect(failures.some((f) => f.kind === "parse-error")).toBe(true);
   });
 
-  it("rejects non-UUID pluginId in schemaFromSpec and adminSchemaFromSpec", () => {
+  it("rejects a non-UUID pluginId in every emitter", () => {
+    const pluginId = "not-a-uuid'); DROP TABLE users; --";
+    const tables = {
+      rows: {
+        description: "Rows.",
+        columns: { name: "string" },
+        direction: { publish: { when: "now", columns: ["name"] } },
+      },
+    } as const;
     expect(() =>
-      schemaFromSpec({
-        target: LIVE_TARGET,
-        tableKinds: { rows: "visitor-state" },
-        pluginId: "not-a-uuid'); DROP TABLE users; --",
-        slug: "probe",
-        schema: { rows: { name: "string" } },
-        indexes: undefined,
-      }),
+      outsideTablesFromSpec({ target: LIVE_TARGET, pluginId, slug: "probe", tables }),
     ).toThrow("not a valid UUID");
     expect(() =>
-      adminSchemaFromSpec({
+      adminTablesFromSpec({ target: ADMIN_TARGET, pluginId, slug: "probe", tables, sources: [] }),
+    ).toThrow("not a valid UUID");
+    expect(() =>
+      hostTablesFromSpec({
         target: ADMIN_TARGET,
-        pluginId: "not-a-uuid'); DROP TABLE users; --",
+        pluginId,
         slug: "probe",
-        adminSchema: { rows: { name: "string" } },
-        indexes: undefined,
+        tables: { rows: { name: "string" } },
+        indexes: {},
       }),
     ).toThrow("not a valid UUID");
   });

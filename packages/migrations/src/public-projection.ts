@@ -18,7 +18,8 @@
  *     draft's Staged changes (#1550), which the staging gateway serves
  *     itself against the staged build. Published from the current state.
  *   - **Release sections** — `plugins` (the registry with its grants) and
- *     each `plugin:<id>` (a plugin's visitorProjection rows). They follow
+ *     each `plugin:<id>` (the released columns of a plugin's
+ *     `publish: { when: "release" }` tables). They follow
  *     the release: a Stage freezes them with its build ({@link freezeRelease},
  *     `projection_releases`, cms_admin 0531), each environment serves the
  *     frozen state its pointer names (`projection_release_pointers`), and
@@ -46,8 +47,8 @@
  * public side that rewrites them can mislead only itself, never the admin.
  *
  * What crosses is declared here, column by column (the `SECTION_*` SQL
- * below) and, for plugin private storage, by the plugin's
- * `visitorProjection` in its signed definition. Adding a column to the
+ * below) and, for a plugin's tables, by the `publish: { when: "release",
+ * columns }` direction in its signed definition. Adding a column to the
  * projection is a reviewed change to this file or to a plugin manifest.
  *
  * ## Freshness
@@ -154,7 +155,7 @@ export interface ProjectionDatabases {
  * A plugin's declared visitor-readable projection of its private storage:
  * table → the columns visitor operations may read (`id` always included).
  */
-export type VisitorProjection = Readonly<Record<string, ReadonlyArray<string>>>;
+export type ReleaseProjection = Readonly<Record<string, ReadonlyArray<string>>>;
 
 /**
  * What a freezing process knows of each plugin's projection, by slug:
@@ -166,7 +167,7 @@ export type VisitorProjection = Readonly<Record<string, ReadonlyArray<string>>>;
  *     frozen here then ({@link freezeRelease} refuses): the frozen state
  *     would miss that plugin's rows.
  */
-export type VisitorProjectionDeclarations = ReadonlyMap<string, VisitorProjection | null>;
+export type ReleaseProjectionDeclarations = ReadonlyMap<string, ReleaseProjection | null>;
 
 /** A section of the projection, as the outbox and `published_projection_sections` name it. */
 export type ProjectionSection =
@@ -277,15 +278,15 @@ async function rows(tx: ProjectionTx, query: SQL): Promise<Row[]> {
  * SQL. The manifest schema already checks it; this is the publisher's own
  * gate, because the migration job reads declarations straight from disk.
  */
-export function assertVisitorProjection(slug: string, projection: VisitorProjection): void {
-  if (!SLUG_RE.test(slug)) throw new Error(`visitorProjection: invalid plugin slug "${slug}"`);
+export function assertReleaseProjection(slug: string, projection: ReleaseProjection): void {
+  if (!SLUG_RE.test(slug)) throw new Error(`release projection: invalid plugin slug "${slug}"`);
   for (const [table, columns] of Object.entries(projection)) {
     if (!IDENT_RE.test(table)) {
-      throw new Error(`visitorProjection of "${slug}": invalid table name "${table}"`);
+      throw new Error(`release projection of "${slug}": invalid table name "${table}"`);
     }
     for (const c of columns) {
       if (!IDENT_RE.test(c) || c.startsWith("caelo_")) {
-        throw new Error(`visitorProjection of "${slug}".${table}: invalid column "${c}"`);
+        throw new Error(`release projection of "${slug}".${table}: invalid column "${c}"`);
       }
     }
   }
@@ -551,7 +552,7 @@ async function readActivePlugins(tx: ProjectionTx): Promise<ActivePlugin[]> {
 async function provisionedColumns(
   tx: ProjectionTx,
   schema: string,
-  projection: VisitorProjection,
+  projection: ReleaseProjection,
 ): Promise<Map<string, Set<string>> | null> {
   const out = new Map<string, Set<string>>();
   for (const [table, columns] of Object.entries(projection)) {
@@ -571,7 +572,7 @@ async function provisionedColumns(
 async function provisioned(
   tx: ProjectionTx,
   schema: string,
-  projection: VisitorProjection,
+  projection: ReleaseProjection,
 ): Promise<boolean> {
   return (await provisionedColumns(tx, schema, projection)) !== null;
 }
@@ -596,10 +597,10 @@ function importedRowInRun(runId: string): SQL {
 async function readPluginRows(
   tx: ProjectionTx,
   plugin: ActivePlugin,
-  projection: VisitorProjection,
+  projection: ReleaseProjection,
   runId: string,
 ): Promise<Row[] | null> {
-  assertVisitorProjection(plugin.slug, projection);
+  assertReleaseProjection(plugin.slug, projection);
   const schema = `plugin_${plugin.slug.replace(/-/g, "_")}`;
   const columnsOf = await provisionedColumns(tx, schema, projection);
   if (columnsOf === null) return null;
@@ -707,7 +708,7 @@ export type FreezeCompleteness = "required" | "as-loaded";
 /** The release sections of the current main line, read in `tx`. */
 async function readCurrentRelease(
   tx: ProjectionTx,
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   completeness: FreezeCompleteness,
   runId: string,
 ): Promise<ReleaseState> {
@@ -818,7 +819,7 @@ export async function freezeRelease(
   input: {
     readonly runId: string;
     readonly reason: ReleaseReason;
-    readonly declarations: VisitorProjectionDeclarations;
+    readonly declarations: ReleaseProjectionDeclarations;
     readonly completeness: FreezeCompleteness;
   },
 ): Promise<void> {
@@ -1549,7 +1550,7 @@ const ALL_SECTIONS: readonly ProjectionSection[] = [
  */
 async function bootstrapPointers(
   tx: ProjectionTx,
-  declarations: VisitorProjectionDeclarations | null,
+  declarations: ReleaseProjectionDeclarations | null,
 ): Promise<void> {
   if (declarations === null) return;
   const pointed = (await rows(
@@ -1576,7 +1577,7 @@ async function bootstrapPointers(
  * key enters as its own sha256, so the stored digest reveals nothing of it.
  */
 export function bootPublishInputsDigest(
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   stagingGateSecret: string | null,
 ): string {
   const plugins = [...declarations]
@@ -1650,7 +1651,7 @@ export async function recordBootPublish(
  */
 export async function publishPublicProjection(
   dbs: ProjectionDatabases,
-  declarations: VisitorProjectionDeclarations | null,
+  declarations: ReleaseProjectionDeclarations | null,
   opts: { readonly lockWait?: ProjectionLockWait } = {},
 ): Promise<PublishReport> {
   const read = await withProjectionLock(dbs, opts.lockWait ?? {}, async (tx) => {
@@ -1850,7 +1851,7 @@ async function consumeOutbox(tx: ProjectionTx, ids: readonly string[]): Promise<
  */
 export async function releaseMainLineForTests(
   dbs: ProjectionDatabases,
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   completeness: FreezeCompleteness = "required",
 ): Promise<PublishReport> {
   const read = await withProjectionLock(dbs, {}, async (tx) => {

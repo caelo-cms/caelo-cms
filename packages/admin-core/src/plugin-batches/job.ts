@@ -31,6 +31,7 @@ import {
   loadedPlugins,
   runSandbox,
   SANDBOX_BATCH_CALL_LIMIT,
+  storedManifestOf,
   verifyDiskPlugin,
 } from "@caelo-cms/plugin-host";
 import {
@@ -38,8 +39,6 @@ import {
   type PluginContext,
   type PluginContextTier1,
   type PluginDefinition,
-  type PluginManifest,
-  pluginManifest,
 } from "@caelo-cms/plugin-sdk";
 import type { PieceClaim } from "../ops/job_pieces.js";
 import { type JobReporter, SINGLE_TASK, workerOf } from "../reporting-jobs/job-reporter.js";
@@ -231,7 +230,11 @@ export async function runOrderedBatch(
 ): Promise<unknown> {
   if (order.tier === 2) {
     if (!order.artifact) throw new Error("an installed plugin's run carries its artifact");
-    const manifest = pluginManifest.parse(order.artifact.manifest) as PluginManifest;
+    // Epic #1893 — a run ordered before this release may name an artifact
+    // of manifest format 1: it fails with the rebuild, not a parse error.
+    const stored = storedManifestOf(order.artifact.manifest);
+    if (!stored.ok) throw new Error(stored.refusal);
+    const manifest = stored.manifest;
     return runSandbox({
       source: order.artifact.source,
       manifest,

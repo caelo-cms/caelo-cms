@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 — what the storage broker (`capabilities.ts`) does
- * differently for a plugin of manifest format 2 (docs/plugin-tables.md):
+ * Epic #1893 — what the storage broker (`capabilities.ts`) does for a
+ * plugin's tables (docs/plugin-tables.md):
  *
  * - its handle reaches the admin twins of `tables`, with their host
  *   columns (`created_at`, `environment`);
@@ -27,12 +27,7 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { collectSources, drainTable } from "./collect.js";
-import {
-  adminSchemaMapOf,
-  format2Tables,
-  type TablesDeclaring,
-  tableValueProblem,
-} from "./definition.js";
+import { adminSchemaMapOf, type TablesDeclaring, tableValueProblem } from "./definition.js";
 import { drainPublishNow, PUBLISH_NOW_CLAIM_WAIT_MS } from "./publish-now.js";
 
 /** The process the broker's table work runs in. */
@@ -53,7 +48,7 @@ const COLLECT_NOW_MS = 60_000;
 /** How long the publish after a write may take before it is left to the tick. */
 const PUBLISH_AFTER_WRITE_MS = 20_000;
 
-/** The broker's rules for a format-2 plugin's tables. */
+/** The broker's rules for a plugin's tables. */
 export interface TableRules {
   readonly tables: PluginTables;
   /** Admin twin → column → storage type: what the handle reaches. */
@@ -77,10 +72,9 @@ export interface TableRules {
   publishes(table: string): boolean;
 }
 
-/** The broker's rules for a definition of manifest format 2; null for format 1. */
-export function tableRulesOf(def: TablesDeclaring): TableRules | null {
-  const tables = format2Tables(def);
-  if (!tables) return null;
+/** The broker's rules for a plugin's tables. */
+export function tableRulesOf(def: TablesDeclaring): TableRules {
+  const tables = def.tables;
   const decl = (table: string): PluginTableDecl => {
     const d = tables[table];
     if (!d) throw new Error(`tables: "${table}" is not declared`);

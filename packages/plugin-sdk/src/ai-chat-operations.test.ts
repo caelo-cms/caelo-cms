@@ -63,7 +63,8 @@ function definition(over: Record<string, unknown> = {}) {
     slug: "assistant",
     version: "1.0.0",
     tier: 1 as const,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: ["collections", "visitor_ai"],
     requires: ["visitor-ai"],
     operations: { noop: async () => null },
@@ -237,13 +238,6 @@ describe("ai-chat questions kept as plugin data (#1893)", () => {
         onlyIf: { config: "assistant.secret_note", equals: "x" },
       }).join("\n"),
     ).toContain("not visitor-visible");
-  });
-
-  it("refuses questions without manifest format 2", () => {
-    const op = definition().aiChatOperations[0];
-    expect(
-      lint({ aiChatOperations: [{ ...op, questions: { table: "questions" } }] }).join("\n"),
-    ).toContain("questions are stored in tables (manifest format 2)");
   });
 });
 

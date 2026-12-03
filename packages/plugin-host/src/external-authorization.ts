@@ -14,7 +14,9 @@
 
 import { validateSelectedGrants } from "@caelo-cms/plugin-sandbox/installation-policy";
 import {
+  isRemovedDeclarationIssue,
   type PluginCapability,
+  type PluginManifest,
   type PluginToolPermission,
   pluginManifest,
   z,
@@ -25,25 +27,45 @@ import { EXTERNAL_OPS, registerExternalPluginOps } from "./external-ops.js";
 import { isPublicSideHost, readPublishedApprovalState } from "./published-state.js";
 import { ExternalDeclarationUnavailableError } from "./runtime-health.js";
 
-/** How the manifest schema words the refusal of a field a release removed (`z.never`). */
-const REMOVED_FIELD_RE = /^\S+ was removed \(#\d+\): /;
-
 /**
  * Parse an approved artifact's stored manifest. #1895 — an artifact an
- * older release approved may name a field this release removed (the static
- * render): that is the artifact's state, not a Caelo defect, so it is
- * refused like a declaration no installed plugin can make (recorded for
- * the Owner, no bug-intake report, the message naming the next step). Any
- * other refusal stays the error it is.
+ * older release approved may be of manifest format 1, or name a field this
+ * release removed (the static render): that is the artifact's state, not a
+ * Caelo defect, so it is refused like a declaration no installed plugin can
+ * make (recorded for the Owner, no bug-intake report, the message naming
+ * the next step). Any other refusal stays the error it is.
  */
 function parseApprovedManifest(manifest: unknown) {
   const parsed = pluginManifest.safeParse(manifest);
   if (parsed.success) return parsed.data;
   const messages = parsed.error.issues.map((i) => i.message);
-  if (messages.every((m) => REMOVED_FIELD_RE.test(m))) {
+  if (messages.every(isRemovedDeclarationIssue)) {
     throw new ExternalDeclarationUnavailableError(`${messages.join("; ")}.`);
   }
   throw parsed.error;
+}
+
+/**
+ * A stored artifact's manifest, or why it cannot run on this release,
+ * worded for the Owner and the AI with the next step (epic #1893: an
+ * artifact an older release accepted may be of manifest format 1). For
+ * the screens and operations that read stored installations, so such an
+ * artifact shows as refused instead of failing the page.
+ */
+export function storedManifestOf(
+  manifest: unknown,
+):
+  | { readonly ok: true; readonly manifest: PluginManifest }
+  | { readonly ok: false; readonly refusal: string } {
+  const parsed = pluginManifest.safeParse(manifest);
+  if (parsed.success) return { ok: true, manifest: parsed.data };
+  const messages = parsed.error.issues.map((i) => i.message);
+  return {
+    ok: false,
+    refusal: messages.every(isRemovedDeclarationIssue)
+      ? `This package was built for an earlier Caelo and cannot run on this release: ${messages.join("; ")}. Submit a version rebuilt against the current plugin SDK for approval (submit_plugin).`
+      : `The stored package manifest is not valid: ${messages.join("; ")}. Submit a corrected version for approval (submit_plugin).`,
+  };
 }
 
 export interface ExternalApproval {

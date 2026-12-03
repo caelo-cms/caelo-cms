@@ -28,7 +28,14 @@ describe("placementStep (#1651 counting steps)", () => {
 describe("removed manifest fields (#1843, #1845)", () => {
   it("refuses pageOutputObserver with the next step, as changeConsumer and auditFindingsOperation", async () => {
     const { pluginManifest } = await import("./index.js");
-    const base = { slug: "old-observer", version: "1.0.0", tier: 2, schema: {}, operations: [] };
+    const base = {
+      slug: "old-observer",
+      version: "1.0.0",
+      tier: 2,
+      manifestFormat: 2,
+      tables: {},
+      operations: [],
+    };
     for (const [field, value, said] of [
       ["pageOutputObserver", { operation: "observe" }, "pageOutputObserver was removed (#1843)"],
       ["changeConsumer", { operation: "changes" }, "changeConsumer was removed (#1843)"],

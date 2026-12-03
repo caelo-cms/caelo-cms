@@ -52,7 +52,8 @@ test("release plugins read the core registry only during authorized author invoc
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: ["font_assets"],
     operations: { read: async (ctx) => ctx.fonts?.find({}) },
   });

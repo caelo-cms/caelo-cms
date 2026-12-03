@@ -433,7 +433,6 @@ export default definePlugin({
   version: "2.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: TABLES,
   requestedCapabilities: [
     "visitor_ai",

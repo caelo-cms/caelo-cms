@@ -68,7 +68,7 @@ export interface FeedTarget {
   readonly digest: string;
   readonly steps: PlacementThresholds | null;
   readonly reader: PluginConfigReader | null;
-  readonly query: HostAdminQuery | null;
+  readonly query: HostAdminQuery;
   readonly run: ContentFeedRunInputs;
 }
 
@@ -626,7 +626,7 @@ export async function deliverChunk(input: {
         );
         const more: ContentFeedMore = {
           pages: pages.map((p) => feedPage(t, p, settings.get(p.pageId), own.get(p.pageId) ?? {})),
-          ownRows: await readOwnRowsByValues(t.query, t.sub.plugin.slug, needs.ownRows),
+          ownRows: await readOwnRowsByValues(t.query, needs.ownRows),
         };
         calls++;
         await settle(chunk, await callHandler(t, argsOf(t, base(t), { more }), input.runId), 2);

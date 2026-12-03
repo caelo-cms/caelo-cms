@@ -104,16 +104,16 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { verdicts: { module_id: "ref:modules", status: "string" } },
+  manifestFormat: 2,
+  tables: {
+    verdicts: {
+      description: "verdicts.",
+      columns: { module_id: "ref:modules", status: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   aiReadableTables: ["verdicts"],
-  requestedCapabilities: [
-    "cms_admin_schema",
-    "cms_admin",
-    "change_journal",
-    "chat_runner_tools",
-    "page_output",
-  ],
+  requestedCapabilities: ["cms_admin", "change_journal", "chat_runner_tools", "page_output"],
   tools: [
     {
       name: "allow_test_embed",

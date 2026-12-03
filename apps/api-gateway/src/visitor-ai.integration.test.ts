@@ -71,7 +71,8 @@ const fixture = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["collections", "visitor_ai"],
   requires: ["visitor-ai"],
   collections: {

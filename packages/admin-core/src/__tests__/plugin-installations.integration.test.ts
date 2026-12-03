@@ -36,11 +36,17 @@ const manifest = {
   slug: "installation-notes",
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { notes: { body: "text" } },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "Unpublished authoring notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["save"],
-  requestedCapabilities: ["cms_admin_schema"],
-  capabilityReasons: { cms_admin_schema: "Keep unpublished authoring notes private" },
+  requestedCapabilities: ["private_files"],
+  capabilityReasons: { private_files: "Keep attachments of the authoring notes" },
 };
 const source =
   'export default {slug:"installation-notes",version:"1.0.0",tier:2,operations:{save:async()=>null}};';
@@ -110,7 +116,7 @@ it("stages immutable updates without changing active source or issuing AI-owned 
     adapter.withAdminTransaction({ ...system, actorKind: "ai" }, (tx) =>
       tx.execute(sql`
     INSERT INTO plugin_capability_grants (plugin_id, artifact_digest, capability, approved_by)
-    VALUES (${initial.pluginId}::uuid, ${initial.artifactDigest}, 'cms_admin_schema', ${system.actorId}::uuid)
+    VALUES (${initial.pluginId}::uuid, ${initial.artifactDigest}, 'private_files', ${system.actorId}::uuid)
   `),
     ),
   ).rejects.toThrow();
@@ -166,7 +172,7 @@ async function decision(item: Awaited<ReturnType<typeof stage>>) {
     installationId: item.installationId,
     artifactDigest: item.artifactDigest,
     expectedStateDigest: await review(item.installationId),
-    capabilities: ["cms_admin_schema"],
+    capabilities: ["private_files"],
   };
 }
 
@@ -203,7 +209,7 @@ it("allows Owner approval but denies AI, editor and moderation-only reviewer", a
   );
   // Spread: Bun >= 1.4.4 compares the result array's count/command props too.
   expect([...receipts]).toMatchObject([
-    { approved_by: owner.actorId, capability: "cms_admin_schema" },
+    { approved_by: owner.actorId, capability: "private_files" },
   ]);
 });
 
@@ -214,7 +220,7 @@ it("rejects omitted capabilities, changed artifacts and stale review state witho
   for (const altered of [
     { ...input, capabilities: [] },
     { ...input, artifactDigest: "0".repeat(64) },
-    { ...input, capabilities: ["cms_admin_schema", "cms_admin_schema"] },
+    { ...input, capabilities: ["private_files", "private_files"] },
   ]) {
     expect(
       (await execute(registry, adapter, owner, "plugins.approve_installation", altered)).ok,
@@ -265,7 +271,7 @@ it("requires exact current receipts for host finalization and disables the activ
   expect(
     await call(
       "plugins.revoke_capability",
-      { installationId: item.installationId, capability: "cms_admin_schema" },
+      { installationId: item.installationId, capability: "private_files" },
       otherOwner,
     ),
   ).toEqual({ slug: "installation-lifecycle", disabled: true });
@@ -311,7 +317,7 @@ it("revoking a pending update preserves the active version and cancels its prepa
   expect(
     await call(
       "plugins.revoke_capability",
-      { installationId: next.installationId, capability: "cms_admin_schema" },
+      { installationId: next.installationId, capability: "private_files" },
       owner,
     ),
   ).toEqual({ slug: "installation-update", disabled: false });
@@ -359,28 +365,8 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
   const privateManifest = {
     ...manifest,
     slug,
-    schema: { signups: { email: "text" } },
-    tableKinds: { signups: "visitor-state" },
-    operations: ["save", "read", "identity", "approved_save", "public_save"],
-    publicOperations: [
-      {
-        name: "public_probe",
-        kind: "write" as const,
-        captcha: "none" as const,
-        inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
-        reads: ["signups"],
-        writes: ["signups"],
-        // #1340 — a declaration: the installed plugin's code never answers a
-        // visitor, so it cannot reach its private storage from one either.
-        run: {
-          action: "insert",
-          table: "signups",
-          values: { email: { from: "const", value: "probe@example.test" } },
-          answer: { stored: true },
-        },
-      },
-    ],
-    requestedCapabilities: ["cms_admin_schema", "chat_runner_tools"],
+    operations: ["save", "read", "identity", "approved_save", "outside_handle"],
+    requestedCapabilities: ["private_files", "chat_runner_tools"],
     capabilityReasons: {
       ...manifest.capabilityReasons,
       chat_runner_tools: "Let authors save private notes from the CMS chat",
@@ -410,7 +396,7 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
     approved_save:async(ctx,args)=>ctx.adminQuery.insert("notes",{body:args.body}),
     read:async(ctx)=>ctx.adminQuery.list("notes"),
     identity:async(ctx)=>ctx.invocation,
-    public_save:async(ctx,args)=>ctx.query.insert("signups",{email:args.email})
+    outside_handle:async(ctx)=>typeof ctx.query
   }};`;
   const item = (await call("plugins.stage_installation", {
     manifest: privateManifest,
@@ -503,26 +489,17 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
   expect(await originalTool.execute!(approvedArgs, { toolCallId: "approved-call" })).toMatchObject({
     ok: true,
   });
-  // Public tables are live visitor data with no branch: a chat cannot
-  // write them; the Owner panel can.
-  const fromChat = await runPluginOperation({
-    pluginSlug: slug,
-    operationName: "public_save",
-    args: { email: "a@example.test" },
-    invocation: chat,
-  });
-  expect(fromChat.ok).toBe(false);
-  if (!fromChat.ok) expect(fromChat.error.message).toContain("public tables from a chat");
-  expect(
-    (
+  // Epic #1893 — plugin code reaches its tables only through ctx.adminQuery:
+  // no call it makes holds a handle on the outside twins.
+  for (const invocation of [chat, { origin: "owner-panel" as const, actorId: owner.actorId }])
+    expect(
       await runPluginOperation({
         pluginSlug: slug,
-        operationName: "public_save",
-        args: { email: "b@example.test" },
-        invocation: { origin: "owner-panel", actorId: owner.actorId },
-      })
-    ).ok,
-  ).toBe(true);
+        operationName: "outside_handle",
+        args: {},
+        invocation,
+      }),
+    ).toEqual({ ok: true, value: "undefined" });
 
   // An approver who cannot publish (editor: content.write, no
   // deploy.trigger) keeps the approved action on their chat's branch.
@@ -634,19 +611,6 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
   });
   // The host's identity, never the arguments'.
   expect(identity).toEqual({ ok: true, value: chat });
-  expect(
-    await runPluginOperation({
-      pluginSlug: slug,
-      operationName: "public_probe",
-      args: {},
-      visitorContext: {
-        visitorId: "test-visitor",
-        sessionToken: null,
-        captcha: { enforced: true, proofVerified: true },
-      },
-      invocation: { origin: "visitor", actorId: "test-visitor" },
-    }),
-  ).toEqual({ ok: true, value: { stored: true } });
   // #1729 Q1 A — work the host starts for nobody (system, a worker) reads
   // and writes private storage on main, as the plugin actor.
   expect(
@@ -801,7 +765,7 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
   await entered;
   const revoked = call(
     "plugins.revoke_capability",
-    { installationId: item.installationId, capability: "cms_admin_schema" },
+    { installationId: item.installationId, capability: "private_files" },
     owner,
   );
   try {
@@ -833,21 +797,6 @@ it("runs approved author tools in Deno with private storage, trusted chat identi
         operationName: "read",
         args: {},
         invocation: chat,
-      })
-    ).ok,
-  ).toBe(false);
-  expect(
-    (
-      await runPluginOperation({
-        pluginSlug: slug,
-        operationName: "public_probe",
-        args: {},
-        visitorContext: {
-          visitorId: "test-visitor",
-          sessionToken: null,
-          captcha: { enforced: true, proofVerified: true },
-        },
-        invocation: { origin: "visitor", actorId: "test-visitor" },
       })
     ).ok,
   ).toBe(false);
@@ -911,7 +860,7 @@ it("#1720 — refuses a runtime-installed plugin whose worker cron croner cannot
         ...manifest,
         slug,
         operations: ["save", "sweep"],
-        requestedCapabilities: ["cms_admin_schema", "background_workers"],
+        requestedCapabilities: ["private_files", "background_workers"],
         capabilityReasons: {
           ...manifest.capabilityReasons,
           background_workers: "Remove notes older than a year",
@@ -944,7 +893,7 @@ it("refuses to stage access no runtime-installed plugin can be granted, before a
       manifest: {
         ...manifest,
         slug,
-        requestedCapabilities: ["cms_admin_schema", "url_slots"],
+        requestedCapabilities: ["private_files", "url_slots"],
         capabilityReasons: { ...manifest.capabilityReasons, url_slots: "Shape slugs" },
         urlContributions: [{ slot: "slug-format" }],
       },
@@ -973,7 +922,7 @@ it("refuses to stage a cms_admin allowlist naming operations no plugin can call 
       manifest: {
         ...manifest,
         slug,
-        requestedCapabilities: ["cms_admin_schema", "cms_admin"],
+        requestedCapabilities: ["private_files", "cms_admin"],
         capabilityReasons: { ...manifest.capabilityReasons, cms_admin: "Read page titles" },
         capabilityConstraints: {
           cms_admin: { operations: ["pages.list", "pages.does_not_exist", "deploy.trigger"] },

@@ -42,7 +42,6 @@ const plugin = definePlugin<PluginContextTier1>({
   version: "1.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: {
     entries: {
       description: "What visitors sent.",

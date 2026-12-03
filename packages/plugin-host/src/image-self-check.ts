@@ -42,12 +42,13 @@ const PROBE_MANIFEST: PluginManifest = pluginManifest.parse({
   slug: "image-self-check",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["echo"],
 });
 
 const PROBE_SOURCE = `import { definePlugin } from "@caelo-cms/plugin-sdk";
-export default definePlugin({ slug: "image-self-check", version: "1.0.0", tier: 2, schema: {},
+export default definePlugin({ slug: "image-self-check", version: "1.0.0", tier: 2, manifestFormat: 2, tables: {},
   operations: { echo: async (_ctx, args) => ({ echoed: args }) } });`;
 
 function denied(): never {
@@ -56,14 +57,6 @@ function denied(): never {
 
 /** The probe never reaches the broker (`denySdkCalls`); every handle refuses. */
 const PROBE_CONTEXT: PluginContext = {
-  query: {
-    insert: denied,
-    list: denied,
-    update: denied,
-    updateMany: denied,
-    delete: denied,
-    compareAndSwap: denied,
-  },
   api: { list: denied, get: denied },
   theme: { tokens: {} },
   visitor: { id: null, publicUserId: null, ipHash: "", sessionToken: null },

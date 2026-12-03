@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 — a plugin's storage, provisioned at every load: the loader's
- * one entry point for both manifest formats.
- *
- * - **Format 1** (until package D moved every plugin): the declared
- *   `schema` in both public databases and the `adminSchema` (plus the
- *   host's configuration tables) in cms_admin, as before.
- * - **Format 2** (`tables`, docs/plugin-tables.md): the legacy step's
- *   preparation, then ONE cms_admin provisioning of the admin twins plus
- *   the host's configuration tables (`plugin_schema_provisions` keeps one
- *   digest per schema, so two separate provisionings would rewrite each
- *   other on every boot), then the legacy step's copy of what format-1
- *   visitors wrote into the admin twins (`legacy-history.ts`, after the
- *   core blocks' rehash it depends on, `block-legacy.ts`), then each
- *   outside twin in cms_public and cms_public_staging, then the legacy
- *   rows, then the core blocks' legacy visitor state.
+ * Epic #1893 — a plugin's storage (`tables`, docs/plugin-tables.md),
+ * provisioned at every load, the loader's one entry point: the legacy
+ * step's preparation, then ONE cms_admin provisioning of the admin twins
+ * plus the host's configuration tables (`plugin_schema_provisions` keeps
+ * one digest per schema, so two separate provisionings would rewrite each
+ * other on every boot), then the legacy step's copy of what format-1
+ * visitors wrote into the admin twins (`legacy-history.ts`, after the core
+ * blocks' rehash it depends on, `block-legacy.ts`), then each outside twin
+ * in cms_public and cms_public_staging, then the legacy rows, then the
+ * core blocks' legacy visitor state.
  *
  * Every step is idempotent; a load that stopped part way is finished by
  * the next one.
@@ -23,8 +18,8 @@
 
 import {
   adminGrantTarget,
-  adminSchemaFromSpec,
   type EmittedSchema,
+  hostTablesFromSpec,
   publicGrantTargets,
 } from "@caelo-cms/plugin-sandbox/schema";
 import {
@@ -34,43 +29,32 @@ import {
 import {
   declaredListSources,
   type PluginDeclaredSource,
-  type PluginIndexMap,
-  type PluginSchemaMap,
-  type PluginTableKinds,
   type PluginTables,
   type PublicOperationDef,
 } from "@caelo-cms/plugin-sdk";
 import type { PluginHostInfra } from "../dispatch.js";
-import { type ConfigDeclaration, withHostConfigTables } from "../plugin-config.js";
-import { provisionPluginPublicSchemas } from "../public-schemas.js";
+import { type ConfigDeclaration, hostConfigTables } from "../plugin-config.js";
 import {
   type BlockLegacyReport,
   moveBlockLegacyRows,
   prepareBlockLegacyRows,
 } from "./block-legacy.js";
-import { format2Tables } from "./definition.js";
 import { type LegacyMoveReport, moveLegacyRows, prepareAdminTwins } from "./legacy.js";
 import { keepLegacyHistory, type LegacyHistoryReport } from "./legacy-history.js";
 
-/** What a plugin declares about its storage, in either format. */
+/** What a plugin declares about its storage. */
 export interface StorageDeclaration extends ConfigDeclaration {
-  readonly manifestFormat?: number;
-  readonly tables?: PluginTables;
+  readonly tables: PluginTables;
   readonly listSources?: ReadonlyArray<object>;
-  readonly schema: PluginSchemaMap;
-  readonly adminSchema?: PluginSchemaMap;
-  readonly indexes?: { readonly schema?: PluginIndexMap; readonly adminSchema?: PluginIndexMap };
-  readonly tableKinds?: PluginTableKinds;
-  readonly visitorProjection?: Readonly<Record<string, readonly string[]>>;
   readonly publicOperations?: ReadonlyArray<Pick<PublicOperationDef, "run">>;
 }
 
 /** What the provisioning did, for the activation's record and the tests. */
 export interface StorageProvisioning {
-  /** The live public database's DDL; null when there was none to run. */
-  readonly live: EmittedSchema | null;
-  /** Format 2: what the legacy step moved. */
-  readonly legacy?: LegacyMoveReport & {
+  /** The live public database's DDL. */
+  readonly live: EmittedSchema;
+  /** What the legacy step moved. */
+  readonly legacy: LegacyMoveReport & {
     readonly environmentAdded: readonly string[];
     readonly unbranched: number;
     /** What visitors wrote in format 1, copied into the admin twins (`legacy-history.ts`). */
@@ -80,57 +64,29 @@ export interface StorageProvisioning {
   };
 }
 
-/**
- * Provision the plugin's storage in every database this process reaches.
- *
- * @param opts.publicAlways format 1 only: provision the public schema even
- *   when `schema` is empty (an installed plugin's load records the DDL)
- */
+/** Provision the plugin's storage in every database this process reaches. */
 export async function provisionPluginStorage(
   infra: Pick<PluginHostInfra, "adapter" | "stagingAdapter" | "registry">,
   opts: {
     readonly pluginId: string;
     readonly slug: string;
     readonly declaration: StorageDeclaration;
-    readonly publicAlways?: boolean;
   },
 ): Promise<StorageProvisioning> {
   const def = opts.declaration;
-  const tables = format2Tables(def);
+  const tables = def.tables;
   const roles = infra.adapter.installNames.roles;
-  const config = withHostConfigTables(
-    def,
-    tables ? undefined : def.adminSchema,
-    tables ? undefined : def.indexes?.adminSchema,
-  );
+  const host = hostConfigTables(def);
   const configSql =
-    Object.keys(config.adminSchema).length > 0
-      ? adminSchemaFromSpec({
+    Object.keys(host.tables).length > 0
+      ? hostTablesFromSpec({
           pluginId: opts.pluginId,
           slug: opts.slug,
-          adminSchema: config.adminSchema,
-          indexes: config.indexes,
-          // #635 — the declared projection's tables republish on every write.
-          projectedTables: tables ? [] : Object.keys(def.visitorProjection ?? {}),
+          tables: host.tables,
+          indexes: host.indexes,
           target: adminGrantTarget(roles),
         }).sql
       : null;
-
-  if (!tables) {
-    const live =
-      opts.publicAlways || Object.keys(def.schema).length > 0
-        ? await provisionPluginPublicSchemas(infra, {
-            pluginId: opts.pluginId,
-            slug: opts.slug,
-            schema: def.schema,
-            indexes: def.indexes?.schema,
-            tableKinds: def.tableKinds,
-          })
-        : null;
-    if (configSql !== null)
-      await infra.adapter.provisionPluginAdminSchema({ pluginId: opts.pluginId, sql: configSql });
-    return { live };
-  }
 
   const plugin = { pluginId: opts.pluginId, slug: opts.slug };
   const prepared = await prepareAdminTwins(infra, plugin, tables);
@@ -170,4 +126,16 @@ export async function provisionPluginStorage(
   const moved = await moveLegacyRows(infra, plugin, tables);
   const blocks = await moveBlockLegacyRows(infra, plugin, def.publicOperations ?? [], tables);
   return { live, legacy: { ...moved, ...prepared, history, blocks: { ...blocks, rehashed } } };
+}
+
+/**
+ * Drop a plugin's schema in every public database this process reaches
+ * (uninstall): its outside twins in cms_public and cms_public_staging.
+ */
+export async function dropPluginOutsideSchemas(
+  infra: Pick<PluginHostInfra, "adapter" | "stagingAdapter">,
+  schemaName: string,
+): Promise<void> {
+  await infra.adapter.dropPluginPublicSchema({ schemaName });
+  if (infra.stagingAdapter) await infra.stagingAdapter.dropPluginPublicSchema({ schemaName });
 }

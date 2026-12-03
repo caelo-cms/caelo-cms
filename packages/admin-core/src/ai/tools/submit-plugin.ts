@@ -20,7 +20,8 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     "CORE RULES:\n" +
     "- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n" +
     "- `slug` and `version` must equal the manifest's.\n" +
-    "- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n" +
+    "- Storage: set `manifestFormat: 2` and declare each table once in `tables` with its `direction`: `collect` (visitors insert; rows reach the plugin within `within`), `both` (visitor state with check columns), `publish` (`when: release|now`, the columns visitors read) or `adminOnly` (`draft: true|false`). The plugin reads and writes them with `ctx.adminQuery`; they need no grant. Writes from a chat stay in the chat until it is published.\n" +
+    "- Extra access must be requested + explained: `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does.\n" +
     // #1729 — generated from the status record, so it never offers a grant
     // a runtime-installed plugin cannot get.
     `- Requestable capabilities: ${externallyRequestable()}. Any other is refused.\n` +
@@ -44,7 +45,7 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
         type: "object",
         additionalProperties: true,
         description:
-          "{slug, version, tier: 2, schema (public tables for its own visitor data), operations, optional adminSchema, tools, requestedCapabilities, capabilityReasons, publicOperations, tableKinds, component}. publicOperations entries are {name, kind: read|write, captcha: required|none, inputJsonSchema, reads, writes, rateLimit?: {max, windowSeconds}}; tableKinds gives every schema table one kind (published: visitors read; inbox: visitors only insert; visitor-state: visitors read+write; private: admin only).",
+          "{slug, version, tier: 2, manifestFormat: 2, tables, operations, optional tools, requestedCapabilities, capabilityReasons, publicOperations, component}. tables: {<name>: {description, columns: {<col>: uuid|string|text|int|bool|timestamp|timestamp_nullable|email|hash|jsonb|enum:a,b}, direction, indexes?: [[col, …]], visitors?: {insert: [cols], update?: [cols]}, retention?: {live: '30d'|'forever'}, dailyCap?}}; collect and both tables need visitors, retention and dailyCap. publicOperations entries are {name, kind: read|write, captcha: required|none, inputJsonSchema, reads, writes, rateLimit?: {max, windowSeconds}, run}; a run inserts into a collect or both table, lists a published table or runs a core block.",
       },
       source: {
         type: "string",

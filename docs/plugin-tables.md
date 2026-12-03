@@ -16,22 +16,19 @@ declared sources, regions, module templates) is described in
 
 ## 1. Manifest format 2
 
-A plugin declares `manifestFormat: 2` to use `tables`, `mails`,
-`moduleTemplates` or a declared list source. Without it, any of these
-gets one issue: "set manifestFormat: 2".
-
-With format 2, the format-1 fields are refused, each with its next step:
-`schema` (when not empty), `adminSchema`, `tableKinds`,
-`visitorProjection`, the manifest-level `indexes`,
-`workers[].publicDatabases` and the `cms_admin_schema` capability. Own
-tables need no grant. `mailTemplates` is refused in every manifest
-(#1896): mails are declared in `mails`. `hasStaticRender` and `bakedData`
-are refused in every manifest, whatever its format (#1895): page data is
-a declared list source and a module template
-([plugin-page-data.md](./plugin-page-data.md)).
-
-Package D makes `manifestFormat` required and removes the old fields from
-the SDK.
+Every manifest declares `manifestFormat: 2`; it is required (#1895). A
+manifest of format 1 (no `manifestFormat`, or `1`) gets one issue,
+nothing else: "manifest format 1: rebuild this plugin against the
+current @caelo-cms/plugin-sdk, which writes manifest format 2". The
+fields format 1 used are refused one by one, each with its next step:
+`schema`, `adminSchema`, `tableKinds`, `visitorProjection`, the
+manifest-level `indexes` and `workers[].publicDatabases` (`z.never`),
+and the `cms_admin_schema` capability (a plugin's own tables need no
+grant). A public run's `of` and the `form-fields` check are refused the
+same way (`plugin-sdk/src/public-run.ts`). `mailTemplates` is refused
+(#1896): mails are declared in `mails`. `hasStaticRender` and
+`bakedData` are refused (#1895): page data is a declared list source and
+a module template ([plugin-page-data.md](./plugin-page-data.md)).
 
 | Field | SDK file | Check |
 |---|---|---|
@@ -41,14 +38,23 @@ the SDK.
 | `mails` | `plugin-sdk/src/mails.ts` | `checkMails` |
 | config leaf `type: "emails"` | `plugin-sdk/src/config.ts` | `checkLeaf` |
 
-`checkManifestFormat` runs first. `manifestFromDefinition` carries all new
-fields from the plugin definition into the manifest.
+The format check runs first (`manifestFormatRefusal`, a gate in front of
+the manifest body). `manifestFromDefinition` carries every field from the
+plugin definition into the manifest.
 
 Run references (`aiReadableTables`, `linkResolveReads`,
 `contentFeed.ownRows`, `contentFeed.goneFrom`, `renderOwnRows`,
-`urlTables`, `consentProvider.policyVersion`) resolve against `tables` in
-format 2 and against `adminSchema` in format 1 (`adminTablesOf`). Their
-messages name the field they read.
+`urlTables`, `consentProvider.policyVersion`) resolve against `tables`.
+Their messages name the field they read.
+
+**Stored format-1 artifacts.** A runtime-installed plugin an older release
+approved as format 1 stops at its next load: the error is recorded as
+the plugin's (`plugin_errors`, class `plugin`, no bug-intake report),
+its status stays the Owner's (#1008), and the message names the rebuild
+and `submit_plugin` (`ExternalDeclarationUnavailableError`). The
+installation reviews and Settings → Plugins → Installations list such a
+package as refused with the same text (`storedManifestOf`), and approving
+it is refused. A shipped plugin is rebuilt with its release.
 
 ## 2. Tables
 
@@ -198,7 +204,7 @@ the last error. Plugin health shows it (§2.9).
 
 ### 2.8 Publish
 
-- **release:** the freeze builds the projection map from `tables` (`publish.when === "release"` and its `columns`) instead of `visitorProjection` (`migrations/src/public-projection.ts`). The gateway reads the rows through the published reader.
+- **release:** the freeze builds the projection map from `tables` (`publish.when === "release"` and its `columns`, `releaseProjectionOf`, `migrations/src/public-projection.ts`). The gateway reads the rows through the published reader.
 - **now** and the checks of **both** tables: a change-journal consumer per plugin (`publish-now:<plugin id>`, `tables/publish-now.ts`) brings each row's outside twin in its own environment up to date. A deleted admin row is deleted outside. The broker drains the consumer right after a write to such a table commits, before the write returns. The tick drains every plugin's consumer as the backstop.
 - A both row a visitor changed since its last collect keeps the visitor's values of the checks visitors may update until the collect brings them in.
 - **Check lifetimes:** a `row` check lives while the admin row does. A duration counts from `created_at`, `{ until }` up to that column. The tick expires them: an outside row whose checks all ran out is deleted, otherwise only the expired values become NULL.
@@ -207,9 +213,11 @@ the last error. Plugin health shows it (§2.9).
 ### 2.9 Visitor operations, blocks and health
 
 **Reads.** A visitor run reads each table where its direction says: the
-released rows for a publish release table (`ctx.adminQuery` on the
-gateway, the published reader), the outside twin for a publish now or
-both table. A run never reads a collect table.
+released rows for a publish release table (the published reader), the
+outside twin for a publish now or both table (the gateway's handle on
+them, `PublicRunContext.query`, which only the public side builds). A
+run never reads a collect table, and no plugin code holds either handle:
+a public operation is a declaration core runs (#1340).
 
 **Run checks** (`plugin-sdk/src/public-run-tables.ts`, called by
 `checkPublicSurface`):

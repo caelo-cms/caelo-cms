@@ -3,8 +3,8 @@
 /**
  * P12 PR1.4 — API gateway request handler integration tests.
  *
- * Bootstraps the plugin host with a Tier-1 fixture plugin + provisions
- * its cms_public schema, then drives the gateway's `handleRequest` with
+ * Bootstraps the plugin host with a Tier-1 fixture plugin (the loader
+ * provisions its outside table in cms_public), then drives the gateway's `handleRequest` with
  * synthetic Request objects (no live socket needed). Asserts:
  *   - POST /api/plugin/<slug>/<op> dispatches via runPluginOperation.
  *   - With no consent provider running nobody can have consented to the
@@ -19,17 +19,23 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { publishProjectionOnce, stagingPublicAdapter } from "@caelo-cms/admin-core";
-import { applyPluginLifecycle, bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
+import {
+  publishProjectionOnce,
+  releaseProjectionForTests,
+  stagingPublicAdapter,
+} from "@caelo-cms/admin-core";
+import {
+  applyPluginLifecycle,
+  bootstrap,
+  bootstrapDispatchOnly,
+  resetPluginHost,
+} from "@caelo-cms/plugin-host";
 import { definePlugin, z } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES, sessionCookieValue } from "@caelo-cms/shared";
+import { sessionCookieValue } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { handleRequest, invalidateGatewaySettings, setGatewayAdapter } from "./server.js";
 import { registerTestLiveOrigin, TEST_LIVE_ORIGIN } from "./test-support.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 
 /** #1329 — the admin's adapter on the staging twin of cms_public. */
 const STAGING_ADAPTER = stagingPublicAdapter(process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL ?? "");
@@ -50,15 +56,17 @@ const fixturePlugin = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     notes: {
-      id: "uuid",
-      visitor_id: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Visitors' notes.",
+      columns: { visitor_id: "string", message: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["visitor_id", "message"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
     },
   },
-  tableKinds: { notes: "visitor-state" },
   // Default deny at the visitor boundary: the fixture has to say which
   // operations the gateway may reach. #1340 — each is a declaration.
   publicOperations: [
@@ -67,7 +75,7 @@ const fixturePlugin = definePlugin({
       kind: "write" as const,
       captcha: "none" as const,
       input: z.looseObject({}),
-      reads: ["notes"],
+      reads: [],
       writes: ["notes"],
       run: {
         action: "insert" as const,
@@ -111,28 +119,6 @@ async function wipe(): Promise<void> {
   }
 }
 
-async function provisionSchema(): Promise<void> {
-  const id = await adapter.withAdminTransaction(
-    { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "p" },
-    async (tx) => {
-      const { sql } = await import("drizzle-orm");
-      const rows = (await tx.execute(
-        sql`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`,
-      )) as unknown as { id: string }[];
-      return rows[0]?.id;
-    },
-  );
-  if (!id) throw new Error("plugin row missing");
-  const emitted = schemaFromSpec({
-    target: LIVE_TARGET,
-    tableKinds: fixturePlugin.tableKinds,
-    pluginId: id,
-    slug: SLUG,
-    schema: fixturePlugin.schema,
-  });
-  await adapter.provisionPluginPublicSchema({ pluginId: id, sql: emitted.sql });
-}
-
 /** The fixture plugin's id (its tables' RLS scope). */
 async function fixturePluginId(): Promise<string> {
   const admin = new SQL(ADMIN_URL as string);
@@ -164,14 +150,30 @@ async function storedVisitorId(id: string): Promise<string | null> {
   }
 }
 
-async function bootstrapAndProvision(): Promise<void> {
+/**
+ * The admin registers the fixture (the loader provisions its outside
+ * table) and releases it; then the gateway attaches it, as
+ * the gateway process does: a visitor's call runs on the host that holds
+ * the outside tables (public_role), never on the admin's.
+ */
+async function bootstrapFixture(): Promise<void> {
   await bootstrap({
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: fixturePlugin }],
   });
-  await provisionSchema();
+  // The gateway serves the release (a Stage, then Publish live, #1329).
+  await releaseProjectionForTests(adapter, STAGING_ADAPTER);
+  resetPluginHost();
+  const report = await bootstrapDispatchOnly({
+    infra: { adapter: gatewayAdapter, registry: new OperationRegistry() },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM_ACTOR_ID,
+    testPlugins: [{ definition: fixturePlugin }],
+  });
+  expect(report.loaded.map((p) => p.slug)).toEqual([SLUG]);
+  invalidateGatewaySettings();
 }
 
 beforeAll(async () => {
@@ -227,7 +229,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("dispatches a plugin op without a visitor id when no consent provider runs (#677)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(postReq(`/api/plugin/${SLUG}/save`, { message: "hi" }));
     expect(r.status).toBe(200);
     expect(r.headers.get("set-cookie")).toBeNull();
@@ -244,7 +246,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
     // nothing but a rate limit. Dispatch is default-deny now, and the
     // gateway answers 404 rather than 403 so a prober cannot use the
     // status to confirm that the operation exists.
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(postReq(`/api/plugin/${SLUG}/admin_only`, {}));
     expect(r.status).toBe(404);
     const body = (await r.json()) as { ok: boolean };
@@ -252,7 +254,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("removes a visitor id the browser still holds and ignores it (#677)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     // Shaped like a signed id; whether its signature is valid does not
     // matter — without consent the gateway never reads the id.
     const held = `11111111-1111-4111-8111-111111111111.${Math.floor(Date.now() / 1000)}.${"0".repeat(64)}`;
@@ -271,7 +273,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("does not fail on a malformed cookie header", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(
       postReq(`/api/plugin/${SLUG}/save`, { message: "x" }, "caelo_consent=%E0%A4%A; other=1"),
     );
@@ -279,7 +281,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("returns 404 for an unknown plugin slug", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(postReq(`/api/plugin/test-p12-nope/save`, {}));
     expect(r.status).toBe(404);
     const body = (await r.json()) as { ok: boolean; error: { kind: string } };
@@ -287,7 +289,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("writes no database row for an unknown plugin or operation (#1326)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const counts = async () => {
       const sql = new SQL(PUBLIC_URL);
       try {
@@ -319,7 +321,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("answers every error as { kind, requestId } and logs the details under that id (#1326)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(postReq(`/api/plugin/${SLUG}/save`, "not an object"));
     const body = (await r.json()) as { ok: boolean; error: Record<string, unknown> };
     expect(body.ok).toBe(false);
@@ -329,7 +331,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("refuses a staged page's plugin call on the live gateway: staging posts to its own gateway (#1330)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const asSystem = async (fn: (tx: SQL) => Promise<unknown>) => {
       const sql = new SQL(ADMIN_URL);
       try {
@@ -368,7 +370,7 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("refuses a foreign or a missing Origin, and non-JSON, before dispatch (#1326)", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     for (const [headers, status] of [
       [{ Origin: "https://evil.example" }, 403],
       [{ Origin: "" }, 403],
@@ -384,14 +386,14 @@ describe("api-gateway handleRequest (P12 PR1.4)", () => {
   });
 
   it("returns 503 when the plugin is disabled", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     applyPluginLifecycle(SLUG, "disable");
     const r = await handleRequest(postReq(`/api/plugin/${SLUG}/save`, { message: "x" }));
     expect(r.status).toBe(503);
   });
 
   it("returns 400 for malformed JSON", async () => {
-    await bootstrapAndProvision();
+    await bootstrapFixture();
     const r = await handleRequest(
       new Request(`http://localhost/api/plugin/${SLUG}/save`, {
         method: "POST",

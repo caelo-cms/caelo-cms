@@ -32,7 +32,8 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: {
     list: async (_ctx, args) => {
       calls.push({ op: "list", args });

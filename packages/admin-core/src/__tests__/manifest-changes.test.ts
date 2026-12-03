@@ -25,8 +25,8 @@ describe("#1420 — what a plugin release changes", () => {
   });
 
   it("compares maps by key and treats a field that appears as added entries", () => {
-    expect(describeManifestChanges({}, { tableKinds: { comments: "inbox" } })).toEqual([
-      { area: "Who can reach its tables", added: ["comments"], removed: [], changed: [] },
+    expect(describeManifestChanges({}, { mails: { notify: { description: "x" } } })).toEqual([
+      { area: "Mails it sends, and to whom", added: ["notify"], removed: [], changed: [] },
     ]);
   });
 

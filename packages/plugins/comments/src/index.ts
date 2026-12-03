@@ -212,7 +212,6 @@ export default definePlugin<PluginContextTier1>({
   version: "2.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: COMMENTS_TABLES,
   listSources: [APPROVED_COMMENTS_SOURCE],
   moduleTemplates: [COMMENT_SECTION],

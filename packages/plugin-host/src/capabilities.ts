@@ -33,13 +33,7 @@ import type {
   PluginVisitor,
   PublicOperationDef,
 } from "@caelo-cms/plugin-sdk";
-import {
-  admitsPlugins,
-  type DatabaseAdapter,
-  execute,
-  joinHeldTransaction,
-  pluginAccessOf,
-} from "@caelo-cms/query-api";
+import { admitsPlugins, execute, joinHeldTransaction, pluginAccessOf } from "@caelo-cms/query-api";
 import { BULK_KEYS_MAX, BULK_STORAGE_OPS, BULK_WRITE_MAX } from "./bulk-storage.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { makePluginChatTools, makePluginCollections } from "./collections-host.js";
@@ -67,9 +61,11 @@ import { makePluginAi } from "./plugin-ai.js";
 import { timedPluginOpCall } from "./plugin-runtime-stats.js";
 import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
+import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
+import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
 import { approvedWriteRefusal } from "./tables/approved-writes.js";
 import {
@@ -80,10 +76,9 @@ import {
   tableRulesOf,
 } from "./tables/broker.js";
 import {
-  format2Tables,
   outsideReadableColumns,
   outsideSchemaMapOf,
-  visitorProjectionOf,
+  releaseProjectionOf,
 } from "./tables/definition.js";
 import { TooManyTodayError } from "./tables/door.js";
 import { checkUrlTableWrite, type UrlTableWrite, urlTableRole } from "./url-tables.js";
@@ -94,15 +89,8 @@ export interface MakePluginContextOpts {
   readonly visitorContext?: VisitorContext;
   readonly invocation: PluginInvocation;
   /** #1332 — the visitor operation being served, whose `reads` / `writes`
-   *  are the only public tables `ctx.query` may touch on that call. */
+   *  are the only outside twins the run may touch on that call. */
   readonly publicOperation?: PublicOperationDef;
-  /**
-   * #1333 — which public database `ctx.query` works on (admin side only).
-   * `"staging"` binds it to cms_public_staging and attaches nothing else:
-   * a worker declared `publicDatabases: "each"` recomputing the staging
-   * site's derived rows from the staging site's own visitors.
-   */
-  readonly publicTarget?: "live" | "staging";
   /**
    * #1729 — what the call is for when its origin does not say it (a
    * change-journal batch or a rebuild chunk, dispatch.ts). Kept off
@@ -135,34 +123,18 @@ export type SessionMutation =
  * runtime-authored plugins and an extended PluginContextTier1 for
  * release-signed plugins (with only the requested capability handles
  * attached) — provenance is the ceiling, the capability set the grant.
+ * On the API gateway the context also carries the outside-twin handle the
+ * declared runs use (`PublicRunContext`).
  */
 export async function makePluginContext(
   opts: MakePluginContextOpts,
-): Promise<PluginContext | PluginContextTier1> {
+): Promise<PluginContext | PluginContextTier1 | PublicRunContext> {
   const { plugin, infra, visitorContext, invocation } = opts;
   const requested = new Set<PluginCapability>(plugin.definition.requestedCapabilities ?? []);
   if (invocation.origin === "visitor" && !opts.publicOperation) {
     // Dispatch resolves the contract before it builds a visitor context;
     // without one there is nothing to bound the call's table access by.
     throw new Error("a visitor call needs its declared public operation");
-  }
-
-  if (opts.publicTarget === "staging") {
-    if (isPublicSideHost(infra) || !infra.stagingAdapter) {
-      throw new Error(
-        `plugin "${plugin.slug}": a staging-database run needs the admin's adapter on cms_public_staging (PluginHostInfra.stagingAdapter)`,
-      );
-    }
-    const stagingAdapter = infra.stagingAdapter;
-    return {
-      query: makePluginQuery(plugin, infra, invocation, undefined, stagingAdapter),
-      api: makePluginApi(plugin, infra),
-      theme: makePluginTheme(),
-      visitor: makePluginVisitor(undefined),
-      captcha: makePluginCaptcha(undefined),
-      invocation: Object.freeze({ ...invocation }),
-      ...importsHandle(plugin, infra, "staging"),
-    };
   }
 
   // #1645 — the plugin's own configuration, on every admin-side origin. The
@@ -216,14 +188,6 @@ export async function makePluginContext(
       ? { feed: makePluginFeed(plugin, infra) }
       : {};
   const baseCtx: PluginContext = {
-    query: makePluginQuery(
-      plugin,
-      infra,
-      invocation,
-      opts.publicOperation,
-      undefined,
-      opts.sandboxKind,
-    ),
     api: makePluginApi(plugin, infra),
     theme: makePluginTheme(),
     visitor: makePluginVisitor(visitorContext),
@@ -234,7 +198,7 @@ export async function makePluginContext(
     ...chatToolsHandle,
     ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
-      ? importsHandle(plugin, infra, importViewOf(invocation, opts.publicTarget))
+      ? importsHandle(plugin, infra, importViewOf(invocation))
       : {}),
   };
 
@@ -242,13 +206,12 @@ export async function makePluginContext(
   // Owner approved for this exact artifact (§14.5): author handles never on
   // a render or visitor call, for a human only when they may author
   // content, and private storage on main in the calls that act for nobody.
-  // Epic #1893 — a format-2 plugin's own `tables` are its base: its
-  // storage handle needs no `cms_admin_schema` grant (docs/plugin-tables.md).
-  const ownTables = format2Tables(plugin.definition) !== null;
+  // Epic #1893 — a plugin's own `tables` are its base: its storage handle
+  // needs no grant (docs/plugin-tables.md).
+  const released = Object.keys(releaseProjectionOf(plugin.definition.tables)).length > 0;
   if (plugin.provenance === "runtime-authored") {
     const approval = plugin.externalApproval;
     if (!approval) return baseCtx;
-    const grantedStorage = ownTables || approval.capabilities.includes("cms_admin_schema");
     // The declared purposes are manifest metadata, not author data: a
     // granted consent provider reads them on every origin — the gateway
     // asks for its rule as `system`, never on someone's behalf.
@@ -257,14 +220,16 @@ export async function makePluginContext(
     )
       ? { ...baseCtx, consentPurposes: makePluginConsentPurposes() }
       : baseCtx;
-    // #635 — the gateway reads the private columns the manifest publishes
-    // to visitors (`visitorProjection`), read-only, as for a shipped plugin;
-    // a declared public operation is core code running on this handle.
+    // #635 — the gateway reads the released columns of the plugin's
+    // `publish: { when: "release" }` tables, read-only, as for a shipped
+    // plugin; a declared public operation is core code running on these
+    // handles.
     if (isPublicSideHost(infra)) {
-      const gatewayCtx: Mutable<PluginContextTier1> = { ...consentCtx };
-      if (grantedStorage && Object.keys(visitorProjectionOf(plugin.definition)).length > 0) {
-        gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
-      }
+      const gatewayCtx: Mutable<PublicRunContext> = {
+        ...consentCtx,
+        query: makePluginQuery(plugin, infra, invocation, opts.publicOperation),
+      };
+      if (released) gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
       return gatewayCtx;
     }
     // #1729 (§7.1) — core operations through the cms_admin broker: only
@@ -294,11 +259,14 @@ export async function makePluginContext(
     // journal batch on a chat's branch, whose writes land on that branch
     // and are staged with it (§5.2).
     const journalWork = opts.sandboxKind === "journal" || opts.sandboxKind === "rebuild";
+    // Its own tables need no grant (epic #1893); a plugin without any has
+    // nothing for the handle to reach, so it gets none on any call.
+    const ownTables = Object.keys(plugin.definition.tables).length > 0;
     if (
       !visitorContext &&
       ((UNATTENDED_ORIGINS.has(invocation.origin) && !invocation.chatBranchId) || journalWork)
     ) {
-      return grantedStorage
+      return ownTables
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -311,7 +279,7 @@ export async function makePluginContext(
     // refuse every write from a render (`assertAuthoring`, the cms
     // broker's pluginAccess rule), so a page view never changes data.
     if (!visitorContext && invocation.origin === "render") {
-      return grantedStorage
+      return ownTables
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -319,7 +287,7 @@ export async function makePluginContext(
         : callCtx;
     }
     if (visitorContext || !AUTHORING_ORIGINS.has(invocation.origin)) return nonAuthorCtx;
-    const wantsStorage = grantedStorage;
+    const wantsStorage = ownTables;
     const wantsFiles = approval.capabilities.includes("private_files");
     // Image generation stores its results as private files, so it needs both.
     const wantsImages = wantsFiles && approval.capabilities.includes("image_generation");
@@ -352,21 +320,20 @@ export async function makePluginContext(
   // public gateway (which asks the provider for its rule) and the admin.
   if (requested.has("consent_provider")) tier1.consentPurposes = makePluginConsentPurposes();
   if (isPublicSideHost(infra)) {
-    // #635 — the public gateway has no cms_admin login. Private storage is
-    // the read-only published `visitorProjection`; `ctx.cms` reaches only
-    // the gateway's own registry (core ops backed by cms_public). Handles
-    // that need the authoring database (events, AI, files,
-    // fonts, media) are not attached at all, so a visitor operation that
-    // reaches for one fails at the plugin, by name. Neither is mail: the
+    // #635 — the public gateway has no cms_admin login. The plugin's tables
+    // are their outside twins (`query`) and the read-only released rows
+    // (`adminQuery`); `ctx.cms` reaches only the gateway's own registry
+    // (core ops backed by cms_public). Handles that need the authoring
+    // database (events, AI, files, fonts, media) are not attached at all,
+    // so a run that reaches for one fails, by name. Neither is mail: the
     // gateway sends a visitor write's declared mails itself.
-    if (requested.has("cms_admin")) tier1.cms = makePluginCms(plugin, infra, invocation, {});
-    if (
-      requested.has("cms_admin_schema") ||
-      (ownTables && Object.keys(visitorProjectionOf(plugin.definition)).length > 0)
-    ) {
-      tier1.adminQuery = makeProjectedAdminQuery(plugin, infra);
-    }
-    return tier1;
+    const gatewayCtx: Mutable<PublicRunContext> = {
+      ...tier1,
+      query: makePluginQuery(plugin, infra, invocation, opts.publicOperation),
+    };
+    if (requested.has("cms_admin")) gatewayCtx.cms = makePluginCms(plugin, infra, invocation, {});
+    if (released) gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
+    return gatewayCtx;
   }
   if (requested.has("cms_admin")) {
     // One plugin model (CLAUDE.md §2): a shipped plugin that names its core
@@ -379,9 +346,7 @@ export async function makePluginContext(
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
   }
-  if (requested.has("cms_admin_schema") || ownTables) {
-    tier1.adminQuery = makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind);
-  }
+  tier1.adminQuery = makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind);
   if (requested.has("ai_provider") && infra.aiProvider) {
     tier1.ai = makePluginAi(plugin, infra, invocation);
   }
@@ -533,22 +498,17 @@ interface QueryScope {
   readonly label: string;
   /** #1729 — the call's kind when its origin does not say it (MakePluginContextOpts.sandboxKind). */
   readonly kind?: SandboxKind;
-  /** Which manifest map declares the reachable tables. */
-  readonly schemaLabel: "schema" | "adminSchema" | "tables";
-  /** Epic #1893 — a format-2 plugin's table rules (admin pool only, tables/broker.ts). */
+  /** Epic #1893 — the plugin's table rules (admin pool only, tables/broker.ts). */
   readonly rules?: TableRules;
   /**
-   * Epic #1893 — public pool of a format-2 plugin: its tables, whose
-   * outside twins the handle reaches (the gateway's runs and blocks);
-   * null on the admin side, where every table goes through ctx.adminQuery.
+   * Epic #1893 — public pool: the plugin's tables, whose outside twins the
+   * handle reaches (the gateway's runs and blocks).
    */
-  readonly outside?: PluginTables | null;
+  readonly outside?: PluginTables;
   readonly schemaMap: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly pool: "public" | "admin";
   /** #1332 — on a visitor call, the contract bounding which tables it reaches. */
   readonly publicOperation?: PublicOperationDef;
-  /** #1333 — the adapter of the public database to use; the host's own unless given. */
-  readonly adapter?: DatabaseAdapter;
 }
 
 /**
@@ -617,32 +577,9 @@ function makeScopedQuery(
         `${scope.label}.${method}: plugin "${plugin.slug}" cannot write from a render call — render hooks only read; write from a chat tool, the Owner panel, a worker or onActivate`,
       );
     }
-    // #1729 (decision Q12) — a change-journal batch on main sees staged
-    // content, and a rebuild reads the whole source: copying either into a
-    // public table would show visitors what is not published. For every
-    // plugin, as for observers and batches below.
-    if (scope.pool !== "admin" && (scope.kind === "journal" || scope.kind === "rebuild")) {
-      throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${scope.kind === "journal" ? "a change-journal batch" : "a change-journal rebuild"} — it can see staged work, and visitors would see it before Publish live; keep derived state in private storage, or write public rows from a worker`,
-      );
-    }
-    if (scope.pool !== "admin" && (invocation.origin === "feed" || invocation.origin === "batch")) {
-      throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${invocation.origin === "feed" ? "a content-feed call" : "a batch job"} — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
-      );
-    }
-    if (scope.pool !== "admin") {
-      // Public tables hold visitor data and have no branch: a write from a
-      // chat would go live before publish. Installed plugins keep chat
-      // work in private storage (which branches); visitors, the Owner
-      // panel and actions approved by someone who may publish write live.
-      if (plugin.externalApproval && invocation.chatBranchId) {
-        throw new Error(
-          `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from a chat — they are live visitor data; keep chat work in private storage (adminQuery)`,
-        );
-      }
-      return;
-    }
+    // The public pool exists only on the API gateway, where core's
+    // declared runs write visitors' rows into the outside twins.
+    if (scope.pool !== "admin") return;
     if (invocation.origin === "visitor") {
       throw new Error(
         `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its private storage from a ${invocation.origin} call — write from a chat tool, the Owner panel, a worker or onActivate`,
@@ -653,7 +590,7 @@ function makeScopedQuery(
   /**
    * #1332 — a visitor call reaches only the tables its operation declares:
    * `reads` for `list`, `writes` for every write. The database grants by
-   * table kind are the boundary (the gateway is assumed compromised); this
+   * table direction are the boundary (the gateway is assumed compromised); this
    * keeps an honest plugin's declaration exact, so the manifest the Owner
    * reviewed says what the operation does.
    */
@@ -669,18 +606,29 @@ function makeScopedQuery(
     }
   }
 
+  /**
+   * #1659 — an upsert's own contract first (the key names 1–4 columns in
+   * their spelling, `id` is never written), so the plugin reads why its
+   * key cannot name one row, not only which value a column refuses.
+   */
+  function assertUpsertKey(
+    method: string,
+    columns: Record<string, string>,
+    key: Readonly<Record<string, unknown>>,
+    values: Readonly<Record<string, unknown>>,
+  ): void {
+    const checked = upsertKeyOf(`${scope.label}.${method}`, columns, key, values);
+    if (typeof checked === "string") throw new Error(checked);
+  }
+
   /** The table's declared column map, or a loud error naming the plugin. */
   function tableColumns(method: string, table: string): Record<string, string> {
-    if (scope.outside === null)
-      throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" declares \`tables\` (manifest format 2) — read and write them through ctx.adminQuery`,
-      );
     validateIdent(table, "table");
     assertDeclaredAccess(method, table);
     const declared = declaredColumnsIn(scope.schemaMap, table);
     if (!declared) {
       throw new Error(
-        `${scope.label}.${method}: table "${table}" not declared in plugin "${plugin.slug}".${scope.schemaLabel}`,
+        `${scope.label}.${method}: table "${table}" not declared in plugin "${plugin.slug}".tables${scope.pool === "public" ? " with an outside twin" : ""}`,
       );
     }
     return Object.fromEntries(declared);
@@ -695,7 +643,7 @@ function makeScopedQuery(
     for (const k of keys) {
       if (!(k in columns)) {
         throw new Error(
-          `${scope.label}.${method}: column "${k}" not declared in plugin "${plugin.slug}".${scope.schemaLabel}.${table}`,
+          `${scope.label}.${method}: column "${k}" not declared in plugin "${plugin.slug}".tables.${table}`,
         );
       }
       validateIdent(k, "column");
@@ -704,7 +652,7 @@ function makeScopedQuery(
 
   const rules = scope.pool === "admin" ? scope.rules : undefined;
   const tablesInfra = {
-    adapter: scope.adapter ?? infra.adapter,
+    adapter: infra.adapter,
     ...(infra.stagingAdapter ? { stagingAdapter: infra.stagingAdapter } : {}),
     registry: infra.registry,
   };
@@ -807,7 +755,7 @@ function makeScopedQuery(
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
     const input = withImports(opName, rawInput);
     const r = await timedPluginOpCall(plugin.slug, opName, () =>
-      execute(infra.registry, scope.adapter ?? infra.adapter, ctx, opName, input),
+      execute(infra.registry, infra.adapter, ctx, opName, input),
     );
     if (!r.ok) {
       throw new Error("message" in r.error ? String(r.error.message) : r.error.kind);
@@ -834,8 +782,7 @@ function makeScopedQuery(
       return perform();
     }
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
-    const adapter = scope.adapter ?? infra.adapter;
-    return adapter.withAdminTransaction(
+    return infra.adapter.withAdminTransaction(
       ctx,
       () =>
         joinHeldTransaction(async () => {
@@ -1119,6 +1066,7 @@ function makeScopedQuery(
             assertAuthoring("upsert");
             const columns = tableColumns("upsert", tableStr);
             assertApprovedWrite("upsert", tableStr);
+            assertUpsertKey("upsert", columns, key, values);
             assertDeclared("upsert", tableStr, columns, [
               ...Object.keys(key),
               ...Object.keys(values),
@@ -1211,6 +1159,7 @@ function makeScopedQuery(
             const columns = tableColumns("upsertMany", table);
             assertApprovedWrite("upsertMany", table);
             for (const r of rows) {
+              assertUpsertKey("upsertMany", columns, r.key, r.values);
               assertDeclared("upsertMany", table, columns, [
                 ...Object.keys(r.key),
                 ...Object.keys(r.values),
@@ -1279,36 +1228,33 @@ function makeScopedQuery(
   return handle;
 }
 
+/**
+ * Epic #1893 — the gateway's handle on the outside twins of the plugin's
+ * tables, for core's declared runs and blocks ({@link PublicRunContext}).
+ * Built only on the public side.
+ */
 function makePluginQuery(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
   invocation: PluginInvocation,
   publicOperation: PublicOperationDef | undefined,
-  adapter?: DatabaseAdapter,
-  kind?: SandboxKind,
 ): PluginQuery {
-  // Epic #1893 — a format-2 plugin's public handle reaches the outside
-  // twins of its tables, and only on the public side.
-  const tables = format2Tables(plugin.definition);
-  const outside = tables ? (isPublicSideHost(infra) ? tables : null) : undefined;
+  const tables = plugin.definition.tables;
   return makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.query",
-    schemaLabel: tables ? "tables" : "schema",
-    schemaMap: tables ? outsideSchemaMapOf(tables) : plugin.definition.schema,
+    schemaMap: outsideSchemaMapOf(tables),
     pool: "public",
-    ...(outside !== undefined ? { outside } : {}),
+    outside: tables,
     ...(publicOperation ? { publicOperation } : {}),
-    ...(adapter ? { adapter } : {}),
-    ...(kind ? { kind } : {}),
   });
 }
 
 /**
- * #389 — the plugin's OWN cms_admin schema handle. Identical surface to
- * ctx.query, routed through the ADMIN pool with the same per-plugin
- * session vars, reaching only tables declared in `adminSchema` (their
- * RLS policies scope rows to this plugin's id). Attached by
- * makePluginContext only when the manifest holds `cms_admin_schema`.
+ * The plugin's own `tables`: their admin twins in its cms_admin schema,
+ * routed through the ADMIN pool with the per-plugin session vars (their
+ * RLS policies scope rows to this plugin's id). Every plugin holds it
+ * without a grant (epic #1893); makePluginContext attaches it where the
+ * call may read or write the plugin's data.
  */
 function makePluginAdminQuery(
   plugin: LoadedPlugin,
@@ -1317,14 +1263,12 @@ function makePluginAdminQuery(
   /** #1705 — the call's kind: a change-journal batch's writes are the system's. */
   kind: SandboxKind | undefined,
 ): HostAdminQuery {
-  // Epic #1893 — a format-2 plugin reaches the admin twins of its `tables`.
   const rules = tableRulesOf(plugin.definition);
   const handle = makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.adminQuery",
-    schemaLabel: rules ? "tables" : "adminSchema",
-    schemaMap: rules ? rules.schemaMap : (plugin.definition.adminSchema ?? {}),
+    schemaMap: rules.schemaMap,
     pool: "admin",
-    ...(rules ? { rules } : {}),
+    rules,
     ...(kind ? { kind } : {}),
   });
   const {

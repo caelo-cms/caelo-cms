@@ -4,9 +4,10 @@
  * #1332 — the public surface of every shipped plugin, pinned.
  *
  * The snapshot holds what a visitor can reach: each public operation's
- * kind, captcha, rate limit, input JSON Schema and tables, each table's
- * kind and the privileges the visitor role gets from it, the host
- * services the plugin requires, and the mails it may queue (#1337). A change to any of it fails this test
+ * kind, captcha, rate limit, input JSON Schema and tables, each outside
+ * table's direction, the columns visitors insert and its daily cap, the
+ * host services the plugin requires, and the mails a visitor's write makes
+ * the gateway send. A change to any of it fails this test
  * until the snapshot is updated in the same PR (`bun test --update-snapshots`),
  * so a reviewer sees the new surface in the diff. Every such change is a
  * new manifest digest, which the Owner approves again (CLAUDE.md §2).
@@ -19,7 +20,6 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { VISITOR_TABLE_PRIVILEGES } from "@caelo-cms/plugin-sandbox";
 import {
   approvedWriteTables,
   manifestFromDefinition,
@@ -68,40 +68,29 @@ describe("shipped plugins' public surface (#1332)", () => {
       const m = manifestFromDefinition(def);
       const surface = {
         publicOperations: m.publicOperations ?? [],
-        tables: Object.fromEntries(
-          Object.entries(m.tableKinds ?? {}).map(([table, kind]) => [
-            table,
-            { kind, visitorPrivileges: VISITOR_TABLE_PRIVILEGES[kind] },
-          ]),
-        ),
         requires: m.requires ?? [],
         // #1432 — an operation one-click reaches without a proof-of-work.
         mailUnsubscribe: m.mailUnsubscribe ?? null,
-        // Epic #1893 — a format-2 plugin's tables have no table kind: what a
-        // visitor reaches is each outside table's direction (what is
-        // collected, what is published), the columns visitors insert and
-        // the door's daily cap; the declared mails, which say what a
-        // visitor's write makes the gateway send; and the tables only a
-        // person's approval changes (writes: "approved"), such as who
+        // Epic #1893 — what a visitor reaches is each outside table's
+        // direction (what is collected, what is published), the columns
+        // visitors insert and the door's daily cap; the declared mails, which
+        // say what a visitor's write makes the gateway send; and the tables
+        // only a person's approval changes (writes: "approved"), such as who
         // receives visitors' messages.
-        ...(m.manifestFormat === 2
-          ? {
-              outsideTables: Object.fromEntries(
-                Object.entries(m.tables ?? {})
-                  .filter(([, decl]) => !("adminOnly" in decl.direction))
-                  .map(([table, decl]) => [
-                    table,
-                    {
-                      direction: decl.direction,
-                      visitorsInsert: decl.visitors?.insert ?? [],
-                      dailyCap: decl.dailyCap ?? null,
-                    },
-                  ]),
-              ),
-              mails: m.mails ?? {},
-              approvedWriteTables: approvedWriteTables(m.tables),
-            }
-          : {}),
+        outsideTables: Object.fromEntries(
+          Object.entries(m.tables)
+            .filter(([, decl]) => !("adminOnly" in decl.direction))
+            .map(([table, decl]) => [
+              table,
+              {
+                direction: decl.direction,
+                visitorsInsert: decl.visitors?.insert ?? [],
+                dailyCap: decl.dailyCap ?? null,
+              },
+            ]),
+        ),
+        mails: m.mails ?? {},
+        approvedWriteTables: approvedWriteTables(m.tables),
       };
       expect(surface).toMatchSnapshot();
     });

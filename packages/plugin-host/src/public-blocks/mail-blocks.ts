@@ -11,11 +11,8 @@
  * format 2 now (`opt-in-tables.ts`), which reuses this one.
  */
 
-import {
-  mailUnsubscribeRecipient,
-  type PluginContextTier1,
-  PublicOperationError,
-} from "@caelo-cms/plugin-sdk";
+import { mailUnsubscribeRecipient, PublicOperationError } from "@caelo-cms/plugin-sdk";
+import type { PublicRunContext } from "../public-run-context.js";
 
 function option(options: Readonly<Record<string, unknown>>, key: string): string {
   const v = options[key];
@@ -24,7 +21,7 @@ function option(options: Readonly<Record<string, unknown>>, key: string): string
 }
 
 async function unsubscribe(
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   args: unknown,
   options: Readonly<Record<string, unknown>>,
 ): Promise<unknown> {

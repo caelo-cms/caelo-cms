@@ -32,7 +32,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
-  loadedVisitorProjections,
+  loadedReleaseProjections,
   registerAdminOps,
   releaseProjectionForTests,
   stagingPublicAdapter,
@@ -95,8 +95,17 @@ const echoPlugin = definePlugin<PluginContextTier1>({
   version: "0.0.1",
   tier: 1,
   // #1340 — a declared insert of the visitor id it was handed, nothing else.
-  schema: { seen: { id: "uuid", visitor_id: "string", created_at: "timestamp" } },
-  tableKinds: { seen: "inbox" },
+  manifestFormat: 2,
+  tables: {
+    seen: {
+      description: "The visitor ids it was handed.",
+      columns: { visitor_id: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["visitor_id"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+  },
   publicOperations: [
     {
       name: "whoami",
@@ -193,7 +202,7 @@ async function setCaptcha(provider: "off" | "pow"): Promise<void> {
  * Every loaded plugin's declared projection (#1329: a release freezes all
  * of them), captured right after the admin side's boot.
  */
-let LOADED: ReturnType<typeof loadedVisitorProjections> = new Map();
+let LOADED: ReturnType<typeof loadedReleaseProjections> = new Map();
 
 /** The admin's outbox drain (#635): publish what changed, then the gateway drops its caches. */
 async function publish(): Promise<void> {
@@ -369,7 +378,7 @@ beforeAll(async () => {
   await registerTestLiveOrigin(ADMIN_URL as string);
   // #1329 — plugin data follows the release: everything loaded here is
   // released at once, and again after each change (`publish`).
-  LOADED = loadedVisitorProjections();
+  LOADED = loadedReleaseProjections();
   await releaseProjectionForTests(adminAdapter, STAGING_ADAPTER, LOADED);
   resetPluginHost();
   pluginIds = await asAdmin(async (tx) => {

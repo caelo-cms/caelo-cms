@@ -241,7 +241,6 @@ const PLUGIN = definePlugin<PluginContextTier1>({
   tier: 1,
   version: "1.0.0",
   manifestFormat: 2,
-  schema: {},
   tables: TABLES,
   requestedCapabilities: ["email"],
   requires: ["email"],

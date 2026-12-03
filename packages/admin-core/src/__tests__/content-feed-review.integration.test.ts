@@ -85,12 +85,20 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
     slug: SLUG,
     version: "1.0.0",
     tier: 1,
-    schema: {},
-    adminSchema: {
-      notes: { id: "uuid", page_id: "uuid", title: "text" },
-      glossary: { id: "uuid", term: "text" },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { page_id: "uuid", title: "text" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["page_id"]],
+      },
+      glossary: {
+        description: "glossary.",
+        columns: { term: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
     },
-    indexes: { adminSchema: { notes: [["page_id"]] } },
     entityConfig: {
       page: {
         flagged: {
@@ -102,7 +110,7 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
         },
       },
     },
-    requestedCapabilities: ["page_output", "cms_admin_schema"],
+    requestedCapabilities: ["page_output"],
     contentFeed: {
       operation: "feed",
       subscriptions: [

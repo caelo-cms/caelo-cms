@@ -40,7 +40,6 @@ const base = {
   version: "2.0.0",
   tier: 1 as const,
   manifestFormat: 2 as const,
-  schema: {},
   tables,
   operations: { tidy: async () => ({}) },
   requires: ["email" as const],
@@ -107,17 +106,6 @@ describe("format-2 manifest", () => {
     expect(m.listSources?.[0]?.name).toBe("approved_entries");
     expect(m.moduleTemplates?.[0]?.name).toBe("entry-list");
     expect(Object.keys(m.mails ?? {})).toEqual(["new_submission", "receipt"]);
-  });
-
-  it("asks for manifestFormat: 2 when tables are declared without it", () => {
-    const { manifestFormat: _, ...rest } = base;
-    expect(() => manifestFromDefinition(rest)).toThrow("set manifestFormat: 2");
-  });
-
-  it("refuses format-1 fields next to tables", () => {
-    expect(() =>
-      manifestFromDefinition({ ...base, adminSchema: { extra: { a: "string" } } }),
-    ).toThrow("adminSchema is manifest format 1");
   });
 
   it("resolves run references against tables and names tables in the message", () => {

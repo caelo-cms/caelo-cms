@@ -46,7 +46,8 @@ const probe: PluginManifest = {
   slug: "parity-probe",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["run"],
   hasBuildData: false,
   hasDeferrals: false,
@@ -140,7 +141,14 @@ async function fixtureManifest(): Promise<PluginManifest> {
     skills: search.skills,
     // Epic #1893 — the shipped plugins moved to manifest format 2 one by
     // one, so the format-1 private storage is a literal of the same shape.
-    adminSchema: { notes: { title: "string", body: "string" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { title: "string", body: "string" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     workers: search.workers,
     listTypes: search.listTypes,
     listSources: consent.listSources,
@@ -236,13 +244,6 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(externalDeclarations({ ...probe, contentFeed } as never).contentFeed).toEqual(
       contentFeed,
     );
-  },
-  cms_admin_schema: async () => {
-    const fake = fakeHandle(["list"], [{ id: ID }]);
-    expect(
-      await sandboxed(`return ctx.adminQuery.list("notes", {})`, { adminQuery: fake.handle }),
-    ).toEqual([{ id: ID }]);
-    expect(fake.calls).toEqual(["list"]);
   },
   font_assets: async () => {
     const fake = fakeHandle(["find"], { fonts: [], hasMore: false });
@@ -692,7 +693,6 @@ describe("#1729 — every capability is brokered for external plugins or tracked
   it("the definition carries the data declarations core reads for any plugin (§10)", () => {
     const declared = {
       listExt: { field: { type: "object", additionalProperties: false, properties: {} } },
-      visitorProjection: { notes: ["body"] },
       component: { tag: "parity-probe-widget", shadowMode: "open" },
     } as const;
     const declarations = externalDeclarations({
