@@ -79,17 +79,17 @@ that was live already, dated as the sitemap dated it until then
 announced, because IndexNow asks not to submit changes from before it was set
 up.
 
-What plugins bake into a page (`staticRender`: approved comments) is a
-second fingerprint next to it, `plugin_fingerprint`:
-the visible content of every plugin region of the finished page. A plugin
-renders one region per page wherever its placeholder sits, so all of them
-count, header and footer included. Either fingerprint moving is a change.
+What plugins show on a page (approved comments, declared page data,
+docs/plugin-page-data.md) is a second fingerprint next to it,
+`plugin_fingerprint`: the visible content of every page-data region of the
+finished page, header and footer included. Either fingerprint moving is a
+change.
 
-Plugin content takes a second road live. A Stage bakes it like everything
-else. Between Publish lives the plugin-data build (#1155) re-bakes the
-regions of the pages a plugin names (a newly approved comment) into the live
-files on the scheduler tick. It follows the same rule: it takes the plugin
-fingerprint of each re-baked page from its live file, appends a `changed`
+Plugin content takes a second road live. A Stage renders it like everything
+else. Between Publish lives the plugin-data build (#1155) renders the
+regions of the pages whose rows changed (a newly approved comment) into the
+live files on the scheduler tick. It follows the same rule: it takes the plugin
+fingerprint of each re-rendered page from its live file, appends a `changed`
 row dated when the content went live for every page that moved, brings that
 page's `<lastmod>` and feed entry up to date in the live `sitemap.xml` and
 `feed.xml` (and, on an article page, its `article:modified_time`,

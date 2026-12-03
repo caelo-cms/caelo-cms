@@ -80,8 +80,6 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     // Epic #1893 part C — the mails the gateway sends on a visitor's write
     // and for a block (a shipped and an installed plugin alike).
     ...(m.mails ? { mails: m.mails } : {}),
-    // #1155 — which visitor operations mark a page's baked output stale.
-    ...(m.bakedData ? { bakedData: m.bakedData } : {}),
     ...(m.collections ? { collections: m.collections } : {}),
     ...(m.collectionOperations ? { collectionOperations: m.collectionOperations } : {}),
     // #1654 — the gateway runs a declared conversation with core code; its

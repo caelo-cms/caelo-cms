@@ -301,7 +301,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   gateway_refresh_state: RUNTIME,
   redirect_changes:
     "which transactions changed redirects, folded by the redirect sync; the journaled redirects table is the source",
-  static_bakes: "derived build output of plugin-baked regions",
+  static_bakes:
+    "retired with the static render (#1895): nothing reads or writes it; a contract release drops it",
   // Epic #1893 part B — page data regions (migration 1050).
   deploy_source_templates:
     "build output like deploy_runs: the frozen region templates a run's files carry, written by its build",

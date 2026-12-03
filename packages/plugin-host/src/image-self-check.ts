@@ -44,7 +44,6 @@ const PROBE_MANIFEST: PluginManifest = pluginManifest.parse({
   tier: 2,
   schema: {},
   operations: ["echo"],
-  hasStaticRender: false,
 });
 
 const PROBE_SOURCE = `import { definePlugin } from "@caelo-cms/plugin-sdk";

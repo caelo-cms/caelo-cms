@@ -21,7 +21,6 @@ const manifest: PluginManifest = {
   tier: 2,
   schema: {},
   operations: ["tick"],
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,

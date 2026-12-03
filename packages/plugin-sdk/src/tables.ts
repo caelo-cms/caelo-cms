@@ -810,8 +810,6 @@ export function checkManifestFormat(
     readonly tableKinds?: Readonly<Record<string, unknown>>;
     readonly visitorProjection?: Readonly<Record<string, unknown>>;
     readonly indexes?: unknown;
-    readonly hasStaticRender?: boolean;
-    readonly bakedData?: unknown;
     readonly mailTemplates?: Readonly<Record<string, unknown>>;
     readonly workers?: ReadonlyArray<{ readonly publicDatabases?: unknown }>;
     readonly requestedCapabilities?: ReadonlyArray<string>;
@@ -849,16 +847,6 @@ export function checkManifestFormat(
       'use direction { publish: { when: "release", columns } }',
     ],
     ["indexes", m.indexes !== undefined, "declare indexes on their table (tables.<name>.indexes)"],
-    [
-      "hasStaticRender",
-      m.hasStaticRender === true,
-      "declare a list source over a table (from: { table, … }) and ship a module template",
-    ],
-    [
-      "bakedData",
-      m.bakedData !== undefined,
-      "a declared list source's regions are re-rendered when its rows change",
-    ],
     ["mailTemplates", m.mailTemplates !== undefined, "declare mails"],
   ];
   for (const [field, present, next] of old) {

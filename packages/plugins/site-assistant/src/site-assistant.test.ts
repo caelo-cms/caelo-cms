@@ -108,7 +108,6 @@ describe("the site assistant's declaration", () => {
     expect(manifest.schema).toEqual({});
     for (const field of ["adminSchema", "tableKinds", "indexes", "workers"])
       expect(Object.hasOwn(manifest, field)).toBe(false);
-    expect(manifest.hasStaticRender).toBe(false);
     expect(manifest.requestedCapabilities).not.toContain("cms_admin_schema");
     expect(manifest.requestedCapabilities).not.toContain("background_workers");
     expect(manifest.tables?.gaps?.direction).toEqual({ adminOnly: { draft: false } });

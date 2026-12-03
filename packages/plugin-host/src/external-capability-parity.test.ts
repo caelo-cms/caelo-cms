@@ -48,7 +48,6 @@ const probe: PluginManifest = {
   tier: 2,
   schema: {},
   operations: ["run"],
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,
@@ -632,7 +631,6 @@ describe("#1729 — every capability is brokered for external plugins or tracked
     // A well-formed value per declaration: the refusal must come from the
     // record, not from a manifest that fails its shape.
     const sample: Readonly<Record<string, unknown>> = {
-      hasStaticRender: true,
       imports: [
         {
           kind: "probe_rows",

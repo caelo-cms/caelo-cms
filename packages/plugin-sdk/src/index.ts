@@ -26,13 +26,7 @@
  * module and ONLY this module — the validator enforces it.
  */
 
-import type {
-  FontMetadata,
-  FontRef,
-  PageUrlStyle,
-  RenderImportView,
-  RobotsRules,
-} from "@caelo-cms/shared";
+import type { FontMetadata, FontRef, RenderImportView, RobotsRules } from "@caelo-cms/shared";
 // The list model only (Zod underneath): the SDK is bundled into the
 // plugin sandbox with everything it imports at runtime.
 import {
@@ -1358,41 +1352,6 @@ export interface DeclaredConsentPurpose {
   }>;
 }
 
-/**
- * #1155 — where a baked-data trigger finds the pages it changed: a key of
- * the operation's arguments or of its result, holding one page id or a
- * list of them.
- */
-export const bakedDataPageIds = z
-  .object({
-    from: z.enum(["args", "result"]),
-    key: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
-  })
-  .strict();
-
-/** One operation whose success changes what `staticRender` bakes. */
-export const bakedDataTrigger = z
-  .object({
-    operation: z.string().min(1).max(120),
-    pageIds: bakedDataPageIds,
-  })
-  .strict();
-
-/**
- * #1155 — see `PluginDefinition.bakedData`. Data only, no capability: it
- * asks the host to refresh this plugin's own bakes, nothing else.
- */
-export const pluginBakedData = z
-  .object({
-    /** What is baked, in a sentence the Owner and the AI read. */
-    description: z.string().trim().min(1).max(300),
-    triggers: z.array(bakedDataTrigger).min(1).max(20),
-  })
-  .strict();
-
-/** A plugin's baked-data declaration (`PluginDefinition.bakedData`). */
-export type PluginBakedData = z.infer<typeof pluginBakedData>;
-
 export const pluginManifest = z
   .object({
     // ≤ 55: the plugin's schema is `plugin_<slug>`, and Postgres silently
@@ -1440,7 +1399,17 @@ export const pluginManifest = z
     // declarations (`publicOperations[].run`) needs no code operation.
     operations: z.array(z.string().min(1).max(120)).max(200),
     component: pluginComponent.optional(),
-    hasStaticRender: z.boolean().default(false),
+    /**
+     * Removed (#1895): a plugin's data reaches pages as a declared list
+     * source over its tables, shown by a module template. Declared only so
+     * a manifest that still names it is refused with that next step.
+     */
+    hasStaticRender: z
+      .never({
+        error:
+          "hasStaticRender was removed (#1895): declare a list source over a table (listSources[].from) and ship a module template that shows it (moduleTemplates, docs/plugin-page-data.md); drop staticRender, metaSignature and metaSignatureBatch from the definition",
+      })
+      .optional(),
     /**
      * #1729 — the plugin's definition has an `onActivate` (create-time
      * defaults, run on main whenever the host brings the plugin up). Only a
@@ -1649,8 +1618,17 @@ export const pluginManifest = z
     consentPurposes: z.array(pluginConsentPurpose).max(20).optional(),
     /** See `PluginDefinition.consentProvider` (#1340). */
     consentProvider: pluginConsentProvider.optional(),
-    /** See `PluginDefinition.bakedData` (#1155). */
-    bakedData: pluginBakedData.optional(),
+    /**
+     * Removed (#1895): the plugin-data build re-renders a declared list
+     * source's regions when its rows change. Declared only so a manifest
+     * that still names it is refused with that next step.
+     */
+    bakedData: z
+      .never({
+        error:
+          "bakedData was removed (#1895): declare the data as a list source over a table (listSources[].from); the plugin-data build re-renders its page regions when the rows change (docs/plugin-page-data.md)",
+      })
+      .optional(),
     /** See `PluginDefinition.config` (#1645). */
     config: pluginConfigSchema.optional(),
     /** See `PluginDefinition.entityConfig` (#1645). */
@@ -1977,29 +1955,6 @@ export const pluginManifest = z
         path: ["siteAuditOperation"],
         message: `siteAuditOperation "${m.siteAuditOperation}" is not one of the plugin's operations`,
       });
-    }
-    // #1155 — a plugin-data build refreshes `staticRender` output, so a
-    // declaration without one bakes nothing, and a trigger must be an
-    // operation the plugin has.
-    if (m.bakedData) {
-      if (!m.hasStaticRender) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["bakedData"],
-          message: "bakedData needs a staticRender: it declares when that output goes stale",
-        });
-      }
-      // #1340 — a trigger may be a public operation too (a visitor's vote).
-      const triggerable = [...m.operations, ...(m.publicOperations ?? []).map((o) => o.name)];
-      for (const [i, t] of m.bakedData.triggers.entries()) {
-        if (!triggerable.includes(t.operation)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["bakedData", "triggers", i, "operation"],
-            message: `bakedData trigger "${t.operation}" is not one of the plugin's operations`,
-          });
-        }
-      }
     }
     if (m.writeHintsOperation !== undefined && !m.operations.includes(m.writeHintsOperation)) {
       ctx.addIssue({
@@ -3116,8 +3071,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * Epic #1893 — `2` when the plugin declares its tables in `tables`
    * (docs/plugin-tables.md). A format-2 plugin keeps `schema` empty and
    * declares no `adminSchema`, `tableKinds`, `visitorProjection`,
-   * manifest-level `indexes`, `staticRender`, `bakedData` or
-   * `mailTemplates`.
+   * manifest-level `indexes` or `mailTemplates`.
    */
   readonly manifestFormat?: typeof MANIFEST_FORMAT;
   /**
@@ -3178,40 +3132,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
     readonly mounted?: (host: HTMLElement, ctx: PluginFrontendContext) => Promise<void> | void;
   };
   /**
-   * Build-time HTML for a `<div data-caelo-plugin>` placeholder.
-   * `pageUrlStyle` is the serving target's page URL style; a plugin that
-   * links to pages gets their URLs from core (`pages.resolve_public_urls`
-   * with this style) instead of building them (#590).
-   *
-   * `lang` is the page's document language (`<html lang>`, BCP 47: the
-   * site language, or the page's locale where a plugin such as
-   * international-site assigns one). Format what the output shows for
-   * the page's readers with it — dates through `Intl.DateTimeFormat(lang,
-   * …)` — so crawlers read the same text visitors do (#1511). Interface
-   * copy (labels, buttons) belongs in the module around the placeholder,
-   * as `{{site_text.<key>}}`, not in this output: the output is plugin
-   * data, re-rendered by plugin-data builds (#1155) that never touch the
-   * page's modules.
-   *
-   * @example
-   * ```ts
-   * staticRender: async (ctx, { pageId, lang }) => {
-   *   const day = new Intl.DateTimeFormat(lang, { dateStyle: "long", timeZone: "UTC" });
-   *   const rows = await ctx.query.list<"entries", { text: string; at: string }>("entries", {
-   *     page_id: pageId,
-   *     limit: 50,
-   *   });
-   *   return rows
-   *     .map((r) => `<p><time datetime="${r.at}">${day.format(new Date(r.at))}</time></p>`)
-   *     .join("");
-   * },
-   * ```
-   */
-  readonly staticRender?: (
-    ctx: C,
-    args: { pageId: string; pageUrlStyle: PageUrlStyle; lang: string },
-  ) => Promise<string> | string;
-  /**
    * #1729 — the plugin's channel to the browser: JS and CSS files on every
    * page, reviewed with the artifact (decision Q4 B, one plugin model).
    *
@@ -3251,30 +3171,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * (`add_tracking_tag`). Any other plugin names its origins in its grant.
    */
   readonly buildDataOperation?: string;
-  /**
-   * P13 audit fix #4 — optional cheap signature of the plugin's data
-   * for this page. Folded into the static_bakes
-   * cache key so the bake refreshes when plugin data changes even
-   * though the page itself didn't change. Recommended shape:
-   *   `${count}:${max(updated_at).toISOString()}` — one COUNT/MAX query.
-   * Plugins that omit this miss the data-change cache bust (the bake
-   * stays valid until plugin.version bumps or the page changes).
-   *
-   * Prefer `metaSignatureBatch` when shipping a plugin that runs on
-   * sites with many pages — that variant lets the static-generator
-   * fold N per-page lookups into one query.
-   */
-  readonly metaSignature?: (ctx: C, args: { pageId: string }) => Promise<string> | string;
-  /**
-   * P13 perf-pass — batch variant of `metaSignature`. Called once per
-   * build with the full pageId list; returns a Map keyed by pageId.
-   * The plugin-pass prefers this when present so a 1000-page site does
-   * ONE SQL roundtrip instead of 1000.
-   */
-  readonly metaSignatureBatch?: (
-    ctx: C,
-    args: { pageIds: ReadonlyArray<string> },
-  ) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>;
   /** Grants this plugin asks for; each is approved by the Owner (§14.5). */
   readonly requestedCapabilities?: ReadonlyArray<PluginCapability>;
   /**
@@ -3803,35 +3699,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly editorToolbar?: ReadonlyArray<PluginEditorToolbarItem>;
   /**
-   * #1155 — this plugin's `staticRender` bakes visitor data (comments,
-   * ratings, …) into pages, and these operations change it. CMS_REQUIREMENTS
-   * §6.1: an approved item is served at once by the Web Component's delta
-   * fetch; the host then batches the pages the triggers name and runs ONE
-   * plugin-data build per tick, which re-renders only this plugin's bake
-   * regions in the files of the build that is live, so the HTML carries the
-   * item and the delta feed's `since` moves past it. Nothing but those
-   * regions changes: no draft, staged or unpublished edit goes live.
-   *
-   * A trigger is an operation in `operations`. After it succeeds, the host
-   * reads the page id(s) from `pageIds` — a key of the arguments (`args`) or
-   * of the result (`result`) holding a page id or a list of them. For an
-   * operation in `publicOperations` (a visitor call), the gateway records
-   * the one page id with its op event and the admin treats it as an
-   * untrusted hint: it counts only for a declared trigger of an active
-   * plugin and a page that exists. A region is refreshed only while the
-   * running plugin version is the one that rendered it.
-   *
-   * @example
-   *   bakedData: {
-   *     description: "Approved comments, baked into the page they belong to.",
-   *     triggers: [
-   *       { operation: "moderate", pageIds: { from: "result", key: "pageId" } },
-   *       { operation: "bulk_moderate", pageIds: { from: "result", key: "pageIds" } },
-   *     ],
-   *   },
-   */
-  readonly bakedData?: PluginBakedData;
-  /**
    * #1645 — what can be configured, as a schema: the host stores it on the
    * branch-aware plugin storage, seeds the defaults at activation, validates
    * every write, freezes it with the Stage and generates the settings form
@@ -3913,7 +3780,7 @@ export function definePlugin<C extends PluginContext = PluginContext>(
  * derive the manifest from the built definition through this function,
  * so what gets signed is exactly what gets verified and persisted
  * (issue #387: three hand-kept copies had already drifted on optional
- * fields). Function bodies (operations, staticRender, …) never enter
+ * fields). Function bodies (operations, onActivate, …) never enter
  * the manifest — only their names/flags do.
  */
 export function manifestFromDefinition(def: {
@@ -3938,7 +3805,6 @@ export function manifestFromDefinition(def: {
   readonly skills?: ReadonlyArray<PluginSkillSpec>;
   readonly operations: Readonly<Record<string, unknown>>;
   readonly component?: PluginComponent;
-  readonly staticRender?: unknown;
   readonly clientFiles?: PluginClientFiles;
   readonly buildDataOperation?: string;
   readonly deferralsOperation?: string;
@@ -3973,7 +3839,6 @@ export function manifestFromDefinition(def: {
   readonly requiresPlugins?: ReadonlyArray<string>;
   readonly consentPurposes?: ReadonlyArray<PluginConsentPurpose>;
   readonly consentProvider?: PluginConsentProvider;
-  readonly bakedData?: PluginBakedData;
   readonly config?: Readonly<Record<string, ConfigFieldInput>>;
   readonly entityConfig?: Partial<
     Record<ConfigEntityKind, Readonly<Record<string, ConfigFieldInput>>>
@@ -4011,7 +3876,6 @@ export function manifestFromDefinition(def: {
     component: def.component
       ? { tag: def.component.tag, shadowMode: def.component.shadowMode ?? "open" }
       : undefined,
-    hasStaticRender: Boolean(def.staticRender),
     ...(def.publicOperations && def.publicOperations.length > 0
       ? { publicOperations: def.publicOperations.map(publicOperationManifestOf) }
       : {}),
@@ -4102,17 +3966,6 @@ export function manifestFromDefinition(def: {
           consentProvider: {
             policyVersion: { ...def.consentProvider.policyVersion },
             strictness: [...def.consentProvider.strictness],
-          },
-        }
-      : {}),
-    ...(def.bakedData
-      ? {
-          bakedData: {
-            description: def.bakedData.description,
-            triggers: def.bakedData.triggers.map((t) => ({
-              operation: t.operation,
-              pageIds: { ...t.pageIds },
-            })),
           },
         }
       : {}),

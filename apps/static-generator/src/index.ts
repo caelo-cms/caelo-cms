@@ -10,14 +10,6 @@ export {
   BUILD_INTERNAL_FILES,
   readAssetReferences,
 } from "./asset-references.js";
-// #1155 — the marked plugin bake regions a plugin-data build rewrites.
-export {
-  type BakeRegion,
-  bakeRegion,
-  findBakeRegions,
-  neutralizeBakeMarkers,
-  replaceBakeRegions,
-} from "./bake-regions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
   bodyContentDigest,

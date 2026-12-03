@@ -507,7 +507,6 @@ import {
   proposePluginConfigOp,
   rejectPluginConfigProposalOp,
 } from "./ops/plugin_config_pending.js";
-import { markPluginDataPagesOp } from "./ops/plugin-data.js";
 import { executePluginActivationOp, proposePluginActivationOp } from "./ops/plugins/activation.js";
 import {
   listPluginCapabilityGrantsOp,
@@ -1277,7 +1276,6 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(updateDeployProgressOp);
   // #969 — the keep-alive worker's refresh of the served staging preview.
   // #1155 — plugin data into the live HTML: stale marks + the plugin-data build.
-  registry.register(markPluginDataPagesOp);
   registry.register(drainPageDataOp);
   // Epic #1893 — module templates: the copy op, its reads, and the checks a
   // plugin's templates must pass before it runs (the ones these ops run).

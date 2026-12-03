@@ -19,7 +19,6 @@ import {
   type DeclaredMailSendResult,
   isPublicOperationBusyError,
   isPublicOperationError,
-  type PageUrlStyle,
   type PluginContext,
   type PluginContextTier1,
   type PluginDefinition,
@@ -35,7 +34,7 @@ import {
   type OperationRegistry,
   withCancellation,
 } from "@caelo-cms/query-api";
-import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
+import type { RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
@@ -283,8 +282,6 @@ interface MakeContextOpts {
   readonly publicOperation?: PublicOperationDef;
   /** #1333 — see `MakePluginContextOpts.publicTarget`. */
   readonly publicTarget?: "live" | "staging";
-  /** #1495 — see `MakePluginContextOpts.liveUrls`. */
-  readonly liveUrls?: LiveBuildUrls;
   /** #1729 — see `MakePluginContextOpts.sandboxKind`. */
   readonly sandboxKind?: SandboxKind;
 }
@@ -1180,97 +1177,4 @@ function extractEntityId(result: unknown): string | null {
   // Generic fallback.
   if (typeof r.id === "string" && /^[0-9a-f-]{36}$/i.test(r.id)) return r.id;
   return null;
-}
-
-/**
- * P13 — invoke the plugin's `staticRender(ctx, {pageId, pageUrlStyle, lang})`
- * function via the same context factory used by ordinary ops. Returns
- * `null` when the plugin doesn't declare a staticRender. Used by the
- * static generator's plugin pass to bake plugin-emitted HTML at deploy.
- */
-export async function runPluginStaticRender(opts: {
-  pluginSlug: string;
-  pageId: string;
-  pageUrlStyle: PageUrlStyle;
-  /** The page's document language (`<html lang>`), #1511. */
-  lang: string;
-  invocation: PluginInvocation;
-  /** #1495 — a plugin-data build: page URLs come from the live build. */
-  liveUrls?: LiveBuildUrls;
-}): Promise<string | null> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return null;
-  const render = plugin.definition.staticRender;
-  if (typeof render !== "function") return null;
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({
-    plugin,
-    infra: cachedInfra,
-    invocation: opts.invocation,
-    ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
-  });
-  const out = await render(ctx as PluginContext, {
-    pageId: opts.pageId,
-    pageUrlStyle: opts.pageUrlStyle,
-    lang: opts.lang,
-  });
-  return typeof out === "string" ? out : "";
-}
-
-/**
- * P13 perf-pass — invoke the plugin's `metaSignatureBatch(...)` to
- * resolve N page signatures in ONE call. Returns a Map keyed
- * by pageId. Empty Map when the plugin doesn't declare the batch
- * variant — caller falls back to per-page `runPluginMetaSignature`.
- */
-export async function runPluginMetaSignatureBatch(opts: {
-  pluginSlug: string;
-  pageIds: ReadonlyArray<string>;
-  invocation: PluginInvocation;
-}): Promise<ReadonlyMap<string, string>> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return new Map();
-  const sig = (plugin.definition as { metaSignatureBatch?: unknown }).metaSignatureBatch;
-  if (typeof sig !== "function") return new Map();
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (
-    sig as (
-      c: unknown,
-      a: { pageIds: ReadonlyArray<string> },
-    ) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>
-  )(ctx, { pageIds: opts.pageIds });
-  return out instanceof Map ? out : new Map();
-}
-
-/**
- * P13 audit fix #4 — invoke the plugin's `metaSignature(...)` to fold
- * its data-change signal into the static_bakes cache key. Returns the
- * plugin's own signature string (any shape — opaque to the cache).
- * Returns "" when the plugin doesn't declare metaSignature.
- */
-export async function runPluginMetaSignature(opts: {
-  pluginSlug: string;
-  pageId: string;
-  invocation: PluginInvocation;
-}): Promise<string> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return "";
-  const sig = (plugin.definition as { metaSignature?: unknown }).metaSignature;
-  if (typeof sig !== "function") return "";
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (sig as (c: unknown, a: { pageId: string }) => Promise<string> | string)(ctx, {
-    pageId: opts.pageId,
-  });
-  return typeof out === "string" ? out : "";
 }

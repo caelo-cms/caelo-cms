@@ -47,7 +47,6 @@ describe("checkPluginRuntime", () => {
       tier: 1,
       schema: {},
       operations: [],
-      hasStaticRender: false,
     });
     const report = await checkPluginRuntime({
       pluginsRoot: pluginsRoot({

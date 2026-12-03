@@ -430,8 +430,6 @@ describe("checkManifestFormat", () => {
       tableKinds: {},
       visitorProjection: {},
       indexes: {},
-      hasStaticRender: true,
-      bakedData: {},
       mailTemplates: {},
       workers: [{ publicDatabases: "each" }],
       requestedCapabilities: ["cms_admin_schema"],
@@ -442,13 +440,11 @@ describe("checkManifestFormat", () => {
       "tableKinds",
       "visitorProjection",
       "indexes",
-      "hasStaticRender",
-      "bakedData",
       "mailTemplates",
       "workers.0.publicDatabases",
       "requestedCapabilities",
     ])
       expect(out.some((p) => p.startsWith(`${field}:`))).toBe(true);
-    expect(run({ manifestFormat: 2, schema: {}, hasStaticRender: false })).toEqual([]);
+    expect(run({ manifestFormat: 2, schema: {} })).toEqual([]);
   });
 });

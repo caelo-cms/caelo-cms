@@ -53,8 +53,6 @@ export {
   type SkipReason,
   siteHostsOf,
 } from "./audit-facts/site-urls.js";
-export { type BakedDataPlugin, bakedDataPlugin } from "./baked-data.js";
-export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
   branchOverlayJournalFilter,
   branchOverlayReadCount,
@@ -71,9 +69,6 @@ export {
   localBuildPluginServices,
   localBuildPluginServicesFor,
   remoteBuildPluginServices,
-  renderPluginOnLiveBuild,
-  type StaticRenderContext,
-  type StaticRenderPlugin,
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
@@ -232,10 +227,7 @@ export {
   type RunPluginOperationResult,
   renderInvocation,
   resetDisabledSet,
-  runPluginMetaSignature,
-  runPluginMetaSignatureBatch,
   runPluginOperation,
-  runPluginStaticRender,
   setPluginDisabled,
   toolArgsProblem,
   type VisitorDispatchContext,

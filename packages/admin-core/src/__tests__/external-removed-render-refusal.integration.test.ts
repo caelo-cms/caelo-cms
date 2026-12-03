@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1737 — a runtime-installed plugin cannot declare a static render until
- * the build can bake one (docs/dev/external-plugin-brokers.md §10): the
- * static build bakes only release-signed plugins' renders, so an installed
- * plugin's would never reach a published page.
+ * #1895 — the static render is gone for every plugin: a manifest that
+ * names `hasStaticRender` is refused with the next step (a declared list
+ * source and a module template, docs/plugin-page-data.md).
  *
- * - Submission and staging refuse it, naming the issue and the next step.
+ * - Staging refuses it, naming the removal and the next step.
  * - An installed plugin an older release approved with one stops at its
  *   next load, loudly: the load error is recorded for the Owner (#1008,
  *   Settings → Plugins, get_plugin), its status stays the Owner's, and
@@ -36,7 +35,7 @@ const SLUG = "render-probe";
 const flow = externalPluginFlow({
   adapter: () => adapter,
   registry,
-  prefix: "t1737sr",
+  prefix: "t1895sr",
   schemas: [],
 });
 
@@ -46,12 +45,10 @@ const manifest = {
   tier: 2,
   schema: {},
   operations: ["ping"],
-  hasStaticRender: false,
   requestedCapabilities: [] as string[],
 };
 const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
   operations:{ ping: async () => "pong" },
-  staticRender: async () => "<p>baked</p>",
 };`;
 
 async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
@@ -88,15 +85,15 @@ afterAll(async () => {
   await adapter.close();
 });
 
-describe("#1737 — an installed plugin's static render is refused until the build bakes it", () => {
-  it("staging and submission refuse it, naming the issue and what to do instead", async () => {
+describe("#1895 — an installed plugin's static render is refused", () => {
+  it("staging refuses it, naming the removal and what to do instead", async () => {
     const staged = await execute(registry, adapter, FLOW_SYSTEM, "plugins.stage_installation", {
       manifest: { ...manifest, hasStaticRender: true },
       source,
     });
     expect(staged.ok).toBe(false);
-    expect(JSON.stringify(staged)).toContain("(#1737)");
-    expect(JSON.stringify(staged)).toContain("Web Component (`component`)");
+    expect(JSON.stringify(staged)).toContain("hasStaticRender was removed (#1895)");
+    expect(JSON.stringify(staged)).toContain("moduleTemplates");
   }, 60_000);
 
   it("an installed plugin approved with one stops loudly at its next load", async () => {
@@ -111,7 +108,7 @@ describe("#1737 — an installed plugin's static render is refused until the bui
 
     const reloaded = await loadActivatedPlugin(SLUG);
     expect(reloaded.loaded).toBe(false);
-    expect(reloaded.reason).toContain("(#1737)");
+    expect(reloaded.reason).toContain("hasStaticRender was removed (#1895)");
     expect(loadedPlugins.bySlug(SLUG)).toBeUndefined();
 
     const rows = await sqlSystem(

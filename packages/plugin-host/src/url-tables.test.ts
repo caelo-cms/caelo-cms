@@ -46,7 +46,6 @@ const manifest: PluginManifest = {
   urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
   requestedCapabilities: ["cms_admin_schema", "url_slots"],
   capabilityReasons: { cms_admin_schema: "markets", url_slots: "market prefixes" },
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,

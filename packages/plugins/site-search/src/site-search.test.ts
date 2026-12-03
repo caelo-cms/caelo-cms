@@ -207,9 +207,8 @@ describe("the manifest", () => {
     const m = pluginManifest.parse(manifestFromDefinition(plugin as never));
     expect(m.manifestFormat).toBe(2);
     expect(m.schema).toEqual({});
-    for (const field of ["adminSchema", "tableKinds", "visitorProjection", "indexes", "bakedData"])
+    for (const field of ["adminSchema", "tableKinds", "visitorProjection", "indexes"])
       expect((m as Record<string, unknown>)[field]).toBeUndefined();
-    expect(m.hasStaticRender ?? false).toBe(false);
     expect(m.requestedCapabilities).not.toContain("cms_admin_schema");
     expect(m.requestedCapabilities).toContain("list_sources");
     for (const w of m.workers ?? []) expect(w).not.toHaveProperty("publicDatabases");

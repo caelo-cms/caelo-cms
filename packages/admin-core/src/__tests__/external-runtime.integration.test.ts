@@ -38,7 +38,6 @@ const manifest = {
   operations: ["save", "read", "compare"],
   // #1340 — no public operation: this probe's operations run admin-side,
   // in the sandbox; a visitor reaches none of them (asserted below).
-  hasStaticRender: false,
 };
 const source = `import { definePlugin } from "@caelo-cms/plugin-sdk";
 export default definePlugin({ slug:"${slug}",version:"1.0.0",tier:2,schema:{},operations:{

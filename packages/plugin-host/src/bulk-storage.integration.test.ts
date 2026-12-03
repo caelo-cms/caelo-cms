@@ -272,7 +272,6 @@ describe("bulk storage from a sandboxed plugin (#1843)", () => {
     schema: {},
     adminSchema: schema,
     operations: ["run"],
-    hasStaticRender: false,
   } as PluginManifest;
 
   it("reads all, by keys and distinct, and writes in bulk, through the broker", async () => {

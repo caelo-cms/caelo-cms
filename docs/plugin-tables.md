@@ -22,9 +22,11 @@ gets one issue: "set manifestFormat: 2".
 
 With format 2, the format-1 fields are refused, each with its next step:
 `schema` (when not empty), `adminSchema`, `tableKinds`,
-`visitorProjection`, the manifest-level `indexes`, `hasStaticRender: true`,
-`bakedData`, `mailTemplates`, `workers[].publicDatabases` and the
-`cms_admin_schema` capability. Own tables need no grant.
+`visitorProjection`, the manifest-level `indexes`, `mailTemplates`,
+`workers[].publicDatabases` and the `cms_admin_schema` capability. Own
+tables need no grant. `hasStaticRender` and `bakedData` are refused in
+every manifest, whatever its format (#1895): page data is a declared list
+source and a module template ([plugin-page-data.md](./plugin-page-data.md)).
 
 Package D makes `manifestFormat` required and removes the old fields from
 the SDK.

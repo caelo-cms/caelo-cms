@@ -81,11 +81,10 @@ export interface LongTransactionEntry {
 const LONG_TRANSACTIONS: readonly LongTransactionEntry[] = [
   {
     // Not temporary: a site build runs in one transaction from its first
-    // read to its last bake-cache write — minutes on a large site, idle
-    // while plugins render through the admin and files are written. It
-    // runs in the generator subprocess on a pool of its own and takes no
-    // second checkout of it (the bake cache rides on this transaction,
-    // static-generator plugin-pass.ts).
+    // read to its last write — minutes on a large site, idle while plugins
+    // render through the admin and files are written. It runs in the
+    // generator subprocess on a pool of its own and takes no second
+    // checkout of it.
     holder: "static-generator.build",
     reason:
       "a static site build runs in one transaction for as long as the build takes, idle while plugins render and files are written.",
