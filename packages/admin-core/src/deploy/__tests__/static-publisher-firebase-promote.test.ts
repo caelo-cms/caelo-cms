@@ -15,6 +15,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,7 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 // mock.module below (issue #305 — same pattern as the GCS test).
 import * as realGoogleAuth from "google-auth-library";
 import {
+  assetReferences,
   storedMediaReference,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
@@ -902,20 +904,17 @@ describe("firebaseHostingPublisher — referenced media (#1271)", () => {
 });
 
 describe("firebaseHostingPublisher — a build streamed into the version (#1271)", () => {
-  async function descriptionOnly(): Promise<string> {
-    // What a streamed build leaves on disk: its description, nothing served.
-    const dir = await mkdtemp(join(tmpdir(), "caelo-fb-stream-"));
-    await writeAssetReferences(dir);
-    return dir;
-  }
-
   it("takes each file as it is written, populates in batches, and needs no file on disk", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    const dir = await descriptionOnly();
+    const { firebaseHostingPublisher, POPULATE_BATCH } = await import(
+      "../static-publisher-firebase.js"
+    );
+    // #1877 — not even the build's description is on disk: it is streamed.
+    const dir = join(tmpdir(), `caelo-fb-stream-never-written-${process.pid}`);
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-stream",
       target: STAGING,
     });
+    upload.describe(assetReferences(dir));
     await upload.put({ relPath: "_redirects", body: Buffer.from("# generated\n/old / 301\n") });
     await upload.put({
       relPath: "_static-files.json",
@@ -931,7 +930,7 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
       body: Buffer.from(SITE_HEADERS_FILE),
     });
     await upload.put({ relPath: "robots.txt", body: Buffer.from("User-agent: *\nDisallow: /\n") });
-    for (let i = 0; i < 600; i += 1) {
+    for (let i = 0; i < 2_400; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
     }
     const summary = await firebaseHostingPublisher.publishStaging({
@@ -943,17 +942,61 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     });
     const version = fake.versions.get(summary.location.split("/").pop() ?? "");
     expect(version?.status).toBe("FINALIZED");
-    // 600 pages, the static-files manifest, robots.txt and the page headers.
-    expect(Object.keys(version?.files ?? {})).toHaveLength(604);
+    // 2,400 pages, the static-files manifest, robots.txt and the page headers.
+    expect(Object.keys(version?.files ?? {})).toHaveLength(2_404);
     // #1461 — a static file's Content-Type rides the config too.
     expect(JSON.stringify(version?.config)).toContain("text/plain; charset=utf-8");
-    expect(fake.populateCalls).toBeGreaterThanOrEqual(3);
-    expect(fake.fileBody(version!, "/p599/index.html")).toBe("<p>page 599</p>");
+    // #1877 — batches of at most Hosting's 1,000 entries, each file told once.
+    expect(fake.populateCalls).toBe(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.populateSizes.reduce((a, b) => a + b, 0)).toBe(2_404);
+    expect(fake.fileBody(version!, "/p2399/index.html")).toBe("<p>page 2399</p>");
     // The redirects ride the config set at finalize.
     expect(version?.config.redirects).toEqual([
       expect.objectContaining({ regex: "^/old/?$", statusCode: 301 }),
     ]);
-    await rm(dir, { recursive: true, force: true });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("#1877 keeps up to 200 uploads and several populate calls in flight while files arrive", async () => {
+    const { firebaseHostingPublisher, PARALLEL_UPLOADS, PARALLEL_POPULATES, POPULATE_BATCH } =
+      await import("../static-publisher-firebase.js");
+    // Each request takes a while, as it does over the network.
+    fake.latencyMs = 20;
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-lanes",
+      target: STAGING,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    // Every `put` returns once the file is in a batch: 6,000 pages arrive
+    // faster than Hosting takes them, so batches pile up in flight.
+    const putsStarted = Date.now();
+    for (let i = 0; i < 6_000; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
+    }
+    const putsTook = Date.now() - putsStarted;
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-lanes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakPopulates).toBeGreaterThan(1);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    // One upload per page Hosting lacked, and the puts did not wait for them:
+    // 6,000 uploads at 20 ms, 200 at a time, take 600 ms at least.
+    expect(fake.uploadCount).toBe(6_003);
+    expect(putsTook).toBeLessThan(600);
   });
 
   it("hands the staging slot the bytes it was given, not a copy of them", async () => {

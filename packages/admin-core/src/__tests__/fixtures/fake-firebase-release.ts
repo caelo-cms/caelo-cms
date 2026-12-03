@@ -7,6 +7,11 @@
  * preview channels with their lifetimes and releases, and the live channel
  * serving the live version's files. No network, no credentials. The
  * Stage-only, memory-lean twin is fake-firebase-hosting.ts.
+ *
+ * #1877 — it counts what Stage and Publish live ask of Hosting: every
+ * `populateFiles` call with its number of entries, every upload, and the
+ * most uploads and `populateFiles` calls in flight at once. Calls take
+ * `latencyMs`, so the ones the publisher keeps in flight overlap.
  */
 
 import { gunzipSync } from "node:zlib";
@@ -42,6 +47,20 @@ export class FakeFirebase {
   lastFinalized: string | null = null;
   /** `populateFiles` calls (#1271: in batches as files arrive). */
   populateCalls = 0;
+  /** #1877 — entries of each `populateFiles` call, in order. */
+  readonly populateSizes: number[] = [];
+  /** #1877 — uploads received. */
+  uploadCount = 0;
+  /** #1877 — the most uploads in flight at once. */
+  peakUploads = 0;
+  /** #1877 — the most `populateFiles` calls in flight at once. */
+  peakPopulates = 0;
+  /** #1877 — every API request, by `<method> <route>` without ids. */
+  readonly requests = new Map<string, number>();
+  /** #1877 — how long each upload and `populateFiles` call takes. */
+  latencyMs = 0;
+  #uploadsInFlight = 0;
+  #populatesInFlight = 0;
   /** When each channel expires, as the live API keeps it (#969). */
   lifetimes = new FakeChannelLifetimes();
   /** Live-channel paths that answer 503, as a transient Hosting failure would (#1155). */
@@ -103,13 +122,24 @@ export class FakeFirebase {
     }
     if (url.startsWith(UPLOAD)) {
       const sha = url.split("/").pop() ?? "";
-      // A media upload is streamed (#1271): read it as Hosting does.
-      this.blobs.set(sha, Buffer.from(await new Response(init?.body ?? null).arrayBuffer()));
+      this.uploadCount += 1;
+      this.#uploadsInFlight += 1;
+      this.peakUploads = Math.max(this.peakUploads, this.#uploadsInFlight);
+      try {
+        // A media upload is streamed (#1271): read it as Hosting does.
+        const body = Buffer.from(await new Response(init?.body ?? null).arrayBuffer());
+        if (this.latencyMs > 0) await Bun.sleep(this.latencyMs);
+        this.blobs.set(sha, body);
+      } finally {
+        this.#uploadsInFlight -= 1;
+      }
       return json({});
     }
     if (!url.startsWith(API)) throw new Error(`unexpected fetch ${url}`);
     const path = url.slice(API.length);
     const [route = "", query = ""] = path.split("?");
+    const kind = `${method} ${route.replace(/versions\/[^/:]+/, "versions/{v}").replace(/channels\/[^/]+/, "channels/{c}")}`;
+    this.requests.set(kind, (this.requests.get(kind) ?? 0) + 1);
     const params = new URLSearchParams(query);
     const populate = route.match(/^sites\/[^/]+\/versions\/([^/:]+):populateFiles$/);
     const files = route.match(/^sites\/[^/]+\/versions\/([^/:]+)\/files$/);
@@ -123,6 +153,14 @@ export class FakeFirebase {
     }
     if (populate) {
       this.populateCalls += 1;
+      this.populateSizes.push(Object.keys(parsed.files ?? {}).length);
+      this.#populatesInFlight += 1;
+      this.peakPopulates = Math.max(this.peakPopulates, this.#populatesInFlight);
+      try {
+        if (this.latencyMs > 0) await Bun.sleep(this.latencyMs);
+      } finally {
+        this.#populatesInFlight -= 1;
+      }
       const m = populate;
       const v = this.versions.get(m[1]!);
       if (!v) throw new Error("populate on unknown version");

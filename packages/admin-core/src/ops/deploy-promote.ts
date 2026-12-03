@@ -101,6 +101,10 @@ import {
   stagedWithoutPlugins,
 } from "../deploy/plugin-problems.js";
 import { markRedirectsBehind } from "../deploy/redirect-sync.js";
+import {
+  releaseStagingPublication,
+  STAGING_PUBLICATION_WAIT_MS,
+} from "../deploy/staging-publication-lock.js";
 import { loadStaticPublisher, type StaticPublisher } from "../deploy/static-publisher.js";
 import { rewindBakesToRun } from "../plugin-data/stale-pages.js";
 import {
@@ -511,8 +515,11 @@ export const finishPromoteOp = defineOperation({
       }
     }
     // Released first: this transaction keeps the row locked until it
-    // commits, so nobody else publishes in between.
+    // commits, so nobody else publishes in between. #1877 — and the
+    // staging publication lease, held while a promote copied from the
+    // staging slot (no-op when it held none).
     await releaseLiveRelease(tx, input.runId);
+    await releaseStagingPublication(tx, input.runId);
     let redirectsApplied = 0;
     let redirectsHeldBack: string | null = null;
     if (input.env === "production") {
@@ -670,12 +677,14 @@ async function runPromote(
     logRunTimings("publish-live", runId, timer, { status: "failed" }, { message: stored, refusal });
     return refusal ? refused(reply) : failed(reply);
   };
+  /** #1877 — the promote copies from the staging slot: no Stage may refill it meanwhile. */
+  let holdsStagingPublication = false;
   /** Proof, right before an irreversible provider step, that every lease is still this run's. */
   const fence = () =>
     fenceRunLeases(steps, sys, {
       runId,
       ttlMs,
-      need: { publication: false, liveRelease: true },
+      need: { publication: holdsStagingPublication, liveRelease: true },
       lostMessage: (renewError) =>
         renewError !== null
           ? `Publish live ${runId} could not confirm it still holds its place in the publish order (${renewError}), so nothing was released. Publish live again.`
@@ -733,6 +742,26 @@ async function runPromote(
       publisher = await loadStaticPublisher(provider);
     } catch (e) {
       return await fail(`promotion failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // #1877 — a publisher that copies the staged build out of the staging
+    // slot (GCS) holds the staging publication lease while it does, taken
+    // after the live-release lease (the fixed lock order): a Stage meanwhile
+    // waits instead of refilling the slot being copied.
+    if (publisher.promoteReadsStagingSlot && plan.from.env === "staging") {
+      const slot = await acquireLeaseStep(steps, sys, {
+        op: "deploy.acquire_staging_publication",
+        runId,
+        ttlMs,
+        stop,
+        waitMs: STAGING_PUBLICATION_WAIT_MS,
+        what: "staging publish slot",
+        busyMessage: (heldBy) =>
+          `${heldBy ? `a Stage (build ${heldBy})` : "a Stage"} kept filling the staging slot for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so nothing was published. Publish live again once it finished (Settings → Deployments shows it).`,
+      });
+      if (!slot.ok) return await fail(slot.message, slot.message, true);
+      heartbeat.expectPublication(true);
+      holdsStagingPublication = true;
+      timer.lap("staging-lock-wait");
     }
 
     // The last point a stop is honoured is the fence the publisher runs

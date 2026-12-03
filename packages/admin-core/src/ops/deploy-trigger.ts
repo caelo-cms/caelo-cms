@@ -84,6 +84,7 @@ import { stampImportsForRun } from "../data-imports/release.js";
 import {
   buildDirOf,
   mediaDeliveryFor,
+  mirrorsIntoCurrent,
   removeUploadedBuild,
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
@@ -1051,7 +1052,7 @@ async function runTrigger(
       target,
       repoRoot,
       publishAt: plan.publishAt,
-      syncCurrent: publisher.servesCurrentDir,
+      syncCurrent: mirrorsIntoCurrent(publisher, target),
       retainBuilds: retainedBuildsFor(publisher),
       mediaDelivery: mediaDeliveryFor(publisher),
       ...(upload ? { upload } : {}),
@@ -1102,11 +1103,12 @@ async function runTrigger(
         `The staging build rendered links the reference check did not report: ${JSON.stringify(missedLinks.slice(0, 10))}`,
       );
     }
-    // #1211 — a publisher that serves `current/` (self-hosted) is serving
-    // this build already: the generator mirrored it and could not be
-    // stopped while it did. A stop from here on cannot unpublish it, so the
-    // run is recorded instead of reported as "nothing was published".
-    const servedByGenerator = publisher.servesCurrentDir;
+    // #1211 — a build the generator mirrored into `current/` (self-hosted
+    // production, or staging without a staging gateway) is served already:
+    // the generator could not be stopped while it mirrored. A stop from here
+    // on cannot unpublish it, so the run is recorded instead of reported as
+    // "nothing was published".
+    const servedByGenerator = mirrorsIntoCurrent(publisher, target);
 
     if (stop.aborted && !servedByGenerator) return await fail(abortMessage(stop));
 

@@ -88,12 +88,8 @@ export {
   describeStagedPluginProblems,
 } from "./deploy/plugin-problems.js";
 export type { RenderReport } from "./deploy/render-failures.js";
-// #842 — reading a staged GCS run (admin staging preview).
-export {
-  readStagedBuildFiles,
-  readStagedObject,
-  StagedRunError,
-} from "./deploy/staged-build-files.js";
+// #842 — a staged run that cannot be read as the build it claims to be.
+export { StagedRunError } from "./deploy/staged-build-files.js";
 // #650 — which installs serve staging at a protected staging.<domain>.
 export { stagingServedByGateway } from "./deploy/staging-domain.js";
 // #1330 — the staging host's DNS records, for Settings → Updates.

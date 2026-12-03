@@ -14,6 +14,12 @@ export interface FakeStagingBucket {
   readonly bucket: Bucket;
   readonly objects: Map<string, Buffer>;
   readonly writes: string[];
+  /** #1877 — the options of every write (`save` or a write stream), in order. */
+  readonly writeOptions: Record<string, unknown>[];
+  /** #1877 — `getFiles` calls: a listing of the slot. */
+  readonly listings: { count: number };
+  /** #1877 — the most writes in flight at once. */
+  readonly peak: { writes: number };
 }
 
 /**
@@ -25,8 +31,25 @@ export function fakeStagingBucket(
   opts: {
     keepBodies?: boolean;
     onSave?: (name: string, body: string | Buffer | Uint8Array) => void;
+    /** #1877 — how long each write takes, so writes in flight overlap. */
+    latencyMs?: number;
   } = {},
 ): FakeStagingBucket {
+  const writeOptions: Record<string, unknown>[] = [];
+  const listings = { count: 0 };
+  const peak = { writes: 0 };
+  let inFlight = 0;
+  /** One write, counted in flight from its start to its end. */
+  const asWrite = async (run: () => void): Promise<void> => {
+    inFlight += 1;
+    peak.writes = Math.max(peak.writes, inFlight);
+    try {
+      if (opts.latencyMs) await Bun.sleep(opts.latencyMs);
+      run();
+    } finally {
+      inFlight -= 1;
+    }
+  };
   const keep = (name: string) => opts.keepBodies !== false || name.endsWith(".manifest.json");
   const objects = new Map<string, Buffer>();
   const generations = new Map<string, number>();
@@ -58,13 +81,17 @@ export function fakeStagingBucket(
         }
         return [{ generation: String(generations.get(name)) }];
       },
-      async save(body: string | Buffer | Uint8Array) {
+      async save(body: string | Buffer | Uint8Array, options: Record<string, unknown> = {}) {
         opts.onSave?.(name, body);
-        writes.push(name);
-        stored(name, keep(name) ? Buffer.from(body) : Buffer.alloc(0));
+        writeOptions.push(options);
+        await asWrite(() => {
+          writes.push(name);
+          stored(name, keep(name) ? Buffer.from(body) : Buffer.alloc(0));
+        });
         return [{}];
       },
-      createWriteStream() {
+      createWriteStream(options: Record<string, unknown> = {}) {
+        writeOptions.push(options);
         const chunks: Buffer[] = [];
         return new Writable({
           write(chunk, _enc, done) {
@@ -72,9 +99,10 @@ export function fakeStagingBucket(
             done();
           },
           final(done) {
-            writes.push(name);
-            stored(name, keep(name) ? Buffer.concat(chunks) : Buffer.alloc(0));
-            done();
+            asWrite(() => {
+              writes.push(name);
+              stored(name, keep(name) ? Buffer.concat(chunks) : Buffer.alloc(0));
+            }).then(() => done(), done);
           },
         });
       },
@@ -83,8 +111,9 @@ export function fakeStagingBucket(
     name: "fake-staging",
     file,
     async getFiles({ prefix }: { prefix?: string } = {}) {
+      listings.count += 1;
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes };
+  return { bucket, objects, writes, writeOptions, listings, peak };
 }

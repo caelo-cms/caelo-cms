@@ -18,6 +18,7 @@
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { StaticPublisher } from "./static-publisher.js";
+import { STAGING_GATEWAY_URL_ENV } from "./verify-staged-serve.js";
 
 /**
  * Where the generator writes run `runId`'s build (static-generator
@@ -35,6 +36,25 @@ export function buildDirOf(repoRoot: string, outDir: string, runId: string): str
  */
 export function retainedBuildsFor(publisher: StaticPublisher): number | undefined {
   return publisher.servesCurrentDir ? undefined : 0;
+}
+
+/**
+ * #1877 — whether the generator mirrors a build for `target` into
+ * `<outDir>/current/`: only where a serving layer reads that directory.
+ * Self-hosted production is served from it (Caddy). Self-hosted staging is
+ * served by the staging gateway straight from the run's build directory
+ * (#1330), so on an install with one (`CAELO_STAGING_GATEWAY_URL`) a Stage
+ * writes its files once and mirrors nothing: at 3,620 pages the mirror was
+ * 1.86 ms of the Stage's 17.6 ms per page. A development checkout without a
+ * staging gateway serves staging from `current/` and keeps the mirror.
+ */
+export function mirrorsIntoCurrent(
+  publisher: StaticPublisher,
+  target: { readonly env: string },
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (!publisher.servesCurrentDir) return false;
+  return !(target.env === "staging" && Boolean(env[STAGING_GATEWAY_URL_ENV]));
 }
 
 /**

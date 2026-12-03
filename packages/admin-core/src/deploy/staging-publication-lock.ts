@@ -15,7 +15,10 @@
  * staging (the staging gateway serves the staging view itself), so it takes
  * no part; the previous release's sync may still claim it during the roll
  * (`holder_sync_id`), which a Stage waits out like any holder. Publish live
- * does not touch staging (it copies the build live) and takes no part.
+ * does not change what staging serves; #1877 — on GCS it copies the staged
+ * build out of the slot staging serves, so it holds this lease while it
+ * copies (`promoteReadsStagingSlot`): a Stage meanwhile would refill the
+ * other slot, but the one after it would refill this one.
  *
  * A later Stage waits for the earlier one and then supersedes it, which is
  * the order operators expect. Lock order against live-release-lock.ts is

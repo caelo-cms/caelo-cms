@@ -39,8 +39,12 @@ import {
 import type { Bucket, File } from "@google-cloud/storage";
 
 const PARALLEL_DELETES = 100;
-/** Slot writes in flight at once. */
-const PARALLEL_WRITES = 50;
+/**
+ * Slot writes in flight at once. #1877 — 200 (50 before): after a header
+ * change every page is a new object, one request each, and a bucket takes
+ * about 1,000 writes a second at first.
+ */
+export const SLOT_PARALLEL_WRITES = 200;
 
 /** What one slot sync did. */
 export interface SlotSyncSummary {
@@ -106,7 +110,7 @@ export class GcsSlotSync {
   /**
    * Take `path`: write it with `write` when the slot holds other bytes,
    * otherwise only record it. `write` gets the object to write. Writes run
-   * {@link PARALLEL_WRITES} at a time: this resolves once the write is
+   * {@link SLOT_PARALLEL_WRITES} at a time: this resolves once the write is
    * queued, and waits only while that many are running, so a caller that
    * streams a whole build (the first Stage after the update) is never held
    * to one upload at a time. A failed write fails {@link finish}.
@@ -123,7 +127,7 @@ export class GcsSlotSync {
       this.#unchanged += 1;
       return;
     }
-    while (this.#inflight.size >= PARALLEL_WRITES) await Promise.race(this.#inflight);
+    while (this.#inflight.size >= SLOT_PARALLEL_WRITES) await Promise.race(this.#inflight);
     if (this.#failure) throw this.#failure;
     const running: Promise<void> = write(this.#bucket.file(stagedFileKey(this.#location, path)))
       .then(
@@ -156,11 +160,7 @@ export class GcsSlotSync {
         `the staging slot ${this.#location} could not be written (${this.#failure.message}); staging keeps serving the previous build. Stage again.`,
       );
     }
-    // Every object under the slot that the new build does not list: the
-    // previous manifest's leftovers and whatever a stopped sync wrote.
-    const prefix = `${this.#location}/`;
-    const [objects] = await this.#bucket.getFiles({ prefix });
-    const stale = objects.filter((o) => !this.#files.has(o.name.slice(prefix.length)));
+    const stale = await this.#stale();
     await runBatched(stale, PARALLEL_DELETES, async (o) => {
       await o.delete({ ignoreNotFound: true });
     });
@@ -181,6 +181,25 @@ export class GcsSlotSync {
       unchanged: this.#unchanged,
       deleted: stale.length,
     };
+  }
+
+  /**
+   * The objects of the slot the new build does not list. #1877 — with a
+   * base manifest the slot holds exactly what it lists (a sync that stopped
+   * halfway deleted it first, see the module comment), so they are the
+   * base's paths the build dropped, and the slot is not listed. Without one
+   * the slot is listed: the previous manifest's leftovers and whatever a
+   * stopped sync wrote.
+   */
+  async #stale(): Promise<File[]> {
+    if (this.#previous !== null) {
+      return Object.keys(this.#previous.files)
+        .filter((path) => !this.#files.has(path))
+        .map((path) => this.#bucket.file(stagedFileKey(this.#location, path)));
+    }
+    const prefix = `${this.#location}/`;
+    const [objects] = await this.#bucket.getFiles({ prefix });
+    return objects.filter((o) => !this.#files.has(o.name.slice(prefix.length)));
   }
 }
 
@@ -214,7 +233,21 @@ export async function stagingBucket(
  * replaced it): the next step is a new Stage.
  */
 export async function stagedSlotFiles(location: string, runId: string): Promise<Set<string>> {
-  const bucket = await stagingBucket();
+  return new Set(
+    Object.keys((await readStagedSlotManifest(await stagingBucket(), location, runId)).files),
+  );
+}
+
+/**
+ * The manifest of staged build `runId` in its slot `location` of `bucket`:
+ * every file with its type and hash. #1877 — what a GCS Publish live copies
+ * from. Throws, with "Stage again", as {@link stagedSlotFiles}.
+ */
+export async function readStagedSlotManifest(
+  bucket: Bucket,
+  location: string,
+  runId: string,
+): Promise<StagedManifest> {
   const file = bucket.file(stagedManifestKey(location));
   const [exists] = await file.exists();
   if (!exists) {
@@ -230,5 +263,5 @@ export async function stagedSlotFiles(location: string, runId: string): Promise<
       `the staging slot ${location} holds build ${manifest.runId}, not ${runId}: a later Stage replaced it. Stage again.`,
     );
   }
-  return new Set(Object.keys(manifest.files));
+  return manifest;
 }

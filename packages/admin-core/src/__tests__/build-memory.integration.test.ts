@@ -38,6 +38,7 @@
 
 import { heapStats } from "bun:jsc";
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,10 +47,11 @@ import type { ExecutionContext, PhaseTiming } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
 import sharp from "sharp";
+import { buildDirOf } from "../deploy/build-cleanup.js";
 import { setStagingBucketForTests } from "../deploy/staging-slots.js";
 import { runMediaPipeline } from "../media/pipeline.js";
 import { LocalVolumeAdapter, setMediaStorage } from "../media/storage.js";
-import { setDeployBridge } from "../ops/deploy.js";
+import { effectiveOutDir, setDeployBridge } from "../ops/deploy.js";
 import { registerAdminOps } from "../register.js";
 import { FakeFirebaseHosting } from "./fixtures/fake-firebase-hosting.js";
 import { fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
@@ -354,14 +356,23 @@ async function stage(): Promise<StageResult> {
   const slotWritesBefore = slots.writes.length;
   stageMarks.opened = Number.POSITIVE_INFINITY;
   stageMarks.finalized = Number.POSITIVE_INFINITY;
-  const [[staged, live], localPeakBytes] = await peakDiskBytes(join(root, "output"), () =>
+  // #1877 — where this run's build would be on disk (tmpfs on Cloud Run).
+  const runId = crypto.randomUUID();
+  const buildDir = buildDirOf(
+    root,
+    effectiveOutDir("gcp-firebase", "staging", "output/staging"),
+    runId,
+  );
+  const [[staged, live], localPeakBytes] = await peakDiskBytes(buildDir, () =>
     peakLive(() =>
       ok<{ runId: string; phases: PhaseTiming[] }>("deploy.trigger", {
         targetName: "staging",
         repoRoot: root,
+        runId,
       }),
     ),
   );
+  expect(existsSync(buildDir)).toBe(false);
   console.info(
     "[build-memory] phases",
     staged.phases
@@ -540,13 +551,11 @@ describe("#1271 Stage memory is flat in the site's size", () => {
       }
 
       expect(large.generatorPeakMb - small.generatorPeakMb).toBeLessThan(MAX_GROWTH_MB);
-      // tmpfs: the HTML went to Hosting as it was written; what stayed on
-      // disk is the build's description (asset references, parity digests)
-      // — a small fraction of what was uploaded.
-      // Every page carries ~2.8 KB of copy, so 10k pages are ≥ 28 MB of HTML;
-      // the description is a few hundred bytes per page.
+      // tmpfs: the HTML went to Hosting as it was written, and since #1877
+      // the build's description went over the stream too: nothing is on disk.
       expect(large.uploadedPages).toBeGreaterThan(0);
-      expect(large.localPeakBytes).toBeLessThan(SIZES[1] * 1024);
+      expect(small.localPeakBytes).toBe(0);
+      expect(large.localPeakBytes).toBe(0);
       // The admin process is this test runner; compare what the upload
       // added to where the Stage started.
       expect(
