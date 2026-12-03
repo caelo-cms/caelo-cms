@@ -79,8 +79,8 @@ that was live already, dated as the sitemap dated it until then
 announced, because IndexNow asks not to submit changes from before it was set
 up.
 
-What plugins bake into a page (`staticRender`: approved comments, the
-language switcher) is a second fingerprint next to it, `plugin_fingerprint`:
+What plugins bake into a page (`staticRender`: approved comments) is a
+second fingerprint next to it, `plugin_fingerprint`:
 the visible content of every plugin region of the finished page. A plugin
 renders one region per page wherever its placeholder sits, so all of them
 count, header and footer included. Either fingerprint moving is a change.

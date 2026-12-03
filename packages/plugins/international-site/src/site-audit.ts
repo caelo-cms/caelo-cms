@@ -45,6 +45,7 @@ import { PAGE_AUDIT_TABLE, type PageAuditRow } from "./feed.js";
 import type { PageVariantRow } from "./index.js";
 import { listFindings, loadListTranslationState } from "./list-translation-ops.js";
 import { pendingPropertyMoves } from "./page-prop-move.js";
+import { variantLabelFindings } from "./variant-labels.js";
 
 /** Most findings one answer may carry (the SDK contract). */
 const MAX_FINDINGS_PER_ANSWER = 499;
@@ -207,6 +208,7 @@ export async function siteAudit(
     findings: capFindings([
       ...unmoved,
       ...listed,
+      ...variantLabelFindings(deps.locales, variants, new Set(parsed.pages.map((p) => p.pageId))),
       ...siteFindings(model),
       ...noteFindings(model, notes),
     ]),

@@ -62,7 +62,7 @@ function fakeDeps(canonicalise: (input: { values: Record<string, unknown> }) => 
       },
     },
     // No stored variants: the write reads them to fold a key's other rows (#1659).
-    q: indexCheckedQuery(plugin, "adminSchema", {
+    q: indexCheckedQuery(plugin, "tables", {
       list: async () => [],
       insert: async (_t: string, row: unknown) => {
         inserted.push(row);

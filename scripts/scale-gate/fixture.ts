@@ -440,10 +440,10 @@ async function main(): Promise<void> {
           JOIN pages en ON en.slug = 'news-' || i
           JOIN pages de ON de.slug = 'nachricht-' || i)
         INSERT INTO plugin_international_site.page_variants
-          (group_id, page_id, locale_code, translation_status, created_at)
-        SELECT g, en, 'en', 'source', now() - interval '1 second' FROM pairs
+          (group_id, page_id, locale_code, translation_status, label, created_at)
+        SELECT g, en, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
         UNION ALL
-        SELECT g, de, 'de', 'up_to_date', now() FROM pairs`);
+        SELECT g, de, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`);
     });
     step(`pages: ${sources} en + ${variants} de`);
 

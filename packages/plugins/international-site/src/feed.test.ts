@@ -358,7 +358,7 @@ describe("the content-feed handler on a language group", () => {
     const ctx = new Proxy(
       {
         // The host's read rule applies (#1536): a read no index drives throws.
-        adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+        adminQuery: indexCheckedQuery(plugin, "tables", {
           list: async (table: string, filter: unknown) => {
             reads.push({ table, filter });
             return [];
