@@ -65,25 +65,6 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
         "tag-ops: the add/list/remove tag tools and consent_build_data (the Stage build, readScope site by design)",
     },
   },
-  comments: {
-    "comment_archive.list_for_page": {
-      pending:
-        "FIXME(#1269) bakedData reads one page's archive per plugin-data build; not yet measured",
-    },
-    "comment_archive.stats_many": {
-      notBackground: "the Stage and plugin-data builds read the bake's count and signature",
-    },
-    "comment_archive.insert": {
-      notBackground: "the moderate / ai_moderate tools write one archived comment each",
-    },
-    "comment_archive.import_many": {
-      notBackground:
-        "the import_comments tool's apply operation writes one batch of an import (docs/data-imports.md)",
-    },
-    "comment_archive.remove_import": {
-      notBackground: "undo_data_import's remove operation removes one import's comments",
-    },
-  },
   forms: {
     "modules.list": {
       notBackground:
