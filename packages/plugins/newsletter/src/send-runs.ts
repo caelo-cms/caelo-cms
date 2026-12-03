@@ -160,13 +160,13 @@ async function isFirstRunOfCampaign(q: PluginAdminQuery, run: SendRun): Promise<
 async function cursorOf(q: PluginAdminQuery, run: SendRun): Promise<number> {
   if (run.cursor !== null) return run.cursor;
   const legacy = (
-    await q.list<"send_progress", { cursor: number }>("send_progress", { id: run.id, limit: 1 })
+    await q.readByKeys<"send_progress", { cursor: number }>("send_progress", "id", [run.id])
   )[0];
   const cursor = legacy?.cursor ?? 0;
   if (await q.compareAndSwap("send_runs", run.id, { cursor: null }, { cursor })) return cursor;
   // Another worker took it over first: its value counts.
   const taken = (
-    await q.list<"send_runs", { cursor: number | null }>("send_runs", { id: run.id, limit: 1 })
+    await q.readByKeys<"send_runs", { cursor: number | null }>("send_runs", "id", [run.id])
   )[0];
   if (taken?.cursor == null) throw new Error(`newsletter: send run ${run.id} lost its cursor`);
   return taken.cursor;

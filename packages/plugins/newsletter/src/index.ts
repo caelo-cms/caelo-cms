@@ -376,10 +376,10 @@ export default definePlugin<PluginContextTier1>({
     get_campaign: async (ctx, args) => {
       const input = getCampaignArgs.parse(args);
       const q = tablesOf(ctx, "get_campaign");
-      const rows = await q.list<
+      const rows = await q.readByKeys<
         "campaigns",
         { id: string; slug: string; subject: string; body_html: string; status: string }
-      >("campaigns", { id: input.campaignId, limit: 1 });
+      >("campaigns", "id", [input.campaignId]);
       const campaign = rows[0];
       if (!campaign) throw new Error("get_campaign: campaign not found");
       return {
@@ -428,7 +428,7 @@ export default definePlugin<PluginContextTier1>({
       const { subscriberId } = subscriberArgs.parse(args);
       const q = tablesOf(ctx, "unsubscribe_subscriber");
       const row = (
-        await q.list<"subscribers", SubscriberRow>("subscribers", { id: subscriberId, limit: 1 })
+        await q.readByKeys<"subscribers", SubscriberRow>("subscribers", "id", [subscriberId])
       )[0];
       if (!row) throw new Error("unsubscribe_subscriber: no such subscriber — list them again");
       if (!row.unsubscribed_at)
@@ -441,7 +441,7 @@ export default definePlugin<PluginContextTier1>({
       const { subscriberId } = subscriberArgs.parse(args);
       const q = tablesOf(ctx, "delete_subscriber");
       const row = (
-        await q.list<"subscribers", SubscriberRow>("subscribers", { id: subscriberId, limit: 1 })
+        await q.readByKeys<"subscribers", SubscriberRow>("subscribers", "id", [subscriberId])
       )[0];
       if (!row) throw new Error("delete_subscriber: no such subscriber — list them again");
       await q.delete("subscribers", row.id);
@@ -511,10 +511,10 @@ export default definePlugin<PluginContextTier1>({
     send_campaign: async (ctx, args) => {
       const input = sendCampaignArgs.parse(args);
       const q = tablesOf(ctx, "send_campaign");
-      const rows = await q.list<
+      const rows = await q.readByKeys<
         "campaigns",
         { id: string; status: string; subject: string; body_html: string }
-      >("campaigns", { id: input.campaignId, limit: 1 });
+      >("campaigns", "id", [input.campaignId]);
       const campaign = rows[0];
       if (!campaign) throw new Error("send_campaign: campaign not found");
       // Only a draft is sendable: re-sending would email every subscriber

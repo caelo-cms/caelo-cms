@@ -213,6 +213,17 @@ export function outsideTableIndexLeads(decl: PluginTableDecl): IndexLeads {
   return { any, ordered };
 }
 
+/** The keys of a list filter that name no column. */
+const LIST_RESERVED_KEYS: ReadonlySet<string> = new Set([
+  "limit",
+  "orderBy",
+  "orderDir",
+  "since",
+  "before",
+  "anyOf",
+  "afterId",
+]);
+
 /** The parts of a plugin definition the read rule needs. */
 export interface IndexedStorageManifest {
   readonly schema: Readonly<Record<string, Readonly<Record<string, string>>>>;
@@ -249,6 +260,37 @@ export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promis
 ): Q {
   const family =
     zone === "schema" || zone === "outside" ? "plugin_public_storage" : "plugin_storage";
+  /**
+   * The host's column rule for `ctx.adminQuery.list` on a format-2 table:
+   * a filter names declared columns, `created_at` and (on a table with
+   * live and staging rows) `environment`; `id` only inside `anyOf` and as
+   * `orderBy` (one row by id: `readByKeys(table, "id", [id])`).
+   */
+  const checkAdminColumns = (
+    label: string,
+    table: string,
+    filter: Readonly<Record<string, unknown>>,
+  ) => {
+    const decl = manifest.tables?.[table];
+    if (!decl) return;
+    const columns = new Set([
+      ...Object.keys(decl.columns),
+      "created_at",
+      ...(tableHasEnvironment(decl) ? ["environment"] : []),
+    ]);
+    const refuse = (column: string) => {
+      throw new Error(
+        `${label}: column "${column}" not declared in tables.${table}${column === "id" ? ' (one row by id: readByKeys(table, "id", [id]))' : ""}`,
+      );
+    };
+    for (const [key, value] of Object.entries(filter)) {
+      if (key === "anyOf" && value !== null && typeof value === "object") {
+        for (const c of Object.keys(value)) if (c !== "id" && !columns.has(c)) refuse(c);
+      } else if (key === "orderBy") {
+        if (value !== "id" && !columns.has(String(value))) refuse(String(value));
+      } else if (!LIST_RESERVED_KEYS.has(key) && !columns.has(key)) refuse(key);
+    }
+  };
   const leadsOf = (label: string, table: string): IndexLeads => {
     if (zone === "tables" || zone === "outside") {
       const decl = manifest.tables?.[table];
@@ -263,6 +305,7 @@ export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promis
     return declaredIndexLeads({ zone, columns, indexes: manifest.indexes, table });
   };
   const check = (label: string, table: string, filter: Readonly<Record<string, unknown>>) => {
+    if (zone === "tables") checkAdminColumns(label, table, filter);
     const leads = leadsOf(label, table);
     const access = listAccessOfFilter(filter);
     if (readsByColumn(access)) {

@@ -109,6 +109,10 @@ export function world(seed: Partial<Record<string, Row[]>> = {}) {
       }
       return rows.slice(0, limit);
     },
+    readByKeys: async (table: string, column: string, values: readonly unknown[]) => {
+      await Promise.resolve();
+      return t(table).filter((r) => values.includes(r[column]));
+    },
     update: async (table: string, id: string, patch: Record<string, unknown>) => {
       const row = t(table).find((r) => r.id === id);
       if (row) Object.assign(row, patch);

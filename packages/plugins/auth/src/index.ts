@@ -304,7 +304,7 @@ interface AccountRow {
 
 /** The account of `accountId`, or a loud error naming the next step. */
 async function accountOf(q: PluginAdminQuery, op: string, accountId: string): Promise<AccountRow> {
-  const row = (await q.list<"accounts", AccountRow>("accounts", { id: accountId, limit: 1 }))[0];
+  const row = (await q.readByKeys<"accounts", AccountRow>("accounts", "id", [accountId]))[0];
   if (!row) throw new Error(`${op}: no account ${accountId} — list the accounts again`);
   return row;
 }
@@ -623,7 +623,7 @@ export default definePlugin<PluginContextTier1>({
         "pass { proposalId }",
       );
       const q = tablesOf(ctx, "execute_proposal");
-      const matches = await q.list<
+      const matches = await q.readByKeys<
         "auth_config_proposals",
         {
           id: string;
@@ -631,7 +631,7 @@ export default definePlugin<PluginContextTier1>({
           proposed_password_min_length: number;
           status: string;
         }
-      >("auth_config_proposals", { id: proposalId, limit: 1 });
+      >("auth_config_proposals", "id", [proposalId]);
       const p = matches[0];
       if (!p) throw new Error("execute_proposal: proposal not found");
       if (p.status !== "pending") {
