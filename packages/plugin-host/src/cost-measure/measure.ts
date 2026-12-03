@@ -49,6 +49,7 @@ import {
   configDefaults,
   contentFeedAnswer,
   FEED_CALL_PAGES,
+  FEED_DRAFT_CALL_ITEMS,
   FEED_NEEDS_KEYS_MAX,
   FEED_NEEDS_PAGES_MAX,
   type PluginManifest,
@@ -335,8 +336,11 @@ function ownRowsOf(sub: ContentFeedSubscription, store: MemoryStore, id: string)
   return out;
 }
 
+/** What an answer named in `needs`. */
+type AnswerNeeds = NonNullable<ContentFeedAnswer["needs"]>;
+
 /** Store an answer's rows as Caelo stores them (not metered); the `needs` it named. */
-function applyAnswer(store: MemoryStore, raw: unknown, handler: string) {
+function applyAnswer(store: MemoryStore, raw: unknown, handler: string): AnswerNeeds | null {
   if (raw === undefined || raw === null) return null;
   const parsed = contentFeedAnswer.safeParse(raw);
   if (!parsed.success)
@@ -351,7 +355,21 @@ function applyAnswer(store: MemoryStore, raw: unknown, handler: string) {
     for (const doc of write.upsert ?? [])
       if (typeof doc.id === "string") store.upsert(collectionTable(name), { id: doc.id }, doc);
   }
-  const needs = answer.needs;
+  return answer.needs ?? null;
+}
+
+/** The own rows `needs` named by value, from the store. */
+function neededOwnRows(store: MemoryStore, needs: AnswerNeeds): Record<string, ContentFeedRow[]> {
+  return Object.fromEntries(
+    Object.entries(needs.ownRows ?? {}).map(([table, want]) => [
+      table,
+      store.rows(table).filter((r) => want.values.map(String).includes(String(r[want.column]))),
+    ]),
+  );
+}
+
+/** A stage call's `needs`, checked as the Stage's delivery checks it (deliver.ts). */
+function stageNeeds(needs: AnswerNeeds | null, handler: string): AnswerNeeds | null {
   if (!needs) return null;
   const pages = needs.pages ?? [];
   if (pages.length > FEED_NEEDS_PAGES_MAX)
@@ -364,6 +382,40 @@ function applyAnswer(store: MemoryStore, raw: unknown, handler: string) {
         `${handler} asked for ${want.values.length} values of its table "${table}"; at most ${FEED_NEEDS_KEYS_MAX} come per chunk — key the rows to pages (ownRows) or read the table once per run (runInputs.ownTables)`,
       );
   return needs;
+}
+
+/** The draft kinds a `needs` may name. */
+const DRAFT_NEED_KINDS = ["modules", "sharedContent", "lists", "pages"] as const;
+
+/**
+ * A draft call's `needs`, checked as the draft feed checks it (draft.ts):
+ * only kinds the plugin subscribes to, at most
+ * {@link FEED_DRAFT_CALL_ITEMS} items and {@link FEED_NEEDS_KEYS_MAX}
+ * values per own table. Null when it named nothing.
+ */
+function draftNeeds(
+  needs: AnswerNeeds | null,
+  handler: string,
+  subscribed: ReadonlySet<string>,
+): AnswerNeeds | null {
+  if (!needs) return null;
+  const foreign = DRAFT_NEED_KINDS.filter((k) => (needs[k] ?? []).length > 0 && !subscribed.has(k));
+  if (foreign.length > 0)
+    throw new FeedRuleBroken(
+      `${handler} named ${foreign.join(", ")} in needs, which it does not subscribe to — subscribe to ${foreign.join(", ")} (a draft subscription with those items), or keep what crosses items in your own rows`,
+    );
+  const count = DRAFT_NEED_KINDS.reduce((s, k) => s + new Set(needs[k] ?? []).size, 0);
+  if (count > FEED_DRAFT_CALL_ITEMS)
+    throw new FeedRuleBroken(
+      `${handler} asked for ${count} other items; at most ${FEED_DRAFT_CALL_ITEMS} come per batch — subscribe to the kind instead (its changes come on their own), or keep what crosses items in your own rows`,
+    );
+  for (const [table, want] of Object.entries(needs.ownRows ?? {}))
+    if (want.values.length > FEED_NEEDS_KEYS_MAX)
+      throw new FeedRuleBroken(
+        `${handler} asked for ${want.values.length} values of its table "${table}"; at most ${FEED_NEEDS_KEYS_MAX} come per batch — key the rows to items (contentFeed ownRows)`,
+      );
+  const named = count > 0 || Object.keys(needs.ownRows ?? {}).length > 0;
+  return named ? needs : null;
 }
 
 /** A run's deadline: every call checks it first. */
@@ -444,7 +496,10 @@ async function stagePass(
     const pages = Array.from({ length: Math.min(FEED_CALL_PAGES, total - i) }, (_, j) =>
       pageOf(i + j),
     );
-    const needs = applyAnswer(store, await call(pages, i, false, null), handler);
+    const needs = stageNeeds(
+      applyAnswer(store, await call(pages, i, false, null), handler),
+      handler,
+    );
     if (needs) {
       const byId = new Map(model.pages.map((p, n) => [p.pageId, n]));
       const more = {
@@ -452,14 +507,7 @@ async function stagePass(
           const n = byId.get(id);
           return n === undefined ? [] : [pageOf(n)];
         }),
-        ownRows: Object.fromEntries(
-          Object.entries(needs.ownRows ?? {}).map(([table, want]) => [
-            table,
-            store
-              .rows(table)
-              .filter((r) => want.values.map(String).includes(String(r[want.column]))),
-          ]),
-        ),
+        ownRows: neededOwnRows(store, needs),
       };
       if (applyAnswer(store, await call(pages, i, false, more), handler))
         throw new FeedRuleBroken(
@@ -514,7 +562,28 @@ async function draftPass(
   let askedForPass = false;
   const inputs = runInputs(manifest, store, model, "draft");
   const empty = { modules: [], sharedContent: [], lists: [], pages: [], ownRowChanges: [] };
-  const call = async (items: typeof contents, done: number, final: boolean) => {
+  const drafts = (manifest.contentFeed?.subscriptions ?? []).filter((s) => s.feed === "draft");
+  const subscribed = new Set<string>(drafts.map((s) => s.items));
+  /** The items `needs` named, as the draft feed hands them in `more` (reason `needed`). */
+  const neededOf = (kind: DraftKind, ids: readonly string[]): ContentFeedDraftItem<unknown>[] => {
+    const of = drafts.find((s) => s.items === kind) ?? sub;
+    const byId: ReadonlyMap<string, unknown> =
+      kind === "pages"
+        ? new Map(model.pages.map((p) => [p.pageId, p.draft]))
+        : new Map((model[kind] as readonly { id: string }[]).map((c) => [c.id, c]));
+    return [...new Set(ids)].map((id) => ({
+      id,
+      reason: "needed",
+      content: byId.get(id) ?? null,
+      ownRows: ownRowsOf(of, store, id),
+    }));
+  };
+  const call = async (
+    items: typeof contents,
+    done: number,
+    final: boolean,
+    more: ContentFeedDraftArgs["more"] = null,
+  ) => {
     inTime(clock);
     const args = {
       ...empty,
@@ -535,7 +604,7 @@ async function draftPass(
       pass: change ? null : { id: "measure", reason: "new", done, total: contents.length },
       final: change ? false : final,
       run: inputs,
-      more: null,
+      more,
     } as unknown as ContentFeedDraftArgs;
     const answer = await run(operation, feedContext(manifest, store, meter, "draft"), args);
     askedForPass ||= asksForPass(answer);
@@ -543,9 +612,29 @@ async function draftPass(
   };
   for (let i = 0; i < contents.length; i += FEED_CALL_PAGES) {
     const items = contents.slice(i, i + FEED_CALL_PAGES);
-    // The draft feed's needs round reads other items; for the measurement
-    // what counts is that the handler asked within the limits.
-    applyAnswer(store, await call(items, i, false), handler);
+    const needs = draftNeeds(
+      applyAnswer(store, await call(items, i, false), handler),
+      handler,
+      subscribed,
+    );
+    if (!needs) continue;
+    // The draft feed's needs round (draft.ts): Caelo reads what the answer
+    // named, after storing its rows, and calls once more with it alone, as
+    // production does (Copilot on #1845).
+    const more = {
+      modules: neededOf("modules", needs.modules ?? []),
+      sharedContent: neededOf("sharedContent", needs.sharedContent ?? []),
+      lists: neededOf("lists", needs.lists ?? []),
+      pages: neededOf("pages", needs.pages ?? []),
+      ownRowChanges: [],
+      ownRows: neededOwnRows(store, needs),
+    } as unknown as NonNullable<ContentFeedDraftArgs["more"]>;
+    if (
+      draftNeeds(applyAnswer(store, await call([], i, false, more), handler), handler, subscribed)
+    )
+      throw new FeedRuleBroken(
+        `${handler} asked for more twice in one batch — name everything it needs in its first answer`,
+      );
   }
   // A change batch has no last call; a pass ends with one.
   if (!change) applyAnswer(store, await call([], contents.length, true), handler);

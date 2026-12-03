@@ -23,6 +23,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   type ContentFeedArgs,
+  type ContentFeedDraftArgs,
   definePlugin,
   manifestFromDefinition,
   type PluginAdminQuery,
@@ -227,6 +228,71 @@ describe("#1843 — the measurement before activation", () => {
     });
     expect(slow.refusal).toBeNull();
     expect(slow.unfinished).toContain("took longer than");
+  });
+
+  it("#1845: runs the draft feed's needs round as production does, and refuses what production refuses", async () => {
+    /** A draft plugin whose instance changes name their modules in `needs`. */
+    const draftPlugin = (slug: string, answer: (args: ContentFeedDraftArgs) => unknown) =>
+      definePlugin({
+        slug,
+        version: "0.1.0",
+        tier: 1,
+        schema: {},
+        adminSchema: { verdicts: { module_id: "uuid", hosts: "int" } },
+        indexes: { adminSchema: { verdicts: [["module_id"]] } },
+        requestedCapabilities: ["cms_admin_schema", "cms_admin", "change_journal"],
+        contentFeed: {
+          operation: "feed",
+          subscriptions: [
+            {
+              name: "modules",
+              feed: "draft",
+              items: "modules",
+              lines: "all",
+              ownRows: [{ table: "verdicts", key: "module_id" }],
+            },
+            { name: "shared_content", feed: "draft", items: "sharedContent", lines: "all" },
+          ],
+        },
+        operations: { feed: async (_ctx, args) => answer(args as ContentFeedDraftArgs) },
+      });
+    const namesModules = (args: ContentFeedDraftArgs) =>
+      args.sharedContent.length > 0
+        ? { needs: { modules: args.sharedContent.map((i) => i.content?.moduleId ?? i.id) } }
+        : undefined;
+
+    const answered: { id: string; reason: string; hasContent: boolean }[] = [];
+    const ok = draftPlugin("cost-needs", (args) => {
+      for (const m of args.more?.modules ?? [])
+        answered.push({ id: m.id, reason: m.reason, hasContent: m.content !== null });
+      return args.more ? undefined : namesModules(args);
+    });
+    const m = await measureFeedCost(manifestFromDefinition(ok), inProcess(ok));
+    expect(m.refusal).toBeNull();
+    // The modules it named came back in `more`, with their content.
+    expect(answered.length).toBeGreaterThan(0);
+    expect(answered.every((a) => a.reason === "needed" && a.hasContent)).toBe(true);
+
+    const twice = draftPlugin("cost-needs-twice", namesModules);
+    // Asks again in its `more` call: refused, as the draft feed refuses it.
+    const twiceAgain = draftPlugin("cost-needs-twice", (args) =>
+      args.more ? { needs: { modules: args.more.modules.map((x) => x.id) } } : namesModules(args),
+    );
+    expect(
+      (await measureFeedCost(manifestFromDefinition(twice), inProcess(twice))).refusal,
+    ).toBeNull();
+    expect(
+      (await measureFeedCost(manifestFromDefinition(twiceAgain), inProcess(twiceAgain))).refusal,
+    ).toContain("asked for more twice in one batch");
+
+    const foreign = draftPlugin("cost-needs-lists", (args) =>
+      args.sharedContent.length > 0 && !args.more
+        ? { needs: { lists: ["00000000-0000-4000-8000-000000000001"] } }
+        : undefined,
+    );
+    expect(
+      (await measureFeedCost(manifestFromDefinition(foreign), inProcess(foreign))).refusal,
+    ).toContain("named lists in needs, which it does not subscribe to");
   });
 
   it("measures a runtime-installed plugin in the sandbox the same way", async () => {

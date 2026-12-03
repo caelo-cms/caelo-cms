@@ -157,6 +157,8 @@ export {
   feedFindingsForAudit,
   feedStatuses,
 } from "./content-feed/audit.js";
+/** #1845 review — a page's item hash under placement steps, for the pass's sweep. */
+export { itemHashOf, stepsKeyOf } from "./content-feed/deliver.js";
 export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
 /** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
 export { applyStageRows } from "./content-feed/pending-rows.js";

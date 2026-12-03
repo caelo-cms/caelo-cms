@@ -36,6 +36,7 @@ import {
   deliverChunk,
   type FeedTarget,
   type Placements,
+  settingsHashOf,
   type TargetChunk,
 } from "./deliver.js";
 import { feedAdminQuery, readRunInputs, readSettings } from "./reader.js";
@@ -177,8 +178,15 @@ export async function runContentFeedPasses(opts: {
     cursor.set(p.sub.plugin.pluginId, { phase: s.passPhase ?? "walk", at: s.passCursor });
   }
   const skip = new Set<string>();
-  /** Plugins whose pages with settings this tick offered again before the sweep. */
-  const settingsSwept = new Set<string>();
+  /**
+   * Per plugin, the pages this tick offered again in its sweep: those it
+   * keeps settings for, then those the sweep found owed. Each was
+   * delivered with its item hash as the host computes it, settings
+   * included, so the sweep's step check skips them.
+   */
+  const settingsSwept = new Map<string, Set<string>>();
+  /** Per plugin, the settings hash of a page it keeps no settings for. */
+  const unconfiguredHash = new Map<string, string>();
   const failWith = async (target: FeedTarget, error: string): Promise<void> => {
     const { plugin } = target.sub;
     skip.add(plugin.pluginId);
@@ -348,23 +356,53 @@ export async function runContentFeedPasses(opts: {
     // are the same, so the hash comparison below cannot see them. Each
     // page with settings is offered again; only one whose settings moved
     // is called (Codex on #1845).
-    if (!settingsSwept.has(pluginId)) {
-      settingsSwept.add(pluginId);
-      const ok = await sweepPageSettings(target, deliver);
-      if (!ok) continue;
+    let swept = settingsSwept.get(pluginId);
+    if (swept === undefined) {
+      const configured = await sweepPageSettings(target, deliver);
+      if (configured === null) continue;
+      swept = new Set(configured);
+      settingsSwept.set(pluginId, swept);
+    }
+    // A page whose modules changed step after the walk passed it (a Stage
+    // moved a placement count) is owed as well: its HTML is the same, so
+    // only its steps tell (Codex on #1845).
+    let steps: Record<string, unknown> = {};
+    if (target.steps) {
+      let settingsHash = unconfiguredHash.get(pluginId);
+      if (settingsHash === undefined) {
+        settingsHash = await unconfiguredSettingsHash(target);
+        unconfiguredHash.set(pluginId, settingsHash);
+      }
+      steps = {
+        steps: {
+          thresholds: [...target.steps.thresholds],
+          ...(target.steps.halfFrom !== undefined ? { halfFrom: target.steps.halfFrom } : {}),
+          pageCount: store.pageCount,
+          settingsHash,
+        },
+        stepsChecked: [...swept],
+      };
     }
     const owed = await op<{
       owed: string[];
       removed: string[];
       placementChanges: PlacementChange[];
-    }>("content_feed.sweep", { pluginId, digest: target.digest, limit: PASS_CHUNK_PAGES });
+    }>("content_feed.sweep", {
+      pluginId,
+      digest: target.digest,
+      limit: PASS_CHUNK_PAGES,
+      ...steps,
+    });
     if (owed.owed.length > 0) {
       const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
         pageIds: owed.owed,
         pluginIds: [pluginId],
       });
       const ok = await deliver([pluginId], read.pages, read.deliveries);
-      if (ok.has(pluginId)) await step([pluginId], "sweep", null, read.pages.length);
+      if (ok.has(pluginId)) {
+        for (const id of owed.owed) swept.add(id);
+        await step([pluginId], "sweep", null, read.pages.length);
+      }
       continue;
     }
     const error = await callFinal(
@@ -398,11 +436,28 @@ export async function runContentFeedPasses(opts: {
 /** Pages one store read takes by id. */
 const SETTINGS_READ_PAGES = 1000;
 
+/** No page has this id: its settings are those of a page with none of its own. */
+const NO_PAGE = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * The settings hash of a page the plugin keeps no settings for (its
+ * defaults; "" when it declares no page settings), read as delivery reads
+ * every page's settings, so the sweep's step check computes the same
+ * item hash.
+ */
+async function unconfiguredSettingsHash(target: FeedTarget): Promise<string> {
+  const settings = await readSettings(target.sub.plugin, target.reader, [
+    { pageId: NO_PAGE, modules: [] },
+  ]);
+  return settingsHashOf(settings.get(NO_PAGE));
+}
+
 /**
  * Offers every staged page the plugin keeps settings for again, so a page
  * whose settings changed after the walk passed it reaches the plugin
  * before its pass ends (`deliver` calls only the pages whose received hash,
- * settings included, moved). False when its delivery failed.
+ * settings included, moved). The pages it offered; null when their
+ * delivery failed.
  */
 async function sweepPageSettings(
   target: FeedTarget,
@@ -411,9 +466,9 @@ async function sweepPageSettings(
     pages: readonly StoreRow[],
     deliveries: readonly Delivery[],
   ) => Promise<Set<string>>,
-): Promise<boolean> {
+): Promise<string[] | null> {
   const { plugin } = target.sub;
-  if (!target.reader || !plugin.definition.entityConfig?.page) return true;
+  if (!target.reader || !plugin.definition.entityConfig?.page) return [];
   const ids = [...(await target.reader.configured("page"))];
   for (let i = 0; i < ids.length; i += SETTINGS_READ_PAGES) {
     const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
@@ -422,7 +477,7 @@ async function sweepPageSettings(
     });
     if (read.pages.length === 0) continue;
     const ok = await deliver([plugin.pluginId], read.pages, read.deliveries);
-    if (!ok.has(plugin.pluginId)) return false;
+    if (!ok.has(plugin.pluginId)) return null;
   }
-  return true;
+  return ids;
 }
