@@ -5,12 +5,12 @@
  *
  *   GET /api/_caelo/mail-link/<slug>/<operation>?token=…
  *
- * A plugin's mail template (`mailTemplates[…].link`, plugin SDK
- * mail-templates.ts) links here; the admin puts the environment's own host
- * in front (live: the site's base URL, staging: the staging host). The
- * page changes nothing by being opened: mail scanners and link previews
- * open links, and a double opt-in they could complete would prove nothing.
- * It shows one button (and the template's password fields); a click
+ * A plugin's declared mail (`mails[…].link`, plugin SDK mails.ts) links
+ * here; its sender puts the environment's own host in front (live: the
+ * site's base URL, staging: the staging host). The page changes nothing by
+ * being opened: mail scanners and link previews open links, and a double
+ * opt-in they could complete would prove nothing. It shows one button
+ * (and the link's password fields); a click
  * solves the operation's proof-of-work like any component does and calls
  * `POST /api/plugin/<slug>/<operation>` with `{ token, …fields }` from the
  * same origin, so every rule of a visitor call applies (JSON only, the
@@ -25,11 +25,10 @@
  * confirming a mail never reads as a withdrawn consent to the gateway. The script and style are fixed; the CSP allows exactly their
  * hashes and requests to this origin.
  *
- * Epic #1893 part C — a declared mail's `link` (`mails[…].link`) opens the
- * same page. Its token is signed for the plugin, the operation and this
- * environment (plugin-host mail/link.ts); dispatch checks the signature
- * when the button calls the operation. A link named by its operation alone
- * shows the button "Confirm" and the text "Done.".
+ * Epic #1893 part C — the link's token is signed for the plugin, the
+ * operation and this environment (plugin-host mail/link.ts); dispatch
+ * checks the signature when the button calls the operation. A link named
+ * by its operation alone shows the button "Confirm" and the text "Done.".
  *
  * #1432 — one more route shares the path: the one-click unsubscribe of
  * RFC 8058, `POST …/<slug>/<operation>?token=…` with the form body
@@ -42,7 +41,7 @@
  */
 
 import { createHash } from "node:crypto";
-import type { PluginDefinition, PluginMails, PluginMailTemplates } from "@caelo-cms/plugin-sdk";
+import type { PluginDefinition, PluginMailDecl, PluginMails } from "@caelo-cms/plugin-sdk";
 
 const MAIL_LINK_PATH_RE =
   /^\/api\/_caelo\/mail-link\/([a-z][a-z0-9-]{0,54})\/([a-z_][a-z0-9_]{0,119})$/;
@@ -53,16 +52,8 @@ export function parseMailLinkPath(pathname: string): { slug: string; operation: 
   return m?.[1] && m[2] ? { slug: m[1], operation: m[2] } : null;
 }
 
-/** The link a template declares for `operation`, or undefined. */
-export function declaredMailLink(
-  templates: PluginMailTemplates | undefined,
-  operation: string,
-): NonNullable<PluginMailTemplates[string]["link"]> | undefined {
-  for (const t of Object.values(templates ?? {})) {
-    if (t.link?.operation === operation) return t.link;
-  }
-  return undefined;
-}
+/** A link as the confirmation page shows it: button, done text and fields. */
+type MailLink = Exclude<PluginMailDecl["link"], string | undefined>;
 
 /** The button and done text of a declared mail's link named by its operation alone. */
 export const PLAIN_MAIL_LINK = { label: "Confirm", done: "Done." } as const;
@@ -71,7 +62,7 @@ export const PLAIN_MAIL_LINK = { label: "Confirm", done: "Done." } as const;
 export function declaredMailsLink(
   mails: PluginMails | undefined,
   operation: string,
-): ReturnType<typeof declaredMailLink> {
+): MailLink | undefined {
   for (const mail of Object.values(mails ?? {})) {
     if (typeof mail.link === "string" && mail.link === operation)
       return { operation, ...PLAIN_MAIL_LINK };
@@ -82,18 +73,15 @@ export function declaredMailsLink(
 
 /**
  * The link the confirmation page serves for `operation`: a declared
- * mail's, a template's, or the plugin's unsubscribe link.
+ * mail's, or the plugin's unsubscribe link.
  */
 export function mailLinkOf(
-  definition: Pick<PluginDefinition, "mailTemplates" | "mailUnsubscribe" | "mails"> | undefined,
+  definition: Pick<PluginDefinition, "mailUnsubscribe" | "mails"> | undefined,
   operation: string,
-): ReturnType<typeof declaredMailLink> {
+): MailLink | undefined {
   const unsubscribe = definition?.mailUnsubscribe;
   if (unsubscribe?.operation === operation) return unsubscribe;
-  return (
-    declaredMailsLink(definition?.mails, operation) ??
-    declaredMailLink(definition?.mailTemplates, operation)
-  );
+  return declaredMailsLink(definition?.mails, operation);
 }
 
 /** The largest one-click body read: RFC 8058 sends one short field. */
@@ -181,7 +169,7 @@ const CSP = [
  */
 export function mailLinkPage(
   route: { readonly slug: string; readonly operation: string },
-  link: NonNullable<PluginMailTemplates[string]["link"]>,
+  link: MailLink,
   requestId: string,
 ): Response {
   const fields = (link.fields ?? [])

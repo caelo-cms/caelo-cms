@@ -52,16 +52,14 @@ An insert's extras, in the order the host applies them:
 4. `checks` — `not-blank`, `equals-row` (the field equals a column of a published row: the current policy version), `all-in` (every element is a value of a published column: known consent categories), `form-fields` (the field fits a field definition stored in a published row: no field the definition lacks, every `required` one filled, an `email` an address, a `number` a number, a `checkbox` true or false, and a field with `options` one of them; #1829). A failed check refuses with its `refusal` words.
 5. the insert; `answer` may name `{ from: "inserted-id" }`.
 
-The core building blocks (`PUBLIC_BLOCKS`, contracts in `PUBLIC_BLOCK_CONTRACTS`): the lint checks that the plugin declares each block's tables with their kinds and columns, the indexes the block reads by, the capabilities and the mail templates it needs.
+The core building blocks (`PUBLIC_BLOCKS`). A format-1 plugin may run only the two below (contracts in `PUBLIC_BLOCK_CONTRACTS`): the lint checks that the plugin declares each block's tables with their kinds and columns, the indexes the block reads by and the capabilities it needs. The visitor login (`visitor-auth.*`) and the double opt-in (`double-opt-in.*`) run only in manifest format 2 (below, #1896); a format-1 manifest that names one is refused with that next step.
 
 | Block | Does | Plugin declares |
 |---|---|---|
-| `visitor-auth.signup`, `.verify-email`, `.login`, `.logout`, `.me`, `.request-password-reset`, `.reset-password` | Visitor accounts and sessions (#1334): mandatory e-mail verification, argon2id bounded per process, no account enumeration, single-use tokens, the per-account login throttle, cookie-only sessions. Locked from AI regeneration (CLAUDE.md §2). | `public_users`, `visitor_sessions`, `password_reset_tokens`, `email_verification_tokens`, `login_throttle` (visitor-state), `auth_config` (published), the `email` capability and the `verify_email` / `signup_existing_account` / `password_reset` templates |
-| `double-opt-in.subscribe`, `double-opt-in.confirm` | An address stored unconfirmed and a confirmation link mailed (one answer for every address, a still valid link mailed again), then redeemed before it expires (#1337). | `options.table` (visitor-state, with `email`, `email_hash`, `confirm_token`, `confirm_expires_at`, `confirmed_at`, `unsub_token`), `options.template`, `options.hours` |
 | `mail.unsubscribe` | The host-signed link of a mail the plugin sent (#1432): sets `options.column` of the row the token names, once. | `options.table`, `options.column` |
 | `comment-thread.read` | A page's approved comments from what the admin publishes after moderation. | the `cms_admin` capability |
 
-The manifest lint (`checkPublicRun`) refuses a run that reaches beyond the plugin: a table it does not declare (another plugin's, a core one), a column a table does not declare, a table of a kind the action may not touch, an admin table or column `visitorProjection` does not publish, a block whose tables, indexes, capability or templates are missing, reads and writes that do not cover the run, and a public operation that is also a code operation.
+The manifest lint (`checkPublicRun`) refuses a run that reaches beyond the plugin: a table it does not declare (another plugin's, a core one), a column a table does not declare, a table of a kind the action may not touch, an admin table or column `visitorProjection` does not publish, a block whose tables, indexes or capability are missing, reads and writes that do not cover the run, and a public operation that is also a code operation.
 
 ### Manifest format 2 (epic #1893)
 
@@ -74,12 +72,12 @@ its tables. The direction decides what a run may touch:
 - Every insert value is checked against its column kind before the database sees it.
 - `reads` lists every table a run reads, `writes` every table it writes (`runTablesOf`).
 
-The blocks have format-2 forms over both tables (`PUBLIC_BLOCK_TABLE_CONTRACTS`
-in `plugin-sdk/src/public-run-tables.ts`; the lint names what a table lacks):
+The blocks over both tables (`PUBLIC_BLOCK_TABLE_CONTRACTS` in
+`plugin-sdk/src/public-run-tables.ts`; the lint names what a table lacks):
 
 | Block | Tables |
 |---|---|
-| `visitor-auth.*` | `auth_config` (publish release: `signup_open`, `password_min_length`); both tables `accounts` (`email`, `email_hash`, `password_hash`, `confirmed_at`, `blocked`), `sessions`, `reset_tokens`, `verification_tokens`, `login_throttle`, found by hash only |
+| `visitor-auth.signup`, `.verify-email`, `.login`, `.logout`, `.me`, `.request-password-reset`, `.reset-password` | Visitor accounts and sessions (#1334): mandatory e-mail verification, argon2id bounded per process, no account enumeration, single-use tokens, the per-account login throttle, cookie-only sessions; locked from AI regeneration (CLAUDE.md §2). `auth_config` (publish release: `signup_open`, `password_min_length`); both tables `accounts` (`email`, `email_hash`, `password_hash`, `confirmed_at`, `blocked`), `sessions`, `reset_tokens`, `verification_tokens`, `login_throttle`, found by hash only |
 | `double-opt-in.*` | `options.table`, a both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at`, `confirmed_at`; `options.mail` names the confirmation mail |
 | `mail.unsubscribe` | `options.table` (both), `options.column` (`timestamp_nullable`) |
 
@@ -115,11 +113,11 @@ Published rows are written by the admin only: by the plugin's own operations in 
 
 `requires: ["email"]` says the plugin cannot work without a mail transport. `plugins.activate` and "Approve this release" refuse it while none is configured, `email_config.set` refuses to switch the transport off while it runs, and each error names the step (CLAUDE.md §2: no half-working plugin).
 
-## Mail templates
+## Mails
 
-A plugin mails visitors only through `mailTemplates` (#1337): a subject, plain-text paragraphs and at most one link to one of its public write operations, which the visitor confirms on the gateway's confirmation page. A visitor operation queues one with `ctx.email.queue({ template, to, token })`; the admin sends it. The row in the outbox chooses the template, the recipient and a token, never text or a host, and the admin caps the mails per recipient and site (Owner settings, Settings → Email). See [dev/mail-outbox.md](./dev/mail-outbox.md). The templates are part of the public-surface snapshot below.
+A plugin mails only the mails it declares in `mails` (manifest format 2, [dev/mail.md](./dev/mail.md)): when each goes out, to whom, its subject and text. The gateway sends the mails declared on a visitor's insert or operation, and the ones a core block names (a sign-up confirmation, a password reset, a double opt-in), inside the visitor's request with its own key; plugin code never sends one there. The declarations are part of the public-surface snapshot below. `mailTemplates` and the public mail outbox were removed (#1896): a manifest that names `mailTemplates` is refused with the next step.
 
-Mail a plugin sends itself with `ctx.email.send` (an approved campaign) declares its unsubscribe link as `mailUnsubscribe` (#1432): a public write operation that requires `token` and nothing else. The host signs the token per recipient and refuses that operation without one, on every route; a mail client's one-click POST (RFC 8058) reaches it without a proof-of-work on that signature. It is in the snapshot too. See [dev/mail-outbox.md](./dev/mail-outbox.md).
+A mail to a list's recipients (`to: { recipient: true }`, sent with `ctx.email.send` from a worker or an approved call, such as a campaign) declares its unsubscribe link as `mailUnsubscribe` (#1432): a public write operation that requires `token` and nothing else. The host signs the token per recipient (the send's `unsubscribeRecipientId`) and refuses that operation without one, on every route; a mail client's one-click POST (RFC 8058) reaches it without a proof-of-work on that signature. It is in the snapshot too. See [dev/mail.md](./dev/mail.md).
 
 ## Approval is bound to the manifest
 

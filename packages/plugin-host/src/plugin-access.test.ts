@@ -16,7 +16,6 @@ import { registerPluginFileOps } from "./file-ops.js";
 import { registerPluginFontOps } from "./font-ops.js";
 import { registerGatewayOperations } from "./gateway-ops.js";
 import { registerPluginImageOps } from "./image-ops.js";
-import { registerMailQueueOp } from "./mail-queue.js";
 import { registerPluginConfigOps } from "./plugin-config.js";
 import { registerPluginSiteMediaOps } from "./site-media-ops.js";
 import { registerPluginStorageOps } from "./storage-ops.js";
@@ -31,7 +30,6 @@ function hostRegistry(): OperationRegistry {
   registerPluginSiteMediaOps(registry);
   registerPluginConfigOps(registry, { lookup: () => null });
   registerCollectionOps(registry);
-  registerMailQueueOp(registry);
   registerPluginChangeOps(registry);
   registerExternalPluginOps(registry);
   return registry;
@@ -48,7 +46,7 @@ describe("pluginAccess on the plugin host's operations (#1729)", () => {
 
   it("marks the operations behind a plugin's own handles as handle-only", () => {
     const registry = hostRegistry();
-    for (const name of ["plugin_storage.insert", "plugin_mail.queue"]) {
+    for (const name of ["plugin_storage.insert"]) {
       const found = registry.lookup(name);
       if (!found.ok) throw new Error(`${name} is not registered`);
       expect(pluginAccessOf(found.value)).toBe("handle");

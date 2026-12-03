@@ -46,7 +46,6 @@ import {
 import { COMMENT_THREAD_BLOCKS } from "./public-blocks/comment-thread.js";
 import { MAIL_BLOCKS } from "./public-blocks/mail-blocks.js";
 import { OPT_IN_TABLE_BLOCKS } from "./public-blocks/opt-in-tables.js";
-import { VISITOR_AUTH_BLOCKS } from "./public-blocks/visitor-auth.js";
 import {
   type TablesBlockFn,
   VISITOR_AUTH_TABLE_BLOCKS,
@@ -65,9 +64,12 @@ type BlockFn = (
   options: Readonly<Record<string, unknown>>,
 ) => Promise<unknown>;
 
-/** Every core building block, by name (the SDK's `PUBLIC_BLOCKS`). */
-const BLOCKS: Readonly<Record<PublicBlock, BlockFn>> = {
-  ...VISITOR_AUTH_BLOCKS,
+/**
+ * The core building blocks a format-1 plugin may still run, by name. The
+ * visitor login and the double opt-in run only in manifest format 2
+ * (`TABLE_BLOCKS`, #1896).
+ */
+const BLOCKS: Readonly<Partial<Record<PublicBlock, BlockFn>>> = {
   ...MAIL_BLOCKS,
   ...COMMENT_THREAD_BLOCKS,
 };
@@ -409,7 +411,10 @@ async function runOutcome(
         return { answer, wrote: true, inserted: null, blockMails };
       }
       const block = BLOCKS[run.block];
-      if (!block) throw new Error(`public run: no core block "${run.block}"`);
+      if (!block)
+        throw new Error(
+          `public run: block "${run.block}" runs only in manifest format 2: declare the plugin's tables (PUBLIC_BLOCK_TABLE_CONTRACTS, docs/plugin-tables.md)`,
+        );
       return {
         answer: await block(ctx, args, run.options ?? {}),
         wrote: true,

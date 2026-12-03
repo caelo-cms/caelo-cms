@@ -10,7 +10,6 @@
  *     a fresh actor row tied via plugin_id.
  *   - tools[] → registered into pluginToolsRegistry.
  *   - workers[] → mounted in pluginWorkerScheduler.
- *   - promptContext[] → registered + renderable.
  *   - runPluginOperation dispatches to the plugin's operation handler.
  *   - ctx.cms.call works against a registered cms_admin op.
  *   - Disable + re-enable: tools/workers vanish + reappear.
@@ -29,7 +28,6 @@ import {
   bootstrap,
   loadedPlugins,
   type PluginHostInfra,
-  pluginPromptContextRegistry,
   pluginToolsRegistry,
   pluginWorkerScheduler,
   resetPluginHost,
@@ -128,16 +126,10 @@ const helloPluginDef = definePlugin({
       inputJsonSchema: { type: "object", properties: { name: { type: "string" } } },
     },
   ],
-  promptContext: [
-    {
-      label: "test-p115-block",
-      render: () => "# Test\nplugin renderer reached",
-    },
-  ],
 });
 
 describe("plugin-host bootstrap (testPlugins mode)", () => {
-  it("loads a Tier-1 plugin: row + actor + tools + promptContext", async () => {
+  it("loads a Tier-1 plugin: row + actor + tools", async () => {
     const report = await bootstrap({
       infra,
       pluginsRoot: "/dev/null/unused",
@@ -176,10 +168,6 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
     // Tools registered.
     expect(pluginToolsRegistry.resolve("test_p115_greet")).not.toBeNull();
     expect(pluginToolsRegistry.list()).toHaveLength(1);
-
-    // Prompt-context registered + renderable.
-    const blocks = await pluginPromptContextRegistry.renderAll();
-    expect(blocks.some((b) => b.includes("plugin renderer reached"))).toBe(true);
   });
 
   it("dispatches a plugin operation and the operation can call ctx.cms.call", async () => {

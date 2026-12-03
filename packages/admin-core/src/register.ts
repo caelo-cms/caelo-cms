@@ -407,13 +407,6 @@ import { resolveImportLinksOp } from "./ops/links-import.js";
 import { registerListOps } from "./ops/lists/index.js";
 import { registerMailOps } from "./ops/mail/register.js";
 import { getMailCapsOp, proposeSetMailCapsOp, setMailCapsOp } from "./ops/mail_caps.js";
-import {
-  claimMailOutboxOp,
-  completeMailOutboxOp,
-  finishMailDeliveriesOp,
-  mailLinkConfigOp,
-  reserveMailDeliveriesOp,
-} from "./ops/mail_outbox.js";
 import { listMcpApprovalHandoffsOp } from "./ops/mcp_approval_handoffs.js";
 import {
   executeMcpTokenProposalOp,
@@ -1644,12 +1637,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(giveUpBuildOrderOp);
   registry.register(listUnstartedBuildOrdersOp);
   registry.register(sweepBuildOrdersOp);
-  // #1337 — the public mail outboxes' drain (system-only).
-  registry.register(claimMailOutboxOp);
-  registry.register(completeMailOutboxOp);
-  registry.register(reserveMailDeliveriesOp);
-  registry.register(mailLinkConfigOp);
-  registry.register(finishMailDeliveriesOp);
+  // #1337 — the Owner's caps on the mails the admin sends.
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);
   registry.register(proposeSetMailCapsOp);

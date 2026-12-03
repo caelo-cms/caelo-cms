@@ -23,8 +23,9 @@ gets one issue: "set manifestFormat: 2".
 With format 2, the format-1 fields are refused, each with its next step:
 `schema` (when not empty), `adminSchema`, `tableKinds`,
 `visitorProjection`, the manifest-level `indexes`, `hasStaticRender: true`,
-`bakedData`, `mailTemplates`, `workers[].publicDatabases` and the
-`cms_admin_schema` capability. Own tables need no grant.
+`bakedData`, `workers[].publicDatabases` and the
+`cms_admin_schema` capability. Own tables need no grant. `mailTemplates`
+is refused in every manifest (#1896): mails are declared in `mails`.
 
 Package D makes `manifestFormat` required and removes the old fields from
 the SDK.
@@ -224,9 +225,9 @@ sees it (`public-run-host.ts`).
 grants, outside indexes and mails each core block needs; the lint names
 what a plugin's table lacks.
 
-- `visitor-auth.*` (format 2, `public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are shared with format 1 (`visitor-auth-core.ts`, maintainer approval of 2026-12-02, E5).
+- `visitor-auth.*` (`public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are the #1334 ones, moved unchanged into `visitor-auth-core.ts` (maintainer approval of 2026-12-02, E5). The format-1 forms of this block and of the double opt-in are gone (#1896): a format-1 manifest that names one is refused.
 - `double-opt-in.subscribe` / `.confirm` (`public-blocks/opt-in-tables.ts`): one both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at` and `confirmed_at`. The token is stored only as its hash, so a repeated sign-up issues a new one and the earlier link stops working.
-- `mail.unsubscribe` as in format 1. `comment-thread.*` does not exist in format 2: comments are page data.
+- `mail.unsubscribe` (`public-blocks/mail-blocks.ts`): sets the column of the row the host-signed token names. `comment-thread.*` does not exist in format 2: comments are page data.
 
 A block's mails must be declared `on: { send: true }, to: { recipient: true }`.
 A block does not send them itself: it names each one on the visitor-write
@@ -246,8 +247,9 @@ outside after the last run, and when the door closed in the last 24 hours.
 
 **Panels.** A table section over a collect or both table declares
 `environments: { arg }`. The generic renderer marks each staging row "Test
-data" and adds a Live/Test filter whose choice goes to `arg`. The staging
-inbox clearing at a Stage stays for format 1 only.
+data" and adds a Live/Test filter whose choice goes to `arg`. A Stage does
+not clear the staging rows (the format-1 staging inbox clearing is gone,
+#1896): retention deletes them after 7 days.
 
 ### 2.10 Legacy data
 
@@ -468,5 +470,5 @@ provisioned by the loader, not by migrations.
 |---|---|
 | A: tables | `tables-schema.ts`, `schema.ts` and `validate.ts` of plugin-sandbox; plugin-host `tables/*`, storage, capabilities, loader, `public-run-host`, public contract and blocks, published state; SDK `public-run.ts`, `public-surface.ts`; the collect and retention tasks |
 | B: page data and module templates | plugin-host `page-data/*`, list sources, render points, `baked-data*` (deleted); shared template engine and preview; the static generator's page batch; admin-core `plugin-data/*` and the module template tools |
-| C: mail | SDK `mails.ts`, `mail-templates.ts`; plugin-host `mail/*`; the gateway's mail; admin-core `email/*`, mail ops and tools; provisioning; the plugins' `mails.ts` |
+| C: mail | SDK `mails.ts`, `mail-links.ts`; plugin-host `mail/*`, `email-handle.ts`; the gateway's mail; admin-core `email/*`, mail ops and tools; provisioning; the plugins' `mails.ts` |
 | D: plugins and removals | `packages/plugins/**` except `mails.ts`; the SDK's old fields; capability info; the contract migrations; CLAUDE.md and the architecture docs |

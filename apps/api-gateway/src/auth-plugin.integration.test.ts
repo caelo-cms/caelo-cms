@@ -263,11 +263,15 @@ describe("visitors sign up, log in and reset on the live gateway (#1893)", () =>
   it("logs in, knows the visitor, logs out", async () => {
     const login = await site.call("login", { email: KIM.email, password: KIM.password }, { jar });
     expect(login.status).toBe(200);
+    // #1343 — the session lives in `__session` alone, the one cookie
+    // Firebase Hosting forwards to the gateway: the jar sends nothing else.
+    expect([...jar.keys()]).toEqual(["__session"]);
     expect(await site.call("me", {}, { proof: false, jar })).toMatchObject({
       status: 200,
       data: { authenticated: true, confirmed: true },
     });
     expect((await site.call("logout", {}, { proof: false, jar })).status).toBe(200);
+    expect(jar.has("__session")).toBe(false);
     expect(await site.call("me", {}, { proof: false, jar })).toMatchObject({
       status: 200,
       data: { authenticated: false },

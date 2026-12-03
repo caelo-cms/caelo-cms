@@ -2,10 +2,11 @@
 
 /**
  * P12 review pass — Owner-only email transport config.
- * Edits the singleton `email_config` row every mail is sent with (the
- * plugin host's `ctx.email.send`, the mail outbox, reset links): SMTP,
- * Resend or none. `email_config.set` checks the settings and names what is
- * missing, so this action only shapes the form into the stored config.
+ * Edits the singleton `email_config` row every mail the admin sends goes
+ * out with (plugins' declared mails, reset links, test mails): SMTP,
+ * Resend or none. The gateways' visitor mail has its own keys (below).
+ * `email_config.set` checks the settings and names what is missing, so
+ * this action only shapes the form into the stored config.
  */
 
 import { describeError, removeGatewayMailKey, storeGatewayMailKey } from "@caelo-cms/admin-core";
@@ -33,11 +34,10 @@ interface GatewayMailHealth {
   dropped: number;
 }
 
-/** #1337 — the Owner's caps on visitor mail (`mail_caps.get`). */
+/** #1337 — the Owner's caps on the mail the admin sends (`mail_caps.get`). */
 interface MailCaps {
   perRecipientPerDay: number;
   livePerHour: number;
-  stagingPerHour: number;
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -155,7 +155,7 @@ export const actions: Actions = {
     const v = r.value as { messageId: string };
     return { ok: true, message: `Sent test email (id ${v.messageId}).` };
   },
-  /** #1337 — the Owner sets the caps on visitor mail directly (the AI proposes). */
+  /** #1337 — the Owner sets the caps on the admin's mail directly (the AI proposes). */
   saveCaps: async ({ request, locals }) => {
     requirePermission(locals, "settings.write");
     const form = await request.formData();
@@ -164,7 +164,6 @@ export const actions: Actions = {
     const r = await execute(registry, adapter, locals.ctx, "mail_caps.set", {
       perRecipientPerDay: num("perRecipientPerDay"),
       livePerHour: num("livePerHour"),
-      stagingPerHour: num("stagingPerHour"),
     });
     if (!r.ok) return fail(400, { error: describeError(r.error) });
     return { ok: true, message: "Mail caps saved." };

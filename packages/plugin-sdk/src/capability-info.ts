@@ -42,7 +42,8 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
   },
   email: {
     label: "Sending email",
-    allows: "Send email through the mail transport you configured.",
+    allows:
+      "Send the mails it declares, to the people each one names. It cannot send other text or mail other addresses.",
   },
   head_contributions: {
     label: "Page head and sitemap",

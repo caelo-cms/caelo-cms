@@ -353,17 +353,39 @@ describe("the lint refuses declarations beyond the plugin (adversarial)", () => 
       lint([insert("notes", { text: { from: "input", field: "text" } }, { writes: [] })]).join(" "),
     ).toContain("list it in writes");
   });
-  it("a block whose tables, capability or mail template the plugin lacks", () => {
+  it("a block whose tables the plugin lacks", () => {
     const op: PublicOperationDef = {
+      name: "unsubscribe",
+      kind: "write",
+      input: z.object({ token: z.string() }).strict(),
+      writes: ["subscribers"],
+      run: {
+        action: "block",
+        block: "mail.unsubscribe",
+        options: { table: "subscribers", column: "unsubscribed_at" },
+      },
+    };
+    expect(lint([op]).join(" ")).toContain(
+      '"subscribers", which is not a table of this plugin\'s schema',
+    );
+  });
+  it("the visitor login and the double opt-in in manifest format 1 (#1896)", () => {
+    const login: PublicOperationDef = {
       name: "login",
       kind: "write",
       input: z.object({}).strict(),
-      writes: ["login_throttle", "public_users", "visitor_sessions"],
+      writes: ["notes"],
       run: { action: "block", block: "visitor-auth.login" },
     };
-    const messages = lint([op]).join(" ");
-    expect(messages).toContain('"login_throttle", which is not a table of this plugin\'s schema');
-    expect(messages).toContain('needs the "email" capability');
+    const subscribe: PublicOperationDef = {
+      name: "subscribe",
+      kind: "write",
+      input: z.object({}).strict(),
+      writes: ["notes"],
+      run: { action: "block", block: "double-opt-in.subscribe", options: { table: "notes" } },
+    };
+    for (const op of [login, subscribe])
+      expect(lint([op]).join(" ")).toContain("runs only in manifest format 2");
   });
   it("a public operation that is also a code operation", () => {
     const op = {

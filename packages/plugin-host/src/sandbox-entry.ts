@@ -275,7 +275,7 @@ const execute = async (message) => {
     ...(message.hasChatTools ? { chatTools: ObjectFreeze({ run: (conversation, tool, input, opts) => rpc("chatTools.run", conversation, tool, input, opts || {}) }) } : {}),
     ...(message.hasAi ? { ai: handles("ai", ["complete", "generateObject"]) } : {}),
     // #1735 — send takes one of the plugin's declared mails only (the host checks it).
-    ...(message.hasEmail ? { email: handles("email", ["queue", "unsubscribeLink", "send"]) } : {}),
+    ...(message.hasEmail ? { email: handles("email", ["send"]) } : {}),
     api: handles("api", ["list", "get"]),
     captcha: handles("captcha", ["requireProof"]),
     theme: ObjectFreeze(message.theme), visitor: ObjectFreeze(message.visitor),

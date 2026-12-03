@@ -102,12 +102,10 @@ import {
 import { checkPluginIndexes, type PluginIndexes, pluginIndexes } from "./indexes.js";
 import { keyedUnion } from "./keyed-union.js";
 import {
-  checkMailTemplates,
+  checkMailUnsubscribe,
   mailUnsubscribeLink,
-  type PluginMailTemplates,
   type PluginMailUnsubscribe,
-  pluginMailTemplates,
-} from "./mail-templates.js";
+} from "./mail-links.js";
 import {
   checkMails,
   type DeclaredMailSend,
@@ -193,7 +191,7 @@ export * from "./editor-toolbar.js";
 export * from "./head-contributions.js";
 export * from "./index-coverage.js";
 export * from "./indexes.js";
-export * from "./mail-templates.js";
+export * from "./mail-links.js";
 export * from "./mails.js";
 export * from "./outdated-modules.js";
 export * from "./page-data.js";
@@ -1460,8 +1458,17 @@ export const pluginManifest = z
     tableKinds: pluginTableKinds.optional(),
     /** See `PluginDefinition.requires` (#1332). */
     requires: z.array(pluginRequirement).max(4).optional(),
-    /** See `PluginDefinition.mailTemplates` (#1337). */
-    mailTemplates: pluginMailTemplates.optional(),
+    /**
+     * Removed (#1896): a plugin declares its mails in `mails` and sends
+     * them with `ctx.email.send({ mail, … })`. Declared only so a manifest
+     * that still names it is refused with that next step.
+     */
+    mailTemplates: z
+      .never({
+        error:
+          "mailTemplates was removed (#1896): declare each mail in `mails` (manifest format 2, docs/plugin-tables.md); the host sends a mail declared on an insert or an operation by itself, and code sends one declared on: { send: true } with ctx.email.send({ mail, … })",
+      })
+      .optional(),
     /** See `PluginDefinition.mailUnsubscribe` (#1432). */
     mailUnsubscribe: mailUnsubscribeLink.optional(),
     /** See `PluginDefinition.visitorProjection` (#635). Each table must be
@@ -1885,7 +1892,7 @@ export const pluginManifest = z
       }
     }
     checkPublicSurface(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
-    checkMailTemplates(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
+    checkMailUnsubscribe(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
     checkAdminPanels(m.adminPanels ?? [], m.operations, (path, message) =>
       ctx.addIssue({ code: "custom", path: ["adminPanels", ...path], message }),
     );
@@ -2545,15 +2552,14 @@ export interface PluginCaptcha {
 }
 
 /**
- * Outbound email, for a plugin granted `email`. Configurable transport
- * (SMTP or Resend, or none); the host's /settings/email page
- * configures which transport is live.
+ * Outbound email, for a plugin granted `email`: its declared `mails`,
+ * sent by the admin through the transport configured at Settings → Email.
+ * The gateway has no `ctx.email`: it sends a visitor write's mails itself,
+ * and no plugin code runs there (docs/dev/mail.md).
  *
  * #1729 — a mail goes out only from a call someone decided on: a worker or
- * system call, the Owner panel, an approved tool call, or a visitor's own
- * request. `queue` and `send` throw on a render, a content-feed call, a
- * batch job and a chat call. A runtime-installed plugin's handle has `queue`
- * and `unsubscribeLink` only: in its sandbox `ctx.email.send` is undefined.
+ * system call, the Owner panel or an approved tool call. `send` throws on
+ * a render, a content-feed call, a batch job and a chat call.
  */
 export interface PluginEmail {
   /**
@@ -2566,7 +2572,9 @@ export interface PluginEmail {
    * (`capabilityConstraints.email.maxDailySends`). Only from a worker, the
    * Owner panel, an approved tool call or a system call; a render, a
    * content-feed call, a batch or a chat throws. A team mail takes no
-   * `to`; a recipient mail needs one. Resolves with how many mails left
+   * `to`; a recipient mail needs one, and with `mailUnsubscribe` also
+   * `unsubscribeRecipientId`: the host signs that recipient's unsubscribe
+   * link and sends the RFC 8058 headers. Resolves with how many mails left
    * and why the others did not (`skipped`, `notes`); a capped or failed
    * mail never throws (the ledger records it). See `./mails.ts` and
    * docs/dev/mail.md.
@@ -2582,44 +2590,6 @@ export interface PluginEmail {
    * if (r.sent === 0) console.warn(r.notes?.join("; "));
    */
   send(args: DeclaredMailSend): Promise<DeclaredMailSendResult>;
-  /**
-   * Send a free-form mail now: shipped format-1 plugins only, until they
-   * move to `mails`. Admin side only (a campaign the Owner approved, sent
-   * by a worker); a visitor call has no transport and throws: it queues.
-   * A runtime-installed plugin never gets it: it declares its mails.
-   */
-  send(args: {
-    to: string;
-    subject: string;
-    html: string;
-    replyTo?: string;
-    /**
-     * #1432 — this recipient's `unsubscribeLink`. The host sends it as the
-     * mail's `List-Unsubscribe` and `List-Unsubscribe-Post` headers
-     * (RFC 8058); the footer link in `html` stays the plugin's.
-     */
-    unsubscribeUrl?: string;
-  }): Promise<{ messageId: string }>;
-  /**
-   * #1432 — the absolute unsubscribe link of one recipient of a mail sent
-   * with `send`: the live site's host, the gateway's mail-link page and a
-   * token the host signs for this plugin, its `mailUnsubscribe` operation
-   * and `recipientId` (a UUID the operation can find the recipient by,
-   * returned by `mailUnsubscribeRecipient`). The token does not expire.
-   * Admin side only. Throws when the site has no base URL, so ask for the
-   * links before claiming a batch: a mail without one must not go out.
-   */
-  unsubscribeLink(args: { recipientId: string }): Promise<string>;
-  /**
-   * #1337 — queue one of the plugin's `mailTemplates` for `to`, with an
-   * optional token for its link. Works on both sides: the row lands in the
-   * outbox of the public database the call runs against, and the admin
-   * delivers it on its next scheduler tick, within its per-recipient and
-   * site-wide caps. Resolves once the row is stored, not when the mail is
-   * sent; the caller learns nothing about delivery (so a visitor learns
-   * nothing about an address either).
-   */
-  queue(args: { template: string; to: string; token?: string }): Promise<void>;
 }
 
 /**
@@ -3095,16 +3065,6 @@ export interface PluginContextTier1 extends PluginContext {
   readonly consentPurposes?: PluginConsentPurposes;
 }
 
-/** Tier 1 only — declarative prompt-context renderer. Each entry on
- *  `PluginDefinition.promptContext[]` is invoked by the chat-runner
- *  every turn; non-empty output is folded into the system-prompt
- *  volatile chunks. Failure of one renderer doesn't affect others. */
-export interface PluginPromptContextSpec<C extends PluginContext = PluginContext> {
-  /** Stable label per (plugin, renderer). Used for ordering + audit logs. */
-  readonly label: string;
-  readonly render: (ctx: C) => Promise<string> | string;
-}
-
 /** Frontend mount context — same shape both tiers. */
 export interface PluginFrontendContext {
   readonly theme: PluginTheme;
@@ -3128,8 +3088,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * Epic #1893 — `2` when the plugin declares its tables in `tables`
    * (docs/plugin-tables.md). A format-2 plugin keeps `schema` empty and
    * declares no `adminSchema`, `tableKinds`, `visitorProjection`,
-   * manifest-level `indexes`, `staticRender`, `bakedData` or
-   * `mailTemplates`.
+   * manifest-level `indexes`, `staticRender` or `bakedData`.
    */
   readonly manifestFormat?: typeof MANIFEST_FORMAT;
   /**
@@ -3346,9 +3305,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *  (needs the `chat_runner_tools` grant). Each dispatches to the named
    *  operation. */
   readonly tools?: ReadonlyArray<PluginToolSpec>;
-  /** Tier 1 only. Plugin-emitted system-prompt blocks rendered every
-   *  turn. */
-  readonly promptContext?: ReadonlyArray<PluginPromptContextSpec<C>>;
   /** #390 — pure URL-slot contributions (release-signed only). Each
    *  entry's slot must also be claimed in the manifest. */
   readonly urlContributions?: ReadonlyArray<UrlContributionDef>;
@@ -3478,20 +3434,13 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly requires?: ReadonlyArray<PluginRequirement>;
   /**
-   * #1337 — the mails the plugin may queue with `ctx.email.queue`: subject,
-   * paragraphs and an optional confirmation link, all plain text. An
-   * outbox row names a template, a recipient and a token, nothing else;
-   * the admin renders and sends it. Needs `requires: ["email"]` and the
-   * `email` capability. See `./mail-templates.ts`.
-   */
-  readonly mailTemplates?: PluginMailTemplates;
-  /**
-   * #1432 — the unsubscribe link of the mail this plugin sends itself with
-   * `ctx.email.send`: a public write operation whose only required input
-   * is `token`. The host signs the token per recipient
-   * (`ctx.email.unsubscribeLink`) and accepts the operation only with a
-   * token it signed; a mail client's one-click POST (RFC 8058) reaches it
-   * without a proof-of-work, on that signature. See `./mail-templates.ts`.
+   * #1432 — the unsubscribe link of the plugin's mails to a list's
+   * recipients (`mails` with `to: { recipient: true }`, sent with
+   * `ctx.email.send`): a public write operation whose only required input
+   * is `token`. The host signs the token per recipient (the send's
+   * `unsubscribeRecipientId`) and accepts the operation only with a token
+   * it signed; a mail client's one-click POST (RFC 8058) reaches it
+   * without a proof-of-work, on that signature. See `./mail-links.ts`.
    */
   readonly mailUnsubscribe?: PluginMailUnsubscribe;
   /**
@@ -3977,7 +3926,6 @@ export function manifestFromDefinition(def: {
   readonly publicOperations?: ReadonlyArray<PublicOperationDef>;
   readonly tableKinds?: PluginTableKinds;
   readonly requires?: ReadonlyArray<PluginRequirement>;
-  readonly mailTemplates?: PluginMailTemplates;
   readonly mailUnsubscribe?: PluginMailUnsubscribe;
   readonly visitorProjection?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly adminPanels?: ReadonlyArray<PluginAdminPanel>;
@@ -4031,9 +3979,6 @@ export function manifestFromDefinition(def: {
       ? { tableKinds: { ...def.tableKinds } }
       : {}),
     ...(def.requires && def.requires.length > 0 ? { requires: [...def.requires] } : {}),
-    ...(def.mailTemplates && Object.keys(def.mailTemplates).length > 0
-      ? { mailTemplates: structuredClone(def.mailTemplates) }
-      : {}),
     ...(def.mailUnsubscribe ? { mailUnsubscribe: { ...def.mailUnsubscribe } } : {}),
     ...(def.visitorProjection && Object.keys(def.visitorProjection).length > 0
       ? {

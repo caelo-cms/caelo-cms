@@ -125,7 +125,7 @@
               <ul class="space-y-2">
                 {#each item.mails as mail (mail.name)}
                   <li class="rounded border p-2">
-                    {#if mail.to}<p class="text-xs">To {mail.to}</p>{/if}
+                    <p class="text-xs">To {mail.to}</p>
                     <p class="font-semibold">{mail.subject}</p>
                     {#each mail.body as paragraph, i (i)}<p class="whitespace-pre-wrap text-sm">{paragraph}</p>{/each}
                     {#if mail.linkLabel}<p class="text-sm">Button: "{mail.linkLabel}"</p>{/if}

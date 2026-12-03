@@ -214,16 +214,11 @@ export interface PluginHostInfra {
   readonly registry: OperationRegistry;
   /** Optional — only required if any active plugin requested `ai_provider`. */
   readonly aiProvider?: AIProvider;
-  /** P12 PR1.3 — optional outbound email transport. When omitted,
-   *  ctx.email.send falls back to a no-op stderr stub. */
-  readonly emailTransport?: EmailTransport;
   /**
-   * #1432 — what unsubscribe links need. Admin side: the live origin (null
-   * without a base URL) and the key, from cms_admin. Gateway: the key as the
-   * admin published it, and no origin, because a gateway only checks links.
+   * #1432 — the key mail links are signed with. Admin side: from cms_admin,
+   * to sign. Gateway: as the admin published it, to check.
    */
   readonly mailLinks?: () => Promise<{
-    readonly origin: string | null;
     readonly key: string | null;
     /** Epic #1893 part C — the public database links of this side open in (the admin's: live). */
     readonly environment: "live" | "staging";
@@ -236,8 +231,8 @@ export interface PluginHostInfra {
   readonly lockPluginRow?: PluginRowLocker;
 }
 
-/** Outbound email transport. Implementations live in the host process
- *  (apps/admin) and may wrap nodemailer / Resend / SES. */
+/** Outbound email transport: Resend or SMTP (`mail/transports/`), used by
+ *  the declared-mail sender of each side. */
 export interface EmailTransport {
   send(args: {
     to: string;
@@ -246,7 +241,7 @@ export interface EmailTransport {
     /** The text part; every declared mail has one (epic #1893 part C). */
     text?: string;
     replyTo?: string;
-    /** Extra mail headers; only the host sets them (#1432, mail-queue.ts). */
+    /** Extra mail headers; only the host's mail sender sets them (#1432, `mail/send.ts`). */
     headers?: Readonly<Record<string, string>>;
     /** Cuts the send off (the gateway's bound inside a visitor's request). */
     signal?: AbortSignal;

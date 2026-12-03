@@ -321,38 +321,17 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
       ? ai.complete(opts as Parameters<typeof ai.complete>[0])
       : ai.generateObject(opts as Parameters<typeof ai.generateObject>[0]);
   }
-  if (method === "email.queue" || method === "email.unsubscribeLink" || method === "email.send") {
+  if (method === "email.send") {
     const email = (ctx as PluginContextTier1).email;
     if (!email) throw new Error("SandboxCapabilityDenied: email");
-    if (method === "email.send") {
-      // Epic #1893 part C (#1735) — only a declared mail crosses: `mail` is
-      // required and nothing of a free-form mail (`html`, `subject`) is
-      // accepted. The host handle checks the mail is the plugin's own, who
-      // it goes to and the call's origin; the sender renders it under the
-      // mail rules and books it against every cap, the plugin's own daily
-      // cap included.
-      const [input] = z.tuple([declaredMailSendInput]).parse(args);
-      return email.send(input);
-    }
-    if (method === "email.unsubscribeLink") {
-      const [input] = z.tuple([z.object({ recipientId: id }).strict()]).parse(args);
-      return email.unsubscribeLink(input);
-    }
-    // The handle checks the template is the plugin's own, the address and
-    // the token, and the origin a mail may come from.
-    const [input] = z
-      .tuple([
-        z
-          .object({
-            template: z.string().max(64),
-            to: z.string().max(320),
-            token: z.string().max(128).optional(),
-          })
-          .strict(),
-      ])
-      .parse(args);
-    await email.queue(input);
-    return null;
+    // Epic #1893 part C (#1735) — only a declared mail crosses: `mail` is
+    // required and nothing of a free-form mail (`html`, `subject`) is
+    // accepted. The host handle checks the mail is the plugin's own, who it
+    // goes to and the call's origin; the sender renders it under the mail
+    // rules and books it against every cap, the plugin's own daily cap
+    // included.
+    const [input] = z.tuple([declaredMailSendInput]).parse(args);
+    return email.send(input);
   }
   if (method.startsWith("images.")) {
     const images = (ctx as PluginContextTier1).images;

@@ -11,7 +11,7 @@
  *                             confirmation token and name the plugin's
  *                             confirmation mail; one answer for every address
  *   double-opt-in.confirm     redeem the token before it expires
- *   mail.unsubscribe          as in format 1 (`mail-blocks.ts`)
+ *   mail.unsubscribe          the signed unsubscribe link (`mail-blocks.ts`)
  *
  * The token is stored only as its hash, so a repeated sign-up issues a new
  * one: the earlier link stops working.

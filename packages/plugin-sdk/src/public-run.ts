@@ -266,142 +266,23 @@ export interface PublicBlockContract {
     >
   >;
   /** Options the block takes, each a table or column name. */
-  readonly options: Readonly<Record<string, "table" | "column" | "template" | "hours">>;
-  /** Mail templates it queues, by option name or fixed name. */
-  readonly templates: readonly string[];
+  readonly options: Readonly<Record<string, "table" | "column">>;
   /** Capabilities the plugin must hold (the context handles it needs). */
   readonly capabilities: readonly ("email" | "cms_admin")[];
 }
 
-const AUTH_TABLES = {
-  auth_config: {
-    kind: "published",
-    columns: ["signup_open", "password_min_length"],
-    writes: false,
-  },
-  public_users: {
-    kind: "visitor-state",
-    columns: ["email", "email_key", "password_hash", "email_verified_at", "last_login_at"],
-    writes: true,
-    filters: ["email"],
-  },
-  visitor_sessions: {
-    kind: "visitor-state",
-    columns: ["public_user_id", "token_hash", "expires_at"],
-    writes: true,
-    filters: ["token_hash", "public_user_id"],
-  },
-  password_reset_tokens: {
-    kind: "visitor-state",
-    columns: ["public_user_id", "token_hash", "expires_at", "used_at"],
-    writes: true,
-    filters: ["token_hash"],
-  },
-  email_verification_tokens: {
-    kind: "visitor-state",
-    columns: ["public_user_id", "token_hash", "password_hash", "expires_at", "used_at"],
-    writes: true,
-    filters: ["token_hash", "public_user_id"],
-  },
-  login_throttle: {
-    kind: "visitor-state",
-    columns: ["email_hash", "failures", "window_started_at"],
-    writes: true,
-    filters: ["email_hash"],
-  },
-} as const;
-
 /**
- * One `visitor-auth` block: the auth tables it reads (`r`) and writes
- * (`w`), each the minimal set the #1334 review approved per operation.
+ * The contract of each block a manifest-format-1 plugin may still run.
+ * The visitor login and the double opt-in run only in format 2
+ * (`PUBLIC_BLOCK_TABLE_CONTRACTS`, #1896).
  */
-function authBlock(
-  tables: Readonly<Record<keyof typeof AUTH_TABLES, "r" | "w" | undefined>>,
-): PublicBlockContract {
-  const out: Record<string, PublicBlockContract["tables"][string]> = {};
-  for (const [t, mode] of Object.entries(tables) as [
-    keyof typeof AUTH_TABLES,
-    "r" | "w" | undefined,
-  ][]) {
-    if (mode) out[t] = { ...AUTH_TABLES[t], writes: mode === "w" };
-  }
-  return { tables: out, options: {}, templates: [], capabilities: ["email"] };
-}
-
-const NONE = {
-  auth_config: undefined,
-  public_users: undefined,
-  visitor_sessions: undefined,
-  password_reset_tokens: undefined,
-  email_verification_tokens: undefined,
-  login_throttle: undefined,
-} as const;
-
-const OPT_IN_TABLE = {
-  "<table>": {
-    kind: "visitor-state",
-    columns: [
-      "email",
-      "email_hash",
-      "confirm_token",
-      "confirm_expires_at",
-      "confirmed_at",
-      "unsub_token",
-    ],
-    writes: true,
-    filters: ["email_hash", "confirm_token"],
-  },
-} as const;
-
-/** The contract of every block: what the plugin must declare for it. */
-export const PUBLIC_BLOCK_CONTRACTS: Readonly<Record<PublicBlock, PublicBlockContract>> = {
-  "visitor-auth.signup": {
-    ...authBlock({ ...NONE, auth_config: "r", public_users: "w", email_verification_tokens: "w" }),
-    templates: ["verify_email", "signup_existing_account"],
-  },
-  "visitor-auth.verify-email": authBlock({
-    ...NONE,
-    email_verification_tokens: "w",
-    public_users: "w",
-  }),
-  "visitor-auth.login": authBlock({
-    ...NONE,
-    login_throttle: "w",
-    public_users: "w",
-    visitor_sessions: "w",
-  }),
-  "visitor-auth.logout": authBlock({ ...NONE, visitor_sessions: "w" }),
-  "visitor-auth.me": authBlock({ ...NONE, visitor_sessions: "r", public_users: "r" }),
-  "visitor-auth.request-password-reset": {
-    ...authBlock({ ...NONE, public_users: "r", password_reset_tokens: "w" }),
-    templates: ["password_reset"],
-  },
-  "visitor-auth.reset-password": authBlock({
-    ...NONE,
-    auth_config: "r",
-    public_users: "w",
-    password_reset_tokens: "w",
-    visitor_sessions: "w",
-  }),
-  "double-opt-in.subscribe": {
-    tables: OPT_IN_TABLE,
-    options: { table: "table", template: "template", hours: "hours" },
-    templates: ["<template>"],
-    capabilities: ["email"],
-  },
-  "double-opt-in.confirm": {
-    tables: OPT_IN_TABLE,
-    options: { table: "table" },
-    templates: [],
-    capabilities: [],
-  },
+export const PUBLIC_BLOCK_CONTRACTS: Readonly<Partial<Record<PublicBlock, PublicBlockContract>>> = {
   "mail.unsubscribe": {
     tables: { "<table>": { kind: "visitor-state", columns: ["<column>"], writes: true } },
     options: { table: "table", column: "column" },
-    templates: [],
     capabilities: [],
   },
-  "comment-thread.read": { tables: {}, options: {}, templates: [], capabilities: ["cms_admin"] },
+  "comment-thread.read": { tables: {}, options: {}, capabilities: ["cms_admin"] },
 };
 
 /** The tables a block reaches, with its options' names filled in. */
@@ -410,6 +291,7 @@ export function blockTables(
   options: Readonly<Record<string, unknown>> | undefined,
 ): { table: string; kind: string; columns: string[]; writes: boolean; filters: string[] }[] {
   const c = PUBLIC_BLOCK_CONTRACTS[block];
+  if (!c) return [];
   const name = (n: string) => (n.startsWith("<") ? String(options?.[n.slice(1, -1)] ?? "") : n);
   return Object.entries(c.tables).map(([t, spec]) => ({
     table: name(t),
@@ -465,7 +347,6 @@ export function checkPublicRun(
     readonly tableKinds?: Readonly<Record<string, string>>;
     readonly visitorProjection?: Readonly<Record<string, readonly string[]>>;
     readonly requestedCapabilities?: readonly string[];
-    readonly mailTemplates?: Readonly<Record<string, unknown>>;
     readonly indexes?: { readonly schema?: Readonly<Record<string, readonly unknown[]>> };
     readonly config?: PluginConfigSchema;
   },
@@ -603,13 +484,16 @@ export function checkPublicRun(
     }
   } else {
     const contract = PUBLIC_BLOCK_CONTRACTS[run.block];
+    if (!contract) {
+      issue(
+        ["run", "block"],
+        `block "${run.block}" runs only in manifest format 2: set manifestFormat: 2 and declare its tables (PUBLIC_BLOCK_TABLE_CONTRACTS, docs/plugin-tables.md)`,
+      );
+      return;
+    }
     for (const [key, kind] of Object.entries(contract.options)) {
       const v = run.options?.[key];
-      if (
-        kind === "hours"
-          ? typeof v !== "number" || v < 1 || v > 24 * 30
-          : typeof v !== "string" || v.length === 0
-      )
+      if (typeof v !== "string" || v.length === 0)
         issue(["run", "options", key], `block "${run.block}" needs option "${key}" (${kind})`);
     }
     for (const key of Object.keys(run.options ?? {}))
@@ -642,14 +526,6 @@ export function checkPublicRun(
     for (const cap of contract.capabilities)
       if (!(m.requestedCapabilities ?? []).includes(cap))
         issue(["run", "block"], `block "${run.block}" needs the "${cap}" capability`);
-    for (const tpl of contract.templates) {
-      const name = tpl.startsWith("<") ? String(run.options?.[tpl.slice(1, -1)] ?? "") : tpl;
-      if (name && !Object.hasOwn(m.mailTemplates ?? {}, name))
-        issue(
-          ["run", "block"],
-          `block "${run.block}" mails template "${name}", which mailTemplates does not declare`,
-        );
-    }
   }
   // The declared reads/writes are what the grants and the snapshot show:
   // they must cover what the run touches.

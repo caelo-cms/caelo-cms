@@ -69,7 +69,7 @@ export {
 import { z } from "zod";
 import { configLeaves, type PluginConfigSchema } from "./config.js";
 import { keyedUnion } from "./keyed-union.js";
-import { MAIL_TEMPLATE_NAME_RE, mailTemplateLink } from "./mail-templates.js";
+import { MAIL_TEMPLATE_NAME_RE, mailTemplateLink } from "./mail-links.js";
 import { columnKind, type PluginTables, tableHasDraft } from "./tables.js";
 
 type Issue = (path: (string | number)[], message: string) => void;
@@ -443,13 +443,22 @@ export function checkMails(
       const required = Array.isArray(op?.inputJsonSchema.required)
         ? (op?.inputJsonSchema.required as string[])
         : [];
+      // The page sends the token and every field. Each must be required,
+      // not only accepted: an operation whose token were optional could be
+      // called from the page without the mail's proof, and one that does
+      // not take a field refuses every click.
+      const sent = [
+        "token",
+        ...(typeof mail.link === "object" ? (mail.link.fields ?? []) : []).map((f) => f.name),
+      ];
       if (op?.kind !== "write")
         issue(at("link"), `the link must target a public write operation; "${linkOp}" is none`);
-      else if (!required.includes("token"))
-        issue(
-          at("link"),
-          `public operation "${linkOp}" does not require "token", which the link sends`,
-        );
+      else
+        for (const key of sent.filter((k) => !required.includes(k)))
+          issue(
+            at("link"),
+            `public operation "${linkOp}" does not require "${key}", which the link sends`,
+          );
       if (m.mailUnsubscribe?.operation === linkOp)
         issue(at("link"), `"${linkOp}" is the mailUnsubscribe operation, which has its own link`);
     }

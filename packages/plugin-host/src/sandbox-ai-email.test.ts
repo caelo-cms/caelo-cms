@@ -67,8 +67,6 @@ function hostHandles() {
       }),
     },
     email: {
-      queue: record("email.queue", undefined),
-      unsubscribeLink: record("email.unsubscribeLink", "https://www.example.test/x"),
       send: record("email.send", { sent: 1, skipped: {} }),
     },
   };
@@ -98,18 +96,11 @@ describe("#1729 — ctx.ai and ctx.email in the sandbox", () => {
     const value = await run(
       `const t = await ctx.ai.complete({ system: "s", messages: [{ role: "user", content: "hi" }], maxTokens: 10 });
        const o = await ctx.ai.generateObject({ system: "s", messages: [], jsonSchema: { type: "object" } });
-       await ctx.email.queue({ template: "confirm", to: "a@example.com", token: "abcdefghijklmnop" });
-       const link = await ctx.email.unsubscribeLink({ recipientId: "${ID}" });
-       return { t: t.text, o: o.object, link };`,
+       return { t: t.text, o: o.object };`,
       { ai: host.ai, email: host.email },
     );
-    expect(value).toEqual({ t: "ok", o: { a: 1 }, link: "https://www.example.test/x" });
-    expect(host.received.map((r) => r.method)).toEqual([
-      "ai.complete",
-      "ai.generateObject",
-      "email.queue",
-      "email.unsubscribeLink",
-    ]);
+    expect(value).toEqual({ t: "ok", o: { a: 1 } });
+    expect(host.received.map((r) => r.method)).toEqual(["ai.complete", "ai.generateObject"]);
     expect(host.received[0]?.args).toEqual([
       { system: "s", messages: [{ role: "user", content: "hi" }], maxTokens: 10 },
     ]);
@@ -170,6 +161,24 @@ describe("#1729 — ctx.ai and ctx.email in the sandbox", () => {
     ).toBe(true);
   });
 
+  it("has no other mail method: the old queue and unsubscribe link never cross (#1896)", async () => {
+    const host = hostHandles();
+    const seen = await run(
+      `return [typeof ctx.email.queue, typeof ctx.email.unsubscribeLink, typeof ctx.email.send];`,
+      { email: { ...host.email, queue: async () => {}, unsubscribeLink: async () => "x" } },
+    );
+    expect(seen).toEqual(["undefined", "undefined", "function"]);
+    for (const method of ["email.queue", "email.unsubscribeLink"]) {
+      expect(sandboxMessage.safeParse({ kind: "call", id: 0, method, args: [{}] }).success).toBe(
+        false,
+      );
+      await expect(
+        brokerSandboxCall({ ...base, email: host.email } as PluginContext, method, [{}]),
+      ).rejects.toThrow();
+    }
+    expect(host.received).toEqual([]);
+  });
+
   it("refuses arguments that would name another plugin, a model or a sender", async () => {
     const host = hostHandles();
     const refused = await run(
@@ -177,10 +186,7 @@ describe("#1729 — ctx.ai and ctx.email in the sandbox", () => {
        const tries = [
          () => ctx.ai.complete({ system: "s", messages: [] }, { pluginId: "${ID}" }),
          () => ctx.ai.complete("not options"),
-         () => ctx.email.queue({ template: "confirm", to: "a@example.com", from: "ceo@example.com" }),
-         () => ctx.email.queue({ template: "confirm", to: "a@example.com" }, { plugin: "newsletter" }),
-         () => ctx.email.unsubscribeLink({ recipientId: "${ID}", plugin: "newsletter" }),
-         () => ctx.email.unsubscribeLink({ recipientId: "not-a-uuid" }),
+         () => ctx.email.send({ mail: "news", to: "a@example.com", unsubscribeRecipientId: "not-a-uuid" }),
        ];
        for (const attempt of tries) {
          try { await attempt(); out.push("passed"); } catch { out.push("refused"); }
@@ -188,7 +194,7 @@ describe("#1729 — ctx.ai and ctx.email in the sandbox", () => {
        return out;`,
       { ai: host.ai, email: host.email },
     );
-    expect(refused).toEqual(Array(6).fill("refused"));
+    expect(refused).toEqual(Array(3).fill("refused"));
     expect(host.received).toEqual([]);
   });
 });

@@ -148,23 +148,19 @@ test("an upload that asks for access no runtime-installed plugin can have is ref
   await expect(page.getByTestId(`installation-${slug}`)).toHaveCount(0);
 });
 
-test("the review shows the AI spending cap and every mail a package can send (#1729)", async ({
+test("the review shows the AI spending cap a package is approved with (#1729)", async ({
   page,
 }) => {
-  const slug = `e2e-ai-mail-${Date.now()}`;
+  const slug = `e2e-ai-cap-${Date.now()}`;
   const manifest = {
     slug,
     version: "1.0.0",
     tier: 2,
     schema: {},
     operations: ["noop"],
-    requires: ["email"],
-    requestedCapabilities: ["ai_provider", "email"],
-    capabilityReasons: { ai_provider: "Summarise notes", email: "Send a weekly note" },
+    requestedCapabilities: ["ai_provider"],
+    capabilityReasons: { ai_provider: "Summarise notes" },
     capabilityConstraints: { ai_provider: { maxDailyCostMicrocents: 500_000_000 } },
-    mailTemplates: {
-      weekly_note: { subject: `Your weekly note ${slug}`, body: ["Here is what changed."] },
-    },
   };
   const source = `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{noop:async()=>null}};`;
   await page.goto("/login");
@@ -174,7 +170,7 @@ test("the review shows the AI spending cap and every mail a package can send (#1
   await expect(page).toHaveURL(/\/edit/, { timeout: 15_000 });
   await page.goto("/settings/plugins/installations");
   await page.getByLabel("Plugin package (.json, .json.gz or .json.br)").setInputFiles({
-    name: "ai-mail.caelo-plugin.json",
+    name: "ai-cap.caelo-plugin.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify({ manifest, source })),
   });
@@ -183,10 +179,6 @@ test("the review shows the AI spending cap and every mail a package can send (#1
   await expect(review).toContainText("Review: pending");
   // The cap the Owner approves with this exact package, in dollars.
   await expect(review.getByTestId(`installation-ai-cap-${slug}`)).toContainText("$5.00");
-  // Every mail it can send, as the recipient reads it.
-  const mails = review.getByTestId(`installation-mails-${slug}`);
-  await expect(mails).toContainText(`Your weekly note ${slug}`);
-  await expect(mails).toContainText("Here is what changed.");
 });
 
 test("the review shows a package's declared mails, who gets them and its daily mail cap (#1735)", async ({

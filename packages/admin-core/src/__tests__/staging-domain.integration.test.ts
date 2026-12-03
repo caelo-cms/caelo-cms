@@ -491,7 +491,6 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       "lock-wait",
       "prepare",
       "generator",
-      "clear-staging-inbox",
       "publish",
       "finish",
     ]);

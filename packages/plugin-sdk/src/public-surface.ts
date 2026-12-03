@@ -211,7 +211,6 @@ export function checkPublicSurface(
     readonly tableKinds?: Readonly<Record<string, PluginTableKind>>;
     readonly visitorProjection?: Readonly<Record<string, readonly string[]>>;
     readonly requestedCapabilities?: readonly string[];
-    readonly mailTemplates?: Readonly<Record<string, unknown>>;
     readonly operations: ReadonlyArray<string>;
     readonly publicOperations?: ReadonlyArray<PublicOperationManifest>;
     readonly config?: PluginConfigSchema;

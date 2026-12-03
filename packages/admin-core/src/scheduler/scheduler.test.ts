@@ -41,7 +41,6 @@ describe("coreScheduledTasks", () => {
       "core:projection-backstop": 0,
       "core:redirect-sync-retry": 0,
       "core:bug-forwarding-send": 0,
-      "core:mail-outbox": 0,
       "core:reporting-jobs": 0,
       "core:search-notify": 0,
       "core:content-feed": 0,
