@@ -16,10 +16,11 @@
 --   page_id, author_name, content, status (approved, rejected or spam),
 --   submitted_at, parent_id (imported replies only), created_at (the time
 --   the visitor wrote it, as a collected row's), caelo_import_id (the
---   data import that brought it, from data_import_id).
--- The archive row's id stays the comment's id. A team post
--- (`posted_by`) is handed over like any approved comment; who posted it
--- is not kept (comments 2.0 has no team posts).
+--   data import that brought it, from data_import_id), and for a team
+--   post (#1329: an admin user's own comment, `posted_by` set) team_post
+--   = true and posted_by, the actor who posted it, so the page shows it
+--   with the team badge as before.
+-- The archive row's id stays the comment's id.
 --
 -- Before the table goes: the trigger on `projection_release_pointers`
 -- that queued imported comments for the projection (0950) and the
@@ -40,7 +41,9 @@ SELECT ca.id, 'comments', 'comments',
          'submitted_at', to_char(ca.submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
          'parent_id', ca.parent_id::text,
          'created_at', to_char(ca.submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-         'caelo_import_id', ca.data_import_id::text))
+         'caelo_import_id', ca.data_import_id::text,
+         'team_post', CASE WHEN ca.posted_by IS NOT NULL THEN true END,
+         'posted_by', ca.posted_by::text))
 FROM comment_archive ca
 ON CONFLICT (id) DO NOTHING;
 

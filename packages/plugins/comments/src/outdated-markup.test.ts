@@ -86,7 +86,7 @@ describe("comment-section-outdated (epic #1893)", () => {
   it("runs as the Stage audit's whole-site call, reading only what its grant names", async () => {
     expect(plugin.siteAuditOperation).toBe("audit");
     const allowed = plugin.capabilityConstraints?.cms_admin?.operations ?? [];
-    expect([...allowed].sort()).toEqual(["modules.list", "modules.list_usage"]);
+    expect([...allowed].sort()).toEqual(["modules.list", "modules.list_usage", "pages.search"]);
     const calls: { op: string; input: unknown }[] = [];
     const ctx = {
       cms: {
