@@ -86,6 +86,14 @@ export interface FlowCost {
    * more. The budget names the ones each flow may read whole.
    */
   readonly wholeReads: readonly string[];
+  /**
+   * Per table read whole, the statements that name it, the most rows
+   * first (five): which one read it is in their plans (`plan-scans.ts`),
+   * but a cheap scan of a small table is never among {@link top}.
+   */
+  readonly wholeReadStatements?: Readonly<
+    Record<string, readonly { calls: number; rows: number; buffers: number; query: string }[]>
+  >;
   readonly top: readonly FlowStatement[];
   /** What the statements are, by kind ({@link FlowBreakdown}). */
   readonly breakdown: FlowBreakdown;
@@ -384,6 +392,26 @@ async function main(): Promise<void> {
       })
       .map((r) => r.t.replace(/^public\./, ""))
       .sort();
+    const wholeReadStatements: Record<
+      string,
+      { calls: number; rows: number; buffers: number; query: string }[]
+    > = {};
+    for (const table of wholeReads) {
+      const name = table.split(".").at(-1) as string;
+      const named = (await pg`
+        SELECT calls::bigint AS calls, rows::bigint AS rows,
+               (shared_blks_hit + shared_blks_read)::bigint AS buffers,
+               left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
+          FROM pg_stat_statements
+         WHERE userid <> ${ownRole} AND query ~* ${`\\m${name}\\M`}
+         ORDER BY rows DESC LIMIT 5`) as Record<string, string | number>[];
+      wholeReadStatements[table] = named.map((n) => ({
+        calls: Number(n.calls),
+        rows: Number(n.rows),
+        buffers: Number(n.buffers),
+        query: String(n.query),
+      }));
+    }
     const planned = (await pg`
       SELECT calls::bigint AS calls, query FROM pg_stat_statements
        WHERE toplevel AND userid <> ${ownRole}
@@ -436,6 +464,7 @@ async function main(): Promise<void> {
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
       wholeReads,
+      ...(wholeReads.length > 0 ? { wholeReadStatements } : {}),
       top: top.map((s) => ({
         calls: Number(s.calls),
         rows: Number(s.rows),

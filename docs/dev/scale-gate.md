@@ -265,7 +265,7 @@ bun scripts/scale-gate/flow-budget.ts --pages 362,3620 --record \
   --small run1/flows-362.json,run2/flows-362.json,… --large run1/flows-3620.json,run2/flows-3620.json,…
 ```
 
-The job uploads both profiles as an artifact (`flow-budget-<run>`); each holds, per flow, the breakdown of its statements (transactions, per-transaction settings, access checks, audit, journal checks, repeats of a statement text, distinct texts, and the statements nested in triggers and functions), the thirty statement texts sent most often and the eight with the most buffers. That is where to look when a flow is over budget.
+The job uploads both profiles as an artifact (`flow-budget-<run>`); each holds, per flow, the breakdown of its statements (transactions, per-transaction settings, access checks, audit, journal checks, repeats of a statement text, distinct texts, and the statements nested in triggers and functions), the thirty statement texts sent most often and the eight with the most buffers, and per table the flow read whole, the five statements naming it with the most rows (`wholeReadStatements`: a cheap scan of a small table is never among the eight). That is where to look when a flow is over budget.
 
 **Which statements read a table whole.** `pg_stat_user_tables` counts whole scans but cannot say who made them. Run Postgres with `auto_explain` logging every plan (`auto_explain.log_min_duration = 0`, `log_nested_statements = on`, text format, `log_line_prefix = '@@%a@@ '`), run `profile-flows.ts`, then
 
