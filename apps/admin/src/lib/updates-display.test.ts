@@ -369,6 +369,25 @@ describe("updatePageState (#861): one state, one primary action", () => {
     );
   });
 
+  it("#1910 scheduled: names an older release the scheduler installs first, and skips that one", () => {
+    const NEWEST = "0.10.55";
+    const newest = { status: { ...input({}).status, latestVersion: NEWEST } };
+    const s = updatePageState(input({ ...newest, scheduler: { ...WAITING, lastVersion: LATEST } }));
+    expect(s.kind).toBe("scheduled");
+    expect(s.sentence).toBe(`v${LATEST} installs automatically on Oct 20 at 03:00 UTC.`);
+    expect(s.detail).toContain(`v${NEWEST} is the newest release`);
+    expect(s.action).toEqual({
+      kind: "install",
+      version: NEWEST,
+      label: `Install v${NEWEST} now…`,
+    });
+    expect(s.secondary).toEqual({ kind: "skip", version: LATEST });
+    // Not newer than what runs: no promise.
+    expect(
+      updatePageState(input({ ...newest, scheduler: { ...WAITING, lastVersion: INSTALLED } })).kind,
+    ).toBe("update_available");
+  });
+
   it("#868 scheduled: offers Skip this time next to Install now, to the Owner only", () => {
     const s = updatePageState(input({ scheduler: WAITING }));
     expect(s.secondary).toEqual({ kind: "skip", version: LATEST });
