@@ -15,8 +15,10 @@
  *
  * What a build writes that does not come from the site (the run's id and
  * time, generated ids, dates) is replaced before the digests are taken.
- * `CAELO_RENDER_EPOCH_RECORD=1` writes the golden file anew (after raising
- * the epoch); a failure prints the changed files as they render now.
+ * The site has its own theme, so what other test files leave in the shared
+ * seeded theme does not reach it. `CAELO_RENDER_EPOCH_RECORD=1` writes the
+ * golden file anew (after raising the epoch); a failure prints the changed
+ * files as they render now.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -36,16 +38,55 @@ interface Golden {
   readonly files: Readonly<Record<string, string>>;
 }
 
+/**
+ * The golden site's own theme: the active theme renders into every page,
+ * and the seeded one is shared with every other test file.
+ */
+const GOLDEN_THEME = {
+  color: {
+    background: { $type: "color", $value: "#ffffff" },
+    foreground: { $type: "color", $value: "#0a0a0a" },
+    primary: { $type: "color", $value: "#171717" },
+  },
+  typography: {
+    body: {
+      $type: "typography",
+      $value: {
+        fontSize: "1rem",
+        fontFamily: "system-ui, sans-serif",
+        fontWeight: 400,
+        lineHeight: 1.5,
+      },
+    },
+  },
+};
+
 let site: OracleSite;
+let activeTheme: string | null = null;
 
 beforeAll(async () => {
   resetPluginHost();
   // A fixed prefix: the slugs, and so the paths, are part of the output.
   site = await OracleSite.open("t1881-golden");
+  await site.sql(async (tx) => {
+    const active = (await tx`SELECT id::text AS id FROM themes WHERE is_active`) as {
+      id: string;
+    }[];
+    activeTheme = active[0]?.id ?? null;
+    await tx`DELETE FROM themes WHERE slug = 't1881-golden-theme'`;
+    await tx`UPDATE themes SET is_active = false WHERE is_active`;
+    await tx`
+      INSERT INTO themes (slug, display_name, is_active, tokens)
+      VALUES ('t1881-golden-theme', 'Golden site', true, ${JSON.stringify(GOLDEN_THEME)}::text::jsonb)`;
+  });
   await site.seed();
 }, 180_000);
 
 afterAll(async () => {
+  await site.sql(async (tx) => {
+    await tx`DELETE FROM themes WHERE slug = 't1881-golden-theme'`;
+    if (activeTheme) await tx`UPDATE themes SET is_active = true WHERE id = ${activeTheme}::uuid`;
+  });
   await site.close();
 });
 
