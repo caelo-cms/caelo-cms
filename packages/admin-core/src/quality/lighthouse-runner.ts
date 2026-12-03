@@ -15,7 +15,9 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { PageLayout } from "./layout-measure.js";
 import { type AuditJob, childEventSchema } from "./lighthouse-protocol.js";
+import { PAGE_BROWSER_BUDGET_MS } from "./page-browser.js";
 import type { PageMeasurement } from "./ratchet.js";
+import type { RenderedTextCapture } from "./rendered-text.js";
 import { MEDIAN_RUNS } from "./run-selection.js";
 
 export interface AuditedPage {
@@ -25,12 +27,15 @@ export interface AuditedPage {
   readonly measurement: PageMeasurement;
   readonly performanceRuns: readonly number[];
   /**
-   * The `layout` check's measurement (layout-measure.ts). Both real runners
-   * always take it (their protocols require it); a runner without a browser
-   * (a test's fake) leaves it out, and the check then measured nothing on
-   * the page.
+   * The `layout` check's measurement (layout-measure.ts), from the
+   * browser's one pass (page-browser.ts). Both real runners always take it
+   * (their protocols require the pass); a runner without a browser (a
+   * test's fake) leaves it out, and the check then measured nothing on the
+   * page.
    */
   readonly layout?: PageLayout;
+  /** #1886 — the modules whose text the page's scripts changed (rendered-text.ts), from the same pass. */
+  readonly renderedText: RenderedTextCapture;
 }
 
 export interface PageAuditError {
@@ -55,10 +60,16 @@ export type AuditJobResult =
 
 /** Per-page budget: 1 full + (n-1) Performance runs at up to ~45 s each
  *  (Lighthouse's own page-load ceiling), counted at `MEDIAN_RUNS` because
- *  any page may need confirmation runs (run-selection.ts), plus browser
- *  start and the few-second CPU benchmark (cpu-calibration.ts). */
+ *  any page may need confirmation runs (run-selection.ts), plus the
+ *  browser's one pass over the page (page-browser.ts: its layout and its
+ *  rendered text, #1886), plus browser start and the few-second CPU
+ *  benchmark (cpu-calibration.ts). */
 export function auditTimeoutMs(job: AuditJob): number {
-  return 30_000 + job.pages.length * Math.max(job.performanceRuns, MEDIAN_RUNS) * 60_000;
+  return (
+    30_000 +
+    job.pages.length *
+      (Math.max(job.performanceRuns, MEDIAN_RUNS) * 60_000 + PAGE_BROWSER_BUDGET_MS)
+  );
 }
 
 /**
@@ -195,7 +206,8 @@ export async function runAuditJob(
           ...(ev.finalUrl ? { finalUrl: ev.finalUrl } : {}),
           measurement: ev.measurement as PageMeasurement,
           performanceRuns: ev.performanceRuns,
-          layout: ev.layout,
+          layout: ev.pageBrowser.layout,
+          renderedText: ev.pageBrowser.renderedText,
         });
       } else if (ev.kind === "page-error") {
         pageErrors.push({ pageId: ev.pageId, url: ev.url, code: ev.code, message: ev.message });

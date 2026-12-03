@@ -41,6 +41,7 @@ describe("readReleaseFacts", () => {
       advisories: [],
       contractMigrations: false,
       infraChange: false,
+      withdrawn: [],
     });
     const raised = await readReleaseFacts(
       input,
@@ -78,6 +79,20 @@ describe("readReleaseFacts", () => {
       ]),
     );
     expect(facts).toMatchObject({ contractMigrations: true, security: false });
+  });
+
+  it("#1910: names the releases the target withdraws from automatic installs", async () => {
+    const facts = await readReleaseFacts(
+      input,
+      reader([
+        manifest({ version: "0.10.47" }),
+        manifest({
+          version: "0.10.48",
+          withdrawn: [{ version: "0.10.46", reason: "Broke the search; 0.10.47 fixes it." }],
+        }),
+      ]),
+    );
+    expect(facts).toMatchObject({ withdrawn: ["0.10.46"] });
   });
 
   it("says why when the target's manifest cannot be read", async () => {

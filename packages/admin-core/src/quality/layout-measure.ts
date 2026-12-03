@@ -6,12 +6,12 @@
  * screen, measured with `measureClippedText` (@caelo-cms/shared) at two
  * widths.
  *
- * It runs in the audit browser, after the page's Lighthouse runs and in a
- * browser context of its own (lighthouse-session.ts): the parallel audit
- * task on Google Cloud, the in-process child on self-hosted installs. That
- * browser already loads every page the audit renders, and it is the only
- * browser an audit may start: the audit's own job passes IAP and runs none
- * (CLAUDE.md §11.B, Tier 5).
+ * It runs in the audit browser's one pass over a page after its Lighthouse
+ * runs (page-browser.ts, which also reads the page's text after its scripts
+ * ran for #1886): the parallel audit task on Google Cloud, the in-process
+ * child on self-hosted installs. That browser already loads every page the
+ * audit renders, and it is the only browser an audit may start: the
+ * audit's own job passes IAP and runs none (CLAUDE.md §11.B, Tier 5).
  *
  * Widths: Lighthouse's mobile device (the same emulation its runs use, so
  * a finding and a Lighthouse score describe one phone) and 1280px, the
@@ -30,8 +30,7 @@
  * call.
  */
 
-import { clippedTextMeasurementSchema, measureClippedText } from "@caelo-cms/shared";
-import { type IsolatedWorldPage, openIsolatedWorld } from "@caelo-cms/site-importer";
+import { clippedTextMeasurementSchema } from "@caelo-cms/shared";
 import { z } from "zod";
 
 /** One width the audit lays a page out at. */
@@ -51,14 +50,12 @@ export const LAYOUT_WIDTHS: readonly LayoutWidth[] = [
   { width: 1280, height: 800, deviceScaleFactor: 1, isMobile: false },
 ];
 
-/** How long one width may take to load before the measurement fails. */
-const LOAD_TIMEOUT_MS = 30_000;
 /** How long the page may take to settle at one width (scrolling, animations). */
-const SETTLE_MS = 8_000;
+export const SETTLE_MS = 8_000;
 /** How long web fonts may take to load at one width. */
-const FONT_MS = 5_000;
+export const FONT_MS = 5_000;
 /** One width's measurement as validated off the wire. */
-type Measurement = z.infer<typeof clippedTextMeasurementSchema>;
+export type Measurement = z.infer<typeof clippedTextMeasurementSchema>;
 
 /**
  * Most clipped boxes one width reports. With the page-wider finding that
@@ -70,7 +67,7 @@ type Measurement = z.infer<typeof clippedTextMeasurementSchema>;
 export const LAYOUT_MAX_ITEMS = 45;
 
 /** How long the page is left alone between the two measurements of a width. */
-const REMEASURE_MS = 400;
+export const REMEASURE_MS = 400;
 /** The longest message a failed measurement carries (the wire schema's bound). */
 export const LAYOUT_MESSAGE_MAX = 2000;
 
@@ -117,28 +114,6 @@ export function layoutFailure(message: string): Extract<PageLayout, { kind: "fai
     kind: "failed",
     message: text.length > LAYOUT_MESSAGE_MAX ? `${text.slice(0, LAYOUT_MESSAGE_MAX - 1)}…` : text,
   };
-}
-
-/**
- * `layout` after its URLs moved to another origin (readdress.ts): a failed
- * measurement's message can grow with the longer origin, so it is capped
- * again.
- */
-export function cappedLayout(layout: PageLayout): PageLayout {
-  return layout.kind === "failed" ? layoutFailure(layout.message) : layout;
-}
-
-/** The Playwright page surface this file uses (Playwright is a dynamic import). */
-export interface LayoutPage extends IsolatedWorldPage {
-  goto(url: string, options: Record<string, unknown>): Promise<{ status(): number } | null>;
-}
-
-/** The Playwright browser surface this file uses. */
-export interface LayoutBrowser {
-  newContext(options: Record<string, unknown>): Promise<{
-    newPage(): Promise<LayoutPage>;
-    close(): Promise<void>;
-  }>;
 }
 
 /** What {@link settleForLayout} found. */
@@ -339,72 +314,4 @@ export function steadyMeasurement(
     },
     same: JSON.stringify(first) === JSON.stringify(second),
   };
-}
-
-/**
- * Load `url` at every {@link LAYOUT_WIDTHS} width, each in a fresh browser
- * context with reduced motion (scripts run, as for a visitor), let it
- * settle ({@link settleForLayout}) and measure it. Never throws: a page
- * that cannot be measured is a `failed` result, which the `layout` check
- * reports as a check error.
- */
-export async function measurePageLayout(browser: LayoutBrowser, url: string): Promise<PageLayout> {
-  const widths: Extract<PageLayout, { kind: "measured" }>["widths"] = [];
-  try {
-    for (const w of LAYOUT_WIDTHS) {
-      const context = await browser.newContext({
-        viewport: { width: w.width, height: w.height },
-        deviceScaleFactor: w.deviceScaleFactor,
-        isMobile: w.isMobile,
-        hasTouch: w.isMobile,
-        reducedMotion: "reduce",
-      });
-      try {
-        const page = await context.newPage();
-        const response = await page.goto(url, { waitUntil: "load", timeout: LOAD_TIMEOUT_MS });
-        const status = response?.status() ?? 0;
-        if (status >= 400) return layoutFailure(`${url} answered HTTP ${status} at ${w.width}px`);
-        const world = await openIsolatedWorld(page);
-        try {
-          const settling = await world.evaluate(settleForLayout, {
-            maxMs: SETTLE_MS,
-            fontMs: FONT_MS,
-          });
-          // Twice, a moment apart: what a script still moves (a
-          // requestAnimationFrame tween the settle step cannot see) differs
-          // between the two and is no finding.
-          const measured: Measurement[] = [];
-          for (const pause of [0, REMEASURE_MS]) {
-            if (pause > 0) await world.evaluate(pauseInPage, pause);
-            const parsed = clippedTextMeasurementSchema.safeParse(
-              await world.evaluate(measureClippedText, { maxItems: LAYOUT_MAX_ITEMS }),
-            );
-            if (!parsed.success) {
-              return layoutFailure(
-                `the measurement at ${w.width}px returned an invalid result: ${parsed.error.message.slice(0, 300)}`,
-              );
-            }
-            measured.push(parsed.data);
-          }
-          const [first, second] = measured as [Measurement, Measurement];
-          const stable = steadyMeasurement(first, second);
-          widths.push({
-            width: w.width,
-            measurement: stable.measurement,
-            settled: settling.settled && stable.same,
-          });
-        } finally {
-          await world.close();
-        }
-      } finally {
-        await context.close();
-      }
-    }
-  } catch (e) {
-    // A Playwright error carries a call log after its first line; the first
-    // line says what failed.
-    const message = (e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "";
-    return layoutFailure(`could not measure ${url}: ${message}`);
-  }
-  return { kind: "measured", widths };
 }

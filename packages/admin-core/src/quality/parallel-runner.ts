@@ -38,6 +38,7 @@ import type {
   AuditJobResult,
   PageAuditError,
 } from "./lighthouse-runner.js";
+import { PAGE_BROWSER_BUDGET_MS } from "./page-browser.js";
 import type { PageMeasurement } from "./ratchet.js";
 import { confirmationRunsNeeded } from "./run-selection.js";
 
@@ -92,18 +93,27 @@ export interface ParallelRunnerOptions {
   readonly version?: string;
 }
 
+/** One further round of a task: a full run and the page's browser pass. */
+const FURTHER_ROUND_MS = 60_000 + 15_000 + PAGE_BROWSER_BUDGET_MS;
+
 /**
  * Per batch: container start + browser start + CPU benchmark + one
  * Lighthouse run (Lighthouse's own page-load ceiling is ~45 s), with
  * headroom for a cold image pull; then, per further round, one more
  * Lighthouse run with its own browser and benchmark, but no container
  * start. A batch whose orders all run at once has one round, so the page
- * count does not add up; a confirmation batch gets its own budget.
+ * count does not add up; a confirmation batch gets its own budget. A
+ * page's full run also makes the browser's one pass over the page
+ * (page-browser.ts: its layout and its rendered text, #1886), at most
+ * `PAGE_BROWSER_BUDGET_MS` (about 124 s), so a further round holds a
+ * Lighthouse run at its ceiling (60 s), its browser and benchmark (15 s)
+ * and that pass. The first round's 5 minutes hold the same plus about
+ * 100 s for the container's start.
  *
  * @param rounds - orders the busiest task runs one after another.
  */
 export function parallelAuditTimeoutMs(rounds = 1): number {
-  return 5 * 60_000 + Math.max(0, rounds - 1) * 150_000;
+  return 5 * 60_000 + Math.max(0, rounds - 1) * FURTHER_ROUND_MS;
 }
 
 interface PlannedTask {
@@ -402,18 +412,19 @@ export function assemble(
       });
       return;
     }
-    const runResults = own.map(({ r }) => r as Extract<AuditTaskResult, { kind: "run" }>);
-    const runs = runResults.map((r) => r.run);
-    // The full run measured the layout; without it the `layout` check
-    // would silently skip the page.
-    const layout = runResults[0]?.layout;
-    if (!layout) {
+    const ownRuns = own.map(({ r }) => r as Extract<AuditTaskResult, { kind: "run" }>);
+    const runs = ownRuns.map((r) => r.run);
+    // The full run made the browser's one pass (page-browser.ts); without
+    // it the `layout` check would silently skip the page and its text
+    // would read as unchecked.
+    const pageBrowser = ownRuns[0]?.pageBrowser;
+    if (!pageBrowser) {
       pageErrors.push({
         pageId: page.pageId,
         url: page.url,
         code: "PROTOCOL",
         message:
-          "the page's full audit run reported no layout measurement (the task runs the admin's own version, so this is a Caelo bug — report it with bug_report)",
+          "the page's full audit run reported no browser pass (layout and rendered text; the task runs the admin's own version, so this is a Caelo bug — report it with bug_report)",
       });
       return;
     }
@@ -426,7 +437,8 @@ export function assemble(
         ...(finalUrl ? { finalUrl } : {}),
         measurement: measurement as PageMeasurement,
         performanceRuns,
-        layout,
+        layout: pageBrowser.layout,
+        renderedText: pageBrowser.renderedText,
       });
     } catch (e) {
       pageErrors.push({

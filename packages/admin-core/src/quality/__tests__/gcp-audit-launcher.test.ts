@@ -92,7 +92,9 @@ describe("gcpAuditLauncher", () => {
     const overrides = (calls[0] as { body: { overrides: Record<string, unknown> } }).body.overrides;
     // 15 runs on 6 tasks: the busiest task runs 3 one after another.
     expect(overrides.taskCount).toBe(6);
-    expect(overrides.timeout).toBe("600s");
+    // Five minutes, then two further rounds of a full run and the page's
+    // browser pass (parallel-runner.ts `parallelAuditTimeoutMs`).
+    expect(overrides.timeout).toBe("698s");
   });
 
   it("refuses a value that is not a Cloud Run job name, or no width", async () => {

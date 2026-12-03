@@ -41,6 +41,7 @@ import { stagedBySchema } from "../../quality/chat-feedback.js";
 import { RENDERED_CHECK_IDS } from "../../quality/checks/registry.js";
 import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
+import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
@@ -72,10 +73,11 @@ const CLEAN_STATUSES = new Set(["passed", "skipped"]);
  * Whether Lighthouse must look again because of the previous Stage's
  * audit. #727: problems of the findings checks alone do not count — those
  * checks re-read every page on every Stage anyway, so they need no
- * Lighthouse re-run (Lighthouse's own rules stay exactly as before). A
- * rendered check's problems do count (`lighthouse_problems`): the `layout`
- * check measures only in Lighthouse's browser, so without a re-run its
- * open problem would vanish from the next audit unfixed.
+ * Lighthouse re-run (Lighthouse's own rules stay exactly as before).
+ * Except a problem the audit browser measures (`browserMeasuredProblem`:
+ * the `layout` check, #1906, and the rendered text, #1886): only a
+ * browser run sees it again, so without one it would vanish from the next
+ * audit unfixed. Accepted or not, like a Lighthouse problem.
  */
 function previousNotCleanForLighthouse(previous: {
   status: string;
@@ -86,12 +88,25 @@ function previousNotCleanForLighthouse(previous: {
 }
 
 /**
- * A rendered check's problem (`e`, a row of `quality_audit_pages qp`) that
- * no live acceptance covers — the gate's rule (gate.ts `isProblemAccepted`:
- * accepted up to a count). An accepted one is no reason to measure the page
- * again: carrying it over would sample the same pages on every Stage.
+ * A problem (`e`, an element of `quality_audit_pages.problems`) that only
+ * the audit browser's pass measures (page-browser.ts): a rendered check's
+ * (`layout`) or a browser-measured rule of a findings check
+ * ({@link BROWSER_MEASURED_RULE_IDS}, the rendered text).
  */
-const openRenderedProblem = sql`NOT EXISTS (
+const browserMeasuredProblem = sql`e->>'kind' = 'check_rule' AND (
+  e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)})
+  OR e->>'ruleId' = ANY(${textArray(BROWSER_MEASURED_RULE_IDS)})
+)`;
+
+/**
+ * A browser-measured problem (`e`, a row of `quality_audit_pages qp`) that
+ * no live acceptance covers — the gate's rule (gate.ts `isProblemAccepted`:
+ * accepted up to a count). Only an open one earns its page a place ahead
+ * of the Stage's own pages: an accepted one keeps the next Stage under
+ * Lighthouse (`lighthouse_problems`), but a header problem accepted on
+ * every page must not take every place on every Stage (#1906 review).
+ */
+const openBrowserProblem = sql`NOT EXISTS (
   SELECT 1 FROM quality_acceptances a
   WHERE a.kind = 'check' AND a.revoked_at IS NULL AND a.page_id = qp.page_id
     AND a.audit_id = e->>'ruleId' AND (e->>'count')::int <= a.accepted_count
@@ -99,10 +114,11 @@ const openRenderedProblem = sql`NOT EXISTS (
 
 /**
  * Lighthouse's sample of a Stage (at most QUALITY_AUDIT_PAGE_CAP pages, the
- * live ones only): the homepage first, then the pages with an open layout
- * problem and the Stage's own pages taking turns, then the other pages an
- * unclean previous audit covered. The pages a rendered check must measure
- * again (it measures only here) share the sample with the Stage's pages and
+ * live ones only): the homepage first, then the pages with an open
+ * browser-measured problem (layout, rendered text) and the Stage's own
+ * pages taking turns, then the other pages an unclean previous audit
+ * covered. The pages the browser must measure again (only Lighthouse's
+ * pages get its pass) share the sample with the Stage's pages and
  * never push them all out: an accepted problem is no longer carried over,
  * so a header problem accepted on every page cannot freeze the sample
  * (#1906 review). Pure; exported for its test.
@@ -139,8 +155,8 @@ async function previousStagingAudit(
   status: string;
   target_page_ids: string[];
   lighthouse_problems: boolean;
-  /** Pages with a rendered check's (`layout`) problem no live acceptance covers. */
-  rendered_problem_page_ids: string[];
+  /** Pages with a browser-measured problem (layout, rendered text) no live acceptance covers. */
+  browser_problem_page_ids: string[];
 } | null> {
   const rows = (await tx.execute(sql`
     WITH prev AS (
@@ -155,17 +171,15 @@ async function previousStagingAudit(
            COALESCE(EXISTS (
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
              WHERE qp.audit_run_id = q.id
-               AND (e->>'kind' <> 'check_rule'
-                    OR (e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)}) AND ${openRenderedProblem}))
+               AND (e->>'kind' <> 'check_rule' OR (${browserMeasuredProblem}))
            ), FALSE) AS lighthouse_problems,
            ARRAY(
              SELECT DISTINCT qp.page_id::text
              FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
              WHERE qp.audit_run_id = q.id
-               AND e->>'kind' = 'check_rule'
-               AND e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)})
-               AND ${openRenderedProblem}
-           ) AS rendered_problem_page_ids
+               AND ${browserMeasuredProblem}
+               AND ${openBrowserProblem}
+           ) AS browser_problem_page_ids
     FROM prev
     LEFT JOIN LATERAL (
       SELECT id, status, target_page_ids FROM quality_audit_runs
@@ -176,14 +190,14 @@ async function previousStagingAudit(
     status: string;
     target_page_ids: string[] | null;
     lighthouse_problems: boolean;
-    rendered_problem_page_ids: string[] | null;
+    browser_problem_page_ids: string[] | null;
   }[];
   const row = rows[0];
   return row
     ? {
         ...row,
         target_page_ids: row.target_page_ids ?? [],
-        rendered_problem_page_ids: row.rendered_problem_page_ids ?? [],
+        browser_problem_page_ids: row.browser_problem_page_ids ?? [],
       }
     : null;
 }
@@ -328,7 +342,7 @@ export async function planStagingAudit(
 
   // Lighthouse's target pages, live (merged, published) only.
   const carriedOver = classification.reasons.some((r) => r.rule === "previous_not_clean");
-  const remeasure = carriedOver ? (previous?.rendered_problem_page_ids ?? []) : [];
+  const remeasure = carriedOver ? (previous?.browser_problem_page_ids ?? []) : [];
   const stagePages = [...(input.branch?.touchedPageIds ?? []), ...input.pageIds];
   const carriedTargets = carriedOver ? (previous?.target_page_ids ?? []) : [];
   const candidates = [...new Set([...remeasure, ...stagePages, ...carriedTargets])];

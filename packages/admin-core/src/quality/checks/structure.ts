@@ -52,6 +52,8 @@
  *   `structure/js-rendered-content` (errors), `structure/site-wide-module-js`
  *   and `structure/js-written-text` (warnings) — a script in the wrong
  *   module, and content a script builds instead of the HTML carrying it.
+ *   Their measured twin, `structure/rendered-text-differs` (#1886), is not
+ *   filed here: the audit browser reports it (quality/rendered-text.ts).
  * - Page weight (epic #1371, structure-weight.ts): `structure/heavy-chrome`
  *   (warning, error from 400 elements) — the frame every page carries;
  *   `structure/repeated-render` (error when one module renders a list

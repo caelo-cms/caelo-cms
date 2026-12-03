@@ -40,9 +40,9 @@ import { runOrder } from "../capture/capture-task.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import { CARD_CSS, WRAPPED_CODE_CSS } from "../quality/__tests__/fixtures/clipped-homepage.js";
 import { sampleMetrics } from "../quality/__tests__/fixtures/sample-metrics.js";
-import { type LayoutBrowser, measurePageLayout } from "../quality/layout-measure.js";
 import type { AuditJob } from "../quality/lighthouse-protocol.js";
 import type { AuditJobResult } from "../quality/lighthouse-runner.js";
+import { measurePageInBrowser, type PageBrowserHost } from "../quality/page-browser.js";
 import { localBuildSource } from "../quality/staged-origin.js";
 import { registerAdminOps } from "../register.js";
 import { coreChecksOverOps } from "./fixtures/core-checks-over-ops.js";
@@ -160,7 +160,7 @@ async function op<T>(ctx: ExecutionContext, name: string, input: unknown): Promi
   return r.value as T;
 }
 
-/** Lighthouse's scores faked clean; its browser's layout measurement real. */
+/** Lighthouse's scores faked clean; its browser's pass over each page real. */
 async function measuringLighthouse(job: AuditJob): Promise<AuditJobResult> {
   return {
     ok: true,
@@ -174,7 +174,8 @@ async function measuringLighthouse(job: AuditJob): Promise<AuditJobResult> {
           metrics: sampleMetrics(),
         },
         performanceRuns: [100, 100, 100],
-        layout: await measurePageLayout(browser as LayoutBrowser, p.url),
+        // The browser's one pass: the layout and the rendered text.
+        ...(await measurePageInBrowser(browser as PageBrowserHost, p.url)),
       })),
     ),
     pageErrors: [],
@@ -396,7 +397,7 @@ describe("the core layout check on a staged homepage", () => {
       {},
     );
     expect(gate.gate).toMatchObject({ open: false, state: "problems" });
-  });
+  }, 60_000);
 
   it("measures again on a text-only Stage, so the open problem cannot vanish unfixed", async () => {
     if (!browser) return;
@@ -405,7 +406,7 @@ describe("the core layout check on a staged homepage", () => {
     expect(got.run.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
     expect(got.run.pageCount).toBe(1);
     expect(layoutFindings(got).map((f) => f.ruleId)).toEqual(["layout/clipped-text"]);
-  });
+  }, 60_000);
 
   it("screenshot_page names the clipped element with its module, through the capture job", async () => {
     if (!browser) return;
@@ -466,7 +467,7 @@ describe("the core layout check on a staged homepage", () => {
       setCaptureBackendForTests(null);
       setExternalScreenshotterForTests(null);
     }
-  });
+  }, 60_000);
 
   it("clears once the pills wrap", async () => {
     if (!browser) return;
@@ -479,5 +480,5 @@ describe("the core layout check on a staged homepage", () => {
     expect(got.run.errorMessage).toBeNull();
     expect(layoutFindings(got)).toEqual([]);
     expect(got.checks?.ran.find((c) => c.id === "layout")?.scope).toBe("rendered");
-  });
+  }, 60_000);
 });

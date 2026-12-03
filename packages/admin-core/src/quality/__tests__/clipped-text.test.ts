@@ -23,7 +23,8 @@ import {
   measureClippedTextWhenFontsReady,
 } from "@caelo-cms/shared";
 import { launchBundledChromium } from "@caelo-cms/site-importer";
-import { LAYOUT_WIDTHS, type LayoutBrowser, measurePageLayout } from "../layout-measure.js";
+import { LAYOUT_WIDTHS } from "../layout-measure.js";
+import { measurePageInBrowser, type PageBrowserHost } from "../page-browser.js";
 import { CARD_MODULE_ID, clippedHomepage, WRAPPED_CODE_CSS } from "./fixtures/clipped-homepage.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: opaque Playwright Browser handle (launchBundledChromium)
@@ -85,7 +86,7 @@ const page = (css: string, body: string, htmlAttrs = "") =>
 const SR_ONLY =
   ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}";
 
-/** Serve pages on a loopback port for `measurePageLayout`. */
+/** Serve pages on a loopback port for the audit browser's pass (`layoutOf`). */
 function serve(routes: Record<string, () => Response | Promise<Response>>) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -988,7 +989,14 @@ describe("measureClippedTextWhenFontsReady — the operator's capture frame", ()
   });
 });
 
-describe("measurePageLayout — the audit browser's measurement", () => {
+/**
+ * The layout half of the audit browser's one pass over `url`
+ * (page-browser.ts), which also reads the page's text (page-browser.test.ts).
+ */
+const layoutOf = async (url: string) =>
+  (await measurePageInBrowser(browser as PageBrowserHost, url)).layout;
+
+describe("measurePageInBrowser — the layout the audit browser measures", () => {
   it("measures at Lighthouse's mobile emulation, the one its runs use", async () => {
     const specifier = "lighthouse/core/config/constants.js";
     const { screenEmulationMetrics } = (await import(specifier)) as {
@@ -1004,13 +1012,13 @@ describe("measurePageLayout — the audit browser's measurement", () => {
       isMobile: m.mobile,
     });
     expect(LAYOUT_WIDTHS.map((w) => w.width)).toEqual([412, 1280]);
-  });
+  }, 60_000);
 
   it("loads a served page at both widths and reports what each cuts", async () => {
     if (!browser) return;
     const server = serve({ "/": () => htmlResponse(clippedHomepage()) });
     try {
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const layout = await layoutOf(`${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
       expect(layout.widths.map((w) => [w.width, w.settled])).toEqual([
         [412, true],
@@ -1019,7 +1027,7 @@ describe("measurePageLayout — the audit browser's measurement", () => {
       for (const w of layout.widths) {
         expect(w.measurement.clipped[0]?.selector).toBe(".feature-card__code code");
       }
-      const missing = await measurePageLayout(browser as LayoutBrowser, `${server.base}/gone`);
+      const missing = await layoutOf(`${server.base}/gone`);
       expect(missing).toEqual({
         kind: "failed",
         message: `${server.base}/gone answered HTTP 404 at 412px`,
@@ -1027,7 +1035,7 @@ describe("measurePageLayout — the audit browser's measurement", () => {
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("measures a slide-in reveal where it comes to rest, the same on every run", async () => {
     if (!browser) return;
@@ -1049,8 +1057,8 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     expect(raw.result.clipped.map((c) => c.overflow)).toContain("page");
     const server = serve({ "/": () => htmlResponse(reveal) });
     try {
-      const first = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
-      const second = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const first = await layoutOf(`${server.base}/`);
+      const second = await layoutOf(`${server.base}/`);
       if (first.kind !== "measured") throw new Error(first.message);
       for (const w of first.widths) {
         expect(w.settled).toBe(true);
@@ -1060,7 +1068,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("leaves a ticker and a rotating headline out: their motion was stopped to settle the page", async () => {
     if (!browser) return;
@@ -1080,7 +1088,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     });
     try {
       for (const path of ["/ticker", "/rot"]) {
-        const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}${path}`);
+        const layout = await layoutOf(`${server.base}${path}`);
         if (layout.kind !== "measured") throw new Error(layout.message);
         const w1280 = layout.widths.find((w) => w.width === 1280);
         expect(w1280?.measurement.clipped).toEqual([]);
@@ -1088,7 +1096,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("measures text in decorative repeating motion at rest when the cut is larger than the motion", async () => {
     if (!browser) return;
@@ -1109,7 +1117,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
         ["/float", ".float code"],
         ["/pulse", ".btn"],
       ] as const) {
-        const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}${path}`);
+        const layout = await layoutOf(`${server.base}${path}`);
         if (layout.kind !== "measured") throw new Error(layout.message);
         const w1280 = layout.widths.find((w) => w.width === 1280);
         expect(w1280?.measurement.clipped.map((c) => c.selector)).toEqual([selector]);
@@ -1117,7 +1125,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("waits again for a web font that text revealed on scroll starts loading", async () => {
     if (!browser) return;
@@ -1145,7 +1153,7 @@ io.observe(document.getElementById("s"));
         ),
     });
     try {
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const layout = await layoutOf(`${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
       const w1280 = layout.widths.find((w) => w.width === 1280);
       // In the serif fallback the line fits; in the web font it is cut.
@@ -1154,7 +1162,7 @@ io.observe(document.getElementById("s"));
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("gives no finding for a script tween still moving, and leaves that width unsettled", async () => {
     if (!browser) return;
@@ -1182,7 +1190,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
 </script></body></html>`;
     const server = serve({ "/": () => htmlResponse(tween) });
     try {
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const layout = await layoutOf(`${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
       const mobile = layout.widths.find((w) => w.width === 412);
       expect(mobile?.measurement.clipped).toEqual([]);
@@ -1190,7 +1198,7 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("measures a reveal that hides again out of view as nothing seen, not as cut", async () => {
     if (!browser) return;
@@ -1209,13 +1217,13 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
 </script></body></html>`;
     const server = serve({ "/": () => htmlResponse(toggle) });
     try {
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const layout = await layoutOf(`${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
       for (const w of layout.widths) expect(w.measurement.clipped).toEqual([]);
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 
   it("measures in a world of its own: page scripts cannot hide what it finds or break it", async () => {
     if (!browser) return;
@@ -1230,7 +1238,7 @@ document.getAnimations = function () { throw new Error("no animations for you");
     );
     const server = serve({ "/": () => htmlResponse(hostile) });
     try {
-      const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}/`);
+      const layout = await layoutOf(`${server.base}/`);
       if (layout.kind !== "measured") throw new Error(layout.message);
       for (const w of layout.widths) {
         expect(w.measurement.clipped.map((c) => c.selector)).toEqual([".feature-card__code code"]);
@@ -1238,5 +1246,5 @@ document.getAnimations = function () { throw new Error("no animations for you");
     } finally {
       server.stop();
     }
-  });
+  }, 60_000);
 });

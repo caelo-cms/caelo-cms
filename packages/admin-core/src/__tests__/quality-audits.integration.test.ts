@@ -743,7 +743,11 @@ describe("worker drain", () => {
           jobs.push(job);
           return {
             ok: true,
-            pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+            pages: job.pages.map((p) => ({
+              ...pageResult(p.pageId, {}),
+              url: p.url,
+              renderedText: { ok: true as const, differences: [] },
+            })),
             pageErrors: [],
           };
         },
@@ -796,23 +800,27 @@ describe("worker drain", () => {
                 scores: { ...reduced.scores, performance: scores[o.taskId] },
               }),
             ),
-            // The page's full run measures its layout too (layout-measure.ts).
+            // The page's full run makes the browser's one pass (page-browser.ts):
+            // its layout and its rendered text (#1886).
             ...(o.categories === "all"
               ? {
-                  layout: {
-                    kind: "measured" as const,
-                    widths: [
-                      {
-                        width: 1280,
-                        measurement: {
-                          viewportWidth: 1280,
-                          clipped: [],
-                          pageOverflow: null,
-                          truncated: false,
+                  pageBrowser: {
+                    layout: {
+                      kind: "measured" as const,
+                      widths: [
+                        {
+                          width: 1280,
+                          measurement: {
+                            viewportWidth: 1280,
+                            clipped: [],
+                            pageOverflow: null,
+                            truncated: false,
+                          },
+                          settled: true,
                         },
-                        settled: true,
-                      },
-                    ],
+                      ],
+                    },
+                    renderedText: { ok: true as const, differences: [] },
                   },
                 }
               : {}),
@@ -1046,7 +1054,11 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
   /** Lighthouse that measures every page at 100. */
   const allGood = async (job: AuditJob): Promise<AuditJobResult> => ({
     ok: true,
-    pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+    pages: job.pages.map((p) => ({
+      ...pageResult(p.pageId, {}),
+      url: p.url,
+      renderedText: { ok: true as const, differences: [] },
+    })),
     pageErrors: [],
   });
   const ADMIN = () => ({ adapter, registry });
@@ -1588,8 +1600,16 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
     },
     touchedPageIds,
   });
-  /** A completed audit whose layout check found clipped text on `problemPage`. */
-  const layoutOutcome = (pageIds: readonly string[], problemPage: string) => ({
+  /**
+   * A completed audit whose browser pass found a problem on `problemPage`:
+   * clipped text (the `layout` check) or, with `renderedText`, a module
+   * whose text its scripts changed (#1886, a rule of the `structure` check).
+   */
+  const layoutOutcome = (
+    pageIds: readonly string[],
+    problemPage: string,
+    renderedText = false,
+  ) => ({
     kind: "completed" as const,
     pages: pageIds.map((id) => pageResult(id, {})),
     pageErrors: [],
@@ -1602,21 +1622,38 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
           source: { kind: "core" as const },
           pageIds: [...pageIds],
         },
+        {
+          id: "structure",
+          title: "Structure",
+          scope: "site" as const,
+          source: { kind: "core" as const },
+        },
       ],
       pages: [],
       findings: [
-        {
-          ruleId: "layout/clipped-text",
-          severity: "error" as const,
-          pageId: problemPage,
-          message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
-        },
+        renderedText
+          ? {
+              ruleId: "structure/rendered-text-differs",
+              severity: "error" as const,
+              pageId: problemPage,
+              message: 'Module "Board": its scripts add <site-data>"flight"</site-data>.',
+            }
+          : {
+              ruleId: "layout/clipped-text",
+              severity: "error" as const,
+              pageId: problemPage,
+              message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
+            },
       ],
       errors: [],
     },
   });
-  /** Stage once with a layout problem on the about page; returns the audit run. */
-  async function stageWithProblem(chat: string, minutes: number): Promise<string> {
+  /** Stage once with a browser-measured problem on the about page; returns the audit run. */
+  async function stageWithProblem(
+    chat: string,
+    minutes: number,
+    renderedText = false,
+  ): Promise<string> {
     const deployRunId = await deployRun("staging", minutes);
     const queued = await op<{ targetPageIds: string[] }>(SYS, "quality_audits.enqueue", {
       deployRunId,
@@ -1630,7 +1667,7 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
     const recorded = await op<{ status: string }>(SYS, "quality_audits.record_result", {
       auditRunId: run?.auditRunId,
       baseUrl: "http://staging.test",
-      outcome: layoutOutcome(queued.targetPageIds, aboutId),
+      outcome: layoutOutcome(queued.targetPageIds, aboutId, renderedText),
     });
     expect(recorded.status).toBe("problems");
     return run?.auditRunId as string;
@@ -1675,7 +1712,7 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
     expect(next.targetPageIds.filter((id) => extras.includes(id)).length).toBeGreaterThanOrEqual(2);
   });
 
-  it("carries over no accepted problem: an accepted header problem does not freeze the sample", async () => {
+  it("an accepted problem keeps the next Stage under Lighthouse but takes no place ahead of its pages", async () => {
     const chat = (await newChat("layout-accepted")).chatSessionId;
     const auditRunId = await stageWithProblem(chat, 2002);
     // An editor accepts the clipped text on that page.
@@ -1685,8 +1722,24 @@ describe("an open layout problem stays in the next Stage's sample (#1906)", () =
         VALUES (${aboutId}::uuid, 'check', 'layout/clipped-text', 1, 'the shared header is fine like this', ${SYSTEM_ID}::uuid, ${auditRunId}::uuid)`;
     });
     const next = await nextStage(chat, 2003);
-    expect(next.classification.reasons.map((r) => r.rule)).not.toContain("previous_not_clean");
+    // Like an accepted Lighthouse problem (and #1886's rendered text): only
+    // a browser run sees it again, so the next Stage runs one.
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    // The sample does not freeze on it: the Stage's own pages come first.
     expect(next.targetPageIds).not.toContain(aboutId);
     expect(next.targetPageIds.filter((id) => !extras.includes(id) && id !== homeId)).toEqual([]);
+  });
+
+  it("treats an open rendered-text problem (#1886) the same: its page shares the next sample", async () => {
+    // One rule for every problem only the browser pass measures: without
+    // the place, a Stage that changes five other pages would push the page
+    // out, and the gate would lose the problem unfixed.
+    const chat = (await newChat("rendered-text-sample")).chatSessionId;
+    await stageWithProblem(chat, 2004, true);
+    const next = await nextStage(chat, 2005);
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    expect(next.targetPageIds).toHaveLength(5);
+    expect(next.targetPageIds).toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => extras.includes(id)).length).toBeGreaterThanOrEqual(2);
   });
 });

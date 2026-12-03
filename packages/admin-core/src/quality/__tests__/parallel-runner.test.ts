@@ -11,8 +11,10 @@ import {
 import { LAYOUT_MESSAGE_MAX, layoutFailure, type PageLayout } from "../layout-measure.js";
 import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
+import { PAGE_BROWSER_BUDGET_MS, type PageBrowser } from "../page-browser.js";
 import {
   type AuditTaskLauncher,
+  assemble,
   createParallelAuditRunner,
   parallelAuditTimeoutMs,
   planAuditTasks,
@@ -47,10 +49,16 @@ const LAYOUT: PageLayout = {
   ],
 };
 
-/** A full run's result carries the layout measurement, as the task writes it. */
-function withLayout(order: AuditTaskOrder, result: AuditTaskResult): AuditTaskResult {
-  return result.kind === "run" && order.categories === "all" && result.layout === undefined
-    ? { ...result, layout: LAYOUT }
+/** The browser's one pass a page's full task reports (page-browser.ts). */
+const PAGE_BROWSER: PageBrowser = {
+  layout: LAYOUT,
+  renderedText: { ok: true, differences: [] },
+};
+
+/** A full run's result carries the browser's pass, as the task writes it. */
+function withPageBrowser(order: AuditTaskOrder, result: AuditTaskResult): AuditTaskResult {
+  return result.kind === "run" && order.categories === "all" && result.pageBrowser === undefined
+    ? { ...result, pageBrowser: PAGE_BROWSER }
     : result;
 }
 
@@ -115,7 +123,7 @@ function fakeLauncher(
         const a = answer(order);
         if (a === "crash") failed += 1;
         else if (a === "hang") hanging += 1;
-        else store.set(order.resultKey, JSON.stringify(omitLayout ? a : withLayout(order, a)));
+        else store.set(order.resultKey, JSON.stringify(omitLayout ? a : withPageBrowser(order, a)));
       }
       return { failed, finished: hanging === 0 };
     },
@@ -234,7 +242,7 @@ describe("createParallelAuditRunner", () => {
     expect(result.pages[0]?.measurement.metrics).toMatchObject({ runs: 3, scoredBy: "best" });
   });
 
-  it("carries the full run's layout measurement to the page, for the layout check", async () => {
+  it("carries the full run's browser pass to the page: its layout and its rendered text", async () => {
     const launcher = fakeLauncher((o) => ({
       kind: "run",
       taskId: o.taskId,
@@ -243,9 +251,13 @@ describe("createParallelAuditRunner", () => {
     const result = await runner(launcher)(job);
     if (!result.ok) throw new Error(result.failure.message);
     expect(result.pages.map((p) => p.layout)).toEqual([LAYOUT, LAYOUT]);
+    expect(result.pages.map((p) => p.renderedText)).toEqual([
+      PAGE_BROWSER.renderedText,
+      PAGE_BROWSER.renderedText,
+    ]);
   });
 
-  it("reports a page whose full run measured no layout as a page error, never a silent skip", async () => {
+  it("reports a page whose full run made no browser pass as a page error, never a silent skip", async () => {
     const launcher = fakeLauncher(
       (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
       1,
@@ -259,7 +271,7 @@ describe("createParallelAuditRunner", () => {
       [PAGE_A, "PROTOCOL"],
       [PAGE_B, "PROTOCOL"],
     ]);
-    expect(result.pageErrors[0]?.message).toContain("no layout measurement");
+    expect(result.pageErrors[0]?.message).toContain("no browser pass");
   });
 
   it("confirms a page whose runs disagree in a second batch and scores it by the median of five (#1370)", async () => {
@@ -383,7 +395,7 @@ describe("createParallelAuditRunner", () => {
 
   it("waits a narrower batch's rounds out instead of timing out after one run's time", async () => {
     // 6 runs, 2 at once: 3 rounds. The batch finishes after 7 polls of a
-    // minute, beyond the 5 minutes one round has, within the 10 of three.
+    // minute, beyond the 5 minutes one round has, within the 11.6 of three.
     const launcher = fakeLauncher(
       (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
       7,
@@ -401,7 +413,9 @@ describe("createParallelAuditRunner", () => {
       },
     })(job);
     expect(result.ok).toBe(true);
-    expect(parallelAuditTimeoutMs(3)).toBe(600_000);
+    // A further round holds a full run (60 s), its browser and benchmark
+    // (15 s) and the page's browser pass (page-browser.ts).
+    expect(parallelAuditTimeoutMs(3)).toBe(300_000 + 2 * (75_000 + PAGE_BROWSER_BUDGET_MS));
     expect(parallelAuditTimeoutMs()).toBe(300_000);
     // #1776 — the batch ran as wide as it booked, and gave its CPU back.
     expect(launcher.widths).toEqual([2]);
@@ -530,16 +544,83 @@ describe("readdress", () => {
     // The longest message a task builds, naming its URL a dozen times.
     const message = layoutFailure(`could not measure: ${`${from}/a `.repeat(400)}`).message;
     expect(message.length).toBe(LAYOUT_MESSAGE_MAX);
+    const unread = `could not read: ${`${from}/a `.repeat(400)}`.slice(0, 1000);
     const result: AuditTaskResult = {
       kind: "run",
       taskId: "p0-r0",
       run: wire(true, 90),
-      layout: { kind: "failed", message },
+      pageBrowser: {
+        layout: { kind: "failed", message },
+        renderedText: { ok: false, message: unread },
+      },
     };
     const moved = readdress(result, from, to);
     expect(auditTaskResultSchema.safeParse(moved).success).toBe(true);
-    expect(
-      moved.kind === "run" && moved.layout?.kind === "failed" && moved.layout.message,
-    ).toStartWith(`could not measure: ${to}/a `);
+    const pass = moved.kind === "run" ? moved.pageBrowser : undefined;
+    expect(pass?.layout.kind === "failed" && pass.layout.message).toStartWith(
+      `could not measure: ${to}/a `,
+    );
+    expect(pass?.renderedText.ok === false && pass.renderedText.message).toStartWith(
+      `could not read: ${to}/a `,
+    );
+  });
+});
+
+describe("assemble — the rendered text of the page's full run (#1886)", () => {
+  const BOARD = "11111111-1111-4111-8111-111111111111";
+  const planned = planAuditTasks(job, JOB_ID);
+  const answers = (withText: boolean) =>
+    new Map<number, AuditTaskResult>(
+      planned.map((t, i) => [
+        i,
+        {
+          kind: "run",
+          taskId: t.order.taskId,
+          run: wire(t.runIndex === 0, 100),
+          ...(withText && t.runIndex === 0
+            ? {
+                pageBrowser: {
+                  layout: LAYOUT,
+                  renderedText: {
+                    ok: true as const,
+                    differences: [
+                      { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+                    ],
+                  },
+                },
+              }
+            : {}),
+        },
+      ]),
+    );
+
+  it("hands the full run's capture to the page", () => {
+    const result = assemble(job, planned, answers(true));
+    if (!result.ok) throw new Error("expected pages");
+    expect(result.pages.map((p) => p.renderedText)).toEqual([
+      {
+        ok: true,
+        differences: [
+          { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+        ],
+      },
+      {
+        ok: true,
+        differences: [
+          { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+        ],
+      },
+    ]);
+  });
+
+  it("reads a full run without one as a page error, never as unchanged text", () => {
+    const result = assemble(job, planned, answers(false));
+    if (!result.ok) throw new Error("expected page errors");
+    expect(result.pages).toEqual([]);
+    for (const e of result.pageErrors) {
+      expect(e.code).toBe("PROTOCOL");
+      expect(e.message).toContain("bug_report");
+    }
+    expect(result.pageErrors).toHaveLength(job.pages.length);
   });
 });
