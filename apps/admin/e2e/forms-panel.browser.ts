@@ -87,8 +87,13 @@ function visitorSends(environment: "live" | "staging", message: string): void {
     `
     import { SQL } from "bun";
     const admin = new SQL(process.env.ADMIN_DATABASE_URL);
-    const [p] = await admin\`SELECT id::text AS id FROM plugins WHERE slug = 'forms'\`;
+    const p = await admin.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      const [row] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'forms'\`;
+      return row;
+    });
     await admin.end();
+    if (!p) throw new Error("the forms plugin has no row: the admin discovers it at boot");
     const url = process.env.ENVIRONMENT === "live"
       ? process.env.PUBLIC_ADMIN_DATABASE_URL
       : process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
