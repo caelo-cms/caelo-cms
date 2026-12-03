@@ -9,6 +9,7 @@
    */
 
   import PluginHealth from "#lib/components/PluginHealth.svelte";
+  import PluginMailCapsCard from "#lib/components/PluginMailCapsCard.svelte";
   import { pluginApprovals } from "#lib/plugin-approvals.svelte.js";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
   import {
@@ -258,6 +259,10 @@
       {/if}
     </CardContent>
   </Card>
+
+  {#if data.mailCaps.length > 0}
+    <PluginMailCapsCard caps={data.mailCaps} />
+  {/if}
 
   <Card>
     <CardHeader>
