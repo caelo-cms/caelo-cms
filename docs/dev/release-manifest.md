@@ -156,8 +156,15 @@ release signs the whole list into its manifest, and every install's
 scheduler reads it from the newest release it knows. Rules
 (`scripts/release-withdrawn.ts`, checked at the cut and again in
 `release.yml`): stable releases older than the one being cut, each once,
-a reason of at most 300 characters. The list is cumulative and only
-grows.
+a reason of at most 300 characters, and every entry of the list at the
+previous stable tag still present: the list is cumulative and only grows,
+because a dropped entry would make that release install automatically
+again.
+
+A queued automatic install of a release the newest manifest withdraws
+(one whose start was lost, say) is refused by the scheduler tick before it
+could be restarted (`refusal_codes` `withdrawn`), and the decision moves on
+to the next release.
 
 The upgrader does not read the list: a withdrawn release is still a signed
 release, the Owner may install it by hand, and an admin that queued it

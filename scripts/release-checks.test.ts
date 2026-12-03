@@ -507,6 +507,16 @@ describe("#1910 — releases withdrawn from automatic installs", () => {
     expect(errors.join("\n")).toContain("names v0.12.22 twice");
   });
 
+  it("refuses dropping a release the previous release withdrew", () => {
+    const before = [{ version: "0.12.22", reason }];
+    expect(checkWithdrawn([], "0.12.25", before)).toEqual([
+      "release-withdrawn.json no longer names v0.12.22, which the previous release withdrew; the list only grows (a removed entry would make that release install automatically again).",
+    ]);
+    expect(checkWithdrawn([...before, { version: "0.12.23", reason }], "0.12.25", before)).toEqual(
+      [],
+    );
+  });
+
   it("the repo's list parses and passes for the next release", () => {
     const list = readWithdrawn(resolve(import.meta.dir, ".."));
     expect(checkWithdrawn(list, "999.0.0")).toEqual([]);

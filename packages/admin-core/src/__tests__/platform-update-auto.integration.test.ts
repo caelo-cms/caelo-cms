@@ -591,6 +591,41 @@ describe("platform_updates.scheduler_tick", () => {
     expect(await requests()).toHaveLength(0);
   });
 
+  it("refuses a queued automatic install of a release a later one withdraws (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    // Queued earlier; its start was lost, so the upgrader never claimed it.
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, route, requested_at)
+                 VALUES (${NEXT_PATCH}, ${CAELO_VERSION}, 'auto', 'patch', 'app_roll',
+                         now() - interval '1 hour')`,
+    );
+    const r = await tick(FACTS, {
+      candidates: [
+        { version: NEWER, facts: { ...FACTS, withdrawn: [NEXT_PATCH] }, plugins: [] },
+        { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+      ],
+    });
+    // Not restarted, and the decision moves on to the newer release.
+    expect(r.restartRequestId).toBeNull();
+    expect(r.action).toBe("wait");
+    const [request] = (await admin(
+      (tx) => tx`SELECT status, refusal_codes, status_reason FROM platform_update_requests`,
+    )) as unknown as { status: string; refusal_codes: string[]; status_reason: string }[];
+    expect(request?.status).toBe("refused");
+    expect(request?.refusal_codes).toEqual(["withdrawn"]);
+    expect(request?.status_reason).toContain(`withdrew v${NEXT_PATCH}`);
+  });
+
   it("decides again when the due-table lets the task run a few seconds early (#1911)", async () => {
     await setPolicy();
     await setLatest(NEXT_PATCH, 1);

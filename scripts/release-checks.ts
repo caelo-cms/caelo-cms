@@ -29,7 +29,12 @@ import {
   outOfOrderMigrationsSince,
 } from "./migration-lint.ts";
 import { shippedReleasePlugins } from "./release-plugins.ts";
-import { checkWithdrawn, RELEASE_WITHDRAWN_PATH, readWithdrawn } from "./release-withdrawn.ts";
+import {
+  checkWithdrawn,
+  parseWithdrawn,
+  RELEASE_WITHDRAWN_PATH,
+  readWithdrawn,
+} from "./release-withdrawn.ts";
 
 /** Repo-relative path of the release-cut declaration. */
 export const RELEASE_META_PATH = "release-meta.json";
@@ -546,11 +551,17 @@ export async function runReleaseChecks(
       `the shipped plugins cannot be described in the release manifest: ${e instanceof Error ? e.message : String(e)}`,
     );
   }
-  // #1910 — the withdrawal list goes into the signed manifest whole.
+  // #1910 — the withdrawal list goes into the signed manifest whole, and
+  // only grows: compared with the list at the previous stable tag.
   let withdrawn: ReleaseWithdrawal[] = [];
   try {
     withdrawn = readWithdrawn(opts.repoRoot);
-    errors.push(...checkWithdrawn(withdrawn, meta.version));
+    const before = previousTag
+      ? git(["show", `${previousTag}:${RELEASE_WITHDRAWN_PATH}`], opts.repoRoot)
+      : null;
+    errors.push(
+      ...checkWithdrawn(withdrawn, meta.version, before?.ok ? parseWithdrawn(before.out) : null),
+    );
   } catch (e) {
     errors.push(
       `${RELEASE_WITHDRAWN_PATH} cannot be read: ${e instanceof Error ? e.message : String(e)}`,

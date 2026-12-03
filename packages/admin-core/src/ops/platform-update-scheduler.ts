@@ -341,6 +341,76 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       });
     }
 
+    // An automatic install queued earlier that has not started yet (its
+    // start was lost, or the upgrader has not claimed it) must not run once
+    // the tick knows it should not: the upgrader cannot check either reason
+    // at its claim, so the tick refuses it here, as the upgrader refuses one
+    // the policy no longer allows. Like every refused automatic attempt it is
+    // not retried on its own (the decision moves on to the next release),
+    // and the Owner gets the reason by email (6.).
+    //   - #1910: the newest release's manifest withdraws its release (also
+    //     one beyond the candidates: the restart below would pick it up);
+    //   - #1894: a plugin change of its release waits for the Owner (one
+    //     they activated since it was queued, say).
+    const newestFacts = candidates[0]?.facts;
+    const withdrawn =
+      newestFacts === undefined || "unavailable" in newestFacts
+        ? []
+        : newestFacts.withdrawn.filter((v) => v !== candidates[0]?.version);
+    const refusals: { version: string; reason: string; code: string; detail: object }[] = [];
+    if (withdrawn.length > 0) {
+      const pending = (await tx.execute(sql`
+        SELECT DISTINCT target_version FROM platform_update_requests
+         WHERE trigger = 'auto' AND status = 'pending'
+           AND target_version = ANY(${textArray(withdrawn)})
+      `)) as unknown as { target_version: string }[];
+      for (const { target_version: v } of pending) {
+        refusals.push({
+          version: v,
+          reason: `Not installed automatically: a later Caelo release withdrew v${v} from automatic installs. The next suitable release installs automatically instead; v${v} stays installable from Settings → Updates.`,
+          code: "withdrawn",
+          detail: { withdrawn: true },
+        });
+      }
+    }
+    for (const c of candidates) {
+      const held = [...c.pluginChanges.awaitingApproval, ...c.pluginChanges.unapprovable];
+      if (c.priorAttempt !== "pending" || !c.pluginChanges.known || held.length === 0) continue;
+      if (refusals.some((r) => r.version === c.version)) continue;
+      const one = held.length === 1;
+      refusals.push({
+        version: c.version,
+        reason: `Not installed automatically: v${c.version} changes the plugin${one ? "" : "s"} ${held.join(", ")}, and the Owner has not approved ${one ? "that change" : "those changes"} ahead. Installed now, ${one ? "the plugin" : "they"} would stop on the live site. Approve ${one ? "it" : "them"} on Settings → Updates (or afterwards in Settings → Plugins) and install v${c.version} from there.`,
+        code: "plugin-approval",
+        detail: { plugins: held },
+      });
+    }
+    for (const f of refusals) {
+      const refused = (await tx.execute(sql`
+        UPDATE platform_update_requests
+           SET status = 'refused', finished_at = now(), status_reason = ${f.reason},
+               refusal_codes = ARRAY[${f.code}]::text[]
+         WHERE trigger = 'auto' AND target_version = ${f.version} AND status = 'pending'
+         RETURNING id::text AS id
+      `)) as unknown as { id: string }[];
+      for (const r of refused) {
+        await tx.execute(sql`
+          INSERT INTO platform_update_events (request_id, phase, level, message)
+          VALUES (${r.id}::uuid, 'finish', 'error', ${f.reason})
+        `);
+        await recordAuditFromCtx(tx, ctx, {
+          operation: SCHEDULER_TICK,
+          input: { event: "refused", targetVersion: f.version, ...f.detail },
+          succeeded: true,
+          entityId: r.id,
+          resultSummary: `refused the queued automatic install of ${f.version}: ${f.code === "withdrawn" ? "withdrawn by a later release" : "plugin changes not approved"}`,
+        });
+      }
+      const at = candidates.findIndex((c) => c.version === f.version);
+      const c = candidates[at];
+      if (refused.length > 0 && c) candidates[at] = { ...c, priorAttempt: "refused" };
+    }
+
     let decision = decideAutoUpdate({
       policy,
       installedVersion: CAELO_VERSION,
@@ -353,56 +423,6 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       now: new Date(),
     });
 
-    // #1894 — an automatic install queued earlier that has not started yet
-    // must not run while a plugin change of its release waits for the
-    // Owner (one they activated since it was queued, say): the upgrader
-    // cannot re-check plugin approvals at its claim, so the tick refuses it
-    // here, as the upgrader refuses one the policy no longer allows. Like
-    // every refused automatic attempt it is not retried on its own, and the
-    // Owner gets the reason by email (6.).
-    for (const c of candidates) {
-      const held = [...c.pluginChanges.awaitingApproval, ...c.pluginChanges.unapprovable];
-      if (c.priorAttempt !== "pending" || !c.pluginChanges.known || held.length === 0) continue;
-      const one = held.length === 1;
-      const reason = `Not installed automatically: v${c.version} changes the plugin${one ? "" : "s"} ${held.join(", ")}, and the Owner has not approved ${one ? "that change" : "those changes"} ahead. Installed now, ${one ? "the plugin" : "they"} would stop on the live site. Approve ${one ? "it" : "them"} on Settings → Updates (or afterwards in Settings → Plugins) and install v${c.version} from there.`;
-      const refused = (await tx.execute(sql`
-        UPDATE platform_update_requests
-           SET status = 'refused', finished_at = now(), status_reason = ${reason},
-               refusal_codes = ARRAY['plugin-approval']
-         WHERE trigger = 'auto' AND target_version = ${c.version} AND status = 'pending'
-         RETURNING id::text AS id
-      `)) as unknown as { id: string }[];
-      for (const r of refused) {
-        await tx.execute(sql`
-          INSERT INTO platform_update_events (request_id, phase, level, message)
-          VALUES (${r.id}::uuid, 'finish', 'error', ${reason})
-        `);
-        await recordAuditFromCtx(tx, ctx, {
-          operation: SCHEDULER_TICK,
-          input: { event: "refused", targetVersion: c.version, plugins: held },
-          succeeded: true,
-          entityId: r.id,
-          resultSummary: `refused the queued automatic install of ${c.version}: plugin changes not approved`,
-        });
-      }
-      // The decision was made with the attempt pending; decide again with
-      // it refused, so this tick does not report it as under way.
-      if (refused.length > 0) {
-        const at = candidates.indexOf(c);
-        candidates[at] = { ...c, priorAttempt: "refused" };
-        decision = decideAutoUpdate({
-          policy,
-          installedVersion: CAELO_VERSION,
-          latestVersion: cache.latest_version,
-          candidates,
-          upgraderAvailable: input.upgraderAvailable,
-          upgraderProblem: input.upgraderProblem,
-          convergeAvailable: input.convergeAvailable,
-          skippedVersion,
-          now: new Date(),
-        });
-      }
-    }
     // An earlier attempt at the chosen release sent its own emails (6.):
     // no second "available" mail.
     const chosen = decision.action === "none" ? null : decision.version;

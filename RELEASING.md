@@ -459,8 +459,8 @@ it to `release-withdrawn.json` in a PR, with one sentence why:
 The next release signs the whole list into its manifest (`withdrawn`),
 and from then on no install's scheduler queues the withdrawn release; the
 Owner can still install it by hand. The cut refuses entries that are not
-older than the release being cut, pre-releases and repeats. The list only
-grows. Details: [`docs/dev/release-manifest.md`](./docs/dev/release-manifest.md#withdrawn-releases-withdrawn-1910).
+older than the release being cut, pre-releases and repeats, and refuses
+removing an entry the previous release carried: the list only grows. Details: [`docs/dev/release-manifest.md`](./docs/dev/release-manifest.md#withdrawn-releases-withdrawn-1910).
 
 ### Security releases
 
