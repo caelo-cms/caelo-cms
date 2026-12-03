@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { applySlotReplacements } from "./preview-scanner.js";
+import { applySlotReplacements, extractInnerOfTopLevelContentSlot } from "./preview-scanner.js";
 
 const map = (entries: [string, string][]) => new Map(entries);
 
@@ -97,4 +97,26 @@ describe("applySlotReplacements", () => {
     expect(result.html).toContain(`<caelo-slot name="real">Y</caelo-slot>`);
     expect(result.replacedSlots).toEqual(["real"]);
   });
+});
+
+describe("extractInnerOfTopLevelContentSlot stops once its answer is fixed (#1875)", () => {
+  const cases: [string, string | null][] = [
+    ['<caelo-slot name="content"><p>a</p><main>b</main></caelo-slot>', "<p>a</p><main>b</main>"],
+    ['  <!-- c -->\n<caelo-slot name="content">x</caelo-slot>\n', "x"],
+    ['<main><caelo-slot name="content">x</caelo-slot></main>', null],
+    ['<caelo-slot name="content">x</caelo-slot><footer>y</footer>', null],
+    ['text <caelo-slot name="content">x</caelo-slot>', null],
+    ['<caelo-slot name="content">x</caelo-slot> trailing', null],
+    ['<caelo-slot name="header">h</caelo-slot><caelo-slot name="content">x</caelo-slot>', null],
+    [
+      '<CAELO-SLOT name="content"><caelo-slot name="content">i</caelo-slot></CAELO-SLOT>',
+      '<caelo-slot name="content">i</caelo-slot>',
+    ],
+    ["", null],
+  ];
+  for (const [html, expected] of cases) {
+    it(JSON.stringify(html).slice(0, 60), () => {
+      expect(extractInnerOfTopLevelContentSlot(html)).toBe(expected);
+    });
+  }
 });

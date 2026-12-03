@@ -135,6 +135,46 @@ export function verifyRenderedPlaces(
   html: string,
   checks: readonly RenderedCheck[],
 ): RenderedVerification {
+  // #1875 (decision 4) — the verdict is a function of the rendered text and
+  // the checks alone: one render seen again (the same module with the same
+  // values, on many pages) is read once.
+  if (checks.length === 0 || html.length > VERIFIED_ENTRY_CHARS) return verifyAnew(html, checks);
+  const key = `${JSON.stringify(checks)}\u0000${html}`;
+  const hit = verified.get(key);
+  if (hit !== undefined) {
+    verified.delete(key);
+    verified.set(key, hit);
+    return hit;
+  }
+  const result = verifyAnew(html, checks);
+  verified.set(key, result);
+  verifiedChars += key.length;
+  for (const [oldest] of verified) {
+    if (verifiedChars <= VERIFIED_CACHE_CHARS) break;
+    verified.delete(oldest);
+    verifiedChars -= oldest.length;
+  }
+  return result;
+}
+
+/** How many characters of rendered text (with its checks) remembered verifications hold, at most. */
+const VERIFIED_CACHE_CHARS = 2 * 1024 * 1024;
+/** A render longer than this is verified every time: it would push out many others. */
+const VERIFIED_ENTRY_CHARS = VERIFIED_CACHE_CHARS / 16;
+/** Remembered verifications, least recently used first; never mutated once stored. */
+const verified = new Map<string, RenderedVerification>();
+let verifiedChars = 0;
+/** How many verifications with checks were worked out (not remembered), for tests. */
+let verifications = 0;
+
+/** Test hook: how many verifications with checks were worked out. */
+export function renderedVerificationCount(): number {
+  return verifications;
+}
+
+/** {@link verifyRenderedPlaces} without the remembered verdicts. */
+function verifyAnew(html: string, checks: readonly RenderedCheck[]): RenderedVerification {
+  if (checks.length > 0) verifications += 1;
   try {
     const on = verifyIn(html, checks, true);
     if (!/<noscript/i.test(html)) return on;
