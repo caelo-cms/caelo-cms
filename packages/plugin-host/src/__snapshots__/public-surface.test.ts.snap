@@ -4,6 +4,226 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {
+    "password_reset": {
+      "description": "Sends a link to set a new password, valid once for one hour, to an account's address.",
+      "link": {
+        "done": "Your password is changed. You can log in with it now.",
+        "fields": [
+          {
+            "label": "New password",
+            "name": "newPassword",
+            "type": "password",
+          },
+        ],
+        "label": "Set a new password",
+        "operation": "reset_password",
+      },
+      "on": {
+        "send": true,
+      },
+      "template": {
+        "html": "<p>Someone asked to reset the password of the account on {{site.name}} with this e-mail address. The link works once, for one hour.</p><p><a href="{{link.url}}" style="display:inline-block;padding:10px 18px;background:#111111;color:#ffffff;text-decoration:none;border-radius:4px">Set a new password</a></p><p>If it was not you, ignore this mail: your password stays as it is.</p>",
+        "subject": "Reset your password",
+        "text": [
+          "Someone asked to reset the password of the account on {{site.name}} with this e-mail address. The link works once, for one hour: {{link.url}}",
+          "If it was not you, ignore this mail: your password stays as it is.",
+        ],
+      },
+      "to": {
+        "recipient": true,
+      },
+    },
+    "signup_existing_account": {
+      "description": "Tells the owner of an address that someone tried to sign up with it again, which already has an account.",
+      "on": {
+        "send": true,
+      },
+      "template": {
+        "subject": "You already have an account",
+        "text": [
+          "Someone tried to create an account on {{site.name}} with this e-mail address, which already has one.",
+          "If it was you, log in with your password, or reset it if you no longer know it. If not, you can ignore this mail.",
+        ],
+      },
+      "to": {
+        "recipient": true,
+      },
+    },
+    "verify_email": {
+      "description": "Asks a new account's owner to confirm the e-mail address before they can log in.",
+      "link": {
+        "done": "Your e-mail address is confirmed. You can log in now.",
+        "fields": [
+          {
+            "label": "The password you signed up with",
+            "name": "password",
+            "type": "password",
+          },
+        ],
+        "label": "Confirm e-mail address",
+        "operation": "verify_email",
+      },
+      "on": {
+        "send": true,
+      },
+      "template": {
+        "html": "<p>Please confirm your e-mail address to finish creating your account on {{site.name}}.</p><p><a href="{{link.url}}" style="display:inline-block;padding:10px 18px;background:#111111;color:#ffffff;text-decoration:none;border-radius:4px">Confirm e-mail address</a></p><p>If you did not sign up, ignore this mail: without the confirmation nobody can use the account.</p>",
+        "subject": "Confirm your e-mail address",
+        "text": [
+          "Please confirm your e-mail address to finish creating your account on {{site.name}}: {{link.url}}",
+          "If you did not sign up, ignore this mail: without the confirmation nobody can use the account.",
+        ],
+      },
+      "to": {
+        "recipient": true,
+      },
+    },
+  },
+  "outsideTables": {
+    "accounts": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "blocked": "row",
+            "confirmed_at": "row",
+            "email_hash": "row",
+            "password_hash": "row",
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "email",
+        "email_hash",
+        "password_hash",
+      ],
+    },
+    "auth_config": {
+      "dailyCap": null,
+      "direction": {
+        "publish": {
+          "columns": [
+            "signup_open",
+            "password_min_length",
+          ],
+          "when": "release",
+        },
+      },
+      "visitorsInsert": [],
+    },
+    "login_throttle": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "email_hash": {
+              "until": "expires_at",
+            },
+            "expires_at": {
+              "until": "expires_at",
+            },
+            "failures": {
+              "until": "expires_at",
+            },
+            "window_started_at": {
+              "until": "expires_at",
+            },
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "email_hash",
+        "failures",
+        "window_started_at",
+        "expires_at",
+      ],
+    },
+    "reset_tokens": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "account_id": {
+              "until": "expires_at",
+            },
+            "expires_at": {
+              "until": "expires_at",
+            },
+            "token_hash": {
+              "until": "expires_at",
+            },
+            "used_at": {
+              "until": "expires_at",
+            },
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "account_id",
+        "token_hash",
+        "expires_at",
+      ],
+    },
+    "sessions": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "account_id": {
+              "until": "expires_at",
+            },
+            "expires_at": {
+              "until": "expires_at",
+            },
+            "token_hash": {
+              "until": "expires_at",
+            },
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "account_id",
+        "token_hash",
+        "expires_at",
+      ],
+    },
+    "verification_tokens": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "account_id": {
+              "until": "expires_at",
+            },
+            "expires_at": {
+              "until": "expires_at",
+            },
+            "password_hash": {
+              "until": "expires_at",
+            },
+            "token_hash": {
+              "until": "expires_at",
+            },
+            "used_at": {
+              "until": "expires_at",
+            },
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "account_id",
+        "token_hash",
+        "password_hash",
+        "expires_at",
+      ],
+    },
+  },
   "publicOperations": [
     {
       "captcha": "required",
@@ -713,6 +933,8 @@ exports[`shipped plugins' public surface (#1332) international-site: matches the
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {},
+  "outsideTables": {},
   "publicOperations": [],
   "requires": [],
   "tables": {},
@@ -726,6 +948,81 @@ exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewe
     "done": "You are unsubscribed and will get no more of this newsletter.",
     "label": "Unsubscribe",
     "operation": "unsubscribe",
+  },
+  "mails": {
+    "campaign": {
+      "description": "One newsletter campaign the Owner approved, sent to each confirmed subscriber with their unsubscribe link.",
+      "on": {
+        "send": true,
+      },
+      "template": {
+        "html": "{{values.body}}<p style="font-size:12px;color:#666666">You get this mail because you subscribed to the newsletter of {{site.name}}. <a href="{{mail.unsubscribe_url}}" style="color:#666666">Unsubscribe</a></p>",
+        "subject": "{{values.subject}}",
+        "text": [
+          "{{values.body}}",
+          "You get this mail because you subscribed to the newsletter of {{site.name}}. Unsubscribe: {{mail.unsubscribe_url}}",
+        ],
+      },
+      "to": {
+        "recipient": true,
+      },
+      "values": {
+        "body": {
+          "html": true,
+          "label": "Body",
+          "maxLength": 100000,
+        },
+        "subject": {
+          "label": "Subject",
+          "maxLength": 200,
+        },
+      },
+    },
+    "confirm_subscription": {
+      "description": "Asks the visitor who signed up to confirm the address (double opt-in); without it they get no newsletter.",
+      "link": {
+        "done": "Thank you, your subscription is confirmed.",
+        "label": "Confirm subscription",
+        "operation": "confirm",
+      },
+      "on": {
+        "send": true,
+      },
+      "template": {
+        "html": "<p>Please confirm that you want to receive the newsletter of {{site.name}}.</p><p><a href="{{link.url}}" style="display:inline-block;padding:10px 18px;background:#111111;color:#ffffff;text-decoration:none;border-radius:4px">Confirm subscription</a></p><p>If you did not sign up, ignore this mail: without your confirmation you will not get any newsletter.</p>",
+        "subject": "Confirm your newsletter subscription",
+        "text": [
+          "Please confirm that you want to receive the newsletter of {{site.name}}: {{link.url}}",
+          "If you did not sign up, ignore this mail: without your confirmation you will not get any newsletter.",
+        ],
+      },
+      "to": {
+        "recipient": true,
+      },
+    },
+  },
+  "outsideTables": {
+    "subscribers": {
+      "dailyCap": 5000,
+      "direction": {
+        "both": {
+          "checks": {
+            "confirm_expires_at": "row",
+            "confirm_token_hash": "row",
+            "confirmed_at": "row",
+            "email_hash": "row",
+            "unsubscribed_at": "row",
+          },
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "email",
+        "email_hash",
+        "confirm_token_hash",
+        "confirm_expires_at",
+      ],
+    },
   },
   "publicOperations": [
     {
@@ -941,6 +1238,8 @@ exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surfa
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {},
+  "outsideTables": {},
   "publicOperations": [],
   "requires": [],
   "tables": {},
@@ -951,6 +1250,36 @@ exports[`shipped plugins' public surface (#1332) site-assistant: matches the rev
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {},
+  "outsideTables": {
+    "feedback": {
+      "dailyCap": 5000,
+      "direction": {
+        "collect": {
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "kind",
+        "question",
+        "note",
+        "lang",
+        "day",
+      ],
+    },
+    "questions": {
+      "dailyCap": 5000,
+      "direction": {
+        "collect": {
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "question",
+        "lang",
+      ],
+    },
+  },
   "publicOperations": [
     {
       "captcha": "required",
