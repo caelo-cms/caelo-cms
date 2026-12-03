@@ -934,9 +934,10 @@ export interface ChangeConsumersHandle {
    * Run a drain now, whatever tool calls hold the wake-ups and without the
    * wake-up's coalescing delay, and wait for a round that started after
    * this call (activation, the scheduler tick, the end of a held call, a
-   * Stage after its merge, tests). A round already running when it is
-   * called does not count: it may have read the journal before the
-   * caller's commit.
+   * Stage after its merge, tests), and for the rounds after it while a
+   * consumer has more left than one round's budget. A round already
+   * running when it is called does not count: it may have read the journal
+   * before the caller's commit.
    *
    * @param options.coalesce - wait the wake-up's coalescing delay first, so
    *   the NOTIFY of the caller's own commit, arriving just after, joins the
@@ -1242,12 +1243,16 @@ export async function startChangeConsumers(
           const now = Date.now();
           roundsStarted += 1;
           inRound = true;
+          // A consumer with more than one round's budget left: a caller
+          // waits until its backlog is drained, not only this round.
+          let backlog = false;
           try {
             const reports = await drainChangeConsumers(infra, undefined, limits, (plugin) =>
               isWaiting(plugin, now),
             );
             for (const r of reports) settle(r);
-            if (reports.some((r) => r.more)) again = true;
+            backlog = reports.some((r) => r.more);
+            if (backlog) again = true;
             const waits = reports.flatMap((r) => (r.retryInMs !== undefined ? [r.retryInMs] : []));
             if (waits.length > 0) scheduleRetry(Math.min(...waits));
             // The wake-ups the holds deferred before this round read are served.
@@ -1255,7 +1260,7 @@ export async function startChangeConsumers(
           } finally {
             inRound = false;
             roundsFinished += 1;
-            releaseWaiters();
+            if (!backlog) releaseWaiters();
           }
         } while (again);
         scheduleBackoffRetry();

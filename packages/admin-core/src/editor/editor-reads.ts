@@ -51,7 +51,7 @@ import { listRecentlyEditedPagesOp } from "../ops/content/pages-recently-edited.
 import { listDeployRunsOp, listDeployTargetsOp } from "../ops/deploy.js";
 import { spendWindowOp } from "../ops/security/ai_calls.js";
 import { getInstallAiModeOp } from "../ops/security/ai_providers.js";
-import { pagesSeoGetOp, pagesSeoShareImagesOp, siteDefaultsGetSeoOp } from "../ops/seo.js";
+import { pagesSeoGetOp, siteDefaultsGetSeoOp } from "../ops/seo.js";
 import { getSiteDefaultsOp } from "../ops/site_defaults.js";
 import { listSkillsOp } from "../ops/skills/skills.js";
 import { skillsLoadedInChatsOp } from "../ops/skills/usage.js";
@@ -445,9 +445,13 @@ export interface EditorPartsRead {
   readonly deployTargets: Part;
   /** Main's version of the shown page, when first paint did not have it (`pages.list`); null when not asked. */
   readonly mainPage: Part | null;
-  /** `pages_seo.get` and `pages_seo.share_images` of the shown page in the chat's view; null without a page. */
+  /**
+   * `pages_seo.get` of the shown page in the chat's view; null without a
+   * page. Its share images are not read here: `pages_seo.share_images` asks
+   * plugins, which answer only outside a held transaction (the loader reads
+   * it on its own).
+   */
   readonly pageSeo: Part | null;
-  readonly shareImages: Part | null;
   /** The pages changed last, newest first, as `pages.list` rows in the chat's view. */
   readonly recentPages: Result<unknown[], QueryError>;
   /** `pages.list` with the first-pages limit, in the chat's view. */
@@ -510,10 +514,6 @@ export const readEditorPartsOp = defineOperation({
       input.pageId === null
         ? null
         : await callWithin(tx, pagesSeoGetOp, branchCtx, { pageId: input.pageId });
-    const shareImages =
-      input.pageId === null
-        ? null
-        : await callWithin(tx, pagesSeoShareImagesOp, branchCtx, { pageIds: [input.pageId] });
     const recent = await callWithin(tx, listRecentlyEditedPagesOp, branchCtx, {
       limit: RECENT_PAGES,
     });
@@ -546,7 +546,6 @@ export const readEditorPartsOp = defineOperation({
       deployTargets,
       mainPage,
       pageSeo,
-      shareImages,
       recentPages,
       firstPages,
       siteDefaults,

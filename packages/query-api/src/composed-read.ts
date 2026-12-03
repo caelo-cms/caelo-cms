@@ -16,7 +16,8 @@
  * connection. The composed operation's mode governs: declared `readOnly`,
  * Postgres refuses a write of any operation it calls.
  *
- * Only for operations that run in one transaction: a step-wise or
+ * Only for operations that run in one transaction: a read operation (its
+ * reads in short transactions, plugins asked in between), a step-wise or a
  * detached operation (`transaction: "none"`) holds none to share.
  */
 
@@ -49,9 +50,12 @@ export async function callWithin<I, O>(
   ctx: ExecutionContext,
   input: unknown,
 ): Promise<Result<O, QueryError>> {
-  if (!isReadOperation(op) && (op.transaction === "none" || op.stepwise !== undefined)) {
+  // A read operation runs its reads in short transactions of its own so
+  // that it can ask plugins in between, which refuse while an admin
+  // transaction is held (#1212): inside a composed read it would hold one.
+  if (isReadOperation(op) || op.transaction === "none" || op.stepwise !== undefined) {
     throw new Error(
-      `${op.name} runs without a transaction of its own (step-wise or detached): it cannot be called within another operation's transaction`,
+      `${op.name} runs without a transaction of its own (a read operation, step-wise or detached): it cannot be called within another operation's transaction; execute it on its own`,
     );
   }
   if (!op.actorScope.includes(ctx.actorKind)) {
@@ -67,7 +71,5 @@ export async function callWithin<I, O>(
   if (!parsed.success) return err({ kind: "ValidationFailed", issues: parsed.error.issues });
   const denied = await firstInvisibleBranch(tx, namedBranches(ctx, parsed.data), ctx);
   if (denied !== null) return err(branchNotFound(op.name, denied));
-  return isReadOperation(op)
-    ? op.handler(ctx, parsed.data, { read: (fn) => fn(tx) })
-    : op.handler(ctx, parsed.data, tx);
+  return op.handler(ctx, parsed.data, tx);
 }

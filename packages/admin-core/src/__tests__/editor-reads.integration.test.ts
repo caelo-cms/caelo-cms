@@ -320,9 +320,9 @@ describe("#1853 — the editor's composed reads equal the reads they replace", (
     expect(parts.deployTargets).toEqual(await alone(OWNER, "deploy.list_targets", {}));
     expect(parts.mainPage).toEqual(await alone(OWNER, "pages.list", { pageIds: [aboutId] }));
     expect(parts.pageSeo).toEqual(await alone(ownerBranch, "pages_seo.get", { pageId: aboutId }));
-    expect(parts.shareImages).toEqual(
-      await alone(ownerBranch, "pages_seo.share_images", { pageIds: [aboutId] }),
-    );
+    // Plugins answer the share images only outside a held transaction: the
+    // loader reads them on its own (`pages_seo.share_images`).
+    expect("shareImages" in parts).toBe(false);
     const recent = await op<{ pages: { pageId: string }[] }>(
       ownerBranch,
       "pages.list_recently_edited",

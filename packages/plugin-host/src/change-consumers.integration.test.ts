@@ -368,11 +368,13 @@ describe("#1267 — a plugin's change consumer", () => {
     const loop = await startChangeConsumers(infra, { batchSize: 2, maxBatches: 1 });
     try {
       await loop.drain();
+      // #1853 — drain() returns only once the backlog is delivered, not
+      // after its first round (a Stage, the tick and an MCP call wait on it).
+      const seen = new Set(received.flatMap((r) => r.changes).map((c) => c.rowId));
+      for (const id of ids) expect(seen.has(id)).toBe(true);
     } finally {
       await loop.stop();
     }
-    const seen = new Set(received.flatMap((r) => r.changes).map((c) => c.rowId));
-    for (const id of ids) expect(seen.has(id)).toBe(true);
     const budgeted = await drainChangeConsumers(infra, "t1267c-listener", {
       batchSize: 2,
       maxBatches: 1,

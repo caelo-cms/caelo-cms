@@ -24,6 +24,7 @@ import {
   callWithin,
   DatabaseAdapter,
   defineOperation,
+  defineReadOperation,
   execute,
   joinHeldTransaction,
   OperationRegistry,
@@ -217,6 +218,20 @@ describe("#1853 — callWithin", () => {
     const refused = await callWithin(tx, readOp, human, {});
     expect(refused.ok).toBe(false);
     expect(!refused.ok && refused.error.kind).toBe("ActorScopeRejected");
+  });
+
+  it("refuses a read operation: it asks plugins between transactions of its own", async () => {
+    const reads = defineReadOperation({
+      name: "read_only.reads",
+      readScope: "request",
+      actorScope: ["system"],
+      database: "cms_admin",
+      input: z.object({}).strict(),
+      output: z.object({}),
+      handler: async () => ok({}),
+    });
+    const tx = { execute: async () => [] } as unknown as Parameters<typeof callWithin>[0];
+    await expect(callWithin(tx, reads, ctx, {})).rejects.toThrow(/execute it on its own/);
   });
 
   it("answers a malformed branch id as BranchNotFound, as execute() does, and runs on", async () => {

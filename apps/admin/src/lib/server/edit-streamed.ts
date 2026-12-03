@@ -108,6 +108,18 @@ export function streamEditorParts(input: EditorStreamInput): EditorStream {
     pageId: activePage?.id ?? null,
     readMainPage: activePage !== null && known === undefined,
   });
+  // The share images ask plugins, which answer only outside a held
+  // transaction (`pages_seo.share_images` is a read operation): read on
+  // their own, alongside the composed read.
+  const { adapter, registry } = getQueryContext();
+  const shareImages = activePage
+    ? execute(registry, adapter, branchCtx, "pages_seo.share_images", {
+        pageIds: [activePage.id],
+      })
+    : null;
+  // Awaited by the SEO part after `editor.read_parts`: a throw before then
+  // reaches it there, not as an unhandled rejection.
+  shareImages?.catch(() => undefined);
   const run = <T>(what: string, derive: (p: EditorPartsRead) => T | Promise<T>) =>
     settle(what, async () => derive(await parts), logSlowStep);
 
@@ -141,9 +153,9 @@ export function streamEditorParts(input: EditorStreamInput): EditorStream {
       deploy.value.productionMatchesStaging,
     );
   });
-  const pageSeo = run("The page's SEO", (p) =>
-    activePage && p.pageSeo && p.shareImages
-      ? pageSeoInfoFrom(p.pageSeo, p.shareImages, activePage, mainPageOf(p)?.title ?? null)
+  const pageSeo = run("The page's SEO", async (p) =>
+    activePage && p.pageSeo && shareImages
+      ? pageSeoInfoFrom(p.pageSeo, await shareImages, activePage, mainPageOf(p)?.title ?? null)
       : null,
   );
   const recentPages = run("Recently edited pages", (p) =>
