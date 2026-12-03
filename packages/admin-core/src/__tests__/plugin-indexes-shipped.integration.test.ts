@@ -4,7 +4,8 @@
  * #1292 — every read a shipped plugin makes plans an index scan.
  *
  * Each shipped plugin's tables are provisioned from its own definition
- * (schema, adminSchema, indexes) under a throwaway slug, and every
+ * (schema, adminSchema, indexes; a format-2 plugin's admin-only `tables`
+ * as their admin twins, epic #1893) under a throwaway slug, and every
  * filtered, ordered or ranged read shape its code issues (one row per
  * `list()` call site in packages/plugins/*, recorded from the suite) is
  * planned with `enable_seqscan = off`: the planner then takes any usable
@@ -40,11 +41,14 @@ import {
   publicGrantTargets,
   schemaFromSpec,
 } from "@caelo-cms/plugin-sandbox";
+import { adminTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   declaredIndexLeads,
   type PluginQueryFilter,
   type PluginSchemaMap,
   type PluginTableKinds,
+  type PluginTables,
+  tableIndexLeads,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, type TransactionRunner } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
@@ -73,6 +77,8 @@ interface Shipped {
   readonly schema: PluginSchemaMap;
   readonly tableKinds?: PluginTableKinds;
   readonly adminSchema?: PluginSchemaMap;
+  /** Manifest format 2 (epic #1893): admin-only tables, read in the zone "tables". */
+  readonly tables?: PluginTables;
   readonly indexes?: {
     readonly schema?: Parameters<typeof schemaFromSpec>[0]["indexes"];
     readonly adminSchema?: Parameters<typeof adminSchemaFromSpec>[0]["indexes"];
@@ -80,9 +86,11 @@ interface Shipped {
 }
 
 /**
- * Manifest format 1 only: a format-2 plugin (auth, newsletter, seo,
- * site-assistant, epic #1893) declares `tables`, whose reads the host and
- * the SDK's `indexCheckedQuery` hold to the same rule (zone "tables").
+ * The format-1 plugins, and international-site's admin-only format-2
+ * tables. The other format-2 plugins (auth, newsletter, seo,
+ * site-assistant, epic #1893) are not listed: their unit tests run every
+ * read through the SDK's `indexCheckedQuery` (zone "tables"), which holds
+ * it to the host's rule.
  */
 const PLUGINS: Record<string, Shipped> = {
   comments: commentsPlugin,
@@ -108,7 +116,24 @@ const PLUGINS: Record<string, Shipped> = {
 const U = "6f1d2c3b-4a59-4e6f-8a7b-9c0d1e2f3a4b";
 const T = "2026-11-01T00:00:00.000Z";
 
-type Zone = "schema" | "adminSchema";
+type Zone = "schema" | "adminSchema" | "tables";
+
+/** The plain column types of a zone's tables (a format-2 table's declared columns). */
+function zoneTables(def: Shipped, zone: Zone): Record<string, Record<string, string>> {
+  if (zone !== "tables") return { ...(def[zone] ?? {}) };
+  return Object.fromEntries(
+    Object.entries(def.tables ?? {}).map(([table, decl]) => [
+      table,
+      Object.fromEntries(
+        Object.entries(decl.columns).map(([column, spec]) => {
+          if (typeof spec !== "string")
+            throw new Error(`${table}.${column}: only plain column types are seeded here`);
+          return [column, spec];
+        }),
+      ),
+    ]),
+  );
+}
 /** [plugin, zone, table, filter] — the filtered/ordered reads of each plugin's code. */
 const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> = [
   ["comments", "schema", "comments", { id: U }],
@@ -131,101 +156,87 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
   ["forms", "schema", "form_submissions", { id: U }],
   ["forms", "adminSchema", "forms", { slug: "x" }],
   ["forms", "adminSchema", "forms", { orderBy: "slug" }],
-  ["international-site", "adminSchema", "chrome_variants", { orderBy: "id", orderDir: "asc" }],
-  ["international-site", "adminSchema", "glossary", { locale_code: "de" }],
-  ["international-site", "adminSchema", "glossary", { term: "x", locale_code: "de" }],
-  ["international-site", "adminSchema", "neutral_terms", { locale_code: "de" }],
-  ["international-site", "adminSchema", "neutral_terms", { anyOf: { locale_code: ["de", "*"] } }],
+  ["international-site", "tables", "chrome_variants", { orderBy: "id", orderDir: "asc" }],
+  ["international-site", "tables", "glossary", { locale_code: "de" }],
+  ["international-site", "tables", "glossary", { term: "x", locale_code: "de" }],
+  ["international-site", "tables", "neutral_terms", { locale_code: "de" }],
+  ["international-site", "tables", "neutral_terms", { anyOf: { locale_code: ["de", "*"] } }],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "list_item_visibility",
     { locale_code: "de", anyOf: { address: ["a"] }, orderBy: "id", orderDir: "asc" },
   ],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "list_value_translations",
     { locale_code: "de", anyOf: { address: ["a"] }, orderBy: "id", orderDir: "asc" },
   ],
+  ["international-site", "tables", "list_value_translations", { locale_code: "de", address: "a" }],
   [
     "international-site",
-    "adminSchema",
-    "list_value_translations",
-    { locale_code: "de", address: "a" },
-  ],
-  [
-    "international-site",
-    "adminSchema",
+    "tables",
     "page_prop_translations",
     { locale_code: "de", anyOf: { page_id: [U] }, orderBy: "id", orderDir: "asc" },
   ],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "page_prop_translations",
     { locale_code: "de", page_id: U, field: "title" },
   ],
   // #1819 — the one-time move and the checks that name it.
-  ["international-site", "adminSchema", "page_prop_translations", { page_id: U }],
+  ["international-site", "tables", "page_prop_translations", { page_id: U }],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "page_prop_translations",
     { status: "translated", orderBy: "id", orderDir: "asc" },
   ],
   // #1819 — the ledger of what the translation wrote into a language page.
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "translated_fields",
     { page_id: U, orderBy: "id", orderDir: "asc" },
   ],
+  ["international-site", "tables", "page_variants", { anyOf: { group_id: [U] }, orderBy: "id" }],
+  ["international-site", "tables", "page_variants", { anyOf: { page_id: [U] }, orderBy: "id" }],
+  ["international-site", "tables", "page_variants", { group_id: U }],
+  ["international-site", "tables", "page_variants", { group_id: U, locale_code: "de" }],
+  ["international-site", "tables", "page_variants", { group_id: U, translation_status: "source" }],
   [
     "international-site",
-    "adminSchema",
-    "page_variants",
-    { anyOf: { group_id: [U] }, orderBy: "id" },
-  ],
-  [
-    "international-site",
-    "adminSchema",
-    "page_variants",
-    { anyOf: { page_id: [U] }, orderBy: "id" },
-  ],
-  ["international-site", "adminSchema", "page_variants", { group_id: U }],
-  ["international-site", "adminSchema", "page_variants", { group_id: U, locale_code: "de" }],
-  [
-    "international-site",
-    "adminSchema",
-    "page_variants",
-    { group_id: U, translation_status: "source" },
-  ],
-  [
-    "international-site",
-    "adminSchema",
+    "tables",
     "page_variants",
     { locale_code: "de", orderBy: "id", orderDir: "asc" },
   ],
-  ["international-site", "adminSchema", "page_variants", { page_id: U }],
-  ["international-site", "adminSchema", "page_variants", { translation_status: "needs_update" }],
   [
     "international-site",
-    "adminSchema",
+    "tables",
+    "page_variants",
+    { label: null, orderBy: "id", orderDir: "asc" },
+  ],
+  ["international-site", "tables", "page_variants", { page_id: U }],
+  ["international-site", "tables", "page_variants", { translation_status: "needs_update" }],
+  [
+    "international-site",
+    "tables",
     "page_variants",
     { translation_status: "up_to_date", orderBy: "id", orderDir: "asc", afterId: U },
   ],
-  ["international-site", "adminSchema", "settings", { key: "x" }],
-  ["international-site", "adminSchema", "style_guides", { locale_code: "de" }],
+  ["international-site", "tables", "settings", { key: "x" }],
+  ["international-site", "tables", "style_guides", { locale_code: "de" }],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "term_translations",
     { locale_code: "de", anyOf: { list_id: [U] }, orderBy: "id", orderDir: "asc" },
   ],
   [
     "international-site",
-    "adminSchema",
+    "tables",
     "term_translations",
     { locale_code: "de", list_id: U, item_id: U },
   ],
@@ -288,11 +299,24 @@ beforeAll(async () => {
       });
       await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
     }
+    if (def.tables) {
+      // The admin twins without the declared sources' indexes: a read by a
+      // source's key alone is stricter here than on the host, never looser.
+      const emitted = adminTablesFromSpec({
+        target: ADMIN_TARGET,
+        pluginId,
+        slug: slugOf(plugin),
+        tables: def.tables,
+        sources: [],
+      });
+      await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
+    }
     for (const [zone, url] of [
       ["schema", PUBLIC_URL],
       ["adminSchema", ADMIN_URL],
+      ["tables", ADMIN_URL],
     ] as const) {
-      for (const [table, columns] of Object.entries(def[zone] ?? {})) {
+      for (const [table, columns] of Object.entries(zoneTables(def, zone))) {
         await seed(url, plugin, table, columns);
       }
     }
@@ -446,7 +470,7 @@ async function plan(
   filter: PluginQueryFilter,
 ): Promise<{ refusal: string | null; problem: string | null; summary: string }> {
   const def = PLUGINS[plugin] as Shipped;
-  const columns = (zone === "schema" ? def.schema : def.adminSchema)?.[table];
+  const columns = zoneTables(def, zone)[table];
   if (!columns) throw new Error(`${plugin}: no ${zone}.${table}`);
   const parsed = parseListFilter("probe.list", columns, filter);
   if (typeof parsed === "string") throw new Error(parsed);
@@ -459,7 +483,8 @@ async function plan(
   return inTx(async (tx) => {
     const refusal = listIndexRefusal({
       label: "probe.list",
-      zone,
+      // The host words a format-2 refusal as its private zone's.
+      zone: zone === "tables" ? "adminSchema" : zone,
       table,
       leads: await indexLeadColumns(tx, t.schema, table),
       access: listAccessOf(parsed),
@@ -492,20 +517,24 @@ describe("#1292 — shipped plugins' reads use an index", () => {
   });
 
   for (const [plugin, def] of Object.entries(PLUGINS)) {
-    for (const zone of ["schema", "adminSchema"] as const) {
-      for (const [table, columns] of Object.entries(def[zone] ?? {})) {
+    for (const zone of ["schema", "adminSchema", "tables"] as const) {
+      for (const [table, columns] of Object.entries(zoneTables(def, zone))) {
         it(`#1536 ${plugin} ${zone}.${table}: the manifest's index leads are the catalog's`, async () => {
           const inTx = <T>(fn: (tx: TransactionRunner) => Promise<T>): Promise<T> =>
             zone === "schema"
               ? adapter.withPublicTransaction(SYSTEM, fn)
               : adapter.withAdminTransaction(SYSTEM, fn);
           const catalog = await inTx((tx) => indexLeadColumns(tx, schemaOf(plugin), table));
-          const declared = declaredIndexLeads({
-            zone,
-            columns,
-            indexes: def.indexes as Parameters<typeof declaredIndexLeads>[0]["indexes"],
-            table,
-          });
+          const decl = def.tables?.[table];
+          const declared =
+            zone === "tables" && decl
+              ? tableIndexLeads(decl)
+              : declaredIndexLeads({
+                  zone: zone === "tables" ? "adminSchema" : zone,
+                  columns,
+                  indexes: def.indexes as Parameters<typeof declaredIndexLeads>[0]["indexes"],
+                  table,
+                });
           const sorted = (s: ReadonlySet<string>) => [...s].sort();
           expect(sorted(declared.any)).toEqual(sorted(catalog.any));
           expect(sorted(declared.ordered)).toEqual(sorted(catalog.ordered));

@@ -46,7 +46,7 @@ function memoryStore(seed: Record<string, Row[]>) {
     rowsOf(table).push(row);
     return row;
   };
-  const q = indexCheckedQuery(plugin, "adminSchema", {
+  const q = indexCheckedQuery(plugin, "tables", {
     list: async (table: string, filter: Record<string, unknown> = {}) => {
       const after = filter.afterId as string | undefined;
       return rowsOf(table)
@@ -347,6 +347,38 @@ describe("international-site on the draft feed (#1843 wave 4c)", () => {
     const gone = call({ ownRowChanges: [{ table: "page_variants", id: id(31), row: null }] });
     expect(await judgeDraftChanges(store.q, gone)).toEqual({ requestFullPass: true });
     expect(await judgeDraftChanges(store.q, { ...lang, pass: PASS })).toBeUndefined();
+  });
+
+  it("relabels a version that reached main with an older language name, and every version at a pass's end (#1893)", async () => {
+    const locales = [
+      { id: id(40), code: "en", display_name: "English", is_default: true },
+      { id: id(41), code: "de", display_name: "Deutsch", is_default: false },
+    ];
+    const store = memoryStore({
+      page_variants: variants(null).map((v, i) => ({
+        ...v,
+        label: i === 0 ? "English" : "German",
+      })),
+    });
+    const withLocales = (part: Partial<ContentFeedDraftArgs>) => {
+      const base = call(part);
+      return { ...base, run: { ...base.run, ownTables: { locales, settings: [] } } };
+    };
+    const de = store.rows("page_variants")[1] as Row;
+    await judgeDraftChanges(
+      store.q,
+      withLocales({ ownRowChanges: [{ table: "page_variants", id: de.id, row: { ...de } }] }),
+    );
+    expect(store.rows("page_variants").map((r) => r.label)).toEqual(["English", "Deutsch"]);
+
+    // A rename landed: the pass's last call relabels every version.
+    const renamed = [{ ...locales[0], display_name: "Englisch" }, locales[1]];
+    const final = withLocales({ pass: PASS, final: true });
+    await judgeDraftChanges(store.q, {
+      ...final,
+      run: { ...final.run, ownTables: { locales: renamed, settings: [] } },
+    });
+    expect(store.rows("page_variants").map((r) => r.label)).toEqual(["Englisch", "Deutsch"]);
   });
 
   it("collects orphaned rows a production build made live in two calls", async () => {

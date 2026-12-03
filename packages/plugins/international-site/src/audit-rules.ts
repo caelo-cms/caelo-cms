@@ -862,8 +862,8 @@ export function languageLinks(model: BuildModel<BuildState>, f: LinkFacts): Plug
         severity: "warning",
         message: `Language switch to the home page: the link ${quote(l.text)} in ${whereOf(l.moduleId, l.pluginSlug)} leads to the ${model.displayName(linkLocale)} home page, although the current page has a ${model.displayName(linkLocale)} version. Visitors lose their place.`,
         fix: {
-          tool: "update_modules_many",
-          hint: "Build the language switch from the language_links list source ({{#language_links}}…{{/language_links}}): each entry is the current page's own version.",
+          tool: "insert_module_template",
+          hint: "Replace the switch with the plugin's language-switcher template (insert_module_template, target layout), or iterate the language_links list source ({{#language_links}}…{{/language_links}}): each entry is the current page's own version.",
         },
       });
       continue;
@@ -873,8 +873,8 @@ export function languageLinks(model: BuildModel<BuildState>, f: LinkFacts): Plug
       severity: "error",
       message: `Hardcoded language link: ${quote(l.text || l.href)} → ${l.href} in ${whereOf(l.moduleId, l.pluginSlug)} is a fixed address, so on pages without a ${model.displayName(linkLocale)} version, or with another one, it leads to the wrong page or a 404.`,
       fix: {
-        tool: "update_modules_many",
-        hint: 'Replace the fixed link with the language_links list source: <nav>{{#language_links}}<a href="{{href}}" hreflang="{{locale}}">{{label}}</a>{{/language_links}}</nav>. It lists exactly the published versions of each page.',
+        tool: "insert_module_template",
+        hint: "Replace the fixed links with the plugin's language-switcher template (insert_module_template, target layout) and remove them, or iterate the language_links list source in the module ({{#language_links}}…{{/language_links}}). It lists exactly the published versions of each page.",
       },
     });
   }
@@ -885,8 +885,8 @@ export function languageLinks(model: BuildModel<BuildState>, f: LinkFacts): Plug
       message:
         "Language switch missing: pages that exist in several languages offer visitors no link to their other versions.",
       fix: {
-        tool: "add_module",
-        hint: "Place a language switch module in the layout that iterates the language_links list source; one placement covers every page (skill add-language, step 6).",
+        tool: "insert_module_template",
+        hint: "Place the plugin's language-switcher template in the layout (insert_module_template, target layout; add_module with an existing copy); one placement covers every page of the layout (skill add-language, step 6).",
       },
     });
   }

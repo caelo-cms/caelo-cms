@@ -54,6 +54,7 @@ import {
   type PluginManifest,
   runInputTables,
 } from "@caelo-cms/plugin-sdk";
+import { format2Tables } from "../tables/definition.js";
 import { MemoryStore, MemoryStoreFull, newMeter, type StorageMeter } from "./memory-store.js";
 import { type SiteModel, siteModel } from "./site-model.js";
 
@@ -190,7 +191,10 @@ function feedContext(
         `ctx.captcha: plugin "${manifest.slug}" has no visitor to ask for proof in a content-feed call`,
       ),
     },
-    ...(granted.has("cms_admin_schema") ? { adminQuery: store.query(meter) } : {}),
+    // Epic #1893 — a format-2 plugin's own `tables` need no grant.
+    ...(granted.has("cms_admin_schema") || format2Tables(manifest) !== null
+      ? { adminQuery: store.query(meter) }
+      : {}),
     ...(manifest.config
       ? {
           config: {
