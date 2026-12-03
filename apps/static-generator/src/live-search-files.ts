@@ -15,7 +15,7 @@
 import { FEED_ENTRY_LIMIT } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { renderAtomFeed } from "./atom-feed.js";
-import type { FeedEntry } from "./content-states.js";
+import { type FeedEntry, feedEntryOrder } from "./content-states.js";
 
 /** A feed as {@link renderAtomFeed} wrote it. */
 export interface ParsedAtomFeed {
@@ -108,19 +108,7 @@ export function updateAtomFeed(xml: string, changed: readonly FeedEntry[]): stri
   const feed = parseAtomFeed(xml);
   const byId = new Map(feed.entries.map((e) => [e.pageId, e]));
   for (const c of changed) byId.set(c.pageId, c);
-  const entries = [...byId.values()]
-    .sort((a, b) =>
-      a.changedAt !== b.changedAt
-        ? a.changedAt < b.changedAt
-          ? 1
-          : -1
-        : a.url < b.url
-          ? -1
-          : a.url > b.url
-            ? 1
-            : 0,
-    )
-    .slice(0, FEED_ENTRY_LIMIT);
+  const entries = [...byId.values()].sort(feedEntryOrder).slice(0, FEED_ENTRY_LIMIT);
   return renderAtomFeed({
     feedUrl: feed.feedUrl,
     siteUrl: feed.siteUrl,
