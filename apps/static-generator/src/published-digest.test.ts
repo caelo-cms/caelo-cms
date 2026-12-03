@@ -9,8 +9,15 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import { gunzipSync } from "node:zlib";
-import { digestProfile, gzipHostingBytes, HOSTING_GZIP_LEVEL } from "./published-digest.js";
+import {
+  digestProfile,
+  digestStream,
+  gzipHostingBytes,
+  HOSTING_GZIP_LEVEL,
+  hostingGzipOf,
+} from "./published-digest.js";
 
 /** A page-shaped text of about 22 KB: head CSS, a header, repeated sections, a footer. */
 function fixturePage(): Uint8Array {
@@ -68,4 +75,75 @@ const PINNED_PAGE = {
   input: 22330,
   size: 3460,
   sha256: "6bdab889876506c13d9b7d8efd0288ba726d5e6c649c6184d216b367a16f8f14",
+};
+
+/** A media-sized text of `n` bytes, varied enough that the gzip is not trivial. */
+function largeFile(n: number): Uint8Array {
+  const parts: string[] = [];
+  let len = 0;
+  for (let i = 0; len < n; i += 1) {
+    const line = `<section class="c${i % 13}"><h2>Part ${i}</h2><p>Moves ${i * 31} URLs; lands ${((i * 2654435761) >>> 0).toString(36)}.</p></section>\n`;
+    parts.push(line);
+    len += line.length;
+  }
+  return new TextEncoder().encode(parts.join("").slice(0, n));
+}
+
+/** `bytes` as a reader delivers them: chunk sizes from `cuts`, the last one repeating. */
+function readAs(bytes: Uint8Array, cuts: readonly number[]): Readable {
+  let at = 0;
+  let k = 0;
+  return new Readable({
+    read() {
+      if (at >= bytes.byteLength) {
+        this.push(null);
+        return;
+      }
+      const size = cuts[Math.min(k, cuts.length - 1)] as number;
+      k += 1;
+      const end = Math.min(at + size, bytes.byteLength);
+      this.push(Buffer.from(bytes.buffer, bytes.byteOffset + at, end - at));
+      at = end;
+    },
+  });
+}
+
+async function gzipOf(source: Readable): Promise<Uint8Array> {
+  const parts: Buffer[] = [];
+  for await (const c of hostingGzipOf(source)) parts.push(c as Buffer);
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+describe("a streamed file's gzip does not depend on how it is read (#1875 review)", () => {
+  const file = largeFile(700_000);
+  const readings: [string, number[]][] = [
+    ["the upload's 64 KiB reads", [65536]],
+    ["16 KiB reads", [16384]],
+    ["100,000-byte reads", [100000]],
+    ["one short read", [65536, 40000, 65536]],
+    ["Bun.file().stream()'s 256 KiB then 512 KiB", [262144, 524288]],
+    ["the whole file at once", [file.byteLength]],
+  ];
+
+  it("the stored digest and the upload's bytes agree for every reading", async () => {
+    const upload = await gzipOf(readAs(file, [65536]));
+    for (const [, cuts] of readings) {
+      const digest = await digestStream(readAs(file, cuts));
+      expect(digest.size).toBe(file.byteLength);
+      expect(digest.gzipSha256).toBe(sha(upload));
+      expect(digest.gzipSize).toBe(upload.byteLength);
+      expect(sha(await gzipOf(readAs(file, cuts)))).toBe(sha(upload));
+    }
+    expect(new Uint8Array(gunzipSync(upload))).toEqual(file);
+  });
+
+  it("gives these exact bytes for a file larger than one chunk (pinned)", async () => {
+    const gz = await gzipOf(readAs(file, [100000]));
+    expect({ size: gz.byteLength, sha256: sha(asOnLinux(gz)) }).toEqual(PINNED_LARGE);
+  });
+});
+
+const PINNED_LARGE = {
+  size: 105521,
+  sha256: "2cb540b0ae28f021a86eb67cfbe920b201e1fe2d9b05aa45f2b0a5de5b095b59",
 };

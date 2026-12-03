@@ -60,7 +60,7 @@ import {
   type DeployTarget,
   digestProfile,
   gzipHostingBytes,
-  hostingGzip,
+  hostingGzipOf,
   readAssetReferences,
 } from "@caelo-cms/static-generator";
 import { bytesOfUpload, CPU_PARALLELISM, readBuildFiles, uniqueAssets } from "./build-files.js";
@@ -953,7 +953,8 @@ async function uploadAsset(
     },
   });
   const source = chunkedFileStream(absolutePath);
-  const gzipped = source.pipe(hostingGzip()).pipe(tap);
+  // Re-cut to the chunks its stored digest was gzipped from (#1875 review).
+  const gzipped = hostingGzipOf(source).pipe(tap);
   let readError: NodeJS.ErrnoException | null = null;
   source.on("error", (e: NodeJS.ErrnoException) => {
     readError = e;

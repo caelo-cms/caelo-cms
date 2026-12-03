@@ -21,8 +21,9 @@
  *     the next build (`media.rebuild_digests`), never trusted.
  *
  * ONE gzip for both sides of each file: a media or font file is digested
- * and streamed to Hosting through {@link hostingGzip}, fed
- * {@link CHUNK_BYTES} at a time; a file the build holds in memory (a page,
+ * and streamed to Hosting through {@link hostingGzip}, fed exactly
+ * {@link CHUNK_BYTES} at a time whatever its reader delivers
+ * ({@link hostingChunks}); a file the build holds in memory (a page,
  * a site file) is gzipped once with {@link gzipHostingBytes} and that one
  * result is both hashed and uploaded. The two may give different bytes for
  * an input longer than one chunk (zlib-ng's output depends on how its
@@ -57,9 +58,57 @@ const CHUNK_BYTES = 64 * 1024;
 /** The gzip level Hosting's files are compressed with (#1875, decision 5). */
 export const HOSTING_GZIP_LEVEL = 6;
 
-/** The streaming gzip a media or font file is digested and uploaded with. */
+/**
+ * The streaming gzip a media or font file is digested and uploaded with.
+ * Feed it only {@link hostingChunks}' output (or use {@link hostingGzipOf}):
+ * at level 6 zlib-ng's output depends on how its input is cut.
+ */
 export function hostingGzip(): Gzip {
   return createGzip({ level: HOSTING_GZIP_LEVEL });
+}
+
+/**
+ * #1875 review — the bytes that pass re-cut into chunks of exactly
+ * {@link CHUNK_BYTES} (the last one shorter). zlib-ng's streamed output at
+ * level 6 depends on the sizes of the chunks it is fed (at level 9 it did
+ * not), and a file reader cuts its bytes as the runtime and the file system
+ * please (`Bun.file().stream()`: 256 KiB, then 512 KiB; a short read on a
+ * network file system). Re-cut, the gzip of a file is the same however it
+ * was read: the stored digest and the upload always agree.
+ */
+export function hostingChunks(): Transform {
+  let current = Buffer.allocUnsafe(CHUNK_BYTES);
+  let filled = 0;
+  return new Transform({
+    transform(chunk: Buffer, _enc, done) {
+      let at = 0;
+      while (at < chunk.byteLength) {
+        const n = Math.min(CHUNK_BYTES - filled, chunk.byteLength - at);
+        chunk.copy(current, filled, at, at + n);
+        filled += n;
+        at += n;
+        if (filled === CHUNK_BYTES) {
+          this.push(current);
+          current = Buffer.allocUnsafe(CHUNK_BYTES);
+          filled = 0;
+        }
+      }
+      done();
+    },
+    flush(done) {
+      if (filled > 0) this.push(current.subarray(0, filled));
+      done();
+    },
+  });
+}
+
+/** `source` gzipped as Hosting stores it: re-cut ({@link hostingChunks}), then {@link hostingGzip}. */
+export function hostingGzipOf(source: Readable): Readable {
+  const chunks = hostingChunks();
+  const gzip = hostingGzip();
+  source.on("error", (e) => chunks.destroy(e));
+  chunks.on("error", (e) => gzip.destroy(e));
+  return source.pipe(chunks).pipe(gzip);
 }
 
 /**
@@ -118,7 +167,7 @@ export async function digestStream(source: Readable): Promise<PublishedDigest> {
       done(null, chunk);
     },
   });
-  await pipeline(source, count, gzip, tap);
+  await pipeline(source, count, hostingChunks(), gzip, tap);
   return {
     contentSha256: content.digest("hex"),
     size,
@@ -171,7 +220,7 @@ export function digestProfile(): Promise<string> {
         done();
       },
     });
-    await pipeline(chunkedStream(profileSample()), hostingGzip(), tap);
+    await pipeline(chunkedStream(profileSample()), hostingChunks(), hostingGzip(), tap);
     return `gzip${HOSTING_GZIP_LEVEL}-${hash.digest("hex").slice(0, 16)}`;
   })();
   return profile;
