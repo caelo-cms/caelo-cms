@@ -306,4 +306,41 @@ describe("#1882 — pages.list_shared_content by index", () => {
     // The synced (7) and list-bearing (4) placements, not the site's.
     expect(read).toBeLessThan(40);
   });
+
+  it("answers a scoped call from its own placements, reading no other module of the site", async () => {
+    const { listSharedContentOp } = await import("../ops/content/shared-content.js");
+    /** Rows of `modules` one call reads, with scans off (as at 50,000 pages). */
+    const modulesRead = (input: Record<string, unknown>) =>
+      adapter.withAdminTransaction(SYS, async (tx) => {
+        await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+        const read = async () =>
+          (
+            (await tx.execute(sql`
+            SELECT COALESCE(sum(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0)), 0)::int AS n
+              FROM pg_stat_xact_user_tables WHERE relname = 'modules'`)) as unknown as {
+              n: number;
+            }[]
+          )[0]?.n ?? 0;
+        const before = await read();
+        const r = (await listSharedContentOp.handler(SYS, input, tx)) as { ok: boolean };
+        if (!r.ok) throw new Error("list_shared_content failed");
+        return (await read()) - before;
+      });
+    const scoped = [{ listPageIds: [ids.p1, ids.p5] }, { listInstanceIds: [ids.l1, ids.s1] }];
+    const small = await Promise.all(scoped.map(modulesRead));
+    // A site with a larger design: 200 more modules, none of them placed.
+    await adapter.withAdminTransaction(SYS, async (tx) => {
+      await tx.execute(sql`
+        INSERT INTO modules (slug, display_name, type, html, fields)
+        SELECT ${`${TAG}-more-`} || i, 'More', 'content', '<div></div>',
+               '[{"name":"items","kind":"list","listType":"links"}]'::jsonb
+          FROM generate_series(1, 200) i`);
+      await tx.execute(sql`ANALYZE modules`);
+    });
+    const large = await Promise.all(scoped.map(modulesRead));
+    console.info(`[t1882] modules rows read by scoped calls: ${small} → ${large}`);
+    // The modules of the placements the call names, the same with 200 more.
+    expect(large).toEqual(small);
+    for (const n of large) expect(n).toBeLessThan(10);
+  });
 });
