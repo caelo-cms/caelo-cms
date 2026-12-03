@@ -1022,6 +1022,91 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
   });
 });
 
+describe("gcsStaticPublisher — Publish live by manifest difference (#1884)", () => {
+  /** `n` pages more in the build, page 0 reading `first`. */
+  async function writePages(n: number, first: string): Promise<void> {
+    for (let i = 0; i < n; i += 1) {
+      await mkdir(join(buildDir, "p", String(i)), { recursive: true });
+      await writeFile(
+        join(buildDir, "p", String(i), "index.html"),
+        i === 0 ? first : `<p>${i}</p>`,
+      );
+    }
+  }
+
+  /** Every request both buckets answered so far, summed per kind. */
+  function requests(): Record<string, number> {
+    const sum: Record<string, number> = {};
+    for (const bucket of [staticBucket, stagingBucket]) {
+      for (const [kind, n] of Object.entries(bucket.requests)) sum[kind] = (sum[kind] ?? 0) + n;
+    }
+    return sum;
+  }
+
+  /** The requests one Publish live of a one-page change makes on a site of `n` pages. */
+  async function onePageChange(n: number): Promise<Record<string, number>> {
+    staticBucket = makeBucket("test-static");
+    stagingBucket = makeBucket("test-staging");
+    await writePromotableManifest();
+    await writePages(n, "<p>v1</p>");
+    const pub = await publisher();
+    await promote(pub, `run-${n}-a`, await stage(pub, `run-${n}-a`));
+    await writeFile(join(buildDir, "p", "0", "index.html"), "<p>v2</p>");
+    const staged = await stage(pub, `run-${n}-b`, "_slots/a");
+    const before = requests();
+    await promote(pub, `run-${n}-b`, staged);
+    const after = requests();
+    expect(staticBucket.files.get("p/0/index.html")?.body?.toString()).toBe("<p>v2</p>");
+    return Object.fromEntries(Object.entries(after).map(([k, v]) => [k, v - (before[k] ?? 0)]));
+  }
+
+  it("a one-page change makes the same provider calls at 362 and 3,620 pages", async () => {
+    const small = await onePageChange(362);
+    await rm(join(buildDir, "p"), { recursive: true, force: true });
+    const large = await onePageChange(3_620);
+    expect(large).toEqual(small);
+    expect(small.copy).toBe(1);
+    expect(small.list).toBe(0);
+  }, 60_000);
+
+  it("a rollback after a Publish live by difference restores the earlier files; the next one copies against it", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    await promote(pub, "run-a", await stage(pub, "run-a"));
+    const archived = await mkdtemp(join(tmpdir(), "caelo-gcs-archive-"));
+    await Bun.$`cp -R ${buildDir}/. ${archived}`.quiet();
+    await writeFile(join(buildDir, "en", "about", "index.html"), "<html>about v2</html>", "utf8");
+    await promote(pub, "run-b", await stage(pub, "run-b", "_slots/a"));
+    expect(staticBucket.files.get("en/about/index.html")?.body?.toString()).toBe(
+      "<html>about v2</html>",
+    );
+    await pub.rollback({
+      targetBuildId: run("run-a"),
+      sourceBuildDir: archived,
+      target: PROD_TARGET,
+      siteBaseUrl: "https://example.com",
+      robotsRules: [],
+      sourceLocation: null,
+    });
+    expect(staticBucket.files.get("en/about/index.html")?.body?.toString()).toBe(
+      "<html>about</html>",
+    );
+    const manifest = JSON.parse(
+      staticBucket.files.get("_state/last-build-manifest.json")?.body?.toString("utf8") ?? "{}",
+    ) as { buildId: string; files: Record<string, { hash: string }> };
+    expect(manifest.buildId).toBe(run("run-a"));
+    expect(manifest.files["en/about/index.html"]?.hash).toBe(
+      crc32cBase64(Buffer.from("<html>about</html>")),
+    );
+    // The staged build b again: its page differs from what is live now.
+    await promote(pub, "run-c", await stage(pub, "run-c", "_slots/b"));
+    expect(staticBucket.files.get("en/about/index.html")?.body?.toString()).toBe(
+      "<html>about v2</html>",
+    );
+    await rm(archived, { recursive: true, force: true });
+  });
+});
+
 describe("gcsStaticPublisher — a given-up Stage (#1877 review)", () => {
   it("abort waits for the slot writes in flight, and the upload takes nothing after it", async () => {
     stagingBucket.latencyMs = 40;

@@ -157,10 +157,11 @@ export interface StaticPublisher {
 
   /**
    * Promote the staged build into the destination target. For
-   * self-hosted this is the existing copyTreeExcept + syncContents
-   * sequence into `<dst.outDir>/current/`. For cloud this is a
-   * cross-bucket server-side object copy from the private staging
-   * bucket to the public static bucket. Per-target overrides
+   * self-hosted an overlay of hard links to the staged build, mirrored
+   * into `<dst.outDir>/current/` by links (#1884: nothing is copied). For
+   * GCS a server-side copy of what differs from the live manifest, out of
+   * the staging slot (#1877); for Firebase a release of a copy of the staged
+   * Hosting version. Per-target overrides
    * (robots.txt, routing-manifest.json) are applied so production's
    * robots reads `index` — with the `Sitemap:` line when the build
    * carries a sitemap.xml — even when promoting a `noindex` staging

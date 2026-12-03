@@ -811,8 +811,8 @@ async function runPromote(
     let summary: PublishResult;
     try {
       // v0.2.78 — delegate to the per-provider StaticPublisher. Self-hosted
-      // does the copyTreeExcept + syncContents overlay; cloud does
-      // cross-bucket server-side object copies or a version release.
+      // links an overlay and mirrors it; GCS copies what differs from live
+      // out of the staging slot; Firebase releases a version.
       summary = await publisher.promoteToProduction({
         sourceRunId: plan.buildId,
         sourceBuildDir: resolve(repoRoot, plan.from.outDir, "builds", plan.buildId),
