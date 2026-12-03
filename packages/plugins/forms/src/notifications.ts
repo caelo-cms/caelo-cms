@@ -144,7 +144,7 @@ export async function clearFormNotifications(ctx: PluginContextTier1, args: unkn
 export async function listFormNotifications(ctx: PluginContextTier1) {
   const rows = await storageOf(ctx, "list_form_notifications").list<typeof TABLE, NotificationRow>(
     TABLE,
-    { orderBy: "form_slug", limit: MAX_ROWS },
+    { orderBy: "form_slug", orderDir: "asc", limit: MAX_ROWS },
   );
   return {
     notifications: rows.map((r) => ({ formSlug: r.form_slug, addresses: [...r.addresses] })),

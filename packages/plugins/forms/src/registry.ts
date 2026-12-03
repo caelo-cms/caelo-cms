@@ -89,7 +89,7 @@ async function modulesById(
 }
 
 async function registeredForms(q: PluginAdminQuery): Promise<FormRow[]> {
-  return q.list<"forms", FormRow>("forms", { orderBy: "slug", limit: MAX_FORMS });
+  return q.list<"forms", FormRow>("forms", { orderBy: "slug", orderDir: "asc", limit: MAX_FORMS });
 }
 
 function registeredOf(row: FormRow): RegisteredForm {
