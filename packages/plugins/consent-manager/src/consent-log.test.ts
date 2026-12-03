@@ -193,6 +193,11 @@ describe("consentLogPage", () => {
     expect(live.rows.map((r) => r.id)).toEqual(["l"]);
     const { csv } = await consentLogCsv(newestFirst(mixed));
     expect(csv.split("\n")[1]).toContain('"staging"');
+    // The panel's download carries its filter.
+    const liveOnly = await consentLogCsv(newestFirst(mixed), { environment: "live" });
+    expect(liveOnly.rows).toBe(1);
+    expect(liveOnly.csv).not.toContain('"staging"');
+    await expect(consentLogCsv(newestFirst(mixed), { limit: 5 })).rejects.toThrow();
     const table = consentPlugin.adminPanels
       ?.flatMap((p) => p.sections)
       .find((s) => s.kind === "table" && s.id === "log");

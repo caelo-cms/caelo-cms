@@ -225,6 +225,9 @@ const logPageArgs = z
   })
   .strict();
 
+/** `export_log`'s arguments: the panel's site filter, nothing else. */
+const exportArgs = z.object({ environment: environment.optional() }).strict();
+
 /** A logged decision as the Owner sees it. */
 const loggedRecord = z.object({
   id: z.string(),
@@ -322,12 +325,18 @@ const MAX_EXPORT_ROWS = 200_000;
  * line says where the decision was made: `staging` lines are test data
  * from the staging site, not visitors' consent.
  */
-export async function consentLogCsv(query: PluginAdminQuery) {
+export async function consentLogCsv(query: PluginAdminQuery, rawArgs: unknown = {}) {
+  // The panel's download carries the filter its table shows (Live / Test data).
+  const args = exportArgs.parse(rawArgs ?? {});
   const lines = ["recorded_at,environment,consent_id,policy_version,granted"];
   let before: string | undefined;
   let count = 0;
   for (;;) {
-    const page = await consentLogPage(query, { limit: 500, ...(before ? { before } : {}) });
+    const page = await consentLogPage(query, {
+      limit: 500,
+      ...(args.environment ? { environment: args.environment } : {}),
+      ...(before ? { before } : {}),
+    });
     for (const r of page.rows) {
       lines.push(
         [r.recordedAt, r.environment, r.consentId, String(r.policyVersion), r.granted.join(" ")]

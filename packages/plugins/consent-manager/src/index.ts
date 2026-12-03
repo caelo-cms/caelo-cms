@@ -886,7 +886,7 @@ export default definePlugin<PluginContextTier1>({
      * No AI tool reaches it: the rows are personal data, so only the
      * Owner exports them, from the admin panel.
      */
-    export_log: async (ctx) => consentLogCsv(adminQueryOf(ctx)),
+    export_log: async (ctx, args) => consentLogCsv(adminQueryOf(ctx), args),
 
     /** One newest-first page of the log for the Owner's consent panel. */
     list_log: async (ctx, args) => consentLogPage(adminQueryOf(ctx), args),
