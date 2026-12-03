@@ -1657,9 +1657,6 @@ function makePluginCms(
             ...(invocation.origin === "render" && invocation.siteBaseUrl
               ? { renderSiteBaseUrl: invocation.siteBaseUrl }
               : {}),
-            ...(invocation.origin === "render" && invocation.importView
-              ? { renderImportView: invocation.importView }
-              : {}),
           },
           opName,
           input as unknown,

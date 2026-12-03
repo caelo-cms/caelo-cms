@@ -54,13 +54,6 @@ export interface ExecutionContext {
    */
   readonly renderSiteBaseUrl?: string;
   /**
-   * Set on a build's render: which imported rows core operations show
-   * (docs/data-imports.md). A build shows what its own run carries; a
-   * plugin-data build what the live release shows. Unset: the editors'
-   * draft. Set by the plugin host only.
-   */
-  readonly renderImportView?: RenderImportView;
-  /**
    * #1705 — whom a plugin's private-storage snapshot names when that is
    * not the caller (`actorId`, the plugin's own actor): the host system
    * actor for the plugin's change-journal batch or rebuild, which
