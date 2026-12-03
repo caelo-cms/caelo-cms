@@ -99,14 +99,16 @@ async function goldenFiles(dir: string): Promise<Map<string, string>> {
   // The IndexNow key is the install's own (its file is named by it).
   const key = files.find((f) => /^[0-9a-f]{32}\.txt$/.test(f))?.slice(0, 32);
   const unkeyed = (text: string) => (key ? text.replaceAll(key, "<indexnow-key>") : text);
-  for (const rel of files) {
+  // Ids are numbered in the order of the names as compared, so the key's
+  // own place among the files does not renumber them.
+  const named = files
+    .map((rel) => [unkeyed(rel.replace(UUID, "<id>")), rel] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [name, rel] of named) {
     // Where this machine keeps media and fonts, not what the site serves.
     if (rel === "_caelo-asset-references.json") continue;
     if (rel === "sitemap.xml" || isSitemapPart(rel)) continue;
-    out.set(
-      unkeyed(rel.replace(UUID, "<id>")),
-      unkeyed(normal(await readFile(join(dir, rel), "utf8"))),
-    );
+    out.set(name, unkeyed(normal(await readFile(join(dir, rel), "utf8"))));
   }
   out.set("<sitemap>", normal(urlBlocksByLoc((await wholeSitemap(dir)) ?? "").join("\n")));
   return out;
