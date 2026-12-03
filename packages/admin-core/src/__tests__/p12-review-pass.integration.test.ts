@@ -4,12 +4,14 @@
  * P12 review-pass coverage:
  *  - email_config.get / .set ops round-trip + reject AI writes.
  *  - auth plugin's new get_auth_config + apply_auth_config ops.
- *  - forms plugin: a filled spam trap stores nothing, an empty one stores the message.
+ *
+ * The forms plugin's spam trap moved with its manifest format 2 (epic
+ * #1893): a visitor's submit runs on the gateway only, so it is tested
+ * there (`apps/api-gateway/src/forms-submit.integration.test.ts`).
  */
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import authPlugin from "@caelo-cms/plugin-auth";
-import formsPlugin from "@caelo-cms/plugin-forms";
 import {
   bootstrap as bootstrapPluginHost,
   resetPluginHost,
@@ -41,7 +43,7 @@ async function wipePlugins(): Promise<void> {
   try {
     await adminSql.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      for (const s of ["forms", "auth"]) {
+      for (const s of ["auth"]) {
         // v0.2.16 — clear plugin-emitted audit rows before the actor.
         await tx`DELETE FROM audit_events WHERE actor_id IN (
           SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})
@@ -51,9 +53,6 @@ async function wipePlugins(): Promise<void> {
         await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugins WHERE slug = ${s}`;
       }
-      // #1829 — the forms test's module and the registered forms (private schema).
-      await tx`DELETE FROM modules WHERE slug LIKE ${"rev-forms-%"}`;
-      await tx.unsafe("DROP SCHEMA IF EXISTS plugin_forms CASCADE");
       // Reset email_config to its seeded default so test ordering
       // doesn't depend on previous-suite state.
       await tx`UPDATE email_config SET transport='none', from_address='', config_json='{}'::jsonb WHERE id=1`;
@@ -63,7 +62,7 @@ async function wipePlugins(): Promise<void> {
   }
   const pub = new SQL(PUBLIC_URL);
   try {
-    for (const s of ["forms", "auth"]) {
+    for (const s of ["auth"]) {
       await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_${s} CASCADE`);
     }
   } finally {
@@ -89,10 +88,10 @@ beforeAll(async () => {
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: formsPlugin }, { definition: authPlugin }],
+    testPlugins: [{ definition: authPlugin }],
   });
   // Provision schemas after rows exist.
-  for (const p of [formsPlugin, authPlugin]) {
+  for (const p of [authPlugin]) {
     const id = await adapter.withAdminTransaction(SYSTEM_CTX, async (tx) => {
       const rows = (await tx.execute(
         sql`SELECT id::text AS id FROM plugins WHERE slug = ${p.slug}`,
@@ -324,69 +323,5 @@ describe("auth plugin: propose/execute split (§11.A)", () => {
     });
     if (!after.ok) return;
     expect((after.value as { passwordMinLength: number }).passwordMinLength).toBe(beforeMin);
-  });
-});
-
-describe("forms plugin: the spam trap", () => {
-  /** The trap field the forms runtime adds (plugin-component-kit's HONEYPOT_FIELD_NAME). */
-  const HONEYPOT_FIELD_NAME = "hp_address";
-  const SYS = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
-
-  it("a filled trap is answered like success and stores nothing; an empty one stores the message", async () => {
-    // #1829 — the form is a module whose fields save_forms registers.
-    const created = await execute(registry, adapter, SYSTEM_CTX, "modules.create", {
-      slug: `rev-forms-${crypto.randomUUID().slice(0, 8)}`,
-      displayName: "Contact form",
-      html: '<form data-caelo-form="contact" data-page-id="{{page.id}}" hidden><input type="email" name="email"><button type="submit"></button></form>',
-    });
-    if (!created.ok) throw new Error(JSON.stringify(created.error));
-    const saved = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "save_forms",
-      args: { moduleIds: [(created.value as { moduleId: string }).moduleId] },
-    });
-    expect(saved.ok).toBe(true);
-
-    const trapped = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: "contact",
-        pageId: "00000000-0000-4000-8000-000000000001",
-        data: { email: "a@b.c" },
-        [HONEYPOT_FIELD_NAME]: "bot-fill",
-      },
-    });
-    expect(trapped.ok).toBe(true);
-    if (!trapped.ok) return;
-    expect(trapped.value).toEqual({ submissionId: "00000000-0000-0000-0000-000000000000" });
-
-    const real = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: "contact",
-        pageId: "00000000-0000-4000-8000-000000000001",
-        data: { email: "real@user.com" },
-        [HONEYPOT_FIELD_NAME]: "",
-      },
-    });
-    expect(real.ok).toBe(true);
-
-    const list = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { formSlug: "contact" },
-    });
-    if (!list.ok) throw new Error(list.error.message);
-    const rows = (list.value as { submissions: Array<{ status: string; data: object }> })
-      .submissions;
-    expect(rows).toEqual([
-      expect.objectContaining({ status: "new", data: { email: "real@user.com" } }),
-    ]);
   });
 });
