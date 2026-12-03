@@ -26,6 +26,7 @@ import {
   applyStageRows,
   isPluginDisabled,
   loadedPlugins,
+  pluginHostBootstrapped,
   stagePageSubscribers,
 } from "@caelo-cms/plugin-host";
 import type { PluginCollectionManifest } from "@caelo-cms/plugin-sdk";
@@ -728,11 +729,16 @@ export const collectionUnstartedRunsOp = defineOperation({
     // when it changes no row, and that marks the gateway's plugin section
     // stale, so every tick republished it (#1845's flow budget: 40
     // statements of an idle tick).
+    // #1845 review — only a host that loaded its plugins knows which run: in
+    // a process whose host is not up (yet), every waiting plugin would read
+    // as stopped and every waiting release would fail.
     const subscribers = stagePageSubscribers().map((s) => s.plugin.pluginId);
-    const stopped = (await tx.execute(sql`
-      SELECT 1 FROM collection_releases
-      WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)})) LIMIT 1
-    `)) as unknown as unknown[];
+    const stopped = pluginHostBootstrapped()
+      ? ((await tx.execute(sql`
+          SELECT 1 FROM collection_releases
+          WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)})) LIMIT 1
+        `)) as unknown as unknown[])
+      : [];
     if (stopped.length > 0)
       await tx.execute(sql`
         UPDATE collection_releases SET state = 'failed', finished_at = now(),

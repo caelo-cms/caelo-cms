@@ -35,8 +35,10 @@ export interface ContentFeedCommit {
 }
 
 /**
- * Applies a plugin's pending own rows inside the commit's transaction
- * (plugin-host `applyStageRows`); null when applied, else why not.
+ * Applies part of a plugin's pending own rows inside the commit's
+ * transaction (plugin-host `applyStageRows`); null when applied, else why
+ * not. The commit calls it part by part and undoes the earlier parts when
+ * one fails.
  */
 export type StageRowsApplier = (
   pluginId: string,
@@ -80,22 +82,8 @@ export async function commitContentFeedRun(
   const failed = new Map(input.failed.map((f) => [f.pluginId, f.error] as const));
   const voided = await voidedPlugins(tx, input.runId);
   for (const id of failed.keys()) voided.delete(id);
-  // The answers' own rows, each plugin in one savepoint, in answer order.
-  const pending = (await tx.execute(sql`
-    SELECT plugin_id::text AS plugin_id, table_name, writes FROM plugin_feed_rows_pending
-    WHERE run_id = ${input.runId}::uuid ORDER BY id
-  `)) as unknown as { plugin_id: string; table_name: string; writes: Record<string, unknown> }[];
-  const rowsOf = new Map<string, { table: string; writes: Record<string, unknown> }[]>();
-  for (const r of pending)
-    rowsOf.set(r.plugin_id, [
-      ...(rowsOf.get(r.plugin_id) ?? []),
-      { table: r.table_name, writes: r.writes },
-    ]);
-  for (const [pluginId, writes] of [...rowsOf.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    if (failed.has(pluginId) || voided.has(pluginId)) continue;
-    const error = await input.applyRows(pluginId, writes);
-    if (error !== null) failed.set(pluginId, error);
-  }
+  // The answers' own rows, plugin by plugin, in answer order.
+  await applyPendingRows(tx, input.runId, input.applyRows, failed, voided);
   await tx.execute(sql`DELETE FROM plugin_feed_rows_pending WHERE run_id = ${input.runId}::uuid`);
   if (failed.size > 0) {
     // The audit of this Stage names why the plugin's pages never reached it.
@@ -284,6 +272,86 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
   `);
 }
 
+/** Pending row records (one answer's writes to one table each) the commit reads at a time. */
+const PENDING_ROWS_PART = 50;
+
+/**
+ * Applies the run's pending rows, plugin by plugin in answer order, each
+ * plugin's whole or not at all; a plugin whose rows fail goes into
+ * `failed` (its rows record nothing of the run).
+ *
+ * #1845 review: the commit read every row of the run into memory at once;
+ * at 50,000 pages that is every page's rows of every plugin. It reads them
+ * in parts of {@link PENDING_ROWS_PART} records, by plugin and id. A
+ * plugin's rows inside one part are applied in one call, whose savepoint
+ * takes them back on a failure; a plugin whose rows may go on into the
+ * next part (they reach a full part's end) gets a savepoint of its own
+ * around all of its calls, so a later part's failure takes the earlier
+ * parts back. A Stage whose rows fit one part sends what it sent before:
+ * one read, no savepoint.
+ */
+async function applyPendingRows(
+  tx: TransactionRunner,
+  runId: string,
+  applyRows: StageRowsApplier,
+  failed: Map<string, string>,
+  voided: ReadonlySet<string>,
+): Promise<void> {
+  /** The plugin whose rows run across parts, under the savepoint. */
+  let open: string | null = null;
+  const release = async (rollBack: boolean) => {
+    if (rollBack) await tx.execute(sql`ROLLBACK TO SAVEPOINT caelo_feed_rows`);
+    await tx.execute(sql`RELEASE SAVEPOINT caelo_feed_rows`);
+    open = null;
+  };
+  let after: { pluginId: string; recordId: string } | null = null;
+  for (;;) {
+    const part = (await tx.execute(sql`
+      SELECT id::text AS record_id, plugin_id::text AS plugin_id, table_name, writes
+      FROM plugin_feed_rows_pending
+      WHERE run_id = ${runId}::uuid
+        ${after === null ? sql`` : sql`AND (plugin_id, id) > (${after.pluginId}::uuid, ${after.recordId}::bigint)`}
+      ORDER BY plugin_id, id LIMIT ${PENDING_ROWS_PART}
+    `)) as unknown as {
+      record_id: string;
+      plugin_id: string;
+      table_name: string;
+      writes: Record<string, unknown>;
+    }[];
+    const full = part.length === PENDING_ROWS_PART;
+    // The part's rows, one run of rows per plugin.
+    const runs: {
+      pluginId: string;
+      writes: { table: string; writes: Record<string, unknown> }[];
+    }[] = [];
+    for (const r of part) {
+      const last = runs.at(-1);
+      const write = { table: r.table_name, writes: r.writes };
+      if (last?.pluginId === r.plugin_id) last.writes.push(write);
+      else runs.push({ pluginId: r.plugin_id, writes: [write] });
+    }
+    for (const [i, { pluginId, writes }] of runs.entries()) {
+      // The plugin under the savepoint ended in the part before.
+      if (open !== null && open !== pluginId) await release(false);
+      if (failed.has(pluginId) || voided.has(pluginId)) continue;
+      const mayGoOn = full && i === runs.length - 1;
+      if (open === null && mayGoOn) {
+        await tx.execute(sql`SAVEPOINT caelo_feed_rows`);
+        open = pluginId;
+      }
+      const error = await applyRows(pluginId, writes);
+      if (error !== null) {
+        failed.set(pluginId, error);
+        if (open === pluginId) await release(true);
+      } else if (open === pluginId && !mayGoOn) await release(false);
+    }
+    const last = part.at(-1);
+    if (!full || !last) break;
+    after = { pluginId: last.plugin_id, recordId: last.record_id };
+  }
+  if (open !== null) await release(false);
+}
+
 /**
  * Drops a Stage's facts sets that no store row names: all of them for a
  * Stage that never committed. A Stage recorded as failed after its commit
@@ -342,6 +410,39 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
     WHERE plugin_id = ${pluginId}::uuid
   `);
   return true;
+}
+
+/**
+ * #1845 review — the backstop for facts sets nothing will commit or
+ * discard any more: those of a run that failed (or whose record is gone)
+ * that no store row names. A failed run's sets go with its discard
+ * ({@link discardContentFeedRun}: its failure path, and the orphan sweep for
+ * a build whose process died); this catches a build that wrote on after it
+ * was marked failed, and a failure path that died before its discard. A
+ * succeeded run's commit names every set it wrote (`commitStore`), and a
+ * running run is still writing: neither is touched.
+ *
+ * One statement, run at the start of each site build: the runs come from
+ * the sets' own key (a loose index scan, one probe per run that has sets),
+ * never from a scan of the sets. A run that failed after its commit keeps
+ * the sets the store names, and its named sets are probed again each time.
+ */
+export async function discardOrphanedFactSets(tx: TransactionRunner): Promise<void> {
+  await tx.execute(sql`
+    WITH RECURSIVE runs(run_id) AS (
+      (SELECT run_id FROM stage_page_fact_sets ORDER BY run_id LIMIT 1)
+      UNION ALL
+      SELECT (SELECT s.run_id FROM stage_page_fact_sets s WHERE s.run_id > runs.run_id
+              ORDER BY s.run_id LIMIT 1)
+      FROM runs WHERE runs.run_id IS NOT NULL
+    ), dead AS (
+      SELECT runs.run_id FROM runs LEFT JOIN deploy_runs d ON d.id = runs.run_id
+      WHERE runs.run_id IS NOT NULL AND (d.id IS NULL OR d.status = 'failed')
+    )
+    DELETE FROM stage_page_fact_sets s USING dead
+    WHERE s.run_id = dead.run_id
+      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
+  `);
 }
 
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */

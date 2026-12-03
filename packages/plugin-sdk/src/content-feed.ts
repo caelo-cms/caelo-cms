@@ -666,7 +666,10 @@ export interface ContentFeedPassProgress {
   readonly total: number;
 }
 
-/** What a previous answer's `needs` asked for. */
+/**
+ * What a previous answer's `needs` asked for. A large answer comes in
+ * several calls, each with part of it: the own rows first, then the pages.
+ */
 export interface ContentFeedMore {
   /** The pages named, with the details of the subscription. */
   readonly pages: readonly ContentFeedPage[];

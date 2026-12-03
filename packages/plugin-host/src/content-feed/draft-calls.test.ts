@@ -54,7 +54,7 @@ describe("draftCalls", () => {
     for (const c of calls) expect(size(c) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
   });
 
-  it("splits the answer to needs as a batch, own rows with the first call (Codex on #1845)", () => {
+  it("splits the answer to needs as a batch, own rows first (Codex on #1845)", () => {
     const big = (id: string): ContentFeedDraftItem<never> => ({
       ...page(id),
       ownRows: { notes: [{ id, text: "x".repeat(6_000) }] },
@@ -65,7 +65,7 @@ describe("draftCalls", () => {
     const calls = draftMoreCalls(items(all), new Map(), own, runBytes);
     expect(calls.length).toBeGreaterThan(1);
     expect(calls.flatMap((c) => c.pages.map((p) => p.id))).toEqual(all.map((p) => p.id));
-    expect(calls[0]?.ownRows).toEqual(own);
+    expect(calls[0]).toEqual({ ...items([]), ownRows: own });
     for (const c of calls.slice(1)) expect(c.ownRows).toEqual({});
     for (const c of calls)
       expect(Buffer.byteLength(JSON.stringify(c)) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
@@ -73,6 +73,22 @@ describe("draftCalls", () => {
     expect(draftMoreCalls(items([]), new Map(), own, runBytes)).toEqual([
       { ...items([]), ownRows: own },
     ]);
+  });
+
+  it("splits own rows asked for by value by their bytes (#1845 review)", () => {
+    // 1,000 values of a table, each matching a row of 3 KB: 3 MB in one
+    // call passed the sandbox's 1 MB line, and the batch came again.
+    const many = Array.from({ length: 1000 }, (_, i) => ({ id: `n${i}`, text: "x".repeat(3_000) }));
+    const runBytes = 128 * 1024;
+    const calls = draftMoreCalls(items([]), new Map(), { notes: many, empty: [] }, runBytes);
+    expect(calls.length).toBeGreaterThan(3);
+    for (const c of calls)
+      expect(Buffer.byteLength(JSON.stringify(c)) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+    expect(calls.flatMap((c) => (c.ownRows.notes ?? []).map((r) => r.id))).toEqual(
+      many.map((r) => r.id),
+    );
+    // A table that matched nothing still says so, in the first call.
+    expect(calls[0]?.ownRows.empty).toEqual([]);
   });
 
   it("splits by count alone without groups", () => {

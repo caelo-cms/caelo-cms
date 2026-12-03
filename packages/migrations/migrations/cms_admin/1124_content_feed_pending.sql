@@ -91,7 +91,8 @@ CREATE TABLE plugin_feed_rows_pending (
   -- { upsert: [{ key, values }], delete: [key] }, as the answer named them.
   writes     jsonb NOT NULL CHECK (jsonb_typeof(writes) = 'object')
 );
-CREATE INDEX plugin_feed_rows_pending_run_idx ON plugin_feed_rows_pending (run_id, id);
+-- The commit reads a run's rows plugin by plugin, in bounded parts.
+CREATE INDEX plugin_feed_rows_pending_run_idx ON plugin_feed_rows_pending (run_id, plugin_id, id);
 CREATE INDEX plugin_feed_rows_pending_plugin_idx ON plugin_feed_rows_pending (plugin_id);
 
 CREATE TABLE plugin_feed_run_plugins (

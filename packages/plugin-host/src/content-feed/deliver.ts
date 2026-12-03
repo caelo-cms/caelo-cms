@@ -46,6 +46,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, runPluginOperation } from "../dispatch.js";
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { type FeedAnswer, type FeedNeeds, needsOf, parseAnswer, storeAnswer } from "./answers.js";
+import { ownRowParts } from "./own-row-parts.js";
 import {
   readLinkedRows,
   readOwnRows,
@@ -625,12 +626,16 @@ export async function deliverChunk(input: {
           t.query,
           pages.map((p) => p.pageId),
         );
-        const more: ContentFeedMore = {
-          pages: pages.map((p) => feedPage(t, p, settings.get(p.pageId), own.get(p.pageId) ?? {})),
-          ownRows: await readOwnRowsByValues(t.query, t.sub.plugin.slug, needs.ownRows),
-        };
-        calls++;
-        await settle(chunk, await callHandler(t, argsOf(t, base(t), { more }), input.runId), 2);
+        const answer = stageMoreCalls(
+          pages.map((p) => feedPage(t, p, settings.get(p.pageId), own.get(p.pageId) ?? {})),
+          await readOwnRowsByValues(t.query, t.sub.plugin.slug, needs.ownRows),
+          runInputCallBytes(t.sub, t.run),
+        );
+        for (const more of answer) {
+          calls++;
+          await settle(chunk, await callHandler(t, argsOf(t, base(t), { more }), input.runId), 2);
+          if (failed.has(t.sub.plugin.pluginId)) break;
+        }
       } catch (e) {
         fail(t, e instanceof Error ? e.message : String(e));
       }
@@ -774,6 +779,31 @@ function largestGroup(
   let best: { key: string; pages: number } | null = null;
   for (const [key, pages] of count) if (!best || pages > best.pages) best = { key, pages };
   return best;
+}
+
+/**
+ * The answer to a chunk's `needs` in calls a call can carry (#1845 review:
+ * up to 200 pages with their output and audit facts, and every own row
+ * named by value, went in one call, which a runtime-installed plugin's
+ * sandbox refuses past 1 MB, so the chunk came again and failed again).
+ * The own rows first, in parts of the bytes a call has beside its run
+ * inputs ({@link ownRowParts}), then the pages, split like a chunk's
+ * ({@link feedBatches}). One call, empty, when nothing was found.
+ */
+export function stageMoreCalls(
+  pages: readonly ContentFeedPage[],
+  ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>,
+  runBytes: number,
+): ContentFeedMore[] {
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
+  const calls: ContentFeedMore[] = [
+    ...ownRowParts(ownRows, room).map((part) => ({ pages: [], ownRows: part })),
+    ...(pages.length > 0 ? feedBatches(pages, runBytes) : []).map((batch) => ({
+      pages: batch,
+      ownRows: {},
+    })),
+  ];
+  return calls.length > 0 ? calls : [{ pages: [], ownRows: {} }];
 }
 
 /** The bytes one id of `removed` takes in a call's JSON: a quoted uuid and its comma. */

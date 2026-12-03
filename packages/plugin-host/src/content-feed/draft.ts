@@ -98,6 +98,7 @@ import {
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { hostInstanceId } from "../runtime-health.js";
 import { storeAnswer } from "./answers.js";
+import { ownRowParts } from "./own-row-parts.js";
 import { readRunInputs, runInputCallBytes } from "./reader.js";
 import {
   feedConfigReader,
@@ -877,11 +878,12 @@ export function draftCalls(
 
 /**
  * The answer to a draft call's `needs`, in as many `more` calls as its
- * bytes need beside the run inputs (`runBytes`): the items split as a
- * batch's are, the own rows asked for by value with the first call and
- * room kept for them in every call. Always at least one call (Codex on
+ * bytes need beside the run inputs (`runBytes`): the own rows asked for by
+ * value first, in parts of the bytes a call has ({@link ownRowParts}), then
+ * the items split as a batch's are. Always at least one call (Codex on
  * #1845: one `more` call with every needed item passed a sandboxed
- * plugin's message limit, and the consumer could not get past the batch).
+ * plugin's message limit, and the consumer could not get past the batch;
+ * #1845 review: so did every own row named by value in the first call).
  */
 export function draftMoreCalls(
   items: ContentFeedDraftItems,
@@ -889,10 +891,12 @@ export function draftMoreCalls(
   ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>,
   runBytes: number,
 ): NonNullable<ContentFeedDraftArgs["more"]>[] {
-  const ownBytes = Buffer.byteLength(JSON.stringify(ownRows));
-  const parts = draftCalls(items, unitOf, runBytes + ownBytes);
-  const calls = parts.length > 0 ? parts : [emptyDraftItems()];
-  return calls.map((part, i) => ({ ...part, ownRows: i === 0 ? ownRows : {} }));
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
+  const calls = [
+    ...ownRowParts(ownRows, room).map((part) => ({ ...emptyDraftItems(), ownRows: part })),
+    ...draftCalls(items, unitOf, runBytes).map((part) => ({ ...part, ownRows: {} })),
+  ];
+  return calls.length > 0 ? calls : [{ ...emptyDraftItems(), ownRows: {} }];
 }
 
 const emptyDraftItems = (): ContentFeedDraftItems => ({
