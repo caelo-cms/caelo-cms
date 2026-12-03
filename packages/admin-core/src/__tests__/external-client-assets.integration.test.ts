@@ -255,7 +255,7 @@ it("the preview carries the reviewed files, the escaped data and the declared pl
   expect(preview.html).toContain(PROBE_JS);
   // The build data: escaped, so it cannot end its block.
   expect(preview.html).toContain(
-    `<script type="application/json" data-caelo-plugin-data="${SLUG}">{"greeting":"\\u003c/script>\\u003cscript>alert(1)\\u003c/script>"}</script>`,
+    `<script type="application/json" data-caelo-plugin-data="${SLUG}">{"greeting":"\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"}</script>`,
   );
   expect(preview.html).not.toContain("<script>alert(1)");
   // The withheld embed: the declared placeholder with escaped text, the
