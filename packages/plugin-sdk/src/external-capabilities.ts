@@ -40,7 +40,6 @@ export const EXTERNAL_CAPABILITY_STATUS: Readonly<
   Record<PluginCapability, ExternalCapabilityStatus>
 > = Object.freeze({
   cms_admin: BROKERED,
-  cms_admin_schema: BROKERED,
   ai_provider: BROKERED,
   chat_runner_tools: BROKERED,
   background_workers: BROKERED,
@@ -82,7 +81,6 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   Record<PluginCapability, ReadonlyArray<keyof PluginManifest>>
 > = Object.freeze({
   cms_admin: [],
-  cms_admin_schema: ["adminSchema", "renderOwnRows"],
   ai_provider: [],
   chat_runner_tools: ["tools"],
   background_workers: ["workers"],

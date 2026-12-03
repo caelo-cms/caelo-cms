@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 — the public operations of a plugin of manifest format 2
- * (docs/plugin-tables.md). Each table's direction decides what a run may
- * touch, not a table kind:
+ * Epic #1893 — the public operations of a plugin (manifest format 2,
+ * docs/plugin-tables.md). Each table's direction decides what a run may
+ * touch:
  *
  * - an `insert` writes a collect or both table, and only the columns
  *   visitors insert (`visitors.insert`);
@@ -11,7 +11,7 @@
  *   table (release: the released rows; now: the outside twin) or the
  *   checks of a both table;
  * - a `fields` column is checked by the host against its released
- *   definition, so a run declares no `form-fields` check;
+ *   definition;
  * - a block reaches the tables its contract below names, with the columns,
  *   checks, visitor grants and outside indexes it needs, and names the
  *   mails it sends.
@@ -335,11 +335,8 @@ export function checkPublicRunTables(
             );
     }
     for (const [i, c] of (run.checks ?? []).entries()) checkSource(c, ["run", "checks", i]);
-    if (run.onlyIf && "source" in run.onlyIf) {
-      if (run.onlyIf.source.of !== undefined)
-        issue(["run", "onlyIf", "source", "of"], sourceOfRemoved);
+    if (run.onlyIf && "source" in run.onlyIf)
       readable(["run", "onlyIf", "source"], run.onlyIf.source.table, [run.onlyIf.column]);
-    }
     if (run.onlyIf && "config" in run.onlyIf) {
       const path = run.onlyIf.config;
       const leaf = configLeaves(m.config ?? {}).find((l) => l.path === path);
@@ -352,11 +349,6 @@ export function checkPublicRunTables(
     }
   } else if (run.action === "list") {
     if (op.kind !== "read") issue(["kind"], `"${op.name}" only lists, so it is kind "read"`);
-    if (run.of !== undefined)
-      issue(
-        ["run", "of"],
-        `run.list.of was removed in manifest format 2: the table's direction decides where it is read`,
-      );
     readable(["run", "table"], run.table, [
       ...run.columns,
       ...Object.keys(run.where ?? {}),
@@ -374,20 +366,9 @@ export function checkPublicRunTables(
 
   function checkSource(c: PublicCheck, path: (string | number)[]): void {
     if (c.check === "not-blank") return;
-    if (c.check === "form-fields") {
-      issue(
-        path,
-        `"${op.name}" declares a form-fields check: in manifest format 2 declare the answers column as { fields: { table, key, definition, rowKey } } and the host checks it`,
-      );
-      return;
-    }
-    if (c.source.of !== undefined) issue([...path, "source", "of"], sourceOfRemoved);
     readable([...path, "source"], c.source.table, [c.column]);
   }
 }
-
-const sourceOfRemoved =
-  "source.of was removed in manifest format 2: the table's direction decides where it is read";
 
 /** A block of a format-2 run against its contract. */
 function checkBlock(

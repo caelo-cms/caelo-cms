@@ -16,7 +16,7 @@ function refusal(extra: Record<string, unknown>): string {
     version: "1.0.0",
     tier: 1,
     manifestFormat: 2,
-    schema: {},
+    tables: {},
     operations: [],
     ...extra,
   });
@@ -50,7 +50,7 @@ describe("manifestFromDefinition", () => {
       version: "1.0.0",
       tier: 1,
       manifestFormat: 2,
-      schema: {},
+      tables: {},
       operations: {},
     });
     expect(Object.keys(m)).not.toContain("hasStaticRender");

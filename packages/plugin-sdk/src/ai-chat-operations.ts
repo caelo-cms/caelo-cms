@@ -141,8 +141,8 @@ export interface AiChatManifestView {
   readonly requires?: readonly string[];
   readonly requiresPlugins?: readonly string[];
   readonly collectionOperations?: readonly { readonly name: string; readonly kind: string }[];
-  /** Epic #1893 — manifest format 2: where `questions` are stored. */
-  readonly tables?: PluginTables;
+  /** Epic #1893 — where `questions` are stored. */
+  readonly tables: PluginTables;
 }
 
 /**
@@ -220,14 +220,9 @@ function checkQuestions(
   leaves: ReadonlyMap<string, { readonly visitorVisible?: boolean }>,
   issue: Issue,
 ): void {
-  const decl = m.tables?.[q.table];
+  const decl = m.tables[q.table];
   if (!decl) {
-    issue(
-      [...path, "table"],
-      m.tables
-        ? `"${q.table}" is not declared in tables`
-        : "questions are stored in tables (manifest format 2)",
-    );
+    issue([...path, "table"], `"${q.table}" is not declared in tables`);
   } else {
     if (tableDirectionKind(decl) !== "collect")
       issue([...path, "table"], `"${q.table}" must be a collect table`);

@@ -179,15 +179,15 @@ const subscription = z
     /** The draft feed only, and required there: see {@link DRAFT_FEED_LINES}. */
     lines: z.enum(DRAFT_FEED_LINES).optional(),
     /**
-     * `items: "ownRows"` only: the `adminSchema` tables whose written rows
+     * `items: "ownRows"` only: the plugin's tables whose written rows
      * arrive as items ({@link ContentFeedDraftItems.ownRowChanges}), on the
      * line they were written.
      */
     tables: z.array(ident).min(1).max(8).optional(),
     /**
      * The plugin's own rows that come with each item: every row of the
-     * `adminSchema` table whose `key` column holds the item's id. The key
-     * must lead a declared index (docs/plugin-indexes.md).
+     * table of `tables` whose `key` column holds the item's id. The key
+     * must lead an index of the table (`tables.<name>.indexes`).
      *
      * `group` (on one table): the column whose value ties rows into a
      * group (the language versions of a page, the parts of a series). An
@@ -340,7 +340,7 @@ export const contentFeedManifest = z
     /**
      * Read once per run and handed to every call of it (`args.run`).
      * `lists`: configuration paths whose values are list ids. `ownTables`:
-     * `adminSchema` tables read whole. At most {@link FEED_RUN_INPUT_BYTES}.
+     * tables of `tables` read whole. At most {@link FEED_RUN_INPUT_BYTES}.
      */
     runInputs: z
       .object({
@@ -364,7 +364,7 @@ export const contentFeedManifest = z
         /** Every page type of the site, as `page_types.list` gives them (as `listTypes`). */
         pageTypes: runInputFlag.optional(),
         /**
-         * `adminSchema` tables read whole, once per run. A table named by
+         * tables of `tables` read whole, once per run. A table named by
          * itself shares {@link FEED_RUN_INPUT_BYTES} with the run's other
          * inputs. A table that grows with what editors enter (a glossary)
          * declares its own allowance instead (`{ table, maxBytes }`, up to

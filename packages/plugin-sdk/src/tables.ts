@@ -33,7 +33,7 @@
  * @example
  * ```ts
  * definePlugin({
- *   slug: "forms", version: "2.0.0", tier: 1, manifestFormat: 2, schema: {},
+ *   slug: "forms", version: "2.0.0", tier: 1, manifestFormat: 2,
  *   tables: {
  *     forms: {
  *       description: "Form definitions the editors build.",
@@ -70,12 +70,34 @@ import { z } from "zod";
 import { keyedUnion } from "./keyed-union.js";
 
 /**
- * The manifest format this SDK writes. Format 2 declares every table in
- * `tables`; format 1 (`schema`, `adminSchema`, `tableKinds`,
- * `visitorProjection`) is refused once every shipped plugin has moved
- * (docs/plugin-tables.md).
+ * The manifest format this SDK writes and the host reads. Format 2
+ * declares every table in `tables` (docs/plugin-tables.md); a manifest of
+ * format 1 (`schema`, `adminSchema`, `tableKinds`, `visitorProjection`) is
+ * refused as a whole ({@link manifestFormatRefusal}).
  */
 export const MANIFEST_FORMAT = 2;
+
+/**
+ * Epic #1893 — the one issue a manifest gets whose `manifestFormat` is not
+ * {@link MANIFEST_FORMAT}: format 1 (no `manifestFormat`) names the
+ * rebuild, any other value the format this release reads.
+ */
+export function manifestFormatRefusal(issue: { readonly input?: unknown }): string {
+  return issue.input === undefined || issue.input === 1
+    ? "manifest format 1: rebuild this plugin against the current @caelo-cms/plugin-sdk, which writes manifest format 2 (tables are declared in `tables`, docs/plugin-tables.md)"
+    : `manifestFormat ${JSON.stringify(issue.input)} is not a manifest format this release reads: rebuild this plugin against the current @caelo-cms/plugin-sdk (manifest format ${MANIFEST_FORMAT}, docs/plugin-tables.md)`;
+}
+
+/**
+ * Whether a manifest issue refuses a declaration a release removed: the
+ * whole of manifest format 1, or one field (`<field> was removed (#N):
+ * <next step>`). A stored artifact refused only for such issues is the
+ * artifact's state, never a Caelo defect: the host records it for the
+ * Owner with the next step and sends no bug report.
+ */
+export function isRemovedDeclarationIssue(message: string): boolean {
+  return message.startsWith("manifest format 1: ") || /^\S+ was removed \(#\d+\): /.test(message);
+}
 
 type Issue = (path: (string | number)[], message: string) => void;
 
@@ -311,6 +333,9 @@ const tableDirection = keyedUnion(
 
 const columnList = z.array(identifier).min(1).max(64);
 
+/** Most columns one table index may span. */
+export const TABLE_INDEX_MAX_COLUMNS = 4;
+
 /** One index: its columns, or `{ columns, unique?, method?, outside? }`. */
 export type TableIndexSpec =
   | readonly string[]
@@ -325,10 +350,10 @@ export type TableIndexSpec =
     };
 
 const tableIndexSpec = z.union([
-  z.array(identifier).min(1).max(4),
+  z.array(identifier).min(1).max(TABLE_INDEX_MAX_COLUMNS),
   z
     .object({
-      columns: z.array(identifier).min(1).max(4),
+      columns: z.array(identifier).min(1).max(TABLE_INDEX_MAX_COLUMNS),
       unique: z.literal(true).optional(),
       method: z.literal("hash").optional(),
       outside: z.literal(true).optional(),
@@ -545,7 +570,7 @@ const UNINDEXABLE_KINDS: ReadonlySet<string> = new Set(["jsonb", "list", "fields
  */
 export function checkTables(
   m: {
-    readonly tables?: PluginTables;
+    readonly tables: PluginTables;
     readonly urlTables?: {
       readonly pages: { readonly table: string };
       readonly values: { readonly table: string };
@@ -555,7 +580,7 @@ export function checkTables(
   },
   issue: Issue,
 ): void {
-  const tables = m.tables ?? {};
+  const tables = m.tables;
   for (const [name, decl] of Object.entries(tables)) {
     checkTable(name, decl, tables, (path, message) => issue(["tables", name, ...path], message));
   }
@@ -570,7 +595,7 @@ export function checkTables(
         `nobody could change "${name}": writes: "approved" takes only a call a person approved or the plugin's admin page; declare a tool with approvalMode: "user-approval" or an adminPanels page that writes it`,
       );
   }
-  if (m.urlTables && m.tables) {
+  if (m.urlTables) {
     for (const role of ["pages", "values"] as const) {
       const t = m.urlTables[role].table;
       const decl = tables[t];
@@ -829,93 +854,4 @@ function checkTable(name: string, decl: PluginTableDecl, tables: PluginTables, i
         `rowKey "${f.rowKey}" must be another declared column of "${name}" that names the definition row`,
       );
   }
-}
-
-/**
- * A plugin's admin-side tables and their declared column names: `tables`
- * when the manifest declares it (format 2), else `adminSchema`. The run
- * references (`aiReadableTables`, `linkResolveReads`, `contentFeed`
- * own rows, `renderOwnRows`) are checked against it, and `field` names
- * the manifest field a message points at.
- */
-export function adminTablesOf(m: {
-  readonly tables?: PluginTables;
-  readonly adminSchema?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-}): {
-  readonly field: "tables" | "adminSchema";
-  readonly tables: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-} {
-  if (m.tables)
-    return {
-      field: "tables",
-      tables: Object.fromEntries(Object.entries(m.tables).map(([t, d]) => [t, d.columns])),
-    };
-  return { field: "adminSchema", tables: m.adminSchema ?? {} };
-}
-
-/**
- * The format checks: a format-2 manifest declares no format-1 field, and
- * a manifest that uses a format-2 field says `manifestFormat: 2`. Each
- * message names the replacement (docs/plugin-tables.md).
- */
-export function checkManifestFormat(
-  m: {
-    readonly manifestFormat?: number;
-    readonly schema?: Readonly<Record<string, unknown>>;
-    readonly adminSchema?: Readonly<Record<string, unknown>>;
-    readonly tableKinds?: Readonly<Record<string, unknown>>;
-    readonly visitorProjection?: Readonly<Record<string, unknown>>;
-    readonly indexes?: unknown;
-    readonly workers?: ReadonlyArray<{ readonly publicDatabases?: unknown }>;
-    readonly requestedCapabilities?: ReadonlyArray<string>;
-    readonly tables?: unknown;
-    readonly mails?: unknown;
-    readonly moduleTemplates?: unknown;
-    readonly listSources?: ReadonlyArray<object>;
-  },
-  issue: Issue,
-): void {
-  if (m.manifestFormat !== MANIFEST_FORMAT) {
-    const usesFormat2 =
-      m.tables !== undefined ||
-      m.mails !== undefined ||
-      m.moduleTemplates !== undefined ||
-      (m.listSources ?? []).some((s) => Object.hasOwn(s, "from"));
-    if (usesFormat2)
-      issue(
-        ["manifestFormat"],
-        "tables, mails, moduleTemplates and declared list sources are manifest format 2: set manifestFormat: 2 (docs/plugin-tables.md)",
-      );
-    return;
-  }
-  const old: Array<[string, boolean, string]> = [
-    [
-      "schema",
-      Object.keys(m.schema ?? {}).length > 0,
-      "declare each table once in tables (outside twins come from the direction)",
-    ],
-    ["adminSchema", m.adminSchema !== undefined, "declare each table once in tables"],
-    ["tableKinds", m.tableKinds !== undefined, "a table's direction in tables replaces its kind"],
-    [
-      "visitorProjection",
-      m.visitorProjection !== undefined,
-      'use direction { publish: { when: "release", columns } }',
-    ],
-    ["indexes", m.indexes !== undefined, "declare indexes on their table (tables.<name>.indexes)"],
-  ];
-  for (const [field, present, next] of old) {
-    if (present) issue([field], `${field} is manifest format 1: ${next} (docs/plugin-tables.md)`);
-  }
-  for (const [i, w] of (m.workers ?? []).entries()) {
-    if (w.publicDatabases !== undefined)
-      issue(
-        ["workers", i, "publicDatabases"],
-        "workers[].publicDatabases is manifest format 1: a worker reads collected rows of both environments in the admin (their environment column)",
-      );
-  }
-  if ((m.requestedCapabilities ?? []).includes("cms_admin_schema"))
-    issue(
-      ["requestedCapabilities"],
-      "cms_admin_schema is manifest format 1: a plugin's own tables need no grant; remove it",
-    );
 }

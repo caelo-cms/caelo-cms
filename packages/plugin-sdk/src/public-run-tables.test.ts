@@ -107,36 +107,6 @@ describe("format-2 public runs (#1893)", () => {
       '"subscribers.email"',
     );
     expect(lint(list("inbox", ["text"])).join()).toContain("a collect table");
-    expect(lint({ ...list("forms", ["title"]), of: "adminSchema" } as PublicRun).join()).toContain(
-      "run.list.of was removed",
-    );
-  });
-
-  it("refuses a form-fields check and a source naming `of`", () => {
-    const run = {
-      ...insert("inbox", { text: { from: "input", field: "t" } }),
-      checks: [
-        {
-          check: "form-fields",
-          field: "a",
-          source: { table: "forms" },
-          keyColumn: "id",
-          keyField: "f",
-          definitionColumn: "title",
-          missing: "x",
-        },
-        {
-          check: "equals-row",
-          field: "a",
-          source: { table: "forms", of: "adminSchema" },
-          column: "open",
-          refusal: "x",
-        },
-      ],
-    } as PublicRun;
-    const issues = lint(run, [], ["inbox"]).join("\n");
-    expect(issues).toContain("declare the answers column as { fields");
-    expect(issues).toContain("source.of was removed");
   });
 
   it("checks a block's tables, mails and the reads it needs", () => {

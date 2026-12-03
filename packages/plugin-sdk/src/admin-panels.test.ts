@@ -7,7 +7,8 @@ const base = {
   slug: "inbox",
   version: "1.0.0",
   tier: 2 as const,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["list", "archive", "bulk_archive", "export", "stats", "read_settings", "save"],
 };
 
