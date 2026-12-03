@@ -1,74 +1,72 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The audit browser's one pass over an audited page, after its Lighthouse
- * runs (lighthouse-session.ts `measurePage`): what only a browser knows, for
- * two checks at once, so a page is loaded once per width and never twice
- * for two measurements.
+ * The audit browser's pass over an audited page, after its Lighthouse
+ * runs (lighthouse-session.ts `measurePage`): what only a browser knows,
+ * for two checks, in one place, one result.
  *
  * - **Rendered text** (#1886, rendered-text.ts): every module's words in
  *   the page the scripts left, compared with its words in the HTML source,
- *   at 1280px, the way a crawler renders it. Read before anything else
- *   touches the page: the scripts get the network's quiet and two seconds,
- *   without reduced motion (a crawler asks for none), and nothing has
- *   scrolled or fast-forwarded the page yet.
- * - **Layout** (layout-measure.ts, the `layout` check): text cut off in its
+ *   at 1280px, the way a crawler renders it: without reduced motion, the
+ *   scripts given the network's quiet and two seconds, nothing scrolled or
+ *   fast-forwarded.
+ * - **Layout** (layout-width.ts, the `layout` check): text cut off in its
  *   box and a page wider than the screen, at Lighthouse's mobile width and
- *   at 1280px, measured with reduced motion after the page settled
- *   (`settleForLayout`) and twice, a moment apart.
+ *   at 1280px, each on a load with reduced motion from the start (a script
+ *   that reads the preference once at startup runs as it does for such a
+ *   visitor), settled and measured while scrolled through.
  *
- * At 1280px both run in the same context and the same isolated world
- * (`openIsolatedWorld`: the page's own scripts cannot replace what the
- * measurements call); reduced motion is switched on after the text is
- * read. One wire shape carries both (`pageBrowserSchema`): the parallel
- * audit task's full run and the in-process child report it per page.
+ * Each of the three is its own load and runs whatever the others did: a
+ * failure of one is that one's error (an unread text, a failed width) and
+ * never skips the rest. Every page function runs in an isolated world of
+ * the page (`openIsolatedWorld`: the page's own scripts cannot replace
+ * what the measurements call). One wire shape carries both results
+ * (`pageBrowserSchema`): the parallel audit task's full run and the
+ * in-process child report it per page.
  */
 
-import { clippedTextMeasurementSchema, measureClippedText } from "@caelo-cms/shared";
-import { type IsolatedWorldPage, openIsolatedWorld } from "@caelo-cms/site-importer";
+import { openIsolatedWorld } from "@caelo-cms/site-importer";
 import { z } from "zod";
 import {
-  FONT_MS,
-  LAYOUT_MAX_ITEMS,
+  LAYOUT_MESSAGE_MAX,
   LAYOUT_WIDTHS,
   layoutFailure,
-  type Measurement,
   type PageLayout,
   pageLayoutSchema,
-  pauseInPage,
-  REMEASURE_MS,
-  SETTLE_MS,
-  settleForLayout,
-  steadyMeasurement,
 } from "./layout-measure.js";
+import {
+  LAYOUT_WIDTH_BUDGET_MS,
+  LOAD_TIMEOUT_MS,
+  type MeasuringBrowser,
+  measureLayoutWidth,
+} from "./layout-width.js";
 import {
   moduleTextDifferences,
   type RenderedTextCapture,
   renderedTextCaptureSchema,
 } from "./rendered-text.js";
 
-/** Lighthouse's own page-load ceiling, for each width's load. */
-const LOAD_TIMEOUT_MS = 45_000;
 /** How long the text read waits for the network to go quiet. */
 const NETWORK_IDLE_TIMEOUT_MS = 5_000;
 /** Time the page's scripts get after that: an intro animation, a delayed fetch. */
 const RENDER_SETTLE_MS = 2_000;
-/** The width the rendered text is read at (a crawler's desktop render). */
-const TEXT_WIDTH = 1280;
-/** A context's start and close, the measurements and serialisations, per width. */
-const WIDTH_OVERHEAD_MS = 5_000;
+/** The screen the text is read on (a crawler's desktop render). */
+const TEXT_VIEWPORT = { width: 1280, height: 800 };
+/** The text read's context start and close and its serialisation. */
+const TEXT_OVERHEAD_MS = 5_000;
 
 /**
- * The longest one page's pass takes, every wait at its ceiling: each width
- * loads, settles (scrolling and fonts, `SETTLE_MS` in all) and is measured
- * twice; the text width also waits for the network and the scripts. About
- * 124 s; the audit budgets count it once per page (lighthouse-runner.ts
+ * The longest one page's pass takes, every wait at its ceiling: the text
+ * read's load and waits, and every width's (layout-width.ts), about 213 s.
+ * The audit budgets count it once per page (lighthouse-runner.ts
  * `auditTimeoutMs`, parallel-runner.ts `parallelAuditTimeoutMs`).
  */
 export const PAGE_BROWSER_BUDGET_MS =
-  LAYOUT_WIDTHS.length * (LOAD_TIMEOUT_MS + SETTLE_MS + REMEASURE_MS + WIDTH_OVERHEAD_MS) +
+  LOAD_TIMEOUT_MS +
   NETWORK_IDLE_TIMEOUT_MS +
-  RENDER_SETTLE_MS;
+  RENDER_SETTLE_MS +
+  TEXT_OVERHEAD_MS +
+  LAYOUT_WIDTHS.length * LAYOUT_WIDTH_BUDGET_MS;
 
 /** What the audit browser measured on one page, as both protocols carry it. */
 export const pageBrowserSchema = z
@@ -85,50 +83,42 @@ export type PageBrowser = z.infer<typeof pageBrowserSchema>;
 /** The longest message an unread text capture carries (its wire bound). */
 const TEXT_MESSAGE_MAX = 1000;
 
+function capped(message: string, max: number, empty: string): string {
+  const text = message.trim() || empty;
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 function textFailure(message: string): Extract<RenderedTextCapture, { ok: false }> {
-  const text = message.trim() || "the rendered text could not be read";
   return {
     ok: false,
-    message: text.length > TEXT_MESSAGE_MAX ? `${text.slice(0, TEXT_MESSAGE_MAX - 1)}…` : text,
+    message: capped(message, TEXT_MESSAGE_MAX, "the rendered text could not be read"),
+  };
+}
+
+function cappedLayout(layout: PageLayout): PageLayout {
+  if (layout.kind === "failed") return layoutFailure(layout.message);
+  if (!layout.failedWidths) return layout;
+  return {
+    ...layout,
+    failedWidths: layout.failedWidths.map((f) => ({
+      width: f.width,
+      message: capped(f.message, LAYOUT_MESSAGE_MAX, "the width could not be measured"),
+    })),
   };
 }
 
 /**
  * `measured` after its URLs moved to another origin (readdress.ts): a
- * failure's message can grow with a longer origin, so both are capped
+ * failure's message can grow with a longer origin, so every one is capped
  * again where the result is built (audit-task.ts, lighthouse-child.ts).
  */
 export function cappedPageBrowser(measured: PageBrowser): PageBrowser {
   return {
-    layout:
-      measured.layout.kind === "failed" ? layoutFailure(measured.layout.message) : measured.layout,
+    layout: cappedLayout(measured.layout),
     renderedText: measured.renderedText.ok
       ? measured.renderedText
       : textFailure(measured.renderedText.message),
   };
-}
-
-/** The Playwright response surface this file uses. */
-interface PageResponse {
-  status(): number;
-  ok(): boolean;
-  text(): Promise<string>;
-}
-
-/** The Playwright page surface this file uses (Playwright is a dynamic import). */
-export interface PageBrowserPage extends IsolatedWorldPage {
-  goto(url: string, options: Record<string, unknown>): Promise<PageResponse | null>;
-  waitForLoadState(state: string, options: Record<string, unknown>): Promise<void>;
-  waitForTimeout(ms: number): Promise<void>;
-  emulateMedia(options: Record<string, unknown>): Promise<void>;
-}
-
-/** The Playwright browser surface this file uses. */
-export interface PageBrowserHost {
-  newContext(options: Record<string, unknown>): Promise<{
-    newPage(): Promise<PageBrowserPage>;
-    close(): Promise<void>;
-  }>;
 }
 
 /**
@@ -145,108 +135,87 @@ function documentsOf(source: string): [string, string] {
 }
 
 /**
- * Load `url` at every {@link LAYOUT_WIDTHS} width, each in a fresh browser
- * context (scripts run, as for a visitor), read the rendered text at
- * {@link TEXT_WIDTH} and measure the layout at every width. Never throws:
- * a page that cannot be measured gives a `failed` layout and an unread
- * text capture, which the checks report as errors, never as a clean page.
+ * #1886 — load `url` without reduced motion, give its scripts time to run,
+ * and compare every module's text with the page's source. Never throws: a
+ * page that cannot be read is a failed capture, never "no difference".
  */
-export async function measurePageInBrowser(
-  browser: PageBrowserHost,
+async function readRenderedText(
+  browser: MeasuringBrowser,
   url: string,
-): Promise<PageBrowser> {
-  const widths: Extract<PageLayout, { kind: "measured" }>["widths"] = [];
-  let renderedText: RenderedTextCapture | null = null;
-  const failed = (message: string): PageBrowser => ({
-    layout: layoutFailure(message),
-    renderedText: renderedText ?? textFailure(message),
-  });
+): Promise<RenderedTextCapture> {
+  let context: Awaited<ReturnType<MeasuringBrowser["newContext"]>> | undefined;
   try {
-    for (const w of LAYOUT_WIDTHS) {
-      const readsText = w.width === TEXT_WIDTH;
-      const context = await browser.newContext({
-        viewport: { width: w.width, height: w.height },
-        deviceScaleFactor: w.deviceScaleFactor,
-        isMobile: w.isMobile,
-        hasTouch: w.isMobile,
-        // The text is read as a crawler renders it, which asks for no
-        // reduced motion; the layout is measured with it (below).
-        reducedMotion: readsText ? "no-preference" : "reduce",
-      });
-      try {
-        const page = await context.newPage();
-        const response = await page.goto(url, { waitUntil: "load", timeout: LOAD_TIMEOUT_MS });
-        if (!response) return failed(`the browser got no document for ${url} at ${w.width}px`);
-        if (!response.ok()) {
-          return failed(`${url} answered HTTP ${response.status()} at ${w.width}px`);
-        }
-        const source = readsText ? await response.text() : "";
-        const world = await openIsolatedWorld(page);
-        try {
-          if (readsText) {
-            // A page that keeps the network busy (a poll, a stream) never
-            // goes quiet; the bounded wait ends and the scripts' time
-            // still applies.
-            await page
-              .waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS })
-              .catch(() => undefined);
-            await page.waitForTimeout(RENDER_SETTLE_MS);
-            try {
-              const [sourceDom, renderedDom] = await world.evaluate(documentsOf, source);
-              renderedText = {
-                ok: true,
-                differences: moduleTextDifferences(sourceDom, renderedDom),
-              };
-            } catch (e) {
-              const reason = e instanceof Error ? e.message : String(e);
-              renderedText = textFailure(
-                `the text of ${url} after its scripts ran could not be read: ${reason}`,
-              );
-            }
-            await page.emulateMedia({ reducedMotion: "reduce" });
-          }
-          const settling = await world.evaluate(settleForLayout, {
-            maxMs: SETTLE_MS,
-            fontMs: FONT_MS,
-          });
-          // Twice, a moment apart: what a script still moves (a
-          // requestAnimationFrame tween the settle step cannot see)
-          // differs between the two and is no finding.
-          const measured: Measurement[] = [];
-          for (const pause of [0, REMEASURE_MS]) {
-            if (pause > 0) await world.evaluate(pauseInPage, pause);
-            const parsed = clippedTextMeasurementSchema.safeParse(
-              await world.evaluate(measureClippedText, { maxItems: LAYOUT_MAX_ITEMS }),
-            );
-            if (!parsed.success) {
-              return failed(
-                `the measurement at ${w.width}px returned an invalid result: ${parsed.error.message.slice(0, 300)}`,
-              );
-            }
-            measured.push(parsed.data);
-          }
-          const [first, second] = measured as [Measurement, Measurement];
-          const stable = steadyMeasurement(first, second);
-          widths.push({
-            width: w.width,
-            measurement: stable.measurement,
-            settled: settling.settled && stable.same,
-          });
-        } finally {
-          await world.close();
-        }
-      } finally {
-        await context.close();
-      }
+    context = await browser.newContext({
+      viewport: TEXT_VIEWPORT,
+      reducedMotion: "no-preference",
+    });
+    const page = await context.newPage();
+    const response = await page.goto(url, { waitUntil: "load", timeout: LOAD_TIMEOUT_MS });
+    if (!response) return textFailure(`the browser got no document for ${url}`);
+    if (!response.ok()) {
+      return textFailure(`${url} answered HTTP ${response.status()} to the browser`);
+    }
+    const source = await response.text();
+    // A page that keeps the network busy (a poll, a stream) never goes
+    // quiet; the bounded wait ends and the scripts' time still applies.
+    await page
+      .waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS })
+      .catch(() => undefined);
+    await page.waitForTimeout(RENDER_SETTLE_MS);
+    // Opened after the waits: a meta refresh or a script's redirect in
+    // that time replaces the document, and a world opened on the old one
+    // would be gone.
+    const world = await openIsolatedWorld(page);
+    try {
+      const [sourceDom, renderedDom] = await world.evaluate(documentsOf, source);
+      return { ok: true, differences: moduleTextDifferences(sourceDom, renderedDom) };
+    } finally {
+      await world.close().catch(() => undefined);
     }
   } catch (e) {
-    // A Playwright error carries a call log after its first line; the first
-    // line says what failed.
-    const message = (e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "";
-    return failed(`could not measure ${url}: ${message}`);
+    const reason = (e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "";
+    return textFailure(`the text of ${url} after its scripts ran could not be read: ${reason}`);
+  } finally {
+    await context?.close().catch(() => undefined);
   }
-  return {
-    layout: { kind: "measured", widths },
-    renderedText: renderedText ?? textFailure(`no width read the text of ${url}`),
-  };
+}
+
+/**
+ * The `layout` check's measurement: `url` at every {@link LAYOUT_WIDTHS}
+ * width, each on a load of its own (layout-width.ts). Never throws: a
+ * width that cannot be measured is listed with why, and when none could
+ * be the layout is `failed`; the check reports each as an error, never as
+ * a clean page.
+ */
+export async function measurePageLayout(
+  browser: MeasuringBrowser,
+  url: string,
+): Promise<PageLayout> {
+  const widths: Extract<PageLayout, { kind: "measured" }>["widths"] = [];
+  const failedWidths: { width: number; message: string }[] = [];
+  for (const w of LAYOUT_WIDTHS) {
+    const result = await measureLayoutWidth(browser, url, w);
+    if (result.ok) widths.push(result.width);
+    else failedWidths.push({ width: w.width, message: result.message });
+  }
+  return widths.length === 0
+    ? layoutFailure(failedWidths.map((f) => `${f.message} at ${f.width}px`).join("; "))
+    : cappedLayout({
+        kind: "measured",
+        widths,
+        ...(failedWidths.length > 0 ? { failedWidths } : {}),
+      });
+}
+
+/**
+ * The browser's pass over a page: its text after its scripts ran, then
+ * its layout. Each is its own load, run whatever the other gave.
+ */
+export async function measurePageInBrowser(
+  browser: MeasuringBrowser,
+  url: string,
+): Promise<PageBrowser> {
+  const renderedText = await readRenderedText(browser, url);
+  const layout = await measurePageLayout(browser, url);
+  return { layout, renderedText };
 }

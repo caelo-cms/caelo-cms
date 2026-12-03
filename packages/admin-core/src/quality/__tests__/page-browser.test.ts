@@ -20,7 +20,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { launchBundledChromium } from "@caelo-cms/site-importer";
 import { LAYOUT_WIDTHS } from "../layout-measure.js";
-import { measurePageInBrowser, type PageBrowserHost } from "../page-browser.js";
+import type { MeasuringBrowser } from "../layout-width.js";
+import { measurePageInBrowser } from "../page-browser.js";
 
 const BOARD = "11111111-1111-4111-8111-111111111111";
 const ROWS = "22222222-2222-4222-8222-222222222222";
@@ -102,7 +103,24 @@ const MOTION_PAGE = page(
   })();`,
 );
 
-/** Document loads per path, to prove one load per width. */
+/**
+ * A script that, at startup, sets a full-motion visitor's page in its
+ * intro state (60px to the right, past the hidden overflow of the page)
+ * and moves it home only much later; a visitor who asked for reduced
+ * motion gets the page at rest. The layout is measured as that visitor
+ * sees it: a load with reduced motion from the start (#1906 review).
+ */
+const STARTUP_MOTION_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Intro</title>
+<style>body{margin:0;overflow-x:hidden;font:18px/1.5 sans-serif}.intro{padding:24px}.intro--start{transform:translateX(60px)}</style></head>
+<body><section class="intro" data-caelo-module-id="${INTRO}"><p class="intro__copy">${"Our team plans, designs and ships websites for small companies across the region, from the first sketch to the launch and beyond, with clear prices and no surprises along the way. ".repeat(4)}</p></section>
+<script>(function () {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  var el = document.querySelector(".intro__copy");
+  el.classList.add("intro--start");
+  setTimeout(function () { el.classList.remove("intro--start"); }, 60000);
+})();</script></body></html>`;
+
+/** Document loads per path, to prove one load per measurement. */
 const loads = new Map<string, number>();
 
 let server: ReturnType<typeof Bun.serve>;
@@ -123,6 +141,12 @@ beforeAll(async () => {
       if (path === "/rows/") return html(ROWS_PAGE);
       if (path === "/clean/") return html(CLEAN_PAGE);
       if (path === "/motion/") return html(MOTION_PAGE);
+      if (path === "/startup-motion/") return html(STARTUP_MOTION_PAGE);
+      // Fails its second load only: the text read gets the page, the
+      // 412px layout does not, the 1280px layout gets it again.
+      if (path === "/flaky/") {
+        return loads.get(path) === 2 ? new Response("busy", { status: 500 }) : html(ROWS_PAGE);
+      }
       if (path === "/plans.json")
         return Response.json([{ name: "Starter plan" }, { name: "Agency plan" }]);
       return new Response("not here", { status: 404 });
@@ -152,7 +176,7 @@ afterAll(async () => {
 
 /** The rendered-text half of one pass over `path`. */
 const captureRenderedText = async (path: string) =>
-  (await measurePageInBrowser(browser as PageBrowserHost, `${base}${path}`)).renderedText;
+  (await measurePageInBrowser(browser as MeasuringBrowser, `${base}${path}`)).renderedText;
 
 describe("measurePageInBrowser — rendered text (#1886)", () => {
   it("reports a split-flap board: the header it adds and the words its flaps take apart", async () => {
@@ -201,11 +225,12 @@ describe("measurePageInBrowser — rendered text (#1886)", () => {
 });
 
 describe("measurePageInBrowser — one pass for both checks", () => {
-  it("loads the page once per width and gives the layout and the text from those loads", async () => {
+  it("loads the page once for the text and once per layout width", async () => {
     if (!browser) return;
     loads.delete("/rows/");
-    const measured = await measurePageInBrowser(browser as PageBrowserHost, `${base}/rows/`);
-    expect(loads.get("/rows/")).toBe(LAYOUT_WIDTHS.length);
+    const measured = await measurePageInBrowser(browser as MeasuringBrowser, `${base}/rows/`);
+    // The text without reduced motion, every width with it from the start.
+    expect(loads.get("/rows/")).toBe(1 + LAYOUT_WIDTHS.length);
     expect(measured.layout.kind).toBe("measured");
     if (measured.layout.kind === "measured") {
       expect(measured.layout.widths.map((w) => w.width)).toEqual(LAYOUT_WIDTHS.map((w) => w.width));
@@ -230,9 +255,34 @@ describe("measurePageInBrowser — one pass for both checks", () => {
     });
   }, 60_000);
 
+  it("measures the layout as a reduced-motion visitor sees it, also when a script reads that once at startup", async () => {
+    if (!browser) return;
+    const measured = await measurePageInBrowser(
+      browser as MeasuringBrowser,
+      `${base}/startup-motion/`,
+    );
+    if (measured.layout.kind !== "measured") throw new Error(measured.layout.message);
+    expect(measured.layout.widths.map((w) => [w.width, w.measurement.clipped])).toEqual([
+      [412, []],
+      [1280, []],
+    ]);
+  }, 60_000);
+
+  it("runs every load whatever another gave: a failed 412px load is its own error", async () => {
+    if (!browser) return;
+    loads.delete("/flaky/");
+    const measured = await measurePageInBrowser(browser as MeasuringBrowser, `${base}/flaky/`);
+    expect(measured.renderedText.ok).toBe(true);
+    if (measured.layout.kind !== "measured") throw new Error(measured.layout.message);
+    expect(measured.layout.widths.map((w) => w.width)).toEqual([1280]);
+    expect(measured.layout.failedWidths).toEqual([
+      { width: 412, message: `${base}/flaky/ answered HTTP 500` },
+    ]);
+  }, 60_000);
+
   it("reports a page it cannot load as failed for both checks, never as a clean one", async () => {
     if (!browser) return;
-    const measured = await measurePageInBrowser(browser as PageBrowserHost, `${base}/gone/`);
+    const measured = await measurePageInBrowser(browser as MeasuringBrowser, `${base}/gone/`);
     expect(measured.layout.kind).toBe("failed");
     expect(measured.renderedText.ok).toBe(false);
   }, 60_000);

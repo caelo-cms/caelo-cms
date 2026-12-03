@@ -197,8 +197,14 @@ export async function runRenderedChecks(
   // a page past the element walk) cannot vouch for the rest: a count the
   // gate compares with an acceptance would hide every box past the cap.
   const incomplete = measured.filter((p) => p.layout.widths.some((w) => w.measurement.truncated));
+  // A width that could not be measured beside one that was: the page is
+  // checked at the widths it has, and moves no acceptance.
+  const partial = measured.filter((p) => p.layout.failedWidths !== undefined);
   const settledPageIds = measured
-    .filter((p) => !incomplete.includes(p) && p.layout.widths.every((w) => w.settled))
+    .filter(
+      (p) =>
+        !incomplete.includes(p) && !partial.includes(p) && p.layout.widths.every((w) => w.settled),
+    )
     .map((p) => p.pageId);
   const ran: ChecksOutcome["ran"] = [];
   const findings: Finding[] = [];
@@ -220,8 +226,19 @@ export async function runRenderedChecks(
         pageId: p.pageId,
         url: p.url,
         code: "check-incomplete",
-        message: `check '${entry.id}' on ${p.path}: the measurement at ${widths.join(" and ")} is not the whole count (the page cuts text in more boxes than one measurement reports, or has more than 50,000 elements outside inline SVG, more than it reads), so no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), or cut a page of that many elements down, then Stage again; the next audit names what is left.`,
+        message: `check '${entry.id}' on ${p.path}: the measurement at ${widths.join(" and ")} is not the whole count (the page cuts text in more boxes than one measurement reports, has more than 50,000 elements outside inline SVG, or is longer than the measurement scrolls through: about 36 screens, or 20 seconds of it), so no acceptance can cover the rest. Next step: fix the boxes named here (often one module's CSS fixes many), or cut a page of that many elements or that length down, then Stage again; the next audit names what is left.`,
       });
+    }
+    for (const p of partial) {
+      for (const f of p.layout.failedWidths ?? []) {
+        errors.push({
+          checkId: entry.id,
+          pageId: p.pageId,
+          url: p.url,
+          code: "check-failed",
+          message: `check '${entry.id}' on ${p.path}: the audit browser could not measure the page at ${f.width}px: ${f.message}`,
+        });
+      }
     }
     for (const p of unmeasured) {
       errors.push({

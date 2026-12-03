@@ -93,27 +93,43 @@ export interface ParallelRunnerOptions {
   readonly version?: string;
 }
 
-/** One further round of a task: a full run and the page's browser pass. */
-const FURTHER_ROUND_MS = 60_000 + 15_000 + PAGE_BROWSER_BUDGET_MS;
+/**
+ * A task's start before its first run: the container (with a cold image
+ * pull), the browser and the CPU benchmark. At least the 168 s the first
+ * round left for it before the page's browser pass grew (#1906).
+ */
+const TASK_START_MS = 170_000;
+/** One Lighthouse run at its page-load ceiling, with its browser and benchmark. */
+const RUN_MS = 75_000;
+/** A batch's floor: the audit job's own task timeout (provisioning, 5 minutes). */
+const MIN_BATCH_MS = 5 * 60_000;
 
 /**
- * Per batch: container start + browser start + CPU benchmark + one
- * Lighthouse run (Lighthouse's own page-load ceiling is ~45 s), with
- * headroom for a cold image pull; then, per further round, one more
- * Lighthouse run with its own browser and benchmark, but no container
- * start. A batch whose orders all run at once has one round, so the page
- * count does not add up; a confirmation batch gets its own budget. A
- * page's full run also makes the browser's one pass over the page
- * (page-browser.ts: its layout and its rendered text, #1886), at most
- * `PAGE_BROWSER_BUDGET_MS` (about 124 s), so a further round holds a
- * Lighthouse run at its ceiling (60 s), its browser and benchmark (15 s)
- * and that pass. The first round's 5 minutes hold the same plus about
- * 100 s for the container's start.
+ * How long a batch's execution may run: its busiest task's start, then
+ * one Lighthouse run per order it runs (task `i` of `tasksAtOnce` runs the
+ * orders `k` with `k % tasksAtOnce === i`, audit-task.ts), and for every
+ * full run (`categories: "all"`) the browser's pass over its page
+ * (page-browser.ts, at most `PAGE_BROWSER_BUDGET_MS`). The launcher sets
+ * it per execution (gcp-audit-launcher.ts); a confirmation batch gets its
+ * own. Pure.
  *
- * @param rounds - orders the busiest task runs one after another.
+ * @param orders - the batch's orders, in the order they are handed out.
+ * @param tasksAtOnce - how many tasks share them.
  */
-export function parallelAuditTimeoutMs(rounds = 1): number {
-  return 5 * 60_000 + Math.max(0, rounds - 1) * FURTHER_ROUND_MS;
+export function parallelAuditTimeoutMs(
+  orders: readonly Pick<AuditTaskOrder, "categories">[],
+  tasksAtOnce: number,
+): number {
+  const tasks = Math.max(1, Math.min(orders.length, Math.floor(tasksAtOnce)));
+  let busiest = 0;
+  for (let i = 0; i < tasks; i += 1) {
+    let ms = TASK_START_MS;
+    for (let k = i; k < orders.length; k += tasks) {
+      ms += RUN_MS + (orders[k]?.categories === "all" ? PAGE_BROWSER_BUDGET_MS : 0);
+    }
+    busiest = Math.max(busiest, ms);
+  }
+  return Math.max(MIN_BATCH_MS, busiest);
 }
 
 interface PlannedTask {
@@ -231,8 +247,14 @@ export function createParallelAuditRunner(
   > {
     let slot: LighthouseSlot;
     try {
-      // The longest the batch can take is every run in its own round.
-      const lease = Math.ceil(parallelAuditTimeoutMs(tasks.length) / 1000) + 120;
+      // The longest the batch can take is every run on one task.
+      const lease =
+        Math.ceil(
+          parallelAuditTimeoutMs(
+            tasks.map((t) => t.order),
+            1,
+          ) / 1000,
+        ) + 120;
       slot = launcher.reserve
         ? await launcher.reserve(tasks.length, lease)
         : { tasks: tasks.length, release: async () => {} };
@@ -278,7 +300,12 @@ export function createParallelAuditRunner(
     }
 
     const results = new Map<number, AuditTaskResult>();
-    const timeoutMs = options.timeoutMs ?? parallelAuditTimeoutMs(Math.ceil(tasks.length / atOnce));
+    const timeoutMs =
+      options.timeoutMs ??
+      parallelAuditTimeoutMs(
+        tasks.map((t) => t.order),
+        atOnce,
+      );
     const deadline = now() + timeoutMs;
     for (;;) {
       const read = await readPending(launcher, tasks, results);

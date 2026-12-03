@@ -62,6 +62,27 @@ import { z } from "zod";
 export interface ClippedTextOptions {
   /** Most entries reported per list; the rest is counted as `truncated`. */
   readonly maxItems?: number;
+  /**
+   * Judge only the text lines in this band of the screen (client px, from
+   * the top of the viewport), for a measurement taken step by step while
+   * the page is scrolled through (the audit, quality/page-browser.ts): a
+   * line counts at the scroll position where it is in view, never while it
+   * is above or below the screen, where a reveal that hides again
+   * (`IntersectionObserver` without `once`) has put it back in its hidden
+   * state. A line is placed at its middle, kept within the box that clips
+   * it (a hidden rest below a pill is placed at the pill's bottom edge).
+   * Absent: every line, wherever it is (`screenshot_page`'s one render).
+   * The page-wide check (a page wider than the screen) ignores the band.
+   */
+  readonly band?: { readonly top: number; readonly bottom: number };
+  /**
+   * Add this measurement's cuts to those of earlier calls that passed the
+   * same name, and report them all: a box is counted once however many
+   * steps saw it cut. The cuts are kept on the page's window under that
+   * name, in the world the measurement runs in (the audit's isolated
+   * world, where the page's scripts cannot reach them).
+   */
+  readonly accumulate?: string;
 }
 
 /** The largest pixel value a measurement reports (the wire schema's bound). */
@@ -204,6 +225,7 @@ export function measureClippedText(
   // and a value past the bound would fail the whole result.
   const MAX_PX = 100_000;
   const maxItems = options.maxItems ?? 50;
+  const band = options.band;
   const clampPx = (v: number): number => Math.min(MAX_PX, Math.max(0, Math.round(v)));
   // The layout viewport: on an emulated phone it stays the device width
   // (with `width=device-width`) when content overflows, and it leaves out
@@ -824,7 +846,33 @@ export function measureClippedText(
     severity: "error" | "warning" | "info";
     overflow: string;
   }
-  const cuts = { x: new Map<Element, Cut>(), y: new Map<Element, Cut>() };
+  // Earlier steps' cuts when accumulating (`options.accumulate`).
+  interface Accumulated {
+    x: Map<Element, Cut>;
+    y: Map<Element, Cut>;
+    truncated: boolean;
+  }
+  const holder = w as unknown as Record<string, Accumulated | undefined>;
+  const kept = options.accumulate ? holder[options.accumulate] : undefined;
+  const cuts: Accumulated = kept ?? { x: new Map(), y: new Map(), truncated: false };
+  if (options.accumulate) holder[options.accumulate] = cuts;
+  // Where a line sits on the screen when only a band counts: its middle,
+  // within the client box of the innermost box that clips it.
+  const boxRects = new Map<Element, DOMRect>();
+  const inBand = (line: DOMRect, chain: readonly Element[]): boolean => {
+    if (!band) return true;
+    let y = (line.top + line.bottom) / 2;
+    const inner = chain[0];
+    if (inner) {
+      let r = boxRects.get(inner);
+      if (!r) {
+        r = inner.getBoundingClientRect();
+        boxRects.set(inner, r);
+      }
+      y = Math.min(Math.max(y, r.top), r.bottom);
+    }
+    return y >= band.top && y < band.bottom;
+  };
   const record = (
     axis: "x" | "y",
     el: Element,
@@ -880,6 +928,7 @@ export function measureClippedText(
       range.selectNodeContents(node);
       const lines = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
       for (const line of lines) {
+        if (!inBand(line, chain)) continue;
         let settled = false;
         // Set once a box bounds the line's height (it scrolls the line out
         // of its window, or lets it run below): the boxes around it never
@@ -1015,6 +1064,9 @@ export function measureClippedText(
     ...clipped.filter((c) => c.severity === "info").slice(0, Math.max(0, 200 - shownCuts.length)),
   ];
 
+  // A walk cut short in an earlier step leaves the accumulated count short.
+  if (truncatedWalk) cuts.truncated = true;
+
   // 2. A page wider than the screen: it scrolls sideways, and the outermost
   //    elements that reach past the edge (inside no box that clips them,
   //    never in or at `position: fixed`, which does not scroll) are named.
@@ -1064,7 +1116,7 @@ export function measureClippedText(
     viewportWidth: Math.min(MAX_PX, Math.max(1, Math.round(viewportWidth))),
     clipped: reported,
     pageOverflow,
-    truncated: truncatedWalk || cutBoxes.length > maxItems,
+    truncated: cuts.truncated || cutBoxes.length > maxItems,
   };
 }
 

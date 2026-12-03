@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
+import { PERFORMANCE_RUNS, QUALITY_AUDIT_PAGE_CAP } from "../../ops/quality/lifecycle.js";
+import { JOB_TIMING } from "../../reporting-jobs/protocol.js";
 import { pickOrders, readdress } from "../audit-task.js";
 import {
   type AuditTaskBatch,
@@ -21,6 +23,7 @@ import {
   planConfirmationTasks,
 } from "../parallel-runner.js";
 import { QUALITY_CATEGORIES } from "../ratchet.js";
+import { MEDIAN_RUNS } from "../run-selection.js";
 import { recordedRuns } from "./fixtures/sample-metrics.js";
 
 const JOB_ID = "00000000-0000-4000-8000-000000000001";
@@ -395,7 +398,8 @@ describe("createParallelAuditRunner", () => {
 
   it("waits a narrower batch's rounds out instead of timing out after one run's time", async () => {
     // 6 runs, 2 at once: 3 rounds. The batch finishes after 7 polls of a
-    // minute, beyond the 5 minutes one round has, within the 11.6 of three.
+    // minute, beyond the 5 minutes of a batch's floor, within the about 10
+    // its busiest task may take.
     const launcher = fakeLauncher(
       (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
       7,
@@ -413,10 +417,12 @@ describe("createParallelAuditRunner", () => {
       },
     })(job);
     expect(result.ok).toBe(true);
-    // A further round holds a full run (60 s), its browser and benchmark
-    // (15 s) and the page's browser pass (page-browser.ts).
-    expect(parallelAuditTimeoutMs(3)).toBe(300_000 + 2 * (75_000 + PAGE_BROWSER_BUDGET_MS));
-    expect(parallelAuditTimeoutMs()).toBe(300_000);
+    // Each task: its start (170 s), three runs (75 s each) and the browser's
+    // pass over the one page it runs in full (page-browser.ts).
+    const orders = planAuditTasks(job, JOB_ID).map((t) => t.order);
+    expect(parallelAuditTimeoutMs(orders, 2)).toBe(170_000 + 3 * 75_000 + PAGE_BROWSER_BUDGET_MS);
+    // One Performance run: the audit job's 5-minute floor.
+    expect(parallelAuditTimeoutMs(orders.slice(1, 2), 1)).toBe(300_000);
     // #1776 — the batch ran as wide as it booked, and gave its CPU back.
     expect(launcher.widths).toEqual([2]);
     expect(launcher.booked).toEqual([{ wanted: 6, released: true }]);
@@ -622,5 +628,30 @@ describe("assemble — the rendered text of the page's full run (#1886)", () => 
       expect(e.message).toContain("bug_report");
     }
     expect(result.pageErrors).toHaveLength(job.pages.length);
+  });
+});
+
+describe("parallelAuditTimeoutMs — the audit's batches fit its job (#1906 review)", () => {
+  it("never lets a grant, down to one task, add batches above the audit job's longest run", () => {
+    // The largest audit: QUALITY_AUDIT_PAGE_CAP pages, PERFORMANCE_RUNS each,
+    // then confirmation runs up to MEDIAN_RUNS for every page.
+    const pages = Array.from({ length: QUALITY_AUDIT_PAGE_CAP }, (_, i) => ({
+      pageId: `00000000-0000-4000-8000-00000000000${i}`,
+      url: `http://x/${i}/`,
+    }));
+    const largest: AuditJob = { ...job, pages, performanceRuns: PERFORMANCE_RUNS };
+    const first = planAuditTasks(largest, JOB_ID).map((t) => t.order);
+    const confirmation = Array.from(
+      { length: QUALITY_AUDIT_PAGE_CAP * (MEDIAN_RUNS - PERFORMANCE_RUNS) },
+      () => ({ categories: "performance" as const }),
+    );
+    const limit = JOB_TIMING.quality_audit.maxRunSeconds * 1000;
+    for (let width = 1; width <= first.length; width += 1) {
+      for (let again = 1; again <= confirmation.length; again += 1) {
+        const total =
+          parallelAuditTimeoutMs(first, width) + parallelAuditTimeoutMs(confirmation, again);
+        expect(total).toBeLessThanOrEqual(limit);
+      }
+    }
   });
 });

@@ -24,7 +24,8 @@ import {
 } from "@caelo-cms/shared";
 import { launchBundledChromium } from "@caelo-cms/site-importer";
 import { LAYOUT_WIDTHS } from "../layout-measure.js";
-import { measurePageInBrowser, type PageBrowserHost } from "../page-browser.js";
+import { type MeasuringBrowser, scrollSteps } from "../layout-width.js";
+import { measurePageLayout } from "../page-browser.js";
 import { CARD_MODULE_ID, clippedHomepage, WRAPPED_CODE_CSS } from "./fixtures/clipped-homepage.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: opaque Playwright Browser handle (launchBundledChromium)
@@ -990,13 +991,12 @@ describe("measureClippedTextWhenFontsReady — the operator's capture frame", ()
 });
 
 /**
- * The layout half of the audit browser's one pass over `url`
- * (page-browser.ts), which also reads the page's text (page-browser.test.ts).
+ * The layout half of the audit browser's pass over `url` (page-browser.ts),
+ * which also reads the page's text (page-browser.test.ts).
  */
-const layoutOf = async (url: string) =>
-  (await measurePageInBrowser(browser as PageBrowserHost, url)).layout;
+const layoutOf = (url: string) => measurePageLayout(browser as MeasuringBrowser, url);
 
-describe("measurePageInBrowser — the layout the audit browser measures", () => {
+describe("measurePageLayout — the layout the audit browser measures", () => {
   it("measures at Lighthouse's mobile emulation, the one its runs use", async () => {
     const specifier = "lighthouse/core/config/constants.js";
     const { screenEmulationMetrics } = (await import(specifier)) as {
@@ -1028,9 +1028,10 @@ describe("measurePageInBrowser — the layout the audit browser measures", () =>
         expect(w.measurement.clipped[0]?.selector).toBe(".feature-card__code code");
       }
       const missing = await layoutOf(`${server.base}/gone`);
+      // Every width is its own load, and says why it has no measurement.
       expect(missing).toEqual({
         kind: "failed",
-        message: `${server.base}/gone answered HTTP 404 at 412px`,
+        message: `${server.base}/gone answered HTTP 404 at 412px; ${server.base}/gone answered HTTP 404 at 1280px`,
       });
     } finally {
       server.stop();
@@ -1247,4 +1248,89 @@ document.getAnimations = function () { throw new Error("no animations for you");
       server.stop();
     }
   }, 60_000);
+
+  it("judges a reveal that hides again off screen where it is in view, above and below the screen (#1906 review)", async () => {
+    if (!browser) return;
+    // AOS `mirror` / an IntersectionObserver without `once`: off screen the
+    // text is back in its hidden state, shifted 60px right by a transform
+    // only (opacity stays), which reads as text cut at the page's edge
+    // wherever it is not in view. A visitor sees it only in view, revealed.
+    const PARA =
+      "Our team plans, designs and ships websites for small companies across the region, from the first sketch to the launch and beyond, with clear prices and no surprises along the way.";
+    const sections = [1, 2, 3, 4, 5]
+      .map(
+        (n) =>
+          `<section data-caelo-module-id="5555555${n}-5555-4555-8555-555555555555"><p class="aos">${PARA}</p></section>`,
+      )
+      .join("");
+    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>t</title>
+<style>body{margin:0;overflow-x:hidden;font:18px/1.5 sans-serif}section{padding:40px 24px;min-height:900px}
+.aos{transition:transform .5s}.aos.pre{transform:translateX(60px)}.aos.pre.in{transform:none}</style></head><body>
+${sections}
+<script>(function(){
+  var els = document.querySelectorAll('.aos');
+  els.forEach(function(e){ e.classList.add('pre'); });
+  var io = new IntersectionObserver(function(es){ es.forEach(function(e){ e.target.classList.toggle('in', e.isIntersecting); }); });
+  els.forEach(function(e){ io.observe(e); });
+})();</script></body></html>`;
+    const server = serve({ "/": () => htmlResponse(page) });
+    try {
+      const layout = await layoutOf(`${server.base}/`);
+      if (layout.kind !== "measured") throw new Error(layout.message);
+      expect(layout.widths.map((w) => [w.width, w.measurement.clipped])).toEqual([
+        [412, []],
+        [1280, []],
+      ]);
+    } finally {
+      server.stop();
+    }
+  }, 60_000);
+
+  it("still finds a cut that shows in view: the incident's pill far down a long page", async () => {
+    if (!browser) return;
+    // The pill lies below several screens of text, so only a step that
+    // scrolled to it sees it.
+    const filler = `<div style="height:3000px"></div>`;
+    const page = clippedHomepage().replace("<body>", `<body>${filler}`);
+    const server = serve({ "/": () => htmlResponse(page) });
+    try {
+      const layout = await layoutOf(`${server.base}/`);
+      if (layout.kind !== "measured") throw new Error(layout.message);
+      for (const w of layout.widths) {
+        expect(w.measurement.clipped[0]?.selector).toBe(".feature-card__code code");
+        expect(w.measurement.truncated).toBe(false);
+      }
+    } finally {
+      server.stop();
+    }
+  }, 60_000);
+});
+
+describe("scrollSteps — the measurement's steps through a page", () => {
+  it("measures a page of one screen in one step that judges every line", () => {
+    expect(scrollSteps(800, 0)).toEqual({
+      steps: [{ at: 0, top: -1e9, bottom: 1e9 }],
+      capped: false,
+    });
+  });
+
+  it("gives every line of a longer page one band, the first open upwards and the last downwards", () => {
+    const { steps, capped } = scrollSteps(800, 1700);
+    expect(capped).toBe(false);
+    expect(steps.map((s) => s.at)).toEqual([0, 480, 960, 1440, 1700]);
+    expect(steps[0]?.top).toBe(-1e9);
+    expect(steps.at(-1)?.bottom).toBe(1e9);
+    for (let i = 1; i < steps.length; i += 1) {
+      expect(steps[i]?.top).toBe(steps[i - 1]?.bottom as number);
+    }
+    // A middle band is the screen's middle: 160px to 640px of it.
+    expect(steps[1]).toEqual({ at: 480, top: 640, bottom: 1120 });
+  });
+
+  it("stops at its cap and says the page was not measured to its end", () => {
+    const { steps, capped } = scrollSteps(800, 100_000);
+    expect(capped).toBe(true);
+    expect(steps).toHaveLength(60);
+    expect(steps.at(-1)?.bottom).toBeLessThan(1e9);
+  });
 });

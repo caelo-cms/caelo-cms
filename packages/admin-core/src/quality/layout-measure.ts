@@ -4,14 +4,15 @@
  * The layout measurement of an audited page (the core `layout` check,
  * checks/layout.ts): text cut off inside its box and a page wider than the
  * screen, measured with `measureClippedText` (@caelo-cms/shared) at two
- * widths.
+ * widths. This file holds its widths, its wire shape and the page
+ * functions that settle a page; layout-width.ts measures one width, and
+ * page-browser.ts runs every width next to the rendered-text read (#1886).
  *
- * It runs in the audit browser's one pass over a page after its Lighthouse
- * runs (page-browser.ts, which also reads the page's text after its scripts
- * ran for #1886): the parallel audit task on Google Cloud, the in-process
- * child on self-hosted installs. That browser already loads every page the
- * audit renders, and it is the only browser an audit may start: the
- * audit's own job passes IAP and runs none (CLAUDE.md §11.B, Tier 5).
+ * It runs in the audit browser after a page's Lighthouse runs: the
+ * parallel audit task on Google Cloud, the in-process child on self-hosted
+ * installs. That browser already loads every page the audit renders, and
+ * it is the only browser an audit may start: the audit's own job passes
+ * IAP and runs none (CLAUDE.md §11.B, Tier 5).
  *
  * Widths: Lighthouse's mobile device (the same emulation its runs use, so
  * a finding and a Lighthouse score describe one phone) and 1280px, the
@@ -19,13 +20,14 @@
  *
  * A finding must never depend on how far an animation got: a slide-in
  * reveal starts 60px to the right and reads as text cut at the screen's
- * edge until it ran. So each width is measured with reduced motion, after
- * the page was scrolled through once (scroll-triggered reveals run) and its
- * animations finished ({@link settleForLayout}). A width that did not
- * settle (fonts still loading, animations still being started) is marked,
- * and the acceptance ratchet leaves the page alone (checks/runner.ts).
+ * edge until it ran. So each width is loaded with reduced motion, the page
+ * scrolled through once (scroll-triggered reveals run) and its animations
+ * finished ({@link settleForLayout}), and then measured step by step while
+ * scrolled through again (layout-width.ts). A width that did not settle
+ * (fonts still loading, animations still being started) is marked, and the
+ * acceptance ratchet leaves the page alone (checks/runner.ts).
  *
- * Both page functions run in an isolated world of the page
+ * The page functions run in an isolated world of the page
  * (`openIsolatedWorld`), so the page's own scripts cannot replace what they
  * call.
  */
@@ -93,6 +95,23 @@ export const pageLayoutSchema = z.discriminatedUnion("kind", [
         )
         .min(1)
         .max(4),
+      /**
+       * Widths that could not be measured while others were (each width is
+       * its own load): each is an error of the check on the page, and the
+       * page moves no acceptance.
+       */
+      failedWidths: z
+        .array(
+          z
+            .object({
+              width: z.number().int().min(1).max(10_000),
+              message: z.string().min(1).max(LAYOUT_MESSAGE_MAX),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(4)
+        .optional(),
     })
     .strict(),
   /** The page could not be measured (did not load, the script failed). */
@@ -123,6 +142,12 @@ export interface LayoutSettling {
   readonly fontsLoaded: boolean;
   /** Animations still running when it gave up (started again and again). */
   readonly running: number;
+  /** Where the page's scroller stands afterwards (CSS px from its top). */
+  readonly scrollTop: number;
+  /** The scroller's visible height: the screen the visitor sees. */
+  readonly view: number;
+  /** How far the scroller can scroll (its top at the page's end). */
+  readonly maxScroll: number;
 }
 
 /**
@@ -135,12 +160,16 @@ export interface LayoutSettling {
  * measured at rest), in rounds, since a finished animation can start the
  * next. Bounded by `maxMs`.
  *
- * The page stays scrolled to the end: a reveal that hides again when it
- * is scrolled back below the screen (`once: false`) stays revealed there.
+ * The page stays scrolled to the end. With `at`, the page is not scrolled
+ * through: it is scrolled to `at` (one step of the measurement's own
+ * scroll-through, quality/page-browser.ts) and what that starts (a reveal
+ * coming back into view) is finished the same way, the repeating motion
+ * it finds added to what earlier steps found.
  */
 export async function settleForLayout(options: {
   readonly maxMs: number;
   readonly fontMs: number;
+  readonly at?: number;
 }): Promise<LayoutSettling> {
   const start = performance.now();
   const left = (): number => options.maxMs - (performance.now() - start);
@@ -180,15 +209,24 @@ export async function settleForLayout(options: {
       scrollers.push(body);
     }
   }
-  for (const el of scrollers) {
-    const view = el === root ? window.innerHeight : el.clientHeight;
-    const step = Math.max(100, Math.floor(view * 0.75));
-    for (let i = 0; i < 400 && left() > 0; i += 1) {
-      const before = el.scrollTop;
-      el.scrollTo({ top: before + step, behavior: "instant" });
-      await frame();
-      if (el.scrollTop <= before) break;
+  // The scroller that moves the page: the window, unless only <body> scrolls.
+  const main =
+    scrollers.length > 1 && root.scrollHeight <= root.clientHeight + 1
+      ? (scrollers[1] as Element)
+      : root;
+  const viewOf = (el: Element): number => (el === root ? window.innerHeight : el.clientHeight);
+  if (options.at === undefined) {
+    for (const el of scrollers) {
+      const step = Math.max(100, Math.floor(viewOf(el) * 0.75));
+      for (let i = 0; i < 400 && left() > 0; i += 1) {
+        const before = el.scrollTop;
+        el.scrollTo({ top: before + step, behavior: "instant" });
+        await frame();
+        if (el.scrollTop <= before) break;
+      }
     }
+  } else {
+    main.scrollTo({ top: options.at, behavior: "instant" });
   }
   await frame();
   const active = (): Animation[] =>
@@ -203,10 +241,14 @@ export async function settleForLayout(options: {
   // range is sampled from the animation itself, over one iteration.
   const MOVES =
     /^(transform|translate|scale|rotate|left|right|top|bottom|inset|margin|width|height|offset)/i;
-  const motion = new Map<Element, { x: number; y: number }>();
-  (
-    window as unknown as { __caeloSettledMotion?: Map<Element, { x: number; y: number }> }
-  ).__caeloSettledMotion = motion;
+  const holder = window as unknown as {
+    __caeloSettledMotion?: Map<Element, { x: number; y: number }>;
+  };
+  const motion =
+    options.at !== undefined && holder.__caeloSettledMotion
+      ? holder.__caeloSettledMotion
+      : new Map<Element, { x: number; y: number }>();
+  holder.__caeloSettledMotion = motion;
   const markMotion = (a: Animation): void => {
     const effect = a.effect as KeyframeEffect | null;
     const target = effect?.target;
@@ -274,6 +316,9 @@ export async function settleForLayout(options: {
     settled: fontsLoaded && fontsAfter && running === 0,
     fontsLoaded: fontsLoaded && fontsAfter,
     running,
+    scrollTop: main.scrollTop,
+    view: viewOf(main),
+    maxScroll: Math.max(0, main.scrollHeight - viewOf(main)),
   };
 }
 

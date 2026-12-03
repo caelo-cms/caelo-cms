@@ -6,6 +6,7 @@ import type { AuditTaskBatch } from "../audit-task-protocol.js";
 import { executionProgress, gcpAuditLauncher } from "../gcp-audit-launcher.js";
 import { runAuditJob } from "../lighthouse-runner.js";
 import { lighthouseRunnerFromEnv } from "../lighthouse-runner-select.js";
+import { PAGE_BROWSER_BUDGET_MS } from "../page-browser.js";
 
 const JOB = "projects/acme/locations/europe-west1/jobs/caelo-production-audit";
 
@@ -60,7 +61,8 @@ describe("gcpAuditLauncher", () => {
     expect(calls[0]?.url).toBe(`https://run.googleapis.com/v2/${JOB}:run`);
     const overrides = (calls[0] as { body: { overrides: Record<string, unknown> } }).body.overrides;
     expect(overrides.taskCount).toBe(2);
-    expect(overrides.timeout).toBe("300s");
+    // A task's start, one full run and the browser's pass over its page.
+    expect(overrides.timeout).toBe(`${(170_000 + 75_000 + PAGE_BROWSER_BUDGET_MS) / 1000}s`);
     expect(overrides.containerOverrides).toEqual([
       {
         env: [
@@ -92,9 +94,9 @@ describe("gcpAuditLauncher", () => {
     const overrides = (calls[0] as { body: { overrides: Record<string, unknown> } }).body.overrides;
     // 15 runs on 6 tasks: the busiest task runs 3 one after another.
     expect(overrides.taskCount).toBe(6);
-    // Five minutes, then two further rounds of a full run and the page's
-    // browser pass (parallel-runner.ts `parallelAuditTimeoutMs`).
-    expect(overrides.timeout).toBe("698s");
+    // The busiest task starts, then runs three full runs, each with the
+    // browser's pass over its page (parallel-runner.ts `parallelAuditTimeoutMs`).
+    expect(overrides.timeout).toBe(`${(170_000 + 3 * (75_000 + PAGE_BROWSER_BUDGET_MS)) / 1000}s`);
   });
 
   it("refuses a value that is not a Cloud Run job name, or no width", async () => {

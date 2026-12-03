@@ -309,6 +309,29 @@ describe("runRenderedChecks", () => {
     expect(out.ran[0]?.pageIds).toEqual([]);
   });
 
+  it("checks a page at the width it has when another failed, with that width's own error (#1906 review)", async () => {
+    const out = await runRenderedChecks(registry.renderedChecks(), [
+      {
+        pageId: PAGE,
+        path: "/",
+        url: "u",
+        layout: {
+          kind: "measured",
+          widths: [at(1280, { clipped: [pill(19)] })],
+          failedWidths: [{ width: 412, message: "https://staging.example/ answered HTTP 500" }],
+        },
+      },
+    ]);
+    // The width that loaded is checked; the one that did not is an error of
+    // its own, and the page moves no acceptance.
+    expect(out.findings.map((f) => [f.ruleId, f.pageId])).toEqual([["layout/clipped-text", PAGE]]);
+    expect(out.errors.map((e) => [e.code, e.pageId])).toEqual([["check-failed", PAGE]]);
+    expect(out.errors[0]?.message).toContain(
+      "at 412px: https://staging.example/ answered HTTP 500",
+    );
+    expect(out.ran[0]?.pageIds).toEqual([]);
+  });
+
   it("rejects a finding about a page it did not measure, or about no page", async () => {
     const stray = new CheckRegistry();
     stray.registerRendered(
