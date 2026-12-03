@@ -23,6 +23,28 @@ import { execute } from "@caelo-cms/query-api";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { EXTERNAL_OPS, registerExternalPluginOps } from "./external-ops.js";
 import { isPublicSideHost, readPublishedApprovalState } from "./published-state.js";
+import { ExternalDeclarationUnavailableError } from "./runtime-health.js";
+
+/** How the manifest schema words the refusal of a field a release removed (`z.never`). */
+const REMOVED_FIELD_RE = /^\S+ was removed \(#\d+\): /;
+
+/**
+ * Parse an approved artifact's stored manifest. #1895 — an artifact an
+ * older release approved may name a field this release removed (the static
+ * render): that is the artifact's state, not a Caelo defect, so it is
+ * refused like a declaration no installed plugin can make (recorded for
+ * the Owner, no bug-intake report, the message naming the next step). Any
+ * other refusal stays the error it is.
+ */
+function parseApprovedManifest(manifest: unknown) {
+  const parsed = pluginManifest.safeParse(manifest);
+  if (parsed.success) return parsed.data;
+  const messages = parsed.error.issues.map((i) => i.message);
+  if (messages.every((m) => REMOVED_FIELD_RE.test(m))) {
+    throw new ExternalDeclarationUnavailableError(`${messages.join("; ")}.`);
+  }
+  throw parsed.error;
+}
 
 export interface ExternalApproval {
   readonly artifactDigest: string;
@@ -95,7 +117,7 @@ export async function readExternalApproval(opts: {
   infra: PluginHostInfra;
   systemActorId: string;
 }): Promise<ExternalApproval> {
-  const manifest = pluginManifest.parse(opts.manifest);
+  const manifest = parseApprovedManifest(opts.manifest);
   const state = await approvalState(opts.infra, opts.systemActorId, opts.pluginId);
   if (!state.active || state.artifactDigest === null) {
     throw new Error(
