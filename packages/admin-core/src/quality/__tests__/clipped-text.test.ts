@@ -918,6 +918,37 @@ describe("measureClippedText — Codex on 712f615a1", () => {
   });
 });
 
+describe("measureClippedText — Codex on 6ab98ac6f", () => {
+  it("finds a line cut at the left edge of a left-to-right box, which adds no scroll overflow", async () => {
+    if (!browser) return;
+    // Content aligned to the end that does not fit runs out of the box's
+    // start side: a flex row packed at its end, a right-to-left block in a
+    // left-to-right box. (`text-align: right` alone does not do it in
+    // Chromium: a line too long for its box starts at the left edge and
+    // overflows to the right, which `scrollWidth` counts.)
+    for (const css of [
+      ".cut{width:150px;overflow:hidden;display:flex;justify-content:flex-end;white-space:nowrap}",
+      ".cut{width:150px;overflow:hidden;white-space:nowrap} .cut span{display:block;direction:rtl}",
+    ]) {
+      const { result, raw } = await measure(
+        page(
+          css,
+          `<div class="cut"><span>The start of this label runs past the box's left edge</span></div>`,
+        ),
+        DESKTOP,
+        ".cut",
+      );
+      // The box reports no scrollable overflow at all...
+      expect(raw).toEqual([0]);
+      // ...and the line is still cut, at its start.
+      expect(result.clipped.map((c) => [c.selector, c.axis, c.severity])).toEqual([
+        [".cut", "x", "error"],
+      ]);
+      expect(result.clipped[0]?.px).toBeGreaterThan(100);
+    }
+  });
+});
+
 describe("measureClippedTextWhenFontsReady — the operator's capture frame", () => {
   // A real web font, served slowly: monospace `i` is twice as wide as a
   // serif one, so the line fits in the fallback and is cut in the font.

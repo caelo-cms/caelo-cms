@@ -429,9 +429,11 @@ export function measureClippedText(
     if (s.display === "inline" || s.display === "contents") return;
     if (s.overflowX === "visible" && s.overflowY === "visible") return;
     if (el.clientWidth < 4 || el.clientHeight < 4) return;
-    const cutsX =
-      CUTTING.has(s.overflowX) &&
-      (s.overflowX === "clip" || el.scrollWidth > el.clientWidth + TOLERANCE);
+    // Every box whose overflow-x clips: a line that runs past its left
+    // edge in a left-to-right box (`text-align: right` with `nowrap`, a
+    // negative margin) adds nothing to `scrollWidth`, so overflow there is
+    // found only by the line boxes themselves (Codex on 6ab98ac6f).
+    const cutsX = CUTTING.has(s.overflowX);
     const overY = s.overflowY === "clip" || el.scrollHeight > el.clientHeight + TOLERANCE;
     const y = !overY
       ? null
