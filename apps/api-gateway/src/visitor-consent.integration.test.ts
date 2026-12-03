@@ -850,3 +850,56 @@ describe("behind Firebase Hosting, which forwards only __session (#1343)", () =>
     expect((await voteIds("p-firebase")).at(-1)).toBeNull();
   });
 });
+
+/**
+ * #451, epic #1893 — record_consent is a declaration the gateway runs: a
+ * decision is checked against the policy version and the category keys
+ * the admin RELEASED (consent-manager's `settings` and `categories` are
+ * `publish release` tables), never against the admin's draft.
+ */
+describe("record_consent checks a decision against the released policy", () => {
+  async function stored(): Promise<number> {
+    return (await publicRows("consent-manager", "consent_log")).length;
+  }
+
+  it("refuses a malformed decision, an unknown category and an outdated version, storing nothing", async () => {
+    const before = await stored();
+    for (const body of [
+      // A consent row is evidence; one with the wrong shape looks like proof.
+      { consentId: CONSENT_ID, granted: "everything", policyVersion: 1 },
+      { consentId: CONSENT_ID, granted: ["necessary", "crypto-mining"], policyVersion: 1 },
+      { consentId: CONSENT_ID, granted: ["necessary"], policyVersion: 99 },
+    ]) {
+      const r = await handleRequest(post(RECORD, body, [DECLINED]));
+      expect(r.ok).toBe(false);
+      expect(r.headers.getSetCookie()).toEqual([]);
+    }
+    expect(await stored()).toBe(before);
+  });
+
+  it("takes a new policy version with Publish live, not with the admin's write", async () => {
+    const at = (version: number) =>
+      handleRequest(
+        post(RECORD, { consentId: CONSENT_ID, granted: ["necessary"], policyVersion: version }, [
+          DECLINED,
+        ]),
+      );
+    try {
+      // The Owner's bump lands on the admin; live pages still ask under 1.
+      const updated = await asAdmin(
+        async (tx) =>
+          (await tx`UPDATE plugin_consent_manager.settings SET policy_version = 2 RETURNING id`) as unknown[],
+        "consent-manager",
+      );
+      expect(updated).toHaveLength(1);
+      await expectStatus(await at(1), 200);
+      expect((await at(2)).ok).toBe(false);
+      // The release ships the new version with the pages that ask for it.
+      await publish();
+      expect((await at(1)).ok).toBe(false);
+      await expectStatus(await at(2), 200);
+    } finally {
+      await setPolicyVersion(1);
+    }
+  });
+});
