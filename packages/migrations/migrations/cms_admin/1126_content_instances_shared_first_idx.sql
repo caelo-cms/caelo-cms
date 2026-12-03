@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- caelo:no-transaction
 --
--- 1102 — content instances in the order `list_content_instances` shows
+-- 1126 — content instances in the order `list_content_instances` shows
 -- them (#1853, #1269).
 --
 -- The AI tool read every instance of the site with its usage and ranked

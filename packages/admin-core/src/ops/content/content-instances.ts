@@ -780,7 +780,7 @@ export const listContentInstancesOp = withHumanisedLinks(
         });
       }
       // The group key of `shared-first`, exactly the expression of the
-      // index that serves it (migration 1102): false = named, sorted first.
+      // index that serves it (migration 1126): false = named, sorted first.
       const privateKey = sql`(ci.slug IS NULL AND ci.display_name IS NULL AND ci.purpose IS NULL)`;
       const afterFilter = (key: KeysetAfter | null) =>
         !key
