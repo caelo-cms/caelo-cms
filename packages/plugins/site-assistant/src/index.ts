@@ -320,7 +320,9 @@ async function legacyMarkupFindings(ctx: Ctx): Promise<PluginAuditFinding[]> {
   return [
     {
       rule: "assistant-markup-outdated",
-      severity: "warning",
+      // Epic #1893 — pages that lost their rating buttons never ship
+      // silently: the finding blocks Publish live like every error.
+      severity: "error",
       message: `Assistant markup outdated: module(s) ${stale.slice(0, 5).join(", ")}${stale.length > 5 ? ` and ${stale.length - 5} more` : ""} still hold the old placeholder <div ${LEGACY_PLACEHOLDER} …></div>, which nothing fills any more, so visitors see no rating buttons there even while feedback is kept.`,
       fix: {
         tool: "update_modules_many",

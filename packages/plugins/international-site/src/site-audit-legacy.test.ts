@@ -22,7 +22,7 @@ describe("the outdated language switcher", () => {
       },
     ]);
     expect(findings.map((f) => [f.rule, f.severity, f.fix?.tool])).toEqual([
-      ["language-switcher-outdated", "warning", "insert_module_template"],
+      ["language-switcher-outdated", "error", "insert_module_template"],
     ]);
     expect(findings[0]?.message).toContain("header");
     expect(findings[0]?.message).not.toContain("switcher,");
