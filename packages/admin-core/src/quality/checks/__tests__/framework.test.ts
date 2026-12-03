@@ -155,11 +155,55 @@ describe("runFindingChecks", () => {
       NO_PROBE_BUILD,
       { at: 5_000, now: () => clock },
     );
-    // The first call ran and used up the time; the second was not started.
+    // The first call ran and used up the time; the second was not started,
+    // and the check says so once, as a whole.
     expect(seen).toEqual(["/"]);
-    expect(r.errors.map((e) => [e.checkId, e.pageId])).toEqual([["pc", P2]]);
+    expect(r.errors.map((e) => [e.checkId, e.pageId])).toEqual([["pc", undefined]]);
+    expect(r.errors[0]?.message).toContain(
+      "1 of its 2 page calls were not run (the first on /about)",
+    );
     expect(r.errors[0]?.message).toContain("the audit's time for its findings checks ran out");
     expect(r.errors[0]?.message).toContain("Next step:");
+  });
+
+  it("keeps the report small however many calls the deadline skips: one error per check", async () => {
+    const many = Array.from({ length: 50_000 }, (_, i) =>
+      page(`00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, `/p${i}`, "<html></html>"),
+    );
+    const registry = new CheckRegistry();
+    for (const id of ["pa", "pb"]) {
+      registry.register({ id, title: id, scope: "page", run: () => [] }, CORE);
+    }
+    registry.register({ id: "sc", title: "sc", scope: "site", run: () => [] }, CORE);
+    const r = await runFindingChecks(registry.findingChecks(), many, NO_PROBE_BUILD, {
+      at: 0,
+      now: () => 1,
+    });
+    expect(r.errors.map((e) => e.checkId)).toEqual(["pa", "pb", "sc"]);
+    expect(r.errors[0]?.message).toContain("50000 of its 50000 page calls were not run");
+    expect(JSON.stringify(r.errors).length).toBeLessThan(2_000);
+  });
+
+  it("fetches no page past the deadline, and names the rest in one error", async () => {
+    let fetches = 0;
+    const fetched = await fetchStagedPages(
+      Array.from({ length: 1_000 }, (_, i) => ({
+        pageId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        path: `/p${i}`,
+        url: `http://s.test/p${i}`,
+      })),
+      (async () => {
+        fetches += 1;
+        return new Response("<html></html>");
+      }) as unknown as typeof fetch,
+      { at: 0, now: () => 1 },
+    );
+    expect(fetches).toBe(0);
+    expect(fetched.pages).toEqual([]);
+    expect(fetched.errors.map((e) => e.code)).toEqual(["page-fetch-deadline"]);
+    expect(fetched.errors[0]?.message).toContain(
+      "1000 of 1000 pages were not fetched (the first: /p0)",
+    );
   });
 
   it("runs a page check once per page and stamps each finding with its page", async () => {

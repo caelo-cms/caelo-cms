@@ -122,9 +122,10 @@ export interface CheckDeadline {
 
 /**
  * Run every findings check: page checks once per page, site checks once.
- * With a deadline, no call runs past it: one that would start after it is
- * not run and is an error of its check, so the audit ends loudly within its
- * job's run instead of being cut off.
+ * With a deadline, no call runs past it: the calls that would start after
+ * it are not run, and are one error of their check that counts them (one
+ * per check, so a site of 50,000 pages cannot swell the audit's report), so
+ * the audit ends loudly within its job's run instead of being cut off.
  *
  * @param checks - the registry's findings entries, in run order.
  * @param pages - every page of the staged build that was fetched.
@@ -148,15 +149,12 @@ export async function runFindingChecks(
         ? pages.map((page) => ({ page, invoke: () => check.run({ page }) }))
         : [{ page: null, invoke: () => check.run({ pages, build }) }];
     const timeoutMs = Math.min(check.timeoutMs ?? CHECK_CALL_TIMEOUT_MS, MAX_CHECK_CALL_TIMEOUT_MS);
+    const skipped: (StagedPage | null)[] = [];
     for (const call of calls) {
       const where = call.page ? ` on ${call.page.path}` : "";
       const left = deadline ? deadline.at - now() : timeoutMs;
       if (left <= 0) {
-        errors.push({
-          checkId: entry.id,
-          ...(call.page ? { pageId: call.page.pageId } : {}),
-          message: `check '${entry.id}'${where} was not run: the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report, naming the checks that took the time.`,
-        });
+        skipped.push(call.page);
         continue;
       }
       try {
@@ -182,6 +180,19 @@ export async function runFindingChecks(
           message: `check '${entry.id}'${where} failed: ${e instanceof Error ? e.message : String(e)}`,
         });
       }
+    }
+    if (skipped.length > 0) {
+      const first = skipped[0];
+      const what =
+        check.scope === "page"
+          ? `${skipped.length} of its ${calls.length} page calls were not run (the first on ${first?.path ?? "a page"})`
+          : "it was not run";
+      // A check-level error: the check counts as not measured anywhere, so
+      // none of its acceptances move (record-checks.ts).
+      errors.push({
+        checkId: entry.id,
+        message: `check '${entry.id}': ${what}: the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report, naming the checks that took the time.`,
+      });
     }
   }
   return { findings, errors };

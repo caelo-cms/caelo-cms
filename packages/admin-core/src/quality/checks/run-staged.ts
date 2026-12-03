@@ -34,7 +34,7 @@ export async function runChecksOnStagedBuild(
 ): Promise<ChecksOutcome> {
   const ran = checks.map((c) => ({ id: c.id, title: c.title, scope: c.scope, source: c.source }));
   if (checks.length === 0) return { ran, pages: [], findings: [], errors: [] };
-  const fetched: FetchedPages = await fetchStagedPages(pages, fetcher);
+  const fetched: FetchedPages = await fetchStagedPages(pages, fetcher, deadline);
   const result = await runFindingChecks(
     checks,
     fetched.pages,
