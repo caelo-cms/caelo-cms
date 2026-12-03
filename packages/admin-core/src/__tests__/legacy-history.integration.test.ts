@@ -16,7 +16,9 @@
  * status, comments' status, `submitted_at` and `parent_id`), and the
  * environment of the database the row came from. Without the legacy
  * step's copy the collect would date every old row to the update and the
- * outside DDL would drop the team's columns before it.
+ * outside DDL would drop the team's columns before it. auth's accounts
+ * had another table name in format 1 (`public_users`); the core block's
+ * legacy step moves them and copies them into the admin the same way.
  *
  * consent-manager also checks the list conversion: format 1 kept
  * `granted` as jsonb, the gateway binds the declared `text[]`; after the
@@ -24,6 +26,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
@@ -65,6 +68,7 @@ const PLUGINS = [
   siteSearchPlugin,
   siteAssistantPlugin,
   newsletterPlugin,
+  authPlugin,
 ] as const;
 const SLUGS = PLUGINS.map((p) => p.slug);
 const PAGE = "6b1f0c3a-8b2e-4c7d-9a61-189300000100";
@@ -78,6 +82,9 @@ const R = { vote: id(31), notAPage: id(32), staged: id(33) };
 const S = { search: id(41), staged: id(42) };
 const A = { feedback: id(51), staged: id(52) };
 const N = { mixed: id(61), staged: id(62) };
+const U = { old: id(71), staged: id(72) };
+/** A format-1 password hash (argon2id PHC); the copy checks its shape only. */
+const PASSWORD_HASH = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA";
 
 let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
@@ -413,6 +420,35 @@ async function seedFormatOne(): Promise<void> {
       ],
     },
   );
+  // Format 1's accounts table had another name; the core block's legacy step moves it.
+  await rewind(
+    "auth",
+    "public_users",
+    `email text, email_key text, password_hash text, email_verified_at timestamptz,
+     created_at timestamptz NOT NULL DEFAULT now(), last_login_at timestamptz`,
+    {
+      live: [
+        {
+          id: U.old,
+          email: "Old@Example.com",
+          email_key: null,
+          password_hash: PASSWORD_HASH,
+          email_verified_at: "2025-04-06T00:00:00Z",
+          created_at: "2025-04-05T06:07:08Z",
+        },
+      ],
+      staging: [
+        {
+          id: U.staged,
+          email: "test@example.com",
+          email_key: null,
+          password_hash: PASSWORD_HASH,
+          email_verified_at: null,
+          created_at: "2026-11-27T00:00:00Z",
+        },
+      ],
+    },
+  );
 }
 
 beforeAll(async () => {
@@ -677,5 +713,41 @@ describe("format-1 history survives the update to format 2 (#1893 legacy step)",
       "newsletter",
     )) as { email: string | null; email_hash: string; caelo_pending: boolean }[];
     expect(cleared).toEqual([{ email: null, email_hash: hash, caelo_pending: false }]);
+  });
+  it("auth: an account keeps when it signed up (the Accounts panel's date) and its normalised address", async () => {
+    expect(
+      await adminRows(
+        "auth",
+        "accounts",
+        `email, email_hash, to_char(confirmed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS confirmed`,
+      ),
+    ).toEqual([
+      {
+        id: U.old,
+        created_at: "2025-04-05T06:07:08Z",
+        environment: "live",
+        email: "old@example.com",
+        email_hash: await sha256HexOf("old@example.com"),
+        confirmed: "2025-04-06",
+      },
+      {
+        id: U.staged,
+        created_at: "2026-11-27T00:00:00Z",
+        environment: "staging",
+        email: "test@example.com",
+        email_hash: await sha256HexOf("test@example.com"),
+        confirmed: null,
+      },
+    ]);
+    // The old table is gone; the account waits outside for the gateway's login.
+    for (const url of [PUBLIC_URL, STAGING_URL]) {
+      const tables = (await onDb(
+        url,
+        (tx) => tx`SELECT table_name FROM information_schema.tables
+                   WHERE table_schema = 'plugin_auth' AND table_name = 'public_users'`,
+      )) as unknown[];
+      expect(tables).toEqual([]);
+      expect(await outsideCount(url, "auth", "accounts")).toBe(1);
+    }
   });
 });

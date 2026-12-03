@@ -168,6 +168,6 @@ export async function provisionPluginStorage(
       : undefined,
   ]);
   const moved = await moveLegacyRows(infra, plugin, tables);
-  const blocks = await moveBlockLegacyRows(infra, plugin, def.publicOperations ?? []);
+  const blocks = await moveBlockLegacyRows(infra, plugin, def.publicOperations ?? [], tables);
   return { live, legacy: { ...moved, ...prepared, history, blocks: { ...blocks, rehashed } } };
 }
