@@ -12,7 +12,8 @@
  * and stored after the pages (one statement). A build of every page then
  * knows which stored keys the site still uses: when the unused ones are at
  * least half of the table, it keeps only the used ones, so the table stays
- * within twice what the site needs. Keys of an older version are dropped.
+ * within twice what the site needs. Keys of an older version are dropped
+ * when the next build loads.
  *
  * The key is SHA-256 of the check's name, the version and the input, the
  * whole input each check reads (`verdict-store.ts` says why that skips no
@@ -68,10 +69,18 @@ export class BuildVerdicts implements VerdictStore {
     this.#used = new Uint8Array(Math.ceil(this.#count / 8));
   }
 
-  /** The clean verdicts the checks of this version found, installed for this process. */
+  /**
+   * The clean verdicts the checks of this version found, installed for this
+   * process; the keys of older versions go in the same statement (no
+   * check of this version can use them).
+   */
   static async open(tx: TransactionRunner): Promise<BuildVerdicts> {
     const rows = (await tx.execute(sql`
-      SELECT string_agg(input_hash, ''::bytea ORDER BY input_hash) AS keys
+      WITH older AS (
+        DELETE FROM check_verdicts WHERE version < ${VERDICT_CHECKS_VERSION} RETURNING 1
+      )
+      SELECT string_agg(input_hash, ''::bytea ORDER BY input_hash) AS keys,
+             (SELECT count(*) FROM older)::int AS older
       FROM check_verdicts
       WHERE version = ${VERDICT_CHECKS_VERSION}
     `)) as unknown as { keys: Uint8Array | null }[];
@@ -107,8 +116,8 @@ export class BuildVerdicts implements VerdictStore {
 
   /**
    * Store the keys this run worked out; on a build of every page (`full`),
-   * keep only the used ones when the unused are at least half the table,
-   * and drop older versions. Uninstalls the store.
+   * keep only the used ones when the unused are at least half the table.
+   * Uninstalls the store.
    */
   async finish(tx: TransactionRunner, full: boolean): Promise<VerdictStats> {
     useVerdictStore(null);
@@ -124,9 +133,6 @@ export class BuildVerdicts implements VerdictStore {
       await insertKeys(tx, used);
     }
     await insertKeys(tx, [...this.#added]);
-    if (full) {
-      await tx.execute(sql`DELETE FROM check_verdicts WHERE version < ${VERDICT_CHECKS_VERSION}`);
-    }
     return { loaded: this.#count, hits: this.#hits, added: this.#added.size, pruned: prune };
   }
 
