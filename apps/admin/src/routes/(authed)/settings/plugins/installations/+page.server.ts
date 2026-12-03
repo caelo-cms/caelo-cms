@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { activateApprovedExternalPlugin, pluginManifest } from "@caelo-cms/plugin-host";
+import { activateApprovedExternalPlugin, storedManifestOf } from "@caelo-cms/plugin-host";
 import {
   adminPanelOperations,
   externalCapabilityRefusal,
@@ -44,8 +44,23 @@ export const load: PageServerLoad = async ({ locals }) => {
   ).installations;
   return {
     installations: rows.map((row) => {
-      const manifest = pluginManifest.parse(row.manifest);
+      // Epic #1893 — an artifact staged before this release may be of
+      // manifest format 1: shown as refused with the rebuild, so one old
+      // package does not take the whole page down.
+      const stored = storedManifestOf(row.manifest);
+      if (!stored.ok)
+        return {
+          kind: "refused" as const,
+          id: row.id,
+          slug: row.slug,
+          status: row.status,
+          currentStatus: row.currentStatus,
+          artifactDigest: row.artifactDigest,
+          refusal: stored.refusal,
+        };
+      const manifest = stored.manifest;
       return {
+        kind: "reviewable" as const,
         ...row,
         manifest,
         // #1729 — requested access no runtime-installed plugin can be granted

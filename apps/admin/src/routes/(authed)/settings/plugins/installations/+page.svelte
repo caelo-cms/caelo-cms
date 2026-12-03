@@ -18,6 +18,17 @@
     <Button type="submit">Submit package for review</Button>
   </form>
   {#each data.installations as item (item.id)}
+    {#if item.kind === 'refused'}
+    <article class="space-y-3 rounded border p-4" data-testid="installation-{item.slug}">
+      <h2 class="font-semibold">{item.slug}</h2>
+      <p class="text-sm">Review: {item.status}. Current plugin: {item.currentStatus}.</p>
+      <p class="break-all font-mono text-xs">Package SHA-256: {item.artifactDigest}</p>
+      <div role="alert" class="space-y-1 rounded border border-red-500 p-3 text-sm" data-testid="installation-refused-{item.slug}">
+        <p class="font-semibold">This package cannot run on this release.</p>
+        <p>{item.refusal}</p>
+      </div>
+    </article>
+    {:else}
     <article class="space-y-3 rounded border p-4" data-testid="installation-{item.slug}">
       <h2 class="font-semibold">{item.slug} {item.manifest.version}</h2>
       <p class="text-sm">Review: {item.status}. Current plugin: {item.currentStatus}. Origin: {item.origin}.</p>
@@ -186,5 +197,6 @@
         {/each}
       {/if}
     </article>
+    {/if}
   {/each}
 </div>

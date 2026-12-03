@@ -19,7 +19,7 @@ import {
   type PublishReport,
   publishPublicProjection,
 } from "./public-projection.js";
-import { readShippedVisitorProjections } from "./shipped-declarations.js";
+import { readShippedReleaseProjections } from "./shipped-declarations.js";
 
 /** The connections {@link publishProjectionOver} publishes through; the caller closes them. */
 export interface ProjectionConnections {
@@ -53,5 +53,5 @@ export async function publishProjectionOver(
       }),
   };
   const plugins = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "plugins");
-  return publishPublicProjection(dbs, readShippedVisitorProjections(plugins));
+  return publishPublicProjection(dbs, readShippedReleaseProjections(plugins));
 }
