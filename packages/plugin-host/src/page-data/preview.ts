@@ -96,8 +96,20 @@ export function registerPageDataOps(registry: OperationRegistry): void {
                      ${input.branchId === null ? sql`` : sql`OR chat_branch_id = ${input.branchId}::uuid`})
               ORDER BY id, chat_branch_id NULLS LAST
             `)) as unknown as { id: string; current_path: string }[];
+            // A page the chat deleted is gone in its preview, as in its
+            // page list, although the main line still has it.
+            const gone =
+              input.branchId === null
+                ? new Set<string>()
+                : await branchDeletedPages(
+                    tx,
+                    input.branchId,
+                    rows.map((r) => r.id),
+                  );
             return new Map(
-              rows.map((r) => [r.id, pageHrefForStyle(r.current_path, input.pageUrlStyle)]),
+              rows
+                .filter((r) => !gone.has(r.id))
+                .map((r) => [r.id, pageHrefForStyle(r.current_path, input.pageUrlStyle)]),
             );
           },
         });
@@ -105,6 +117,32 @@ export function registerPageDataOps(registry: OperationRegistry): void {
       },
     }),
   );
+}
+
+/**
+ * The pages of `ids` a chat deleted on `branchId`: a branched delete
+ * leaves the main row alone and records the delete as the page's newest
+ * pending snapshot on the branch (`state.deletedAt`), found through the
+ * draft head as admin-core's `headOverlaySql` finds it.
+ */
+async function branchDeletedPages(
+  tx: Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2],
+  branchId: string,
+  ids: readonly string[],
+): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const rows = (await tx.execute(sql`
+    SELECT d.entity_id::text AS id
+      FROM (SELECT DISTINCT ON (h.entity_id, h.entity_sub) h.*
+              FROM draft_pending_entities h
+             WHERE h.chat_branch_id = ${branchId}::uuid AND h.entity_kind = 'page'
+               AND h.entity_id = ANY(${uuidArray(ids)})
+             ORDER BY h.entity_id, h.entity_sub,
+                      h.header_created_at DESC, h.row_created_at DESC, h.snapshot_row_id DESC) d
+      JOIN page_snapshots es ON es.id = d.snapshot_row_id
+     WHERE es.state->>'deletedAt' IS NOT NULL
+  `)) as unknown as { id: string }[];
+  return new Set(rows.map((r) => r.id));
 }
 
 /**

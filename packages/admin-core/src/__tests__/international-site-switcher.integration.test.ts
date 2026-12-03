@@ -26,6 +26,7 @@ import {
   bootstrap,
   drainChangeConsumers,
   resetPluginHost,
+  resolveListSources,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
@@ -462,4 +463,32 @@ describe("epic #1893 — the language switcher through Stage and Publish live", 
       es: `/${PFX}sobre-nosotros/`,
     });
   }, 300_000);
+
+  it("a chat's preview stops linking a version the chat deleted; the main line still links it", async () => {
+    const session = await op<{ chatBranchId: string }>(SYS, "chat.create_session", {
+      isolation: "experiment",
+      title: `${PFX}preview-delete`,
+    });
+    const chat: ExecutionContext = {
+      actorId: "00000000-0000-0000-0000-000000000a1a",
+      actorKind: "ai",
+      requestId: "t1893s-preview-delete",
+      chatBranchId: session.chatBranchId,
+    };
+    await op(chat, "pages.delete", { pageId: page.aboutDe });
+    const langs = async (chatBranchId: string | null) => {
+      const sources = await resolveListSources([page.about], { chatBranchId }, "directory", "read");
+      const entries = (sources.get(page.about)?.language_links ?? []) as Array<{
+        values: Record<string, unknown>;
+      }>;
+      // Each value is the plugin's (a checked plugin value); its text is the language code.
+      return entries
+        .map((e) => /"value":"([a-z]+)"/.exec(JSON.stringify(e.values.locale))?.[1] ?? "")
+        .sort();
+    };
+    expect(await langs(null)).toContain("de");
+    const inChat = await langs(session.chatBranchId);
+    expect(inChat).toContain("en");
+    expect(inChat).not.toContain("de");
+  }, 120_000);
 });
