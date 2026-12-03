@@ -583,7 +583,7 @@ describe("#1881 — an incremental Stage keeps every page it does not build, on 
   });
 
   it("the first Stage with a record builds every page; the next one builds the changed page and keeps the rest", async () => {
-    for (const [i, h] of harnesses.entries()) {
+    for (const i of harnesses.keys()) {
       await asSystem(
         (tx) => tx`
           INSERT INTO deploy_targets (id, name, env, out_dir, base_url, robots_default)
