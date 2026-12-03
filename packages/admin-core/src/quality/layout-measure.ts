@@ -60,6 +60,15 @@ const FONT_MS = 5_000;
 /** One width's measurement as validated off the wire. */
 type Measurement = z.infer<typeof clippedTextMeasurementSchema>;
 
+/**
+ * Most clipped boxes one width reports. With the page-wider finding that
+ * keeps a page within the layout check's share of the runner's bound for
+ * the five pages an audit samples (checks/layout.ts); a page with more is
+ * measured incompletely, which the check reports as an error no acceptance
+ * covers (checks/runner.ts).
+ */
+export const LAYOUT_MAX_ITEMS = 45;
+
 /** How long the page is left alone between the two measurements of a width. */
 const REMEASURE_MS = 400;
 /** The longest message a failed measurement carries (the wire schema's bound). */
@@ -324,7 +333,7 @@ export async function measurePageLayout(browser: LayoutBrowser, url: string): Pr
           for (const pause of [0, REMEASURE_MS]) {
             if (pause > 0) await world.evaluate(pauseInPage, pause);
             const parsed = clippedTextMeasurementSchema.safeParse(
-              await world.evaluate(measureClippedText, {}),
+              await world.evaluate(measureClippedText, { maxItems: LAYOUT_MAX_ITEMS }),
             );
             if (!parsed.success) {
               return layoutFailure(

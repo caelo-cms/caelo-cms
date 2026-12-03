@@ -273,7 +273,15 @@ export function measureClippedText(
     opacityProperty?: boolean;
     visibilityProperty?: boolean;
   }) => boolean;
-  const rendered = (el: Element): boolean => {
+  const rendered = (from: Element): boolean => {
+    // A `display: contents` wrapper has no box of its own, but its text
+    // renders: its nearest ancestor with a box decides.
+    let el: Element = from;
+    while (style(el).display === "contents") {
+      const up = parentOf(el);
+      if (!up) break;
+      el = up;
+    }
     const check = (el as Element & { checkVisibility?: VisibilityCheck }).checkVisibility;
     return typeof check === "function"
       ? check.call(el, { opacityProperty: true, visibilityProperty: true })
@@ -733,12 +741,19 @@ export function measureClippedText(
     const lineHeight = Number.parseFloat(style(from).lineHeight);
     return Number.isFinite(lineHeight) && height > lineHeight ? (height - lineHeight) / 2 : 0;
   };
+  // Clamping that applies: the standard `line-clamp`, or the legacy
+  // `-webkit-line-clamp` in a vertical `-webkit-box` (which Chromium
+  // computes as `flow-root`). Declared without the box, it clamps nothing.
   const lineClamped = (box: Element): boolean => {
     const s = style(box);
-    return ["-webkit-line-clamp", "line-clamp"].some((p) => {
-      const v = s.getPropertyValue(p).trim();
-      return v !== "" && v !== "none";
-    });
+    const value = (p: string) => s.getPropertyValue(p).trim();
+    const set = (v: string) => v !== "" && v !== "none";
+    if (set(value("line-clamp"))) return true;
+    return (
+      set(value("-webkit-line-clamp")) &&
+      value("-webkit-box-orient") === "vertical" &&
+      /^(-webkit-(inline-)?box|(inline-)?flow-root)$/.test(s.display)
+    );
   };
 
   // The element that carries a line past the frame's edge: the outermost

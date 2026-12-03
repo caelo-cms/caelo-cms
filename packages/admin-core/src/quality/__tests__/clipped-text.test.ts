@@ -448,6 +448,30 @@ describe("measureClippedText — the cases it reports", () => {
     expect((await measure(pill(36), MOBILE)).result.clipped).toEqual([]);
   });
 
+  it("reports a cut a declared -webkit-line-clamp does not apply to (no vertical -webkit-box)", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".c{width:200px;height:40px;overflow:hidden;-webkit-line-clamp:2}",
+        `<p class="c">${"Lorem ipsum dolor sit amet consectetur ".repeat(8)}</p>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.axis, c.severity])).toEqual([
+      [".c", "y", "error"],
+    ]);
+  });
+
+  it("measures text inside a display: contents wrapper", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".t{width:150px;overflow:hidden;white-space:nowrap} .w{display:contents}",
+        `<div class="t"><span class="w">A title that is far too long for its box</span></div>`,
+      ),
+    );
+    expect(result.clipped.map((c) => c.selector)).toEqual([".t"]);
+  });
+
   it("names a line-clamped excerpt as information: its ellipsis shows that the text goes on", async () => {
     if (!browser) return;
     const { result } = await measure(

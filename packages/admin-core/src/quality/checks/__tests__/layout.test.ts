@@ -293,6 +293,21 @@ describe("runRenderedChecks", () => {
     expect(out.errors).toEqual([]);
   });
 
+  it("reports a measurement that stopped early as incomplete, an error no acceptance covers", async () => {
+    const out = await runRenderedChecks(registry.renderedChecks(), [
+      {
+        pageId: PAGE,
+        path: "/",
+        url: "u",
+        layout: rendered(PAGE, [at(1280, { clipped: [pill(19)], truncated: true })]).layout,
+      },
+    ]);
+    expect(out.findings.map((f) => f.pageId)).toEqual([PAGE]);
+    expect(out.errors.map((e) => [e.code, e.pageId])).toEqual([["check-incomplete", PAGE]]);
+    expect(out.errors[0]?.message).toContain("no acceptance can cover the rest");
+    expect(out.ran[0]?.pageIds).toEqual([]);
+  });
+
   it("rejects a finding about a page it did not measure, or about no page", async () => {
     const stray = new CheckRegistry();
     stray.registerRendered(

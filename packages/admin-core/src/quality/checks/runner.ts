@@ -193,8 +193,12 @@ export async function runRenderedChecks(
     else unmeasured.push(p);
   }
   const pageIds = new Set(measured.map((p) => p.pageId));
+  // A measurement that stopped early (more cut boxes than it reports, or a
+  // page past the element cap) cannot vouch for the rest: a count the gate
+  // compares with an acceptance would hide every box past the cap.
+  const incomplete = measured.filter((p) => p.layout.widths.some((w) => w.measurement.truncated));
   const settledPageIds = measured
-    .filter((p) => p.layout.widths.every((w) => w.settled))
+    .filter((p) => !incomplete.includes(p) && p.layout.widths.every((w) => w.settled))
     .map((p) => p.pageId);
   const ran: ChecksOutcome["ran"] = [];
   const findings: Finding[] = [];
@@ -207,6 +211,18 @@ export async function runRenderedChecks(
       source: entry.source,
       pageIds: settledPageIds,
     });
+    for (const p of incomplete) {
+      const widths = p.layout.widths
+        .filter((w) => w.measurement.truncated)
+        .map((w) => `${w.width}px`);
+      errors.push({
+        checkId: entry.id,
+        pageId: p.pageId,
+        url: p.url,
+        code: "check-incomplete",
+        message: `check '${entry.id}' on ${p.path}: the page cuts more boxes than one measurement reports, or has more elements than it reads, at ${widths.join(" and ")}, so the findings are not the whole count and no acceptance can cover the rest. Next step: fix the reported boxes (usually one module's CSS), then Stage again.`,
+      });
+    }
     for (const p of unmeasured) {
       errors.push({
         checkId: entry.id,
