@@ -91,6 +91,17 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
       glossary: { id: "uuid", term: "text" },
     },
     indexes: { adminSchema: { notes: [["page_id"]] } },
+    config: {
+      full_max: {
+        type: "int",
+        label: "Pages a module counts fully on",
+        description: "Above this, a module counts differently (placement step).",
+        effect: "rebuild",
+        min: 1,
+        max: 1000,
+        default: 2,
+      },
+    },
     entityConfig: {
       page: {
         flagged: {
@@ -112,6 +123,7 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
           items: "pages",
           details: ["output", "audit", "settings"],
           ownRows: [{ table: "notes", key: "page_id" }],
+          placementSteps: { thresholds: ["full_max"] },
         },
       ],
       runInputs: { ownTables: ["glossary"] },
@@ -707,6 +719,37 @@ describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
       pluginSlug: SLUG,
       items: [{ kind: "page", id: p0, values: { flagged: null } }],
     });
+  });
+
+  it("a page whose module changed step after the walk passed it comes again before the pass ends (Codex on #1845)", async () => {
+    const titles = Array.from({ length: 150 }, (_, i) => `t${String(i).padStart(3, "0")}`);
+    await fresh(titles);
+    const [p0, p1] = ids as [string, string];
+    const m = crypto.randomUUID();
+    // On one page: the first step (full_max is 2).
+    await (await openStage({}, ids, { [p0]: [{ moduleId: m, count: 1 }] })).finish();
+    await runPluginOperation({
+      pluginSlug: SLUG,
+      operationName: "ask",
+      args: {},
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    });
+    let n = 0;
+    await pass(1, () => (n++ === 0 ? 0 : 2));
+    expect((await statusOf()).done).toBe(100);
+    // A Stage while the plugin catches up places the module on two more
+    // pages: the next step, the walked page's HTML the same. The Stage
+    // leaves the catching-up plugin to its pass.
+    const on3 = [{ moduleId: m, count: 3 }];
+    await (await openStage({}, ids, { [p0]: on3, [p1]: on3 })).finish();
+    calls.length = 0;
+    expect((await pass()).finished).toEqual([SLUG]);
+    const called = new Set(calls.flatMap((c) => c.pages.map((p) => p.pageId)));
+    expect(called.has(p0)).toBe(true);
+    expect(called.has(p1)).toBe(true);
+    // Nothing else came again: the step check agrees with delivery on
+    // every other page, the one with settings included.
+    expect(called.size).toBe(2 + (150 - 100));
   });
 
   it("run inputs that change during a pass bring one more pass", async () => {

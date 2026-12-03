@@ -16,6 +16,7 @@
  *   content_feed.request_pass   a plugin asks for its own full pass
  */
 
+import { itemHashOf, stepsKeyOf } from "@caelo-cms/plugin-host";
 import { defineOperation, uuidArray } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -290,7 +291,35 @@ export const contentFeedSweepOp = defineOperation({
   actorScope: ["system"],
   database: "cms_admin",
   input: z
-    .object({ pluginId: uuid, digest: hash, limit: z.number().int().min(1).max(500) })
+    .object({
+      pluginId: uuid,
+      digest: hash,
+      limit: z.number().int().min(1).max(500),
+      /**
+       * The plugin's placement steps (Codex on #1845): a page whose modules
+       * changed step after the walk passed it (a Stage moved a placement
+       * count) is owed too, though its HTML is the same. Its item hash is
+       * computed as delivery computes it: `pageCount` is the page count the
+       * pass delivers under, `settingsHash` the hash of the settings of a
+       * page the plugin keeps none for ("" without page settings).
+       */
+      steps: z
+        .object({
+          thresholds: z.array(z.number().int()).min(1).max(4),
+          halfFrom: z.number().int().min(0).optional(),
+          pageCount: z.number().int().min(0),
+          settingsHash: z.union([z.literal(""), hash]),
+        })
+        .strict()
+        .optional(),
+      /**
+       * The pages the step check skips: those the plugin keeps settings
+       * for (their hash carries settings only the host reads) and those
+       * this tick already offered again with their steps; each of them was
+       * delivered with its item hash as the host computes it.
+       */
+      stepsChecked: z.array(uuid).max(100_000).optional(),
+    })
     .strict(),
   output: z.object({
     owed: z.array(z.string()),
@@ -303,18 +332,43 @@ export const contentFeedSweepOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     // Both sides read whole and compared here: a join of the two would be
     // a filtered scan of the store, the plain reads use their keys.
+    const { steps } = input;
     const store = (await tx.execute(
-      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
-    )) as unknown as { page_id: string; source_hash: string }[];
+      steps
+        ? sql`SELECT page_id::text AS page_id, source_hash, placements FROM stage_page_facts`
+        : sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+    )) as unknown as { page_id: string; source_hash: string; placements?: [string, number][] }[];
     const received = (await tx.execute(sql`
-      SELECT item_id::text AS item_id, source_hash, digest FROM plugin_feed_deliveries
+      SELECT item_id::text AS item_id, source_hash, item_hash, digest FROM plugin_feed_deliveries
       WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
-    `)) as unknown as { item_id: string; source_hash: string; digest: string }[];
+    `)) as unknown as {
+      item_id: string;
+      source_hash: string;
+      item_hash: string;
+      digest: string;
+    }[];
     const got = new Map(received.map((r) => [r.item_id, r] as const));
+    const checked = new Set((input.stepsChecked ?? []).map((id) => id.toLowerCase()));
+    // The item hash as delivery computes it: same thresholds, page count
+    // and settings, the placements the Stage stored.
+    const stepsMoved = (f: (typeof store)[number], itemHash: string): boolean =>
+      steps !== undefined &&
+      !checked.has(f.page_id) &&
+      itemHash !==
+        itemHashOf(
+          f.source_hash,
+          steps.settingsHash,
+          stepsKeyOf(steps, f.placements ?? [], steps.pageCount),
+        );
     const owed = store
       .filter((f) => {
         const d = got.get(f.page_id);
-        return !d || d.digest !== input.digest || d.source_hash !== f.source_hash;
+        return (
+          !d ||
+          d.digest !== input.digest ||
+          d.source_hash !== f.source_hash ||
+          stepsMoved(f, d.item_hash)
+        );
       })
       .map((f) => f.page_id)
       .sort()
