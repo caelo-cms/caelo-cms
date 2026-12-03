@@ -226,8 +226,11 @@ test("link text + target, shared content scope, and image replace", async ({ pag
   // 3. Replace image: no scope question any more (detached), picker → save.
   await card.locator("img").click({ button: "right", position: { x: 4, y: 4 } });
   await preview.getByTestId("caelo-menu-replace-image").click();
-  await page.getByTitle(/e2e-cup\.png/).click();
+  // Picking the image saves at once, so the waiter must exist before the
+  // click: a save answered while the click call was still returning was
+  // missed and the test timed out (CI run 47098316643).
   saved = save();
+  await page.getByTitle(/e2e-cup\.png/).click();
   expect((await saved).ok()).toBe(true);
   await expect(card.locator("img")).toHaveAttribute("src", /e2e-cup/, { timeout: 15_000 });
   await expect(card.locator("img")).toHaveAttribute("alt", "A blue cup");

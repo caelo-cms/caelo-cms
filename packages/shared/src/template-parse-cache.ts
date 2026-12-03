@@ -25,15 +25,24 @@
  *
  * The render is exactly the render of the text it was given, because the
  * rewrite is a one-to-one swap of equal-length runs of non-blank, non-brace
- * characters: the parser reads the same tags, lines and positions in both
- * texts, and the swap back restores every text token byte for byte. The
- * values Mustache substitutes are never touched, so they still cannot carry
- * a key the restore would take: the keys in the output remain the render's
- * own, minted with its own UUID.
+ * characters: with Mustache's default `{{ }}` delimiters the parser reads
+ * the same tags, lines and positions in both texts, and the swap back
+ * restores every text token byte for byte. The values Mustache substitutes
+ * are never touched, so they still cannot carry a key the restore would
+ * take: the keys in the output remain the render's own, minted with its
+ * own UUID.
  *
- * The one text this cannot hold is one that already contains the fixed
- * form (an author pasted it): the swap back would turn that text into a
- * key. Such a text is rendered as before, parsed anew.
+ * Two texts are rendered as given instead, parsed anew and never cached:
+ * - one that already contains the fixed form (an author pasted it): the
+ *   swap back would turn that text into a key;
+ * - one that sets other delimiters (`{{=<% %>=}}`, #1875 review): a
+ *   delimiter made of key characters (`{{=-4 x=}}`, hex digits) makes the
+ *   real key and the fixed form read differently, so the fixed form's
+ *   parse would not be the parse of the text.
+ *
+ * Every parse goes through this module's own writer with its cache off, so
+ * the bound below holds whatever Mustache's global cache is set to (a
+ * writer with a cache keeps the tokens of every text it ever parsed).
  */
 
 import Mustache from "mustache";
@@ -70,18 +79,36 @@ const FIXED: RenderKeys = {
 
 /**
  * The parse cache's bound, in characters of template text. The tokens of a
- * text take a few times its size; a module's text, its long literal runs
+ * text, with the text itself, retain about 12 bytes per character
+ * (measured, #1875 review: 1 MiB of 3 KB texts held about 12 MiB), so a
+ * full cache is about 12 MiB. A module's text, its long literal runs
  * shielded, is a few KB, so this holds every module of a large site.
  */
-const PARSE_CACHE_CHARS = 1024 * 1024;
+export const PARSE_CACHE_CHARS = 1024 * 1024;
 /** Longest text worth keeping: a larger one would push out many modules. */
-const PARSE_CACHE_ENTRY_CHARS = PARSE_CACHE_CHARS / 8;
+export const PARSE_CACHE_ENTRY_CHARS = PARSE_CACHE_CHARS / 8;
 
 type Tokens = Mustache.TemplateSpans;
+
+/**
+ * The writer every parse and render of this module goes through. Its own
+ * cache is off: it would keep the tokens of every text it parsed, keyed by
+ * the whole text, for the life of the process (#1301).
+ */
+const writer = new Mustache.Writer();
+(writer as unknown as { templateCache: unknown }).templateCache = undefined;
 
 /** Parsed texts, least recently used first (Map keeps insertion order). */
 const parsedTexts = new Map<string, Tokens>();
 let parsedChars = 0;
+/** How many texts this module parsed (cached or not), for tests. */
+let parses = 0;
+
+/** Parse `text` with this module's writer (no cache of its own). */
+function parseAnew(text: string): Tokens {
+  parses += 1;
+  return writer.parse(text);
+}
 
 /** Tokens of `text`, parsed at most once while it stays in the cache. */
 function parsed(text: string): Tokens {
@@ -91,8 +118,7 @@ function parsed(text: string): Tokens {
     parsedTexts.set(text, hit);
     return hit;
   }
-  // Mustache's own cache stays off (template-engine.ts): this call parses.
-  const tokens = Mustache.parse(text);
+  const tokens = parseAnew(text);
   if (text.length <= PARSE_CACHE_ENTRY_CHARS) {
     parsedTexts.set(text, tokens);
     parsedChars += text.length;
@@ -109,6 +135,20 @@ function parsed(text: string): Tokens {
 export function clearTemplateParseCache(): void {
   parsedTexts.clear();
   parsedChars = 0;
+}
+
+/** Test hook: the cache's size, and how many texts were parsed so far. */
+export function templateParseCacheStats(): {
+  readonly entries: number;
+  readonly chars: number;
+  readonly parses: number;
+} {
+  return { entries: parsedTexts.size, chars: parsedChars, parses };
+}
+
+/** Test hook: whether `text` (its keys in the fixed form) is in the cache. */
+export function templateParseCached(text: string, keys: RenderKeys): boolean {
+  return parsedTexts.has(toFixed(text, keys));
 }
 
 /**
@@ -141,22 +181,39 @@ function swapInTextTokens(tokens: Tokens, from: readonly string[], to: readonly 
   return out ?? tokens;
 }
 
-/** The writer the cached tokens render with; it keeps no cache of its own. */
-const writer = new Mustache.Writer();
-(writer as unknown as { templateCache: unknown }).templateCache = undefined;
+/** A set-delimiters tag, with the whitespace Mustache allows after `{{`. */
+const SET_DELIMITERS_RE = /\{\{\s*=/;
+
+/** `text` with `keys`' prefixes in the fixed form. */
+function toFixed(text: string, keys: RenderKeys): string {
+  let fixed = text;
+  if (fixed.includes(keys.sentinel)) fixed = fixed.replaceAll(keys.sentinel, FIXED.sentinel);
+  if (fixed.includes(keys.literal)) fixed = fixed.replaceAll(keys.literal, FIXED.literal);
+  return fixed;
+}
 
 /**
  * Render `text` (which carries `keys`' sentinels and literal keys) with
  * `view`, exactly as `Mustache.render(text, view)` does, parsing each
  * distinct text once (see the file header).
+ *
+ * @throws as `Mustache.render` does on a text it cannot parse (an unclosed
+ *   section or tag); the engine reports that as a render failure.
  */
 export function renderMustache(text: string, view: object, keys: RenderKeys): string {
-  if (text.includes(FIXED.sentinel) || text.includes(FIXED.literal)) {
-    return Mustache.render(text, view);
+  if (
+    text.includes(FIXED.sentinel) ||
+    text.includes(FIXED.literal) ||
+    SET_DELIMITERS_RE.test(text)
+  ) {
+    return writer.renderTokens(
+      parseAnew(text) as unknown as string[][],
+      new Mustache.Context(view),
+      undefined,
+      text,
+    );
   }
-  let fixed = text;
-  if (fixed.includes(keys.sentinel)) fixed = fixed.replaceAll(keys.sentinel, FIXED.sentinel);
-  if (fixed.includes(keys.literal)) fixed = fixed.replaceAll(keys.literal, FIXED.literal);
+  const fixed = toFixed(text, keys);
   const tokens = swapInTextTokens(
     parsed(fixed),
     [FIXED.sentinel, FIXED.literal],

@@ -62,6 +62,7 @@ import {
   renderFailureMarker,
   replacementMediaUrls,
   SLOT_PLACEMENT_RULE,
+  TEMPLATE_UNPARSEABLE,
   VALUE_BREAKS_MARKUP,
   valueBreaksMarkupRepair,
 } from "@caelo-cms/shared";
@@ -743,6 +744,12 @@ export function renderRepairOf(
     }
     case VALUE_BREAKS_MARKUP:
       return valueBreaksMarkupRepair(path, mod);
+    case TEMPLATE_UNPARSEABLE:
+      // #1875 — the module renders as nothing until its HTML parses again.
+      return {
+        tool: "update_modules_many",
+        hint: `The HTML of ${mod} cannot be read as a template (${path}), so it shows nothing: close the section or tag it names, or remove it.`,
+      };
     default:
       return { tool: "set_content_instance_values_many", hint: `${REFERENCE_REPAIR}.` };
   }

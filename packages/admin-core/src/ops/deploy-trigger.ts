@@ -160,6 +160,7 @@ import { applyLiveChanges, recordStagedChanges } from "../search-feed/live-versi
 import { queueSearchNotifications } from "../search-feed/notifications.js";
 import { sendSearchNotificationsAfterPublish } from "../search-feed/notify.js";
 import { jsonbParam } from "../sql-helpers.js";
+import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate, type RecordedReferenceCheck } from "./content/link-integrity.js";
@@ -214,13 +215,6 @@ const triggerInput = z.strictObject({
    * when the build outlasts its wait). Default: a fresh id.
    */
   runId: z.string().uuid().optional(),
-  /**
-   * #1873 — the steps of the Stage that ran before this build (selecting
-   * the chats, classifying, merging), recorded first in the run's
-   * `phase_timings` as `stage.<step>`. They ran before the run started, so
-   * they lie outside its `started_at`…`finished_at`.
-   */
-  stagePhases: z.array(phaseTimingSchema).max(20).optional(),
   /**
    * #1319 — the Stage this staging build's quality audit belongs to (the
    * chat, its pre-merge classification, who staged it, or the pages a
@@ -952,7 +946,9 @@ async function runTrigger(
   // as `stage.*`), then deploy.start_trigger's checks (`start`, inside the
   // run's span), then the build's own steps.
   timer.record([
-    ...(input.stagePhases ?? []).map((p) => ({ ...p, phase: `stage.${p.phase}` })),
+    // They ran before the run started, so they lie outside its
+    // `started_at`…`finished_at`; carried out of band, never an input.
+    ...stagePhasesOfThisBuild().map((p) => ({ ...p, phase: `stage.${p.phase}` })),
     ...plan.phases,
   ]);
   const sys = systemContextOf(ctx);

@@ -94,7 +94,11 @@ export {
   digestFile,
   digestProfile,
   digestStream,
+  gzipHostingBytes,
+  HOSTING_GZIP_LEVEL,
+  hostingChunks,
   hostingGzip,
+  hostingGzipOf,
   type PublishedDigest,
 } from "./published-digest.js";
 // #1454 — the CSP a build derives from its pages and plugin sources, for a
