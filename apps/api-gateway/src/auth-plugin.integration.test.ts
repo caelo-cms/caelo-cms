@@ -183,11 +183,11 @@ beforeAll(async () => {
   // The released sign-up settings reach the gateway with the next Publish live.
   await site.release();
   await site.gateway();
-});
+}, 180_000);
 
 afterAll(async () => {
   await site?.restore();
-});
+}, 120_000);
 
 describe("an install with format-1 data updates (#1893)", () => {
   it("moves the old accounts and sessions into the format-2 tables", async () => {

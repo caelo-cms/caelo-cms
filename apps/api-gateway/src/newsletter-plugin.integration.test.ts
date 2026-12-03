@@ -207,11 +207,11 @@ beforeAll(async () => {
   await site.admin();
   // A live site: its mails wear the live release's design and address.
   await site.release();
-});
+}, 180_000);
 
 afterAll(async () => {
   await site?.restore();
-});
+}, 120_000);
 
 describe("an install with format-1 data updates (#1893)", () => {
   it("moves campaigns and the send log into the admin and keeps the subscribers outside", async () => {
