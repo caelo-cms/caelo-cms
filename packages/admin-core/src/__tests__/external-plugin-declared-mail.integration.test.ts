@@ -192,6 +192,11 @@ async function ledgerOf(pluginId: string) {
 
 let newsId = "";
 let capId = "";
+/** The site's name and base URL before this file set its own (restored after). */
+let siteBefore: { site_name: string | null; site_base_url: string | null } = {
+  site_name: null,
+  site_base_url: null,
+};
 
 beforeAll(async () => {
   adapter = new DatabaseAdapter({
@@ -207,6 +212,10 @@ beforeAll(async () => {
     // An installation that requires email is approved only with a working transport.
     await tx.execute(sql`UPDATE email_config SET transport = 'resend', from_address = 'noreply@t1735.test',
              config_json = '{"apiKey":"re_test_key"}' WHERE id = 1`);
+    const [site] = (await tx.execute(
+      sql`SELECT site_name, site_base_url FROM site_defaults WHERE id = 1`,
+    )) as unknown as { site_name: string | null; site_base_url: string | null }[];
+    if (site) siteBefore = site;
     await tx.execute(
       sql`UPDATE site_defaults SET site_name = 'T1735', site_base_url = ${LIVE} WHERE id = 1`,
     );
@@ -244,6 +253,10 @@ afterAll(async () => {
     await tx`DELETE FROM public_mail_deliveries`;
     await tx`DELETE FROM projection_release_pointers`;
     await tx`UPDATE email_config SET transport = 'none', config_json = '{}' WHERE id = 1`;
+    // site_defaults is a seed table the per-file reset keeps: a later file
+    // must not render this file's site name into its pages.
+    await tx`UPDATE site_defaults SET site_name = ${siteBefore.site_name},
+               site_base_url = ${siteBefore.site_base_url} WHERE id = 1`;
     for (const slug of SLUGS)
       await tx.unsafe(`DROP SCHEMA IF EXISTS plugin_${slug.replaceAll("-", "_")} CASCADE`);
   });
