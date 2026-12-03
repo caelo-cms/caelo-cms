@@ -195,6 +195,7 @@ export * from "./index-coverage.js";
 export * from "./indexes.js";
 export * from "./mail-templates.js";
 export * from "./mails.js";
+export * from "./outdated-modules.js";
 export * from "./page-data.js";
 export * from "./public-run.js";
 export * from "./public-run-tables.js";

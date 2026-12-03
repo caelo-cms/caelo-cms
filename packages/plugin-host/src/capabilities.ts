@@ -391,7 +391,13 @@ export async function makePluginContext(
     return tier1;
   }
   if (requested.has("cms_admin")) {
+    // One plugin model (CLAUDE.md §2): a shipped plugin that names its core
+    // operations (`capabilityConstraints.cms_admin.operations`, part of the
+    // release the Owner approves) is held to them, as an installed plugin
+    // is held to its receipt's.
+    const declared = plugin.definition.capabilityConstraints?.cms_admin?.operations;
     tier1.cms = makePluginCms(plugin, infra, invocation, {
+      ...(declared ? { allowed: new Set(declared) } : {}),
       ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
@@ -1527,8 +1533,9 @@ export interface PluginCmsOptions {
   readonly kind?: SandboxKind;
   /**
    * The operations the Owner approved for this artifact's `cms_admin`
-   * receipt (its `constraints.operations`). Absent for a plugin whose
-   * receipt carries no allowlist (a shipped plugin).
+   * receipt (its `constraints.operations`), or the ones a shipped
+   * plugin's manifest names there. Absent for a shipped plugin that names
+   * none.
    */
   readonly allowed?: ReadonlySet<string>;
 }

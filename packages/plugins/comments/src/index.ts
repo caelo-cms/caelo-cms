@@ -20,6 +20,9 @@
  *   comments at runtime: crawlers and visitors get them in the HTML.
  * - The `new_comment` mail tells the addresses in the `notify` setting
  *   about each comment that waits (sent by the host, `mails.ts`).
+ * - The Stage audit names every placed module that still holds the
+ *   placeholder of comments 1.x, which shows nothing now
+ *   (`comment-section-outdated`, `outdated-markup.ts`).
  * - Data imports (kind `comments`) write approved comments of another
  *   site into the same table, stamped with the import, so every read shows
  *   them only where the import is released.
@@ -40,6 +43,7 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { APPROVED_COMMENTS_SOURCE, COMMENT_SECTION, COMMENTS_TABLES } from "./data.js";
 import { commentsMails } from "./mails.js";
+import { outdatedCommentSections } from "./outdated-markup.js";
 import { FORM_RUNTIME_JS, MAX_AUTHOR_LENGTH, MAX_CONTENT_LENGTH, RUNTIME_CSS } from "./runtime.js";
 import { COMMENTS_SKILLS } from "./skills.js";
 import { writeHints } from "./write-hints.js";
@@ -212,19 +216,25 @@ export default definePlugin<PluginContextTier1>({
   /**
    * `client_assets`: `clientFiles` puts the form runtime on every page.
    * `companion_skills`: the setup skill. `list_sources`: the approved
-   * comments as page data. `email`: the new-comment notice. All declared
-   * so the Owner sees them at approval (CMS_REQUIREMENTS §14.5).
+   * comments as page data. `email`: the new-comment notice. `cms_admin`:
+   * the Stage audit reads the modules and where they show, and nothing
+   * else (`capabilityConstraints`). All declared so the Owner sees them
+   * at approval (CMS_REQUIREMENTS §14.5).
    */
   requestedCapabilities: [
     "ai_provider",
     "chat_runner_tools",
     "client_assets",
+    "cms_admin",
     "companion_skills",
     "email",
     "list_sources",
   ],
   requires: ["email"],
-  capabilityConstraints: { email: { maxDailySends: MAX_DAILY_MAILS } },
+  capabilityConstraints: {
+    cms_admin: { operations: ["modules.list", "modules.list_usage"] },
+    email: { maxDailySends: MAX_DAILY_MAILS },
+  },
   config: {
     notify: {
       type: "emails",
@@ -386,6 +396,12 @@ export default definePlugin<PluginContextTier1>({
         await store(ctx).updateMany("comments", existing, { status: input.decision });
       return { updated: existing.length, failed };
     },
+
+    /**
+     * The Stage audit's whole-site call (`siteAuditOperation`): the
+     * modules that still hold the comments 1.x placeholder. Reads only.
+     */
+    audit: async (ctx) => ({ findings: await outdatedCommentSections(ctx) }),
 
     /** Core's write-hints hook (`write-hints.ts`): reads the AI's own module markup, writes nothing. */
     write_hints: async (_ctx, args) => ({
@@ -648,6 +664,7 @@ export default definePlugin<PluginContextTier1>({
    * form exists.
    */
   clientFiles: { "runtime.js": FORM_RUNTIME_JS, "runtime.css": RUNTIME_CSS },
+  siteAuditOperation: "audit",
   writeHintsOperation: "write_hints",
   // The hints read module markup only.
   writeHintsKinds: ["module"],
