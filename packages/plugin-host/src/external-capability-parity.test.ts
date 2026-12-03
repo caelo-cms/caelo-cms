@@ -140,7 +140,9 @@ async function fixtureManifest(): Promise<PluginManifest> {
     batchOperations: search.batchOperations,
     tools: search.tools,
     skills: search.skills,
-    adminSchema: search.adminSchema,
+    // Epic #1893 — the shipped plugins moved to manifest format 2 one by
+    // one, so the format-1 private storage is a literal of the same shape.
+    adminSchema: { notes: { title: "string", body: "string" } },
     workers: search.workers,
     listTypes: search.listTypes,
     listSources: consent.listSources,

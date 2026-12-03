@@ -537,6 +537,47 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {},
+  "outsideTables": {
+    "categories": {
+      "dailyCap": null,
+      "direction": {
+        "publish": {
+          "columns": [
+            "key",
+            "position",
+          ],
+          "when": "release",
+        },
+      },
+      "visitorsInsert": [],
+    },
+    "consent_log": {
+      "dailyCap": 100000,
+      "direction": {
+        "collect": {
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "consent_id",
+        "granted",
+        "policy_version",
+      ],
+    },
+    "settings": {
+      "dailyCap": null,
+      "direction": {
+        "publish": {
+          "columns": [
+            "policy_version",
+          ],
+          "when": "release",
+        },
+      },
+      "visitorsInsert": [],
+    },
+  },
   "publicOperations": [
     {
       "captcha": "none",
@@ -590,7 +631,6 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
             "field": "policyVersion",
             "refusal": "record_consent: the policy version is not the current one; the visitor must be asked again",
             "source": {
-              "of": "adminSchema",
               "table": "settings",
             },
           },
@@ -600,7 +640,6 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
             "field": "granted",
             "refusal": "record_consent: unknown consent categories",
             "source": {
-              "of": "adminSchema",
               "table": "categories",
             },
           },
@@ -628,14 +667,7 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
     },
   ],
   "requires": [],
-  "tables": {
-    "consent_log": {
-      "kind": "inbox",
-      "visitorPrivileges": [
-        "INSERT",
-      ],
-    },
-  },
+  "tables": {},
 }
 `;
 
@@ -643,6 +675,71 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
+  "mails": {
+    "new_submission": {
+      "description": "Tells the team of a form about each new message, with the answers when the form says so; a reply goes to the visitor.",
+      "on": {
+        "insert": "form_submissions",
+      },
+      "replyTo": {
+        "field": "data.email",
+      },
+      "rowValues": {
+        "switch": {
+          "column": "mail_answers",
+          "match": {
+            "slug": "form_slug",
+          },
+          "table": "forms",
+        },
+      },
+      "template": {
+        "subject": "New message on {{site.name}}",
+        "text": [
+          "A visitor sent a message through a form on {{site.name}}.",
+          "{{visitor_input}}",
+          "When the visitor gave an e-mail address, a reply to this mail goes to them.",
+        ],
+      },
+      "to": {
+        "team": {
+          "column": "addresses",
+          "match": {
+            "form_slug": "form_slug",
+          },
+          "table": "form_notifications",
+        },
+      },
+    },
+  },
+  "outsideTables": {
+    "form_submissions": {
+      "dailyCap": 5000,
+      "direction": {
+        "collect": {
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "form_slug",
+        "page_id",
+        "data",
+      ],
+    },
+    "forms": {
+      "dailyCap": null,
+      "direction": {
+        "publish": {
+          "columns": [
+            "slug",
+            "schema_json",
+          ],
+          "when": "release",
+        },
+      },
+      "visitorsInsert": [],
+    },
+  },
   "publicOperations": [
     {
       "captcha": "required",
@@ -711,20 +808,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
             "from": "inserted-id",
           },
         },
-        "checks": [
-          {
-            "check": "form-fields",
-            "definitionColumn": "schema_json",
-            "field": "data",
-            "keyColumn": "slug",
-            "keyField": "formSlug",
-            "missing": "submit: this form does not exist",
-            "source": {
-              "of": "adminSchema",
-              "table": "forms",
-            },
-          },
-        ],
         "honeypot": {
           "answer": {
             "submissionId": "00000000-0000-0000-0000-000000000000",
@@ -746,10 +829,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
             "field": "pageId",
             "from": "input",
           },
-          "status": {
-            "from": "const",
-            "value": "new",
-          },
         },
       },
       "writes": [
@@ -757,15 +836,10 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
       ],
     },
   ],
-  "requires": [],
-  "tables": {
-    "form_submissions": {
-      "kind": "inbox",
-      "visitorPrivileges": [
-        "INSERT",
-      ],
-    },
-  },
+  "requires": [
+    "email",
+  ],
+  "tables": {},
 }
 `;
 
@@ -1069,152 +1143,13 @@ exports[`shipped plugins' public surface (#1332) ratings: matches the reviewed s
 }
 `;
 
-exports[`shipped plugins' public surface (#1332) site-search: matches the reviewed surface 1`] = `
+exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surface 1`] = `
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
-  "publicOperations": [
-    {
-      "captcha": "required",
-      "inputJsonSchema": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
-        "properties": {
-          "kind": {
-            "enum": [
-              "search",
-              "click",
-            ],
-            "type": "string",
-          },
-          "lang": {
-            "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8})*$",
-            "type": "string",
-          },
-          "previous": {
-            "maxLength": 200,
-            "type": "string",
-          },
-          "results": {
-            "maximum": 1000000,
-            "minimum": 0,
-            "type": "integer",
-          },
-          "target": {
-            "maxLength": 500,
-            "type": "string",
-          },
-          "text": {
-            "maxLength": 200,
-            "minLength": 1,
-            "type": "string",
-          },
-          "website": {
-            "maxLength": 200,
-            "type": "string",
-          },
-        },
-        "required": [
-          "kind",
-          "text",
-          "lang",
-          "results",
-        ],
-        "type": "object",
-      },
-      "kind": "write",
-      "name": "record",
-      "rateLimit": {
-        "max": 30,
-        "windowSeconds": 60,
-      },
-      "reads": [],
-      "run": {
-        "action": "insert",
-        "answer": {
-          "recorded": true,
-        },
-        "drop": {
-          "answer": {
-            "recorded": true,
-          },
-          "fields": [
-            "text",
-            "previous",
-          ],
-          "patterns": [
-            "email",
-            "phone",
-            "long-number",
-          ],
-        },
-        "honeypot": {
-          "answer": {
-            "recorded": true,
-          },
-          "field": "website",
-          "store": "nothing",
-        },
-        "onlyIf": {
-          "answer": {
-            "recorded": true,
-          },
-          "column": "counting",
-          "equals": true,
-          "source": {
-            "of": "adminSchema",
-            "table": "public_settings",
-          },
-        },
-        "table": "search_events",
-        "values": {
-          "day": {
-            "from": "today",
-          },
-          "kind": {
-            "field": "kind",
-            "from": "input",
-          },
-          "lang": {
-            "field": "lang",
-            "from": "input",
-          },
-          "previous": {
-            "field": "previous",
-            "from": "input",
-            "optional": true,
-            "trim": true,
-          },
-          "results": {
-            "field": "results",
-            "from": "input",
-          },
-          "target": {
-            "field": "target",
-            "from": "input",
-            "optional": true,
-          },
-          "text": {
-            "field": "text",
-            "from": "input",
-            "trim": true,
-          },
-        },
-      },
-      "writes": [
-        "search_events",
-      ],
-    },
-  ],
+  "publicOperations": [],
   "requires": [],
-  "tables": {
-    "search_events": {
-      "kind": "inbox",
-      "visitorPrivileges": [
-        "INSERT",
-      ],
-    },
-  },
+  "tables": {},
 }
 `;
 
@@ -1348,11 +1283,159 @@ exports[`shipped plugins' public surface (#1332) site-assistant: matches the rev
 }
 `;
 
-exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surface 1`] = `
+exports[`shipped plugins' public surface (#1332) site-search: matches the reviewed surface 1`] = `
 {
   "mailTemplates": {},
   "mailUnsubscribe": null,
-  "publicOperations": [],
+  "mails": {},
+  "outsideTables": {
+    "search_events": {
+      "dailyCap": 100000,
+      "direction": {
+        "collect": {
+          "within": "1h",
+        },
+      },
+      "visitorsInsert": [
+        "kind",
+        "text",
+        "lang",
+        "day",
+        "results",
+        "target",
+        "previous",
+      ],
+    },
+  },
+  "publicOperations": [
+    {
+      "captcha": "required",
+      "inputJsonSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "search",
+              "click",
+            ],
+            "type": "string",
+          },
+          "lang": {
+            "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8})*$",
+            "type": "string",
+          },
+          "previous": {
+            "maxLength": 200,
+            "type": "string",
+          },
+          "results": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "target": {
+            "maxLength": 500,
+            "type": "string",
+          },
+          "text": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string",
+          },
+          "website": {
+            "maxLength": 200,
+            "type": "string",
+          },
+        },
+        "required": [
+          "kind",
+          "text",
+          "lang",
+          "results",
+        ],
+        "type": "object",
+      },
+      "kind": "write",
+      "name": "record",
+      "rateLimit": {
+        "max": 30,
+        "windowSeconds": 60,
+      },
+      "reads": [],
+      "run": {
+        "action": "insert",
+        "answer": {
+          "recorded": true,
+        },
+        "drop": {
+          "answer": {
+            "recorded": true,
+          },
+          "fields": [
+            "text",
+            "previous",
+          ],
+          "patterns": [
+            "email",
+            "phone",
+            "long-number",
+          ],
+        },
+        "honeypot": {
+          "answer": {
+            "recorded": true,
+          },
+          "field": "website",
+          "store": "nothing",
+        },
+        "onlyIf": {
+          "answer": {
+            "recorded": true,
+          },
+          "config": "popular_suggestions",
+          "equals": true,
+        },
+        "table": "search_events",
+        "values": {
+          "day": {
+            "from": "today",
+          },
+          "kind": {
+            "field": "kind",
+            "from": "input",
+          },
+          "lang": {
+            "field": "lang",
+            "from": "input",
+          },
+          "previous": {
+            "field": "previous",
+            "from": "input",
+            "optional": true,
+            "trim": true,
+          },
+          "results": {
+            "field": "results",
+            "from": "input",
+          },
+          "target": {
+            "field": "target",
+            "from": "input",
+            "optional": true,
+          },
+          "text": {
+            "field": "text",
+            "from": "input",
+            "trim": true,
+          },
+        },
+      },
+      "writes": [
+        "search_events",
+      ],
+    },
+  ],
   "requires": [],
   "tables": {},
 }
