@@ -59,7 +59,7 @@ interface ImportTarget {
 
 /**
  * Why `ctx`'s plugin cannot write import `importId` into `t`, or null:
- * the table is a format-2 admin twin, and the import is the plugin's,
+ * the table is a provisioned admin twin, and the import is the plugin's,
  * of release `stage`, neither shipped nor undone. One statement.
  */
 async function importWriteRefusal(
@@ -82,7 +82,7 @@ async function importWriteRefusal(
         WHERE di.id = ${importId}::uuid AND p.id = ${ctx.pluginId ?? null}::uuid) AS state
   `)) as unknown as { stamped_table: boolean; state: string | null }[];
   if (!row?.stamped_table)
-    return `${operation}: "${t.table}" is not a table of manifest format 2 — an import writes its rows into the plugin's \`tables\``;
+    return `${operation}: "${t.table}" is not a provisioned table of the plugin — an import writes its rows into a table declared in its \`tables\``;
   switch (row.state) {
     case "open":
       return null;

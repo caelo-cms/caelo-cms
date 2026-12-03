@@ -15,7 +15,7 @@
  *   `retention.live`, staging rows after 7 days, and rows soft-deleted
  *   more than a day ago; and the door counts of days past.
  *
- * Only active plugins this process loaded in manifest format 2 take part.
+ * Only active plugins this process loaded take part.
  */
 
 import {
