@@ -27,7 +27,7 @@
  * run — never as a silent pass, never as an unexplained block.
  */
 
-import { defineOperation, type QueryError, uuidArray } from "@caelo-cms/query-api";
+import { defineOperation, type QueryError, textArray, uuidArray } from "@caelo-cms/query-api";
 import { err, ok, type Result } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -40,6 +40,7 @@ import {
 import { stagedBySchema } from "../../quality/chat-feedback.js";
 import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
+import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
@@ -72,6 +73,9 @@ const CLEAN_STATUSES = new Set(["passed", "skipped"]);
  * audit. #727: problems of the findings checks alone do not count — those
  * checks re-read every page on every Stage anyway, so they need no
  * Lighthouse re-run (Lighthouse's own rules stay exactly as before).
+ * #1886: except a rule the audit browser measures
+ * ({@link BROWSER_MEASURED_RULE_IDS}): only a browser run sees it again,
+ * so without one its finding would vanish from the next audit unfixed.
  */
 function previousNotCleanForLighthouse(previous: {
   status: string;
@@ -107,7 +111,8 @@ async function previousStagingAudit(
            q.target_page_ids::text[] AS target_page_ids,
            COALESCE(EXISTS (
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
-             WHERE qp.audit_run_id = q.id AND e->>'kind' <> 'check_rule'
+             WHERE qp.audit_run_id = q.id
+               AND (e->>'kind' <> 'check_rule' OR e->>'ruleId' = ANY(${textArray(BROWSER_MEASURED_RULE_IDS)}))
            ), FALSE) AS lighthouse_problems
     FROM prev
     LEFT JOIN LATERAL (

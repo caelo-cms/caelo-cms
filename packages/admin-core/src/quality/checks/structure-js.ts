@@ -16,7 +16,9 @@
  *   the page, or the entries of a content array. Crawlers and LLMs read
  *   the HTML source, not what a script adds.
  * - `structure/js-written-text` (warning): the JS writes long literal
- *   text into the page.
+ *   text into the page, or takes the page's own text apart and writes it
+ *   back piece by piece (#1886; quality/rendered-text.ts measures whether
+ *   that changed what a crawler reads, and blocks when it did).
  *
  * Only modules whose JS a staged page ships count: an unplaced module's JS
  * ships nowhere. A module root stamp is not enough evidence on its own — a
@@ -119,7 +121,7 @@ export function moduleJsFindings(
         ),
         fix: {
           tool: "update_modules_many",
-          hint: "keep the text in the module's html (a field, hidden with the `hidden` attribute until needed) and let the JS toggle it",
+          hint: "keep the text in the module's html (a field, hidden with the `hidden` attribute until needed) and let the JS toggle it; letters an animation draws (split-flap, typewriter) go into data-* attributes shown with CSS `content: attr(...)`, which leaves the page's text as the source has it",
         },
       });
     }
