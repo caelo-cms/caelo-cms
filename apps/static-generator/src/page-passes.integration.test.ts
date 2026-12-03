@@ -57,11 +57,12 @@ const SYSTEM: ExecutionContext = {
 };
 
 /**
- * Complete passes over one page in a Stage today (#1875; 73 before it).
- * Lower it when a change removes passes; a change that adds one must
- * remove another.
+ * Complete passes over one page in a Stage today (#1875; 78 on main at
+ * c4844a3e9). Lower it when a change removes passes; a change that adds
+ * one must remove another. CI runs the branch merged with main, so record
+ * it on a branch that has main merged in.
  */
-const PAGE_PASS_BUDGET = 68;
+const PAGE_PASS_BUDGET = 73;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**
