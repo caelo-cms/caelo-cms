@@ -258,14 +258,19 @@ export async function makePluginContext(
     // journal batch on a chat's branch, whose writes land on that branch
     // and are staged with it (§5.2).
     const journalWork = opts.sandboxKind === "journal" || opts.sandboxKind === "rebuild";
+    // Its own tables need no grant (epic #1893); a plugin without any has
+    // nothing for the handle to reach, so it gets none on any call.
+    const ownTables = Object.keys(plugin.definition.tables).length > 0;
     if (
       !visitorContext &&
       ((UNATTENDED_ORIGINS.has(invocation.origin) && !invocation.chatBranchId) || journalWork)
     ) {
-      return {
-        ...callCtx,
-        adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
-      };
+      return ownTables
+        ? {
+            ...callCtx,
+            adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
+          }
+        : callCtx;
     }
     // #1729 — a render point (list sources, head entries, …) reads the
     // plugin's private storage on the render's branch, as a shipped
@@ -273,15 +278,15 @@ export async function makePluginContext(
     // refuse every write from a render (`assertAuthoring`, the cms
     // broker's pluginAccess rule), so a page view never changes data.
     if (!visitorContext && invocation.origin === "render") {
-      return {
-        ...callCtx,
-        adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
-      };
+      return ownTables
+        ? {
+            ...callCtx,
+            adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
+          }
+        : callCtx;
     }
     if (visitorContext || !AUTHORING_ORIGINS.has(invocation.origin)) return nonAuthorCtx;
-    // Its own tables need no grant (epic #1893); a plugin without any has
-    // nothing for the handle to reach.
-    const wantsStorage = Object.keys(plugin.definition.tables).length > 0;
+    const wantsStorage = ownTables;
     const wantsFiles = approval.capabilities.includes("private_files");
     // Image generation stores its results as private files, so it needs both.
     const wantsImages = wantsFiles && approval.capabilities.includes("image_generation");

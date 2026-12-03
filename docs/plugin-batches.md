@@ -65,6 +65,6 @@ A stopped run (`stop_plugin_batch`), or a plugin disabled or updated meanwhile, 
 
 ## What a batch sees
 
-`ctx.adminQuery` (shipped plugins: the plugin's own tables, writes on main), `ctx.privateFiles` (shipped plugins with the grant), `ctx.config`, `ctx.collections` (writes go to the next Stage's index), `ctx.api`. It gets no mail, no AI and no network. An installed plugin's private storage is author data and reaches only a call made for an author, so its batch gets configuration and collections.
+`ctx.adminQuery` (the plugin's own tables, writes on main; a plugin that declares no table gets none), `ctx.privateFiles` (shipped plugins with the grant), `ctx.config`, `ctx.collections` (writes go to the next Stage's index), `ctx.api`. It gets no mail, no AI and no network. An installed plugin's batch works unattended like its worker (#1729 Q1 A): its own tables, configuration and collections; its private files are author data and reach only a call made for an author.
 
 The AI's tools: `start_plugin_batch`, `list_plugin_batches`, `stop_plugin_batch`. `get_plugin` lists a plugin's batches with their triggers. Source: `packages/admin-core/src/plugin-batches/`, provisioning in `packages/provisioning/src/reporting-job-catalog.ts`.

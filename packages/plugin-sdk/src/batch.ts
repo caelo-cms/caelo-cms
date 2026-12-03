@@ -14,12 +14,13 @@
  * stored data, aggregating a week of queries) belongs here instead of
  * being chunked across scheduler ticks.
  *
- * What a batch sees: `ctx.adminQuery` (shipped plugins), `ctx.privateFiles`
- * (shipped plugins with the grant),
+ * What a batch sees: `ctx.adminQuery` (its own tables, on main),
+ * `ctx.privateFiles` (shipped plugins with the grant),
  * `ctx.config`, `ctx.collections`, `ctx.api`. Nothing that sends mail,
- * calls an AI or reaches the network. An installed plugin's private
- * storage is author data and reaches only a call made for an author, so
- * its batch gets configuration and collections.
+ * calls an AI or reaches the network. An installed plugin's batch works
+ * unattended like its worker: its own tables, configuration and
+ * collections; its private files are author data and reach only a call
+ * made for an author.
  */
 
 import { z } from "zod";
