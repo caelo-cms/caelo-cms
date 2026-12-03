@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1050 — the design-quality skill teaches that text fits its box.
+-- 1083 — the design-quality skill teaches that text fits its box.
 --
 -- The real-AI suite's homepage (2026-12-02) shipped feature cards whose
 -- one-line command pills had `white-space: nowrap; overflow-x: auto` in

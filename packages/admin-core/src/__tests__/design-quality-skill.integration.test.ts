@@ -70,7 +70,7 @@ describe("design-quality skill (issue #154)", () => {
     expect(skill?.body).toContain("var(--color-surface-alt)");
   });
 
-  it("teaches that text fits its box, and how to confirm a fix (layout/clipped-text, migration 1050)", async () => {
+  it("teaches that text fits its box, and how to confirm a fix (layout/clipped-text, migration 1083)", async () => {
     const skill = await skillRow("design-quality");
     expect(skill?.body).toContain("TEXT FITS ITS BOX");
     expect(skill?.body).toContain("white-space: normal; overflow-wrap: anywhere");
