@@ -171,6 +171,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     // `$listSources` entry (render-points.ts), checked like a shipped
     // plugin's (plugin-values.ts).
     ...(manifest.listSources ? { listSources: manifest.listSources } : {}),
+    // Epic #1893 — the module templates the AI copies into the site,
+    // validated at load and at approval like a shipped plugin's (part of
+    // the reviewed artifact, so of its digest).
+    ...(manifest.moduleTemplates ? { moduleTemplates: manifest.moduleTemplates } : {}),
     // #1729 — the kinds a plugin adds to the head and sitemap; the entries
     // come from the `$contributions` entry (and a default share image from
     // `$shareImages`), held to the vocabulary every plugin is

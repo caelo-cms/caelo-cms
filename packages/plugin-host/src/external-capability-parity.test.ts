@@ -694,6 +694,19 @@ describe("#1729 — every capability is brokered for external plugins or tracked
     const declared = {
       listExt: { field: { type: "object", additionalProperties: false, properties: {} } },
       component: { tag: "parity-probe-widget", shadowMode: "open" },
+      // Epic #1893 — an installed plugin's module templates reach the AI
+      // like a shipped plugin's (one plugin model).
+      moduleTemplates: [
+        {
+          name: "parity-card",
+          description: "A card the parity probe offers.",
+          kind: "content",
+          html: "<section><h2>{{title}}</h2></section>",
+          css: "section{display:grid}",
+          fields: [{ name: "title", kind: "text", label: "Title", default: "Hello" }],
+          sources: [],
+        },
+      ],
     } as const;
     const declarations = externalDeclarations({
       ...probe,
