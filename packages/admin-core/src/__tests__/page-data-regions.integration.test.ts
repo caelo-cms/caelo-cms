@@ -93,7 +93,6 @@ const PLUGIN = definePlugin({
   tier: 1,
   manifestFormat: 2,
   requestedCapabilities: ["list_sources"],
-  tables: {},
   operations: {},
 });
 
