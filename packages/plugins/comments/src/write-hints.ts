@@ -22,7 +22,7 @@ import { COMMENTS_CONTRACT as C } from "./runtime.js";
 
 const SOURCE = APPROVED_COMMENTS_SOURCE.name;
 /** The comments placeholder of comments 1.x, which the build no longer fills. */
-const OLD_PLACEHOLDER_RE = /\bdata-caelo-plugin\s*=\s*["']comments["']/i;
+export const OLD_PLACEHOLDER_RE = /\bdata-caelo-plugin\s*=\s*["']comments["']/i;
 const FORM_RE = /<form\b[^>]*\bdata-comment-form\b[^>]*>/i;
 const PAGE_ID_RE = /\bdata-page-id\s*=\s*"([^"]*)"/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
