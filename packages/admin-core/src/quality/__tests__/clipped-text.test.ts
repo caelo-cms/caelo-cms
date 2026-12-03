@@ -539,6 +539,63 @@ customElements.define("${tag}", class extends HTMLElement {
     expect(clippedTextMeasurementSchema.safeParse(result).success).toBe(true);
   });
 
+  it("draws no ellipsis on a block inside the box: that line is cut, an error", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        ".t{width:150px;overflow:hidden;text-overflow:ellipsis} .t p{white-space:nowrap;margin:0}",
+        `<div class="t"><p>A paragraph that is far too long for its box</p></div>`,
+      ),
+    );
+    expect(result.clipped.map((c) => [c.selector, c.overflow, c.severity])).toEqual([
+      [".t", "hidden", "error"],
+    ]);
+  });
+
+  it("measures overflow: clip to its overflow-clip-margin", async () => {
+    if (!browser) return;
+    const box = (margin: string) =>
+      page(
+        `.t{width:150px;overflow:clip;overflow-clip-margin:${margin};white-space:nowrap;font:16px monospace}`,
+        `<div class="t">${"x".repeat(25)}</div>`,
+      );
+    // 25 monospace x are about 240px: a 100px margin shows the whole line.
+    expect((await measure(box("100px"))).result.clipped).toEqual([]);
+    const tight = await measure(box("20px"), DESKTOP, ".t");
+    expect(tight.result.clipped.map((c) => c.selector)).toEqual([".t"]);
+    const plain = await measure(box("0px"));
+    expect((plain.result.clipped[0]?.px ?? 0) - (tight.result.clipped[0]?.px ?? 0)).toBe(20);
+  });
+
+  it("does not count a <body> that clips its own overflow as a wider page", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "html{overflow:auto} body{overflow:hidden} .deco{width:1600px;height:20px}",
+        `<div class="deco"></div><p>Fits</p>`,
+      ),
+    );
+    expect(result.pageOverflow).toBeNull();
+  });
+
+  it("finds a collapsed 'Read more' region inside a plugin component's shadow root", async () => {
+    if (!browser) return;
+    const { result } = await measure(
+      page(
+        "",
+        `<caelo-story></caelo-story>
+<script>
+customElements.define("caelo-story", class extends HTMLElement {
+  connectedCallback() {
+    this.attachShadow({ mode: "open" }).innerHTML = '<style>.ex{max-height:3em;overflow:hidden;width:300px}</style><div class="ex" id="excerpt">${"A long story about the project that goes on and on. ".repeat(6)}</div><button aria-expanded="false" aria-controls="excerpt">Read more</button>';
+  }
+});
+</script>`,
+      ),
+    );
+    expect(result.clipped).toEqual([]);
+  });
+
   it("clamps a huge cut to the schema's bound, so the result still validates", async () => {
     if (!browser) return;
     const { result } = await measure(

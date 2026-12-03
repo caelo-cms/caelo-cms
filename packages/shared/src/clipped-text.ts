@@ -398,12 +398,19 @@ export function measureClippedText(
   // own layout pixels, from its padding box's top-left edge, independent of
   // how far it is scrolled and of a `transform: scale()` on it or around it
   // (the rectangles are drawn scaled, `clientWidth` is not). Overflow clips
-  // at the padding edge, so that is the edge a line is measured against.
+  // at the padding edge, so that is the edge a line is measured against;
+  // `overflow: clip` moves it by its `overflow-clip-margin`.
   interface Frame {
     /** The box, or <body> for the screen. */
     readonly el: Element;
+    /** The padding box's size (for what fits the box whole). */
     readonly width: number;
     readonly height: number;
+    /** Where the box clips, in its own coordinates. */
+    readonly clipLeft: number;
+    readonly clipRight: number;
+    readonly clipTop: number;
+    readonly clipBottom: number;
     readonly rtl: boolean;
     readonly cutsX: boolean;
     readonly y: "hides" | "scrolls" | null;
@@ -413,6 +420,30 @@ export function measureClippedText(
     local(r: DOMRectReadOnly): { left: number; right: number; top: number; bottom: number };
   }
   const frames = new Map<Element, Frame | null>();
+  // How far `overflow-clip-margin` moves each clip edge out from the
+  // padding edge (in, for `content-box`). Chromium applies it only when
+  // both axes clip.
+  const clipMarginOf = (
+    box: Element,
+  ): { left: number; right: number; top: number; bottom: number } => {
+    const s = style(box);
+    const none = { left: 0, right: 0, top: 0, bottom: 0 };
+    if (s.overflowX !== "clip" || s.overflowY !== "clip") return none;
+    const words = (s.overflowClipMargin || "").trim().split(/\s+/);
+    const length = Number.parseFloat(words.find((v) => /^-?[\d.]/.test(v)) ?? "0") || 0;
+    const side = (pad: string, border: string): number =>
+      words.includes("content-box")
+        ? length - (Number.parseFloat(pad) || 0)
+        : words.includes("border-box")
+          ? length + (Number.parseFloat(border) || 0)
+          : length;
+    return {
+      left: side(s.paddingLeft, s.borderLeftWidth),
+      right: side(s.paddingRight, s.borderRightWidth),
+      top: side(s.paddingTop, s.borderTopWidth),
+      bottom: side(s.paddingBottom, s.borderBottomWidth),
+    };
+  };
   /** The box's frame, or null when it is drawn at no size (`scale(0)`). */
   const frameOf = (box: Element): Frame | null => {
     const known = frames.get(box);
@@ -427,10 +458,15 @@ export function measureClippedText(
       const sy = oh > 0 ? r.height / oh : 1;
       const x0 = box.clientLeft - box.scrollLeft;
       const y0 = box.clientTop - box.scrollTop;
+      const margin = clipMarginOf(box);
       frame = {
         el: box,
         width: box.clientWidth,
         height: box.clientHeight,
+        clipLeft: -margin.left,
+        clipRight: box.clientWidth + margin.right,
+        clipTop: -margin.top,
+        clipBottom: box.clientHeight + margin.bottom,
         rtl: style(box).direction === "rtl",
         cutsX: kind.cutsX,
         y: kind.y,
@@ -454,6 +490,10 @@ export function measureClippedText(
     el: body,
     width: viewportWidth,
     height: Number.POSITIVE_INFINITY,
+    clipLeft: 0,
+    clipRight: viewportWidth,
+    clipTop: Number.NEGATIVE_INFINITY,
+    clipBottom: Number.POSITIVE_INFINITY,
     rtl: pageRtl,
     cutsX: true,
     y: null,
@@ -468,10 +508,10 @@ export function measureClippedText(
   };
   const startsInside = (f: Frame, b: { left: number; right: number }): boolean =>
     f.rtl
-      ? b.right <= f.width + TOLERANCE && b.right > TOLERANCE
-      : b.left >= -TOLERANCE && b.left < f.width - TOLERANCE;
+      ? b.right <= f.clipRight + TOLERANCE && b.right > f.clipLeft + TOLERANCE
+      : b.left >= f.clipLeft - TOLERANCE && b.left < f.clipRight - TOLERANCE;
   const cutOf = (f: Frame, b: { left: number; right: number }): number =>
-    f.rtl ? -b.left : b.right - f.width;
+    f.rtl ? f.clipLeft - b.left : b.right - f.clipRight;
 
   // The block a line of text belongs to: the nearest ancestor that is not
   // inline-level (syntax tokens and inline-blocks sit on their parent's line).
@@ -587,16 +627,25 @@ export function measureClippedText(
   };
   // A region a collapsed control declares (`aria-expanded="false"` +
   // `aria-controls`, a "Read more" toggle) hides its rest on purpose.
-  const collapsedIds = new Set<string>();
-  for (const control of Array.from(d.querySelectorAll('[aria-expanded="false"][aria-controls]'))) {
-    for (const id of (control.getAttribute("aria-controls") ?? "").split(/\s+/)) {
-      if (id) collapsedIds.add(id);
+  // An id names an element in its own tree: a plugin component's control
+  // and region both sit in its shadow root.
+  const collapsedIds = new Map<Node, Set<string>>();
+  for (const scope of [d, ...roots.filter((r) => r !== body)] as (Document | ShadowRoot)[]) {
+    for (const control of Array.from(
+      scope.querySelectorAll('[aria-expanded="false"][aria-controls]'),
+    )) {
+      for (const id of (control.getAttribute("aria-controls") ?? "").split(/\s+/)) {
+        if (!id) continue;
+        const ids = collapsedIds.get(scope) ?? new Set<string>();
+        ids.add(id);
+        collapsedIds.set(scope, ids);
+      }
     }
   }
   const collapsedRegion = (box: Element): boolean => {
     if (collapsedIds.size === 0) return false;
     for (let el: Element | null = box; el && el !== html; el = parentOf(el)) {
-      if (el.id && collapsedIds.has(el.id)) return true;
+      if (el.id && collapsedIds.get(el.getRootNode())?.has(el.id)) return true;
     }
     return false;
   };
@@ -624,7 +673,7 @@ export function measureClippedText(
       el = parentOf(el)
     ) {
       const b = f.local(el.getBoundingClientRect());
-      if (f.rtl ? b.left < -TOLERANCE : b.right > f.width + TOLERANCE) found = el;
+      if (f.rtl ? b.left < f.clipLeft - TOLERANCE : b.right > f.clipRight + TOLERANCE) found = el;
     }
     return found;
   };
@@ -660,7 +709,9 @@ export function measureClippedText(
       return;
     }
     const s = style(f.el);
-    if (s.textOverflow && s.textOverflow !== "clip") {
+    // `text-overflow` draws its ellipsis on the box's own lines only, never
+    // on a line of a block inside it.
+    if (s.textOverflow && s.textOverflow !== "clip" && lineContainerOf(from, f.el) === f.el) {
       record("x", f.el, cut, text, "info", "ellipsis");
       return;
     }
@@ -703,14 +754,14 @@ export function measureClippedText(
           const b = f.local(line);
           if (f.y !== null && !placedY) {
             // Above a box that hides or scrolls: moved or scrolled away.
-            if (b.bottom <= TOLERANCE) {
+            if (b.bottom <= f.clipTop + TOLERANCE) {
               settled = true;
               break;
             }
             if (f.y === "hides") {
-              const wholly = b.top >= f.height - TOLERANCE;
+              const wholly = b.top >= f.clipBottom - TOLERANCE;
               const deliberate = !inFlowWithin(parent, box) || collapsedRegion(box);
-              const below = b.bottom - f.height - slackOf(parent, b.bottom - b.top);
+              const below = b.bottom - f.clipBottom - slackOf(parent, b.bottom - b.top);
               if (deliberate && wholly) {
                 settled = true;
                 break;
@@ -729,7 +780,7 @@ export function measureClippedText(
                 break;
               }
             }
-            if (b.bottom > f.height + TOLERANCE) placedY = true;
+            if (b.bottom > f.clipBottom + TOLERANCE) placedY = true;
           }
           if (!f.cutsX) continue;
           if (!startsInside(f, b) && !rowStartsInside(node, parent, f, line)) {
@@ -793,7 +844,11 @@ export function measureClippedText(
   //    never in or at `position: fixed`, which does not scroll) are named.
   //    A right-to-left page reaches past the left edge.
   let pageOverflow: ClippedTextMeasurement["pageOverflow"] = null;
-  const pageWidth = Math.max(html.scrollWidth, body.scrollWidth);
+  // <body>'s own scroll width counts only when the viewport scrolls what
+  // it holds: a <body> that clips or scrolls by itself (its overflow does
+  // not propagate) keeps the page from getting wider.
+  const bodyContains = !bodyPropagates && style(body).overflowX !== "visible";
+  const pageWidth = bodyContains ? html.scrollWidth : Math.max(html.scrollWidth, body.scrollWidth);
   const over = pageWidth - viewportWidth;
   let culpritsTruncated = false;
   if (!viewportCuts && over >= MIN_CUT) {
