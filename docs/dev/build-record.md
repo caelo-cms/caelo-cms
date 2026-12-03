@@ -1,0 +1,124 @@
+# The build record and the incremental Stage
+
+Epic #1872, steps B, C and E (#1878, #1879, #1881). A Stage builds the pages
+its changes reach and keeps every other page's files from the last Stage. The
+build record says what each page's build read; the change journal says what
+changed; the planner joins the two.
+
+## What is recorded
+
+Per staging target (migration 1130):
+
+| Table | Holds |
+|---|---|
+| `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
+| `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the read keys its build read (`deps`, GIN-indexed), the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`) |
+| `stage_page_records_pending` | the rows a running Stage writes; `deploy.finish_trigger` applies them (`applyBuildRecord`), `deploy.fail_run` drops them |
+| `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
+| `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
+
+`entries` (`apps/static-generator/src/build-record/entries.ts`) is what a page
+gives the site-wide files: its sitemap entries, news and video entries, its
+llms.txt line, its routing entry, the CSP facts of each of its files, the
+media, share image and page scripts it references, its live-record state, the
+Stage's reports about it, and what the page-output observers were offered of
+it. A kept page's entries are folded into the site files unread
+(`SiteFiles`), so every site file is built from the record and equals the file
+a build of every page writes.
+
+## What a page's build read
+
+The renderer reports every read through a `RenderReads` sink
+(`packages/shared/src/build-record/reads.ts`): pages, modules, instances,
+templates, layouts, lists, list types, page types, media (by id and slug), a
+link's target (`target:`, only what a link renders) and language group, and
+plugin rows. A list or page query that scanned pages records its predicate
+and window instead of every page it saw (`page-set.ts`): a page entering or
+leaving the set, or sorting into a cut window, reaches the reader; a page the
+set never matched does not. Plugin render points report the tables and core
+operations they read (`packages/plugin-host/src/render-reads.ts`); a core
+operation the planner cannot map to read keys (`core-op-reads.ts`) makes any
+change build every page.
+
+## The planner
+
+`planStage` (`apps/static-generator/src/build-record/plan.ts`) builds every
+page, and names why, when: there is no record; the site key moved (the
+render epoch, the target, a setting every page shows, the theme or fonts, a
+plugin activated, updated or newly approved, the media settings); the change
+record was lost (a consumer rebuild); a plugin changed data its render points
+read; or a person or the AI asked for it ("Build everything again",
+`stage_changes` with `rebuildAll`, the Staging menu). Otherwise it builds the
+pages whose face changed, the readers of every changed key, the readers of
+page sets a changed page enters, leaves or sorts into, the pages that showed
+the run's time, and new pages; built pages no longer shipped are removed.
+
+Faces are compared for every page on every Stage (cheap digests), which
+catches what the journal does not report as a change of the page itself.
+
+## The change consumer
+
+`core:stage-build/<targetId>` is a journal consumer (CLAUDE.md §2) in
+`packages/admin-core/src/stage/build-record.ts`. It turns journal rows into
+read keys (`STAGE_CLASSES`, `packages/shared/src/build-record/journal-keys.ts`)
+and writes them to `stage_changed_keys`. A Stage drains it under its staging
+publication lease before it plans; the tick drains every target every 15
+minutes so the journal's clean-up never waits on a site that stages rarely
+(`core:stage-build-changes`). A consumer behind the horizon starts over and
+notes a `full:` key, so the next Stage builds every page.
+
+- **Rebuild from source:** "Build everything again" writes the whole record
+  from a build of every page.
+- **Maintained == rebuilt:** the oracle tests below compare an incremental
+  Stage's record with the record a build of every page writes.
+- **Backfill:** none: without a record the first Stage builds every page and
+  writes it.
+
+## Keeping files
+
+A Stage that keeps a page takes its files from the build staging serves,
+unread: self-hosted hard-links them from `builds/<baseRunId>`, Google Cloud
+Storage copies them server side from the served slot, Firebase Hosting lists
+them by hash (`BuildOutput.keep`, `BuildUpload.keep`). The sitemap is an index
+(`sitemap.xml`) over parts by page-id bucket (`sitemap-index.ts`): a part whose
+bytes the last Stage shipped is kept too, so a one-page change writes its part
+and the index. Every reader of the sitemap follows the index
+(`readWholeSitemap`, `sitemapPartOf`).
+
+## Checks that keep it honest
+
+- **The oracle** (`packages/admin-core/src/__tests__/incremental-stage*.integration.test.ts`):
+  after each mutation of a catalogue and of a seeded random sequence
+  (`CAELO_ORACLE_STEPS`, `CAELO_ORACLE_SEED`), a real Stage equals a build of
+  every page from the same state, byte for byte and record for record, also
+  with every shipped plugin active and a second language.
+- **The sample check** (`build-record/sample.ts`): every incremental Stage
+  builds a few kept pages again (3; `CAELO_STAGE_SAMPLE_PAGES` in tests) and
+  compares their files and entries with the record. A difference stops the
+  build before a file is kept; the admin files the bug and builds every page
+  in the same Stage. Loud and filed, never a silent fallback.
+- **The render epoch** (`RENDER_EPOCH`, `build-record/site-key.ts`): a release
+  that changes how Caelo renders the same content raises it, and the next
+  Stage builds every page. `render-epoch.integration.test.ts` builds a fixed
+  site and fails when its bytes change while the epoch stays: raise the epoch
+  and record the new digest in the same change. A change to what the record
+  stores is such a change too.
+- **Page-output observers**: a kept page an observer needs again (its rules or
+  settings changed, it failed, it never received the page) is built, so the
+  observer gets its facts (`PageOutputCollector.keptNeeds`).
+
+## What a Stage reports
+
+`deploy.trigger` answers `buildPlan`: `full` with its cause, or `incremental`
+with the pages built (the reach), sampled, kept and removed and the reasons.
+`stage_changes` prepends it to its answer (`describeBuildPlan`).
+
+## Not yet
+
+- A plugin's render points say which pages their data reaches (#1880); until
+  then a change to data a plugin's page output read builds every page
+  (international-site's language links read the shared content).
+- The whole-site reads outside the page loop (#1882): the reference check, the
+  missing-description gate and the render fingerprint still read the site.
+- The resumable full build with a transaction per chunk (#1883) and the
+  quality checks on per-page facts (#1885).
