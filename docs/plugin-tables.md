@@ -214,9 +214,9 @@ sees it (`public-run-host.ts`).
 grants, outside indexes and mails each core block needs; the lint names
 what a plugin's table lacks.
 
-- `visitor-auth.*` (format 2, `public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are shared with format 1 (`visitor-auth-core.ts`, maintainer approval of 2026-12-02, E5).
+- `visitor-auth.*` (`public-blocks/visitor-auth-tables.ts`): `auth_config` (publish release), `accounts`, `sessions`, `reset_tokens`, `verification_tokens` and `login_throttle` (both tables). An account is found by `email_hash` only; the address goes to the admin with the next collect. The security primitives are the #1334 ones, moved unchanged into `visitor-auth-core.ts` (maintainer approval of 2026-12-02, E5). The format-1 forms of this block and of the double opt-in are gone (#1896): a format-1 manifest that names one is refused.
 - `double-opt-in.subscribe` / `.confirm` (`public-blocks/opt-in-tables.ts`): one both table with `email`, `email_hash`, `confirm_token_hash`, `confirm_expires_at` and `confirmed_at`. The token is stored only as its hash, so a repeated sign-up issues a new one and the earlier link stops working.
-- `mail.unsubscribe` as in format 1. `comment-thread.*` does not exist in format 2: comments are page data.
+- `mail.unsubscribe` (`public-blocks/mail-blocks.ts`): sets the column of the row the host-signed token names. `comment-thread.*` does not exist in format 2: comments are page data.
 
 A block's mails must be declared `on: { send: true }, to: { recipient: true }`.
 A block does not send them itself: it names each one on the visitor-write
