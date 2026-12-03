@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { JOURNAL_KINDS, JOURNALED_TABLES } from "../change-journal.js";
-import { changeKeys, pluginTableKey, STAGE_CLASSES } from "./journal-keys.js";
+import { changeKeys, PRECISE_KINDS, pluginTableKey, STAGE_CLASSES } from "./journal-keys.js";
 
 const id = "11111111-1111-4111-8111-111111111111";
 const parent = "22222222-2222-4222-8222-222222222222";
@@ -29,11 +31,43 @@ describe("the Stage's journal classification (#1878)", () => {
     }
   });
 
-  it("names a page dependency key for every live table of a page kind", () => {
+  it("names a page dependency key for every live table of a precise kind, and builds everything for the others", () => {
     for (const [table, spec] of Object.entries(JOURNALED_TABLES)) {
       if (spec.mode !== "row" || STAGE_CLASSES[spec.kind].class !== "page") continue;
       const meaning = changeKeys(change(table, { parentId: parent }));
-      expect("keys" in meaning && meaning.keys.length > 0, table).toBe(true);
+      if (PRECISE_KINDS[spec.kind] !== undefined)
+        expect("keys" in meaning && meaning.keys.length > 0, table).toBe(true);
+      else
+        expect("fullBuild" in meaning && meaning.fullBuild, table).toContain(
+          "does not yet follow page by page",
+        );
+    }
+  });
+
+  it("names, for every precise kind, oracle mutation tests that exist (decision A)", () => {
+    const oracle = ["incremental-stage", "incremental-stage-plugins"]
+      .map((f) =>
+        readFileSync(
+          join(import.meta.dir, `../../../admin-core/src/__tests__/${f}.integration.test.ts`),
+          "utf8",
+        ),
+      )
+      .join("\n");
+    for (const [kind, tests] of Object.entries(PRECISE_KINDS)) {
+      expect(STAGE_CLASSES[kind as keyof typeof STAGE_CLASSES].class, kind).toBe("page");
+      expect((tests ?? []).length, kind).toBeGreaterThan(0);
+      for (const name of tests ?? [])
+        expect({
+          kind,
+          name,
+          found: new RegExp(
+            `precise\\(\\s*${JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+          ).test(oracle),
+        }).toEqual({
+          kind,
+          name,
+          found: true,
+        });
     }
   });
 
@@ -47,18 +81,11 @@ describe("the Stage's journal classification (#1878)", () => {
   it("maps each kind to the key the render records", () => {
     expect(changeKeys(change("pages"))).toEqual({ keys: [`page:${id}`] });
     expect(changeKeys(change("page_modules"))).toEqual({ keys: [`page:${id}`] });
-    expect(changeKeys(change("page_module_content", { parentId: parent }))).toEqual({
-      keys: [`page:${parent}`],
-    });
     expect(changeKeys(change("content_instances", { parentId: parent }))).toEqual({
       keys: [`instance:${id}`],
     });
     expect(changeKeys(change("modules"))).toEqual({ keys: [`module:${id}`] });
-    expect(changeKeys(change("layout_modules"))).toEqual({ keys: [`layout:${id}`] });
     expect(changeKeys(change("lists"))).toEqual({ keys: [`list:${id}`, "lists:*"] });
-    expect(changeKeys(change("media_crops", { parentId: parent }))).toEqual({
-      keys: [`media:${parent}`, "media:*"],
-    });
   });
 
   it("builds everything on a change the record cannot follow, and names it", () => {
@@ -80,7 +107,7 @@ describe("the Stage's journal classification (#1878)", () => {
         parentId: null,
         pluginId: parent,
       }),
-    ).toEqual({ keys: [pluginTableKey(parent, "threads")] });
+    ).toEqual({ keys: [pluginTableKey(parent, "threads"), `placeholder:${parent}`] });
     expect(
       changeKeys({
         table: "plugin_row_snapshots",

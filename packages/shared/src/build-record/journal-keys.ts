@@ -68,8 +68,8 @@ export const STAGE_CLASSES: Readonly<Record<JournalKind, StageClass>> = {
   // the site key; the row's key is for plugins that read it whole.
   site_defaults: page,
   site_settings: {
-    class: "siteKey",
-    why: "the security headers render into the build's headers file; the other columns are gateway settings",
+    class: "siteFiles",
+    why: "the security headers go into the build's headers file, which every Stage writes from the table; no page renders the row, and its other columns are gateway settings",
   },
   plugin: {
     class: "fullBuild",
@@ -99,6 +99,49 @@ export const STAGE_CLASSES: Readonly<Record<JournalKind, StageClass>> = {
     class: "none",
     why: "snapshot headers record history; the live rows a Stage changes are journaled themselves",
   },
+};
+
+/**
+ * Review of #1927, decision A — a `page` kind is followed page by page only
+ * where that is proven; a change of any other kind builds every page and
+ * names the kind. A kind is precise when every path that reads it during a
+ * render records a key, and an oracle mutation test proves it: a page that
+ * reads the kind, changed, builds to the same bytes and record as a build of
+ * every page (incremental-stage*.integration.test.ts). Each precise kind
+ * names those tests; `journal-keys.test.ts` fails on a name no test has,
+ * and each named test checks that its mutation wrote the kind. A stale page
+ * would ship to Publish live; a full build only costs time, so precision
+ * grows kind by kind, each with its proof.
+ */
+export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string[]>>> = {
+  page: [
+    "a page's short title: the page, the trails that show it and its overview",
+    "a page's address: every page that links to it",
+    "a new child page: the overview, the latest news and the new page",
+    "an unpublished and a deleted page: their files go, their readers follow",
+  ],
+  page_seo: ["a page's meta description: that page and the pages that show it"],
+  page_layout: ["one page's content: that page only"],
+  module: ["one page's content: that page only", "the header module's markup: every page"],
+  content_instance: ["one page's content: that page only"],
+  list: ["the shared menu: every page with the header"],
+};
+
+/** What the cause names for a kind the Stage does not follow page by page. */
+const KIND_NAMES: Readonly<Partial<Record<JournalKind, string>>> = {
+  page_terms: "a page's terms",
+  page_module_content: "a placement's own content",
+  template: "a template",
+  template_blocks: "a template's blocks",
+  layout: "a layout",
+  layout_blocks: "a layout's blocks",
+  layout_module: "a layout's modules",
+  list_type: "a list type",
+  page_type: "a page type",
+  media: "a media file",
+  media_variant: "a media file's variants",
+  media_crop: "a media file's crops",
+  site_defaults: "a site setting",
 };
 
 /** One journal row, as far as the Stage reads it. */
@@ -154,9 +197,17 @@ export function changeKeys(change: StageJournalChange): StageChangeMeaning {
           : change.kind === "plugin_file"
             ? "caelo_private_files"
             : (change.table.split(".")[1] ?? change.table);
-      return { keys: [pluginTableKey(change.pluginId, table)] };
+      // Review of #1927 — the pages that carry the plugin's region follow
+      // any change to its data, whatever its render points noted.
+      return {
+        keys: [pluginTableKey(change.pluginId, table), readKey.placeholder(change.pluginId)],
+      };
     }
     case "page":
+      if (PRECISE_KINDS[change.kind as JournalKind] === undefined)
+        return {
+          fullBuild: `${KIND_NAMES[change.kind as JournalKind] ?? change.kind} changed, which a Stage does not yet follow page by page`,
+        };
       return { keys: pageKeys(change) };
   }
 }

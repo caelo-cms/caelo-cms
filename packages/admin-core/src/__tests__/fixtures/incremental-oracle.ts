@@ -125,6 +125,25 @@ export class OracleSite {
     await this.adapter.close();
   }
 
+  /** Now, as the change journal dates its rows. */
+  async journalMark(): Promise<string> {
+    const [row] = (await this.sql((tx) => tx`SELECT clock_timestamp()::text AS at`)) as {
+      at: string;
+    }[];
+    return row?.at as string;
+  }
+
+  /** The kinds of the main line's live rows the journal recorded after `mark`. */
+  async kindsSince(mark: string): Promise<string[]> {
+    const rows = (await this.sql(
+      (tx) => tx`
+        SELECT DISTINCT kind FROM entity_changes
+        WHERE created_at > ${mark}::timestamptz AND chat_branch_id IS NULL
+          AND table_name NOT LIKE '%snapshots' ORDER BY kind`,
+    )) as { kind: string }[];
+    return rows.map((r) => r.kind);
+  }
+
   async run<T>(op: string, input: unknown, ctx: ExecutionContext = ORACLE_SYS): Promise<T> {
     const r = await execute(this.registry, this.adapter, ctx, op, input);
     if (!r.ok) throw new Error(`${op}: ${JSON.stringify(r.error)}`);
@@ -376,6 +395,7 @@ export class OracleSite {
       record: {
         targetId: ORACLE_TARGET_ID,
         force: "the oracle builds every page",
+        keysThrough: null,
         pluginReads: new PluginRenderReads(),
       },
     });

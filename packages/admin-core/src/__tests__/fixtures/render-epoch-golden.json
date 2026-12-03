@@ -2,7 +2,7 @@
   "epoch": 1,
   "files": {
     "<indexnow-key>.txt": "7c51aa7c33abdba54918278d0ba86be0b105665caf95c6628a560d30aed75e3a",
-    "_content-types.json": "fa74bec5bcac336edc3457ca1a91bf92b50771cb5ae5e4fbf324086c6c255104",
+    "_content-types.json": "25eef795f4cd3fccad4732fa47d79560144596e6092a8a13d56b6b26337e39a0",
     "_redirects": "bf44f1717e0ad0c3b9ab642a4d42be97e53eb119643555334a69645237528065",
     "_redirects.caddy": "5855c587da0caf28b1dcecd00c47e5034bf0d3359b83a3f18fde284b206d02d3",
     "_redirects.cloudflare": "bf44f1717e0ad0c3b9ab642a4d42be97e53eb119643555334a69645237528065",

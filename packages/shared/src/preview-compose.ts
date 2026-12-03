@@ -119,6 +119,12 @@ export interface ComposeModule {
    */
   readonly contentInstanceId?: string;
   /**
+   * Review of #1927 — the stored instance a content variant replaced: no
+   * value of it renders, but the Stage's build record keeps it as a read
+   * (`instance:<id>`), so the variant's page follows its source.
+   */
+  readonly sourceInstanceId?: string;
+  /**
    * #1752 — the page keeps this placement's content out of search snippets
    * (`pages_seo.nosnippet_content`): its root carries `data-nosnippet`
    * ({@link markNosnippet}). The build and the preview set it the same way.

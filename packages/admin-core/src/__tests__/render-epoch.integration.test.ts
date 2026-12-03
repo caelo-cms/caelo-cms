@@ -149,7 +149,21 @@ async function goldenFiles(dir: string): Promise<Map<string, string>> {
     // Where this machine keeps media and fonts, not what the site serves.
     if (rel === "_caelo-asset-references.json") continue;
     if (rel === "sitemap.xml" || isSitemapPart(rel)) continue;
-    out.set(name, unkeyed(normal(await readFile(join(dir, rel), "utf8"))));
+    const text = unkeyed(normal(await readFile(join(dir, rel), "utf8")));
+    // The content types are listed by path, and the key file's path is the
+    // install's key: listed again in the order of the compared names.
+    out.set(
+      name,
+      rel === "_content-types.json"
+        ? JSON.stringify(
+            Object.fromEntries(
+              Object.entries(JSON.parse(text) as Record<string, string>).sort(([a], [b]) =>
+                a < b ? -1 : a > b ? 1 : 0,
+              ),
+            ),
+          )
+        : text,
+    );
   }
   out.set("<sitemap>", normal(urlBlocksByLoc((await wholeSitemap(dir)) ?? "").join("\n")));
   return out;

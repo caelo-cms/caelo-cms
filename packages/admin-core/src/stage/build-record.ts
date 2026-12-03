@@ -74,6 +74,9 @@ export const buildRecordSummarySchema = z
   })
   .strict();
 
+/** How a Stage was planned, as its run keeps it (`deploy_runs.build_plan`). */
+export const buildPlanSummarySchema = buildRecordSummarySchema.shape.plan;
+
 /** A Stage's record summary (see {@link buildRecordSummarySchema}). */
 export type BuildRecordSummary = z.infer<typeof buildRecordSummarySchema>;
 
@@ -115,11 +118,17 @@ const DRAIN_CLAIM_MS = 60_000;
 export async function drainStageChanges(
   tx: TransactionRunner,
   targetId: string,
-): Promise<{ readonly status: "drained" | "busy" | "more"; readonly rows: number }> {
+): Promise<{
+  readonly status: "drained" | "busy" | "more";
+  readonly rows: number;
+  /** The highest changed-key number after this drain: what a Stage may plan from. */
+  readonly mark: string | null;
+}> {
   const name = stageConsumerName(targetId);
   const holder = `stage-${randomUUID()}`;
   await registerConsumer(tx, name, null);
-  if (!(await claimConsumer(tx, name, holder, DRAIN_CLAIM_MS))) return { status: "busy", rows: 0 };
+  if (!(await claimConsumer(tx, name, holder, DRAIN_CLAIM_MS)))
+    return { status: "busy", rows: 0, mark: null };
   /** The consumer knows nothing before now: the next Stage builds every page. */
   const startOver = async (cause: string): Promise<void> => {
     await finishConsumerRebuild(tx, name, { holder });
@@ -153,12 +162,26 @@ export async function drainStageChanges(
           `the Stage's change consumer ${name} was taken over while it drained; nothing of this drain is kept`,
         );
       }
-      if (!batch.more) return { status: "drained", rows };
+      if (!batch.more) return { status: "drained", rows, mark: await keysMark(tx, targetId) };
     }
-    return { status: "more", rows };
+    return { status: "more", rows, mark: await keysMark(tx, targetId) };
   } finally {
     await releaseConsumer(tx, name, holder);
   }
+}
+
+/**
+ * Review of #1927 — the highest changed-key number of the target. A Stage
+ * plans only from keys up to the mark of its own drain: a key the tick
+ * drains later names a change the Stage may have read the data from before
+ * it, so it waits for the next Stage instead of being cleared with this one.
+ */
+async function keysMark(tx: TransactionRunner, targetId: string): Promise<string> {
+  const rows = (await tx.execute(sql`
+    SELECT coalesce(max(seq), 0)::text AS mark FROM stage_changed_keys
+    WHERE target_id = ${targetId}::uuid
+  `)) as unknown as { mark: string }[];
+  return rows[0]?.mark ?? "0";
 }
 
 /** Note changed keys for the next Stage (a key noted again moves to the end). */
@@ -185,7 +208,11 @@ export const drainStageChangesOp = defineOperation({
   readScope: "site",
   database: "cms_admin",
   input: z.object({ targetId: z.string().uuid() }).strict(),
-  output: z.object({ status: z.enum(["drained", "busy", "more"]), rows: z.number().int() }),
+  output: z.object({
+    status: z.enum(["drained", "busy", "more"]),
+    rows: z.number().int(),
+    mark: z.string().nullable(),
+  }),
   handler: async (_ctx, input, tx) => ok(await drainStageChanges(tx, input.targetId)),
 });
 
@@ -333,6 +360,10 @@ export async function applyBuildRecord(
       base_run_id = EXCLUDED.base_run_id, site_key = EXCLUDED.site_key,
       site_key_parts = EXCLUDED.site_key_parts, plugin_reads = EXCLUDED.plugin_reads,
       build_facts = EXCLUDED.build_facts, updated_at = EXCLUDED.updated_at
+  `);
+  // Review of #1927 — the run keeps how it was planned (why every page, or how many).
+  await tx.execute(sql`
+    UPDATE deploy_runs SET build_plan = ${jsonbParam(summary.plan)} WHERE id = ${runId}::uuid
   `);
   if (summary.throughSeq !== null) {
     await tx.execute(sql`

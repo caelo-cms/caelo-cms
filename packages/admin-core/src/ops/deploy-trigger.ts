@@ -990,6 +990,25 @@ async function reportRenderFault(
   if (!r.ok) console.error("[deploy] could not file the render fault", { error: r.error });
 }
 
+/**
+ * Review of #1927 — whether the main line changed since the Stage's own
+ * drain: drained again now, any row says yes (its keys stay for the next
+ * Stage). Busy or failed counts as yes: the Stage cannot tell, so it files
+ * no bug it cannot stand behind.
+ */
+async function changedSinceDrain(
+  steps: OperationSteps,
+  sys: ExecutionContext,
+  targetId: string,
+): Promise<boolean> {
+  const r = await execute(steps.registry, steps.adapter, sys, "stage_build.drain_changes", {
+    targetId,
+  });
+  if (!r.ok) return true;
+  const v = r.value as { status: "drained" | "busy" | "more"; rows: number };
+  return v.status !== "drained" || v.rows > 0;
+}
+
 /** How often a Stage tries to drain its change consumer while another instance holds it. */
 const DRAIN_ATTEMPTS = 20;
 const DRAIN_RETRY_MS = 500;
@@ -1005,7 +1024,7 @@ async function drainForStage(
   steps: OperationSteps,
   sys: ExecutionContext,
   targetId: string,
-): Promise<string | null> {
+): Promise<{ readonly force: string | null; readonly mark: string | null }> {
   for (let attempt = 0; attempt < DRAIN_ATTEMPTS; attempt += 1) {
     const r = await execute(steps.registry, steps.adapter, sys, "stage_build.drain_changes", {
       targetId,
@@ -1015,13 +1034,20 @@ async function drainForStage(
         targetId,
         error: describeError(r.error),
       });
-      return `the record of what changed since the last Stage could not be read (${describeError(r.error)})`;
+      return {
+        force: `the record of what changed since the last Stage could not be read (${describeError(r.error)})`,
+        mark: null,
+      };
     }
-    const status = (r.value as { status: "drained" | "busy" | "more" }).status;
-    if (status === "drained") return null;
-    if (status === "busy") await new Promise((done) => setTimeout(done, DRAIN_RETRY_MS));
+    const v = r.value as { status: "drained" | "busy" | "more"; mark: string | null };
+    if (v.status === "drained") return { force: null, mark: v.mark };
+    if (v.status === "busy") await new Promise((done) => setTimeout(done, DRAIN_RETRY_MS));
   }
-  return "the record of what changed since the last Stage was still being read by another instance";
+  return {
+    force:
+      "the record of what changed since the last Stage was still being read by another instance",
+    mark: null,
+  };
 }
 
 /** The body of deploy.trigger (see the module comment). */
@@ -1120,6 +1146,8 @@ async function runTrigger(
     let servedStagingLocation: string | null = null;
     /** #1878 — why a Stage builds every page although nobody asked (null: it plans). */
     let recordForce: string | null = null;
+    /** Review of #1927 — the Stage plans from changed keys up to its own drain. */
+    let keysThrough: string | null = null;
     /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
     let slotPinned = false;
     if (plan.target.env === "staging") {
@@ -1143,7 +1171,7 @@ async function runTrigger(
       servedStagingLocation = slot.value.servedLocation;
       // #1878 — with the staging publication held, everything that changed
       // up to now goes into the Stage's changed keys before the build plans.
-      recordForce = await drainForStage(steps, sys, plan.target.id);
+      ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
       timer.lap("record-drain");
     }
     // The active theme's raster favicon ships as its 64 px rendition
@@ -1227,7 +1255,7 @@ async function runTrigger(
         ...(upload ? { upload } : {}),
         signal: stop,
         ...(plan.target.env === "staging"
-          ? { record: { targetId: plan.target.id, force, pluginReads } }
+          ? { record: { targetId: plan.target.id, force, pluginReads, keysThrough } }
           : {}),
       });
     let subprocess = await generate(
@@ -1239,16 +1267,22 @@ async function runTrigger(
     if (!subprocess.ok && subprocess.sampleMismatch) {
       const mismatch = subprocess.sampleMismatch;
       timer.lap("generator");
-      await reportRenderFault(
-        steps,
-        sys,
-        {
-          title: "A Stage's sample check found kept pages that differ from the build record",
-          expected:
-            "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
-        },
-        `${subprocess.message}\n${mismatch.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}`,
-      );
+      // Review of #1927 — a change that landed while the Stage built (a
+      // chat merged in the meantime) also makes a kept page differ: the
+      // build read it, the record did not. Then it is no planner miss, and
+      // no bug is filed; the Stage builds every page all the same.
+      const concurrent = await changedSinceDrain(steps, sys, plan.target.id);
+      if (!concurrent)
+        await reportRenderFault(
+          steps,
+          sys,
+          {
+            title: "A Stage's sample check found kept pages that differ from the build record",
+            expected:
+              "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
+          },
+          `${subprocess.message}\n${mismatch.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}`,
+        );
       await upload?.abort();
       upload = null;
       await afterFailedStage({ adapter, registry }, sys, runId);
@@ -1266,10 +1300,12 @@ async function runTrigger(
       }
       pluginReads = new PluginRenderReads();
       subprocess = await generate(
-        `the sample check built ${mismatch.length} kept page(s) differently from the build record (${mismatch
-          .slice(0, 3)
-          .map((m) => m.path)
-          .join(", ")}); a Caelo bug, filed`,
+        concurrent
+          ? `a change landed while the Stage built, and ${mismatch.length} kept page(s) built differently from the build record`
+          : `the sample check built ${mismatch.length} kept page(s) differently from the build record (${mismatch
+              .slice(0, 3)
+              .map((m) => m.path || m.pageId)
+              .join(", ")}); a Caelo bug, filed`,
       );
     }
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);

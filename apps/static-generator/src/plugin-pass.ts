@@ -59,6 +59,11 @@ export interface BakedPage {
 export interface PluginPassResult {
   readonly bakedCount: number;
   readonly skippedCount: number;
+  /**
+   * Review of #1927 — per page, the plugins whose region it carries, and
+   * whether one of them bakes data the change journal does not see.
+   */
+  readonly placed: ReadonlyMap<string, { readonly pluginIds: string[]; bakesData: boolean }>;
 }
 
 interface BakeRow {
@@ -211,7 +216,7 @@ export async function runPluginRenderPass(args: {
   for (const page of pages) page.html = neutralizeBakeMarkers(page.html);
 
   const activePlugins = await plugins.staticRenderPlugins();
-  if (activePlugins.length === 0) return { bakedCount: 0, skippedCount: 0 };
+  if (activePlugins.length === 0) return { bakedCount: 0, skippedCount: 0, placed: new Map() };
 
   // P13 perf-pass — pre-resolve metaSignatures in one batch when the
   // plugin exposes metaSignatureBatch. Saves N DB roundtrips on large
@@ -349,5 +354,14 @@ export async function runPluginRenderPass(args: {
   }
 
   await args.bakes.add(tx, fresh);
-  return { bakedCount, skippedCount };
+  const placed = new Map<string, { pluginIds: string[]; bakesData: boolean }>();
+  for (const plugin of activePlugins) {
+    for (const pageId of placedPages.get(plugin.slug) ?? []) {
+      const p = placed.get(pageId) ?? { pluginIds: [], bakesData: false };
+      p.pluginIds.push(plugin.id);
+      if (plugin.bakesData) p.bakesData = true;
+      placed.set(pageId, p);
+    }
+  }
+  return { bakedCount, skippedCount, placed };
 }

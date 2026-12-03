@@ -70,6 +70,7 @@ import {
   pluginValueRefusedMarker,
   type ResolvedPageSeoHead,
   type RobotsRules,
+  readKey,
   renderSeoHead,
   resolveDocumentLanguage,
   resolvePageSeoHead,
@@ -97,6 +98,7 @@ import type { RenderFailure } from "./nested-modules-pass.js";
 import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
 import {
   ExtraSitemaps,
+  mediaIn,
   type NewsEntryFacts,
   prepareStructuredDataPass,
   structuredDataRenderFailure,
@@ -116,6 +118,8 @@ interface PageSeoBundle {
   seo: PageSeoHeadFields;
   /** #1752 — its page type's SEO (absent = the type adds nothing). */
   pageTypeSeo: PageTypeSeo | undefined;
+  /** Review of #1927 — its page type, whose SEO defaults its head reads. */
+  pageTypeId: string;
   changefreq: string;
   priority: number;
   canonicalOverride: string | null;
@@ -193,6 +197,19 @@ export interface SeoPageEntries {
     readonly metaDescription: string;
   };
   readonly ogImage?: string;
+  /**
+   * #1881 — library images its structured data and video entries name that
+   * were published with it: a Stage that keeps the page publishes them again.
+   */
+  readonly assets?: readonly string[];
+  /**
+   * #1881, review of #1927 — what its head, structured data and sitemap
+   * entries read beyond the page's own rows, as read keys: every library
+   * image they name, published or not (a repaired share image builds the
+   * page again), its page type's SEO defaults, and the pages and page
+   * types its structured data was handed.
+   */
+  readonly readKeys?: readonly string[];
 }
 
 /** A JSON value bound as one jsonb parameter. */
@@ -348,7 +365,7 @@ export async function prepareSeoPass(args: {
         coalesce(s.priority, 0.5) AS priority,
         s.canonical_url AS canonical_override,
         s.og_image_asset_id::text AS og_image_asset_id,
-        pt.definition->'seo' AS type_seo,
+        pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
         p.updated_at, p.first_published_at
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
@@ -362,6 +379,7 @@ export async function prepareSeoPass(args: {
       title: string;
       short_title: string;
       type_seo: unknown;
+      page_type_id: string;
       changefreq: string;
       priority: number | string;
       canonical_override: string | null;
@@ -381,6 +399,7 @@ export async function prepareSeoPass(args: {
         noindex: r.noindex,
         seo: headFieldsOf(r),
         pageTypeSeo: pageTypeSeoOf(r.page_id, r.type_seo),
+        pageTypeId: r.page_type_id,
         changefreq: r.changefreq,
         priority: Number(r.priority),
         canonicalOverride: r.canonical_override,
@@ -530,6 +549,12 @@ export async function prepareSeoPass(args: {
   const imagesOf = new Map<string, string[]>();
   // #1761 — what each page adds to the news and video sitemaps.
   const extraOf = new Map<string, { news?: NewsEntryFacts; video?: VideoEntryFacts }>();
+  // #1881 — per page, the library images its structured data and video
+  // entries name, and which of them were published with it.
+  const structuredMediaOf = new Map<
+    string,
+    { named: Set<string>; published: Set<string>; reads: readonly string[] }
+  >();
   // #1753, #1761 — what plugins add to the graphs and the news and video
   // sitemaps; null when no plugin contributes (nothing is loaded then).
   const structured = await prepareStructuredDataPass({
@@ -756,6 +781,17 @@ export async function prepareSeoPass(args: {
           p.followUp || isNotFoundPage ? [] : (sd?.parts.get(bundle.pageId) ?? []),
           sd?.mediaUrl ?? (() => null),
         );
+        if (!p.followUp) {
+          const named = new Set<string>();
+          if (!isNotFoundPage) mediaIn(sd?.parts.get(bundle.pageId) ?? [], named);
+          if (recorded && sd?.sitemap)
+            for (const v of sd.sitemap.videos.get(bundle.pageId) ?? []) named.add(v.thumbnail);
+          structuredMediaOf.set(bundle.pageId, {
+            named,
+            published: new Set([...named].filter((id) => sd?.mediaUrl(id) != null)),
+            reads: sd?.readsOf.get(bundle.pageId) ?? [],
+          });
+        }
         for (const r of built.refusals) {
           batchFailures.push(
             structuredDataRenderFailure(
@@ -838,8 +874,25 @@ export async function prepareSeoPass(args: {
       for (const b of bundles) {
         const url = publicUrlOf(b);
         const shareImage = shareImageOf.get(b.pageId) ?? null;
-        const og =
-          shareImage !== null && ogImageUrlByAsset.has(shareImage) ? { ogImage: shareImage } : {};
+        const structuredMedia = structuredMediaOf.get(b.pageId);
+        const readKeys = [
+          ...new Set([
+            readKey.pageType(b.pageTypeId),
+            ...[
+              ...(shareImage !== null ? [shareImage] : []),
+              ...(structuredMedia?.named ?? []),
+            ].map((id) => readKey.media(id)),
+            ...(structuredMedia?.reads ?? []),
+          ]),
+        ].sort();
+        const published = [...(structuredMedia?.published ?? [])].sort();
+        const og = {
+          ...(shareImage !== null && ogImageUrlByAsset.has(shareImage)
+            ? { ogImage: shareImage }
+            : {}),
+          ...(published.length > 0 ? { assets: published } : {}),
+          readKeys,
+        };
         if (!isIndexable(b)) {
           out.set(b.pageId, { url, ...og });
           continue;

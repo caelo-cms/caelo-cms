@@ -16,6 +16,8 @@
  */
 
 import { createHash } from "node:crypto";
+import { CAELO_VERSION } from "@caelo-cms/shared";
+import { renderCodeIdentity } from "./code-identity.js";
 import { stableJson } from "./faces.js";
 
 /**
@@ -46,10 +48,23 @@ function digest(value: unknown): string {
   return createHash("sha256").update(stableJson(value)).digest("base64url").slice(0, 24);
 }
 
-/** The site key of a build's inputs. */
-export function siteKeyOf(inputs: SiteKeyInputs): SiteKey {
+/**
+ * The site key of a build's inputs. Review of #1927 — with the render
+ * epoch it carries Caelo's release and the digest of the code that renders
+ * ({@link renderCodeIdentity}), so no update keeps a page an older Caelo
+ * rendered, whether or not someone raised the epoch.
+ */
+export function siteKeyOf(
+  inputs: SiteKeyInputs,
+  code: { readonly release: string; readonly identity: string } = {
+    release: CAELO_VERSION,
+    identity: renderCodeIdentity(),
+  },
+): SiteKey {
   const parts: Record<string, string> = {
     epoch: String(RENDER_EPOCH),
+    release: code.release,
+    code: code.identity,
     target: digest(inputs.target),
     settings: digest(inputs.settings),
     theme: digest(inputs.theme),

@@ -55,7 +55,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
-import { SampleMismatchError } from "./build-record/sample.js";
+import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
@@ -84,7 +84,12 @@ interface CliInput {
    * `record`); #1881 — `keepFrom`: the run whose files a streamed build's
    * upload can keep.
    */
-  record?: { targetId: string; force: string | null; keepFrom?: string | null };
+  record?: {
+    targetId: string;
+    force: string | null;
+    keepFrom?: string | null;
+    keysThrough?: string | null;
+  };
 }
 
 interface FileAck {
@@ -203,7 +208,13 @@ async function main(): Promise<void> {
           mediaDelivery: input.mediaDelivery,
           ...(input.outputMode === "stream" ? { output: stream } : {}),
           ...(input.record
-            ? { record: { targetId: input.record.targetId, force: input.record.force } }
+            ? {
+                record: {
+                  targetId: input.record.targetId,
+                  force: input.record.force,
+                  keysThrough: input.record.keysThrough ?? null,
+                },
+              }
             : {}),
           onProgress: (p) => emit({ kind: "progress", ...p }),
           onServing: () => {
@@ -238,6 +249,10 @@ main()
       ...(e instanceof BuildRefusal ? { refusal: true } : {}),
       // #1881 — the admin files it and builds every page in the same Stage.
       ...(e instanceof SampleMismatchError ? { sampleMismatch: e.mismatches } : {}),
+      // Review of #1927 — the same path: every page in the same Stage.
+      ...(e instanceof RecordUnreadableError
+        ? { sampleMismatch: [{ pageId: e.pageId, path: "", differs: ["entries"] }] }
+        : {}),
       // #1882 — the admin words the SEO refusal.
       ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
     });

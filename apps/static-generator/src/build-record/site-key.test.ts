@@ -38,4 +38,19 @@ describe("the site key (#1881)", () => {
       ]);
     }
   });
+
+  it("moves on a new release and on other render code, whatever the epoch (review of #1927)", () => {
+    const at = (release: string, identity: string) =>
+      siteKeyOf(inputs([seo]), { release, identity });
+    const base = at("0.13.0", "code-a");
+    for (const [moved, part] of [
+      [at("0.13.1", "code-a"), "release"],
+      [at("0.13.0", "code-b"), "code"],
+    ] as const) {
+      expect(moved.key).not.toBe(base.key);
+      expect(Object.keys(moved.parts).filter((p) => moved.parts[p] !== base.parts[p])).toEqual([
+        part,
+      ]);
+    }
+  });
 });

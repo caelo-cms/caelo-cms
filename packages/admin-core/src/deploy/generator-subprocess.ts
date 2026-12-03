@@ -308,6 +308,8 @@ export interface GeneratorRunArgs {
     readonly targetId: string;
     readonly force: string | null;
     readonly pluginReads: PluginRenderReads;
+    /** The highest changed key the Stage's own drain noted (null: it builds every page). */
+    readonly keysThrough: string | null;
   };
 }
 
@@ -458,6 +460,7 @@ async function runGeneratorProcess(
               record: {
                 targetId: args.record.targetId,
                 force: args.record.force,
+                keysThrough: args.record.keysThrough,
                 // #1881 — the run the upload can keep files from.
                 keepFrom: args.upload?.keep ? (args.upload.keepsFrom ?? null) : null,
               },

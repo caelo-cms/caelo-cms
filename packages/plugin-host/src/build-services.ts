@@ -103,6 +103,12 @@ export interface StaticRenderPlugin {
   readonly id: string;
   readonly slug: string;
   readonly version: string;
+  /**
+   * Review of #1927 — the plugin bakes data the change journal does not
+   * see (visitor rows, stamped imports; `bakedData`): a page carrying its
+   * region is built at every Stage.
+   */
+  readonly bakesData: boolean;
 }
 
 /** The plugin answers a static build consumes. All main-line renders. */
@@ -264,7 +270,12 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
         // keep rendering into published pages.
         .filter((lp) => !isPluginDisabled(lp.slug))
         .filter((lp) => lp.tier === 1 && typeof lp.definition.staticRender === "function")
-        .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version })),
+        .map((lp) => ({
+          id: lp.pluginId,
+          slug: lp.slug,
+          version: lp.version,
+          bakesData: lp.definition.bakedData !== undefined,
+        })),
     metaSignatureBatch: (pluginSlug, pageIds, runId) =>
       runPluginMetaSignatureBatch({
         invocation: renderInvocation(buildRender(runId)),

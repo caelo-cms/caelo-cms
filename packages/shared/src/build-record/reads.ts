@@ -76,6 +76,8 @@ export const readKey = {
   path: (path: string): ReadKey => `path:${path}`,
   /** A plugin's per-page answer (list source, variant, structured data, …): its data. */
   plugin: (slug: string): ReadKey => `plugin:${slug}`,
+  /** Review of #1927 — the page carries a plugin's rendered region: any change to its data. */
+  placeholder: (pluginId: string): ReadKey => `placeholder:${pluginId}`,
 } as const;
 
 /** Where a render reports what it read. Every collector method is cheap and synchronous. */

@@ -52,7 +52,7 @@ import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "./sitemap-index.js";
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   type BuildPluginServices,
@@ -125,22 +125,24 @@ import {
   loadFaces,
   planBuild,
 } from "./build-record/build-plan.js";
-import type { PageEntries, PageMediaRef } from "./build-record/entries.js";
+import { type PageEntries, type PageMediaRef, readPageEntries } from "./build-record/entries.js";
 import { setFaceOf } from "./build-record/faces.js";
 import {
   keptOffers,
   keptPages,
   type PendingRecordRow,
+  placeholderPages,
   writePendingRecords,
 } from "./build-record/record-io.js";
 import {
   compareSample,
-  pickSample,
   type RecordedOutput,
+  RecordUnreadableError,
   recordedOutputs,
   type SampleMismatch,
   SampleMismatchError,
   samplePagesOf,
+  stratifiedSample,
 } from "./build-record/sample.js";
 import { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
 import { type SiteKey, siteKeyOf } from "./build-record/site-key.js";
@@ -712,7 +714,17 @@ export async function generateSite(args: {
    * `force`: "Build everything again", with the reason a person or the AI
    * gave. Absent (production, dev, a test): build every page, no record.
    */
-  record?: { readonly targetId: string; readonly force: string | null };
+  record?: {
+    readonly targetId: string;
+    readonly force: string | null;
+    /**
+     * Review of #1927 — plan from changed keys up to this number, the
+     * Stage's own drain: a key noted later names a change this build may
+     * have read its data from before, so it waits for the next Stage.
+     * Null: no drain mark (the build builds every page or is a test's).
+     */
+    readonly keysThrough?: string | null;
+  };
 }): Promise<GenerateResult> {
   const start = Date.now();
   const timer = PhaseTimer.withMemory();
@@ -1225,6 +1237,7 @@ async function buildSite(
     buildPlan = await planBuild(tx, {
       targetId: recording.targetId,
       force: recording.force,
+      keysThrough: recording.keysThrough ?? null,
       siteKey,
       faces: await loadFaces(tx, { listData, linkIndex, contentStates }),
       built: pageRows.map((p) => p.page_id),
@@ -1263,10 +1276,26 @@ async function buildSite(
       ? await recordedOutputs(
           tx,
           recording.targetId,
-          pickSample(
-            pageRows.map((p) => p.page_id).filter((id) => !plan.render.has(id)),
-            samplePagesOf(process.env),
-          ),
+          await (async () => {
+            const kept = pageRows.filter((p) => !plan.render.has(p.page_id));
+            const count = samplePagesOf(process.env);
+            return stratifiedSample(
+              kept.map((p) => ({
+                id: p.page_id,
+                template: p.template_id,
+                pageType: listData.pages.get(p.page_id)?.pageTypeSlug ?? "",
+              })),
+              count === 0
+                ? []
+                : await placeholderPages(
+                    tx,
+                    recording.targetId,
+                    (await args.plugins.staticRenderPlugins()).map((p) => p.id),
+                    new Set(kept.map((p) => p.page_id)),
+                  ),
+              count,
+            );
+          })(),
         )
       : new Map<string, RecordedOutput>();
   const sampleMismatches: SampleMismatch[] = [];
@@ -1402,7 +1431,8 @@ async function buildSite(
       for (const b of blocks) {
         for (const m of b.modules) {
           reads.key(readKey.module(m.moduleId));
-          if (m.contentInstanceId) reads.key(readKey.instance(m.contentInstanceId));
+          const instance = m.contentInstanceId ?? m.sourceInstanceId;
+          if (instance) reads.key(readKey.instance(instance));
         }
       }
       for (const b of layoutBlocks)
@@ -1586,7 +1616,7 @@ async function buildSite(
     renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
     // P13 — plugin render pass: each active Tier-1 plugin's `staticRender`
     // spliced in at its placeholder; cache hits via static_bakes skip it.
-    await timer.measure(parts, "plugin-render", () =>
+    const pluginRender = await timer.measure(parts, "plugin-render", () =>
       runPluginRenderPass({
         tx,
         plugins: args.plugins,
@@ -1703,6 +1733,7 @@ async function buildSite(
           ...(seoEntry?.video ? { video: seoEntry.video } : {}),
           ...(seoEntry?.llms ? { llms: seoEntry.llms } : {}),
           ...(seoEntry?.ogImage ? { ogImage: seoEntry.ogImage } : {}),
+          ...(seoEntry?.assets ? { assets: seoEntry.assets } : {}),
           // #1879 — the media each file names, as its HTML wrote it (the
           // media pass noted them): a Stage that keeps the page publishes
           // them again without reading the page.
@@ -1740,7 +1771,23 @@ async function buildSite(
             const asset = ref.isSlug ? media.assetIdOf(ref.ref) : ref.ref;
             if (asset !== null) reads.key(readKey.media(asset));
           }
-          if (entries.ogImage) reads.key(readKey.media(entries.ogImage));
+          // #1881, review of #1927 — what its head, JSON-LD and sitemap
+          // entries read: every library image they name, published or not
+          // (repairing one builds the page), its page type's SEO defaults,
+          // and the pages and page types its structured data was handed.
+          for (const key of seoEntry?.readKeys ?? []) reads.key(key);
+          // Review of #1927 — a plugin region's output follows that
+          // plugin's data whatever its render notes said; a region of data
+          // the journal does not see (visitor rows, stamped imports) is
+          // built at every Stage, so its bake always carries the Stage's
+          // start (what Publish live rewinds the plugin-data build to).
+          const placed = pluginRender.placed.get(pageId);
+          for (const id of placed?.pluginIds ?? []) reads.key(readKey.placeholder(id));
+          if (placed?.bakesData) reads.clock();
+          // Review of #1927 — a news sitemap entry holds while the article
+          // is in the news window, which the plugin reads off the clock: the
+          // page is built at every Stage until its entry leaves the window.
+          if (entries.news) reads.clock();
           const face = buildPlan.faces.get(pageId);
           if (!face) throw new Error(`static-generator: page ${pageId} has no face`);
           const recorded = sample.get(pageId);
@@ -1867,7 +1914,11 @@ async function buildSite(
     const keptOverviews: { path: string; slug: string }[] = [];
     for await (const chunk of keptPages(tx, recording.targetId, keptIds)) {
       for (const k of chunk) {
-        const entries = k.entries as PageEntries;
+        // Review of #1927 — entries a Stage takes over unread must parse;
+        // one that does not is a record this Caelo cannot read: the Stage
+        // stops before it keeps more and builds every page.
+        const entries = readPageEntries(k.entries);
+        if (entries === null) throw new RecordUnreadableError(k.pageId);
         siteFiles.add(k.pageId, entries, true);
         if (entries.state) contentStates.keep(k.pageId, entries.state);
         if (entries.followUps && entries.followUps.length > 0) {
@@ -2153,7 +2204,18 @@ async function buildSite(
   // pageUrlStyle indirectly. Skipped from `_redirects` collisions
   // because the sidecar key is `_content-types.json` (extension
   // makes the inference unambiguous + the file itself is JSON).
-  await writeBuildFile("_content-types.json", JSON.stringify(contentTypeOverrides, null, 2));
+  // Review of #1927 — by path: the pages an incremental Stage kept come
+  // after the ones it built, and the file must be a full build's byte for byte.
+  await writeBuildFile(
+    "_content-types.json",
+    JSON.stringify(
+      Object.fromEntries(
+        Object.entries(contentTypeOverrides).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      ),
+      null,
+      2,
+    ),
+  );
   fileCount += 1;
 
   fileCount += pageScripts.fileCount;
@@ -2219,7 +2281,11 @@ async function buildSite(
   // serving target (which is `current/`).
   const retainBuilds = args.retainBuilds ?? DEFAULT_RETAINED_BUILDS;
   if (retainBuilds > 0) {
-    await pruneOldBuilds(buildsDir, runId, retainBuilds);
+    await pruneOldBuilds(
+      buildsDir,
+      new Set([runId, ...(buildPlan?.base ? [buildPlan.base.runId] : [])]),
+      retainBuilds,
+    );
     timer.lap("prune");
   }
 
@@ -2490,18 +2556,25 @@ interface BuiltPage {
 /** Builds a self-hosted target keeps under `builds/` for rollback. */
 export const DEFAULT_RETAINED_BUILDS = 5;
 
-async function pruneOldBuilds(buildsDir: string, keepRunId: string, retain: number): Promise<void> {
+async function pruneOldBuilds(
+  buildsDir: string,
+  keep: ReadonlySet<string>,
+  retain: number,
+): Promise<void> {
   try {
     const entries = await readdir(buildsDir, { withFileTypes: true });
     const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
     if (dirs.length <= retain) return;
-    // Keep the most recent `retain` by mtime (proxied by name; UUIDs sort
-    // lexicographically — fine for ordering, not strictly chronological,
-    // so we additionally never delete keepRunId).
-    const sorted = dirs.sort();
+    // Review of #1927 — the most recent `retain` by modification time (run
+    // ids are random UUIDs, no order), and never a build in `keep`: this
+    // run's, and the one the build record keeps files from.
+    const dated = await Promise.all(
+      dirs.map(async (name) => ({ name, at: (await stat(join(buildsDir, name))).mtimeMs })),
+    );
+    const sorted = dated.sort((a, b) => a.at - b.at || (a.name < b.name ? -1 : 1));
     const toDrop = sorted.slice(0, sorted.length - retain);
-    for (const name of toDrop) {
-      if (name === keepRunId) continue;
+    for (const { name } of toDrop) {
+      if (keep.has(name)) continue;
       await rm(join(buildsDir, name), { recursive: true, force: true }).catch(() => {});
     }
   } catch {

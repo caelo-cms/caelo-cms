@@ -109,6 +109,8 @@ export async function planBuild(
   args: {
     readonly targetId: string;
     readonly force: string | null;
+    /** Plan from changed keys up to this number (null: every key there is). */
+    readonly keysThrough: string | null;
     readonly siteKey: SiteKey;
     readonly faces: ReadonlyMap<string, PageFace>;
     readonly built: readonly string[];
@@ -120,7 +122,7 @@ export async function planBuild(
   },
 ): Promise<BuildPlan> {
   const loaded = await loadRecordBase(tx, args.targetId);
-  const changes = await loadChanges(tx, args.targetId);
+  const changes = await loadChanges(tx, args.targetId, args.keysThrough);
   const faces = new Map(
     [...args.faces].map(
       ([id, face]) =>
@@ -153,7 +155,7 @@ export async function planBuild(
       );
     },
   };
-  let force = args.force;
+  let force = args.force ?? loaded?.unusable ?? null;
   if (force === null && loaded !== null && !(await args.canKeepFrom(loaded.base.runId))) {
     force = `the files of the last Stage (build ${loaded.base.runId}) are no longer where this build could keep them from`;
   }

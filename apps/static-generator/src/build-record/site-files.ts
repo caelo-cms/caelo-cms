@@ -122,6 +122,9 @@ export class SiteFiles {
       for (const m of e.media)
         this.keptMedia.set(`${m.isSlug ? "s" : "i"}:${m.ref}:${m.variant}`, m);
       if (e.ogImage) this.keptOgImages.add(e.ogImage);
+      // #1881 — the images its JSON-LD and video entries name, published
+      // like the share image.
+      for (const a of e.assets ?? []) this.keptOgImages.add(a);
       for (const s of e.scripts) this.keptScripts.add(s);
     }
   }

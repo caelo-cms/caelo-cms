@@ -34,7 +34,12 @@ export function stageConsumerName(targetId: string): string {
 export async function loadRecordBase(
   tx: TransactionRunner,
   targetId: string,
-): Promise<{ base: PlanBase; recorded: Map<string, RecordedPage> } | null> {
+): Promise<{
+  base: PlanBase;
+  recorded: Map<string, RecordedPage>;
+  /** Review of #1927 — why the record cannot be planned from (a missing fact); null: it can. */
+  unusable: string | null;
+} | null> {
   const state = (await tx.execute(sql`
     SELECT base_run_id::text AS base_run_id, site_key, site_key_parts, plugin_reads, build_facts
     FROM stage_build_state WHERE target_id = ${targetId}::uuid
@@ -60,6 +65,12 @@ export async function loadRecordBase(
       keyFacts: s.build_facts.keyFacts ?? {},
       siteFiles: s.build_facts.siteFiles ?? {},
     },
+    // No default for a missing fact (CLAUDE.md §2): the Stage builds every
+    // page and says why.
+    unusable:
+      s.build_facts.keyFacts === undefined || s.build_facts.siteFiles === undefined
+        ? "the build record lacks the facts of its build (key facts, site files)"
+        : null,
     recorded: new Map(
       rows.map((r) => [
         r.page_id,
@@ -73,10 +84,12 @@ export async function loadRecordBase(
 export async function loadChanges(
   tx: TransactionRunner,
   targetId: string,
+  keysThrough: string | null,
 ): Promise<PlanChanges & { readonly throughSeq: string | null }> {
   const consumer = await consumerRebuildState(tx, stageConsumerName(targetId));
   const rows = (await tx.execute(sql`
     SELECT key, seq::text AS seq FROM stage_changed_keys WHERE target_id = ${targetId}::uuid
+      ${keysThrough === null ? sql`` : sql`AND seq <= ${keysThrough}::bigint`}
   `)) as unknown as { key: string; seq: string }[];
   let through: bigint | null = null;
   const keys: string[] = [];
@@ -96,6 +109,31 @@ export async function loadChanges(
     fullBuild: full,
     throughSeq: through === null ? null : through.toString(),
   };
+}
+
+/**
+ * Review of #1927 — per plugin, one page of the record that carries its
+ * region and is among `kept` (the sample's plugin strata); by the read-key
+ * index, one lookup per plugin.
+ */
+export async function placeholderPages(
+  tx: TransactionRunner,
+  targetId: string,
+  pluginIds: readonly string[],
+  kept: ReadonlySet<string>,
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const id of pluginIds) {
+    const rows = (await tx.execute(sql`
+      SELECT page_id::text AS page_id FROM stage_page_deps
+      WHERE target_id = ${targetId}::uuid AND deps @> ${textArray([`placeholder:${id}`])}
+      LIMIT 50
+    `)) as unknown as { page_id: string }[];
+    const keptHere = rows.map((r) => r.page_id).filter((p) => kept.has(p));
+    if (keptHere.length > 0)
+      out.push(keptHere[Math.floor(Math.random() * keptHere.length)] as string);
+  }
+  return out;
 }
 
 /** The database side of the planner's {@link RecordReader}. */

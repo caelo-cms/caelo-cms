@@ -49,6 +49,55 @@ export function pickSample(ids: readonly string[], count: number): string[] {
   return out;
 }
 
+/** At most this many pages a Stage samples beyond the random ones (strata). */
+export const SAMPLE_STRATA_CAP = 24;
+
+/** One kept page as the sample's strata see it. */
+export interface SampleCandidate {
+  readonly id: string;
+  readonly template: string;
+  readonly pageType: string;
+}
+
+/**
+ * Review of #1927 — the sample of a Stage: `count` kept pages at random,
+ * and one of every template, every page type and every plugin whose region
+ * kept pages carry (`withPlugin`: one kept page per plugin), so a planner
+ * miss that reaches a kind of page is checked even when few pages are of
+ * that kind. Bounded: at most {@link SAMPLE_STRATA_CAP} pages beyond the
+ * random ones, each stratum's page at random.
+ */
+export function stratifiedSample(
+  kept: readonly SampleCandidate[],
+  withPlugin: readonly string[],
+  count: number,
+): string[] {
+  const out = new Set(
+    pickSample(
+      kept.map((p) => p.id),
+      count,
+    ),
+  );
+  if (count === 0) return [...out];
+  const strata = new Map<string, string[]>();
+  for (const p of kept) {
+    for (const key of [`template:${p.template}`, `pageType:${p.pageType}`]) {
+      const list = strata.get(key);
+      if (list) list.push(p.id);
+      else strata.set(key, [p.id]);
+    }
+  }
+  const extra = [
+    ...withPlugin,
+    ...[...strata.keys()].sort().flatMap((key) => pickSample(strata.get(key) ?? [], 1)),
+  ];
+  for (const id of extra) {
+    if (out.size >= count + SAMPLE_STRATA_CAP) break;
+    out.add(id);
+  }
+  return [...out];
+}
+
 /** What the record says a sampled page builds to. */
 export interface RecordedOutput {
   readonly files: readonly { readonly path: string; readonly hash: string }[];
@@ -93,6 +142,20 @@ export function compareSample(
   if (stableJson(recorded.entries) !== stableJson(JSON.parse(JSON.stringify(built.entries))))
     differs.push("entries");
   return differs.length > 0 ? { pageId, path, differs } : null;
+}
+
+/**
+ * Review of #1927 — a kept page's record entries do not parse: the record
+ * was written by another Caelo. The admin builds every page in the same
+ * Stage, as after a failed sample check.
+ */
+export class RecordUnreadableError extends Error {
+  constructor(readonly pageId: string) {
+    super(
+      `the build record's entries of page ${pageId} are not what this Caelo writes, so the Stage cannot keep it`,
+    );
+    this.name = "RecordUnreadableError";
+  }
 }
 
 /**

@@ -16,6 +16,7 @@
  * construction, and a page that is no longer built simply has no entry.
  */
 
+import { z } from "zod";
 import type { RecordedState } from "../content-states.js";
 import type { CrossVariantLink, UnpublishedLinkTarget } from "../generate.js";
 import type { RenderFailure } from "../nested-modules-pass.js";
@@ -59,6 +60,8 @@ export interface PageEntries {
   /** The media its HTML references and its share image's asset. */
   readonly media: readonly PageMediaRef[];
   readonly ogImage?: string;
+  /** Library images its structured data and video entries name, published with it. */
+  readonly assets?: readonly string[];
   /** The page-script files it references (`_assets/page-script.<hash>.js`). */
   readonly scripts: readonly string[];
   /** What it adds to the CSP, per file it ships (page 1 and follow-ups), by path. */
@@ -70,4 +73,57 @@ export interface PageEntries {
   readonly unpublishedLinks?: readonly UnpublishedLinkTarget[];
   readonly crossVariantLinks?: readonly CrossVariantLink[];
   readonly truncatedLists?: readonly TruncatedListReport[];
+}
+
+const anyObject = z.record(z.string(), z.unknown());
+const objects = z.array(anyObject);
+
+/**
+ * Review of #1927 — the shape a kept page's entries must have before the
+ * build takes them over unread. A record written by another Caelo (a field
+ * it no longer has, or one it does not know yet) fails here, and the Stage
+ * builds every page instead of shipping site files from entries it cannot
+ * read.
+ */
+export const pageEntriesSchema = z
+  .object({
+    slug: z.string(),
+    path: z.string(),
+    url: z.string(),
+    outputPath: z.string(),
+    followUps: z.array(z.string()).optional(),
+    state: anyObject.optional(),
+    sitemap: z.array(z.string()).optional(),
+    sitemapImages: z.boolean().optional(),
+    news: anyObject.optional(),
+    video: anyObject.optional(),
+    llms: z
+      .object({ url: z.string(), title: z.string(), metaDescription: z.string() })
+      .strict()
+      .optional(),
+    media: z.array(
+      z.object({ ref: z.string(), isSlug: z.boolean(), variant: z.string() }).strict(),
+    ),
+    ogImage: z.string().optional(),
+    assets: z.array(z.string()).optional(),
+    scripts: z.array(z.string()),
+    csp: z.array(z.object({ path: z.string(), facts: anyObject }).strict()),
+    observed: z
+      .object({
+        hash: z.string(),
+        modules: z.array(z.tuple([z.string(), z.number()])),
+      })
+      .strict()
+      .optional(),
+    failures: objects.optional(),
+    unpublishedLinks: objects.optional(),
+    crossVariantLinks: objects.optional(),
+    truncatedLists: objects.optional(),
+  })
+  .strict();
+
+/** A kept page's entries, read through {@link pageEntriesSchema}; null when they do not parse. */
+export function readPageEntries(value: unknown): PageEntries | null {
+  const parsed = pageEntriesSchema.safeParse(value);
+  return parsed.success ? (parsed.data as unknown as PageEntries) : null;
 }

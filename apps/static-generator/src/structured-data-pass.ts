@@ -37,6 +37,7 @@ import {
   type NewsSitemapEntry,
   type PageUrlStyle,
   propertyTermRefs,
+  readKey,
   renderNewsSitemap,
   renderVideoSitemap,
   type VideoSitemapEntry,
@@ -68,6 +69,12 @@ export interface BatchStructuredData {
   readonly refused: ReadonlyMap<string, readonly string[]>;
   /** The published URL of every library image the parts and entries name; null = not publishable. */
   readonly mediaUrl: (assetId: string) => string | null;
+  /**
+   * Review of #1927 — per page, what the plugins were handed of other rows
+   * for it: the pages it names (an author, a reviewer) and the page types
+   * of it and of them, as read keys.
+   */
+  readonly readsOf: ReadonlyMap<string, readonly string[]>;
 }
 
 /** The structured-data side of the SEO pass. */
@@ -77,6 +84,7 @@ export interface StructuredDataPass {
 
 interface RecordRow {
   id: string;
+  page_type_id: string;
   current_path: string;
   title: string;
   short_title: string;
@@ -192,7 +200,8 @@ async function recordRows(
 ): Promise<RecordRow[]> {
   if (pageIds.length === 0) return [];
   return (await tx.execute(sql`
-    SELECT p.id::text AS id, p.current_path, p.title, p.short_title, p.properties,
+    SELECT p.id::text AS id, pt.id::text AS page_type_id, p.current_path, p.title,
+           p.short_title, p.properties,
            p.first_published_at, pt.slug AS page_type, pt.definition->'properties' AS type_properties
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
@@ -220,7 +229,8 @@ function pageTypesOf(rows: readonly RecordRow[]): StructuredDataArgs["pageTypes"
 }
 
 /** Every `$caeloMedia` id a part names. */
-function mediaIn(value: unknown, out: Set<string>): void {
+/** Every library image a structured-data answer names, by asset id. */
+export function mediaIn(value: unknown, out: Set<string>): void {
   if (Array.isArray(value)) for (const v of value) mediaIn(v, out);
   else if (typeof value === "object" && value !== null) {
     const id = (value as Record<string, unknown>)[MEDIA_PLACEHOLDER_KEY];
@@ -294,6 +304,19 @@ export async function prepareStructuredDataPass(args: {
         ...new Set(pages.flatMap((p) => namedPageIds(p.properties, p.terms))),
       ].filter((id) => !byId.has(id));
       const relatedRows = await recordRows(args.tx, relatedIds, true);
+      const typeOf = new Map([...rows, ...relatedRows].map((r) => [r.id, r.page_type_id]));
+      const readsOf = new Map<string, string[]>();
+      for (const p of pages) {
+        if (!byId.has(p.pageId)) continue;
+        const named = namedPageIds(p.properties, p.terms);
+        readsOf.set(p.pageId, [
+          ...named.map((id) => readKey.entry(id)),
+          ...[p.pageId, ...named].flatMap((id) => {
+            const type = typeOf.get(id);
+            return type === undefined ? [] : [readKey.pageType(type)];
+          }),
+        ]);
+      }
       const relatedTerms = await termsOf(args.tx, relatedRows);
       const related = relatedRows.map((r) => toRecord(r, undefined, relatedTerms));
       const input: StructuredDataArgs = {
@@ -333,6 +356,7 @@ export async function prepareStructuredDataPass(args: {
         sitemap,
         refused,
         mediaUrl: (id) => mediaUrls.get(id) ?? null,
+        readsOf,
       };
     },
   };

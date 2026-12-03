@@ -22,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
+import { PRECISE_KINDS } from "@caelo-cms/shared";
 import { isSitemapPart, sitemapPartIn } from "@caelo-cms/static-generator";
 import { OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
 
@@ -53,6 +54,25 @@ async function mutateAndCompare(
   return staged.plan;
 }
 
+/**
+ * A catalogue test that PRECISE_KINDS names as the proof of a kind
+ * (decision A): its mutation must have written every kind it proves.
+ */
+function precise(name: string, fn: () => Promise<void>, timeout = 180_000): void {
+  it(
+    name,
+    async () => {
+      const mark = await site.journalMark();
+      await fn();
+      const proves = Object.entries(PRECISE_KINDS)
+        .filter(([, tests]) => tests?.includes(name))
+        .map(([kind]) => kind);
+      expect(await site.kindsSince(mark)).toEqual(expect.arrayContaining(proves));
+    },
+    timeout,
+  );
+}
+
 const incremental = (rendered?: number) => (p: OracleStagePlan) =>
   expect(p).toMatchObject({ kind: "incremental", ...(rendered !== undefined ? { rendered } : {}) });
 
@@ -67,12 +87,16 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await mutateAndCompare(async () => {}, incremental(0));
   }, 180_000);
 
-  it("one page's content: that page only", async () => {
-    await mutateAndCompare(
-      () => site.body(site.ids.team as string, "The team, in other words", null),
-      incremental(1),
-    );
-  }, 180_000);
+  precise(
+    "one page's content: that page only",
+    async () => {
+      await mutateAndCompare(
+        () => site.body(site.ids.team as string, "The team, in other words", null),
+        incremental(1),
+      );
+    },
+    180_000,
+  );
 
   it("one page's content writes its sitemap part and the index, and keeps every other part (#1879)", async () => {
     // A part per URL or two: this small site is split as a large one is.
@@ -105,57 +129,81 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
   }, 180_000);
 
-  it("a page's short title: the page, the trails that show it and its overview", async () => {
-    await mutateAndCompare(
-      () => site.run("pages.update", { pageId: site.ids.n2, shortTitle: "Second news" }),
-      incremental(),
-    );
-  }, 180_000);
+  precise(
+    "a page's short title: the page, the trails that show it and its overview",
+    async () => {
+      await mutateAndCompare(
+        () => site.run("pages.update", { pageId: site.ids.n2, shortTitle: "Second news" }),
+        incremental(),
+      );
+    },
+    180_000,
+  );
 
-  it("a page's address: every page that links to it", async () => {
-    await mutateAndCompare(
-      () => site.run("pages.update", { pageId: site.ids.n1, slug: `${PFX}-first` }),
-      incremental(),
-    );
-  }, 180_000);
+  precise(
+    "a page's address: every page that links to it",
+    async () => {
+      await mutateAndCompare(
+        () => site.run("pages.update", { pageId: site.ids.n1, slug: `${PFX}-first` }),
+        incremental(),
+      );
+    },
+    180_000,
+  );
 
-  it("a new child page: the overview, the latest news and the new page", async () => {
-    await mutateAndCompare(async () => {
-      site.ids.n5 = await site.page("n5", { parentPageId: site.ids.news });
-    }, incremental());
-  }, 180_000);
+  precise(
+    "a new child page: the overview, the latest news and the new page",
+    async () => {
+      await mutateAndCompare(async () => {
+        site.ids.n5 = await site.page("n5", { parentPageId: site.ids.news });
+      }, incremental());
+    },
+    180_000,
+  );
 
-  it("the shared menu: every page with the header", async () => {
-    await mutateAndCompare(
-      () =>
-        site.run("lists.upsert_many", {
-          lists: [
-            site.menu([
-              ["Start", site.ids.home as string],
-              ["About", site.ids.about as string],
-            ]),
-          ],
-        }),
-      incremental(),
-    );
-  }, 180_000);
+  precise(
+    "the shared menu: every page with the header",
+    async () => {
+      await mutateAndCompare(
+        () =>
+          site.run("lists.upsert_many", {
+            lists: [
+              site.menu([
+                ["Start", site.ids.home as string],
+                ["About", site.ids.about as string],
+              ]),
+            ],
+          }),
+        incremental(),
+      );
+    },
+    180_000,
+  );
 
-  it("an unpublished and a deleted page: their files go, their readers follow", async () => {
-    await mutateAndCompare(async () => {
-      await site.run("pages.update", { pageId: site.ids.n3, status: "draft" });
-      await site.run("pages.delete", { pageId: site.ids.n4 });
-    }, incremental());
-  }, 180_000);
+  precise(
+    "an unpublished and a deleted page: their files go, their readers follow",
+    async () => {
+      await mutateAndCompare(async () => {
+        await site.run("pages.update", { pageId: site.ids.n3, status: "draft" });
+        await site.run("pages.delete", { pageId: site.ids.n4 });
+      }, incremental());
+    },
+    180_000,
+  );
 
-  it("a page's meta description: that page and the pages that show it", async () => {
-    await mutateAndCompare(
-      () =>
-        site.run("pages_seo.set_many", {
-          items: [{ pageId: site.ids.about, metaDescription: "Who we are, in short." }],
-        }),
-      incremental(),
-    );
-  }, 180_000);
+  precise(
+    "a page's meta description: that page and the pages that show it",
+    async () => {
+      await mutateAndCompare(
+        () =>
+          site.run("pages_seo.set_many", {
+            items: [{ pageId: site.ids.about, metaDescription: "Who we are, in short." }],
+          }),
+        incremental(),
+      );
+    },
+    180_000,
+  );
 
   it("a page's meta description cleared: the Stage refuses, naming it, from its reach (#1882)", async () => {
     await site.run("pages_seo.set_many", {
@@ -178,16 +226,20 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
   }, 180_000);
 
-  it("the header module's markup: every page", async () => {
-    await mutateAndCompare(
-      () =>
-        site.run("modules.update", {
-          moduleId: site.headerModuleId,
-          html: '<nav class="menu v2">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav><ol class="crumbs">{{#crumbs}}<li>{{short_title}}</li>{{/crumbs}}</ol>',
-        }),
-      incremental(),
-    );
-  }, 180_000);
+  precise(
+    "the header module's markup: every page",
+    async () => {
+      await mutateAndCompare(
+        () =>
+          site.run("modules.update", {
+            moduleId: site.headerModuleId,
+            html: '<nav class="menu v2">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav><ol class="crumbs">{{#crumbs}}<li>{{short_title}}</li>{{/crumbs}}</ol>',
+          }),
+        incremental(),
+      );
+    },
+    180_000,
+  );
 
   it("the home page designation: every page (the trail starts there)", async () => {
     await mutateAndCompare(

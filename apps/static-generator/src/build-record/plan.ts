@@ -154,6 +154,8 @@ export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "obser
 /** The site key parts a person recognises, for the full-build cause. */
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
   epoch: "Caelo changed how pages are rendered (a new render epoch)",
+  release: "Caelo was updated (a new release builds every page once)",
+  code: "the code that renders pages changed",
   target: "the staging target's address or URL style changed",
   settings:
     "a site setting every page shows changed (base URL, language, name, title template, Organization, feed)",
