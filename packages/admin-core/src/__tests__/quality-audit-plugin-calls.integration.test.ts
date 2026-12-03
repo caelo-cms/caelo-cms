@@ -20,9 +20,10 @@
  * - the audit's end deletes its calls, and a call after it stops the job;
  * - through the job itself: an attempt whose plugin call ran past its
  *   budget names the call, skips Lighthouse and gives the attempt back,
- *   and the next attempt gets the answer without running the plugin again;
- * - the job of an audit a newer Stage superseded stops instead of running
- *   the rest of the audit.
+ *   and the next attempt gets the answer without running the plugin again,
+ *   also when the database answers its question for it slowly;
+ * - the job of an audit a newer Stage superseded stops at its next plugin
+ *   call instead of running the rest of the audit.
  *
  * Since #1843 a plugin's only audit call is its whole-site call (label
  * `site`); its page checks are stored feed findings, read without a call.
@@ -47,7 +48,10 @@ import { reportedFeedAudit, runQualityAuditJob } from "../quality/audit-job.js";
 import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import { auditPluginCallSchema, pluginCallDigest } from "../quality/audit-job-wire.js";
 import { testCheckRegistry } from "../quality/checks/__tests__/fixtures/test-checks.js";
-import { withPluginAuditChecks } from "../quality/checks/plugin-findings.js";
+import {
+  PLUGIN_AUDIT_CALL_TIMEOUT_MS,
+  withPluginAuditChecks,
+} from "../quality/checks/plugin-findings.js";
 import type { AuditJob } from "../quality/lighthouse-protocol.js";
 import type { AuditJobResult } from "../quality/lighthouse-runner.js";
 import {
@@ -143,6 +147,31 @@ let registry: OperationRegistry;
 let templateId: string;
 const pageIds: string[] = [];
 const ADMIN = () => ({ adapter, registry });
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The admin's handles with some ops slowed and every op's start and end recorded. */
+function observed(slow: Readonly<Record<string, number>>) {
+  const ran: { name: string; start: number; end: number }[] = [];
+  const proxied = new Proxy(adapter, {
+    get(target, prop) {
+      if (prop === "runOperation") {
+        return async (...a: Parameters<DatabaseAdapter["runOperation"]>) => {
+          const entry = { name: a[0].name, start: Date.now(), end: 0 };
+          ran.push(entry);
+          await sleep(slow[entry.name] ?? 0);
+          try {
+            return await target.runOperation(...a);
+          } finally {
+            entry.end = Date.now();
+          }
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { deps: { adapter: proxied, registry }, ran };
+}
 
 async function withSql<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(ADMIN_URL as string);
@@ -245,8 +274,19 @@ const allGood = async (job: AuditJob): Promise<AuditJobResult> => {
   };
 };
 
+/** How one attempt of {@link liveLauncher} runs. */
+interface AttemptSetup {
+  /** The budget of each of its plugin calls. */
+  readonly callTimeoutMs: number;
+  /** The admin it reports to; the plain handles when absent. */
+  readonly admin?: ReturnType<typeof ADMIN>;
+}
+
 /** A launcher whose attempts run the audit's job here, against `server`. */
-function liveLauncher(server: { port: number | undefined }, callTimeoutMs: number) {
+function liveLauncher(
+  server: { port: number | undefined },
+  setup: (attempt: number) => AttemptSetup,
+) {
   const outcomes: string[] = [];
   const orders: JobOrder[] = [];
   return {
@@ -257,8 +297,9 @@ function liveLauncher(server: { port: number | undefined }, callTimeoutMs: numbe
       capacity: async () => inProcessBudget(),
       launch: async (order: JobOrder) => {
         orders.push(order);
+        const { callTimeoutMs, admin = ADMIN() } = setup(order.attempt);
         outcomes.push(
-          await runInProcessAttempt(ADMIN(), order, (reporter) =>
+          await runInProcessAttempt(admin, order, (reporter) =>
             runQualityAuditJob(reporter, {
               checks: (reporter, lane) =>
                 withPluginAuditChecks(
@@ -502,8 +543,17 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
     const server = stagedServer(deployRunId);
     try {
       // The first call runs far past its 50 ms budget, as on the busy database.
+      // The next attempt has the real budget: its question for the recorded
+      // answer is two database round trips, which a busy CI runner held past
+      // 50 ms (main, 2026-12-02 and 2026-12-03), and the reuse must not
+      // depend on that. The question is held up past 50 ms here on purpose.
       plugin.delayMs = 600;
-      const live = liveLauncher(server, 50);
+      const slowProbe = observed({ "quality_audits.recorded_plugin_call": 60 });
+      const live = liveLauncher(server, (attempt) =>
+        attempt === 1
+          ? { callTimeoutMs: 50 }
+          : { callTimeoutMs: PLUGIN_AUDIT_CALL_TIMEOUT_MS, admin: slowProbe.deps },
+      );
       expect((await startReportingJob(ADMIN(), "quality_audit", auditRunId, live)).outcome).toBe(
         "started",
       );
@@ -519,6 +569,8 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
       // The next tick starts attempt 2: the plugin does not run again.
       await runReportingJobBackstop(ADMIN(), live);
       expect(live.outcomes).toEqual(["deferred", "completed"]);
+      // It asked for the recorded answer, and the plugin did not run again.
+      expect(slowProbe.ran.map((r) => r.name)).toContain("quality_audits.recorded_plugin_call");
       expect(plugin.ran).toBe(1);
       expect(plugin.maxActive).toBe(1);
       expect(lighthouse.runs).toBe(1);
@@ -540,7 +592,7 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
         await deployRun(210);
         await op("quality_audits.sweep_unstarted", { limit: 5 });
       };
-      const live = liveLauncher(server, 5_000);
+      const live = liveLauncher(server, () => ({ callTimeoutMs: 5_000 }));
       await startReportingJob(ADMIN(), "quality_audit", auditRunId, live);
       expect(await auditStatus(auditRunId)).toBe("superseded");
       expect(live.outcomes).toEqual(["stopped"]);
@@ -556,30 +608,6 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
 });
 
 describe("a running call's claim and the plugin's release (#1839)", () => {
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  /** The admin's handles with some ops slowed and every op's start and end recorded. */
-  function observed(slow: Readonly<Record<string, number>>) {
-    const ran: { name: string; start: number; end: number }[] = [];
-    const proxied = new Proxy(adapter, {
-      get(target, prop) {
-        if (prop === "runOperation") {
-          return async (...a: Parameters<DatabaseAdapter["runOperation"]>) => {
-            const entry = { name: a[0].name, start: Date.now(), end: 0 };
-            ran.push(entry);
-            await sleep(slow[entry.name] ?? 0);
-            try {
-              return await target.runOperation(...a);
-            } finally {
-              entry.end = Date.now();
-            }
-          };
-        }
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    return { deps: { adapter: proxied, registry }, ran };
-  }
   const leaseOf = async (auditRunId: string) =>
     withSql(
       async (tx) =>
