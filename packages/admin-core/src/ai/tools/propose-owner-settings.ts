@@ -113,8 +113,8 @@ export const proposeSetMailCapsTool = makeProposeTool({
   opName: "owner_settings.propose_set_mail_caps",
   pendingQueuePath: PENDING_QUEUE,
   when:
-    "Propose the caps on visitor mail (sign-up confirmations, password resets, newsletter opt-ins): per recipient per 24h, site-wide per hour on live and on staging.\n" +
-    "USE FOR: the operator names new caps, or mails are refused at a cap they want raised. Read current caps first (`get_mail_caps`).\n" +
+    "Propose the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site. Visitor mail (sign-up, reset, opt-in, form notice) has the gateway's caps: `propose_set_gateway_mail`.\n" +
+    "USE FOR: the operator names new caps, or admin mails are refused at a cap they want raised. Read current caps first (`get_mail_caps`).\n" +
     "CORE RULES: send ONLY the caps that change (rest kept). Never propose a number the operator did not name.",
   schema: proposeMailCapsInput,
   summarize: (_input, preview) => String(preview.summary ?? "mail caps change"),
@@ -193,13 +193,11 @@ export const getGatewaySettingsTool = makeReadTool({
 export const getMailCapsTool = makeReadTool({
   name: "get_mail_caps",
   description:
-    "Read the caps on visitor mail (per recipient per 24h; site-wide per hour on live and staging). Use before `propose_set_mail_caps`, or when sign-up / newsletter mails are reported missing (a cap may have refused them).",
+    "Read the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site. Use before `propose_set_mail_caps`, or when such mail is reported missing. Visitor mail has the gateway's caps: `get_gateway_mail`.",
   opName: "mail_caps.get",
   input: noInput,
   format: (value) => {
-    const c = (
-      value as { caps: { perRecipientPerDay: number; livePerHour: number; stagingPerHour: number } }
-    ).caps;
-    return `per recipient: ${c.perRecipientPerDay} per 24h; live: ${c.livePerHour} per hour; staging: ${c.stagingPerHour} per hour`;
+    const c = (value as { caps: { perRecipientPerDay: number; livePerHour: number } }).caps;
+    return `per recipient: ${c.perRecipientPerDay} per 24h; the site: ${c.livePerHour} per hour`;
   },
 });

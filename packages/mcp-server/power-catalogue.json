@@ -6806,7 +6806,7 @@
     },
     {
       "name": "propose_set_mail_caps",
-      "description": "Propose the caps on visitor mail (sign-up confirmations, password resets, newsletter opt-ins): per recipient per 24h, site-wide per hour on live and on staging.\nUSE FOR: the operator names new caps, or mails are refused at a cap they want raised. Read current caps first (`get_mail_caps`).\nCORE RULES: send ONLY the caps that change (rest kept). Never propose a number the operator did not name.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
+      "description": "Propose the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site. Visitor mail (sign-up, reset, opt-in, form notice) has the gateway's caps: `propose_set_gateway_mail`.\nUSE FOR: the operator names new caps, or admin mails are refused at a cap they want raised. Read current caps first (`get_mail_caps`).\nCORE RULES: send ONLY the caps that change (rest kept). Never propose a number the operator did not name.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6814,19 +6814,13 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100,
-            "description": "Mails one recipient gets per environment within 24 hours."
+            "description": "Mails one recipient gets from the admin within 24 hours."
           },
           "livePerHour": {
             "type": "integer",
             "minimum": 1,
             "maximum": 100000,
-            "description": "Mails the live site sends per hour, all recipients together."
-          },
-          "stagingPerHour": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 10000,
-            "description": "Mails the staging site sends per hour (only to team members)."
+            "description": "Mails the admin sends per hour, all recipients together."
           }
         },
         "additionalProperties": false
@@ -6835,7 +6829,7 @@
     },
     {
       "name": "get_mail_caps",
-      "description": "Read the caps on visitor mail (per recipient per 24h; site-wide per hour on live and staging). Use before `propose_set_mail_caps`, or when sign-up / newsletter mails are reported missing (a cap may have refused them).",
+      "description": "Read the caps on mail the admin sends (campaigns, admin team mails, test mails): per recipient per 24h, per hour for the site. Use before `propose_set_mail_caps`, or when such mail is reported missing. Visitor mail has the gateway's caps: `get_gateway_mail`.",
       "inputSchema": {
         "type": "object",
         "properties": {},

@@ -6,7 +6,8 @@
  * - The transport cannot be switched off while a plugin that needs it runs.
  * - The sending domain's DNS records, as the provider lists them (E12).
  * - The caps on the mails the admin sends are the Owner's: the AI proposes,
- *   only the Owner's approval applies them (§11.A).
+ *   only the Owner's approval applies them (§11.A). A proposal naming the
+ *   staging cap, which counted the removed staging outbox, is refused.
  *
  * The transport is Resend with `fetch` stubbed: nothing leaves the machine.
  */
@@ -209,13 +210,12 @@ describe("the caps are the Owner's settings (#1337, §11.A)", () => {
     const read = await execute(registry, adapter, ai, "mail_caps.get", {});
     if (!read.ok) throw new Error(JSON.stringify(read.error));
     expect(read.value).toEqual({
-      caps: { perRecipientPerDay: MAIL_RECIPIENT_CAP, livePerHour: LIVE_CAP, stagingPerHour: 50 },
+      caps: { perRecipientPerDay: MAIL_RECIPIENT_CAP, livePerHour: LIVE_CAP },
     });
     // The AI cannot set them directly.
     const direct = await execute(registry, adapter, ai, "mail_caps.set", {
       perRecipientPerDay: 50,
       livePerHour: LIVE_CAP,
-      stagingPerHour: 50,
     });
     expect(direct.ok).toBe(false);
     const proposed = await execute(registry, adapter, ai, "owner_settings.propose_set_mail_caps", {
@@ -227,6 +227,11 @@ describe("the caps are the Owner's settings (#1337, §11.A)", () => {
       preview: { changes: Record<string, unknown> };
     };
     expect(preview.changes).toEqual({ perRecipientPerDay: { from: MAIL_RECIPIENT_CAP, to: 2 } });
+    // #1896 — the staging cap went with the staging outbox it counted.
+    const staging = await execute(registry, adapter, ai, "owner_settings.propose_set_mail_caps", {
+      stagingPerHour: 10,
+    });
+    expect(staging.ok).toBe(false);
     try {
       const executed = await execute(
         registry,
@@ -247,7 +252,6 @@ describe("the caps are the Owner's settings (#1337, §11.A)", () => {
       restored = await execute(registry, adapter, OWNER, "mail_caps.set", {
         perRecipientPerDay: MAIL_RECIPIENT_CAP,
         livePerHour: LIVE_CAP,
-        stagingPerHour: 50,
       });
     }
     expect(restored?.ok).toBe(true);

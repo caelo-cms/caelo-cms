@@ -6,8 +6,7 @@
  * the site sends per hour (migration 0611, `mail_delivery_caps`). The
  * admin's sender counts its ledger against them
  * (`public_mail_deliveries.reserve_declared`, docs/dev/mail.md); the
- * gateways' mail has caps of its own (`gateway_mail_config`). The staging
- * cap counted the staging outbox, which is gone.
+ * gateways' mail has caps of its own (`gateway_mail_config`).
  *
  * They are money and abuse knobs: a raised cap spends the provider's quota
  * and the sending domain's reputation before anyone notices. So
@@ -41,19 +40,13 @@ export const mailCapsShape = z
       .int()
       .min(1)
       .max(100)
-      .describe("Mails one recipient gets per environment within 24 hours."),
+      .describe("Mails one recipient gets from the admin within 24 hours."),
     livePerHour: z
       .number()
       .int()
       .min(1)
       .max(100_000)
-      .describe("Mails the live site sends per hour, all recipients together."),
-    stagingPerHour: z
-      .number()
-      .int()
-      .min(1)
-      .max(10_000)
-      .describe("Mails the staging site sends per hour (only to team members)."),
+      .describe("Mails the admin sends per hour, all recipients together."),
   })
   .strict();
 
@@ -65,12 +58,11 @@ export type MailCaps = z.infer<typeof mailCapsShape>;
  */
 export async function readMailCaps(tx: Tx): Promise<MailCaps> {
   const rows = (await tx.execute(sql`
-    SELECT per_recipient_per_day, live_per_hour, staging_per_hour
+    SELECT per_recipient_per_day, live_per_hour
     FROM mail_delivery_caps WHERE id = 1
   `)) as unknown as {
     per_recipient_per_day: number;
     live_per_hour: number;
-    staging_per_hour: number;
   }[];
   const r = rows[0];
   if (!r) {
@@ -81,7 +73,6 @@ export async function readMailCaps(tx: Tx): Promise<MailCaps> {
   return {
     perRecipientPerDay: r.per_recipient_per_day,
     livePerHour: r.live_per_hour,
-    stagingPerHour: r.staging_per_hour,
   };
 }
 
@@ -110,7 +101,6 @@ export const setMailCapsOp = defineOperation({
       UPDATE mail_delivery_caps SET
         per_recipient_per_day = ${input.perRecipientPerDay},
         live_per_hour         = ${input.livePerHour},
-        staging_per_hour      = ${input.stagingPerHour},
         updated_at            = now(),
         updated_by            = ${ctx.actorId}::uuid
       WHERE id = 1
@@ -129,7 +119,7 @@ export const setMailCapsOp = defineOperation({
       operation: "mail_caps.set",
       input,
       succeeded: true,
-      resultSummary: `per recipient ${input.perRecipientPerDay}/24h, live ${input.livePerHour}/h, staging ${input.stagingPerHour}/h`,
+      resultSummary: `per recipient ${input.perRecipientPerDay}/24h, ${input.livePerHour}/h for the site`,
     });
     return ok({});
   },

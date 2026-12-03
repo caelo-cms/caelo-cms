@@ -34,11 +34,10 @@ interface GatewayMailHealth {
   dropped: number;
 }
 
-/** #1337 — the Owner's caps on visitor mail (`mail_caps.get`). */
+/** #1337 — the Owner's caps on the mail the admin sends (`mail_caps.get`). */
 interface MailCaps {
   perRecipientPerDay: number;
   livePerHour: number;
-  stagingPerHour: number;
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -156,7 +155,7 @@ export const actions: Actions = {
     const v = r.value as { messageId: string };
     return { ok: true, message: `Sent test email (id ${v.messageId}).` };
   },
-  /** #1337 — the Owner sets the caps on visitor mail directly (the AI proposes). */
+  /** #1337 — the Owner sets the caps on the admin's mail directly (the AI proposes). */
   saveCaps: async ({ request, locals }) => {
     requirePermission(locals, "settings.write");
     const form = await request.formData();
@@ -165,7 +164,6 @@ export const actions: Actions = {
     const r = await execute(registry, adapter, locals.ctx, "mail_caps.set", {
       perRecipientPerDay: num("perRecipientPerDay"),
       livePerHour: num("livePerHour"),
-      stagingPerHour: num("stagingPerHour"),
     });
     if (!r.ok) return fail(400, { error: describeError(r.error) });
     return { ok: true, message: "Mail caps saved." };
