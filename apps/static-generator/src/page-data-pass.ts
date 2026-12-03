@@ -136,20 +136,24 @@ export async function readBatchPageData(
 /**
  * The URLs of the pages a build of `env` ships, for page links in declared
  * sources: a link to a page the build does not ship (a draft, a deleted
- * page) drops its entry instead of linking a 404.
+ * page) drops its entry instead of linking a 404. So does a link to the
+ * site's 404 page (`notFoundPageId`): it ships as /404.html, never at its
+ * own path (#802, #1305).
  */
 export function buildPageUrls(
   tx: TransactionRunner,
   env: "dev" | "staging" | "production",
   style: PageUrlStyle,
+  notFoundPageId: string | null,
 ): (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>> {
   const statusFilter = env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   return async (pageIds) => {
-    if (pageIds.length === 0) return new Map();
+    const ids = pageIds.filter((id) => id !== notFoundPageId);
+    if (ids.length === 0) return new Map();
     const rows = (await tx.execute(sql`
       SELECT p.id::text AS id, p.current_path
       FROM pages p
-      WHERE p.id = ANY(${uuidArray(pageIds)}) AND p.deleted_at IS NULL
+      WHERE p.id = ANY(${uuidArray(ids)}) AND p.deleted_at IS NULL
         AND p.chat_branch_id IS NULL${statusFilter}
     `)) as unknown as { id: string; current_path: string }[];
     return new Map(rows.map((r) => [r.id, pageHrefForStyle(r.current_path, style)]));

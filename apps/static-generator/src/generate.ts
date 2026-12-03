@@ -1180,7 +1180,7 @@ async function buildSite(
       : {
           uses: declaredUses,
           view: { kind: "build", runId },
-          pageUrls: buildPageUrls(tx, target.env, pageUrlStyle),
+          pageUrls: buildPageUrls(tx, target.env, pageUrlStyle, notFoundPageId),
           publicUrls: buildPublicUrls(
             tx,
             target.env,

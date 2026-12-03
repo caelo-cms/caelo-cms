@@ -243,6 +243,11 @@ export async function readDeclaredSources(
       continue;
     }
     const rows = rowsBySource.get(name) ?? [];
+    const key = from.key;
+    const linksItsGroup =
+      key !== "site" &&
+      "group" in key &&
+      Object.values(use.source.fields).some((f) => "pageLink" in f && f.pageLink === key.page);
     const byPage = new Map<string, ReadRow[]>();
     if (from.key === "site") {
       for (const pageId of input.pageIds) byPage.set(pageId, rows);
@@ -267,7 +272,11 @@ export async function readDeclaredSources(
         });
       }
       const out: PluginSourceEntry[] = [];
-      for (const r of pageRows.slice(0, from.max)) {
+      // A page the render ships at no address of its own (the site's 404
+      // page, served as /404.html) is no member of its group's links: it
+      // shows none, as no other member links it.
+      const unlisted = linksItsGroup && !links.urls.has(pageId);
+      for (const r of unlisted ? [] : pageRows.slice(0, from.max)) {
         const entry = entryOf(use, String(r.row.id), r.row, pageId, links);
         if (entry !== null) out.push(entry);
       }

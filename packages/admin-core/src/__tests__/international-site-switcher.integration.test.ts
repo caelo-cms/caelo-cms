@@ -491,4 +491,65 @@ describe("epic #1893 — the language switcher through Stage and Publish live", 
     expect(inChat).toContain("en");
     expect(inChat).not.toContain("de");
   }, 120_000);
+
+  it("the site's 404 page is no version: nobody links it, and it lists no versions (#1305)", async () => {
+    const notFound = (
+      await op<{ pageId: string }>(SYS, "pages.create", {
+        slug: `${PFX}not-found`,
+        title: "Not found",
+        templateId: (
+          await sqlSystem(
+            (tx) => tx`SELECT id::text AS id FROM templates WHERE slug = ${`${PFX}tpl`}`,
+          )
+        )[0]?.id,
+      })
+    ).pageId;
+    const notFoundDe = (
+      await intl<{ pageId: string }>("create_variant", {
+        sourcePageId: notFound,
+        localeCode: "de",
+        slug: `${PFX}nicht-gefunden`,
+      })
+    ).pageId;
+    const notFoundFr = (
+      await intl<{ pageId: string }>("create_variant", {
+        sourcePageId: notFound,
+        localeCode: "fr",
+        slug: `${PFX}introuvable`,
+      })
+    ).pageId;
+    const group = [notFound, notFoundDe, notFoundFr];
+    await op(HUMAN, "modules.insert_from_plugin_template", {
+      plugin: "international-site",
+      template: "language-switcher",
+      displayName: "Language switch (404)",
+      place: {
+        target: { kind: "pages", pageIds: group },
+        blockName: "content",
+        position: "bottom",
+      },
+    });
+    for (const pageId of group) await op(SYS, "pages.set_status", { pageId, status: "published" });
+    await op(SYS, "pages_seo.autofill_many", {
+      items: group.map((pageId) => ({ pageId, metaDescription: "A page of the switcher suite." })),
+    });
+    await op(SYS, "pages.set_not_found_page", { pageId: notFound });
+    for (const r of await drainChangeConsumers({ adapter, registry }))
+      if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    await stage();
+    await publishLive();
+    try {
+      // Its versions link each other, never the 404 page (no address of its own).
+      const de = switcherOf(await built("production", notFoundDe));
+      expect(de.map(([lang]) => lang).sort()).toEqual(["de", "fr"]);
+      // The 404 page itself (shipped as /404.html) lists none.
+      const page404 = await readFile(
+        join(testRoot, "output", "production", "current", "404.html"),
+        "utf8",
+      );
+      expect(switcherOf(page404)).toEqual([]);
+    } finally {
+      await sqlSystem((tx) => tx`UPDATE site_defaults SET not_found_page_id = NULL WHERE id = 1`);
+    }
+  }, 300_000);
 });
