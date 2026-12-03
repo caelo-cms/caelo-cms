@@ -9,7 +9,11 @@
  * A pass is a call that takes the whole page (or its whole body) as its
  * subject or argument (a string method on it, a regex run over it, an
  * htmlparser2 write of it, a hash update with it), or one that copies it
- * (a slice that holds it, a JSON text holding it).
+ * (a slice that holds it, a JSON text holding it). Only calls made in the
+ * build's per-page steps count ({@link PAGE_PHASES}): the site-level files
+ * (llms.txt, the theme's font usage) read every page once per build when
+ * the site's settings ask for them, and what an earlier test left switched
+ * on must not change this count.
  * The page is made far larger than anything else the build handles, and
  * carries a marker no other text holds, so only its passes count; a call
  * made inside a counted call is part of it. The budget is the count today:
@@ -25,7 +29,7 @@ import { join } from "node:path";
 import { registerAdminOps } from "@caelo-cms/admin-core";
 import { localBuildPluginServices } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { type ExecutionContext, PhaseTimer } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { Parser } from "htmlparser2";
 import { generateSite } from "./generate.js";
@@ -41,13 +45,27 @@ const SYSTEM: ExecutionContext = {
 };
 
 /**
- * Complete passes over one page in a build today (#1875; 55 before it). Lower
+ * Complete passes over one page in a build today (#1875; 47 before it). Lower
  * it when a change removes passes; a change that adds one must remove
  * another.
  */
-const PAGE_PASS_BUDGET = 50;
+const PAGE_PASS_BUDGET = 42;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
+/** The build's steps that hold the page (`timer.measure` in generate.ts). */
+const PAGE_PHASES: ReadonlySet<string> = new Set([
+  "compose",
+  "media",
+  "seo",
+  "plugin-render",
+  "plugin-assets",
+  "minify",
+  "page-scripts",
+  "csp-scan",
+  "write",
+  "page-output",
+]);
+
 /** Only the measured page holds this. */
 const MARKER = `qzpass${Math.random().toString(36).slice(2, 12)}zq`;
 /** Shorter than the measured page's body, longer than any other text of the build. */
@@ -147,6 +165,22 @@ async function countPagePasses(fn: () => Promise<void>): Promise<Map<string, num
     typeof x === "string" && x.length >= PAGE_CHARS && includes.call(x, MARKER);
   let depth = 0;
   const restore: (() => void)[] = [];
+  // The build's current step: the generator awaits each one before the next.
+  let phase: string | null = null;
+  const measure = PhaseTimer.prototype.measure;
+  PhaseTimer.prototype.measure = function (into, name, fn) {
+    return measure.call(this, into, name, async () => {
+      phase = name;
+      try {
+        return await fn();
+      } finally {
+        phase = null;
+      }
+    });
+  } as typeof measure;
+  restore.push(() => {
+    PhaseTimer.prototype.measure = measure;
+  });
   /**
    * `copy`: the call counts when its result is the page (a copy of it, or
    * a JSON text holding it); else when the page is its subject or an
@@ -159,8 +193,14 @@ async function countPagePasses(fn: () => Promise<void>): Promise<Map<string, num
       depth += 1;
       try {
         const result = original.apply(this, args);
-        const hit = copy ? isPage(result) : isPage(this) || args.some(isPage);
-        if (hit) counts.set(label, (counts.get(label) ?? 0) + 1);
+        const hit =
+          phase !== null &&
+          PAGE_PHASES.has(phase) &&
+          (copy ? isPage(result) : isPage(this) || args.some(isPage));
+        if (hit) {
+          const key = `${phase}:${label}`;
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
         return result;
       } finally {
         depth -= 1;
