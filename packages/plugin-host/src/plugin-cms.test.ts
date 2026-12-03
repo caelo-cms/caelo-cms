@@ -5,15 +5,17 @@
  * (docs/dev/external-plugin-brokers.md §7.1, decisions Q2 and Q9): only
  * operations open to plugins and not behind a handle, nothing written from
  * a render, site-wide reads only in background work, and only the
- * operations an installed plugin's receipt names.
+ * operations an installed plugin's receipt names — or, epic #1893, the
+ * ones a shipped plugin's manifest names.
  */
 
 import { describe, expect, it } from "bun:test";
-import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
+import type { PluginContextTier1, PluginDefinition, PluginInvocation } from "@caelo-cms/plugin-sdk";
 import { defineOperation, OperationRegistry } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
 import { z } from "zod";
-import { pluginCmsRefusal } from "./capabilities.js";
+import { makePluginContext, pluginCmsRefusal } from "./capabilities.js";
+import type { LoadedPlugin } from "./dispatch.js";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 
@@ -99,5 +101,59 @@ describe("ctx.cms.call rules (#1729)", () => {
     expect(refusal("pages.list", at("worker"), { allowed: new Set() })).toContain(
       "not among the operations",
     );
+  });
+});
+
+describe("a shipped plugin's own list of core operations (epic #1893)", () => {
+  /** A release-signed plugin granted cms_admin, with or without a declared list. */
+  const shipped = (operations?: string[]): LoadedPlugin => ({
+    pluginId: ID,
+    slug: "narrow",
+    version: "1.0.0",
+    tier: 1,
+    provenance: "release-signed",
+    pluginActorId: ID,
+    definition: {
+      slug: "narrow",
+      version: "1.0.0",
+      tier: 1,
+      schema: {},
+      operations: {},
+      requestedCapabilities: ["cms_admin"],
+      ...(operations ? { capabilityConstraints: { cms_admin: { operations } } } : {}),
+    } as unknown as PluginDefinition<PluginContextTier1>,
+  });
+  const cmsOf = async (plugin: LoadedPlugin) => {
+    const ctx = (await makePluginContext({
+      invocation: at("render"),
+      plugin,
+      // No database: a refused call never reaches the adapter.
+      infra: { adapter: {} as never, registry },
+    })) as PluginContextTier1;
+    if (!ctx.cms) throw new Error("no ctx.cms for a granted cms_admin");
+    return ctx.cms;
+  };
+  const why = async (p: Promise<unknown>) => {
+    try {
+      await p;
+      return "";
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+
+  it("refuses every operation the manifest does not name", async () => {
+    const cms = await cmsOf(shipped(["pages.list"]));
+    expect(await why(cms.call("sites.export", {}))).toContain(
+      'not among the operations the Owner approved for plugin "narrow"',
+    );
+    // A named one passes the list (and fails only at the absent database).
+    expect(await why(cms.call("pages.list", {}))).not.toContain("not among the operations");
+  });
+
+  it("leaves a shipped plugin that names none to the other rules", async () => {
+    const cms = await cmsOf(shipped());
+    expect(await why(cms.call("sites.export", {}))).toContain("only background work");
+    expect(await why(cms.call("pages.list", {}))).not.toContain("not among the operations");
   });
 });
