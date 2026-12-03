@@ -9,6 +9,8 @@
  *   deploy.renew_run_lease             heartbeat of a run: its own lease and
  *                                      every publish lease it holds
  *   deploy.acquire_staging_publication take the staging-publication lease
+ *   deploy.acquire_staging_slot        #1877 — take the lease of one staging
+ *                                      slot (staging-slot-pin.ts)
  *   deploy.acquire_live_release        take the live-release lease
  *   deploy.fail_run                    finish a run as failed, release its leases
  *
@@ -40,6 +42,11 @@ import {
   releaseStagingPublication,
   renewStagingPublication,
 } from "../deploy/staging-publication-lock.js";
+import {
+  acquireStagingSlotPin,
+  releaseStagingSlotPin,
+  renewStagingSlotPin,
+} from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
 
 /** What a run that died mid-build says, and what to do about it. */
@@ -127,6 +134,7 @@ export async function failRunIfOrphanedInTx(
   // A lease the dead run held has lapsed too; free it so the row says so.
   await releaseStagingPublication(tx, runId);
   await releaseLiveRelease(tx, runId);
+  await releaseStagingSlotPin(tx, runId);
   console.error("[deploy] marked a run that stopped mid-build as failed", { runId });
   return finishedAt;
 }
@@ -261,6 +269,8 @@ export const renewDeployRunLeaseOp = defineOperation({
     running: z.boolean(),
     publication: z.enum(["renewed", "lost", "not-held"]),
     liveRelease: z.enum(["renewed", "lost", "not-held"]),
+    /** #1877 — the lease of the staging slot the run fills or copies. */
+    slotPin: z.enum(["renewed", "lost", "not-held"]),
   }),
   // No audit row: a heartbeat only moves an expiry forward.
   handler: async (_ctx, input, tx) => {
@@ -274,6 +284,7 @@ export const renewDeployRunLeaseOp = defineOperation({
       running: rows.length > 0,
       publication: await renewStagingPublication(tx, input),
       liveRelease: await renewLiveRelease(tx, input),
+      slotPin: await renewStagingSlotPin(tx, input),
     });
   },
 });
@@ -308,6 +319,26 @@ export const acquireStagingPublicationOp = defineOperation({
       heldByRunId: null,
       servedLocation: served[0]?.served_location ?? null,
     });
+  },
+});
+
+export const acquireStagingSlotOp = defineOperation({
+  name: "deploy.acquire_staging_slot",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger and deploy.promote
+  // (system actor); #1877 — a Stage takes the slot it fills, a Publish live
+  // on gcp the slot it copies (staging-slot-pin.ts).
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), ttlMs: leaseTtl, slot: z.enum(["a", "b"]) }).strict(),
+  output: leaseAcquired,
+  handler: async (_ctx, input, tx) => {
+    const r = await acquireStagingSlotPin(tx, input);
+    return ok(
+      r.acquired
+        ? { acquired: true, heldByRunId: null }
+        : { acquired: false, heldByRunId: r.heldBy?.runId ?? null },
+    );
   },
 });
 
@@ -359,6 +390,7 @@ export const failDeployRunOp = defineOperation({
     `);
     await releaseStagingPublication(tx, input.runId);
     await releaseLiveRelease(tx, input.runId);
+    await releaseStagingSlotPin(tx, input.runId);
     return ok({});
   },
 });

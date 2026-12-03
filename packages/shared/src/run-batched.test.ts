@@ -31,6 +31,44 @@ describe("runBatched", () => {
     expect(started.length).toBeLessThan(6);
   });
 
+  it("#1877 rejects only once the workers still running have finished", async () => {
+    let releaseSlow!: () => void;
+    const slowHeld = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    let slowDone = false;
+    let settled = false;
+    const call = runBatched([1, 2, 3], 3, async (n) => {
+      if (n === 1) {
+        await slowHeld;
+        slowDone = true;
+        return;
+      }
+      if (n === 2) throw new Error("boom 2");
+    }).then(
+      () => "resolved",
+      (e: Error) => e.message,
+    );
+    void call.finally(() => {
+      settled = true;
+    });
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    // Item 2 failed, but item 1 still runs: the call has not rejected yet.
+    expect(settled).toBe(false);
+    releaseSlow();
+    expect(await call).toBe("boom 2");
+    expect(slowDone).toBe(true);
+  });
+
+  it("rejects with the first failure when several fail", async () => {
+    await expect(
+      runBatched([1, 2, 3], 3, async (n) => {
+        await new Promise((r) => setTimeout(r, n === 1 ? 10 : 0));
+        throw new Error(`boom ${n}`);
+      }),
+    ).rejects.toThrow("boom 2");
+  });
+
   it("handles an empty list and refuses a non-positive parallelism", async () => {
     await runBatched([], 4, async () => {
       throw new Error("never");

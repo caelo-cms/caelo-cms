@@ -10,7 +10,7 @@
 import { type FetchedPages, fetchStagedPages, type PageToFetch } from "./fetch-pages.js";
 import type { ChecksOutcome } from "./outcome.js";
 import type { RegisteredCheck } from "./registry.js";
-import { runFindingChecks } from "./runner.js";
+import { type CheckDeadline, runFindingChecks } from "./runner.js";
 import { stagedBuildAt } from "./staged-build.js";
 
 type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
@@ -23,17 +23,24 @@ type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
  * @param origin - the staged origin the pages live on (and the one shown
  *   to operators); site checks probe other paths of the build there.
  * @param fetcher - injectable for tests.
+ * @param deadline - when the checks must have ended (quality/audit-time.ts).
  */
 export async function runChecksOnStagedBuild(
   checks: readonly FindingsEntry[],
   pages: readonly PageToFetch[],
   origin: { readonly baseUrl: string; readonly displayBaseUrl?: string },
   fetcher: typeof fetch = fetch,
+  deadline?: CheckDeadline,
 ): Promise<ChecksOutcome> {
   const ran = checks.map((c) => ({ id: c.id, title: c.title, scope: c.scope, source: c.source }));
   if (checks.length === 0) return { ran, pages: [], findings: [], errors: [] };
-  const fetched: FetchedPages = await fetchStagedPages(pages, fetcher);
-  const result = await runFindingChecks(checks, fetched.pages, stagedBuildAt(origin, fetcher));
+  const fetched: FetchedPages = await fetchStagedPages(pages, fetcher, deadline);
+  const result = await runFindingChecks(
+    checks,
+    fetched.pages,
+    stagedBuildAt(origin, fetcher),
+    deadline,
+  );
   return {
     ran,
     pages: fetched.pages.map((p) => ({ pageId: p.pageId, url: p.url })),

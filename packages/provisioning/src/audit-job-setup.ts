@@ -71,10 +71,11 @@ import type { GcpProvider } from "./stack-contract.js";
 export const AUDIT_TASK_SCRIPT = "/app/packages/admin-core/src/quality/audit-task.ts";
 
 /**
- * Per task: container start, browser start, CPU benchmark and one
- * Lighthouse run. Matches admin-core `parallelAuditTimeoutMs(1)`; the
- * audit runner passes each execution's own timeout, longer for a task
- * that runs several runs one after another.
+ * The job's default task timeout. The audit runner passes each
+ * execution's own (admin-core `parallelAuditTimeoutMs`: the task's start,
+ * its runs and the browser's pass over each page it runs in full, never
+ * below these 5 minutes), so this default only bounds a run started
+ * without one.
  */
 const TASK_TIMEOUT = "5m";
 
