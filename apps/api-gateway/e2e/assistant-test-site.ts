@@ -30,6 +30,7 @@ import {
   releaseManifestDigest,
   resetDispatchOnlyHost,
   resetPluginHost,
+  runPluginCollect,
 } from "@caelo-cms/plugin-host";
 import { manifestFromDefinition } from "@caelo-cms/plugin-sdk";
 import siteAssistant from "@caelo-cms/plugin-site-assistant";
@@ -106,8 +107,16 @@ export interface AssistantSite {
   readonly pluginIds: { readonly search: string; readonly assistant: string };
   /** Turns the kept feedback on or off and releases it (a Stage plus Publish live). */
   setFeedback(on: boolean): Promise<void>;
+  /** Turns keeping visitors' questions on or off and releases it. */
+  setQuestions(on: boolean): Promise<void>;
   /** Visitors' ratings the gateway stored. */
   feedback(): Promise<{ kind: string; question: string | null; note: string | null }[]>;
+  /** The questions the gateway stored, still outside (in the public database). */
+  questions(): Promise<{ question: string; lang: string }[]>;
+  /** The collect tick: the visitors' rows move into the admin. */
+  collect(): Promise<void>;
+  /** The questions the admin holds after a collect. */
+  collectedQuestions(): Promise<{ question: string; lang: string; environment: string }[]>;
   /** Puts back what the site changed. */
   restore(): Promise<void>;
 }
@@ -289,36 +298,68 @@ export async function prepareAssistantSite(urls: {
 
   const assistantId = idOf("site-assistant");
   const schema = "plugin_site_assistant";
+  /** What visitors left, on both sides: a run that broke off kept its rows. */
+  const clearVisitorRows = async (): Promise<void> => {
+    for (const url of [urls.publicAdmin, urls.admin])
+      await onDb(url, async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', ${assistantId}, true)`;
+        await tx.unsafe(`DELETE FROM ${schema}.feedback`);
+        await tx.unsafe(`DELETE FROM ${schema}.questions`);
+      });
+  };
+  await clearVisitorRows();
+  /** An approval-gated settings change: proposed, approved on the main line, released. */
+  const approvedPatch = async (patch: Record<string, unknown>): Promise<void> => {
+    const proposed = await execute(registry, adminAdapter, SYSTEM, "plugin_config.propose_update", {
+      pluginSlug: "site-assistant",
+      patch,
+      reason: "The test site changes what the assistant keeps.",
+    });
+    if (!proposed.ok)
+      throw new Error(`plugin_config.propose_update: ${JSON.stringify(proposed.error)}`);
+    const { proposalId } = proposed.value as { proposalId: string };
+    const applied = await execute(
+      registry,
+      adminAdapter,
+      SYSTEM,
+      "plugin_config.execute_proposal",
+      { proposalId },
+    );
+    if (!applied.ok)
+      throw new Error(`plugin_config.execute_proposal: ${JSON.stringify(applied.error)}`);
+    await release();
+  };
   return {
     pluginIds: { search: idOf("site-search"), assistant: assistantId },
     async setFeedback(on: boolean) {
-      // feedback.enabled is approval-gated: proposed, then approved, on the main line.
-      const proposed = await execute(
-        registry,
-        adminAdapter,
-        SYSTEM,
-        "plugin_config.propose_update",
-        {
-          pluginSlug: "site-assistant",
-          patch: { feedback: { enabled: on } },
-          reason: "The test site turns visitors' feedback on or off.",
-        },
+      await approvedPatch({ feedback: { enabled: on } });
+    },
+    async setQuestions(on: boolean) {
+      await approvedPatch({ questions: { enabled: on } });
+    },
+    async questions() {
+      return onDb(urls.publicAdmin, async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', ${assistantId}, true)`;
+        return (await tx.unsafe(
+          `SELECT question, lang FROM ${schema}.questions ORDER BY created_at`,
+        )) as { question: string; lang: string }[];
+      });
+    },
+    async collect() {
+      const r = await runPluginCollect(
+        { adapter: adminAdapter, registry, stagingAdapter: staging },
+        // Every table due: past any collect this run made.
+        { deadline: Date.now() + 60_000, now: () => new Date(Date.now() + 2 * 60 * 60 * 1000) },
       );
-      if (!proposed.ok)
-        throw new Error(`plugin_config.propose_update: ${JSON.stringify(proposed.error)}`);
-      const { proposalId } = proposed.value as { proposalId: string };
-      const applied = await execute(
-        registry,
-        adminAdapter,
-        SYSTEM,
-        "plugin_config.execute_proposal",
-        {
-          proposalId,
-        },
-      );
-      if (!applied.ok)
-        throw new Error(`plugin_config.execute_proposal: ${JSON.stringify(applied.error)}`);
-      await release();
+      if (r.failures.length > 0) throw new Error(r.failures.join("; "));
+    },
+    async collectedQuestions() {
+      return onDb(urls.admin, async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', ${assistantId}, true)`;
+        return (await tx.unsafe(
+          `SELECT question, lang, environment FROM ${schema}.questions ORDER BY created_at`,
+        )) as { question: string; lang: string; environment: string }[];
+      });
     },
     async feedback() {
       return onDb(urls.publicAdmin, async (tx) => {
@@ -329,10 +370,7 @@ export async function prepareAssistantSite(urls: {
       });
     },
     async restore() {
-      await onDb(urls.publicAdmin, async (tx) => {
-        await tx`SELECT set_config('caelo.plugin_id', ${assistantId}, true)`;
-        await tx.unsafe(`DELETE FROM ${schema}.feedback`);
-      });
+      await clearVisitorRows();
       await removeTestIndexes(urls.admin, ["site-search"]);
       await onDb(urls.publicAdmin, async (tx) => {
         await tx`DELETE FROM published_collections`;
