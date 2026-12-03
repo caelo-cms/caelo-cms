@@ -224,6 +224,52 @@ describe("a build with the feed and IndexNow on", () => {
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${first}</lastmod>`);
   });
 
+  it("{{page.updated_at}} shows the date the page changed live, as the sitemap does (#1900)", async () => {
+    await asSystem(
+      (
+        tx,
+      ) => tx`UPDATE modules SET html = ${'<nav class="crumbs"><a href="/">Start</a></nav><div class="sfb"><p>{{body_text}}</p><p>Updated <time datetime="{{page.updated_at}}">{{page.updated_at.formatted}}</time></p></div>'}
+                 WHERE display_name = ${`${PFX} Body`}`,
+    );
+    const at = "2026-11-20T09:30:00.000Z";
+    const { dir, result } = await build(at);
+    // The new "Updated" line is a change of the body: the page is dated now.
+    expect(mine(result).map((c) => [c.kind, c.changedAt])).toEqual([["changed", at]]);
+    const html = await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8");
+    expect(html).toContain(`Updated <time datetime="${at}">November 20, 2026</time>`);
+    await publishLive(result, at);
+  });
+
+  it("navigation in the body and a title moved under the same <title> leave the date alone (#1900)", async () => {
+    await asSystem(async (tx) => {
+      await tx`UPDATE modules SET html = replace(html, '>Start<', '>Home page<')
+               WHERE display_name = ${`${PFX} Body`}`;
+      // The page title becomes the heading text; the old one stays the <title>.
+      await tx`UPDATE pages SET title = ${`${PFX} A, the heading`} WHERE id = ${pageId}::uuid`;
+    });
+    const seo = await execute(registry, adapter, SYSTEM, "pages_seo.set", {
+      pageId,
+      seoTitle: `${PFX} A`,
+    });
+    expect(seo.ok).toBe(true);
+    const { dir, result } = await build("2026-11-20T09:45:00.000Z");
+    const html = await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8");
+    expect(html).toContain(">Home page<");
+    expect(html).toContain(`<title>${PFX} A</title>`);
+    expect(mine(result)).toEqual([]);
+    // The date stays the live one: in the page, in the sitemap and in the feed.
+    const live = "2026-11-20T09:30:00.000Z";
+    expect(html).toContain(`Updated <time datetime="${live}">November 20, 2026</time>`);
+    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${live}</lastmod>`);
+    // The editor preview shows the same: the date the page has live.
+    const preview = await execute(registry, adapter, SYSTEM, "pages.render_preview", { pageId });
+    if (!preview.ok) throw new Error(JSON.stringify(preview.error));
+    expect((preview.value as { html: string }).html).toContain(
+      `Updated <time datetime="${live}">November 20, 2026</time>`,
+    );
+  });
+
   it("a text change in the page's own body moves its date in the feed and the sitemap", async () => {
     const edit = await execute(registry, adapter, SYSTEM, "content_instances.set_values", {
       id: instanceId,
