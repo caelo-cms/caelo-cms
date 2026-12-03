@@ -638,9 +638,9 @@ async function renderPreview(
         if (used) {
           const placed = id === m.module_id;
           // #1822 — the placed module's render, and what the verification
-          // of its plugin values read of its end. Its template counts as
-          // inside the placement too, as every module the render touched
-          // does in the composer (`RenderedTemplates.add`).
+          // of its plugin values read of its end (how the placement ends);
+          // every other module the render touched stands inside it, as the
+          // composer reads its own placements (`RenderedTemplates.add`).
           if (placed) {
             end.push({
               part: "module",
@@ -653,14 +653,15 @@ async function renderPreview(
                 ? { renderedOpen: !result.endsInContent }
                 : {}),
             });
+          } else {
+            within.push({
+              part: "module",
+              html: used.html,
+              moduleId: id,
+              moduleSlug: used.slug,
+              nestedIn: m.slug,
+            });
           }
-          within.push({
-            part: "module",
-            html: used.html,
-            moduleId: id,
-            moduleSlug: used.slug,
-            nestedIn: placed ? null : m.slug,
-          });
         }
         if (id !== m.module_id) nestedShown.add(id);
       }

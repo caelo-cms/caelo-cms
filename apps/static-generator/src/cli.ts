@@ -54,6 +54,7 @@ import {
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
+import { storeVerdicts } from "./check-verdicts.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
 import { RenderFailureError } from "./nested-modules-pass.js";
@@ -198,7 +199,15 @@ async function main(): Promise<void> {
       // the 0392 timeouts and allows no nested checkout.
       { holder: "static-generator.build" },
     );
-    await emitFinal({ kind: "done", ...result });
+    // #1875 D2 — the checks' verdicts, in a short transaction of their own
+    // after the build's (check-verdicts.ts): never a lock a concurrent
+    // build could wait on.
+    const { verdicts, ...done } = result;
+    await adapter.withAdminTransaction(
+      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: `gen-${input.runId}-verdicts` },
+      (tx) => storeVerdicts(tx, verdicts),
+    );
+    await emitFinal({ kind: "done", ...done });
   } finally {
     lines.close();
     await adapter.close();

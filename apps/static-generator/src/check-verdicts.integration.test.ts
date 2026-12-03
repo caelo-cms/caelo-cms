@@ -20,8 +20,9 @@ import { join, relative } from "node:path";
 import { registerAdminOps } from "@caelo-cms/admin-core";
 import { localBuildPluginServices } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { type ExecutionContext, VERDICT_CHECKS_FINGERPRINT } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
 import { generateSite } from "./generate.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -76,8 +77,9 @@ async function storedKeys(): Promise<string[]> {
 
 const root = mkdtempSync(join(tmpdir(), "caelo-check-verdicts-"));
 
+/** A build as the generator runs it: the build's transaction, then the verdicts' own. */
 async function build(runId: string): Promise<Map<string, string>> {
-  await adapter.withAdminTransaction(SYSTEM, (tx) =>
+  const result = await adapter.withAdminTransaction(SYSTEM, (tx) =>
     generateSite({
       publishAt: "2026-12-01T00:00:00.000Z",
       tx,
@@ -95,6 +97,8 @@ async function build(runId: string): Promise<Map<string, string>> {
       retainBuilds: 10,
     }),
   );
+  // The build's own transaction wrote no verdict: they go in their own.
+  await adapter.withAdminTransaction(SYSTEM, (tx) => storeVerdicts(tx, result.verdicts));
   const dir = join(root, "out", "builds", runId);
   const files = new Map<string, string>();
   const walk = (d: string): void => {
@@ -205,16 +209,78 @@ describe("#1875 D2: the build's stored check verdicts", () => {
     );
     await asSystem(async (tx) => {
       for (const k of stale) {
-        await tx`INSERT INTO check_verdicts (version, input_hash) VALUES (1, decode(${k}, 'hex'))`;
+        await tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${k}, 'hex'))`;
       }
     });
     await build("cvb4");
     expect(await storedKeys()).toEqual(used);
     // Fewer stale keys than used ones stay until they are half the table.
     await asSystem(async (tx) => {
-      await tx`INSERT INTO check_verdicts (version, input_hash) VALUES (1, decode(${stale[0] as string}, 'hex'))`;
+      await tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${stale[0] as string}, 'hex'))`;
     });
     await build("cvb5");
     expect((await storedKeys()).length).toBe(used.length + 1);
+  }, 120_000);
+
+  it("keeps no lock a concurrent build waits on: the build writes none, two writers in crossing order finish", async () => {
+    // The build's transaction leaves the table as it found it.
+    await asSystem((tx) => tx`DELETE FROM check_verdicts`);
+    const result = await adapter.withAdminTransaction(SYSTEM, (tx) =>
+      generateSite({
+        publishAt: "2026-12-01T00:00:00.000Z",
+        tx,
+        plugins: localBuildPluginServices,
+        target: {
+          id: "00000000-0000-0000-0000-0000000000a7",
+          name: "dev",
+          env: "dev",
+          outDir: "out",
+          baseUrl: "https://verdicts.example",
+          robotsDefault: "noindex",
+        },
+        runId: "cvb6",
+        repoRoot: root,
+        retainBuilds: 10,
+      }),
+    );
+    expect(await storedKeys()).toEqual([]);
+    expect(result.verdicts.added.length).toBeGreaterThanOrEqual(4);
+    // Two builds that met the same new keys, in crossing order, store them
+    // at once, each in its own transaction held open while the other
+    // writes: key order makes the second wait for the first, never both.
+    const keys = Array.from({ length: 400 }, (_, i) =>
+      new Bun.CryptoHasher("sha256").update(`crossing ${i}`).digest("base64"),
+    );
+    const one: VerdictWrites = {
+      added: keys,
+      unused: [],
+      everyPage: false,
+      stats: { loaded: 0, hits: 0 },
+    };
+    const two: VerdictWrites = { ...one, added: [...keys].reverse() };
+    await Promise.all([
+      adapter.withAdminTransaction(SYSTEM, async (tx) => {
+        await storeVerdicts(tx, one);
+        await Bun.sleep(200);
+      }),
+      adapter.withAdminTransaction(SYSTEM, async (tx) => {
+        await storeVerdicts(tx, two);
+        await Bun.sleep(200);
+      }),
+    ]);
+    expect((await storedKeys()).length).toBe(keys.length);
+  }, 120_000);
+
+  it("drops the keys of another fingerprint after a build of every page", async () => {
+    const other = "f".repeat(64);
+    await asSystem(
+      (tx) =>
+        tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${other}, decode(${"ab".repeat(32)}, 'hex'))`,
+    );
+    await build("cvb7");
+    const left = (await asSystem(
+      (tx) => tx`SELECT count(*)::int AS n FROM check_verdicts WHERE checks = ${other}`,
+    )) as { n: number }[];
+    expect(left[0]?.n).toBe(0);
   }, 120_000);
 });

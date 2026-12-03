@@ -25,6 +25,8 @@ export {
   type BuildOutput,
   FilesInFlight,
 } from "./build-output.js";
+// #1875 D2 — the check verdicts a build leaves, stored after its transaction.
+export { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
   type BodyDigests,

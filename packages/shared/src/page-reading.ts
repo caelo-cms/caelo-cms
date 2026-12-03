@@ -47,6 +47,12 @@
  *    in the kind of place it was read in: the kind the verification checks
  *    (`ValuePlace`), never a parent.
  *
+ * 3. A later `<meta charset>` could make a browser decode the document
+ *    again from the start with another encoding, which would reread every
+ *    byte before it. That never happens here: the published site is served
+ *    with `charset=utf-8` in its `Content-Type`, and a charset the transport
+ *    names wins over any `<meta>` in the page.
+ *
  * So a part that ends outside content can only move the values after it,
  * and those are refused. The order is the document's: the layout's slots
  * in the order they stand, the template's (inside the layout's `content`

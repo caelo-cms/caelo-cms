@@ -13,15 +13,23 @@
  * table, `apps/static-generator/src/check-verdicts.ts`), and installs them
  * here for its run: an input the store knows clean is clean without a parse.
  *
+ * This is decision 4 of the epic's second plan round (#1872): the safety
+ * checks run once per distinct value and template, remembered by
+ * fingerprint. The store is a memo keyed by the check's whole input and by
+ * the checks' own code, so by construction it cannot be stale.
+ *
  * **Why this skips no check (soundness).** A stored key is the SHA-256 of
- * the check's name, {@link VERDICT_CHECKS_VERSION} and the whole input the
- * check reads, written only after the check itself found that very input
- * clean. The check reads nothing else (each call site says what it reads),
- * so the same key has the same verdict; a changed value, place or render is
- * another key and is checked. A problem is never stored, so a failure is
- * always the check's own, worked out where it is reported. When the checks
- * change, the version changes (`verdict-store.test.ts` pins the sources and
- * the parsers they run on), and every old key stops matching.
+ * the check's name, {@link VERDICT_CHECKS_FINGERPRINT} and the whole input
+ * the check reads, written only after the check itself found that very
+ * input clean. The check reads nothing else (each call site says what it
+ * reads), so the same key has the same verdict; a changed value, place or
+ * render is another key and is checked. A problem is never stored, so a
+ * failure is always the check's own, worked out where it is reported. The
+ * fingerprint is the SHA-256 of the checks' source files (the import
+ * closure of `core-value-structure.ts` and `template-verification.ts`) and
+ * the versions of the packages they import (`verdict-store.test.ts`
+ * computes it and fails until it is recorded here): a change to any of them
+ * is a new fingerprint, so every old key stops matching by itself.
  *
  * The editor preview installs no store: it renders one page and checks
  * everything. Without a store every check runs, exactly as before.
@@ -31,11 +39,15 @@
 export type VerdictCheck = "core-value-content" | "rendered-end";
 
 /**
- * The version of the stored checks' rules. Bump it with any change to what
- * either check decides; `verdict-store.test.ts` fails until it is bumped
- * and the pin there updated.
+ * SHA-256 of the stored checks' code: every source file in the import
+ * closure of `core-value-structure.ts` and `template-verification.ts`
+ * (this file aside), and the versions of the packages they import. Part of
+ * every stored key, so a change to the checks invalidates every verdict on
+ * its own. `verdict-store.test.ts` computes it and fails until this value
+ * is the computed one.
  */
-export const VERDICT_CHECKS_VERSION = 1;
+export const VERDICT_CHECKS_FINGERPRINT =
+  "207ec63e53b13d0921db830f7b0380d168e6d5f29b93b89e48c254d0c8ab0dcd";
 
 /** Clean verdicts known before a check runs, and the place new ones go. */
 export interface VerdictStore {

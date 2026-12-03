@@ -111,7 +111,7 @@ import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-referen
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
-import { BuildVerdicts } from "./check-verdicts.js";
+import { BuildVerdicts, type VerdictWrites } from "./check-verdicts.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
@@ -234,6 +234,12 @@ export interface DeployTarget {
 }
 
 export interface GenerateResult {
+  /**
+   * #1875 D2 — the check verdicts to store after the build, in a short
+   * transaction of their own (`storeVerdicts`, check-verdicts.ts): never in
+   * the build's. Not part of what the generator reports.
+   */
+  readonly verdicts: VerdictWrites;
   readonly pageCount: number;
   readonly fileCount: number;
   readonly durationMs: number;
@@ -1143,6 +1149,8 @@ async function buildSite(
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
+  /** #1875 D2 — pages composed (a build of every page may prune stored verdicts). */
+  let composedPages = 0;
   /**
    * #1875 — the variant a page's layout modules render for: the language its
    * list view (site texts, list overlays) and its link resolver read. Two
@@ -1165,6 +1173,7 @@ async function buildSite(
     const { pages, bakeTargets, paginatedOverviews } = chunk;
     const composeInput = loaded.composeInputs.get(page.page_id);
     if (!composeInput) return;
+    composedPages += 1;
     const { blocks, layoutBlocks } = composeInput;
     const template = templates.get(page.template_id);
     const layout = layouts.get(page.layout_id);
@@ -1530,8 +1539,11 @@ async function buildSite(
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
   timer.lapParts(parts, "batches");
-  // #1875 D2 — every page was rendered: the build may prune unused verdicts.
-  await verdicts.finish(tx, true);
+  // #1875 D2 — what to store after the build. Only a build that rendered
+  // every page of the site may prune the keys it did not use: today every
+  // build does (pageRows is every page), a planned build that renders some
+  // passes false here.
+  const verdictWrites = verdicts.finish(composedPages === pageRows.length);
   // P13 — every fresh plugin bake of the build, upserted in one order.
   await bakes.flush(tx);
   const pageOutputFinish = pageOutput ? await pageOutput.finish() : null;
@@ -1784,6 +1796,7 @@ async function buildSite(
   }
 
   return {
+    verdicts: verdictWrites,
     pageCount: pageRows.length,
     fileCount,
     durationMs: Date.now() - start,

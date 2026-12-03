@@ -9,20 +9,20 @@
  *    place. Every verdict of the second pass equals the check's own, so no
  *    key stands for an input the check would judge otherwise: a value fine
  *    in one place and breaking in another never shares a key.
- * 2. The version is pinned to the checks' sources and the parsers they run
- *    on: a change to what they decide fails here until the version is
- *    bumped, so old keys never vouch for new rules.
+ * 2. The fingerprint every key carries is the hash of the checks' import
+ *    closure and the packages it imports, computed here: a change to the
+ *    checks is a new fingerprint, so old keys never vouch for new rules.
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { clearCoreVerdicts, coreValueProblem, coreValueProblemAt } from "./core-value-structure.js";
 import { type CorePlace, placeholderContexts } from "./template-contexts.js";
 import { renderedEndsInContent, verifyRenderedPlaces } from "./template-verification.js";
 import {
   useVerdictStore,
-  VERDICT_CHECKS_VERSION,
+  VERDICT_CHECKS_FINGERPRINT,
   type VerdictCheck,
   type VerdictStore,
 } from "./verdict-store.js";
@@ -200,38 +200,59 @@ describe("#1875 D2: a stored clean verdict is the check's own", () => {
 });
 
 /**
- * The checks' sources and parsers, as they decide today. A change here is a
- * change to what a stored verdict may vouch for: bump
- * VERDICT_CHECKS_VERSION, then update this pin.
+ * Every source file the two stored checks run (the import closure of
+ * `core-value-structure.ts` and `template-verification.ts` inside this
+ * package, this store's own file aside: it holds the fingerprint), and the
+ * packages they import, with their installed versions.
  */
-const PIN = {
-  version: 1,
-  sources: "e8aa6d47f6f044c48e0b6ccc1220d12af22070c4d7b8341cd8bb603b1ed6eb48",
-  parsers: "parse5@8.1.1 htmlparser2@12.0.0",
-};
+function checksClosure(): { readonly files: string[]; readonly packages: string[] } {
+  const dir = import.meta.dir;
+  const files = new Set<string>();
+  const packages = new Set<string>();
+  const visit = (rel: string): void => {
+    if (files.has(rel) || rel === "verdict-store.ts") return;
+    files.add(rel);
+    const source = readFileSync(join(dir, rel), "utf8");
+    for (const m of source.matchAll(/(?:^|\n)\s*(?:import|export)[^;]*?from\s+"([^"]+)"/g)) {
+      const spec = m[1] as string;
+      if (spec.startsWith(".")) {
+        visit(join(dirname(rel), spec).replace(/\.js$/, ".ts"));
+      } else {
+        packages.add(
+          spec.startsWith("@")
+            ? spec.split("/").slice(0, 2).join("/")
+            : (spec.split("/")[0] as string),
+        );
+      }
+    }
+  };
+  visit("core-value-structure.ts");
+  visit("template-verification.ts");
+  return { files: [...files].sort(), packages: [...packages].sort() };
+}
 
-describe("#1875 D2: the version follows the checks", () => {
-  it("is pinned to the checks' sources and parsers", () => {
+describe("#1875 D2: the fingerprint follows the checks", () => {
+  it("is the SHA-256 of the checks' import closure and the packages it imports", () => {
+    const { files, packages } = checksClosure();
+    // The closure reaches past the two files (a hand list missed some).
+    expect(files).toContain("lists/plugin-values.ts");
+    expect(files).toContain("rendered-reading.ts");
+    expect(packages).toContain("parse5");
     const dir = import.meta.dir;
-    const files = [
-      "core-value-structure.ts",
-      "html-tokens.ts",
-      "template-contexts.ts",
-      "template-attribute-joins.ts",
-      "section-pairs.ts",
-      "template-verification.ts",
-      "rendered-reading.ts",
-    ];
-    const hasher = new Bun.CryptoHasher("sha256");
-    for (const f of files) hasher.update(readFileSync(join(dir, f), "utf8"));
     const root = join(dir, "../../..", "node_modules");
-    const version = (pkg: string) =>
-      (JSON.parse(readFileSync(join(root, pkg, "package.json"), "utf8")) as { version: string })
-        .version;
-    expect({
-      version: VERDICT_CHECKS_VERSION,
-      sources: hasher.digest("hex"),
-      parsers: `parse5@${version("parse5")} htmlparser2@${version("htmlparser2")}`,
-    }).toEqual(PIN);
+    const hasher = new Bun.CryptoHasher("sha256");
+    for (const f of files) {
+      hasher.update(`${f}\u0000`);
+      hasher.update(readFileSync(join(dir, f), "utf8"));
+    }
+    for (const pkg of packages) {
+      const { version } = JSON.parse(readFileSync(join(root, pkg, "package.json"), "utf8")) as {
+        version: string;
+      };
+      hasher.update(`\u0000${pkg}@${version}`);
+    }
+    // A change to a check's code, or to a parser it runs on, is a new
+    // fingerprint: record the computed value in verdict-store.ts.
+    expect(VERDICT_CHECKS_FINGERPRINT).toBe(hasher.digest("hex"));
   });
 });
