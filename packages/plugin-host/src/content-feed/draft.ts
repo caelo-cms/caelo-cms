@@ -875,6 +875,34 @@ export function draftCalls(
   return out;
 }
 
+/**
+ * The answer to a draft call's `needs`, in as many `more` calls as its
+ * bytes need beside the run inputs (`runBytes`): the items split as a
+ * batch's are, the own rows asked for by value with the first call and
+ * room kept for them in every call. Always at least one call (Codex on
+ * #1845: one `more` call with every needed item passed a sandboxed
+ * plugin's message limit, and the consumer could not get past the batch).
+ */
+export function draftMoreCalls(
+  items: ContentFeedDraftItems,
+  unitOf: ReadonlyMap<string, string>,
+  ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>,
+  runBytes: number,
+): NonNullable<ContentFeedDraftArgs["more"]>[] {
+  const ownBytes = Buffer.byteLength(JSON.stringify(ownRows));
+  const parts = draftCalls(items, unitOf, runBytes + ownBytes);
+  const calls = parts.length > 0 ? parts : [emptyDraftItems()];
+  return calls.map((part, i) => ({ ...part, ownRows: i === 0 ? ownRows : {} }));
+}
+
+const emptyDraftItems = (): ContentFeedDraftItems => ({
+  modules: [],
+  sharedContent: [],
+  lists: [],
+  pages: [],
+  ownRowChanges: [],
+});
+
 /** A checked draft answer: rows, what it needs, and whether it asks for a full pass. */
 interface DraftAnswer {
   readonly rows: z.output<typeof contentFeedAnswer>["rows"];
@@ -1111,7 +1139,7 @@ export async function deliverDraft(input: {
   for (const [pluginId, { target: t, needs }] of asked) {
     if (failed.has(pluginId)) continue;
     try {
-      const { items } = await itemsOf(t.sub, t.query, needs.items, more, input.branchId);
+      const { items, unitOf } = await itemsOf(t.sub, t.query, needs.items, more, input.branchId);
       const own: Record<string, ContentFeedRow[]> = {};
       for (const [table, want] of Object.entries(needs.ownRows)) {
         if (!t.query)
@@ -1124,12 +1152,11 @@ export async function deliverDraft(input: {
           want.values,
         );
       }
-      calls++;
-      await settle(
-        t,
-        await callDraft(t.sub, argsOf(t, { more: { ...items, ownRows: own } }), input.kind),
-        2,
-      );
+      for (const part of draftMoreCalls(items, unitOf, own, runInputCallBytes(t.sub, t.run))) {
+        calls++;
+        if (!(await settle(t, await callDraft(t.sub, argsOf(t, { more: part }), input.kind), 2)))
+          break;
+      }
     } catch (e) {
       failWith(pluginId, e);
     }

@@ -12,7 +12,7 @@ import {
   FEED_CALL_BYTES,
   FEED_DRAFT_CALL_ITEMS,
 } from "@caelo-cms/plugin-sdk";
-import { draftCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
+import { draftCalls, draftMoreCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
 
 const page = (id: string): ContentFeedDraftItem<never> => ({
   id,
@@ -52,6 +52,27 @@ describe("draftCalls", () => {
     const calls = draftCalls(items(all), new Map(), runBytes);
     expect(calls.length).toBeGreaterThan(1);
     for (const c of calls) expect(size(c) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+  });
+
+  it("splits the answer to needs as a batch, own rows with the first call (Codex on #1845)", () => {
+    const big = (id: string): ContentFeedDraftItem<never> => ({
+      ...page(id),
+      ownRows: { notes: [{ id, text: "x".repeat(6_000) }] },
+    });
+    const all = Array.from({ length: 200 }, (_, i) => big(`p${i}`));
+    const own = { links: [{ id: "l1", target: "p1" }] };
+    const runBytes = 64 * 1024;
+    const calls = draftMoreCalls(items(all), new Map(), own, runBytes);
+    expect(calls.length).toBeGreaterThan(1);
+    expect(calls.flatMap((c) => c.pages.map((p) => p.id))).toEqual(all.map((p) => p.id));
+    expect(calls[0]?.ownRows).toEqual(own);
+    for (const c of calls.slice(1)) expect(c.ownRows).toEqual({});
+    for (const c of calls)
+      expect(Buffer.byteLength(JSON.stringify(c)) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+    // Only own rows asked for: one call carries them.
+    expect(draftMoreCalls(items([]), new Map(), own, runBytes)).toEqual([
+      { ...items([]), ownRows: own },
+    ]);
   });
 
   it("splits by count alone without groups", () => {
