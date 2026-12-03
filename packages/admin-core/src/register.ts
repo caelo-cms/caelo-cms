@@ -237,7 +237,6 @@ import {
   proposeUrlMigrationOp,
   rejectUrlMigrationOp,
 } from "./ops/content/url_migrations.js";
-import { rebuildContentFontTextsOp } from "./ops/content-font-texts.js";
 import { issueCredentialOp, listCredentialHandoffsOp } from "./ops/credential_handoffs.js";
 import { DATA_IMPORT_OPS } from "./ops/data-import-ops.js";
 import {
@@ -782,6 +781,7 @@ import {
   getSubagentRunOp,
   listSubagentRunsOp,
 } from "./ops/subagents/runs.js";
+import { rebuildContentFontTextsOp } from "./ops/theme-font-content-texts.js";
 import { themeFontDeliveryOp } from "./ops/theme-font-delivery.js";
 import {
   duplicateThemeOp,

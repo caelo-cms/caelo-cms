@@ -25,7 +25,7 @@ import {
 } from "@caelo-cms/query-api";
 import { type ExecutionContext, fontUsageRelevant } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
-import { contentFontTextsDrift } from "../ops/content-font-texts.js";
+import { contentFontTextsDrift } from "../ops/theme-font-content-texts.js";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;

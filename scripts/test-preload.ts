@@ -506,7 +506,7 @@ async function assertContentInstanceRefsExact(url: string): Promise<void> {
  * #1882 — rule 3 for the content font texts of migration 1110: after each
  * integration file `content_font_texts` equals what its definition derives
  * from content_instances now. The SQL mirrors `contentFontTextsDrift`
- * (admin-core content-font-texts.ts), which the rebuild op reports.
+ * (admin-core ops/theme-font-content-texts.ts), which the rebuild op reports.
  */
 async function assertContentFontTextsExact(url: string): Promise<void> {
   const sql = new SQL(url, { max: 1 });
