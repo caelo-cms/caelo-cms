@@ -33,7 +33,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   loadedVisitorProjections,
-  publishProjectionOnce,
   registerAdminOps,
   releaseProjectionForTests,
   stagingPublicAdapter,
@@ -424,6 +423,19 @@ afterAll(async () => {
   await adminAdapter.close();
 });
 
+/** The pages the votes name: a vote's `pageId` is a page id (epic #1893, ratings 2.0.0). */
+const PAGE = {
+  accepted: "00000000-0000-4000-8000-000000000001",
+  analytics: "00000000-0000-4000-8000-000000000002",
+  broken: "00000000-0000-4000-8000-000000000003",
+  firebase: "00000000-0000-4000-8000-000000000004",
+  none: "00000000-0000-4000-8000-000000000005",
+  policy: "00000000-0000-4000-8000-000000000006",
+  rejected: "00000000-0000-4000-8000-000000000007",
+  rl: "00000000-0000-4000-8000-000000000008",
+  unbound: "00000000-0000-4000-8000-000000000009",
+} as const;
+
 /**
  * #1333 — votes are an inbox: each submit adds a row, and the recompute
  * keeps a recognised visitor's newest. What a vote is linked to is the
@@ -442,14 +454,14 @@ async function voteIds(pageId: string): Promise<Array<string | null>> {
 
 describe("no consent decision yet (#677)", () => {
   it("sets no visitor cookie and hands the plugin no id", async () => {
-    const r = await handleRequest(post(RATE, { pageId: "p-none", score: 4 }));
+    const r = await handleRequest(post(RATE, { pageId: PAGE.none, score: 4 }));
     await expectStatus(r, 200);
     expect(r.headers.getSetCookie()).toEqual([]);
     const rows = await publicRows<{ page_id: string; visitor_id: string | null }>(
       "ratings",
       "ratings",
     );
-    expect(rows.filter((x) => x.page_id === "p-none").map((x) => x.visitor_id)).toEqual([null]);
+    expect(rows.filter((x) => x.page_id === PAGE.none).map((x) => x.visitor_id)).toEqual([null]);
   });
 
   it("sets no visitor cookie on a captcha challenge either", async () => {
@@ -482,12 +494,12 @@ describe("rejected (#677)", () => {
 
   it("keeps a rejecting visitor's ratings unlinked, one row per vote", async () => {
     for (const score of [2, 5]) {
-      const r = await handleRequest(post(RATE, { pageId: "p-rejected", score }, [DECLINED]));
+      const r = await handleRequest(post(RATE, { pageId: PAGE.rejected, score }, [DECLINED]));
       await expectStatus(r, 200);
       expect(r.headers.getSetCookie()).toEqual([]);
       expect(((await r.json()) as { data: { recorded: boolean } }).data.recorded).toBe(true);
     }
-    expect(await voteIds("p-rejected")).toEqual([null, null]);
+    expect(await voteIds(PAGE.rejected)).toEqual([null, null]);
   });
 });
 
@@ -520,13 +532,13 @@ describe("accepted, then withdrawn (#677)", () => {
 
   it("recognises the visitor afterwards: no new cookie, both votes carry their id", async () => {
     const cookies = [ACCEPTED, sessionCookie(visitorCookie)];
-    const first = await handleRequest(post(RATE, { pageId: "p-accepted", score: 3 }, cookies));
+    const first = await handleRequest(post(RATE, { pageId: PAGE.accepted, score: 3 }, cookies));
     await expectStatus(first, 200);
     expect(first.headers.getSetCookie()).toEqual([]);
-    const second = await handleRequest(post(RATE, { pageId: "p-accepted", score: 1 }, cookies));
+    const second = await handleRequest(post(RATE, { pageId: PAGE.accepted, score: 1 }, cookies));
     await expectStatus(second, 200);
     // One visitor: the recompute counts the newest of the two (#1333).
-    const ids = await voteIds("p-accepted");
+    const ids = await voteIds(PAGE.accepted);
     expect(ids).toHaveLength(2);
     expect(ids[0]).not.toBeNull();
     expect(ids[1]).toBe(ids[0] as string);
@@ -564,18 +576,18 @@ describe("accepted, then withdrawn (#677)", () => {
     // A browser that still sends it (the expiry not applied yet) is not
     // recognised: the earlier vote is not found and updated.
     const vote = await handleRequest(
-      post(RATE, { pageId: "p-accepted", score: 5 }, [DECLINED, sessionCookie(visitorCookie)]),
+      post(RATE, { pageId: PAGE.accepted, score: 5 }, [DECLINED, sessionCookie(visitorCookie)]),
     );
     await expectStatus(vote, 200);
     expectsVisitorCookieExpired(vote);
-    expect((await voteIds("p-accepted")).at(-1)).toBeNull();
+    expect((await voteIds(PAGE.accepted)).at(-1)).toBeNull();
   });
 });
 
 describe("a decision without the declared category", () => {
   it("sets no visitor cookie when the visitor granted analytics and marketing but not functional", async () => {
     const r = await handleRequest(
-      post(RATE, { pageId: "p-analytics", score: 4 }, [
+      post(RATE, { pageId: PAGE.analytics, score: 4 }, [
         decision(["necessary", "analytics", "marketing"]),
       ]),
     );
@@ -587,22 +599,22 @@ describe("a decision without the declared category", () => {
 describe("a decision under an outdated policy version (#677)", () => {
   it("counts as no decision: no cookie minted, a held one expired", async () => {
     const minted = mintedVisitorCookie(
-      await handleRequest(post(RATE, { pageId: "p-policy", score: 4 }, [ACCEPTED])),
+      await handleRequest(post(RATE, { pageId: PAGE.policy, score: 4 }, [ACCEPTED])),
     );
     expect(minted).not.toBeNull();
     await setPolicyVersion(2);
     try {
-      const fresh = await handleRequest(post(RATE, { pageId: "p-policy", score: 4 }, [ACCEPTED]));
+      const fresh = await handleRequest(post(RATE, { pageId: PAGE.policy, score: 4 }, [ACCEPTED]));
       await expectStatus(fresh, 200);
       expectsNoVisitorCookie(fresh);
       const held = await handleRequest(
-        post(RATE, { pageId: "p-policy", score: 4 }, [ACCEPTED, sessionCookie(minted ?? "")]),
+        post(RATE, { pageId: PAGE.policy, score: 4 }, [ACCEPTED, sessionCookie(minted ?? "")]),
       );
       await expectStatus(held, 200);
       expectsVisitorCookieExpired(held);
       // Re-consenting under the current version counts again.
       const renewed = await handleRequest(
-        post(RATE, { pageId: "p-policy", score: 4 }, [decision(["functional"], 2)]),
+        post(RATE, { pageId: PAGE.policy, score: 4 }, [decision(["functional"], 2)]),
       );
       expect(mintedVisitorCookie(renewed)).not.toBeNull();
     } finally {
@@ -625,7 +637,7 @@ describe("a consent provider that cannot answer (#677)", () => {
     expect(saved).toHaveLength(1);
     await publish();
     try {
-      const r = await handleRequest(post(RATE, { pageId: "p-broken", score: 4 }, [ACCEPTED]));
+      const r = await handleRequest(post(RATE, { pageId: PAGE.broken, score: 4 }, [ACCEPTED]));
       await expectStatus(r, 503);
       expect(r.headers.getSetCookie()).toEqual([]);
       expect(((await r.json()) as { error: { kind: string } }).error.kind).toBe(
@@ -677,12 +689,12 @@ describe("a captcha challenge is bound to nobody", () => {
       // and that is the protection — the cookie never was one.
       const proof = await solvedProof(alice);
       const bobs = await handleRequest(
-        post(RATE, { pageId: "p-unbound", score: 4, _caelo_captcha: proof }, bob),
+        post(RATE, { pageId: PAGE.unbound, score: 4, _caelo_captcha: proof }, bob),
       );
       await expectStatus(bobs, 200);
       // Single use: Alice cannot redeem it after him.
       const replay = await handleRequest(
-        post(RATE, { pageId: "p-unbound", score: 4, _caelo_captcha: proof }, alice),
+        post(RATE, { pageId: PAGE.unbound, score: 4, _caelo_captcha: proof }, alice),
       );
       await expectStatus(replay, 403);
       expect(((await replay.json()) as { error: { kind: string } }).error.kind).toBe(
@@ -691,7 +703,7 @@ describe("a captcha challenge is bound to nobody", () => {
       // A visitor without any cookie solves and redeems their own.
       const anon = await solvedProof([]);
       const anons = await handleRequest(
-        post(RATE, { pageId: "p-unbound", score: 3, _caelo_captcha: anon }, []),
+        post(RATE, { pageId: PAGE.unbound, score: 3, _caelo_captcha: anon }, []),
       );
       await expectStatus(anons, 200);
     } finally {
@@ -714,22 +726,22 @@ describe("rate limits are per client address, never per visitor cookie", () => {
       const alice = [ACCEPTED, await consentedVisitor()];
       const bob = [ACCEPTED, await consentedVisitor()];
       await expectStatus(
-        await handleRequest(postFrom(ip, RATE, { pageId: "p-rl", score: 1 }, alice)),
+        await handleRequest(postFrom(ip, RATE, { pageId: PAGE.rl, score: 1 }, alice)),
         200,
       );
       await expectStatus(
-        await handleRequest(postFrom(ip, RATE, { pageId: "p-rl", score: 2 }, bob)),
+        await handleRequest(postFrom(ip, RATE, { pageId: PAGE.rl, score: 2 }, bob)),
         200,
       );
       // A third request from the same address: a fresh cookie, none at all,
       // or a recognised one — the budget is the address's, so all are refused.
       for (const cookies of [[], [ACCEPTED], alice]) {
-        const r = await handleRequest(postFrom(ip, RATE, { pageId: "p-rl", score: 3 }, cookies));
+        const r = await handleRequest(postFrom(ip, RATE, { pageId: PAGE.rl, score: 3 }, cookies));
         await expectStatus(r, 429);
       }
       // Another address has its own budget.
       await expectStatus(
-        await handleRequest(postFrom("198.51.100.78", RATE, { pageId: "p-rl", score: 4 }, alice)),
+        await handleRequest(postFrom("198.51.100.78", RATE, { pageId: PAGE.rl, score: 4 }, alice)),
         200,
       );
     } finally {
@@ -833,11 +845,11 @@ describe("behind Firebase Hosting, which forwards only __session (#1343)", () =>
     expect(minted).toBeDefined();
 
     // The same id on every later call: both votes carry it.
-    const first = await browser.send(RATE, { pageId: "p-firebase", score: 2 }, ACCEPTED);
+    const first = await browser.send(RATE, { pageId: PAGE.firebase, score: 2 }, ACCEPTED);
     await expectStatus(first, 200);
-    const second = await browser.send(RATE, { pageId: "p-firebase", score: 4 }, ACCEPTED);
+    const second = await browser.send(RATE, { pageId: PAGE.firebase, score: 4 }, ACCEPTED);
     await expectStatus(second, 200);
-    const ids = await voteIds("p-firebase");
+    const ids = await voteIds(PAGE.firebase);
     expect(ids[0]).not.toBeNull();
     expect(ids[1]).toBe(ids[0] as string);
     expect(browser.jar.get(SESSION_COOKIE_NAME)).toBe(minted);
@@ -845,8 +857,61 @@ describe("behind Firebase Hosting, which forwards only __session (#1343)", () =>
     // Withdrawn in the banner: the record call carries the new decision.
     await expectStatus(await record(["necessary"], DECLINED), 200);
     expect(browser.jar.has(SESSION_COOKIE_NAME)).toBe(false);
-    const after = await browser.send(RATE, { pageId: "p-firebase", score: 5 }, DECLINED);
+    const after = await browser.send(RATE, { pageId: PAGE.firebase, score: 5 }, DECLINED);
     await expectStatus(after, 200);
-    expect((await voteIds("p-firebase")).at(-1)).toBeNull();
+    expect((await voteIds(PAGE.firebase)).at(-1)).toBeNull();
+  });
+});
+
+/**
+ * #451, epic #1893 — record_consent is a declaration the gateway runs: a
+ * decision is checked against the policy version and the category keys
+ * the admin RELEASED (consent-manager's `settings` and `categories` are
+ * `publish release` tables), never against the admin's draft.
+ */
+describe("record_consent checks a decision against the released policy", () => {
+  async function stored(): Promise<number> {
+    return (await publicRows("consent-manager", "consent_log")).length;
+  }
+
+  it("refuses a malformed decision, an unknown category and an outdated version, storing nothing", async () => {
+    const before = await stored();
+    for (const body of [
+      // A consent row is evidence; one with the wrong shape looks like proof.
+      { consentId: CONSENT_ID, granted: "everything", policyVersion: 1 },
+      { consentId: CONSENT_ID, granted: ["necessary", "crypto-mining"], policyVersion: 1 },
+      { consentId: CONSENT_ID, granted: ["necessary"], policyVersion: 99 },
+    ]) {
+      const r = await handleRequest(post(RECORD, body, [DECLINED]));
+      expect(r.ok).toBe(false);
+      expect(r.headers.getSetCookie()).toEqual([]);
+    }
+    expect(await stored()).toBe(before);
+  });
+
+  it("takes a new policy version with Publish live, not with the admin's write", async () => {
+    const at = (version: number) =>
+      handleRequest(
+        post(RECORD, { consentId: CONSENT_ID, granted: ["necessary"], policyVersion: version }, [
+          DECLINED,
+        ]),
+      );
+    try {
+      // The Owner's bump lands on the admin; live pages still ask under 1.
+      const updated = await asAdmin(
+        async (tx) =>
+          (await tx`UPDATE plugin_consent_manager.settings SET policy_version = 2 RETURNING id`) as unknown[],
+        "consent-manager",
+      );
+      expect(updated).toHaveLength(1);
+      await expectStatus(await at(1), 200);
+      expect((await at(2)).ok).toBe(false);
+      // The release ships the new version with the pages that ask for it.
+      await publish();
+      expect((await at(1)).ok).toBe(false);
+      await expectStatus(await at(2), 200);
+    } finally {
+      await setPolicyVersion(1);
+    }
   });
 });

@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * P12 PR2.7 — kitchen-sink test for the four remaining plugins.
+ * P12 PR2.7 — kitchen-sink test for the format-1 plugins.
  *
  * Verifies:
- *   - Ratings: vote → re-vote → aggregate refresh worker recomputes.
  *   - Newsletter: subscribe → confirm → draft → send → drain.
- *   - Comments: submit → moderate → list_approved.
  *   - Auth: signup → login → me → logout → me.
- *   - All four schemas provision cleanly side-by-side.
+ *   - Both schemas provision cleanly side-by-side.
+ *
+ * Comments and ratings moved to manifest format 2 (epic #1893); their
+ * flows are `comments-format2.integration.test.ts` and
+ * `ratings-aggregates.integration.test.ts`.
  *   - Cross-plugin RLS isolation (auth's public_users invisible from
  *     newsletter's subscribers etc.).
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import authPlugin from "@caelo-cms/plugin-auth";
-import commentsPlugin from "@caelo-cms/plugin-comments";
-import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap as bootstrapPluginHost,
   pluginToolsRegistry,
@@ -24,7 +24,6 @@ import {
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
-import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
@@ -42,8 +41,7 @@ const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 
-// Ratings requires consent-manager, so the pair is installed together.
-const ALL_SLUGS = ["consent-manager", "ratings", "newsletter", "comments", "auth"];
+const ALL_SLUGS = ["newsletter", "auth"];
 
 async function wipe(): Promise<void> {
   resetPluginHost();
@@ -51,9 +49,6 @@ async function wipe(): Promise<void> {
   try {
     await adminSql.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      // v0.2.18 — comments archive lives in cms_admin and persists
-      // across test runs unless we wipe it explicitly.
-      await tx`DELETE FROM comment_archive`;
       for (const s of ALL_SLUGS) {
         // v0.2.16 — clear plugin-emitted audit rows before the actor.
         await tx`DELETE FROM audit_events WHERE actor_id IN (
@@ -198,15 +193,9 @@ async function bootstrapAll(): Promise<void> {
     },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [
-      { definition: consentPlugin },
-      { definition: ratingsPlugin },
-      { definition: newsletterPlugin },
-      { definition: commentsPlugin },
-      { definition: authPlugin },
-    ],
+    testPlugins: [{ definition: newsletterPlugin }, { definition: authPlugin }],
   });
-  await provisionAll([ratingsPlugin, newsletterPlugin, commentsPlugin, authPlugin]);
+  await provisionAll([newsletterPlugin, authPlugin]);
 }
 
 // Stale-comment fix (#387): these ops do NOT spawn Deno subprocesses —
@@ -222,13 +211,6 @@ beforeAll(async () => {
   await wipe();
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   registry = new OperationRegistry();
-  // v0.2.18 — comments.moderate now drains to cms_admin via
-  // ctx.cms.call("comment_archive.insert"); register the archive ops
-  // here so the test bypassing register.ts still resolves them.
-  const { commentArchiveInsertOp } = await import("../ops/plugins/comment_archive.js");
-  const { commentArchiveListForPageOp } = await import("@caelo-cms/plugin-host");
-  registry.register(commentArchiveInsertOp);
-  registry.register(commentArchiveListForPageOp);
 });
 
 afterEach(async () => {
@@ -237,76 +219,6 @@ afterEach(async () => {
 
 afterAll(async () => {
   await adapter.close();
-});
-
-describe("Ratings plugin", () => {
-  it("each vote is a new inbox row; the recompute keeps the visitor's newest (#1333)", async () => {
-    await bootstrapAll();
-    for (const score of [4, 5]) {
-      const r = await runPluginOperation({
-        invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-        pluginSlug: "ratings",
-        operationName: "submit",
-        args: { pageId: "page-1", score },
-      });
-      expect(r.ok).toBe(true);
-      if (r.ok) expect(r.value).toMatchObject({ recorded: true });
-    }
-    const votes = await pluginScopedQuery<{ score: number }>(
-      "ratings",
-      sql`SELECT score FROM plugin_ratings.ratings WHERE page_id = 'page-1' ORDER BY created_at`,
-    );
-    expect(votes.map((v) => v.score)).toEqual([4, 5]);
-    const refresh = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "ratings",
-      operationName: "_refresh",
-      args: {},
-    });
-    expect(refresh.ok && refresh.value).toMatchObject({ refreshed: 1, pruned: 1 });
-    const left = await pluginScopedQuery<{ score: number }>(
-      "ratings",
-      sql`SELECT score FROM plugin_ratings.ratings WHERE page_id = 'page-1'`,
-    );
-    expect(left.map((v) => v.score)).toEqual([5]);
-  });
-
-  it("worker _refresh recomputes aggregates", async () => {
-    await bootstrapAll();
-    await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "ratings",
-      operationName: "submit",
-      args: { pageId: "p", score: 4 },
-    });
-    await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "ratings",
-      operationName: "submit",
-      args: { pageId: "p", score: 5 },
-    });
-    const refresh = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "ratings",
-      operationName: "_refresh",
-      args: {},
-    });
-    expect(refresh.ok).toBe(true);
-    const list = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "ratings",
-      operationName: "list_aggregates",
-      args: { pageId: "p" },
-    });
-    if (!list.ok) return;
-    const aggs = (
-      list.value as { aggregates: Array<{ count: number; sum: number; average: number }> }
-    ).aggregates;
-    expect(aggs).toHaveLength(1);
-    // One visitor (per-(visitor,page,locale) dedup), latest score=5.
-    expect(aggs[0]?.count).toBe(1);
-    expect(aggs[0]?.sum).toBe(5);
-  });
 });
 
 describe("Newsletter plugin", () => {
@@ -668,129 +580,19 @@ describe("Newsletter send — the chat path is bound to the panel's permission",
   });
 });
 
-describe("Ratings refresh upserts", () => {
-  it("repeated refreshes keep one aggregate per page and drop pages without votes", async () => {
-    await bootstrapAll();
-    const sys = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
-    await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "ratings",
-      operationName: "submit",
-      args: { pageId: "keep", score: 3 },
-    });
-    await pluginScopedQuery<unknown>(
-      "ratings",
-      sql`INSERT INTO plugin_ratings.rating_aggregates (page_id, count, sum, average) VALUES ('gone', 1, 5, 500), ('keep', 9, 9, 100)`,
-    );
-    for (let i = 0; i < 2; i++) {
-      const r = await runPluginOperation({
-        invocation: sys,
-        pluginSlug: "ratings",
-        operationName: "_refresh",
-        args: {},
-      });
-      expect(r.ok).toBe(true);
-    }
-    const aggs = await pluginScopedQuery<{ page_id: string; count: number }>(
-      "ratings",
-      sql`SELECT page_id, count FROM plugin_ratings.rating_aggregates ORDER BY page_id`,
-    );
-    expect(aggs).toEqual([{ page_id: "keep", count: 1 }]);
-  });
-});
-
 describe("Owner-panel actions are AI tools too", () => {
-  it("newsletter + ratings register their tools; only the send is approval-gated", async () => {
+  it("newsletter registers its tools; only the send is approval-gated", async () => {
     await bootstrapAll();
     const byName = new Map(pluginToolsRegistry.list().map((t) => [t.spec.name, t]));
     for (const name of [
       "list_newsletter_campaigns",
       "draft_newsletter_campaign",
       "send_newsletter_campaign",
-      "list_rating_aggregates",
-      "refresh_rating_aggregates",
     ]) {
       expect(byName.has(name)).toBe(true);
     }
     expect(byName.get("send_newsletter_campaign")?.spec.approvalMode).toBe("user-approval");
     expect(byName.get("draft_newsletter_campaign")?.spec.approvalMode).toBeUndefined();
-    expect(byName.get("refresh_rating_aggregates")?.spec.operationName).toBe("_refresh");
-  });
-});
-
-describe("Comments plugin", () => {
-  it("submit pending → moderate approved → list_approved returns it", async () => {
-    await bootstrapAll();
-    const submit = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "submit",
-      args: {
-        pageId: "11111111-1111-4111-8111-111111111111",
-        authorName: "Alice",
-        content: "Great post!",
-      },
-    });
-    expect(submit.ok).toBe(true);
-    if (!submit.ok) return;
-    const id = (submit.value as { commentId: string }).commentId;
-
-    const before = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "list_approved",
-      args: { pageId: "11111111-1111-4111-8111-111111111111" },
-    });
-    if (!before.ok) return;
-    expect((before.value as { comments: unknown[] }).comments).toHaveLength(0);
-
-    const moderate = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "moderate",
-      args: { commentId: id, decision: "approved" },
-    });
-    expect(moderate.ok).toBe(true);
-
-    const after = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "list_approved",
-      args: { pageId: "11111111-1111-4111-8111-111111111111" },
-    });
-    if (!after.ok) return;
-    expect((after.value as { comments: Array<{ status: string }> }).comments).toHaveLength(1);
-    expect((after.value as { comments: Array<{ status: string }> }).comments[0]?.status).toBe(
-      "approved",
-    );
-  });
-
-  it("bulk_moderate flips multiple comments at once", async () => {
-    await bootstrapAll();
-    const ids: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const r = await runPluginOperation({
-        invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-        pluginSlug: "comments",
-        operationName: "submit",
-        args: {
-          pageId: "22222222-2222-4222-8222-222222222222",
-          authorName: "A",
-          content: `c${i}`,
-        },
-      });
-      if (!r.ok) throw new Error("submit failed");
-      ids.push((r.value as { commentId: string }).commentId);
-    }
-    const bulk = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "bulk_moderate",
-      args: { commentIds: ids, decision: "spam" },
-    });
-    expect(bulk.ok).toBe(true);
-    if (!bulk.ok) return;
-    expect((bulk.value as { updated: number }).updated).toBe(3);
   });
 });
 
@@ -1052,19 +854,17 @@ describe("Cross-plugin RLS", () => {
       operationName: "signup",
       args: { email: "rls-test@example.com", password: "supersecret" },
     });
-    // Comments plugin tries to list some random table — RLS scope means
-    // it can ONLY see plugin_comments.* schema. Confirm by raw probe:
-    // run ctx.query.list against a column that exists in comments but not
-    // public_users, and a column that exists in public_users.
-    const fromComments = await runPluginOperation({
+    // The newsletter plugin lists its own table — RLS scope means it can
+    // ONLY see the plugin_newsletter.* schema.
+    const fromNewsletter = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "comments",
-      operationName: "list_pending",
+      pluginSlug: "newsletter",
+      operationName: "list_campaigns",
       args: {},
     });
-    expect(fromComments.ok).toBe(true);
-    // No error means RLS isolation worked — comments can read its own
+    expect(fromNewsletter.ok).toBe(true);
+    // No error means RLS isolation worked — newsletter can read its own
     // schema. The auth row exists in cms_public but in plugin_auth.*,
-    // which the comments plugin's actor has no policy for.
+    // which the newsletter plugin's actor has no policy for.
   });
 });

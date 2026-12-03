@@ -75,6 +75,28 @@ describe("shipped plugins' public surface (#1332)", () => {
         mailTemplates: m.mailTemplates ?? {},
         // #1432 — an operation one-click reaches without a proof-of-work.
         mailUnsubscribe: m.mailUnsubscribe ?? null,
+        // Epic #1893 — a format-2 plugin's tables have no table kind: what a
+        // visitor reaches is each outside table's direction (what is
+        // collected, what is published), the columns visitors insert and
+        // the door's daily cap; and the declared mails, which say what a
+        // visitor's write makes the gateway send.
+        ...(m.manifestFormat === 2
+          ? {
+              outsideTables: Object.fromEntries(
+                Object.entries(m.tables ?? {})
+                  .filter(([, decl]) => !("adminOnly" in decl.direction))
+                  .map(([table, decl]) => [
+                    table,
+                    {
+                      direction: decl.direction,
+                      visitorsInsert: decl.visitors?.insert ?? [],
+                      dailyCap: decl.dailyCap ?? null,
+                    },
+                  ]),
+              ),
+              mails: m.mails ?? {},
+            }
+          : {}),
       };
       expect(surface).toMatchSnapshot();
     });

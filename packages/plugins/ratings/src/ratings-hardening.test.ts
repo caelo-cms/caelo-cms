@@ -1,166 +1,247 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, expect, test } from "bun:test";
-import { refusePublicCall, runDeclaredPublicOperation } from "@caelo-cms/plugin-host";
-import {
-  indexCheckedQuery,
-  type PluginContextTier1,
-  type PublicOperationDef,
-  publicOperationOf,
-} from "@caelo-cms/plugin-sdk";
-import newsletterPlugin from "../../newsletter/src/index.js";
-import ratingsPlugin from "./index.js";
-
 /**
- * #1340 — a visitor call as the host makes it: the declared input schema
- * first, then the operation's declaration (core code; no plugin handler).
+ * #1333 / epic #1893 — the recount. Votes are collected into the admin;
+ * `_refresh` collects what is waiting, counts each consented visitor's
+ * newest live vote and every anonymous one, adds the imported totals, and
+ * writes only the pages whose numbers changed. Collected votes are
+ * untrusted: one no visitor could have cast does not count. Test votes
+ * from the staging site never count.
  */
-async function asVisitor(
-  plugin: { publicOperations?: ReadonlyArray<PublicOperationDef> },
-  name: string,
-  ctx: PluginContextTier1,
-  args: unknown,
-): Promise<unknown> {
-  const op = publicOperationOf(plugin.publicOperations, name);
-  if (!op) throw new Error(`${name} missing`);
-  const checked = refusePublicCall(op, { enforced: false, proofVerified: false }, args);
-  if (!checked.ok) throw new Error(`${checked.error.kind}: ${checked.error.message}`);
-  return runDeclaredPublicOperation(op, ctx, checked.args);
+
+import { describe, expect, test } from "bun:test";
+import {
+  checkManifestFormat,
+  indexCheckedQuery,
+  manifestFromDefinition,
+  type PluginContextTier1,
+  pluginManifest,
+} from "@caelo-cms/plugin-sdk";
+import plugin from "./index.js";
+
+const P1 = "11111111-1111-4111-8111-111111111111";
+const P2 = "22222222-2222-4222-8222-222222222222";
+const P3 = "33333333-3333-4333-8333-333333333333";
+
+interface Vote {
+  id: string;
+  page_id: string;
+  visitor_id: string | null;
+  score: number;
+  created_at: string;
+  environment?: string;
 }
 
-describe("ratings & newsletter plugin input & deduplication hardening", () => {
-  test("ratings.submit rejects missing or empty pageId and only ever adds a vote (#1333)", async () => {
-    const inserted: Array<Record<string, unknown>> = [];
-    const ctx = {
-      visitor: { id: "vis-1" },
-      captcha: { requireProof: async () => true },
-      query: indexCheckedQuery(ratingsPlugin, "schema", {
-        list: async () => {
-          throw new Error("submit must not read: votes are an inbox");
-        },
-        update: async () => {
-          throw new Error("submit must not update a vote");
-        },
-        delete: async () => {
-          throw new Error("submit must not delete a vote");
-        },
-        insert: async (_t: string, row: Record<string, unknown>) => {
-          inserted.push(row);
-          return { id: "row-new" };
-        },
-      }),
-    } as unknown as PluginContextTier1;
-
-    await expect(
-      asVisitor(ratingsPlugin, "submit", ctx, { pageId: "   ", score: 5 }),
-    ).rejects.toThrow(/InvalidInput: [\s\S]*pageId/);
-
-    const res = await asVisitor(ratingsPlugin, "submit", ctx, { pageId: "page-1", score: 4 });
-    expect(res).toEqual({ recorded: true, id: "row-new" });
-    expect(inserted).toEqual([{ page_id: "page-1", visitor_id: "vis-1", score: 4 }]);
+/** An admin storage handle over `votes` and `aggregates`, with the host's read rule on `list`. */
+function harness(opts: {
+  votes: Vote[];
+  aggregates?: Record<string, unknown>[];
+  imported?: { pageId: string; votes: number; starSum: number }[];
+  /** Every `list` of votes answers a full page of new votes (a site too big to read). */
+  endless?: boolean;
+}) {
+  const calls: string[] = [];
+  const listFilters: Record<string, unknown>[] = [];
+  const upserts: { key: Record<string, unknown>; values: Record<string, unknown> }[] = [];
+  const deletes: { table: string; ids: string[] }[] = [];
+  let served = 0;
+  const adminQuery = indexCheckedQuery(plugin, "tables", {
+    collectNow: async (table: string) => {
+      calls.push(`collect:${table}`);
+      return { collected: 0 };
+    },
+    list: async (table: string, filter: Record<string, unknown>) => {
+      calls.push(`list:${table}`);
+      listFilters.push(filter);
+      if (opts.endless) {
+        served += 1;
+        return Array.from({ length: 1000 }, (_, i) => ({
+          id: `v-${served}-${i}`,
+          page_id: P1,
+          visitor_id: null,
+          score: 3,
+          created_at: "2026-11-01T10:00:00Z",
+        }));
+      }
+      return opts.votes.filter((v) => (v.environment ?? "live") === filter.environment);
+    },
+    readAll: async (table: string) => {
+      calls.push(`readAll:${table}`);
+      return opts.aggregates ?? [];
+    },
+    upsertMany: async (
+      table: string,
+      rows: { key: Record<string, unknown>; values: Record<string, unknown> }[],
+    ) => {
+      calls.push(`upsert:${table}`);
+      upserts.push(...rows);
+      return [];
+    },
+    deleteMany: async (table: string, ids: string[]) => {
+      calls.push(`delete:${table}`);
+      deletes.push({ table, ids });
+    },
   });
+  const ctx = {
+    invocation: { origin: "worker", actorId: "w" },
+    adminQuery,
+    imports: {
+      rows: async (kind: string) =>
+        kind === "rating_totals"
+          ? (opts.imported ?? []).map((t, i) => ({
+              rowId: `r${i}`,
+              sourceKey: `wp:${i}`,
+              parentRowId: null,
+              pageId: t.pageId,
+              values: { votes: t.votes, starSum: t.starSum },
+            }))
+          : [],
+    },
+  } as unknown as PluginContextTier1;
+  return { ctx, calls, listFilters, upserts, deletes };
+}
 
-  test("ratings._refresh counts a consented visitor's newest vote and prunes the older ones", async () => {
-    const insertedAggs: Array<Record<string, unknown>> = [];
-    const deleted: string[] = [];
-    const ctx = {
-      query: indexCheckedQuery(ratingsPlugin, "schema", {
-        list: async (table: string) => {
-          if (table === "ratings") {
-            return [
-              {
-                id: "a",
-                page_id: "p1",
-                visitor_id: "v1",
-                score: 1,
-                created_at: "2026-11-01T10:00:00Z",
-              },
-              {
-                id: "b",
-                page_id: "p1",
-                visitor_id: "v1",
-                score: 5,
-                created_at: "2026-11-01T11:00:00Z",
-              },
-              {
-                id: "c",
-                page_id: "p1",
-                visitor_id: null,
-                score: 3,
-                created_at: "2026-11-01T09:00:00Z",
-              },
-            ];
-          }
-          return [];
-        },
-        insert: async (_t: string, row: Record<string, unknown>) => {
-          insertedAggs.push(row);
-          return { id: "agg-1" };
-        },
-        update: async () => {},
-        delete: async (table: string, id: string) => {
-          deleted.push(`${table}:${id}`);
-        },
-      }),
-      imports: { rows: async () => [] },
-    } as unknown as PluginContextTier1;
+const refresh = (ctx: PluginContextTier1) => {
+  const op = plugin.operations._refresh;
+  if (!op) throw new Error("_refresh missing");
+  return op(ctx, {});
+};
 
-    const r = await ratingsPlugin.operations._refresh(ctx, {});
-    expect(insertedAggs).toEqual([{ page_id: "p1", count: 2, sum: 8, average: 400 }]);
-    expect(deleted).toEqual(["ratings:a"]);
-    expect(r).toEqual({ refreshed: 1, pruned: 1 });
-  });
+const vote = (
+  id: string,
+  page: string,
+  visitor: string | null,
+  score: number,
+  at: string,
+): Vote => ({
+  id,
+  page_id: page,
+  visitor_id: visitor,
+  score,
+  created_at: at,
+});
 
-  test("ratings._refresh adds imported totals to the votes (data imports)", async () => {
-    const insertedAggs: Array<Record<string, unknown>> = [];
-    const ctx = {
-      query: indexCheckedQuery(ratingsPlugin, "schema", {
-        list: async (table: string) =>
-          table === "ratings"
-            ? [
-                {
-                  id: "a",
-                  page_id: "p1",
-                  visitor_id: null,
-                  score: 5,
-                  created_at: "2026-11-01T10:00:00Z",
-                },
-              ]
-            : [],
-        insert: async (_t: string, row: Record<string, unknown>) => {
-          insertedAggs.push(row);
-          return { id: "agg" };
+describe("ratings recount (#1333, epic #1893)", () => {
+  test("collects first, counts a consented visitor's newest live vote and prunes the older ones", async () => {
+    const h = harness({
+      votes: [
+        vote("a", P1, "v1", 1, "2026-11-01T10:00:00Z"),
+        vote("b", P1, "v1", 5, "2026-11-01T11:00:00Z"),
+        vote("c", P1, null, 3, "2026-11-01T09:00:00Z"),
+        { ...vote("t", P1, null, 1, "2026-11-01T09:00:00Z"), environment: "staging" },
+      ],
+    });
+    const r = await refresh(h.ctx);
+    expect(h.calls[0]).toBe("collect:ratings");
+    // Only live votes are read: staging votes are test data.
+    expect(h.listFilters[0]).toMatchObject({ environment: "live", orderBy: "id", orderDir: "asc" });
+    expect(h.upserts).toEqual([
+      {
+        key: { page_id: P1 },
+        values: {
+          count: 2,
+          sum: 8,
+          average: 400,
+          average_whole: 4,
+          average_tenth: 0,
+          half_stars: 8,
+          updated_at: expect.any(String),
         },
-        update: async () => {},
-        delete: async () => {},
-      }),
-      imports: {
-        rows: async (kind: string) =>
-          kind === "rating_totals"
-            ? [
-                {
-                  rowId: "r1",
-                  sourceKey: "wp:1",
-                  parentRowId: null,
-                  pageId: "p1",
-                  values: { votes: 9, starSum: 36 },
-                },
-                {
-                  rowId: "r2",
-                  sourceKey: "wp:2",
-                  parentRowId: null,
-                  pageId: "p2",
-                  values: { votes: 2, starSum: 10 },
-                },
-              ]
-            : [],
       },
-    } as unknown as PluginContextTier1;
-    await ratingsPlugin.operations._refresh(ctx, {});
-    expect(insertedAggs).toEqual([
-      { page_id: "p1", count: 10, sum: 41, average: 410 },
-      { page_id: "p2", count: 2, sum: 10, average: 500 },
     ]);
+    expect(h.deletes).toEqual([{ table: "ratings", ids: ["a"] }]);
+    // The averages are written before any vote is deleted.
+    expect(h.calls.indexOf("upsert:rating_aggregates")).toBeLessThan(
+      h.calls.indexOf("delete:ratings"),
+    );
+    expect(r).toEqual({ rated: 1, refreshed: 1, removed: 0, pruned: 1 });
+  });
+
+  test("adds the imported totals to the votes", async () => {
+    const h = harness({
+      votes: [vote("a", P1, null, 5, "2026-11-01T10:00:00Z")],
+      imported: [
+        { pageId: P1, votes: 9, starSum: 36 },
+        { pageId: P2, votes: 2, starSum: 10 },
+      ],
+    });
+    await refresh(h.ctx);
+    expect(
+      h.upserts.map((u) => [u.key.page_id, u.values.count, u.values.sum, u.values.average]),
+    ).toEqual([
+      [P1, 10, 41, 410],
+      [P2, 2, 10, 500],
+    ]);
+    expect(h.upserts[0]?.values).toMatchObject({
+      average_whole: 4,
+      average_tenth: 1,
+      half_stars: 8,
+    });
+  });
+
+  test("writes only the pages whose numbers changed, and removes the ratings of pages without votes", async () => {
+    const h = harness({
+      votes: [
+        vote("a", P1, null, 4, "2026-11-01T10:00:00Z"),
+        vote("b", P2, null, 2, "2026-11-01T10:00:00Z"),
+      ],
+      aggregates: [
+        {
+          id: "agg1",
+          page_id: P1,
+          count: 1,
+          sum: 4,
+          average: 400,
+          average_whole: 4,
+          average_tenth: 0,
+          half_stars: 8,
+        },
+        // Copied from ratings 1.x: the display columns are still empty.
+        {
+          id: "agg2",
+          page_id: P2,
+          count: 1,
+          sum: 2,
+          average: 200,
+          average_whole: null,
+          average_tenth: null,
+          half_stars: null,
+        },
+        {
+          id: "agg3",
+          page_id: P3,
+          count: 3,
+          sum: 9,
+          average: 300,
+          average_whole: 3,
+          average_tenth: 0,
+          half_stars: 6,
+        },
+      ],
+    });
+    const r = await refresh(h.ctx);
+    expect(h.upserts.map((u) => u.key.page_id)).toEqual([P2]);
+    expect(h.deletes).toEqual([{ table: "rating_aggregates", ids: ["agg3"] }]);
+    expect(r).toMatchObject({ rated: 2, refreshed: 1, removed: 1 });
+  });
+
+  test("does not count a collected vote no visitor could have cast, and deletes it", async () => {
+    const h = harness({
+      votes: [
+        vote("ok", P1, null, 5, "2026-11-01T10:00:00Z"),
+        vote("big", P1, null, 1000, "2026-11-01T10:00:00Z"),
+        vote("neg", P1, null, -5, "2026-11-01T10:00:00Z"),
+      ],
+    });
+    await refresh(h.ctx);
+    expect(h.upserts[0]?.values).toMatchObject({ count: 1, sum: 5 });
+    expect(h.deletes).toEqual([{ table: "ratings", ids: ["big", "neg"] }]);
+  });
+
+  test("a site too big to read in one recount changes no average and says so", async () => {
+    const h = harness({ votes: [], endless: true });
+    await expect(refresh(h.ctx)).rejects.toThrow(/more than 100000 live votes/);
+    expect(h.upserts).toEqual([]);
   });
 
   test("check_rating_totals refuses a star sum no 1-5 votes can make", async () => {
@@ -172,7 +253,9 @@ describe("ratings & newsletter plugin input & deduplication hardening", () => {
       values: { page: "/x", votes, starSum },
       update: false,
     });
-    const r = (await ratingsPlugin.operations.check_rating_totals({} as PluginContextTier1, {
+    const check = plugin.operations.check_rating_totals;
+    if (!check) throw new Error("check_rating_totals missing");
+    const r = (await check({} as PluginContextTier1, {
       importId: "00000000-0000-0000-0000-000000000000",
       rows: [row(2, 10), row(3, 2), row(4, 21)],
     })) as { refused: { rowId: string }[] };
@@ -181,91 +264,40 @@ describe("ratings & newsletter plugin input & deduplication hardening", () => {
       "11111111-1111-4111-8111-111111111114",
     ]);
   });
+});
 
-  test("the recompute runs once per public database (#1333)", () => {
-    const w = ratingsPlugin.workers?.find((x) => x.name === "refresh_aggregates");
-    expect(w?.publicDatabases).toBe("each");
-    expect(ratingsPlugin.tableKinds).toEqual({ ratings: "inbox", rating_aggregates: "published" });
+describe("what the Owner approves (epic #1893)", () => {
+  test("is a valid format-2 manifest with nothing of format 1 left", () => {
+    const manifest = manifestFromDefinition(plugin);
+    const parsed = pluginManifest.safeParse(manifest);
+    expect(parsed.success).toBe(true);
+    const issues: string[] = [];
+    checkManifestFormat(manifest, (path, message) => issues.push(`${path.join(".")}: ${message}`));
+    expect(issues).toEqual([]);
+    expect(plugin.schema).toEqual({});
+    expect(plugin.component).toBeUndefined();
   });
 
-  test("newsletter.subscribe queues a fresh confirmation for an unconfirmed subscriber; confirm/unsubscribe validate the token", async () => {
-    const queued: Array<{ template: string; to: string; token?: string }> = [];
-    const updates: Array<Record<string, unknown>> = [];
-    const ctx = {
-      captcha: { requireProof: async () => true },
-      email: {
-        send: async () => {
-          throw new Error("a visitor call queues, never sends");
-        },
-        queue: async (m: { template: string; to: string; token?: string }) => {
-          queued.push(m);
-        },
-      },
-      query: indexCheckedQuery(newsletterPlugin, "schema", {
-        list: async () => [
-          {
-            id: "sub-1",
-            confirmed_at: null,
-            confirm_token: "11111111-2222-3333-4444-555555555555",
-            confirm_expires_at: "2000-01-01T00:00:00Z",
-          },
-        ],
-        insert: async () => ({ id: "sub-new" }),
-        update: async (_t: string, _id: string, patch: Record<string, unknown>) => {
-          updates.push(patch);
-        },
-      }),
-    } as unknown as PluginContextTier1;
+  test("votes are collected; the averages live only in the admin, without a draft", () => {
+    expect(plugin.tables?.ratings?.direction).toEqual({ collect: { within: "1h" } });
+    expect(plugin.tables?.rating_aggregates?.direction).toEqual({ adminOnly: { draft: false } });
+    const w = plugin.workers?.find((x) => x.name === "refresh_aggregates");
+    expect(w).toMatchObject({ cron: "*/5 * * * *", operationName: "_refresh" });
+    expect(w).not.toHaveProperty("publicDatabases");
+  });
 
-    const subRes = await asVisitor(newsletterPlugin, "subscribe", ctx, {
-      email: "reader@example.com",
-    });
-    expect(subRes).toEqual({ awaitingConfirm: true });
-    expect(queued).toHaveLength(1);
-    expect(queued[0]?.template).toBe("confirm_subscription");
-    expect(queued[0]?.to).toBe("reader@example.com");
-    // A new token replaces the old one, with a new expiry.
-    expect(queued[0]?.token).not.toBe("11111111-2222-3333-4444-555555555555");
-    expect(updates[0]?.confirm_token).toBe(queued[0]?.token);
-    expect(typeof updates[0]?.confirm_expires_at).toBe("string");
+  test("the panel shows the newest votes with the Live/Test filter", () => {
+    const votes = plugin.adminPanels?.[0]?.sections.find((s) => s.id === "votes") as {
+      environments?: { arg: string };
+    };
+    expect(votes.environments).toEqual({ arg: "environment" });
+  });
 
-    // The declared input refuses both before the block runs.
-    await expect(asVisitor(newsletterPlugin, "confirm", ctx, { token: "" })).rejects.toThrow(
-      "InvalidInput",
-    );
-    await expect(
-      asVisitor(newsletterPlugin, "unsubscribe", ctx, { token: "short" }),
-    ).rejects.toThrow("InvalidInput");
-    // #1337 — a still valid link is mailed again unchanged, never voided.
-    const validQueued: Array<{ token?: string }> = [];
-    const validCtx = {
-      captcha: { requireProof: async () => true },
-      email: {
-        queue: async (m: { token?: string }) => {
-          validQueued.push(m);
-        },
-      },
-      query: indexCheckedQuery(newsletterPlugin, "schema", {
-        list: async () => [
-          {
-            id: "sub-2",
-            confirmed_at: null,
-            confirm_token: "99999999-2222-3333-4444-555555555555",
-            confirm_expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-          },
-        ],
-        update: async () => {
-          throw new Error("a valid link must not be replaced");
-        },
-      }),
-    } as unknown as PluginContextTier1;
-    await asVisitor(newsletterPlugin, "subscribe", validCtx, { email: "again@example.com" });
-    expect(validQueued[0]?.token).toBe("99999999-2222-3333-4444-555555555555");
-    // #1337 — an expired link is refused.
-    await expect(
-      asVisitor(newsletterPlugin, "confirm", ctx, {
-        token: "11111111-2222-3333-4444-555555555555",
-      }),
-    ).rejects.toThrow("confirm: the link has expired");
+  test("the skill names only tools that exist", () => {
+    const allowed = plugin.skills?.[0]?.allowlistedTools ?? [];
+    const own = plugin.tools?.map((t) => t.name) ?? [];
+    for (const name of allowed) if (name.includes("rating")) expect(own).toContain(name);
+    expect(allowed).toContain("insert_module_template");
+    expect(allowed).not.toContain("add_plugin_to_page");
   });
 });

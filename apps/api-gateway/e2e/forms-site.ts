@@ -18,8 +18,8 @@
  *      dispatch-only plugin host and `handleRequest`.
  *   3. Serve both on one port and print `READY <port> <pagePath>`.
  *
- * `GET /__e2e/submissions` answers what the inbox holds (cms_public, read
- * with the admin's login), so the spec can check what a visitor sent.
+ * `GET /__e2e/submissions` answers what waits to be collected (cms_public,
+ * read with the admin's login), so the spec can check what a visitor sent.
  * SIGTERM restores what it changed: the plugin's previous status, the
  * site language and base URL, the seeded page and module.
  *
@@ -97,7 +97,7 @@ const FORM_HTML = `<section class="enquiry">
     <label><input type="checkbox" name="privacy" required> I agree to the privacy policy</label>
     <label>Message <textarea name="message" required rows="5"></textarea></label>
     <button type="submit">Send</button>
-    <p data-form-status role="status" aria-live="polite"><span data-form-sent hidden>Thanks, we will answer soon.</span><span data-form-error hidden>Sending failed, please try again.</span></p>
+    <p data-form-status role="status" aria-live="polite"><span data-form-busy hidden>Sending your message…</span><span data-form-sent hidden>Thanks, we will answer soon.</span><span data-form-error hidden>Sending failed, please try again.</span></p>
   </form>
 </section>`;
 
@@ -343,13 +343,16 @@ async function serveStatic(pathname: string): Promise<Response> {
   });
 }
 
-/** What the inbox holds: the spec reads it to see what a visitor sent. */
+/**
+ * What waits to be collected from the live site: the spec reads it to see
+ * what a visitor sent (the admin collects it into the inbox, epic #1893).
+ */
 async function submissions(): Promise<Response> {
   const rows = await asSystem(
     PUBLIC_ADMIN_URL,
     async (tx) =>
       (await tx.unsafe(
-        "SELECT form_slug, page_id, data, status FROM plugin_forms.form_submissions ORDER BY submitted_at",
+        "SELECT form_slug, page_id, data FROM plugin_forms.form_submissions ORDER BY created_at",
       )) as unknown[],
     pluginId,
   );

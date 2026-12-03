@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1511 — the write hints say what the runtime will not bind to, and the
- * section the skill teaches gets none: skill, runtime and hints describe
- * one contract.
+ * #1511 / epic #1893 — the write hints say what the module template's
+ * contract needs, and the template itself gets none: template, runtime
+ * and hints describe one contract. A module from an older comments version
+ * (the placeholder) is pointed at the template.
  */
 
 import { describe, expect, it } from "bun:test";
 import type { PluginContextTier1, PluginWrite } from "@caelo-cms/plugin-sdk";
+import { COMMENT_SECTION } from "./data.js";
 import plugin from "./index.js";
-import { COMMENTS_SKILLS } from "./skills.js";
 import { commentsModuleHints, writeHints } from "./write-hints.js";
 
-/** The section markup of the skill, as the AI would store it. */
-const SKILL_SECTION = (COMMENTS_SKILLS[0]?.body ?? "")
-  .split("\n")
-  .filter((l) => l.startsWith("   <"))
-  .map((l) => l.trim())
-  .join("");
-
+const TEMPLATE = COMMENT_SECTION.html;
 const PAGE = "11111111-1111-4111-8111-111111111111";
 
 const module = (html: string): PluginWrite => ({
@@ -28,95 +23,98 @@ const module = (html: string): PluginWrite => ({
   fields: [],
 });
 
-describe("comments write hints (#1511)", () => {
-  it("has nothing to say about the section the skill teaches", () => {
-    expect(SKILL_SECTION).toContain('data-page-id="{{page.id}}"');
-    expect(commentsModuleHints(SKILL_SECTION)).toEqual([]);
+describe("comments write hints (#1511, epic #1893)", () => {
+  it("has nothing to say about the module template", () => {
+    expect(TEMPLATE).toContain('data-page-id="{{page.id}}"');
+    expect(commentsModuleHints(TEMPLATE)).toEqual([]);
   });
 
-  it("ignores modules without the comments placeholder", () => {
+  it("ignores modules that show no comments", () => {
     expect(writeHints([module("<section><h2>Hello</h2></section>")])).toEqual([]);
     expect(writeHints([{ kind: "values", moduleId: null, values: { x: 1 } }])).toEqual([]);
   });
 
-  it("points a page-bound placeholder at {{page.id}}, so one module serves many pages", () => {
-    const html = SKILL_SECTION.replace("{{page.id}}", PAGE);
-    const hints = commentsModuleHints(html);
+  it("points a module of an older comments version at the template, and only at it", () => {
+    const old =
+      '<section data-comments><h2>{{site_text.comments_title}}</h2><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div></section>';
+    const hints = commentsModuleHints(old);
     expect(hints).toHaveLength(1);
-    expect(hints[0]).toContain("{{page.id}}");
-    expect(hints[0]).toContain("add_module target 'template'");
+    expect(hints[0]).toContain("insert_module_template");
+    expect(hints[0]).toContain("comment-section");
+    expect(hints[0]).toContain("remove_module_from");
   });
 
-  it("names the placeholder shape the build matches", () => {
-    const html = SKILL_SECTION.replace(
-      '<div data-caelo-plugin="comments" data-page-id="{{page.id}}">',
-      '<div class="c" data-caelo-plugin="comments" data-page-id="{{page.id}}">',
-    );
-    expect(commentsModuleHints(html)[0]).toContain("data-caelo-plugin first");
+  it("points a form bound to one page at {{page.id}}, so one module serves many pages", () => {
+    const hints = commentsModuleHints(TEMPLATE.replace("{{page.id}}", PAGE));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain('data-page-id="{{page.id}}"');
   });
 
-  it("says a placeholder with markup inside it loses that markup", () => {
-    const html = SKILL_SECTION.replace(
-      'data-page-id="{{page.id}}"></div>',
-      'data-page-id="{{page.id}}"><div>Loading</div></div>',
-    );
-    expect(commentsModuleHints(html).join(" ")).toContain("Leave the comments placeholder empty");
+  it("says when the approved comments are gone or nested in another section", () => {
+    const gone = TEMPLATE.replace(/\{\{#approved_comments\}\}.*\{\{\/approved_comments\}\}/, "");
+    expect(commentsModuleHints(gone)[0]).toContain("shows no approved comments");
+    const nested = TEMPLATE.replace(
+      "{{#approved_comments}}",
+      "{{#show}}{{#approved_comments}}",
+    ).replace("{{/approved_comments}}", "{{/approved_comments}}{{/show}}");
+    expect(commentsModuleHints(nested)[0]).toContain("top-level");
   });
 
   it("lists every missing part of the form in one hint", () => {
     const html =
-      '<section data-comments><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div>' +
-      '<form data-comment-form><label>{{site_text.a}}<input name="authorName"></label><label>x</label></form></section>';
+      "<section data-comments><div>{{#approved_comments}}<p>{{content}}</p>{{/approved_comments}}</div>" +
+      '<form data-comment-form data-page-id="{{page.id}}" hidden><label>{{a}}<input name="authorName"></label><label>{{b}}</label></form></section>';
     const hints = commentsModuleHints(html);
-    const missing = hints.find((h) => h.startsWith("The comments module is missing")) ?? "";
+    const missing = hints.find((h) => h.startsWith("The comment form is missing")) ?? "";
     for (const part of [
       'name="content"',
       'type="submit"',
       "data-comment-status",
+      "data-comment-busy",
       "data-comment-sent",
       "data-comment-error",
-      "data-comment-older",
     ]) {
       expect(missing).toContain(part);
     }
   });
 
-  it("asks for labels and site texts when the section has neither", () => {
-    const html = SKILL_SECTION.replaceAll(/<\/?label[^>]*>/g, "").replace(
-      /\{\{site_text\.([a-z_]+)\}\}/g,
-      "Text",
-    );
-    const hints = commentsModuleHints(html).join(" ");
-    expect(hints).toContain("<label>");
-    expect(hints).toContain("{{site_text.<key>}}");
+  it("says when the form is gone", () => {
+    const html = TEMPLATE.replace(/<form[\s\S]*<\/form>/, "");
+    expect(commentsModuleHints(html).join(" ")).toContain("has no comment form");
   });
 
-  it("names each literal text, even next to translated ones", () => {
-    const html = SKILL_SECTION.replace("{{site_text.comments_name_label}}", "Your name").replace(
-      "{{site_text.comments_submit}}",
+  it("asks for labels when the fields have none", () => {
+    const html = TEMPLATE.replaceAll(/<\/?label[^>]*>/g, "");
+    expect(commentsModuleHints(html).join(" ")).toContain("<label>");
+  });
+
+  it("names each literal text, so every language version can translate it", () => {
+    const html = TEMPLATE.replace("{{name_label}}", "Your name").replace(
+      "{{submit_label}}",
       "Send",
     );
-    const hint = commentsModuleHints(html).find((h) => h.includes("literal")) ?? "";
+    const hint = commentsModuleHints(html).find((h) => h.includes("field")) ?? "";
     expect(hint).toContain('"Your name"');
     expect(hint).toContain('"Send"');
     expect(
-      commentsModuleHints(SKILL_SECTION.replace(">{{", ' placeholder="Write here">{{')),
+      commentsModuleHints(TEMPLATE.replace("<textarea ", '<textarea placeholder="Write here" ')),
     ).toEqual([expect.stringContaining('"Write here"')]);
   });
 
   it("stays within core's five hints and says each thing once", () => {
-    const html = '<div data-caelo-plugin="comments"><div></div>';
-    const hints = writeHints([module(html), module(html)]);
+    const html = "<section data-comments><form data-comment-form></form></section>";
+    const hints = writeHints([module(html), module(html), module(`${html}Hello`)]);
     expect(hints.length).toBeLessThanOrEqual(5);
     expect(new Set(hints).size).toBe(hints.length);
   });
 
-  it("is wired as the plugin's write-hints operation", async () => {
+  it("is wired as the plugin's write-hints operation, for module writes", async () => {
     expect(plugin.writeHintsOperation).toBe("write_hints");
+    expect(plugin.writeHintsKinds).toEqual(["module"]);
     const op = plugin.operations.write_hints;
     if (!op) throw new Error("write_hints missing");
     const r = (await op({} as PluginContextTier1, {
-      writes: [module(SKILL_SECTION.replace("{{page.id}}", PAGE))],
+      writes: [module(TEMPLATE.replace("{{page.id}}", PAGE))],
     })) as { hints: string[] };
     expect(r.hints).toHaveLength(1);
   });
