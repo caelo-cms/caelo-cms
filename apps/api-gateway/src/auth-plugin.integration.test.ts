@@ -132,6 +132,7 @@ const PROPOSAL = crypto.randomUUID();
 const KIM = { email: "kim@example.com", password: "correct horse battery" };
 
 let site: ShippedPluginSite;
+let pointersBefore: Record<string, string> = {};
 
 /** The format-1 state: a verified account, the released settings, a pending proposal. */
 async function seedFormatOne(): Promise<void> {
@@ -177,11 +178,15 @@ beforeAll(async () => {
   site = await prepareShippedPluginSite(URLS, auth);
   await site.admin(FORMAT_ONE);
   await seedFormatOne();
-  // The update: the Owner approves the new release, the loader moves the data.
+  // The format-1 site is live: its last Publish live pointed both databases.
+  await site.release();
+  pointersBefore = await site.pointers();
+  // The update: the Owner approves the new release, the loader moves the
+  // data and carries the live settings into the live state. The publisher's
+  // drain follows, as after any admin write; nobody stages or publishes.
   await site.approve(auth);
   await site.admin();
-  // The released sign-up settings reach the gateway with the next Publish live.
-  await site.release();
+  await site.drain();
   await site.gateway();
 }, 180_000);
 
@@ -190,6 +195,11 @@ afterAll(async () => {
 }, 120_000);
 
 describe("an install with format-1 data updates (#1893)", () => {
+  it("serves visitors without a Stage or Publish live: the pointers did not move", async () => {
+    expect(pointersBefore.live).toBeDefined();
+    expect(await site.pointers()).toEqual(pointersBefore);
+  });
+
   it("moves the old accounts and sessions into the format-2 tables", async () => {
     const sessions = await site.onPublic(
       (tx) => tx`SELECT account_id::text AS account_id FROM plugin_auth.sessions`,

@@ -111,6 +111,13 @@ export interface ShippedPluginSite {
   admin(definition?: ShippedDefinition): Promise<void>;
   /** Freeze the main line and release it to both public databases (a Stage plus Publish live). */
   release(): Promise<void>;
+  /**
+   * The publisher's drain after an admin write (or the tick's backstop):
+   * each public database gets the state its pointer names. No release.
+   */
+  drain(): Promise<void>;
+  /** The run each environment's pointer names. */
+  pointers(): Promise<Record<string, string>>;
   /** Attach the plugin to the live gateway. */
   gateway(): Promise<void>;
   /**
@@ -304,6 +311,13 @@ export async function prepareShippedPluginSite(
     invalidateRateLimitSpecCache();
   };
 
+  const drain = async (): Promise<void> => {
+    await drainProjectionOnce(adminAdapter, staging);
+    dropPublishedState();
+    invalidateGatewaySettings();
+    invalidateRateLimitSpecCache();
+  };
+
   const gateway = async (): Promise<void> => {
     resetPluginHost();
     if (!gatewayAdapter) {
@@ -393,6 +407,16 @@ export async function prepareShippedPluginSite(
     },
     admin,
     release,
+    drain,
+    async pointers() {
+      const rows = (await system(
+        urls.admin,
+        null,
+        (tx) =>
+          tx`SELECT environment, run_id::text AS run_id FROM projection_release_pointers ORDER BY environment`,
+      )) as { environment: string; run_id: string }[];
+      return Object.fromEntries(rows.map((r) => [r.environment, r.run_id]));
+    },
     gateway,
     async call(operation, body, opts = {}) {
       const captcha =

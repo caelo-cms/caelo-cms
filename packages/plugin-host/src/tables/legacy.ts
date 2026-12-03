@@ -18,6 +18,15 @@
  *    that now lives in the admin) is copied into the admin twin once,
  *    every row validated as untrusted, then dropped from both public
  *    databases (the staging copy is test data and is not copied).
+ *    A table that now publishes with the release (`publish: { when:
+ *    "release" }`) was what visitors read: before the old table goes, its
+ *    rows are carried into the release state each public database serves
+ *    (the frozen state its pointer names), the live database's rows into
+ *    the live state, the staging database's into the staging state. The
+ *    site behaves as before until the next Publish live replaces that
+ *    state; no visitor meets "not published yet" because of the update.
+ *    This is the one write to a frozen state after its freeze, and it adds
+ *    only rows that were live already (`carryReleaseOp`).
  * 4. Rows core kept for the plugin (`plugin_legacy_rows`, filled by the
  *    contract migration from `comment_archive`) are inserted into the
  *    admin twin by their id, with the data import that wrote them
@@ -243,6 +252,78 @@ const insertOp = defineOperation({
   },
 });
 
+/** One published row as a frozen release state holds it (`published_plugin_rows`). */
+const releaseRow = z
+  .object({
+    table_name: tableIdent,
+    row_id: z.string().uuid(),
+    row: z.record(z.string(), z.unknown()),
+  })
+  .strict();
+
+const carryReleaseOp = defineOperation({
+  name: "plugin_tables.legacy_carry_release",
+  // Why human-only: the loader's legacy step, run as the host.
+  actorScope: SYSTEM_ONLY,
+  readScope: "request",
+  database: "cms_admin",
+  input: z
+    .object({
+      pluginId: z.string().uuid(),
+      environment: z.enum(["live", "staging"]),
+      rows: z.array(releaseRow).max(LEGACY_BATCH_ROWS),
+    })
+    .strict(),
+  output: z.object({ carried: z.number().int(), pointed: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    // The state the environment's database serves; without a pointer the
+    // environment was never released, so nothing was live there.
+    const found = (await tx.execute(sql`
+      SELECT r.run_id::text AS run_id, r.state,
+             EXISTS (SELECT 1 FROM projection_release_pointers o
+                      WHERE o.environment <> p.environment AND o.run_id = p.run_id) AS shared
+        FROM projection_release_pointers p
+        JOIN projection_releases r ON r.run_id = p.run_id
+       WHERE p.environment = ${input.environment}
+       FOR UPDATE OF r
+    `)) as unknown as { run_id: string; state: unknown; shared: boolean }[];
+    const pointed = found[0];
+    if (!pointed) return ok({ carried: 0, pointed: false });
+    const state = z
+      .object({
+        version: z.literal(1),
+        pluginRows: z.array(z.record(z.string(), z.unknown())),
+        projected: z.array(z.string()),
+      })
+      .passthrough()
+      .parse(pointed.state);
+    // By row id: a step a crash interrupted carries again without duplicates.
+    const key = (r: { plugin_id?: unknown; table_name?: unknown; row_id?: unknown }) =>
+      `${String(r.plugin_id)}/${String(r.table_name)}/${String(r.row_id)}`;
+    const existing = new Set(state.pluginRows.map(key));
+    // One state both databases serve holds the live database's rows: the
+    // staging database's copy only adds what live did not have.
+    const carried = input.rows
+      .map((r) => ({ plugin_id: input.pluginId, ...r }))
+      .filter((r) => !(input.environment === "staging" && pointed.shared && existing.has(key(r))));
+    const replaced = new Set(carried.map(key));
+    const next = {
+      ...state,
+      pluginRows: [...state.pluginRows.filter((r) => !replaced.has(key(r))), ...carried],
+      projected: state.projected.includes(input.pluginId)
+        ? state.projected
+        : [...state.projected, input.pluginId],
+    };
+    await tx.execute(sql`
+      UPDATE projection_releases SET state = (${JSON.stringify(next)}::text)::jsonb
+       WHERE run_id = ${pointed.run_id}::uuid
+    `);
+    // The publisher writes the pointed state to the environment's database.
+    await tx.execute(sql`INSERT INTO public_projection_outbox (section) VALUES ('plugins')`);
+    return ok({ carried: carried.length, pointed: true });
+  },
+});
+
 /** The legacy step's operation names. */
 export const LEGACY_OPS = {
   prepare: prepareOp.name,
@@ -250,12 +331,21 @@ export const LEGACY_OPS = {
   readPublic: readPublicOp.name,
   dropPublic: dropPublicOp.name,
   coreRows: coreRowsOp.name,
+  carryRelease: carryReleaseOp.name,
   insert: insertOp.name,
 } as const;
 
 /** Register the legacy step's operations; idempotent. */
 export function registerLegacyOps(registry: OperationRegistry): void {
-  for (const op of [prepareOp, publicTablesOp, readPublicOp, dropPublicOp, coreRowsOp, insertOp]) {
+  for (const op of [
+    prepareOp,
+    publicTablesOp,
+    readPublicOp,
+    dropPublicOp,
+    coreRowsOp,
+    insertOp,
+    carryReleaseOp,
+  ]) {
     if (!registry.has(op.name)) registry.register(op as OperationDefinition<unknown, unknown>);
   }
 }
@@ -329,6 +419,84 @@ function typesOf(decl: PluginTableDecl): Record<string, string> {
   );
 }
 
+/** The columns a `publish release` table hands visitors, or null for any other table. */
+function releaseColumnsOf(decl: PluginTableDecl): readonly string[] | null {
+  const d = decl.direction;
+  return "publish" in d && d.publish.when === "release" ? d.publish.columns : null;
+}
+
+/**
+ * Step 3's carry: the rows of each old public table that now publishes
+ * with the release, from each public database that held it, into the
+ * release state that database serves (`carryReleaseOp`).
+ */
+async function carryReleasedRows(
+  infra: LegacyInfra,
+  plugin: { readonly pluginId: string; readonly slug: string },
+  tables: PluginTables,
+  liveExisting: readonly string[],
+): Promise<void> {
+  const schema = pluginTablesSchema(plugin.slug);
+  const released = Object.entries(tables).filter(([, d]) => releaseColumnsOf(d) !== null);
+  if (released.length === 0) return;
+  const targets: Array<{ adapter: DatabaseAdapter; environment: "live" | "staging" }> = [
+    { adapter: infra.adapter, environment: "live" },
+    ...(infra.stagingAdapter
+      ? [{ adapter: infra.stagingAdapter, environment: "staging" as const }]
+      : []),
+  ];
+  for (const { adapter, environment } of targets) {
+    const existing =
+      environment === "live"
+        ? liveExisting
+        : (
+            await run<{ existing: string[] }>(
+              infra,
+              adapter,
+              plugin.pluginId,
+              LEGACY_OPS.publicTables,
+              {
+                schema,
+                tables: released.map(([t]) => t),
+              },
+            )
+          ).existing;
+    for (const [table, decl] of released) {
+      if (!existing.includes(table)) continue;
+      const columns = releaseColumnsOf(decl) ?? [];
+      let afterId: string | null = null;
+      for (;;) {
+        const page: { rows: Record<string, unknown>[] } = await run(
+          infra,
+          adapter,
+          plugin.pluginId,
+          LEGACY_OPS.readPublic,
+          { schema, table, afterId },
+        );
+        if (page.rows.length === 0) break;
+        // The same check as the copy into the admin twin: a row that does
+        // not fit was never served as this table's row.
+        const rows = page.rows
+          .map((r) => legacyRow(table, decl, r))
+          .filter((r) => r !== null)
+          .map((r) => ({
+            table_name: table,
+            row_id: String(r.id),
+            row: Object.fromEntries(["id", ...columns].filter((c) => c in r).map((c) => [c, r[c]])),
+          }));
+        await run(infra, infra.adapter, plugin.pluginId, LEGACY_OPS.carryRelease, {
+          pluginId: plugin.pluginId,
+          environment,
+          rows,
+        });
+        const last = page.rows.at(-1)?.id;
+        afterId = typeof last === "string" ? last : null;
+        if (afterId === null || page.rows.length < LEGACY_BATCH_ROWS) break;
+      }
+    }
+  }
+}
+
 /** What steps 3 and 4 moved. */
 export interface LegacyMoveReport {
   readonly copied: Readonly<Record<string, number>>;
@@ -392,6 +560,8 @@ export async function moveLegacyRows(
       if (afterId === null || page.rows.length < LEGACY_BATCH_ROWS) break;
     }
   }
+  // Carried before the drop, for the same reason.
+  await carryReleasedRows(infra, plugin, tables, live.existing);
   // Dropped only after the copy finished: a crash before leaves the table
   // to copy again (by id, nothing twice).
   for (const adapter of [infra.adapter, ...(infra.stagingAdapter ? [infra.stagingAdapter] : [])]) {

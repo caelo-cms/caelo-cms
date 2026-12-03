@@ -202,11 +202,14 @@ beforeAll(async () => {
   site = await prepareShippedPluginSite(URLS, newsletter);
   await site.admin(FORMAT_ONE);
   await seedFormatOne();
-  // The update: the Owner approves the new release, the loader moves the data.
+  // The format-1 site is live: its last Publish live pointed both databases,
+  // and its mails wear that release's design and address.
+  await site.release();
+  // The update: the Owner approves the new release, the loader moves the
+  // data; the publisher's drain follows. Nobody stages or publishes.
   await site.approve(newsletter);
   await site.admin();
-  // A live site: its mails wear the live release's design and address.
-  await site.release();
+  await site.drain();
 }, 180_000);
 
 afterAll(async () => {
@@ -270,8 +273,7 @@ describe("an install with format-1 data updates (#1893)", () => {
 });
 
 describe("a visitor subscribes on the live gateway (#1893)", () => {
-  it("mails a signed confirmation link, and the link confirms", async () => {
-    await site.release();
+  it("mails a signed confirmation link, and the link confirms (no Stage after the update)", async () => {
     await site.gateway();
     site.gatewaySent.length = 0;
     const subscribed = await site.call("subscribe", { email: "Ann@Example.com" });
@@ -387,7 +389,7 @@ describe("a campaign goes out as the approved declared mail (#1735)", () => {
   it("unsubscribes with the mail's one-click link; the next campaign skips that subscriber", async () => {
     const annMail = site.adminSent.find((m) => m.to === "ann@example.com");
     const link = linkIn(annMail, "unsubscribe");
-    await site.release();
+    await site.drain();
     await site.gateway();
     expect(await site.oneClick(link)).toBe(200);
     await site.admin();
