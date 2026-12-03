@@ -12,7 +12,7 @@
  */
 
 import type { PluginSkillSpec } from "@caelo-cms/plugin-sdk";
-import { APPROVED_COMMENTS_MAX, COMMENT_SECTION_TEMPLATE } from "./data.js";
+import { APPROVED_COMMENTS_MAX, COMMENT_SECTION_TEMPLATE, OPEN_COMMENTS } from "./data.js";
 
 export const COMMENTS_SKILLS: ReadonlyArray<PluginSkillSpec> = [
   {
@@ -24,7 +24,7 @@ export const COMMENTS_SKILLS: ReadonlyArray<PluginSkillSpec> = [
       "The operator asks for comments ('comments under every post', 'let readers discuss the guides', 'who commented?'). They do not think in modules or fields: decide those yourself and tell them what now shows where.",
       "",
       "## What the plugin does and what you do",
-      `The PLUGIN stores the comments, shows the approved ones in the page's HTML (crawlers read them; at most ${APPROVED_COMMENTS_MAX} per page, newest first), sends the form with its spam protection, and refreshes a page's comments within minutes when the team approves one, without Publish live. YOU put its comments section on the right pages, word it in the site's language and adapt its look. Never write comment markup or comment JS yourself.`,
+      `The PLUGIN stores the comments, shows the approved ones in the page's HTML (crawlers read them all; at most ${APPROVED_COMMENTS_MAX} per page, newest first: the newest ${OPEN_COMMENTS} open, the older ones collapsed under a summary visitors click), sends the form with its spam protection, and refreshes a page's comments within minutes when the team approves one, without Publish live. YOU put its comments section on the right pages, word it in the site's language and adapt its look. Never write comment markup or comment JS yourself.`,
       "",
       "Comments have no replies: each one stands on its own. Say so when the operator asks for threads or replies; do not build them.",
       "",
@@ -39,8 +39,8 @@ export const COMMENTS_SKILLS: ReadonlyArray<PluginSkillSpec> = [
       "To place an existing copy somewhere else, use add_module with its moduleId; never copy the template a second time for the same site.",
       "",
       "## 3. Words and look",
-      "The section's words are fields with English defaults: heading, name_label, text_label, submit_label, sending_text, sent_text (after sending: the comment waits for moderation) and error_text. Set them in the site's language with ONE update_modules_many on the copy. On a multi-language site the language versions translate them like any module text.",
-      "Adapt the look with the site's theme tokens like its other forms (update_modules_many css). Keep these parts: the {{#approved_comments}} section with author_name, content and submitted_at ({{submitted_at.formatted}} is the date in the site's language); the form with data-comment-form, data-page-id=\"{{page.id}}\" and hidden; the fields named authorName and content; the submit button; the status element with its three messages (data-comment-busy, data-comment-sent, data-comment-error). The form stays hidden until the plugin can send it, and the plugin shows the busy message while it proves the visitor is no bot.",
+      "The section's words are fields with English defaults: heading, older_label (the summary over the older comments), name_label, text_label, submit_label, sending_text, sent_text (after sending: the comment waits for moderation) and error_text. Set them in the site's language with ONE update_modules_many on the copy. On a multi-language site the language versions translate them like any module text.",
+      `Adapt the look with the site's theme tokens like its other forms (update_modules_many css). Keep these parts: the two windows {{#approved_comments.first_${OPEN_COMMENTS}}} (the newest, open) and {{#approved_comments.after_${OPEN_COMMENTS}}} (the older ones, inside <details> with the older_label summary; it renders only when there are older comments), each with its {{#approved_comments}} loop over author_name, content and submitted_at ({{submitted_at.formatted}} is the date in the site's language). To show more or fewer open, change the number in both windows alike; never leave a comment out. Also keep the form with data-comment-form, data-page-id="{{page.id}}" and hidden; the fields named authorName and content; the submit button; the status element with its three messages (data-comment-busy, data-comment-sent, data-comment-error). The form stays hidden until the plugin can send it, and the plugin shows the busy message while it proves the visitor is no bot.`,
       "",
       "## 4. Older comment sections",
       'Sites set up with an older comments version carry a module with `data-caelo-plugin="comments"`; it shows nothing now. Whenever comments come up, look for it with grep_content; replace it with the section above (same placement), remove the old module with remove_module_from, and tell the operator.',

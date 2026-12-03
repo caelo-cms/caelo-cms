@@ -14,10 +14,18 @@
  * they check for. Markup is matched with simple scans, not parsed: the
  * hints are advice to the AI, and the runtime still warns on the rendered
  * page.
+ *
+ * The template shows the newest comments open and the older ones in a
+ * `<details>` (epic #1893 decision 10): two windows over the source,
+ * `{{#approved_comments.first_10}}` and `{{#approved_comments.after_10}}`,
+ * each with a `{{#approved_comments}}` loop inside. A copy may keep one
+ * plain loop instead (every comment open); what it may not do is leave
+ * comments out (windows that do not meet) or nest the loop in another
+ * section, which the plugin-data tick could not refresh.
  */
 
 import type { PluginWrite } from "@caelo-cms/plugin-sdk";
-import { APPROVED_COMMENTS_SOURCE, COMMENT_SECTION_TEMPLATE } from "./data.js";
+import { APPROVED_COMMENTS_SOURCE, COMMENT_SECTION_TEMPLATE, OPEN_COMMENTS } from "./data.js";
 import { COMMENTS_CONTRACT as C } from "./runtime.js";
 
 const SOURCE = APPROVED_COMMENTS_SOURCE.name;
@@ -66,13 +74,60 @@ function literalTexts(html: string): string[] {
   return out;
 }
 
-/** Whether `{{#approved_comments}}` sits inside another `{{#…}}`/`{{^…}}` section. */
-function sourceIsNested(html: string, at: number): boolean {
-  let depth = 0;
-  for (const m of html.slice(0, at).matchAll(/\{\{([#^/])[^}]*\}\}/g)) {
-    depth += m[1] === "/" ? -1 : 1;
+const SECTION_TAG_RE = /\{\{\s*([#^/])\s*([a-z][a-z0-9_.]*)\s*\}\}/g;
+const WINDOW_RE = new RegExp(`^${SOURCE}\\.(first|after)_([1-9][0-9]{0,2})$`);
+
+/** How the markup shows the approved comments ({@link sourceShown}). */
+interface SourceShown {
+  /** `{{#approved_comments}}` loops. */
+  readonly loops: number;
+  /** A loop or a window inside another section (or a loop deeper than its window). */
+  readonly nested: boolean;
+  /** The comments each well-placed loop shows, by place, newest first: [from, to). */
+  readonly ranges: readonly (readonly [number, number])[];
+}
+
+/** The approved-comments loops of the markup and the windows around them, in one scan. */
+function sourceShown(html: string): SourceShown {
+  const open: { name: string; range: readonly [number, number] | null }[] = [];
+  const ranges: (readonly [number, number])[] = [];
+  let loops = 0;
+  let nested = false;
+  for (const m of html.matchAll(SECTION_TAG_RE)) {
+    const sigil = m[1] as string;
+    const name = m[2] as string;
+    if (sigil === "/") {
+      const at = open.map((o) => o.name).lastIndexOf(name);
+      if (at !== -1) open.length = at;
+      continue;
+    }
+    const window = WINDOW_RE.exec(name);
+    if (window !== null) {
+      if (open.length > 0) nested = true;
+      const n = Number(window[2]);
+      open.push({ name, range: window[1] === "first" ? [0, n] : [n, Number.POSITIVE_INFINITY] });
+      continue;
+    }
+    if (name === SOURCE && sigil === "#") {
+      loops += 1;
+      const around = open[0]?.range;
+      if (open.length === 0) ranges.push([0, Number.POSITIVE_INFINITY]);
+      else if (open.length === 1 && around) ranges.push(around);
+      else nested = true;
+    }
+    open.push({ name, range: null });
   }
-  return depth > 0;
+  return { loops, nested, ranges };
+}
+
+/** The first comments (by place) no loop shows, or null when every comment shows. */
+function leftOut(ranges: SourceShown["ranges"]): { from: number; to: number } | null {
+  let shown = 0;
+  for (const [from, to] of [...ranges].sort((a, b) => a[0] - b[0])) {
+    if (from > shown) return { from: shown, to: from };
+    shown = Math.max(shown, to);
+  }
+  return shown === Number.POSITIVE_INFINITY ? null : { from: shown, to: Number.POSITIVE_INFINITY };
 }
 
 /** Whether the markup is a comments module at all (old or new). */
@@ -81,7 +136,8 @@ function isCommentsModule(html: string): boolean {
     OLD_PLACEHOLDER_RE.test(html) ||
     FORM_RE.test(html) ||
     hasAttr(html, C.section) ||
-    html.includes(`{{#${SOURCE}}}`)
+    html.includes(`{{#${SOURCE}}}`) ||
+    html.includes(`{{#${SOURCE}.`)
   );
 }
 
@@ -97,14 +153,25 @@ export function commentsModuleHints(html: string): string[] {
   }
   const out: string[] = [];
 
-  const at = html.indexOf(`{{#${SOURCE}}}`);
-  if (at === -1 || !html.includes(`{{/${SOURCE}}}`)) {
+  const shown = sourceShown(html);
+  const gap = leftOut(shown.ranges);
+  const open = `{{#${SOURCE}.first_${OPEN_COMMENTS}}}`;
+  const older = `{{#${SOURCE}.after_${OPEN_COMMENTS}}}`;
+  if (shown.loops === 0 || !html.includes(`{{/${SOURCE}}}`)) {
     out.push(
-      `The comments module shows no approved comments: keep the {{#${SOURCE}}}…{{/${SOURCE}}} section of the template (fields author_name, content, submitted_at), or copy the template again with ${COPY_TEMPLATE}.`,
+      `The comments module shows no approved comments: keep the template's ${open}…${older}… parts, each with its {{#${SOURCE}}}…{{/${SOURCE}}} loop (fields author_name, content, submitted_at), or copy the template again with ${COPY_TEMPLATE}.`,
     );
-  } else if (sourceIsNested(html, at)) {
+  } else if (shown.nested) {
     out.push(
-      `Move {{#${SOURCE}}} out of the {{#…}} section around it, directly into an element: only a top-level section is refreshed when the team approves a comment.`,
+      `Move {{#${SOURCE}}} (and its windows ${open}, ${older}) out of the {{#…}} section around it, directly into an element, with the loop right inside its window: only a top-level section is refreshed when the team approves a comment.`,
+    );
+  } else if (gap !== null) {
+    const which =
+      gap.to === Number.POSITIVE_INFINITY
+        ? `every comment after the newest ${gap.from}`
+        : `comments ${gap.from + 1} to ${gap.to}`;
+    out.push(
+      `The comments module leaves out ${which}: a {{#${SOURCE}.first_N}} window and an {{#${SOURCE}.after_N}} window need the same N (the template: ${open} open, ${older} inside a <details>), so every approved comment is in the page.`,
     );
   }
 
