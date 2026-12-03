@@ -14,7 +14,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { registerAdminOps } from "@caelo-cms/admin-core";
@@ -98,9 +98,9 @@ async function build(runId: string): Promise<Map<string, string>> {
   const dir = join(root, "out", "builds", runId);
   const files = new Map<string, string>();
   const walk = (d: string): void => {
-    for (const name of readdirSync(d)) {
-      const p = join(d, name);
-      if (statSync(p).isDirectory()) walk(p);
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, entry.name);
+      if (entry.isDirectory()) walk(p);
       else if (p.endsWith(".html")) files.set(relative(dir, p), readFileSync(p, "utf8"));
     }
   };

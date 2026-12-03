@@ -134,10 +134,13 @@ async function measure(argv: readonly string[]): Promise<StageTimeResult> {
   const pgUrl = process.env.PG_SUPERUSER_URL;
   if (!pgUrl) throw new Error("PG_SUPERUSER_URL is required");
   const pg = new SQL(pgUrl, { max: 1 });
-  const mcp = {
-    "content-type": "application/json",
-    "x-caelo-mcp-token": fixture.mcpTokens[0] ?? "",
-  };
+  // The fixture's own MCP token, sent only to the local admin under test.
+  const token = fixture.mcpTokens[0] ?? "";
+  if (!/^[A-Za-z0-9_-]{16,200}$/.test(token)) throw new Error("the fixture has no MCP token");
+  if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(baseUrl)) {
+    throw new Error("--base-url must be the local admin under test (http://localhost:<port>)");
+  }
+  const mcp = { "content-type": "application/json", "x-caelo-mcp-token": token };
   const opened = await fetch(`${baseUrl}/api/mcp/session`, {
     method: "POST",
     headers: mcp,
