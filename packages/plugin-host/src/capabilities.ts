@@ -65,6 +65,7 @@ import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
+import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
 import { approvedWriteRefusal } from "./tables/approved-writes.js";
 import {
@@ -605,6 +606,21 @@ function makeScopedQuery(
     }
   }
 
+  /**
+   * #1659 — an upsert's own contract first (the key names 1–4 columns in
+   * their spelling, `id` is never written), so the plugin reads why its
+   * key cannot name one row, not only which value a column refuses.
+   */
+  function assertUpsertKey(
+    method: string,
+    columns: Record<string, string>,
+    key: Readonly<Record<string, unknown>>,
+    values: Readonly<Record<string, unknown>>,
+  ): void {
+    const checked = upsertKeyOf(`${scope.label}.${method}`, columns, key, values);
+    if (typeof checked === "string") throw new Error(checked);
+  }
+
   /** The table's declared column map, or a loud error naming the plugin. */
   function tableColumns(method: string, table: string): Record<string, string> {
     validateIdent(table, "table");
@@ -1050,6 +1066,7 @@ function makeScopedQuery(
             assertAuthoring("upsert");
             const columns = tableColumns("upsert", tableStr);
             assertApprovedWrite("upsert", tableStr);
+            assertUpsertKey("upsert", columns, key, values);
             assertDeclared("upsert", tableStr, columns, [
               ...Object.keys(key),
               ...Object.keys(values),
@@ -1142,6 +1159,7 @@ function makeScopedQuery(
             const columns = tableColumns("upsertMany", table);
             assertApprovedWrite("upsertMany", table);
             for (const r of rows) {
+              assertUpsertKey("upsertMany", columns, r.key, r.values);
               assertDeclared("upsertMany", table, columns, [
                 ...Object.keys(r.key),
                 ...Object.keys(r.values),
