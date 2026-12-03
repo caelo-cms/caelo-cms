@@ -66,7 +66,7 @@ Two facts from this table shape the whole design:
 
 ### 2.3 Calls that act for nobody
 
-An external plugin gets private storage, private files, images, fonts and site media only for an authoring origin (`chat`, `owner-panel`, `approved`) and only when the human it acts for holds `content.write` (`capabilities.ts:179-211`, `:282-292`). A worker (`worker`), a change-consumer batch (`system`, or `chat` without a human), an observer and a batch get none of them. A shipped plugin's worker gets every handle it requested (`capabilities.ts:213-279`). Q1 decides this. **Decided (Q1 A) and implemented:** a call of origin `worker`, `system`, `feed` (`observer` before #1843) or `batch` without a chat branch gets the plugin's private storage on main as the plugin actor (`UNATTENDED_ORIGINS`, `capabilities.ts`), and nothing else of the author handles.
+At `ad4754b5c` an external plugin got its own storage, private files, images, fonts and site media only for an authoring origin (`chat`, `owner-panel`, `approved`) and only when the human it acts for holds `content.write` (`capabilities.ts:179-211`, `:282-292`). A worker (`worker`), a change-consumer batch (`system`, or `chat` without a human), an observer and a batch got none of them. A shipped plugin's worker got every handle it requested (`capabilities.ts:213-279`). Q1 decided this. **Decided (Q1 A) and implemented:** a call of origin `worker`, `system`, `feed` or `batch` without a chat branch gets the plugin's own tables (`ctx.adminQuery`, docs/plugin-tables.md) on main as the plugin actor (`UNATTENDED_ORIGINS`, `capabilities.ts`), and nothing else of the author handles.
 
 ---
 
@@ -281,7 +281,7 @@ Q2 decided that this binds shipped plugins in the same PR. **Implemented in Phas
 **Implemented (Phase B1).**
 - The drain dispatches batches with kind `journal` and rebuild chunks with kind `rebuild` (`change-consumers.ts`), so a sandboxed consumer gets the background pool and budget, and every plugin's handles know it.
 - `ctx.changes.cursorState()` answers the plugin about its own consumer with the `change_journal` grant alone, on every admin-side origin but a visitor's. international-site used `ctx.cms.call("plugin_changes.cursor_state")` and now uses the handle; the operation is `pluginAccess: "handle"`.
-- A journal batch on a chat's branch acts unattended on that branch (Phase A's known gap): an installed plugin gets private storage and `ctx.cms` there, and its writes are staged with the chat.
+- A journal batch on a chat's branch acts unattended on that branch (Phase A's known gap): an installed plugin gets its own tables and `ctx.cms` there, and its writes are staged with the chat.
 - Q12 for every plugin: journal batches and rebuilds write no public table. Since manifest format 2 (#1895) no plugin code holds a handle on the outside tables at all; what reaches a public database is the direction of the table it writes through `ctx.adminQuery`.
 - Q11 for every plugin: the rebuild operation gets `{ cursor? }` and answers `{ done: false, cursor }` to continue. The host stores the cursor on the consumer (`change_consumers.rebuild_cursor`, migration 0892, `plugin_changes.save_rebuild_cursor`, fenced on the claim) and runs at most 10 chunks per drain (`DrainLimits.maxRebuildChunks`). With chunks left the consumer reports `rebuilding` and resumes at its next drain, and no batch reaches it until the rebuild is done. Any other answer means done (today's rebuilds are unchanged). An answer of `done: false` without a cursor, or with the cursor the chunk was given, is refused loudly (`rebuildChunkOutcome`).
 - Plugin health carries `consumerRebuild` (since when, resumable), in Settings → Plugins and `get_plugin`. Migration 0893 lets human and ai actors read `change_consumers` for it.
@@ -345,7 +345,7 @@ Shipped plugins: international-site is the only one that contributes (consent-ma
 
 **Tests.** Adversarial: an entry label `<img src=x onerror=…>` renders escaped; a `richtext` entry with `<script>` is refused with the field named; an answer of 5 MB is refused before it is walked; an entry for a page not asked about. **Size M**, including the shared render-point runtime (chunking, render budget, reserved entries, `checkPluginValue`), which ships in this PR because it is the first point to need it.
 
-**Implemented in Phase B3a.** `externalDeclarations` carries `listSources`; the definition names `$listSources` as its `listSourcesOperation`; the call reads private storage read-only on the render's branch; a build asks once per 1000 pages (`LIST_SOURCE_PAGES_PER_CALL`), each answer capped at 4 MB while its parts arrive. `external-list-sources.integration.test.ts` runs it through staging, approval, activation and the preview (escaped label, refused `<script>` richtext and `javascript:` link, a refused render write); measured on Apple silicon, Deno 2.9.6: a preview of a page with an external source took 150-170 ms in all, a build-style resolve of 30 000 pages 1.8-4.4 s in 30 calls (unchunked it could not run: the page ids alone pass the 1 MB line).
+**Implemented in Phase B3a.** `externalDeclarations` carries `listSources`; the definition names `$listSources` as its `listSourcesOperation`; the call reads the plugin's own tables read-only on the render's branch; a build asks once per 1000 pages (`LIST_SOURCE_PAGES_PER_CALL`), each answer capped at 4 MB while its parts arrive. `external-list-sources.integration.test.ts` runs it through staging, approval, activation and the preview (escaped label, refused `<script>` richtext and `javascript:` link, a refused render write); measured on Apple silicon, Deno 2.9.6: a preview of a page with an external source took 150-170 ms in all, a build-style resolve of 30 000 pages 1.8-4.4 s in 30 calls (unchunked it could not run: the page ids alone pass the 1 MB line).
 
 ### 6.4 `link_resolve`
 
@@ -407,7 +407,7 @@ This is the grant with the widest blast radius. The JavaScript runs on the publi
 - A plugin whose `consentPurposes` name a category other than `necessary` has its files started by the consent provider's runtime only after that category is granted. This needs a small contract with consent-manager.
 - CLAUDE.md §1A: a client file shows, hides and toggles; it never builds content. The approval card says so, and the structure check's JS rules (`packages/admin-core/src/quality/checks/structure-js.ts`) run over the files.
 
-**Risks closed.** Data turning into code (stored XSS through baked data), unreviewed code changing per build, third-party requests before consent, and content only JavaScript can see.
+**Risks closed.** Data turning into code (stored XSS through a plugin's build data), unreviewed code changing per build, third-party requests before consent, and content only JavaScript can see.
 
 **Tests.** Adversarial: data containing `</script><script>…`; a client file with `eval`, a dynamic import or a `fetch` to a third-party host (refused at staging); a CSP source naming a third-party origin without approval (refused at build); a build that is byte-identical between preview and deploy. **Size L.**
 
@@ -429,7 +429,7 @@ This is the grant with the widest blast radius. The JavaScript runs on the publi
 **What is impossible.** Plugin code on the URL path. A sandbox call cannot run inside a held transaction (`dispatch.ts:619-633`), and one spawn per composed page would make a slug change cost seconds.
 
 **Mechanism (D)**, manifest data the host reads itself (Q7):
-- `urlSlots.host` and `urlSlots.pathPrefix` declare where the data lives: a table of the plugin's private storage, its page column and its value column (the per-page annotation), and a second table mapping each value to a path segment or a host. The host reads both through `plugin_storage.*` within the composing transaction, on the writer's branch, so derived URLs follow the branch as they do now ([branch-aware-plugin-storage.md](../branch-aware-plugin-storage.md) §4).
+- `urlSlots.host` and `urlSlots.pathPrefix` declare where the data lives: a table of the plugin's own (`tables`), its page column and its value column (the per-page annotation), and a second table mapping each value to a path segment or a host. The host reads both through `plugin_storage.*` within the composing transaction, on the writer's branch, so derived URLs follow the branch as they do now ([branch-aware-plugin-storage.md](../branch-aware-plugin-storage.md) §4).
 - The host checks that the mapping is one-to-one (that is what makes `decode` possible), that segments are valid slugs and do not collide with reserved paths (`_caelo`, `api`), and that every host is a domain this install serves (the domain list). An off-site host would point canonicals and hreflang at someone else's domain.
 - A write to a declared URL table is refused except from an `approved` invocation. A URL-shape change is §11.A-gated (CLAUDE.md §11.A, "pages: move_pages / … ≥ 10 URLs" and the international-site locale config). Activation shows the URL diff on the approval card.
 - `slug-format` and `full-path` map unbounded input and cannot be a table. They stay unavailable to external plugins (`withdrawn` or `planned` with an issue; Q7).
@@ -565,8 +565,8 @@ Each PR also opens the capability's own issue (replacing #1729 in the status rec
 
 Each question lists options and a recommendation. The PR that needs a decision is listed in §8.
 
-**Q1. What may an external plugin do in a call that acts for nobody** (worker, journal batch, rebuild, observer, batch)? Today it gets no private storage, files or media there (§2.3); a shipped plugin gets everything it requested.
-- **Decided: A**, with an `$onActivate` entry (implemented in Phase A).
+**Q1. What may an external plugin do in a call that acts for nobody** (worker, journal batch, rebuild, observer, batch)? At `ad4754b5c` it got no storage, files or media there (§2.3); a shipped plugin got everything it requested.
+- **Decided: A**, with an `$onActivate` entry (implemented in Phase A). The options below are the decision record, in the words of manifest format 1, which called a plugin's own tables its private storage and its visitor tables public tables; today a plugin's own tables are its `tables` ([plugin-tables.md](../plugin-tables.md)).
 - A: Private storage (and the other author handles it was granted) on main, as the plugin actor, through `plugin_storage.*`, audited and snapshotted. This is the shipped behaviour and the branch-storage decision "worker writes go to main". A journal batch on a branch writes on that branch.
 - B: The same, but acting for the Owner who approved the artifact, re-checking that person's `content.write` on each run. If they lose it, the plugin's background work stops loudly.
 - C: No private storage outside human calls (status quo). Workers touch only public tables, collections and config.

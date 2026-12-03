@@ -81,9 +81,9 @@ Every read applies the rule to each row with a stamp (`importedRowShownSql`); a 
 
 | Read | Shows an imported row while |
 |---|---|
-| The plugin's own reads (`list`, `readAll`, `readByKeys`, `distinct`) in a call a build makes (a code list source, a head contribution) | the build carries the import (a build's plugin calls carry its run) |
+| The plugin's own reads (`list`, `readAll`, `readByKeys`, `distinct`) in a call a build makes (a code list source, a head contribution) | the build carries the import: every plugin call of a build carries the build's run as `invocation.importView` (`buildRenderScope`, `plugin-host/src/build-services.ts`) |
 | The same in a Stage's content feed | that Stage's build carries it |
-| The same in every other call: editor preview, chat, Owner's panel, worker | the import is not undone (the editors' draft) |
+| The same in every other call: editor preview, chat, Owner's panel, worker, a full pass of the content feed | the import is not undone (the editors' draft) |
 | The release freeze of a publish-release table (`freezeRelease`, `migrations/src/public-projection.ts`) | the run being frozen carries it; its build stamped its imports in the same transaction |
 | The page-data reader | its view does: a build's run, the live release, the preview's draft |
 

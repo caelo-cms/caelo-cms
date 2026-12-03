@@ -1,18 +1,17 @@
 # Plugin tables, page data and mails (manifest format 2)
 
-Epic #1893, parts B (#1895) and C (#1896). This page is the contract the
-work packages build on. It names the manifest fields, the storage they
-create, the checks that refuse a wrong declaration, the hooks, the AI tool
-inputs, the migration numbers and who owns which file.
+Epic #1893, parts B (#1895) and C (#1896). This page describes manifest
+format 2: the manifest fields, the storage they create, the checks that
+refuse a wrong declaration, the hooks, the AI tool inputs, the migrations
+and where the code lives.
 
-**State on `epic/1893-bc`.** The shared contract commit (C0) ships the SDK
-types and checks, the DDL emitter, the shared constants, the hook
-registries and the tool input schemas. Package A makes `tables` real: the
-loader provisions them, the collect, publish now, the door and retention
-run, visitor operations and the core blocks work over them, and data
-imports write into them (§2.6–§2.11). Package B's runtime (reading
-declared sources, regions, module templates) is described in
-[plugin-page-data.md](./plugin-page-data.md).
+The SDK holds the types and checks, plugin-sandbox the DDL emitter,
+shared the constants and the tool input schemas, plugin-host the hook
+registries. The loader provisions a plugin's `tables`; the collect,
+publish now, the door and retention run over them; visitor operations
+and the core blocks work over them; data imports write into them
+(§2.6–§2.11). How page data is read (declared sources, regions, module
+templates) is in [plugin-page-data.md](./plugin-page-data.md).
 
 ## 1. Manifest format 2
 
@@ -136,7 +135,7 @@ starts with `caelo_` (`isPluginColumnName`). The host columns are in
 
 ### 2.4 `dailyCap` and retention
 
-`dailyCap` is a door limit (amendment 2). The gateway counts a table's
+`dailyCap` is a door limit. The gateway counts a table's
 visitor inserts per environment and UTC day and refuses the insert beyond
 the cap with a structured "too many today" error. Plugin health shows
 `cap-reached` with the time. The admin still collects everything that is
@@ -159,14 +158,14 @@ rows are deleted after `STAGING_RETENTION_DAYS` (7).
 `plugin-sandbox/src/tables-schema.ts` emits the statements and grants.
 
 - `adminTablesFromSpec` builds the admin twins in cms_admin `plugin_<slug>`.
-  - Tables with an environment get `environment NOT NULL` with no default, so a legacy table fails loudly until package A has migrated it.
+  - Tables with an environment get `environment NOT NULL` with no default. An existing table gets the column from the legacy step first, filled `live` (§2.10).
   - Collect and both tables get `caelo_collected_at`. Every table gets `caelo_import_id`.
   - Tables without a draft get the `caelo_never_branched` constraint; a table with a draft has it dropped.
   - Automatic indexes: `(environment, created_at)`, ref columns, `caelo_import_id`, the branch index of a draft table, and one `caelo_src_<source>` index per declared source over the table.
 - `outsideTablesFromSpec` builds the outside twins and the visitor grants.
-  - A both table gets the `caelo_row_pending` trigger, which calls `public.caelo_plugin_row_pending()`. Package A's migration 1062–1065 creates that function.
-  - Undeclared columns are dropped, so package A copies legacy rows in before it runs.
-- `declaredSourceRowPredicate` and `declaredSourceIndexColumns` are the reader's row filter and index lead. Package B's reader uses the same ones, so its reads hit the index.
+  - A both table gets the `caelo_row_pending` trigger, which calls `public.caelo_plugin_row_pending()` (cms_public migration 1062).
+  - Undeclared columns are dropped, so the legacy step copies old rows into the admin before it runs (§2.10).
+- `declaredSourceRowPredicate` and `declaredSourceIndexColumns` are the row filter and index lead of the page-data reader (`plugin-host/src/page-data/read.ts`), so its reads hit the index.
 
 ### 2.6 Provisioning
 
@@ -259,14 +258,14 @@ outside after the last run, and when the door closed in the last 24 hours.
 **Panels.** A table section over a collect or both table declares
 `environments: { arg }`. The generic renderer marks each staging row "Test
 data" and adds a Live/Test filter whose choice goes to `arg`. A Stage does
-not clear the staging rows (the format-1 staging inbox clearing is gone,
-#1896): retention deletes them after 7 days.
+not clear the staging rows: retention deletes them after 7 days.
 
 ### 2.10 Legacy data
 
 A one-time step in the loader moves format-1 data
 (`tables/legacy.ts`, `tables/legacy-history.ts`, `tables/block-legacy.ts`). It does nothing once done.
 
+- **Before the admin DDL**, an existing admin table that now needs `environment` gets the column, filled `live`. A table that loses its draft has its branch rows moved to the main line, so the never-branched constraint can hold.
 - **Old inbox and visitor-state tables keep their history.** After the admin DDL and before the outside DDL, every collect or both table whose old table of the same name has not been altered yet (no `caelo_claim`) has its rows copied straight into the admin twin by id, in each public database. The collect is not used: its window would date a months-old row to the update, and the outside DDL drops every column visitors never wrote. Each copied row keeps:
   - its time as `created_at`: the old `created_at`, or, where format 1 gave the table none, its one `timestamp` column (`timestamptz NOT NULL DEFAULT now()`, the time format 1 wrote the row: forms' and comments' `submitted_at`). A time in the future, or a table with no such column, gives the copy's time;
   - every declared column the old table has, also those only the team wrote (forms' `status`, comments' `status`, `submitted_at` and `parent_id`);
@@ -438,8 +437,8 @@ Two registries keep the after-success work out of the dispatcher. Each
 name has one owner: registering another function under a taken name
 throws; registering the same function again does nothing.
 
-- **`plugin-host/src/operation-hooks.ts`** runs after a plugin operation succeeded in the admin (`dispatch.ts`). A failed hook is recorded under the plugin (`plugin_errors`) with the text it threw; the caller still gets the success. The baked-data re-bake marks moved here (`baked-data-operation-hook.ts`, registered in `bootstrap()`). Package B replaces them with the page-data marks. Package C registers the admin's mail sender as the `mail` hook: it sends the team mails declared `on` the operation, never for a render, feed, batch or chat call ([dev/mail.md](./dev/mail.md)).
-- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. Package C registers the gateway's mail sender here; its sends share a 5-second bound. The event carries `blockMails`: the mails a format-2 block asked for, each with its address and the token its link carries. The sender sends exactly these and signs each link over the token, the operation and the environment ([dev/mail.md](./dev/mail.md)).
+- **`plugin-host/src/operation-hooks.ts`** runs after a plugin operation succeeded in the admin (`dispatch.ts`). A failed hook is recorded under the plugin (`plugin_errors`) with the text it threw; the caller still gets the success. The admin registers its mail sender as the `mail` hook (`apps/admin/src/hooks.server.ts`): it sends the team mails declared `on` the operation, never for a render, feed, batch or chat call ([dev/mail.md](./dev/mail.md)). Page data needs no hook: the change journal tells the admin which pages a row change touches ([plugin-page-data.md](./plugin-page-data.md)).
+- **`plugin-host/src/visitor-write-hooks.ts`** runs on the gateway after a visitor's public write stored a row or ran a block, before the answer (`public-run-host.ts`). A honeypot, an `onlyIf` switch or a `drop` pattern stores nothing and fires nothing. A failed hook is logged and returned; the visitor's answer never changes. The gateway registers its mail sender here as the `mail` hook (`apps/api-gateway/src/server.ts`); its sends share a 5-second bound. The event carries `blockMails`: the mails a format-2 block asked for, each with its address and the token its link carries. The sender sends exactly these and signs each link over the token, the operation and the environment ([dev/mail.md](./dev/mail.md)).
 
 ## 7. AI tool inputs
 
@@ -447,39 +446,39 @@ The input schemas live in `shared/src/ai-tools.ts`. They are flat strict
 objects; cross-field rules are refinements with messages that name the
 missing part.
 
-| Tool | Schema | Package |
+| Tool | Schema | Area |
 |---|---|---|
-| `insert_module_template` | `insertModuleTemplateToolInput` | B |
-| `list_module_templates` | `listModuleTemplatesToolInput` | B |
-| `get_mail_design` | `getMailDesignToolInput` | C |
-| `set_mail_frame` | `setMailFrameToolInput` | C |
-| `set_mail_templates_many` | `setMailTemplatesManyToolInput` | C |
-| `preview_mail` | `previewMailToolInput` | C |
-| `send_test_mail` | `sendTestMailToolInput` | C |
-| `propose_set_gateway_mail` | `proposeSetGatewayMailToolInput` | C |
+| `insert_module_template` | `insertModuleTemplateToolInput` | module templates |
+| `list_module_templates` | `listModuleTemplatesToolInput` | module templates |
+| `get_mail_design` | `getMailDesignToolInput` | mail |
+| `set_mail_frame` | `setMailFrameToolInput` | mail |
+| `set_mail_templates_many` | `setMailTemplatesManyToolInput` | mail |
+| `preview_mail` | `previewMailToolInput` | mail |
+| `send_test_mail` | `sendTestMailToolInput` | mail |
+| `propose_set_gateway_mail` | `proposeSetGatewayMailToolInput` | mail |
 
-## 8. Migration numbers
+## 8. Migrations
 
-| Database | Numbers | Package | Content | Type |
+| Database | Numbers | Area | Content | Type |
 |---|---|---|---|---|
-| cms_admin, cms_public | 1030–1039 | part A (#1894) | its own PR | |
-| cms_admin | 1040–1041 | PR #1898 | | |
-| cms_admin | 1042–1049 | A | `plugin_collect_state`, `plugin_legacy_rows`, consumer rows | expand |
-| cms_admin | 1050–1055 | B | `deploy_source_templates`, `deploy_source_regions`, module provenance, `plugin_data_stale_pages.source` | expand |
-| cms_admin | 1056–1061 | C | `themes.mail_frame`, `gateway_mail_config`, ledger columns; 1060 the Owner's lower mail cap per plugin (`plugin_mail_caps`, #1735) | expand |
-| cms_public | 1062–1065 | A | the `caelo_plugin_row_pending` trigger function | expand |
-| cms_public | 1066–1071 | C | `gateway_mail_deliveries`, mail settings, `published_mail_frame`, `published_staging_mail_team` | expand |
-| cms_public | 1072–1075 | final step | drop `mail_outbox` (1072), `published_comments` and its generations (1073), `gateway_plugin_op_events` (1074, no writer left), comments 1.x's `comment_meta` (1075) | contract |
-| cms_admin | 1076–1079 | final step | `comment_archive` into `plugin_legacy_rows`, then drop it (1076); drop `static_bakes`, the hint watermark and the bakes' stale marks (1077); drop `mail_delivery_caps.staging_per_hour`, the `core:mail-outbox` task row and site-search 1.x's `public_settings` (1078) | contract |
+| cms_admin, cms_public | 1030–1039 | release pre-approval (#1894) | approving a release's plugin changes before it installs | expand |
+| cms_admin | 1040–1041 | reserved for PR #1898 | | |
+| cms_admin | 1042–1049 | tables | `plugin_collect_state` (1042), `plugin_legacy_rows` (1043) | expand |
+| cms_admin | 1050–1055 | page data, module templates | `deploy_source_templates`, `deploy_source_regions` and `plugin_data_stale_pages.source` (1050), module provenance (1051) | expand |
+| cms_admin | 1056–1061 | mail | `themes.mail_frame` (1056), `gateway_mail_config` (1057), ledger columns (1058), each plugin's daily mail cap (1059), the Owner's lower mail cap per plugin (`plugin_mail_caps`, 1060, #1735) | expand |
+| cms_public | 1062–1065 | tables | the `caelo_plugin_row_pending` trigger function (1062), `plugin_table_door_counts` (1063) | expand |
+| cms_public | 1066–1071 | mail | `gateway_mail_deliveries` (1066), the gateways' mail settings, `published_mail_frame` and `published_staging_mail_team` (1067) | expand |
+| cms_public | 1072–1075 | removals | drop `mail_outbox` (1072), `published_comments` and its generations (1073), `gateway_plugin_op_events` (1074), comments 1.x's `comment_meta` (1075) | contract |
+| cms_admin | 1076–1079 | removals | `comment_archive` into `plugin_legacy_rows`, then drop it (1076); drop `static_bakes`, the hint watermark and the bakes' stale marks (1077); drop `mail_delivery_caps.staging_per_hour`, the `core:mail-outbox` task row and site-search 1.x's `public_settings` (1078); retire the `cms_admin_schema` grant receipts and pending revocations (1079) | contract |
 
 The staging database runs the cms_public files. Plugin twin tables are
 provisioned by the loader, not by migrations.
 
-## 9. Who owns what
+## 9. Where the code lives
 
-| Package | Owns |
+| Area | Code |
 |---|---|
-| A: tables | `tables-schema.ts`, `schema.ts` and `validate.ts` of plugin-sandbox; plugin-host `tables/*`, storage, capabilities, loader, `public-run-host`, public contract and blocks, published state; SDK `public-run.ts`, `public-surface.ts`; the collect and retention tasks |
-| B: page data and module templates | plugin-host `page-data/*`, list sources, render points, `baked-data*` (deleted); shared template engine and preview; the static generator's page batch; admin-core `plugin-data/*` and the module template tools |
-| C: mail | SDK `mails.ts`, `mail-links.ts`; plugin-host `mail/*`, `email-handle.ts`; the gateway's mail; admin-core `email/*`, mail ops and tools; provisioning; the plugins' `mails.ts` |
-| D: plugins and removals | `packages/plugins/**` except `mails.ts`; the SDK's old fields; capability info; the contract migrations; CLAUDE.md and the architecture docs |
+| Tables | plugin-sandbox `tables-schema.ts`, `schema.ts` and `validate.ts`; plugin-host `tables/*`, storage, capabilities, loader, `public-run-host.ts`, the public contract and `public-blocks/*`, `published-state.ts`; SDK `tables.ts`, `public-run.ts`, `public-surface.ts`; the collect and retention tasks |
+| Page data and module templates | SDK `page-data.ts`; plugin-host `page-data/*`, `list-sources.ts`, `render-points.ts`; the shared template engine and preview; the static generator's page batch; admin-core `plugin-data/*`, `ops/content/module-templates.ts` and the module template tools |
+| Mail | SDK `mails.ts`, `mail-links.ts`; plugin-host `mail/*`, `email-handle.ts`; the gateway's `mail/*`; admin-core `email/*`, the mail operations and tools; provisioning; each plugin's `mails.ts` |
+| Plugins | `packages/plugins/<slug>/` |

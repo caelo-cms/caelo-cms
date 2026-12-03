@@ -4,7 +4,7 @@
 
 ## Problem
 
-CMS_REQUIREMENTS §14.7 requires that no plugin writes the live state of `cms_admin` directly: authoring writes — to core data and to the plugin's own private storage — go through named operations that validate, audit and snapshot, and a write that originates in a chat lands on that chat's branch, is undoable with it, and reaches live only on publish.
+CMS_REQUIREMENTS §14.7 requires that no plugin writes the live state of `cms_admin` directly: authoring writes — to core data and to the plugin's own tables that have a draft — go through named operations that validate, audit and snapshot, and a write that originates in a chat lands on that chat's branch, is undoable with it, and reaches live only on publish.
 
 Today none of that holds for plugins:
 
@@ -145,7 +145,7 @@ Each step is its own PR, green on its own:
 3. **Branch semantics:** branched insert/update/delete, overlay reads, `plugin_row_snapshots`, locks, merge, stage and pending-change listings, `chat.discard_branch` — and `ctx.cms.call` inheriting the invocation's branch and task. The last two must switch together: if a plugin's core writes went to the branch while its own rows still wrote live (e.g. international-site's `create_variant` duplicating a page on the branch but linking it in `page_variants` on main), the live site would link to unpublished pages.
 4. **Render hooks** receive the preview branch. (Shipped inside #511: a regression its E2E found needed the render scope.)
 5. **Plugin conversions:** consent-manager (seeding to `onActivate` — in #511 — and read-only `list_embeds` — #513); international-site needed no change beyond the core fixes (its writes come from tools, workers and the approved `set_locales`; its render paths only read).
-6. Then **#478** rebases onto this: external plugins get private storage and tools through the same path; approval bindings are consumed once.
+6. Then **#478** rebases onto this: external plugins get their own tables and tools through the same path; approval bindings are consumed once.
 
 ## Decisions (2026-09-30)
 
