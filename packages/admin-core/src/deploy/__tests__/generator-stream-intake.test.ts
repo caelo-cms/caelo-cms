@@ -137,6 +137,7 @@ const upload = {
     whileHeld = live();
     taken = file.body.byteLength;
   },
+  describe() {},
   async abort() {},
 };
 const outcome = await runGenerator({}, {}, ${JSON.stringify(CTX)}, {
@@ -212,6 +213,7 @@ describe("runGenerator — a streamed file in the admin (#1271)", () => {
       async put(file) {
         taken = Buffer.from(file.body);
       },
+      describe() {},
       async abort() {},
     };
     const outcome = await runGenerator(

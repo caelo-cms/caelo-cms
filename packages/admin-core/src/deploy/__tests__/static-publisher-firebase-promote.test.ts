@@ -1105,3 +1105,58 @@ describe("firebaseHostingPublisher — Publish live and rollback in batches (#18
     expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(1_000);
   });
 });
+
+describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 review)", () => {
+  it("uploads a body two pages share once", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-dupes",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    for (let i = 0; i < 50; i += 1) {
+      await upload.put({ relPath: `same${i}/index.html`, body: Buffer.from("<p>one body</p>") });
+    }
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-dupes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    // Three site files and one page body.
+    expect(fake.uploadCount).toBe(4);
+  });
+
+  it("abort waits for the staging slot's writes in flight", async () => {
+    const slow = fakeStagingBucket({ latencyMs: 40 });
+    setStagingBucketForTests(slow.bucket);
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-abort-slot",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
+    }
+    // Each slot save is one request with the body's CRC32C for the server to check.
+    for (const o of slow.writeOptions) {
+      expect(o).toMatchObject({ resumable: false, validation: false });
+      expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
+        /^[A-Za-z0-9+/]{6}==$/,
+      );
+    }
+    await upload.abort();
+    expect(slow.writes.filter((w) => w.startsWith("_slots/a/p"))).toHaveLength(10);
+    expect(fake.versions.size).toBe(0);
+  });
+});
