@@ -12,6 +12,10 @@
  * read. The SQL is the one the storage operations run (`publicListSql` /
  * `privateListSql`), and each shape must also pass the host's read rule.
  *
+ * A format-2 plugin (epic #1893) reads its tables' admin twins: zone
+ * `tables`, provisioned from its `tables` by the host's emitter
+ * (`adminTablesFromSpec`) and read with the same `privateListSql`.
+ *
  * The list is kept by hand, so it misses a read added later (#1536). The
  * plugins' unit tests therefore run every fake store through the SDK's
  * `indexCheckedQuery`, which applies the same rule to indexes derived
@@ -26,6 +30,8 @@ import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
 import {
+  adminSchemaMapOf,
+  format2Tables,
   indexLeadColumns,
   listAccessOf,
   listIndexRefusal,
@@ -42,11 +48,15 @@ import {
   publicGrantTargets,
   schemaFromSpec,
 } from "@caelo-cms/plugin-sandbox";
+import { adminTablesFromSpec } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   declaredIndexLeads,
   type PluginQueryFilter,
   type PluginSchemaMap,
+  type PluginTableDecl,
   type PluginTableKinds,
+  type PluginTables,
+  tableIndexLeads,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, type TransactionRunner } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
@@ -72,6 +82,9 @@ const SYSTEM = {
 
 interface Shipped {
   readonly slug: string;
+  readonly manifestFormat?: number;
+  /** Epic #1893 — a format-2 plugin's tables (zone `tables`). */
+  readonly tables?: PluginTables;
   readonly schema: PluginSchemaMap;
   readonly tableKinds?: PluginTableKinds;
   readonly adminSchema?: PluginSchemaMap;
@@ -96,7 +109,10 @@ const PLUGINS: Record<string, Shipped> = {
 const U = "6f1d2c3b-4a59-4e6f-8a7b-9c0d1e2f3a4b";
 const T = "2026-11-01T00:00:00.000Z";
 
-type Zone = "schema" | "adminSchema";
+type Zone = "schema" | "adminSchema" | "tables";
+
+/** A format-2 plugin's tables, by the host's own rule. */
+const tablesOf = (def: Shipped): PluginTables => format2Tables(def) ?? {};
 /** [plugin, zone, table, filter] — the filtered/ordered reads of each plugin's code. */
 const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> = [
   ["auth", "schema", "auth_config_proposals", { id: U }],
@@ -115,24 +131,48 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
   ["auth", "schema", "visitor_sessions", { public_user_id: U }],
   ["comments", "schema", "comments", { id: U }],
   ["comments", "schema", "comments", { status: "pending", orderBy: "submitted_at" }],
-  ["consent-manager", "schema", "consent_log", { orderBy: "created_at", orderDir: "asc" }],
-  ["consent-manager", "schema", "consent_log", { since: T, orderBy: "created_at" }],
-  ["consent-manager", "schema", "consent_log", { before: T, orderBy: "created_at" }],
-  ["consent-manager", "adminSchema", "categories", { orderBy: "created_at" }],
-  ["consent-manager", "adminSchema", "categories", { orderBy: "position", orderDir: "asc" }],
-  ["consent-manager", "adminSchema", "module_guards", { orderBy: "created_at", since: T }],
-  ["consent-manager", "adminSchema", "module_guards", { created_at: T }],
-  ["consent-manager", "adminSchema", "module_guards", { anyOf: { module_id: [U] } }],
-  ["consent-manager", "adminSchema", "module_guards", { status: "gated", category_key: "x" }],
-  ["consent-manager", "adminSchema", "settings", { orderBy: "created_at" }],
-  ["consent-manager", "adminSchema", "tags", { name: "x" }],
-  ["consent-manager", "adminSchema", "tags", { category_key: "x", enabled: true }],
-  ["forms", "schema", "form_submissions", { orderBy: "submitted_at" }],
-  ["forms", "schema", "form_submissions", { form_slug: "x", orderBy: "submitted_at" }],
-  ["forms", "schema", "form_submissions", { status: "new", orderBy: "submitted_at" }],
-  ["forms", "schema", "form_submissions", { id: U }],
-  ["forms", "adminSchema", "forms", { slug: "x" }],
-  ["forms", "adminSchema", "forms", { orderBy: "slug" }],
+  ["consent-manager", "tables", "consent_log", { orderBy: "created_at", orderDir: "asc" }],
+  ["consent-manager", "tables", "consent_log", { before: T, orderBy: "created_at" }],
+  [
+    "consent-manager",
+    "tables",
+    "consent_log",
+    { environment: "live", since: T, orderBy: "created_at" },
+  ],
+  [
+    "consent-manager",
+    "tables",
+    "consent_log",
+    { environment: "staging", before: T, orderBy: "created_at" },
+  ],
+  ["consent-manager", "tables", "categories", { orderBy: "created_at" }],
+  ["consent-manager", "tables", "categories", { orderBy: "position", orderDir: "asc" }],
+  ["consent-manager", "tables", "module_guards", { orderBy: "created_at", since: T }],
+  ["consent-manager", "tables", "module_guards", { created_at: T }],
+  ["consent-manager", "tables", "module_guards", { anyOf: { module_id: [U] } }],
+  ["consent-manager", "tables", "module_guards", { status: "gated", category_key: "x" }],
+  ["consent-manager", "tables", "settings", { orderBy: "created_at" }],
+  ["consent-manager", "tables", "tags", { name: "x" }],
+  ["consent-manager", "tables", "tags", { category_key: "x", enabled: true }],
+  // The inbox: newest first, by form, by the team's status (empty = new), by site.
+  ["forms", "tables", "form_submissions", { orderBy: "created_at", orderDir: "desc" }],
+  ["forms", "tables", "form_submissions", { form_slug: "x", orderBy: "created_at" }],
+  ["forms", "tables", "form_submissions", { status: null, orderBy: "created_at" }],
+  ["forms", "tables", "form_submissions", { status: "read", orderBy: "created_at" }],
+  ["forms", "tables", "form_submissions", { environment: "staging", orderBy: "created_at" }],
+  [
+    "forms",
+    "tables",
+    "form_submissions",
+    { environment: "live", since: T, orderBy: "created_at", orderDir: "desc" },
+  ],
+  ["forms", "tables", "form_submissions", { anyOf: { id: [U] } }],
+  ["forms", "tables", "forms", { anyOf: { slug: ["x"] } }],
+  ["forms", "tables", "forms", { slug: "x" }],
+  ["forms", "tables", "forms", { orderBy: "slug", orderDir: "asc" }],
+  ["forms", "tables", "form_notifications", { anyOf: { form_slug: ["x"] } }],
+  ["forms", "tables", "form_notifications", { form_slug: "x" }],
+  ["forms", "tables", "form_notifications", { orderBy: "form_slug", orderDir: "asc" }],
   ["international-site", "adminSchema", "chrome_variants", { orderBy: "id", orderDir: "asc" }],
   ["international-site", "adminSchema", "glossary", { locale_code: "de" }],
   ["international-site", "adminSchema", "glossary", { term: "x", locale_code: "de" }],
@@ -303,6 +343,17 @@ beforeAll(async () => {
       });
       await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
     }
+    const tables = tablesOf(def);
+    if (Object.keys(tables).length > 0) {
+      const emitted = adminTablesFromSpec({
+        pluginId,
+        slug: slugOf(plugin),
+        tables,
+        sources: [],
+        target: ADMIN_TARGET,
+      });
+      await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
+    }
     for (const [zone, url] of [
       ["schema", PUBLIC_URL],
       ["adminSchema", ADMIN_URL],
@@ -310,6 +361,9 @@ beforeAll(async () => {
       for (const [table, columns] of Object.entries(def[zone] ?? {})) {
         await seed(url, plugin, table, columns);
       }
+    }
+    for (const [table, columns] of Object.entries(adminSchemaMapOf(tables))) {
+      await seed(ADMIN_URL, plugin, table, columns);
     }
   }
 });
@@ -338,12 +392,25 @@ function seedValue(spec: string): string {
       : `CASE WHEN i % 50 = 0 THEN '${values[0]}' ELSE ${array(rest)}[1 + i % ${rest.length}] END`;
   }
   if (spec.startsWith("ref:") || spec === "uuid") return "gen_random_uuid()";
+  if (spec === "list:email") return "ARRAY[md5(i::text) || '@example.com']";
+  if (spec.startsWith("list:")) return "ARRAY[md5(i::text)]";
   if (spec === "int") return "i";
   if (spec === "bool") return "(i % 2 = 0)";
   if (spec === "jsonb") return "'{}'::jsonb";
   if (spec === "timestamp" || spec === "timestamp_nullable")
     return "now() - i * interval '1 minute'";
   return "md5(i::text)";
+}
+
+/**
+ * Epic #1893 — a format-2 table's `environment`: test data from the
+ * staging site is the small share (2 %), as on a real site; the enum rule
+ * above would make the live site's rows the rare ones.
+ */
+function seedValueOf(column: string, spec: string): string {
+  return column === "environment"
+    ? "CASE WHEN i % 50 = 0 THEN 'staging' ELSE 'live' END"
+    : seedValue(spec);
 }
 
 /**
@@ -373,7 +440,7 @@ async function seed(
       await tx.unsafe(`ALTER TABLE ${fq} DISABLE TRIGGER USER`);
       await tx.unsafe(
         `INSERT INTO ${fq} (${cols.map(([c]) => `"${c}"`).join(", ")})
-         SELECT ${cols.map(([, spec]) => seedValue(spec)).join(", ")}
+         SELECT ${cols.map(([name, spec]) => seedValueOf(name, spec)).join(", ")}
          FROM generate_series(1, ${SEED_ROWS}) AS i`,
       );
       await tx.unsafe(`ANALYZE ${fq}`);
@@ -417,8 +484,9 @@ const mentions = (cond: string, column: string) =>
 /**
  * What is wrong with the plan for this read, or null. A filtered or
  * ranged read must reach the table through an index condition on a
- * column that drives it — a full index scan with the filter applied row
- * by row is a table scan in another form. An unfiltered ordered read
+ * column that drives it (a filter column, or created_at for a range) — a
+ * full index scan with the filter applied row by row is a table scan in
+ * another form. An unfiltered ordered read
  * must come out of an index in order: no Sort.
  */
 function planProblem(root: PlanNode, table: string, filter: PluginQueryFilter): string | null {
@@ -438,7 +506,11 @@ function planProblem(root: PlanNode, table: string, filter: PluginQueryFilter): 
     ...Object.keys((filter.anyOf as Record<string, unknown> | undefined) ?? {}),
   ];
   const ranged = filter.since !== undefined || filter.before !== undefined;
-  const driving = filtered.length > 0 ? filtered : ranged ? ["created_at"] : [];
+  // A since/before range bounds the scan as well as a filter does: when the
+  // filter keeps most rows (the live site's rows of a format-2 table), the
+  // planner rightly reads the range of the created_at index instead. The
+  // host rule (`refusal`) still demands an index led by a filter column.
+  const driving = [...filtered, ...(ranged ? ["created_at"] : [])];
   if (driving.length > 0) {
     const conds = nodes.flatMap((n) => (n["Index Cond"] ? [n["Index Cond"]] : []));
     return conds.some((c) => driving.some((d) => mentions(c, d)))
@@ -461,7 +533,10 @@ async function plan(
   filter: PluginQueryFilter,
 ): Promise<{ refusal: string | null; problem: string | null; summary: string }> {
   const def = PLUGINS[plugin] as Shipped;
-  const columns = (zone === "schema" ? def.schema : def.adminSchema)?.[table];
+  const columns =
+    zone === "tables"
+      ? adminSchemaMapOf(tablesOf(def))[table]
+      : (zone === "schema" ? def.schema : def.adminSchema)?.[table];
   if (!columns) throw new Error(`${plugin}: no ${zone}.${table}`);
   const parsed = parseListFilter("probe.list", columns, filter);
   if (typeof parsed === "string") throw new Error(parsed);
@@ -474,7 +549,8 @@ async function plan(
   return inTx(async (tx) => {
     const refusal = listIndexRefusal({
       label: "probe.list",
-      zone,
+      // The host names a format-2 admin twin's read like a private one.
+      zone: zone === "schema" ? "schema" : "adminSchema",
       table,
       leads: await indexLeadColumns(tx, t.schema, table),
       access: listAccessOf(parsed),
@@ -526,6 +602,21 @@ describe("#1292 — shipped plugins' reads use an index", () => {
           expect(sorted(declared.ordered)).toEqual(sorted(catalog.ordered));
         });
       }
+    }
+  }
+
+  for (const [plugin, def] of Object.entries(PLUGINS)) {
+    for (const [table, decl] of Object.entries(tablesOf(def))) {
+      it(`#1893 ${plugin} tables.${table}: the leads a unit test assumes are the catalog's`, async () => {
+        const catalog = await adapter.withAdminTransaction(SYSTEM, (tx) =>
+          indexLeadColumns(tx, schemaOf(plugin), table),
+        );
+        const assumed = tableIndexLeads(decl as PluginTableDecl);
+        const sorted = (s: ReadonlySet<string>) => [...s].sort();
+        // Stricter, never looser: a declared list source's index is left out.
+        expect(sorted(assumed.any).filter((c) => !catalog.any.has(c))).toEqual([]);
+        expect(sorted(assumed.ordered).filter((c) => !catalog.ordered.has(c))).toEqual([]);
+      });
     }
   }
 
