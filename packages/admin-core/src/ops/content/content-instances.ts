@@ -862,6 +862,7 @@ export const listContentInstancesOp = withHumanisedLinks(
           arms.length === 1
             ? sql`${selectRows(sql`${base} ${arms[0]} ${afterFilter(key)}`)} ${limit}`
             : sql`${selectRows(
+                // caelo:bounded-list at most three search arms (subqueries), no values
                 sql`AND ci.id IN (${sql.join(
                   arms.map(
                     (arm) =>
