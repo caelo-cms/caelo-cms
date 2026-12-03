@@ -387,4 +387,79 @@ describe("epic #1893 — the language switcher through Stage and Publish live", 
     )) as { label: string | null }[];
     expect(rows.map((r) => r.label)).toEqual(["German"]);
   }, 120_000);
+
+  it("links a version on another host absolutely: a subdomain and a domain language", async () => {
+    await intl("set_locales", {
+      locales: [
+        { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
+        { code: "de", displayName: "German", urlStrategy: "subdirectory", isDefault: false },
+        { code: "fr", displayName: "Français", urlStrategy: "subdirectory", isDefault: false },
+        {
+          code: "it",
+          displayName: "Italiano",
+          urlStrategy: "subdomain",
+          urlHost: "it.example.com",
+          isDefault: false,
+        },
+        {
+          code: "es",
+          displayName: "Español",
+          urlStrategy: "domain",
+          urlHost: "example.es",
+          isDefault: false,
+        },
+      ],
+    });
+    const aboutIt = (
+      await intl<{ pageId: string }>("create_variant", {
+        sourcePageId: page.about,
+        localeCode: "it",
+        slug: `${PFX}chi-siamo`,
+      })
+    ).pageId;
+    const aboutEs = (
+      await intl<{ pageId: string }>("create_variant", {
+        sourcePageId: page.about,
+        localeCode: "es",
+        slug: `${PFX}sobre-nosotros`,
+      })
+    ).pageId;
+    for (const pageId of [aboutIt, aboutEs])
+      await op(SYS, "pages.set_status", { pageId, status: "published" });
+    await op(SYS, "pages_seo.autofill_many", {
+      items: [aboutIt, aboutEs].map((pageId) => ({
+        pageId,
+        metaDescription: "A page of the switcher suite.",
+      })),
+    });
+    for (const r of await drainChangeConsumers({ adapter, registry }))
+      if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    await stage();
+    await publishLive();
+    const byLang = (links: ReturnType<typeof switcherOf>) =>
+      Object.fromEntries(links.map(([lang, href]) => [lang, href]));
+
+    // On the site's own host: the subdirectory language stays a path, the
+    // languages on their own hosts are absolute.
+    expect(byLang(switcherOf(await built("production", page.about)))).toEqual({
+      en: `/${PFX}about/`,
+      de: `/de/${PFX}ueber-uns/`,
+      it: `https://it.example.com/${PFX}chi-siamo/`,
+      es: `https://example.es/${PFX}sobre-nosotros/`,
+    });
+    // On the subdomain: its own link stays a path, every other is absolute.
+    expect(byLang(switcherOf(await built("production", aboutIt)))).toEqual({
+      en: `https://example.com/${PFX}about/`,
+      de: `https://example.com/de/${PFX}ueber-uns/`,
+      it: `/${PFX}chi-siamo/`,
+      es: `https://example.es/${PFX}sobre-nosotros/`,
+    });
+    // On the domain: the same.
+    expect(byLang(switcherOf(await built("production", aboutEs)))).toEqual({
+      en: `https://example.com/${PFX}about/`,
+      de: `https://example.com/de/${PFX}ueber-uns/`,
+      it: `https://it.example.com/${PFX}chi-siamo/`,
+      es: `/${PFX}sobre-nosotros/`,
+    });
+  }, 300_000);
 });

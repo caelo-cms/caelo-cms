@@ -145,7 +145,12 @@ import {
   parseModuleFields,
   resolveDeferredModules,
 } from "./page-batch.js";
-import { type BuildPageData, buildPageUrls, listTypeSourceNames } from "./page-data-pass.js";
+import {
+  type BuildPageData,
+  buildPageUrls,
+  buildPublicUrls,
+  listTypeSourceNames,
+} from "./page-data-pass.js";
 import { PageDataRegions } from "./page-data-regions.js";
 import { PageScripts } from "./page-scripts-pass.js";
 import {
@@ -1176,6 +1181,12 @@ async function buildSite(
           uses: declaredUses,
           view: { kind: "build", runId },
           pageUrls: buildPageUrls(tx, target.env, pageUrlStyle),
+          publicUrls: buildPublicUrls(
+            tx,
+            target.env,
+            { siteBaseUrl: seoSettings.siteBaseUrl, pageUrlStyle },
+            (pages, urlContext) => args.plugins.resolvePublicPageUrls(pages, urlContext),
+          ),
           everywhere: listTypeSourceNames(listData.listTypes.values()),
         };
   // A site source is cut the same on every page: reported once per build.
