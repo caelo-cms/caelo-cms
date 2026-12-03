@@ -41,11 +41,11 @@ const SYSTEM: ExecutionContext = {
 };
 
 /**
- * Complete passes over one page in a build today (#1875; 58 before it). Lower
+ * Complete passes over one page in a build today (#1875; 55 before it). Lower
  * it when a change removes passes; a change that adds one must remove
  * another.
  */
-const PAGE_PASS_BUDGET = 51;
+const PAGE_PASS_BUDGET = 50;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /** Only the measured page holds this. */
@@ -58,6 +58,8 @@ let registry: OperationRegistry;
 let templateId = "";
 let baseBefore: string | null = null;
 let languageBefore: string | null = null;
+/** Themes active before the test, switched back on after it. */
+let activeThemes: string[] = [];
 
 async function asSystem<T>(query: (tx: SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(ADMIN_URL as string);
@@ -97,6 +99,15 @@ beforeAll(async () => {
     (tx) =>
       tx`UPDATE site_defaults SET site_base_url = 'https://passes.example', site_language = 'en' WHERE id = 1`,
   );
+  // No active theme: a theme with web fonts reads every content instance
+  // of the site once per build (`font-usage-sources.ts`), a site-level read
+  // whose count would depend on what an earlier test left active, not a
+  // pass over the page.
+  const themes = (await asSystem(
+    (tx) => tx`SELECT id::text AS id FROM themes WHERE is_active`,
+  )) as unknown as { id: string }[];
+  activeThemes = themes.map((t) => t.id);
+  await asSystem((tx) => tx`UPDATE themes SET is_active = false WHERE is_active`);
   const tpl = await execute(registry, adapter, SYSTEM, "templates.create", {
     pageType: "home",
     slug: `${PFX}-tpl`,
@@ -117,6 +128,9 @@ afterAll(async () => {
     (tx) =>
       tx`UPDATE site_defaults SET site_base_url = ${baseBefore}, site_language = ${languageBefore} WHERE id = 1`,
   );
+  for (const id of activeThemes) {
+    await asSystem((tx) => tx`UPDATE themes SET is_active = true WHERE id = ${id}::uuid`);
+  }
   await adapter.close();
 });
 
