@@ -24,12 +24,14 @@
  *     database's rows stay test data, as the collect marks them.
  * - **Untrusted values (#635).** Every value is checked against its
  *   declared column, as the collect checks it (`tableValueProblem`). A row
- *   whose visitor or check value does not fit is dropped and counted, as
- *   the collect drops it. A value of a column visitors never wrote that
- *   format 2 cannot hold is cleared and counted: NULL, or the row's time
- *   for a required `timestamp`. That is how an old status `new` or
- *   `pending` arrives (format 2 reads NULL as new) and an old empty
- *   `parent_id`. A column the old table lacks gets the same value.
+ *   whose visitor or check value does not fit is not copied and is
+ *   counted: a collect table's is dropped, as the collect drops it; a
+ *   both table's stays outside for the collect. A value of a column
+ *   visitors never wrote that format 2 cannot hold is cleared and
+ *   counted: NULL, or the row's time for a required `timestamp`. That is
+ *   how an old status `new` or `pending` arrives (format 2 reads NULL as
+ *   new) and an old empty `parent_id`. A column the old table lacks gets
+ *   the same value.
  * - **Outside.** A collect table's rows are deleted from the old table once
  *   the admin holds them (the dropped ones too), so the outside DDL alters
  *   an empty table. A both table's rows stay: they hold the check values
@@ -93,6 +95,8 @@ const untrustedTime = z
   .string()
   .max(64)
   .refine((s) => !Number.isNaN(Date.parse(s)));
+/** At most this many columns of one table in one call (as the collect's operations bound them). */
+const MAX_TABLE_COLUMNS = 64;
 /** The column a list conversion moves the old values to while it fills the new one. */
 const CONVERSION_COLUMN = "caelo_list_conversion";
 
@@ -122,7 +126,7 @@ const scanOp = defineOperation({
       tables: z
         .array(
           z
-            .object({ table: tableIdent, lists: z.array(tableIdent).max(LIST_COLUMN_MAX_ITEMS) })
+            .object({ table: tableIdent, lists: z.array(tableIdent).max(MAX_TABLE_COLUMNS) })
             .strict(),
         )
         .max(32),
@@ -257,7 +261,7 @@ const convertOp = defineOperation({
       columns: z
         .array(z.object({ name: tableIdent, spec: listSpec }).strict())
         .min(1)
-        .max(LIST_COLUMN_MAX_ITEMS),
+        .max(MAX_TABLE_COLUMNS),
     })
     .strict(),
   output: z.object({ converted: z.array(z.string()) }),
