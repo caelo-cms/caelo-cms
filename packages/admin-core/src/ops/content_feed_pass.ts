@@ -22,7 +22,8 @@ import { itemHashOf, stepsKeyOf } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   journalHeadSql,
-  snapshotCoversJournalHead,
+  journalHorizonSql,
+  snapshotCoversJournal,
   uuidArray,
 } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
@@ -206,13 +207,19 @@ export const contentFeedPassesIdleOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const [now] = (await tx.execute(sql`
       SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
+             ${journalHorizonSql} AS horizon,
              EXISTS (SELECT 1 FROM stage_page_store WHERE id = true) AS filled
-    `)) as unknown as { at: string; head: string | null; filled: boolean }[];
+    `)) as unknown as {
+      at: string;
+      head: string | null;
+      horizon: string | null;
+      filled: boolean;
+    }[];
     if (!now) throw new Error("content_feed.passes_idle: the snapshot read returned no row");
     const since = input.since;
     if (
       since === null ||
-      !snapshotCoversJournalHead(since.at, now.head) ||
+      !snapshotCoversJournal(since.at, now) ||
       (since.waitingForStage && now.filled)
     )
       return ok({ at: now.at, idle: false });

@@ -9,8 +9,9 @@
  * reads of the two shipped draft subscribers.
  *
  * The skip must never hide work: a journaled write, a full pass asked
- * for (not journaled) and a recorded failure each bring the subscriber
- * back at the next drain.
+ * for (not journaled), a change garbage collection deleted before the
+ * drain saw it, and a recorded failure each bring the subscriber back at
+ * the next drain.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -201,6 +202,22 @@ describe("a drain with every draft subscriber caught up (#1845's flow budget)", 
     for (let i = 0; i < 5 && (passes.get(asked) ?? 0) === before; i++) await drain();
     expect(passes.get(asked)).toBe(before + 1);
     for (const slug of others) expect(passes.get(slug)).toBe(1);
+  });
+
+  it("rebuilds a subscriber whose unseen change garbage collection deleted", async () => {
+    await drain();
+    const before = SLUGS.map((s) => passes.get(s) ?? 0);
+    // A change, then collection with nothing kept: the head shows no row
+    // past the idle position any more, the horizon does.
+    await op("modules.create", {
+      slug: `${PFX}collected`,
+      displayName: "Collected",
+      html: "<p>collected</p>",
+    });
+    await op("change_journal.collect_garbage", { retentionMs: 0, stalledConsumerMs: 0 });
+    for (let i = 0; i < 5 && SLUGS.some((s, k) => (passes.get(s) ?? 0) === before[k]); i++)
+      await drain();
+    expect(SLUGS.map((s) => passes.get(s))).toEqual(before.map((n) => n + 1));
   });
 
   it("comes back for a failure recorded while it was idle", async () => {

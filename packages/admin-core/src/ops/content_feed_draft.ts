@@ -28,8 +28,9 @@
 import {
   defineOperation,
   journalHeadSql,
+  journalHorizonSql,
   journalSeenBy,
-  snapshotCoversJournalHead,
+  snapshotCoversJournal,
   uuidArray,
 } from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
@@ -249,17 +250,19 @@ export const contentFeedDraftStatesOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      SELECT n.at, n.head, st.plugin_id::text AS "pluginId", st.digest, st.version,
+      SELECT n.at, n.head, n.horizon, st.plugin_id::text AS "pluginId", st.digest, st.version,
              st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
              st.pass_done AS "passDone", st.pass_total AS "passTotal", st.pass_error AS "passError",
              st.pass_requested_at::text AS "passRequestedAt", st.delivery_error AS "deliveryError",
              (c.name IS NOT NULL AND NOT c.rebuild_pending AND c.page_target IS NULL) AS "consumerAtRest"
-      FROM (SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head) n
+      FROM (SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
+                   ${journalHorizonSql} AS horizon) n
       LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = ANY(${uuidArray(input.pluginIds)})
       LEFT JOIN change_consumers c ON c.name = 'feed:' || st.plugin_id::text
     `)) as unknown as (z.infer<typeof draftStateRow> & {
       at: string;
       head: string | null;
+      horizon: string | null;
       pluginId: string | null;
       consumerAtRest: boolean | null;
     })[];
@@ -274,8 +277,9 @@ export const contentFeedDraftStatesOp = defineOperation({
     // whose state asks for nothing now, is idle while nothing has been
     // journaled since: its settings (read for the digest after `at`) and
     // its items are as they were, and its cursor has seen the journal.
-    // Decided by the journal's newest row, read in this statement: no
-    // statement more for a drain that has work.
+    // Decided by the journal's newest row and its garbage collection's
+    // horizon, read in this statement: no statement more for a drain that
+    // has work, and a cursor collection passed is rebuilt, not skipped.
     const idle = input.idleSince.filter((s) => {
       const r = byId.get(s.pluginId);
       return (
@@ -285,12 +289,14 @@ export const contentFeedDraftStatesOp = defineOperation({
         r.passRequestedAt === null &&
         r.passError === null &&
         r.deliveryError === null &&
-        snapshotCoversJournalHead(s.at, first.head)
+        snapshotCoversJournal(s.at, first)
       );
     });
     return ok({
       at: first.at,
-      states: states.map(({ at: _at, head: _head, consumerAtRest: _rest, ...state }) => state),
+      states: states.map(
+        ({ at: _at, head: _head, horizon: _horizon, consumerAtRest: _rest, ...state }) => state,
+      ),
       idle: idle.map((s) => s.pluginId),
     });
   },

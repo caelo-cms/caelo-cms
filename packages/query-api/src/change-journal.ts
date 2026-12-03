@@ -223,6 +223,8 @@ function filterSql(filter: JournalFilter, alias = "ec") {
 
 /** The bounds of a `pg_snapshot` that decide which journal rows it has not seen. */
 interface SnapshotBounds {
+  /** Oldest xid still in flight when it was taken (xid8, as text). */
+  readonly xmin: string;
   /** First xid the snapshot has not seen started (xid8, as text). */
   readonly xmax: string;
   /** Xids in flight when it was taken, all below xmax (xid8, as text). */
@@ -238,8 +240,9 @@ const SNAPSHOT_TEXT = /^(\d{1,20}):(\d{1,20}):((?:\d{1,20})(?:,\d{1,20})*)?$/;
  */
 function snapshotBounds(snapshot: string): SnapshotBounds {
   const m = SNAPSHOT_TEXT.exec(snapshot);
-  if (!m?.[2]) throw new Error(`change journal: not a pg_snapshot: ${JSON.stringify(snapshot)}`);
-  return { xmax: m[2], xip: m[3] ? m[3].split(",") : [] };
+  if (!m?.[1] || !m[2])
+    throw new Error(`change journal: not a pg_snapshot: ${JSON.stringify(snapshot)}`);
+  return { xmin: m[1], xmax: m[2], xip: m[3] ? m[3].split(",") : [] };
 }
 
 /**
@@ -284,15 +287,31 @@ export function snapshotFollows(
 export const journalHeadSql: SQL = sql`(SELECT ec.xid::text FROM entity_changes ec ORDER BY ec.xid DESC LIMIT 1)`;
 
 /**
- * Whether `snapshot` has seen every journal row up to `head` (read with
- * {@link journalHeadSql}): it had no transaction in flight, and the newest
- * row is older than its xmax. False when it had one in flight, whose rows
- * may lie below the head: ask {@link journalSeenBy} then, or treat it as
- * not caught up.
+ * #1843 — the newest transaction id garbage collection deleted journal rows
+ * up to ({@link collectJournalGarbage}), as text, null when it deleted none.
+ * A subquery like {@link journalHeadSql}, through the horizon's index.
  */
-export function snapshotCoversJournalHead(snapshot: string, head: string | null): boolean {
+export const journalHorizonSql: SQL = sql`(SELECT h.horizon::text FROM entity_change_horizons h ORDER BY h.horizon DESC LIMIT 1)`;
+
+/**
+ * Whether `snapshot` has seen every journal row there is, and none was
+ * deleted unseen: it had no transaction in flight, the newest row (`head`,
+ * {@link journalHeadSql}) is older than its xmax, and garbage collection
+ * deleted nothing at or after its xmin (`horizon`, {@link journalHorizonSql}:
+ * a row deleted since would no longer show at the head). False when it had
+ * a transaction in flight, whose rows may lie below the head: ask
+ * {@link journalSeenBy} then, or treat it as not caught up.
+ */
+export function snapshotCoversJournal(
+  snapshot: string,
+  journal: { readonly head: string | null; readonly horizon: string | null },
+): boolean {
   const s = snapshotBounds(snapshot);
-  return s.xip.length === 0 && (head === null || BigInt(head) < BigInt(s.xmax));
+  return (
+    s.xip.length === 0 &&
+    (journal.head === null || BigInt(journal.head) < BigInt(s.xmax)) &&
+    (journal.horizon === null || BigInt(journal.horizon) < BigInt(s.xmin))
+  );
 }
 
 /**
@@ -468,52 +487,44 @@ export async function checkJournalMark(
 }
 
 /**
- * #1843 — has each snapshot of `seen` taken in every journal row `upTo`
- * saw? It has when no journal row of a transaction visible in `upTo` lies
+ * #1843 — has each cursor of `cursors` taken in every journal row `mark`
+ * saw? It has when no journal row of a transaction visible in `mark` lies
  * among the rows it has not seen ({@link unseenRows}); a transaction that
- * journaled nothing holds nothing. `upTo` null is the reader's own view:
- * every row journaled and committed now. Asked of consumer cursors (the
- * Stage audit holds until each draft subscriber has processed the journal
- * up to the audit's mark) and of the snapshot a drain started at (has
- * anything been journaled since?).
+ * journaled nothing holds nothing. The Stage audit holds until each draft
+ * subscriber's cursor has processed the journal up to the audit's mark.
  *
  * One statement for all of them, and none when each has seen every
- * transaction `upTo` saw. The rows are looked up through the primary key,
- * with both snapshots' bounds as statement parameters under a custom plan
- * ({@link executeWithCustomPlan}): the audit's hold derived the bounds
- * inside its statement (from the cursor and mark columns), and the planner
- * read the whole journal on every audit wait, 631,000 rows and 13,000
- * buffers per call at 3,620 pages (#1845's flow budget).
+ * transaction the mark saw. The rows are looked up through the primary
+ * key, with both snapshots' bounds as statement parameters under a custom
+ * plan ({@link executeWithCustomPlan}): the audit's hold took them from
+ * the cursor and mark columns inside its statement, and its check of the
+ * cursor's in-flight ids could not use the index, so it read the whole
+ * journal on every audit wait, 631,000 rows and 13,000 buffers per call
+ * at 3,620 pages (#1845's flow budget).
  *
- * @returns per snapshot of `seen`, in order, whether it has
+ * @returns per cursor, in order, whether it has
  */
 export async function journalSeenBy(
   tx: TransactionRunner,
-  seen: readonly string[],
-  upTo: string | null,
+  cursors: readonly string[],
+  mark: string,
 ): Promise<boolean[]> {
-  const until = upTo === null ? null : snapshotBounds(upTo);
-  const untilXmax = until === null ? null : BigInt(until.xmax);
-  const untilInFlight = new Set(until?.xip ?? []);
+  const until = snapshotBounds(mark);
+  const untilXmax = BigInt(until.xmax);
+  const untilInFlight = new Set(until.xip);
   const out: boolean[] = [];
   const checks: { readonly at: number; readonly unseen: SQL }[] = [];
-  for (const snapshot of seen) {
-    const s = snapshotBounds(snapshot);
+  for (const cursor of cursors) {
+    const s = snapshotBounds(cursor);
     const ranges: SQL[] = [];
-    // At or past its xmax: below upTo's xmax and not in flight for upTo
-    // (now, every row the reader can see is committed).
-    if (untilXmax === null) {
-      ranges.push(sql`SELECT 1 FROM entity_changes WHERE xid >= ${s.xmax}::xid8`);
-    } else if (BigInt(s.xmax) < untilXmax) {
+    // At or past its xmax, below the mark's and not in flight for it.
+    if (BigInt(s.xmax) < untilXmax) {
       ranges.push(sql`SELECT 1 FROM entity_changes
-        WHERE xid >= ${s.xmax}::xid8 AND xid < ${until?.xmax}::xid8
-          AND pg_visible_in_snapshot(xid, ${upTo}::pg_snapshot)`);
+        WHERE xid >= ${s.xmax}::xid8 AND xid < ${until.xmax}::xid8
+          AND pg_visible_in_snapshot(xid, ${mark}::pg_snapshot)`);
     }
-    // In flight for it: only those upTo saw committed can hold a row it saw.
-    const inFlight =
-      untilXmax === null
-        ? s.xip
-        : s.xip.filter((x) => BigInt(x) < untilXmax && !untilInFlight.has(x));
+    // In flight for it: only those the mark saw committed hold a row it saw.
+    const inFlight = s.xip.filter((x) => BigInt(x) < untilXmax && !untilInFlight.has(x));
     if (inFlight.length > 0) {
       ranges.push(
         sql`SELECT 1 FROM entity_changes WHERE xid = ANY(${arrayLiteral(inFlight)}::xid8[])`,
