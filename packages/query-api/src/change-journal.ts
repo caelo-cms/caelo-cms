@@ -276,6 +276,26 @@ export function snapshotFollows(
 }
 
 /**
+ * #1843 — the newest journal row the reader sees: its transaction id as
+ * text, null for an empty journal. A subquery to put in a statement that
+ * runs anyway: it reads backwards through the primary key, the same plan
+ * whatever the journal holds, so it needs no parameters and no custom plan.
+ */
+export const journalHeadSql: SQL = sql`(SELECT ec.xid::text FROM entity_changes ec ORDER BY ec.xid DESC LIMIT 1)`;
+
+/**
+ * Whether `snapshot` has seen every journal row up to `head` (read with
+ * {@link journalHeadSql}): it had no transaction in flight, and the newest
+ * row is older than its xmax. False when it had one in flight, whose rows
+ * may lie below the head: ask {@link journalSeenBy} then, or treat it as
+ * not caught up.
+ */
+export function snapshotCoversJournalHead(snapshot: string, head: string | null): boolean {
+  const s = snapshotBounds(snapshot);
+  return s.xip.length === 0 && (head === null || BigInt(head) < BigInt(s.xmax));
+}
+
+/**
  * The journal rows a snapshot has not seen, as a FROM item: those of a
  * transaction at or after its xmax, or of one in flight when it was taken
  * (its xip list, all below xmax), plus `ownXid`'s when given. That is
@@ -445,6 +465,78 @@ export async function checkJournalMark(
     fresh: row.fresh === true,
     mark: { snapshot: row.snapshot, ownXid: row.own_xid, dirty: row.dirty },
   };
+}
+
+/**
+ * #1843 — has each snapshot of `seen` taken in every journal row `upTo`
+ * saw? It has when no journal row of a transaction visible in `upTo` lies
+ * among the rows it has not seen ({@link unseenRows}); a transaction that
+ * journaled nothing holds nothing. `upTo` null is the reader's own view:
+ * every row journaled and committed now. Asked of consumer cursors (the
+ * Stage audit holds until each draft subscriber has processed the journal
+ * up to the audit's mark) and of the snapshot a drain started at (has
+ * anything been journaled since?).
+ *
+ * One statement for all of them, and none when each has seen every
+ * transaction `upTo` saw. The rows are looked up through the primary key,
+ * with both snapshots' bounds as statement parameters under a custom plan
+ * ({@link executeWithCustomPlan}): the audit's hold derived the bounds
+ * inside its statement (from the cursor and mark columns), and the planner
+ * read the whole journal on every audit wait, 631,000 rows and 13,000
+ * buffers per call at 3,620 pages (#1845's flow budget).
+ *
+ * @returns per snapshot of `seen`, in order, whether it has
+ */
+export async function journalSeenBy(
+  tx: TransactionRunner,
+  seen: readonly string[],
+  upTo: string | null,
+): Promise<boolean[]> {
+  const until = upTo === null ? null : snapshotBounds(upTo);
+  const untilXmax = until === null ? null : BigInt(until.xmax);
+  const untilInFlight = new Set(until?.xip ?? []);
+  const out: boolean[] = [];
+  const checks: { readonly at: number; readonly unseen: SQL }[] = [];
+  for (const snapshot of seen) {
+    const s = snapshotBounds(snapshot);
+    const ranges: SQL[] = [];
+    // At or past its xmax: below upTo's xmax and not in flight for upTo
+    // (now, every row the reader can see is committed).
+    if (untilXmax === null) {
+      ranges.push(sql`SELECT 1 FROM entity_changes WHERE xid >= ${s.xmax}::xid8`);
+    } else if (BigInt(s.xmax) < untilXmax) {
+      ranges.push(sql`SELECT 1 FROM entity_changes
+        WHERE xid >= ${s.xmax}::xid8 AND xid < ${until?.xmax}::xid8
+          AND pg_visible_in_snapshot(xid, ${upTo}::pg_snapshot)`);
+    }
+    // In flight for it: only those upTo saw committed can hold a row it saw.
+    const inFlight =
+      untilXmax === null
+        ? s.xip
+        : s.xip.filter((x) => BigInt(x) < untilXmax && !untilInFlight.has(x));
+    if (inFlight.length > 0) {
+      ranges.push(
+        sql`SELECT 1 FROM entity_changes WHERE xid = ANY(${arrayLiteral(inFlight)}::xid8[])`,
+      );
+    }
+    out.push(ranges.length === 0);
+    if (ranges.length > 0)
+      checks.push({ at: out.length - 1, unseen: sql.join(ranges, sql` UNION ALL `) });
+  }
+  if (checks.length === 0) return out;
+  const rows = (await executeWithCustomPlan(
+    tx,
+    sql`SELECT ${sql.join(
+      checks.map((c, i) => sql`NOT EXISTS (${c.unseen}) AS ${sql.raw(`s${i}`)}`),
+      sql`, `,
+    )}`,
+  )) as unknown as Record<string, boolean>[];
+  const row = rows[0];
+  if (!row) throw new Error("journalSeenBy: the journal query returned no row");
+  checks.forEach((c, i) => {
+    out[c.at] = row[`s${i}`] === true;
+  });
+  return out;
 }
 
 /** What a consumer read returned, plus the token that commits it. */

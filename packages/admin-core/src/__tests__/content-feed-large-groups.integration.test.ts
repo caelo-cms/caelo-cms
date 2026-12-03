@@ -29,6 +29,11 @@ import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -136,10 +141,10 @@ async function wipe(): Promise<void> {
       "plugin_feed_findings",
       "plugin_feed_deliveries",
       "plugin_feed_states",
-      "stage_page_facts",
       "stage_page_store",
     ])
       await tx.unsafe(`DELETE FROM ${t}`);
+    await clearStagedPageStore(tx);
     for (const slug of [GROUPED, HUGE, PLAIN]) {
       const p = "SELECT id FROM plugins WHERE slug = $1";
       const actors = `SELECT id FROM actors WHERE plugin_id IN (${p})`;
@@ -162,24 +167,21 @@ beforeAll(async () => {
   registry = new OperationRegistry();
   registerAdminOps(registry);
   await wipe();
-  const rows = ids.map((id, i) => {
+  const pages = ids.map((id, i) => {
     const title = `g${i}`;
     const facts = factsOf(id, title);
     const audit = emptyAuditFacts(id, `/${title}`, { title });
     return {
-      page_id: id,
-      source_hash: hex(`html ${title}`),
-      facts_hash: facts.outputHash,
+      pageId: id,
+      sourceHash: hex(`html ${title}`),
+      factsHash: facts.outputHash,
       facts,
-      audit_hash: hex(JSON.stringify(audit)),
-      audit_facts: audit,
+      auditHash: hex(JSON.stringify(audit)),
+      audit,
     };
   });
   await sqlSystem(async (tx) => {
-    await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-             SELECT x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts
-             FROM jsonb_to_recordset(${JSON.stringify(rows)}::text::jsonb)
-               AS x(page_id uuid, source_hash text, facts_hash text, facts jsonb, audit_hash text, audit_facts jsonb)`;
+    await seedStoredPages(tx, await seedStageRun(tx, SYSTEM_ACTOR_ID), pages);
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)`;
   });
   const report = await bootstrap({

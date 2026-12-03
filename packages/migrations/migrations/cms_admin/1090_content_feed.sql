@@ -20,11 +20,14 @@
 --                                 by collections.finish_stage, dropped when
 --                                 the Stage fails, so a failed build never
 --                                 marks an item as received.
---   stage_page_facts              each page's output facts as the last
---                                 Stage that read it built them (the staged
---                                 page store): what a full pass and a
---                                 handler's `needs` read. Derived state: a
---                                 Stage reads what is missing.
+--   stage_page_facts              per page, what the last Stage that read
+--                                 it built (the staged page store): its
+--                                 source and facts hashes and placements,
+--                                 and the Stage whose facts set holds its
+--                                 output facts (stage_page_fact_sets,
+--                                 1093): what a full pass and a handler's
+--                                 `needs` read. Derived state: a Stage
+--                                 reads what is missing.
 --   stage_page_store              one row: whether a Stage filled the store
 --                                 (a pass waits until one did), its page
 --                                 count and module placement counts.
@@ -94,17 +97,24 @@ CREATE INDEX plugin_feed_delivery_pending_plugin_idx ON plugin_feed_delivery_pen
 CREATE TABLE stage_page_facts (
   -- No foreign key: a Stage removes a page it no longer builds itself.
   page_id     uuid PRIMARY KEY,
-  run_id      uuid NULL REFERENCES deploy_runs(id) ON DELETE SET NULL,
+  -- The Stage whose facts set of this page holds its facts
+  -- (stage_page_fact_sets, 1093): the facts stay where that Stage wrote
+  -- them, so a commit moves no facts (#1845's flow budget). No foreign
+  -- key: its index would change with every commit and make each row's
+  -- update a non-HOT one (two index inserts per page of a Stage after a
+  -- change to a module on every page); the store outlives the run's
+  -- record. A read of a row whose set is gone fails loudly.
+  run_id      uuid NOT NULL,
   source_hash text NOT NULL CHECK (source_hash ~ '^[0-9a-f]{64}$'),
   facts_hash  text NOT NULL CHECK (facts_hash ~ '^[0-9a-f]{64}$'),
-  facts       jsonb NOT NULL,
   -- The page's placements as the build counted them ([placement key,
   -- pages with the same content]): a pass computes a plugin's module steps
   -- from them exactly as the Stage does.
   placements  jsonb NOT NULL DEFAULT '[]'::jsonb,
   updated_at  timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX stage_page_facts_run_idx ON stage_page_facts (run_id);
+-- Room on each page for a row's next version: a commit updates every
+-- page it read in place (HOT), its primary key untouched.
+) WITH (fillfactor = 50);
 
 CREATE TABLE stage_page_store (
   id            boolean PRIMARY KEY DEFAULT true CHECK (id),

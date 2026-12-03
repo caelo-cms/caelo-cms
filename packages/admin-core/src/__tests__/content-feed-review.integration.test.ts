@@ -52,6 +52,11 @@ import { afterFailedStage } from "../collections/stage.js";
 import { type ContentFeedCommit, commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -260,15 +265,24 @@ let pluginId = "";
 async function seedStore(titles: readonly string[]): Promise<void> {
   ids = titles.map(() => crypto.randomUUID()).sort();
   await sqlSystem(async (tx) => {
-    await tx`DELETE FROM stage_page_facts`;
-    for (const [i, id] of ids.entries()) {
-      const title = titles[i] as string;
-      const f = factsOf(id, title);
-      const audit = auditOf(id, title);
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-               VALUES (${id}::uuid, ${hex(`html ${title}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
-                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb)`;
-    }
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ACTOR_ID),
+      ids.map((id, i) => {
+        const title = titles[i] as string;
+        const f = factsOf(id, title);
+        const audit = auditOf(id, title);
+        return {
+          pageId: id,
+          sourceHash: hex(`html ${title}`),
+          factsHash: f.outputHash,
+          facts: f,
+          auditHash: hex(JSON.stringify(audit)),
+          audit,
+        };
+      }),
+    );
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
@@ -299,7 +313,8 @@ async function stored(): Promise<Map<string, string[]>> {
 async function storeTitles(): Promise<Map<string, string>> {
   const rows = (await sqlSystem(
     async (tx) =>
-      tx`SELECT page_id::text AS page_id, facts->>'title' AS title FROM stage_page_facts`,
+      tx`SELECT f.page_id::text AS page_id, s.facts->>'title' AS title FROM stage_page_facts f
+         JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`,
   )) as { page_id: string; title: string }[];
   return new Map(rows.map((r) => [r.page_id, r.title] as const));
 }
@@ -422,7 +437,7 @@ async function wipe(): Promise<void> {
       "plugin_feed_rows_pending",
       "plugin_feed_run_plugins",
       "plugin_feed_states",
-      "stage_page_facts_pending",
+      "stage_page_fact_sets",
       "stage_page_facts",
       "stage_page_store_pending",
       "stage_page_store",
@@ -858,8 +873,21 @@ describe("a release waits only for a plugin that runs (#1845 review, X13)", () =
       async (tx) => tx`INSERT INTO collection_releases (run_id, plugin_id, collection, state)
                        VALUES (${runId}::uuid, ${pluginId}::uuid, 'pages', 'waiting')`,
     );
-    // Still active: it waits.
+    // Still active: it waits, and the backstop wrote nothing, so the
+    // gateway's plugin section is not marked stale (#1845's flow budget:
+    // an UPDATE of no row fired the trigger and every tick republished).
+    const marks = async () =>
+      Number(
+        (
+          (await sqlSystem(
+            async (tx) =>
+              tx`SELECT count(*)::int AS n FROM public_projection_outbox WHERE section = 'plugins'`,
+          )) as { n: number }[]
+        )[0]?.n,
+      );
+    const before = await marks();
     await op("collections.unstarted_runs", { limit: 10 });
+    expect(await marks()).toBe(before);
     const state = async () =>
       (
         (await sqlSystem(

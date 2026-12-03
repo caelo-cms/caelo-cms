@@ -7,6 +7,8 @@
  *
  *   content_feed.ensure_passes  start the pass of every plugin whose
  *                               digest moved (or that asked)
+ *   content_feed.passes_idle    whether a tick's slice has nothing to do
+ *                               again, as the last one found
  *   content_feed.read           the store's pages (by id or after a
  *                               cursor) and the plugins' deliveries of them
  *   content_feed.sweep          what a pass still owes a plugin at its end
@@ -17,7 +19,12 @@
  */
 
 import { itemHashOf, stepsKeyOf } from "@caelo-cms/plugin-host";
-import { defineOperation, uuidArray } from "@caelo-cms/query-api";
+import {
+  defineOperation,
+  journalHeadSql,
+  snapshotCoversJournalHead,
+  uuidArray,
+} from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -30,6 +37,7 @@ import {
   passReason,
   planModuleCounts,
   readStates,
+  stateFingerprint,
   stateRow,
   storedModuleCounts,
   uuid,
@@ -66,7 +74,12 @@ export const contentFeedEnsurePassesOp = defineOperation({
       runId: uuid.optional(),
     })
     .strict(),
-  output: z.object({ states: z.array(stateRow), started: z.array(z.string()) }),
+  output: z.object({
+    states: z.array(stateRow),
+    started: z.array(z.string()),
+    /** Each state row as this left it ({@link stateFingerprint}), for `passes_idle`. */
+    fingerprints: z.array(z.object({ pluginId: z.string(), fingerprint: hash })),
+  }),
   handler: async (_ctx, input, tx) => {
     const ids = input.plugins.map((p) => p.pluginId);
     // Rows first, so two ticks deciding at once serialise on them.
@@ -146,7 +159,75 @@ export const contentFeedEnsurePassesOp = defineOperation({
           ON CONFLICT (run_id, plugin_id) DO NOTHING
         `);
     }
-    return ok({ states: after, started });
+    return ok({
+      states: after,
+      started,
+      fingerprints: after.map((s) => ({ pluginId: s.pluginId, fingerprint: stateFingerprint(s) })),
+    });
+  },
+});
+
+/**
+ * #1845's flow budget — whether the tick's slice of the full passes has
+ * nothing to do again, as the last slice on this instance found: nothing
+ * journaled since that slice began (the subscribers' settings, versions
+ * and run inputs are as they were), every subscriber's state row as that
+ * slice left it, and, when it waited for a Stage, still no Stage that
+ * filled the store. Then the slice reads no settings and starts nothing.
+ * Always answers the journal's position now, which a slice that has work
+ * keeps for the next one.
+ */
+export const contentFeedPassesIdleOp = defineOperation({
+  name: "content_feed.passes_idle",
+  readScope: "request",
+  // Why system-only: the tick's own bookkeeping.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      /** What the last slice with nothing to do saw; null when there was none. */
+      since: z
+        .object({
+          at: z
+            .string()
+            .max(100_000)
+            .regex(/^\d{1,20}:\d{1,20}:(\d{1,20}(,\d{1,20})*)?$/),
+          waitingForStage: z.boolean(),
+          plugins: z
+            .array(z.object({ pluginId: uuid, fingerprint: hash }).strict())
+            .min(1)
+            .max(64),
+        })
+        .strict()
+        .nullable(),
+    })
+    .strict(),
+  output: z.object({ at: z.string(), idle: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    const [now] = (await tx.execute(sql`
+      SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
+             EXISTS (SELECT 1 FROM stage_page_store WHERE id = true) AS filled
+    `)) as unknown as { at: string; head: string | null; filled: boolean }[];
+    if (!now) throw new Error("content_feed.passes_idle: the snapshot read returned no row");
+    const since = input.since;
+    if (
+      since === null ||
+      !snapshotCoversJournalHead(since.at, now.head) ||
+      (since.waitingForStage && now.filled)
+    )
+      return ok({ at: now.at, idle: false });
+    const states = new Map(
+      (
+        await readStates(
+          tx,
+          since.plugins.map((p) => p.pluginId),
+        )
+      ).map((s) => [s.pluginId, stateFingerprint(s)] as const),
+    );
+    return ok({
+      at: now.at,
+      idle: since.plugins.every((p) => states.get(p.pluginId) === p.fingerprint),
+    });
   },
 });
 
@@ -205,20 +286,37 @@ export const contentFeedReadOp = defineOperation({
     ),
   }),
   handler: async (_ctx, input, tx) => {
-    const columns = sql`page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts, audit_hash AS "auditHash", audit_facts AS audit, placements`;
+    // A store row's facts are in the facts set of the Stage it names.
+    const columns = sql`f.page_id::text AS "pageId", f.source_hash AS "sourceHash", f.facts_hash AS "factsHash",
+      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.placements`;
+    const sets = sql`LEFT JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`;
     const after = input.after;
     // One statement per form, so each reads the primary key in order.
-    const pages = (input.pageIds !== undefined
+    const stored = (input.pageIds !== undefined
       ? await tx.execute(
-          sql`SELECT ${columns} FROM stage_page_facts WHERE page_id = ANY(${uuidArray(input.pageIds)})`,
+          sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id = ANY(${uuidArray(input.pageIds)})`,
         )
       : after?.cursor
         ? await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts WHERE page_id > ${after.cursor}::uuid ORDER BY page_id LIMIT ${after.limit}`,
+            sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id > ${after.cursor}::uuid ORDER BY f.page_id LIMIT ${after.limit}`,
           )
         : await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts ORDER BY page_id LIMIT ${after?.limit ?? 1}`,
+            sql`SELECT ${columns} FROM stage_page_facts f ${sets} ORDER BY f.page_id LIMIT ${after?.limit ?? 1}`,
           )) as unknown as {
+      pageId: string;
+      sourceHash: string;
+      factsHash: string;
+      facts: Record<string, unknown> | null;
+      auditHash: string;
+      audit: Record<string, unknown> | null;
+      placements: [string, number][];
+    }[];
+    const missing = stored.find((p) => p.facts === null || p.audit === null);
+    if (missing)
+      throw new Error(
+        `the staged page store names facts of page ${missing.pageId} that its Stage no longer holds: a bug in the store's commit (report it with bug_report)`,
+      );
+    const pages = stored as {
       pageId: string;
       sourceHash: string;
       factsHash: string;
@@ -233,7 +331,7 @@ export const contentFeedReadOp = defineOperation({
       const mine = (await tx.execute(sql`
         SELECT page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts,
                audit_hash AS "auditHash", audit_facts AS audit, placements
-        FROM stage_page_facts_pending
+        FROM stage_page_fact_sets
         WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(input.pageIds)})
       `)) as unknown as (Omit<
         (typeof pages)[number],

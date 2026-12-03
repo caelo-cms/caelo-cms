@@ -5,14 +5,22 @@
 -- running Stage writes for the feed reaches what an audit, a full pass or
 -- another Stage reads before the Stage commits.
 --
---   stage_page_facts_pending   a running Stage's facts per page: the pages
---                              it read (facts set), and the pages whose
+--   stage_page_fact_sets       each Stage's facts per page: the pages it
+--                              read (facts set), and the pages whose
 --                              placement counts changed while their HTML
 --                              did not (facts NULL: only `placements`).
---                              Moved into stage_page_facts at the commit,
---                              dropped when the Stage fails or is
---                              superseded. stage_page_facts holds only
---                              what a committed Stage built.
+--                              At the commit stage_page_facts names the
+--                              Stage's sets as the pages' facts (they stay
+--                              here, nothing is copied) and the sets they
+--                              replace go; dropped when the Stage fails or
+--                              is superseded. A set no stage_page_facts row
+--                              names is a running Stage's own, so the store
+--                              shows only what a committed Stage built.
+--                              Kept in the row (toast_tuple_target): a set
+--                              is written once and read whole, and an
+--                              out-of-line value cost three times the
+--                              buffers to write and to delete (#1845's
+--                              flow budget).
 --   plugin_feed_rows_pending   the own rows a Stage's feed answers write
 --                              (upserts and deletes per table, in answer
 --                              order): applied as the plugin inside the
@@ -53,8 +61,11 @@
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
 
-CREATE TABLE stage_page_facts_pending (
-  run_id      uuid NOT NULL REFERENCES deploy_runs(id) ON DELETE CASCADE,
+CREATE TABLE stage_page_fact_sets (
+  -- No foreign key: a committed Stage's sets are the store's facts and
+  -- outlive the run's record; a failed or superseded Stage's sets go with
+  -- its discard (content_feed.discard_run).
+  run_id      uuid NOT NULL,
   page_id     uuid NOT NULL,
   source_hash text NOT NULL CHECK (source_hash ~ '^[0-9a-f]{64}$'),
   facts_hash  text NULL CHECK (facts_hash IS NULL OR facts_hash ~ '^[0-9a-f]{64}$'),
@@ -67,7 +78,10 @@ CREATE TABLE stage_page_facts_pending (
   CHECK ((facts IS NULL) = (facts_hash IS NULL)
      AND (facts IS NULL) = (audit_facts IS NULL)
      AND (facts IS NULL) = (audit_hash IS NULL))
-);
+) WITH (toast_tuple_target = 8160);
+-- A Stage's placements-only rows, which its commit merges into the store
+-- and drops without reading every set it wrote.
+CREATE INDEX stage_page_fact_sets_counts_idx ON stage_page_fact_sets (run_id) WHERE facts IS NULL;
 
 CREATE TABLE plugin_feed_rows_pending (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -110,7 +124,7 @@ DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY[
-    'stage_page_facts_pending', 'plugin_feed_rows_pending', 'plugin_feed_run_plugins'
+    'stage_page_fact_sets', 'plugin_feed_rows_pending', 'plugin_feed_run_plugins'
   ] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);

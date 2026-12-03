@@ -28,7 +28,7 @@ import type {
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import { hostInfra, hostSystemActorId } from "../dispatch.js";
+import { hostInfra, hostSystemActorId, type LoadedPlugin } from "../dispatch.js";
 import { recordPluginError } from "../runtime-health.js";
 import {
   type ChunkPage,
@@ -114,6 +114,23 @@ export interface PassSlice {
 }
 
 /**
+ * #1845's flow budget — what this instance's last slice found when it had
+ * nothing to do: its subscribers (the loaded plugins: a reload or an
+ * activation starts afresh), the journal position taken before it read
+ * their settings, each one's state row as it left it, and whether it
+ * waited for a Stage to fill the store. The next slice asks
+ * `content_feed.passes_idle` whether all of that still holds before it
+ * reads any settings, so an idle tick reads no plugin's settings, digest
+ * or state, and starts nothing.
+ */
+let idleSlice: {
+  readonly subs: readonly LoadedPlugin[];
+  readonly at: string;
+  readonly waitingForStage: boolean;
+  readonly plugins: readonly { readonly pluginId: string; readonly fingerprint: string }[];
+} | null = null;
+
+/**
  * Runs the due full passes until `deadline` (epoch ms) or until none is
  * left. Starts the passes whose digest moved first.
  */
@@ -128,6 +145,20 @@ export async function runContentFeedPasses(opts: {
   const indexRuns: string[] = [];
   const subs = stagePageSubscribers();
   if (subs.length === 0) return { delivered, finished, failed, waitingForStage: false, indexRuns };
+  const last =
+    idleSlice !== null &&
+    idleSlice.subs.length === subs.length &&
+    idleSlice.subs.every((p, i) => subs[i]?.plugin === p)
+      ? idleSlice
+      : null;
+  idleSlice = null;
+  const check = await op<{ at: string; idle: boolean }>("content_feed.passes_idle", {
+    since: last && { at: last.at, waitingForStage: last.waitingForStage, plugins: last.plugins },
+  });
+  if (last && check.idle) {
+    idleSlice = last;
+    return { delivered, finished, failed, waitingForStage: last.waitingForStage, indexRuns };
+  }
   const prepared = [];
   for (const sub of subs) {
     const reader = feedConfigReader(sub.plugin, null);
@@ -141,7 +172,10 @@ export async function runContentFeedPasses(opts: {
         : null,
     });
   }
-  const ensured = await op<{ states: PassState[] }>("content_feed.ensure_passes", {
+  const ensured = await op<{
+    states: PassState[];
+    fingerprints: { pluginId: string; fingerprint: string }[];
+  }>("content_feed.ensure_passes", {
     plugins: prepared.map((p) => ({
       pluginId: p.sub.plugin.pluginId,
       digest: p.digest,
@@ -155,14 +189,23 @@ export async function runContentFeedPasses(opts: {
     const s = states.get(p.sub.plugin.pluginId);
     return s?.passDigest === p.digest;
   });
-  if (passing.length === 0)
-    return { delivered, finished, failed, waitingForStage: false, indexRuns };
+  /** Nothing to do until something changes: the next slice may skip. */
+  const idle = (waitingForStage: boolean): PassSlice => {
+    idleSlice = {
+      subs: subs.map((s) => s.plugin),
+      at: check.at,
+      waitingForStage,
+      plugins: ensured.fingerprints,
+    };
+    return { delivered, finished, failed, waitingForStage, indexRuns };
+  };
+  if (passing.length === 0) return idle(false);
   const store = await op<{
     filled: boolean;
     pageCount: number;
     moduleCounts: [string, number][];
   }>("content_feed.store", {});
-  if (!store.filled) return { delivered, finished, failed, waitingForStage: true, indexRuns };
+  if (!store.filled) return idle(true);
 
   const targets = new Map<string, FeedTarget>();
   const progress = new Map<string, ContentFeedPassProgress>();

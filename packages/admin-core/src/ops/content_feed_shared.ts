@@ -6,6 +6,7 @@
  * the placement counts a plugin last received.
  */
 
+import { createHash } from "node:crypto";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -52,6 +53,14 @@ export const stateRow = z.object({
   passesAskedInRow: z.number().int(),
 });
 type ContentFeedStateRow = z.infer<typeof stateRow>;
+
+/**
+ * #1845's flow budget — one text for everything a state row says, so a
+ * tick can tell that a plugin's state is as an earlier tick left it.
+ */
+export function stateFingerprint(row: ContentFeedStateRow): string {
+  return createHash("sha256").update(JSON.stringify(row)).digest("hex");
+}
 
 /** The state rows of these plugins (absent: none yet). */
 export async function readStates(

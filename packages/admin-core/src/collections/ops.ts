@@ -724,12 +724,21 @@ export const collectionUnstartedRunsOp = defineOperation({
     // #1843 review (X13) — a release waits only for a plugin that still
     // re-checks the pages: one deactivated or stopped meanwhile never ends
     // its pass, and its wait would hold the run's other indexes forever.
+    // Looked up first: an UPDATE fires the table's statement trigger even
+    // when it changes no row, and that marks the gateway's plugin section
+    // stale, so every tick republished it (#1845's flow budget: 40
+    // statements of an idle tick).
     const subscribers = stagePageSubscribers().map((s) => s.plugin.pluginId);
-    await tx.execute(sql`
-      UPDATE collection_releases SET state = 'failed', finished_at = now(),
-        error = 'its plugin stopped re-checking every page while this index waited for it (the plugin was deactivated, or it no longer runs) — activate it again or leave it off, then Stage again'
-      WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)}))
-    `);
+    const stopped = (await tx.execute(sql`
+      SELECT 1 FROM collection_releases
+      WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)})) LIMIT 1
+    `)) as unknown as unknown[];
+    if (stopped.length > 0)
+      await tx.execute(sql`
+        UPDATE collection_releases SET state = 'failed', finished_at = now(),
+          error = 'its plugin stopped re-checking every page while this index waited for it (the plugin was deactivated, or it no longer runs) — activate it again or leave it off, then Stage again'
+        WHERE state = 'waiting' AND NOT (plugin_id = ANY(${uuidArray(subscribers)}))
+      `);
     const rows = (await tx.execute(sql`
       SELECT DISTINCT r.run_id::text AS run_id
       FROM collection_releases r

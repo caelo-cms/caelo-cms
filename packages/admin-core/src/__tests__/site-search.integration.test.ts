@@ -52,6 +52,7 @@ import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
 import { setInProcessJobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { clearStagedPageStore } from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -122,7 +123,7 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM collection_releases`;
     await tx`DELETE FROM plugin_feed_deliveries`;
     await tx`DELETE FROM plugin_feed_states`;
-    await tx`DELETE FROM stage_page_facts`;
+    await clearStagedPageStore(tx);
     await tx`DELETE FROM stage_page_store`;
     await tx`DELETE FROM plugin_module_counts`;
     await tx`DELETE FROM plugin_batch_runs`;

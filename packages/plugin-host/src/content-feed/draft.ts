@@ -1149,6 +1149,20 @@ interface DraftState {
   readonly deliveryError: string | null;
 }
 
+/**
+ * #1845's flow budget — where this instance's last drain left a subscriber
+ * with nothing to do (per loaded plugin: a reload starts afresh): the
+ * journal position taken before that drain computed the digest, and the
+ * digest. While nothing has been journaled since, its settings and items
+ * are as they were and its cursor has seen the whole journal, so a drain
+ * (each scheduler tick runs one) skips it before claiming or reading
+ * anything of it. Every change a write makes is journaled, so the next
+ * write ends the skip; what is not journaled (a pass asked for, a recorded
+ * failure, a rebuild) is read with the states every drain reads
+ * (`content_feed.draft_states`).
+ */
+const idleSince = new WeakMap<LoadedPlugin, { readonly at: string; readonly digest: string }>();
+
 /** A subscriber as one drain serves it. */
 interface Drained {
   readonly sub: DraftSubscriber;
@@ -1173,6 +1187,8 @@ interface Drained {
   delivered?: boolean;
   /** Its pass is due once its branch changes are delivered (X9). */
   passAfterBatches?: boolean;
+  /** Its last batch is committed and nothing is left to do: the next drain may skip it. */
+  finished?: boolean;
 }
 
 /** One subscriber's part of a branch in a round: its items, and what brings more. */
@@ -1392,15 +1408,33 @@ export async function drainDraftFeed(
   const claimRenewMs = limits.claimRenewMs ?? Math.max(250, Math.floor(claimMs / 3));
   const maxRebuildChunks = limits.maxRebuildChunks ?? MAX_REBUILD_CHUNKS;
   const holder = hostInstanceId();
-  const states = new Map(
-    (
-      await op<{ states: DraftState[] }>("content_feed.draft_states", {
-        pluginIds: subs.map((s) => s.plugin.pluginId),
-      })
-    ).states.map((s) => [s.pluginId, s] as const),
+  const read = await op<{ at: string; states: DraftState[]; idle: string[] }>(
+    "content_feed.draft_states",
+    {
+      pluginIds: subs.map((s) => s.plugin.pluginId),
+      idleSince: subs.flatMap((s) => {
+        const idle = idleSince.get(s.plugin);
+        return idle ? [{ pluginId: s.plugin.pluginId, ...idle }] : [];
+      }),
+    },
   );
+  const states = new Map(read.states.map((s) => [s.pluginId, s] as const));
+  const idle = new Set(read.idle);
   const drained: Drained[] = [];
+  const reports: DrainReport[] = [];
   for (const sub of subs) {
+    if (idleSince.has(sub.plugin) && idle.has(sub.plugin.pluginId)) {
+      // Nothing journaled since its position: it stays where it was.
+      reports.push({
+        slug: sub.plugin.slug,
+        changes: 0,
+        rebuilt: false,
+        skipped: false,
+        more: false,
+      });
+      continue;
+    }
+    idleSince.delete(sub.plugin);
     const reader = feedConfigReader(sub.plugin, null);
     drained.push({
       sub,
@@ -1637,6 +1671,7 @@ export async function drainDraftFeed(
             d.more = batch.more;
             d.done = true;
             d.claimed = false;
+            d.finished = !batch.more && !d.passAfterBatches && !d.passRecorded;
             // Caught up with every change before it: its pass begins now
             // and runs at the next drain (X9).
             if (d.passAfterBatches && !batch.more) {
@@ -1673,16 +1708,24 @@ export async function drainDraftFeed(
           ),
         );
   }
-  return drained.map((d) => ({
-    slug: d.sub.plugin.slug,
-    changes: d.changes,
-    rebuilt: d.rebuilt,
-    ...(d.rebuilding ? { rebuilding: true } : {}),
-    skipped: d.skipped,
-    ...(d.error !== undefined ? { error: d.error } : {}),
-    more: d.more || d.passRecorded === true,
-    ...(d.retryInMs !== undefined ? { retryInMs: d.retryInMs } : {}),
-  }));
+  // Left with nothing to do: the next drain may skip it while nothing is
+  // journaled (the digest was computed after `read.at`).
+  for (const d of drained)
+    if (d.finished && d.error === undefined)
+      idleSince.set(d.sub.plugin, { at: read.at, digest: d.digest });
+  return [
+    ...reports,
+    ...drained.map((d) => ({
+      slug: d.sub.plugin.slug,
+      changes: d.changes,
+      rebuilt: d.rebuilt,
+      ...(d.rebuilding ? { rebuilding: true } : {}),
+      skipped: d.skipped,
+      ...(d.error !== undefined ? { error: d.error } : {}),
+      more: d.more || d.passRecorded === true,
+      ...(d.retryInMs !== undefined ? { retryInMs: d.retryInMs } : {}),
+    })),
+  ];
 }
 
 /** A pass's delivery failed (its handler or its answer); `recorded`: the dispatcher recorded it. */

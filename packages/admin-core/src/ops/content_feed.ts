@@ -37,6 +37,7 @@ import { discardContentFeedRun } from "./content_feed_commit.js";
 import { CONTENT_FEED_DRAFT_OPS } from "./content_feed_draft.js";
 import {
   contentFeedEnsurePassesOp,
+  contentFeedPassesIdleOp,
   contentFeedPassStepOp,
   contentFeedReadOp,
   contentFeedRequestPassOp,
@@ -128,7 +129,7 @@ export const contentFeedStageOfferOp = defineOperation({
     });
     if (recounted.length > 0)
       await tx.execute(sql`
-        INSERT INTO stage_page_facts_pending (run_id, page_id, source_hash, placements)
+        INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, placements)
         SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.placements
         FROM jsonb_to_recordset(${jsonbParam(
           recounted.map((p) => ({
@@ -138,7 +139,7 @@ export const contentFeedStageOfferOp = defineOperation({
           })),
         )}) AS x(page_id uuid, source_hash text, placements jsonb)
         ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
-          WHERE stage_page_facts_pending.facts IS NULL
+          WHERE stage_page_fact_sets.facts IS NULL
       `);
     const states = new Map(
       (
@@ -218,7 +219,7 @@ export const contentFeedStoreFactsOp = defineOperation({
     // only what a committed Stage built, which is what a full pass, an
     // audit and the next Stage read. The commit moves these in.
     await tx.execute(sql`
-      INSERT INTO stage_page_facts_pending (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
+      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
       SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts, x.placements
       FROM jsonb_to_recordset(${jsonbParam(
         input.pages.map((p) => ({
@@ -636,6 +637,7 @@ export const CONTENT_FEED_OPS = [
   contentFeedWantPassOp,
   contentFeedAuditFindingsOp,
   contentFeedEnsurePassesOp,
+  contentFeedPassesIdleOp,
   contentFeedReadOp,
   contentFeedSweepOp,
   contentFeedPassStepOp,

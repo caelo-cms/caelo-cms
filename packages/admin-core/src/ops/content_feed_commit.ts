@@ -216,8 +216,15 @@ async function voidedPlugins(tx: TransactionRunner, runId: string): Promise<Set<
 
 /**
  * The Stage's end of the staged page store: the pages it no longer builds
- * leave, the facts it read and the placement counts it saw move in from
- * the run's pending rows, and its counts become the store's.
+ * leave, the pages it read get its facts sets as theirs (the facts stay
+ * where the Stage wrote them; the sets they replace go), the placement
+ * counts it saw move in, and its counts become the store's.
+ *
+ * #1845's flow budget: the commit used to copy every read page's facts
+ * from the run's rows into the store and delete the run's rows. Both
+ * values were stored out of line, so a Stage after a change to a module on
+ * every page wrote them twice and deleted them once: 29,500 of its 52,000
+ * buffers at 362 pages. Now it writes them once and updates a small row.
  */
 async function commitStore(tx: TransactionRunner, runId: string): Promise<void> {
   const [end] = (await tx.execute(sql`
@@ -229,34 +236,63 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
     leaving: string[];
   }[];
   if (!end) {
-    await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+    await discardFactSets(tx, runId);
     return;
   }
-  if (end.leaving.length > 0)
+  if (end.leaving.length > 0) {
+    await tx.execute(sql`
+      DELETE FROM stage_page_fact_sets s USING stage_page_facts f
+      WHERE f.page_id = ANY(${uuidArray(end.leaving)}) AND s.run_id = f.run_id AND s.page_id = f.page_id
+    `);
     await tx.execute(
       sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(end.leaving)})`,
     );
+  }
+  // The store rows name the Stage's sets; the sets they named before go.
+  // One statement, so the run's sets are read once, and the delete reads
+  // the store rows as they were before the insert changes them.
   await tx.execute(sql`
-    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements, updated_at)
-    SELECT page_id, run_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements, now()
-    FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+    WITH n AS (
+      SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements
+      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+    ), replaced AS (
+      DELETE FROM stage_page_fact_sets s USING n, stage_page_facts f
+      WHERE f.page_id = n.page_id AND f.run_id <> n.run_id
+        AND s.run_id = f.run_id AND s.page_id = f.page_id
+    )
+    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, audit_hash, placements, updated_at)
+    SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements, now() FROM n
     ON CONFLICT (page_id) DO UPDATE SET run_id = EXCLUDED.run_id, source_hash = EXCLUDED.source_hash,
-      facts_hash = EXCLUDED.facts_hash, facts = EXCLUDED.facts, audit_hash = EXCLUDED.audit_hash,
-      audit_facts = EXCLUDED.audit_facts, placements = EXCLUDED.placements, updated_at = now()
+      facts_hash = EXCLUDED.facts_hash, audit_hash = EXCLUDED.audit_hash,
+      placements = EXCLUDED.placements, updated_at = now()
   `);
-  // Only the counts moved: the facts the store holds are this build's.
+  // Only the counts moved: the facts the store names are this build's.
   await tx.execute(sql`
-    UPDATE stage_page_facts f SET placements = p.placements, run_id = p.run_id, updated_at = now()
-    FROM stage_page_facts_pending p
+    UPDATE stage_page_facts f SET placements = p.placements, updated_at = now()
+    FROM stage_page_fact_sets p
     WHERE p.run_id = ${runId}::uuid AND p.facts IS NULL AND f.page_id = p.page_id
       AND f.source_hash = p.source_hash
   `);
-  await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+  await tx.execute(
+    sql`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NULL`,
+  );
   await tx.execute(sql`
     INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
     VALUES (true, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
     ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
       module_counts = EXCLUDED.module_counts, updated_at = now()
+  `);
+}
+
+/**
+ * Drops a Stage's facts sets that no store row names: all of them for a
+ * Stage that never committed. A Stage recorded as failed after its commit
+ * (a later step of its build failed) keeps the sets the store names.
+ */
+async function discardFactSets(tx: TransactionRunner, runId: string): Promise<void> {
+  await tx.execute(sql`
+    DELETE FROM stage_page_fact_sets s WHERE s.run_id = ${runId}::uuid
+      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
   `);
 }
 
@@ -310,7 +346,7 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
 
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */
 export async function discardContentFeedRun(tx: TransactionRunner, runId: string): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+  await discardFactSets(tx, runId);
   await tx.execute(sql`DELETE FROM plugin_feed_rows_pending WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_run_plugins WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid`);

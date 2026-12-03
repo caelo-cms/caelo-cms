@@ -11,10 +11,11 @@
 --                                 calls no plugin for its page checks.
 --                                 Derived state: losing it only makes the
 --                                 audit wait for a full pass.
---   stage_page_facts.audit_*      each page's audit facts (head signals,
---                                 headings, images, JSON-LD, social meta,
---                                 alternates, links, texts) beside its
---                                 output facts: the feed's `audit` detail.
+--   stage_page_facts.audit_hash   the hash of each page's audit facts
+--                                 (head signals, headings, images, JSON-LD,
+--                                 social meta, alternates, links, texts),
+--                                 the feed's `audit` detail; the facts
+--                                 themselves are in its facts set (1093).
 --   plugin_feed_states.stage_error the error a subscriber's handler failed
 --                                 with on a Stage, and which Stage: the
 --                                 audit of that Stage names it.
@@ -32,8 +33,7 @@ SET LOCAL caelo.actor_kind = 'system';
 DELETE FROM stage_page_facts;
 DELETE FROM stage_page_store;
 ALTER TABLE stage_page_facts
-  ADD COLUMN audit_hash  text  NOT NULL CHECK (audit_hash ~ '^[0-9a-f]{64}$'),
-  ADD COLUMN audit_facts jsonb NOT NULL;
+  ADD COLUMN audit_hash text NOT NULL CHECK (audit_hash ~ '^[0-9a-f]{64}$');
 
 ALTER TABLE plugin_feed_states
   ADD COLUMN stage_error        text NULL,
