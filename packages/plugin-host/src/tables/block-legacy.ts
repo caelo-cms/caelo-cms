@@ -19,8 +19,9 @@
  *   address the format-2 block looks up.
  *
  * A row the format-2 table refuses (an address its CHECK refuses, a
- * second pre-#1334 spelling of one address) stays behind and is counted,
- * never silently dropped: the old table is kept until it is empty.
+ * second pre-#1334 spelling of one address, an account reference that is
+ * no uuid) stays behind and is counted, never silently dropped: the old
+ * table is kept until it is empty.
  */
 
 import { LOGIN_THROTTLE_WINDOW_MS, type PublicOperationDef } from "@caelo-cms/plugin-sdk";
@@ -44,6 +45,15 @@ const ADDRESS_HASH = (column: string) =>
   `encode(sha256(convert_to(lower(btrim(normalize(${column}, NFC))), 'UTF8')), 'hex')`;
 /** SQL: a normalised address the outside `email` CHECK takes. */
 const ADDRESS = (column: string) => `lower(btrim(normalize(${column}, NFC)))`;
+/**
+ * SQL: an account reference as the format-2 `uuid` column takes it. The
+ * format-1 auth plugin declared `public_user_id` a `string`, so on an
+ * install the column is text; a fixture may have made it a uuid already.
+ */
+const ACCOUNT = (column: string) => `${column}::text::uuid`;
+/** SQL: whether `column` holds a uuid (a text column might hold anything). */
+const IS_UUID = (column: string) =>
+  `${column}::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`;
 
 /** One format-1 table → its format-2 table: target column → source expression. */
 interface LegacyMove {
@@ -52,6 +62,8 @@ interface LegacyMove {
   readonly columns: Readonly<Record<string, string>>;
   /** A source column holding an address: a row moves only when the outside CHECK takes it. */
   readonly address?: string;
+  /** A source column holding an account id: a row moves only when it is a uuid. */
+  readonly account?: string;
 }
 
 const AUTH_MOVES: readonly LegacyMove[] = [
@@ -69,28 +81,35 @@ const AUTH_MOVES: readonly LegacyMove[] = [
   {
     from: "visitor_sessions",
     to: "sessions",
-    columns: { account_id: "public_user_id", token_hash: "token_hash", expires_at: "expires_at" },
+    columns: {
+      account_id: ACCOUNT("public_user_id"),
+      token_hash: "token_hash",
+      expires_at: "expires_at",
+    },
+    account: "public_user_id",
   },
   {
     from: "password_reset_tokens",
     to: "reset_tokens",
     columns: {
-      account_id: "public_user_id",
+      account_id: ACCOUNT("public_user_id"),
       token_hash: "token_hash",
       expires_at: "expires_at",
       used_at: "used_at",
     },
+    account: "public_user_id",
   },
   {
     from: "email_verification_tokens",
     to: "verification_tokens",
     columns: {
-      account_id: "public_user_id",
+      account_id: ACCOUNT("public_user_id"),
       token_hash: "token_hash",
       password_hash: "password_hash",
       expires_at: "expires_at",
       used_at: "used_at",
     },
+    account: "public_user_id",
   },
 ];
 
@@ -130,7 +149,9 @@ const moveOp = defineOperation({
              m.address
                ? sql`WHERE char_length(${sql.raw(ADDRESS(m.address))}) <= ${EMAIL_COLUMN_MAX}
                        AND ${sql.raw(ADDRESS(m.address))} ~ ${EMAIL_COLUMN_SQL_PATTERN}`
-               : sql``
+               : m.account
+                 ? sql`WHERE ${sql.raw(IS_UUID(m.account))}`
+                 : sql``
            }
           ON CONFLICT DO NOTHING
           RETURNING id`)) as unknown as unknown[];
