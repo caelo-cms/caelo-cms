@@ -319,7 +319,7 @@ describe("public_role op events are tied to published plugins (#856)", () => {
           Origin: TEST_LIVE_ORIGIN,
           "X-Forwarded-For": "192.0.2.86",
         },
-        body: JSON.stringify({ pageId: "p-856", score: 4 }),
+        body: JSON.stringify({ pageId: "00000000-0000-4000-8000-000000000856", score: 4 }),
       }),
     );
     await expectStatus(r, 200);

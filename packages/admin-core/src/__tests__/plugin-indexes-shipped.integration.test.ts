@@ -129,8 +129,15 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
   ["auth", "schema", "visitor_sessions", { orderBy: "expires_at", orderDir: "asc" }],
   ["auth", "schema", "visitor_sessions", { token_hash: "h" }],
   ["auth", "schema", "visitor_sessions", { public_user_id: U }],
-  ["comments", "schema", "comments", { id: U }],
-  ["comments", "schema", "comments", { status: "pending", orderBy: "submitted_at" }],
+  // Moderation: the pending ones (empty status), newest first, of both sites or one.
+  ["comments", "tables", "comments", { status: null, orderBy: "created_at", orderDir: "desc" }],
+  [
+    "comments",
+    "tables",
+    "comments",
+    { status: null, environment: "staging", orderBy: "created_at", orderDir: "desc" },
+  ],
+  ["comments", "tables", "comments", { anyOf: { id: [U] } }],
   ["consent-manager", "tables", "consent_log", { orderBy: "created_at", orderDir: "asc" }],
   ["consent-manager", "tables", "consent_log", { before: T, orderBy: "created_at" }],
   [
@@ -284,9 +291,18 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
   ["newsletter", "adminSchema", "send_runs", { campaign_id: U }],
   ["newsletter", "adminSchema", "send_runs", { campaign_id: U, orderBy: "created_at" }],
   ["newsletter", "adminSchema", "send_runs", { status: "approved", orderBy: "created_at" }],
-  ["ratings", "schema", "rating_aggregates", { page_id: U, orderBy: "count" }],
-  ["ratings", "schema", "rating_aggregates", { orderBy: "count" }],
-  ["ratings", "schema", "ratings", { orderBy: "id", orderDir: "asc", afterId: U }],
+  ["ratings", "tables", "rating_aggregates", { page_id: U, orderBy: "count" }],
+  ["ratings", "tables", "rating_aggregates", { orderBy: "count" }],
+  ["ratings", "tables", "rating_aggregates", { page_id: U }],
+  // The recount pages through the live votes; the panel shows the newest.
+  [
+    "ratings",
+    "tables",
+    "ratings",
+    { environment: "live", orderBy: "id", orderDir: "asc", afterId: U },
+  ],
+  ["ratings", "tables", "ratings", { orderBy: "created_at", orderDir: "desc" }],
+  ["ratings", "tables", "ratings", { environment: "staging", orderBy: "created_at" }],
 ];
 
 /** Short, so `plugin_<slug>_<table>_plugin_scope` stays within 63 bytes like the real slug's. */
@@ -317,6 +333,8 @@ async function dropSchemas(): Promise<void> {
   }
 }
 
+// Provisioning and seeding every shipped plugin's tables takes about 30 s
+// on an idle machine (the default hook budget); the full run is busier.
 beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   await dropSchemas();
@@ -366,7 +384,7 @@ beforeAll(async () => {
       await seed(ADMIN_URL, plugin, table, columns);
     }
   }
-});
+}, 180_000);
 
 /** Rows a seeded table holds: enough that an index beats a full scan on cost. */
 const SEED_ROWS = 3000;
@@ -510,7 +528,12 @@ function planProblem(root: PlanNode, table: string, filter: PluginQueryFilter): 
   // filter keeps most rows (the live site's rows of a format-2 table), the
   // planner rightly reads the range of the created_at index instead. The
   // host rule (`refusal`) still demands an index led by a filter column.
-  const driving = [...filtered, ...(ranged ? ["created_at"] : [])];
+  // Paging by id (`afterId`) bounds it the same way, through the primary key.
+  const driving = [
+    ...filtered,
+    ...(ranged ? ["created_at"] : []),
+    ...(filter.afterId !== undefined ? ["id"] : []),
+  ];
   if (driving.length > 0) {
     const conds = nodes.flatMap((n) => (n["Index Cond"] ? [n["Index Cond"]] : []));
     return conds.some((c) => driving.some((d) => mentions(c, d)))

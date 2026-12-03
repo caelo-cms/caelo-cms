@@ -55,6 +55,7 @@ export default defineConfig({
         "**/site-search-visitor.browser.ts",
         "**/site-assistant-visitor.browser.ts",
         "**/forms-visitor.browser.ts",
+        "**/comments-ratings-visitor.browser.ts",
         ...WORKFLOW_CHIP_SPECS,
       ],
     },
@@ -92,6 +93,13 @@ export default defineConfig({
       testMatch: "**/forms-visitor.browser.ts",
       dependencies: ["site-assistant-visitor"],
     },
+    // Epic #1893 — the comments and ratings site releases the plugin
+    // registry too: after the forms site, alone.
+    {
+      name: "comments-ratings-visitor",
+      testMatch: "**/comments-ratings-visitor.browser.ts",
+      dependencies: ["forms-visitor"],
+    },
     // A new chat offers the workflow chips of the plugins activated most
     // recently, three at most. A spec that asserts a chip of the plugin it
     // just activated lost it whenever a parallel spec activated a plugin
@@ -100,7 +108,7 @@ export default defineConfig({
     {
       name: "workflow-chips",
       testMatch: WORKFLOW_CHIP_SPECS,
-      dependencies: ["forms-visitor"],
+      dependencies: ["comments-ratings-visitor"],
       workers: 1,
     },
     // #1460 — takes the AI providers away from the whole install, so it
