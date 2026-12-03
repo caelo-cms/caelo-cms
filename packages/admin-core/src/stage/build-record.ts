@@ -75,6 +75,20 @@ export const buildRecordSummarySchema = z
 /** A Stage's record summary (see {@link buildRecordSummarySchema}). */
 export type BuildRecordSummary = z.infer<typeof buildRecordSummarySchema>;
 
+/** How a Stage was built (deploy.trigger's `buildPlan`). */
+export type BuildPlanSummary = BuildRecordSummary["plan"];
+
+/**
+ * #1881 — the plan in one sentence for a person and the AI: how many pages
+ * the changes reached, or why every page was built.
+ */
+export function describeBuildPlan(plan: BuildPlanSummary | null): string | null {
+  if (plan === null) return null;
+  if (plan.kind === "full") return `Every page was built: ${plan.cause}.`;
+  const total = plan.rendered + plan.kept;
+  return `${plan.rendered} of ${total} page(s) were built — the ones the changes reach${plan.removed > 0 ? `, ${plan.removed} removed` : ""}; the others kept their files from the last Stage.`;
+}
+
 /** The main line of the journal, every kind a Stage reads (classified in STAGE_CLASSES). */
 const STAGE_FILTER: JournalFilter = {
   kinds: JOURNAL_KINDS.filter((k) => {

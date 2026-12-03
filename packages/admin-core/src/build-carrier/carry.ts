@@ -397,7 +397,11 @@ export type StageAnswer = (
 /** A carried build the caller stopped waiting for. */
 export type StillRunning = { readonly state: "running"; readonly id: string };
 
-type StageOptions = CarryOptions & { readonly stagedBy?: StagedBy };
+type StageOptions = CarryOptions & {
+  readonly stagedBy?: StagedBy;
+  /** #1881 — "Build everything again", with its reason. */
+  readonly rebuildAll?: { readonly reason: string };
+};
 
 /**
  * The Stage of `chatSessionIds` as a carried build: stageChatSessions'
@@ -429,6 +433,7 @@ export async function carryStage(
       input: {
         chatSessionIds: [...new Set(chatSessionIds)],
         stagedBy: opts.stagedBy ?? "operator",
+        ...(opts.rebuildAll ? { rebuildAll: opts.rebuildAll } : {}),
       },
     },
     opts,

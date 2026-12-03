@@ -253,6 +253,7 @@ export async function executeBuildOrder(
         stagedBy: input.stagedBy,
         deployRunId: orderId,
         abortSignal: signal,
+        ...(input.rebuildAll ? { rebuildAll: input.rebuildAll } : {}),
       });
       return staged.ok ? { ok: true, value: staged.value } : { ok: false, error: staged.error };
     }
