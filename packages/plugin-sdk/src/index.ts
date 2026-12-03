@@ -1764,6 +1764,17 @@ export const pluginManifest = z
             ["contentFeed", "subscriptions", i, "ownRows", j, "group"],
             `contentFeed ownRows groups "${rows.table}" by "${rows.group}", which ${own.field}.${rows.table} does not declare`,
           );
+        // Epic #1893 — the end of a draft pass deletes the rows of a gone
+        // item through the feed, which a table of approved writes refuses.
+        else if (
+          sub.feed === "draft" &&
+          rows.keepWhenGone !== true &&
+          m.tables?.[rows.table]?.writes === "approved"
+        )
+          issueAt(
+            ["contentFeed", "subscriptions", i, "ownRows", j, "table"],
+            `contentFeed ownRows names "${rows.table}", which changes only with a person's approval (writes: "approved"), but a draft pass removes its rows of a gone item on its own: add keepWhenGone: true and remove them in an approved call`,
+          );
       }
     }
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {

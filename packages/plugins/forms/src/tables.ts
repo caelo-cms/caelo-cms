@@ -12,9 +12,11 @@
  *   in the outside database; the admin collects every row within the hour
  *   and keeps it, with `environment` (`staging` rows are test messages).
  *   `status` is the team's and never comes from outside: empty means new.
- * - `form_notifications` (admin only, no draft): who gets a mail for each
- *   new message of a form. Only the Owner sets it (`notifications.ts`);
- *   the release freezes it for the gateway's team mail (`mails.ts`).
+ * - `form_notifications` (admin only, no draft, `writes: "approved"`): who
+ *   gets a mail for each new message of a form. The host takes a write
+ *   only from a call a person approved or from the plugin's admin page
+ *   (`notifications.ts`); the release freezes it for the gateway's team
+ *   mail (`mails.ts`).
  *
  * The names are the format-1 names: the loader's legacy step finds an
  * install's tables by name, so the old inbox's rows are collected into the
@@ -70,6 +72,9 @@ export const FORMS_TABLES = {
       addresses: { list: "email", max: MAX_NOTIFY_ADDRESSES },
     },
     direction: { adminOnly: { draft: false } },
+    // A wrong address hands visitor data to a stranger, and a sent mail
+    // cannot be called back: only a person's decision changes it.
+    writes: "approved",
     indexes: [["form_slug"]],
   },
 } as const satisfies PluginTables;

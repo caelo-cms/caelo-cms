@@ -22,6 +22,8 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { execute, joinHeldTransaction } from "@caelo-cms/query-api";
 import { hostInfra, hostSystemActorId, type LoadedPlugin, loadedPlugins } from "../dispatch.js";
+import { approvedWriteRefusal } from "../tables/approved-writes.js";
+import { format2Tables } from "../tables/definition.js";
 import { urlTableRole } from "../url-tables.js";
 import { feedAdminQuery } from "./reader.js";
 import { matching } from "./row-keys.js";
@@ -37,6 +39,18 @@ function tableRefusal(plugin: LoadedPlugin, table: string, write: TableWrites): 
   const urls = plugin.definition.urlTables;
   if (urls && urlTableRole(urls, table) !== null)
     return `plugin "${plugin.slug}" answered rows of "${table}", one of its URL tables, whose every write is checked against the site's addresses — write it from a chat tool, one row at a time`;
+  // Epic #1893 — refused when the answer is kept, not only at the commit.
+  const decl = format2Tables(plugin.definition)?.[table];
+  const approval = decl
+    ? approvedWriteRefusal({
+        plugin,
+        table,
+        decl,
+        invocation: { origin: "feed" },
+        call: "content-feed answer rows",
+      })
+    : null;
+  if (approval) return approval;
   const deletes = write.delete ?? [];
   const columns = Object.keys(deletes[0] ?? {})
     .sort()

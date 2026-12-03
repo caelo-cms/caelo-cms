@@ -99,16 +99,8 @@ const READS: ReadonlyArray<readonly [string, string, PluginQueryFilter]> = [
   ["comments", "comments", { anyOf: { id: [U] } }],
   ["consent-manager", "consent_log", { orderBy: "created_at", orderDir: "asc" }],
   ["consent-manager", "consent_log", { before: T, orderBy: "created_at" }],
-  [
-    "consent-manager",
-    "consent_log",
-    { environment: "live", since: T, orderBy: "created_at" },
-  ],
-  [
-    "consent-manager",
-    "consent_log",
-    { environment: "staging", before: T, orderBy: "created_at" },
-  ],
+  ["consent-manager", "consent_log", { environment: "live", since: T, orderBy: "created_at" }],
+  ["consent-manager", "consent_log", { environment: "staging", before: T, orderBy: "created_at" }],
   ["consent-manager", "categories", { orderBy: "created_at" }],
   ["consent-manager", "categories", { orderBy: "position", orderDir: "asc" }],
   ["consent-manager", "module_guards", { orderBy: "created_at", since: T }],
@@ -170,26 +162,14 @@ const READS: ReadonlyArray<readonly [string, string, PluginQueryFilter]> = [
     { status: "translated", orderBy: "id", orderDir: "asc" },
   ],
   // #1819 — the ledger of what the translation wrote into a language page.
-  [
-    "international-site",
-    "translated_fields",
-    { page_id: U, orderBy: "id", orderDir: "asc" },
-  ],
+  ["international-site", "translated_fields", { page_id: U, orderBy: "id", orderDir: "asc" }],
   ["international-site", "page_variants", { anyOf: { group_id: [U] }, orderBy: "id" }],
   ["international-site", "page_variants", { anyOf: { page_id: [U] }, orderBy: "id" }],
   ["international-site", "page_variants", { group_id: U }],
   ["international-site", "page_variants", { group_id: U, locale_code: "de" }],
   ["international-site", "page_variants", { group_id: U, translation_status: "source" }],
-  [
-    "international-site",
-    "page_variants",
-    { locale_code: "de", orderBy: "id", orderDir: "asc" },
-  ],
-  [
-    "international-site",
-    "page_variants",
-    { label: null, orderBy: "id", orderDir: "asc" },
-  ],
+  ["international-site", "page_variants", { locale_code: "de", orderBy: "id", orderDir: "asc" }],
+  ["international-site", "page_variants", { label: null, orderBy: "id", orderDir: "asc" }],
   ["international-site", "page_variants", { page_id: U }],
   ["international-site", "page_variants", { translation_status: "needs_update" }],
   [
@@ -204,20 +184,12 @@ const READS: ReadonlyArray<readonly [string, string, PluginQueryFilter]> = [
     "term_translations",
     { locale_code: "de", anyOf: { list_id: [U] }, orderBy: "id", orderDir: "asc" },
   ],
-  [
-    "international-site",
-    "term_translations",
-    { locale_code: "de", list_id: U, item_id: U },
-  ],
+  ["international-site", "term_translations", { locale_code: "de", list_id: U, item_id: U }],
   ["ratings", "rating_aggregates", { page_id: U, orderBy: "count" }],
   ["ratings", "rating_aggregates", { orderBy: "count" }],
   ["ratings", "rating_aggregates", { page_id: U }],
   // The recount pages through the live votes; the panel shows the newest.
-  [
-    "ratings",
-    "ratings",
-    { environment: "live", orderBy: "id", orderDir: "asc", afterId: U },
-  ],
+  ["ratings", "ratings", { environment: "live", orderBy: "id", orderDir: "asc", afterId: U }],
   ["ratings", "ratings", { orderBy: "created_at", orderDir: "desc" }],
   ["ratings", "ratings", { environment: "staging", orderBy: "created_at" }],
 ];
@@ -295,6 +267,8 @@ function seedValue(spec: string): string {
       : `CASE WHEN i % 50 = 0 THEN '${values[0]}' ELSE ${array(rest)}[1 + i % ${rest.length}] END`;
   }
   if (spec.startsWith("ref:") || spec === "uuid") return "gen_random_uuid()";
+  // An email column's CHECK takes only an address (EMAIL_COLUMN_SQL_PATTERN).
+  if (spec === "email") return "md5(i::text) || '@example.com'";
   if (spec === "list:email") return "ARRAY[md5(i::text) || '@example.com']";
   if (spec.startsWith("list:")) return "ARRAY[md5(i::text)]";
   if (spec === "int") return "i";

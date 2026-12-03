@@ -513,12 +513,13 @@ describe("the inbox on the admin (#1857, #1893)", () => {
     expect((await list({ status: "new" })).length).toBe(2);
   });
 
-  it("keeps who gets the mails the Owner's decision", async () => {
+  it("keeps who gets the mails a person's decision", async () => {
+    // The host refuses it (form_notifications is declared writes: "approved").
     await expect(
       op(SYS, "set_form_notifications", {
         items: [{ formSlug: "contact-us", addresses: ["someone@else.test"] }],
       }),
-    ).rejects.toThrow(/Owner's decision/);
+    ).rejects.toThrow(/changes only with a person's decision .*Call set_form_notifications:/);
     expect(await op(OWNER, "list_form_notifications", {})).toEqual({
       notifications: [
         { formSlug: "callback-req", addresses: ["sales@acme.test"] },

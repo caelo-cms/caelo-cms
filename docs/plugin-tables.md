@@ -63,6 +63,13 @@ tables: {
     dailyCap: 5000,
     indexes: [["form_id", "created_at"]],
   },
+  recipients: {
+    description: "Who gets a mail for each new message of a form.",
+    columns: { form_id: "uuid", addresses: { list: "email", max: 5 } },
+    direction: { adminOnly: { draft: false } },
+    writes: "approved",
+    indexes: [["form_id"]],
+  },
 }
 ```
 
@@ -77,7 +84,9 @@ tables: {
 | `adminOnly: { draft }` | as declared | declared | none | none |
 
 A table without a draft is operational data: a write acts at once on the
-main line, audited, without a snapshot, also from a chat.
+main line, audited, without a snapshot, also from a chat. A table whose
+every change must be a person's decision declares `writes: "approved"`
+(§2.12).
 
 `within` is at most 24 hours. The admin collects everything outside within
 that time, so no visitor row stays outside longer.
@@ -109,6 +118,7 @@ starts with `caelo_` (`isPluginColumnName`). The host columns are in
 - a check of type `string`, `text`, `email`, `fields`, `list` or `jsonb`;
 - a check `{ until }` that does not name a timestamp column that is itself a check;
 - `publish.columns` or `team.*` that name undeclared columns, and `team` on a table with a draft;
+- `writes: "approved"` on a collect or both table, or on a table with a draft, and on any table of a plugin that offers no way to make the change (no tool with `approvalMode: "user-approval"` and no admin page) (§2.12);
 - `retention` on a table without an environment, and `dailyCap` on a table that is not collect or both;
 - a `fields` column whose definition table is not `publish release`, or whose key, definition or row key is not declared or published;
 - indexes on `jsonb`, `list` or `fields` columns, a duplicate index, an index led by `id`, `unique` or `outside` where there is no outside twin, and `hash` with more than one column or with `unique`;
@@ -261,6 +271,53 @@ A data import (docs/data-imports.md) writes into a format-2 plugin's tables thro
 - The database checks the import: the plugin's, release `stage`, neither shipped nor undone.
 
 Every read applies `importedRowShownSql` (`import-rows.ts`) to stamped rows: the handle's reads by the call's view (`importViewOfTableRead`: a build's render what the build carries, a Stage's content feed that Stage, every other call the editors' draft), the release freeze by the run it freezes, and the page-data reader by its view. A rollback therefore takes imported rows back with the release. Undo before any build removes the stamped rows from every table of the plugin (`plugin_tables.remove_import_rows`); undo after one leaves them for the reads to hide.
+
+### 2.12 Writes a person approves
+
+`writes: "approved"` says that every change of a table is a person's
+decision: who receives visitors' messages, say, where a wrong address hands
+visitor data to a stranger. The plugin only declares it; the host holds
+every plugin to it, so a plugin carries no origin check of its own
+(`plugin-host/src/tables/approved-writes.ts`).
+
+- **Who writes.** The storage handle takes a write only from a call a
+  person approved on its card in the chat (origin `approved`, a tool with
+  `approvalMode: "user-approval"`) or from the plugin's admin page
+  (`owner-panel`). It refuses every other origin: a chat (the AI acting
+  alone), a worker, a batch job, the content feed, a render, a visitor and
+  `system`. A data import is refused from every origin, the Owner panel's
+  too.
+- **Every method.** `insert`, `update`, `updateMany`, `delete`,
+  `compareAndSwap`, `upsert`, `insertMany`, `upsertMany` and `deleteMany`,
+  in-process, from the Deno sandbox, from a batch job (each call is a
+  report the admin answers with the same handle) and from the content feed
+  (a Stage's answer rows are refused already when they are kept).
+- **Why `system` is refused.** The host's own steps never write through
+  the handle: the legacy step, the drain of `plugin_legacy_rows`,
+  uninstall, the collect, publish now, retention and the removal of an
+  import's rows run their own operations. A `system` call that reaches
+  the handle is the plugin's own code acting for nobody: its setup
+  (`onActivate`), a prompt-context or consent hook.
+- **Where it fits.** Only on tables without a draft that visitors do not
+  write: `adminOnly: { draft: false }` and publish `now`, where a write
+  acts at once. Visitors write collect and both tables outside, and a
+  table with a draft changes again by an undo, a revert or a branch merge,
+  without asking. Page addresses have their own gate (`urlTables`).
+- **A way to ask.** The plugin offers an approval-gated tool or an admin
+  page that makes the change; a draft content feed does not own the
+  table's rows without `keepWhenGone` (the end of a pass would delete
+  them on its own).
+- **The error** names the call, the table, the refused origin and the
+  next step: the plugin's approval-gated tools by name and its admin
+  pages by title and address. Nothing is written.
+- **What the Owner reads.** The declaration is part of the manifest and its
+  digest. A release's manifest changes list "Tables only a person's
+  approval changes" on their own line (a table that loses it shows as
+  removed), and the pinned public surface names the tables.
+
+The forms plugin declares it on `form_notifications`: the AI asks with
+`set_form_notifications` (approval-gated), the Owner's panel writes with
+`set_form_notifications_panel` and `clear_form_notifications`.
 
 ## 3. Page data: declared list sources
 

@@ -92,6 +92,29 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   mails: "Mails it sends, and to whom",
 };
 
+/**
+ * Epic #1893 — a decision inside one field that the Owner reads on its own
+ * line: which tables change only with a person's approval
+ * (`tables.<name>.writes: "approved"`). A table that gains it shows as
+ * added; one that loses it, which the plugin could then change on its own,
+ * as removed.
+ */
+const APPROVAL_AREA = "Tables only a person's approval changes";
+
+/** The tables a stored manifest declares `writes: "approved"`. */
+function approvedWriteTablesOf(manifest: Record<string, unknown>): string[] {
+  const tables = manifest.tables;
+  if (tables === null || typeof tables !== "object") return [];
+  return Object.entries(tables as Record<string, unknown>)
+    .filter(
+      ([, decl]) =>
+        decl !== null &&
+        typeof decl === "object" &&
+        (decl as { writes?: unknown }).writes === "approved",
+    )
+    .map(([name]) => name);
+}
+
 /** Stable JSON: two values compare equal whatever their key order in jsonb. */
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) =>
@@ -170,8 +193,14 @@ function compare(area: string, before: unknown, after: unknown): ManifestChange 
 export function describeManifestChanges(previous: unknown, next: unknown): ManifestChange[] {
   const before = (previous ?? {}) as Record<string, unknown>;
   const after = (next ?? {}) as Record<string, unknown>;
-  return Object.entries(AREAS).flatMap(([field, area]) => {
+  const changes = Object.entries(AREAS).flatMap(([field, area]) => {
     const change = compare(area, before[field], after[field]);
     return change ? [change] : [];
   });
+  const approval = compare(
+    APPROVAL_AREA,
+    approvedWriteTablesOf(before),
+    approvedWriteTablesOf(after),
+  );
+  return approval ? [...changes, approval] : changes;
 }

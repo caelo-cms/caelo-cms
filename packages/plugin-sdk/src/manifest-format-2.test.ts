@@ -172,4 +172,71 @@ describe("format-2 manifest", () => {
       }),
     ).toThrow("only team mails carry visitor content");
   });
+
+  describe('a table of writes: "approved"', () => {
+    const recipients = {
+      description: "Who gets a mail for each new message of a form.",
+      columns: { form_id: "uuid", addresses: { list: "email", max: 5 } },
+      direction: { adminOnly: { draft: false } },
+      writes: "approved",
+      indexes: [["form_id"]],
+    } satisfies PluginTables[string];
+    const gated = {
+      ...base,
+      tables: { ...tables, recipients },
+      operations: { ...base.operations, set_recipients: async () => ({}) },
+      tools: [
+        {
+          name: "set_recipients",
+          description: "TWO-STEP: sets who gets the mails once a person approves.",
+          operationName: "set_recipients",
+          inputJsonSchema: { type: "object" },
+          approvalMode: "user-approval" as const,
+        },
+      ],
+    };
+
+    it("is carried into the manifest, so the digest covers it", () => {
+      expect(manifestFromDefinition(gated).tables?.recipients?.writes).toBe("approved");
+    });
+
+    it("needs an approval-gated tool or an admin page", () => {
+      expect(() =>
+        manifestFromDefinition({
+          ...gated,
+          tools: gated.tools.map(({ approvalMode: _, ...t }) => t),
+        }),
+      ).toThrow(/nobody could change .*recipients/);
+    });
+
+    it("is never what a draft pass removes rows of on its own", () => {
+      const feed = (keepWhenGone?: true) => ({
+        ...gated,
+        requestedCapabilities: [
+          ...base.requestedCapabilities,
+          "change_journal" as const,
+          "cms_admin" as const,
+        ],
+        operations: { ...gated.operations, feed: async () => ({}) },
+        contentFeed: {
+          operation: "feed",
+          subscriptions: [
+            {
+              name: "pages",
+              feed: "draft" as const,
+              items: "pages" as const,
+              lines: "main" as const,
+              ownRows: [
+                { table: "recipients", key: "form_id", ...(keepWhenGone ? { keepWhenGone } : {}) },
+              ],
+            },
+          ],
+        },
+      });
+      expect(() => manifestFromDefinition(feed())).toThrow(
+        /contentFeed ownRows names .*recipients.*, which changes only with a person's approval/,
+      );
+      expect(manifestFromDefinition(feed(true)).contentFeed?.subscriptions[0]?.name).toBe("pages");
+    });
+  });
 });
