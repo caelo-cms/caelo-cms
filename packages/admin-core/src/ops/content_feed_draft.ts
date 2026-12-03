@@ -456,7 +456,8 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     if (input.plugins.length === 0) return ok({ plugins: [] });
     const rows = (await tx.execute(sql`
       WITH m AS (SELECT journal_mark::text AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
-      SELECT x.plugin_id::text AS "pluginId", m.s AS mark, (c.name IS NOT NULL) AS consumer,
+      SELECT x.plugin_id::text AS "pluginId", m.s AS mark, ${journalHorizonSql} AS horizon,
+             (c.name IS NOT NULL) AS consumer,
              c.cursor_snapshot::text AS cursor, COALESCE(c.rebuild_pending, true) AS "rebuildPending",
              st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
              COALESCE(st.pass_done, 0) AS "passDone", COALESCE(st.pass_total, 0) AS "passTotal",
@@ -469,6 +470,7 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     `)) as unknown as {
       pluginId: string;
       mark: string | null;
+      horizon: string | null;
       consumer: boolean;
       cursor: string | null;
       rebuildPending: boolean;
@@ -524,12 +526,14 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     }
     // The consumer has processed every journal row the mark saw (what the
     // journal held when the audit was queued, its Stage's merge among it),
-    // read by key with the bounds as parameters (journalSeenBy).
+    // read by key with the bounds as parameters (journalSeenBy); one whose
+    // cursor garbage collection passed waits for its rebuild (Codex on #1845).
     if (mark !== null) {
       const reached = await journalSeenBy(
         tx,
         asked.map((a) => a.cursor),
         mark,
+        rows[0]?.horizon ?? null,
       );
       asked.forEach((a, i) => {
         const s = states[a.at];

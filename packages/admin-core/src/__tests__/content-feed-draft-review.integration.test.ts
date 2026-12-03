@@ -452,3 +452,18 @@ describe("a draft pass at a large site (Codex on #1845)", () => {
     for (const input of asked) expect((input as { ids?: string[] }).ids).toEqual([changed]);
   });
 });
+
+describe("the audit's hold after garbage collection (Codex on #1845)", () => {
+  it("waits for a subscriber whose cursor collection passed, until its rebuild ran", async () => {
+    await drain();
+    // A change the subscriber has not read, then collection with nothing
+    // kept: no row is left between its cursor and a later mark.
+    await ok("modules.update", { moduleId, html: "<p>collected {{text}}</p>" });
+    await ok("change_journal.collect_garbage", { retentionMs: 0, stalledConsumerMs: 0 });
+    const audit = await queuedAudit();
+    expect((await stateOf(audit))?.state).toBe("behind");
+    // Its next drains rebuild it (the pass over the draft), then it is ready.
+    for (let i = 0; i < 6 && (await stateOf(audit))?.state !== "ready"; i++) await drain();
+    expect((await stateOf(audit))?.state).toBe("ready");
+  });
+});

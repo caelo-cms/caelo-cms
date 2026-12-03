@@ -629,7 +629,10 @@ export const RUN_INPUT_WIRE_BYTES = 384 * 1024;
  * the shared limit (a table with its own allowance is handed over by
  * reference, not copied per call).
  */
-export function runInputCallBytes(sub: PageSubscriber, run: ContentFeedRunInputs): number {
+export function runInputCallBytes(
+  sub: Pick<PageSubscriber, "plugin">,
+  run: ContentFeedRunInputs,
+): number {
   const all = Buffer.byteLength(JSON.stringify(run));
   if (sub.plugin.provenance === "runtime-authored") return all;
   let own = 0;

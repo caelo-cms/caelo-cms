@@ -347,8 +347,7 @@ export function extractPageFacts(
     ogLocale,
     ogLocaleAlternates,
     alternates,
-    sitemapAlternates:
-      sitemap === "no-sitemap" ? "no-sitemap" : (sitemap.get(resolvePathKey(page, hosts)) ?? null),
+    sitemapAlternates: pageSitemapAlternates(page, hosts, sitemap),
     links,
     texts,
     ...collectors.result(),
@@ -357,8 +356,24 @@ export function extractPageFacts(
   };
 }
 
+/**
+ * The sitemap's alternates for one page, as its audit facts carry them:
+ * "no-sitemap" when the build has none, null when it lists none for it.
+ * Exported so a build can tell when a page's facts change though its HTML
+ * did not (the staged page store keys pages by what they are read from).
+ */
+export function pageSitemapAlternates(
+  page: Pick<AuditFactsPage, "path" | "url">,
+  hosts: SiteHosts,
+  sitemap: SitemapAlternates,
+): "no-sitemap" | readonly Alternate[] | null {
+  return sitemap === "no-sitemap"
+    ? "no-sitemap"
+    : (sitemap.get(resolvePathKey(page, hosts)) ?? null);
+}
+
 /** The page's own path key, as the sitemap's `<loc>` resolves to. */
-function resolvePathKey(page: AuditFactsPage, hosts: SiteHosts): string {
+function resolvePathKey(page: Pick<AuditFactsPage, "path" | "url">, hosts: SiteHosts): string {
   const r = resolveLink(page.path, page.url, hosts);
   return r.kind === "same-site" ? r.key : page.path;
 }

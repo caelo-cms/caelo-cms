@@ -9,6 +9,7 @@ import { describe, expect, it } from "bun:test";
 import {
   type ContentFeedDraftItem,
   type ContentFeedDraftItems,
+  FEED_CALL_BYTES,
   FEED_DRAFT_CALL_ITEMS,
 } from "@caelo-cms/plugin-sdk";
 import { draftCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
@@ -36,6 +37,21 @@ describe("draftCalls", () => {
     const calls = draftCalls(items([...loners, ...group]), unitOf);
     expect(calls.map((c) => c.pages.length)).toEqual([FEED_DRAFT_CALL_ITEMS - 1, 3]);
     expect(calls[1]?.pages.map((p) => p.id)).toEqual(["g1", "g2", "g3"]);
+  });
+
+  it("leaves room for the run inputs every call carries (Codex on #1845)", () => {
+    const big = (id: string): ContentFeedDraftItem<never> => ({
+      ...page(id),
+      ownRows: { notes: [{ id, text: "x".repeat(3_600) }] },
+    });
+    const all = Array.from({ length: 200 }, (_, i) => big(`p${i}`));
+    const size = (c: ContentFeedDraftItems) => Buffer.byteLength(JSON.stringify(c));
+    // Alone the 200 items fit one call; beside 320 KiB of run inputs they do not.
+    expect(draftCalls(items(all)).length).toBe(1);
+    const runBytes = 320 * 1024;
+    const calls = draftCalls(items(all), new Map(), runBytes);
+    expect(calls.length).toBeGreaterThan(1);
+    for (const c of calls) expect(size(c) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
   });
 
   it("splits by count alone without groups", () => {

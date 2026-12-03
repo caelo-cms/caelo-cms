@@ -491,7 +491,10 @@ export async function checkJournalMark(
  * saw? It has when no journal row of a transaction visible in `mark` lies
  * among the rows it has not seen ({@link unseenRows}); a transaction that
  * journaled nothing holds nothing. The Stage audit holds until each draft
- * subscriber's cursor has processed the journal up to the audit's mark.
+ * subscriber's cursor has processed the journal up to the audit's mark. A
+ * cursor garbage collection passed (`horizon` at or after its xmin,
+ * {@link journalHorizonSql}) has not: rows it never saw may be gone, and
+ * its consumer rebuilds first (`needsRebuild`).
  *
  * One statement for all of them, and none when each has seen every
  * transaction the mark saw. The rows are looked up through the primary
@@ -508,6 +511,7 @@ export async function journalSeenBy(
   tx: TransactionRunner,
   cursors: readonly string[],
   mark: string,
+  horizon: string | null,
 ): Promise<boolean[]> {
   const until = snapshotBounds(mark);
   const untilXmax = BigInt(until.xmax);
@@ -516,6 +520,10 @@ export async function journalSeenBy(
   const checks: { readonly at: number; readonly unseen: SQL }[] = [];
   for (const cursor of cursors) {
     const s = snapshotBounds(cursor);
+    if (horizon !== null && BigInt(horizon) >= BigInt(s.xmin)) {
+      out.push(false);
+      continue;
+    }
     const ranges: SQL[] = [];
     // At or past its xmax, below the mark's and not in flight for it.
     if (BigInt(s.xmax) < untilXmax) {

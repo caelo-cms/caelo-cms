@@ -40,6 +40,7 @@ export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
   type AuditFactsPage,
   extractPageFacts,
+  pageSitemapAlternates,
   parseSitemapAlternates,
   type SitemapAlternates,
 } from "./audit-facts/page-facts.js";

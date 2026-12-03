@@ -98,7 +98,7 @@ import {
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { hostInstanceId } from "../runtime-health.js";
 import { storeAnswer } from "./answers.js";
-import { readRunInputs } from "./reader.js";
+import { readRunInputs, runInputCallBytes } from "./reader.js";
 import {
   feedConfigReader,
   feedDigestOf,
@@ -812,7 +812,12 @@ async function itemsOf(
 export function draftCalls(
   items: ContentFeedDraftItems,
   unitOf: ReadonlyMap<string, string> = new Map(),
+  runBytes = 0,
 ): ContentFeedDraftItems[] {
+  // The run inputs travel with every call (`runInputCallBytes`): the items
+  // get what is left, as the stage feed's batches do (Codex on #1845: a
+  // sandboxed subscriber's call passed the sandbox's message limit).
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
   const out: ContentFeedDraftItems[] = [];
   type Call = { [K in DraftKind]: ContentFeedDraftItem<unknown>[] } & {
     ownRowChanges: ContentFeedOwnRowChange[];
@@ -847,8 +852,7 @@ export function draftCalls(
         end++;
       const part = list.slice(i, end);
       const size = part.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0);
-      if (n > 0 && (n + part.length > FEED_DRAFT_CALL_ITEMS || bytes + size > FEED_CALL_BYTES))
-        flush();
+      if (n > 0 && (n + part.length > FEED_DRAFT_CALL_ITEMS || bytes + size > room)) flush();
       for (const item of part) {
         // A unit larger than a call is split after all.
         if (n > 0 && n === FEED_DRAFT_CALL_ITEMS) flush();
@@ -862,7 +866,7 @@ export function draftCalls(
   // A plugin's own written rows are few (a tool's writes): with the first call.
   for (const change of items.ownRowChanges) {
     const size = Buffer.byteLength(JSON.stringify(change));
-    if (n > 0 && (n === FEED_DRAFT_CALL_ITEMS || bytes + size > FEED_CALL_BYTES)) flush();
+    if (n > 0 && (n === FEED_DRAFT_CALL_ITEMS || bytes + size > room)) flush();
     (cur as unknown as { ownRowChanges: ContentFeedOwnRowChange[] }).ownRowChanges.push(change);
     n++;
     bytes += size;
@@ -1079,7 +1083,7 @@ export async function deliverDraft(input: {
         input.contents,
         input.branchId,
       );
-      for (const part of draftCalls(items, unitOf)) {
+      for (const part of draftCalls(items, unitOf, runInputCallBytes(t.sub, t.run))) {
         calls++;
         if (!(await settle(t, await callDraft(t.sub, argsOf(t, { items: part }), input.kind), 1)))
           break;
