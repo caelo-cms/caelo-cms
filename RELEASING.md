@@ -445,6 +445,23 @@ cosign verify-blob --bundle release-manifest.json.sigstore.json \
   release-manifest.json
 ```
 
+### Withdrawing a release
+
+A release that turned out broken can be withdrawn from automatic
+installs (#1910): installs with automatic updates take the newest release
+whose soak period is over, which may be an older one than the newest. Add
+it to `release-withdrawn.json` in a PR, with one sentence why:
+
+```json
+[{ "version": "0.12.22", "reason": "Search stopped answering on Cloud Run; 0.12.24 fixes it." }]
+```
+
+The next release signs the whole list into its manifest (`withdrawn`),
+and from then on no install's scheduler queues the withdrawn release; the
+Owner can still install it by hand. The cut refuses entries that are not
+older than the release being cut, pre-releases and repeats. The list only
+grows. Details: [`docs/dev/release-manifest.md`](./docs/dev/release-manifest.md#withdrawn-releases-withdrawn-1910).
+
 ### Security releases
 
 `security: true` is the only thing that lets an Owner's "auto-install

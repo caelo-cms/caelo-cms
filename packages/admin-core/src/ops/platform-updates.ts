@@ -25,6 +25,7 @@ import { z } from "zod";
 import { recordAuditFromCtx } from "../audit.js";
 import {
   RELEASE_CHECK_COOLDOWN_MS,
+  recentReleasesSchema,
   releaseCheckCooldownMessage,
   releaseCheckOutcomeSchema,
   writeReleaseCheck,
@@ -46,6 +47,12 @@ const platformUpdateStatus = z.object({
   publishedAt: z.string().nullable(),
   /** When the release check last ran; null when it has never run since the admin was installed. */
   checkedAt: z.string().nullable(),
+  /**
+   * #1910 — the stable releases the last check listed, newest first, with
+   * their publish dates; null when the last check failed or predates the
+   * list. The auto-update scheduler weighs those newer than this install.
+   */
+  recentReleases: recentReleasesSchema.nullable(),
   /**
    * The newest release raises the infrastructure contract over the running
    * release, so the in-admin upgrader cannot install it (#817; read from the
@@ -85,7 +92,8 @@ export const platformUpdateStatusOp = defineOperation({
              END AS checked_at,
              latest_infra_change,
              infra_change_from,
-             latest_owner_action
+             latest_owner_action,
+             recent_releases
         FROM release_check_cache
        WHERE id = 1
     `)) as unknown as {
@@ -97,6 +105,7 @@ export const platformUpdateStatusOp = defineOperation({
       latest_infra_change: boolean | null;
       infra_change_from: string | null;
       latest_owner_action: string | null;
+      recent_releases: unknown;
     }[];
     const r = rows[0];
     if (!r) {
@@ -111,6 +120,15 @@ export const platformUpdateStatusOp = defineOperation({
     }
     const upgradeAvailable =
       r.latest_version !== null && isNewerVersion(r.latest_version, CAELO_VERSION);
+    const recent =
+      r.recent_releases === null ? null : recentReleasesSchema.safeParse(r.recent_releases);
+    if (recent !== null && !recent.success) {
+      return err({
+        kind: "HandlerError",
+        operation: "platform_updates.status",
+        message: `release_check_cache.recent_releases does not parse (${recent.error.issues[0]?.message ?? "invalid"}); "Check now" on Settings → Updates rewrites it.`,
+      });
+    }
     return ok({
       installedVersion: CAELO_VERSION,
       latestVersion: r.latest_version,
@@ -119,6 +137,7 @@ export const platformUpdateStatusOp = defineOperation({
       releaseNotes: r.release_notes,
       publishedAt: r.published_at,
       checkedAt: r.checked_at,
+      recentReleases: recent === null ? null : recent.data,
       // Decided against another release (the install was upgraded since the
       // check): not known for this one until the next check.
       infraChange:

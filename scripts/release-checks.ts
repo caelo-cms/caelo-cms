@@ -21,6 +21,7 @@ import { compareSemver } from "../packages/provisioning/src/release-manifest.ts"
 import {
   OWNER_ACTION_MAX_CHARS,
   type ReleasePlugin,
+  type ReleaseWithdrawal,
 } from "../packages/shared/src/release-manifest.ts";
 import {
   formatFindings,
@@ -28,6 +29,7 @@ import {
   outOfOrderMigrationsSince,
 } from "./migration-lint.ts";
 import { shippedReleasePlugins } from "./release-plugins.ts";
+import { checkWithdrawn, RELEASE_WITHDRAWN_PATH, readWithdrawn } from "./release-withdrawn.ts";
 
 /** Repo-relative path of the release-cut declaration. */
 export const RELEASE_META_PATH = "release-meta.json";
@@ -467,6 +469,8 @@ export interface ReleaseCheckResult {
   readonly lastContractVersion: string | null;
   /** #1894 — the shipped plugins the manifest names (empty when projecting them failed: an error). */
   readonly plugins: readonly ReleasePlugin[];
+  /** #1910 — the releases withdrawn from automatic installs (`release-withdrawn.json`). */
+  readonly withdrawn: readonly ReleaseWithdrawal[];
 }
 
 /**
@@ -542,7 +546,25 @@ export async function runReleaseChecks(
       `the shipped plugins cannot be described in the release manifest: ${e instanceof Error ? e.message : String(e)}`,
     );
   }
-  return { errors, warnings, previousTag, contractMigrations, lastContractVersion, plugins };
+  // #1910 — the withdrawal list goes into the signed manifest whole.
+  let withdrawn: ReleaseWithdrawal[] = [];
+  try {
+    withdrawn = readWithdrawn(opts.repoRoot);
+    errors.push(...checkWithdrawn(withdrawn, meta.version));
+  } catch (e) {
+    errors.push(
+      `${RELEASE_WITHDRAWN_PATH} cannot be read: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  return {
+    errors,
+    warnings,
+    previousTag,
+    contractMigrations,
+    lastContractVersion,
+    plugins,
+    withdrawn,
+  };
 }
 
 /**
