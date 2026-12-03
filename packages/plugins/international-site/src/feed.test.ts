@@ -513,6 +513,13 @@ describe("the content-feed handler's last call", () => {
     expect(answer.requestFullPass).toBeUndefined();
   });
 
+  it("drops the notes of pages that left on a call before the final one (Codex on #1845)", () => {
+    // More pages gone than one call takes come first, in calls of their own.
+    const answer = judge(call([], { final: false, removed: [PRICES_DE] }));
+    expect(answer.rows?.[PAGE_AUDIT_TABLE]).toEqual({ delete: [{ page_id: PRICES_DE }] });
+    expect(answer.rows?.settings).toBeUndefined();
+  });
+
   it("asks for every page again when a Stage finds the glossary or the kept texts changed", () => {
     const before = [{ key: FEED_INPUTS_KEY, value: { mark: "an older mark" } }];
     const staged = judge(call([], { final: true, settings: before }));

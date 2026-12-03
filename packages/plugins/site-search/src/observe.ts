@@ -324,19 +324,21 @@ export async function observe(ctx: Ctx, args: ContentFeedArgs): Promise<ObserveR
   const notes: string[] = [];
   let pageProfile: Record<string, unknown> | undefined;
   let anchorProfile: Record<string, unknown> | undefined;
+  // Pages gone come on the last calls of a Stage or a pass, the final one
+  // included (at most FEED_REMOVED_PER_CALL a call).
+  if (args.removed.length > 0) {
+    pageDeletes.push(...args.removed);
+    // What the page said goes. What other pages and blocks say about it
+    // stays with them (their digests describe it): the search ignores a
+    // link to a page the index does not hold, and when the page comes
+    // back, the links to it count again without anyone rewriting them.
+    anchorReplaces.push({
+      field: "source",
+      values: args.removed.map((id) => `p:${id}`),
+      docs: [],
+    });
+  }
   if (args.final) {
-    if (args.removed.length > 0) {
-      pageDeletes.push(...args.removed);
-      // What the page said goes. What other pages and blocks say about it
-      // stays with them (their digests describe it): the search ignores a
-      // link to a page the index does not hold, and when the page comes
-      // back, the links to it count again without anyone rewriting them.
-      anchorReplaces.push({
-        field: "source",
-        values: args.removed.map((id) => `p:${id}`),
-        docs: [],
-      });
-    }
     const goneModules = args.placementChanges.filter((c) => c.after === 0);
     if (goneModules.length > 0)
       anchorReplaces.push({

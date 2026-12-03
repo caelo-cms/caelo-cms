@@ -128,6 +128,13 @@ export type PageFeedDetail = (typeof PAGE_FEED_DETAILS)[number];
 export const FEED_CALL_PAGES = 200;
 /** The bytes one call's pages may take: an installed plugin's call crosses the sandbox's 1 MB line. */
 export const FEED_CALL_BYTES = 768 * 1024;
+/**
+ * Pages gone (`removed`) one call hands over at most. A handler deletes
+ * what it keeps of each one, an entry per page in each of its tables, and
+ * an answer's delete list takes 10,000: more pages gone than that come in
+ * calls of their own before the final call (Codex on #1845).
+ */
+export const FEED_REMOVED_PER_CALL = 5000;
 /** Other pages one answer's `needs` may name. */
 export const FEED_NEEDS_PAGES_MAX = 200;
 /** Values per own table one answer's `needs` may name. */
@@ -692,7 +699,12 @@ export interface ContentFeedArgs {
    * Empty without such a table.
    */
   readonly linkedRows: Readonly<Record<string, readonly ContentFeedRow[]>>;
-  /** Pages the plugin saw before that are gone (final call only). */
+  /**
+   * Pages the plugin saw before that are gone, on the last calls of a
+   * Stage or a full pass: at most {@link FEED_REMOVED_PER_CALL} a call.
+   * More come first, in calls of their own (no pages, `final` false); the
+   * final call carries the rest. Remove what you keep of them on any call.
+   */
   readonly removed: readonly string[];
   /** Placement counts that changed (final call only). */
   readonly placementChanges: readonly PlacementChange[];

@@ -33,6 +33,7 @@ import {
   FEED_FINDINGS_PER_PAGE,
   FEED_NEEDS_KEYS_MAX,
   FEED_NEEDS_PAGES_MAX,
+  FEED_REMOVED_PER_CALL,
   type PageOutputFacts,
   type PlacementChange,
   type PluginAuditFinding,
@@ -775,7 +776,30 @@ function largestGroup(
   return best;
 }
 
-/** The last call of a Stage or a full pass: pages gone and placement counts changed. */
+/** The bytes one id of `removed` takes in a call's JSON: a quoted uuid and its comma. */
+const REMOVED_ID_BYTES = 40;
+
+/**
+ * The shares of `removed` the last calls carry: at most
+ * {@link FEED_REMOVED_PER_CALL} ids, and no more bytes than a call has
+ * beside its run inputs (`runBytes`, as {@link feedBatches} counts them).
+ * The last share, empty when no page is gone, goes with the final call.
+ */
+export function removedShares(removed: readonly string[], runBytes: number): string[][] {
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
+  const perCall = Math.min(FEED_REMOVED_PER_CALL, Math.floor(room / REMOVED_ID_BYTES));
+  const shares: string[][] = [];
+  for (let i = 0; i < removed.length; i += perCall) shares.push(removed.slice(i, i + perCall));
+  return shares.length > 0 ? shares : [[]];
+}
+
+/**
+ * The last calls of a Stage or a full pass: the pages gone, in shares a
+ * call and its answer can hold (Codex on #1845: a Stage that removed more
+ * pages than an answer's delete list takes failed every plugin's final
+ * call), then the final call with the rest and the placement counts that
+ * changed.
+ */
 export async function callFinal(
   target: FeedTarget,
   base: {
@@ -786,18 +810,43 @@ export async function callFinal(
   removed: readonly string[],
   placementChanges: readonly PlacementChange[],
 ): Promise<string | null> {
-  const answer = await callHandler(
-    target,
-    argsOf(target, base, { final: true, removed, placementChanges }),
-    base.runId,
-  );
+  const shares = removedShares(removed, runInputCallBytes(target.sub, target.run));
+  for (const [i, share] of shares.entries()) {
+    const error = await callLast(
+      target,
+      base,
+      i === shares.length - 1
+        ? { final: true, removed: share, placementChanges }
+        : { removed: share },
+    );
+    if (error !== null) return error;
+  }
+  return null;
+}
+
+/** One of the last calls ({@link callFinal}); the reason it failed, or null. */
+async function callLast(
+  target: FeedTarget,
+  base: {
+    readonly runId: string | null;
+    readonly pass: ContentFeedPassProgress | null;
+    readonly publishedPageCount: number;
+  },
+  part: {
+    readonly final?: true;
+    readonly removed: readonly string[];
+    readonly placementChanges?: readonly PlacementChange[];
+  },
+): Promise<string | null> {
+  const answer = await callHandler(target, argsOf(target, base, part), base.runId);
   if (answer instanceof Error) return answer.message;
+  const call = part.final ? "its final call" : "a call that hands it only pages gone";
   const needs = needsOf(target.sub.plugin.slug, answer);
   if (typeof needs === "string") return needs;
   if (needs)
-    return `plugin "${target.sub.plugin.slug}": its content-feed handler named needs on its final call, which has no pages to fetch them for — ask on the call of the page that needs them`;
+    return `plugin "${target.sub.plugin.slug}": its content-feed handler named needs on ${call}, which has no pages to fetch them for — ask on the call of the page that needs them`;
   if ((answer.findings ?? []).length > 0)
-    return `plugin "${target.sub.plugin.slug}": its content-feed handler answered findings on its final call, which gives it no page — answer a page's findings on the call that gives the page; a check that spans pages belongs in its siteAuditOperation`;
+    return `plugin "${target.sub.plugin.slug}": its content-feed handler answered findings on ${call}, which gives it no page — answer a page's findings on the call that gives the page; a check that spans pages belongs in its siteAuditOperation`;
   try {
     await storeAnswer(target.sub.plugin, target.query, base.runId, answer);
     // A Stage's last call may ask for every page again, which counts at

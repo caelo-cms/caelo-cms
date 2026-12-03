@@ -108,7 +108,8 @@ export function feedPageIndex(args: ContentFeedArgs): ContentFeedAnswer {
       continue;
     upsert.push({ key: { page_id }, values });
   }
-  const remove = args.final ? args.removed.map((page_id) => ({ page_id })) : [];
+  // Pages gone come on the last calls of a Stage or a pass, the final one included.
+  const remove = args.removed.map((page_id) => ({ page_id }));
   if (upsert.length === 0 && remove.length === 0) return {};
   return {
     rows: {

@@ -11,7 +11,7 @@
  *     operation behind a plugin handle is refused for every plugin;
  *   - #1843: a draft-feed subscription to the plugin's own table gets an
  *     item for a main write on main and for a chat write on that chat's
- *     branch (its answer lands on the branch);
+ *     branch (its answer lands on the branch), with its run inputs;
  *   - a draft subscription without the cms_admin receipt is refused, and so
  *     is a manifest that still declares the removed `changeConsumer`.
  *
@@ -296,6 +296,9 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
           subscriptions: [
             { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
           ],
+          // Codex on #1845: a subscriber to its own rows alone has no item
+          // kind; its run inputs are read all the same.
+          runInputs: { ownTables: ["seen"] },
         },
       },
       `export default {slug:"${SLUG}",version:"1.0.0",tier:2,operations:{
@@ -304,6 +307,7 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
         // on the call's branch.
         feed: async (_ctx, args) => {
           if (args.feed !== "draft") return undefined;
+          if (!Array.isArray(args.run.ownTables.seen)) throw new Error("its run input did not come");
           const ids = args.ownRowChanges.filter((c) => c.table === "notes" && c.row).map((c) => c.id);
           if (ids.length === 0) return undefined;
           const branch = args.branchId ?? "main";

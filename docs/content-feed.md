@@ -61,7 +61,7 @@ On 2026-12-01 a full Stage audit on a 331-page site in two languages gave up thr
 
 ### A call and its answer
 
-`ContentFeedArgs`: `feed`, `subscription`, `runId` (the Stage whose build delivers the call, or null in a full pass), `pass` (the full pass's progress, or null), `pages` (the items, in calls of at most 200 pages and 768 KB), `linkedRows` (the plugin's rows of the pages these pages link to, "Linked pages" below), `run` (the run inputs), `more` (the answer to `needs`, below), `publishedPageCount`, and on the last call `final: true` with `removed` (pages the plugin saw before that are gone) and `placementChanges`.
+`ContentFeedArgs`: `feed`, `subscription`, `runId` (the Stage whose build delivers the call, or null in a full pass), `pass` (the full pass's progress, or null), `pages` (the items, in calls of at most 200 pages and 768 KB), `linkedRows` (the plugin's rows of the pages these pages link to, "Linked pages" below), `run` (the run inputs), `more` (the answer to `needs`, below), `publishedPageCount`, and on the last call `final: true` with `removed` (pages the plugin saw before that are gone) and `placementChanges`. `removed` takes at most 5,000 ids a call (`FEED_REMOVED_PER_CALL`, fewer when the run inputs leave less room): an answer's delete list takes 10,000, so a Stage that removed more pages hands the rest over first, in calls of their own (no pages, `final: false`), and the final call carries what is left. A handler removes what it keeps of the pages gone on any call.
 
 Each `ContentFeedPage` carries `pageId`, its `output`, `settings` and `audit` when subscribed, and `ownRows` per table.
 

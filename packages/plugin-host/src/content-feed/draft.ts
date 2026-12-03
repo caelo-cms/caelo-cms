@@ -995,10 +995,15 @@ interface DraftTarget {
 async function runInputsOf(sub: DraftSubscriber, query: HostAdminQuery | null) {
   const declared = sub.plugin.definition.contentFeed?.runInputs;
   if (!declared) return { lists: {}, listsByRole: {}, ownTables: {} };
-  const asPage: PageSubscriber = {
-    plugin: sub.plugin,
-    subscription: [...sub.kinds.values()][0] as ContentFeedSubscription,
-  };
+  // Any of its draft subscriptions names the feed whose run inputs these
+  // are; a plugin that subscribes only to its own rows has no kind (Codex
+  // on #1845).
+  const subscription = [...sub.kinds.values()][0] ?? sub.own;
+  if (!subscription)
+    throw new Error(
+      `plugin "${sub.plugin.slug}" has no draft subscription — this is a fault in Caelo; report it with bug_report`,
+    );
+  const asPage: PageSubscriber = { plugin: sub.plugin, subscription };
   return readRunInputs(asPage, feedConfigReader(sub.plugin, null), query);
 }
 
