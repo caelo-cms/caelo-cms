@@ -68,7 +68,7 @@ export const languageSwitcherTemplate: PluginModuleTemplate = {
     ".language-switcher:not(:has(li + li)){display:none}",
     ".language-switcher ul{display:flex;flex-wrap:wrap;gap:.75rem;list-style:none;margin:0;padding:0}",
     ".language-switcher a{color:inherit}",
-    '.language-switcher a[aria-current="page"]{font-weight:600;text-decoration:none}',
+    '.language-switcher a[aria-current="page"]{font-weight:700;text-decoration:none}',
   ].join("\n"),
   fields: [
     {
