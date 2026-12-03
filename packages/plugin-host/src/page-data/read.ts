@@ -87,6 +87,15 @@ export interface ReadDeclaredSourcesInput {
    * map lacks is not shipped, and an entry linking it is dropped.
    */
   readonly pageUrls: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * Each page's own absolute public URL, from core's one builder (the URL
+   * composition's host slot included), for a site that serves more than
+   * one host (a language on its own subdomain or domain). A page link to
+   * a page on another host than the rendered page's is then that absolute
+   * URL: a relative path would stay on the visitor's host. Absent (the
+   * preview, a re-render): every page link is the page's path.
+   */
+  readonly publicUrls?: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
 }
 
 /** A plain SQL identifier, quoted. Declarations are checked, so a bad one is a host bug. */
@@ -207,6 +216,11 @@ export async function readDeclaredSources(
     }
   }
   const urls = linked.size > 0 ? await input.pageUrls([...linked]) : new Map<string, string>();
+  const absolute =
+    linked.size > 0 && input.publicUrls
+      ? await input.publicUrls([...new Set([...linked, ...input.pageIds])])
+      : null;
+  const links: PageLinks = { urls, absolute };
 
   for (const use of input.uses) {
     const name = use.source.name;
@@ -221,7 +235,7 @@ export async function readDeclaredSources(
     if (!("table" in from)) {
       const row = use.configRow ?? {};
       for (const pageId of input.pageIds) {
-        const entry = entryOf(use, "config", row, pageId, urls);
+        const entry = entryOf(use, "config", row, pageId, links);
         (entries.get(pageId) as Record<string, PluginSourceEntry[]>)[name] =
           entry === null ? [] : [entry];
         (keys.get(pageId) as Record<string, string | null>)[name] = null;
@@ -229,6 +243,11 @@ export async function readDeclaredSources(
       continue;
     }
     const rows = rowsBySource.get(name) ?? [];
+    const key = from.key;
+    const linksItsGroup =
+      key !== "site" &&
+      "group" in key &&
+      Object.values(use.source.fields).some((f) => "pageLink" in f && f.pageLink === key.page);
     const byPage = new Map<string, ReadRow[]>();
     if (from.key === "site") {
       for (const pageId of input.pageIds) byPage.set(pageId, rows);
@@ -253,8 +272,12 @@ export async function readDeclaredSources(
         });
       }
       const out: PluginSourceEntry[] = [];
-      for (const r of pageRows.slice(0, from.max)) {
-        const entry = entryOf(use, String(r.row.id), r.row, pageId, urls);
+      // A page the render ships at no address of its own (the site's 404
+      // page, served as /404.html) is no member of its group's links: it
+      // shows none, as no other member links it.
+      const unlisted = linksItsGroup && !links.urls.has(pageId);
+      for (const r of unlisted ? [] : pageRows.slice(0, from.max)) {
+        const entry = entryOf(use, String(r.row.id), r.row, pageId, links);
         if (entry !== null) out.push(entry);
       }
       (entries.get(pageId) as Record<string, PluginSourceEntry[]>)[name] = out;
@@ -450,6 +473,36 @@ function isoDate(value: unknown): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/** The page links of one read: each shipped page's path, and its absolute URL when hosts may differ. */
+interface PageLinks {
+  readonly urls: ReadonlyMap<string, string>;
+  readonly absolute: ReadonlyMap<string, string> | null;
+}
+
+/** The origin of an absolute URL, or null for anything else. */
+function originOf(url: string | undefined): string | null {
+  if (url === undefined) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The link from `pageId` to `target`: its path on the same host, its
+ * absolute URL when the two pages are served from different hosts.
+ */
+function pageHref(links: PageLinks, target: string, pageId: string, path: string): string {
+  if (links.absolute === null) return path;
+  const to = links.absolute.get(target);
+  const toOrigin = originOf(to);
+  const fromOrigin = originOf(links.absolute.get(pageId));
+  return to !== undefined && toOrigin !== null && fromOrigin !== null && toOrigin !== fromOrigin
+    ? to
+    : path;
+}
+
 /**
  * One entry of a source on `pageId`: every field's value checked and
  * owned by the plugin. Null when a page link names a page the render
@@ -460,7 +513,7 @@ function entryOf(
   id: string,
   row: Readonly<Record<string, unknown>>,
   pageId: string,
-  urls: ReadonlyMap<string, string>,
+  links: PageLinks,
 ): PluginSourceEntry | null {
   const values: Record<string, unknown> = {};
   for (const [name, f] of Object.entries(use.source.fields)) {
@@ -470,9 +523,9 @@ function entryOf(
       if (target === null || target === undefined) {
         value = null;
       } else {
-        const url = urls.get(String(target));
+        const url = links.urls.get(String(target));
         if (url === undefined) return null;
-        value = { href: url };
+        value = { href: pageHref(links, String(target), pageId, url) };
       }
     } else if ("isCurrentPage" in f) {
       value = row[f.isCurrentPage] === pageId;

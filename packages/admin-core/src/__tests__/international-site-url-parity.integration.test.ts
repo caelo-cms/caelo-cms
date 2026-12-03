@@ -2,10 +2,12 @@
 
 /**
  * #590 — one URL builder. For every page and locale, the canonical, the
- * sitemap `<loc>`, every hreflang / x-default href and every language
- * switcher href must be byte-identical — for both deploy-target page URL
- * styles and for host-strategy locales — on the static build AND in the
- * editor preview.
+ * sitemap `<loc>` and every hreflang / x-default href must be
+ * byte-identical — for both deploy-target page URL styles and for
+ * host-strategy locales — on the static build AND in the editor preview.
+ * The language switcher (a declared source since epic #1893) links each
+ * version by core's page link: the canonical's path, root-relative, so a
+ * Stage on its own host links that host.
  *
  * The regression this pins: the plugin built hreflang as
  * `base + current_path` while core's canonical followed the target's
@@ -25,7 +27,6 @@ import {
   resetPluginHost,
   resolveListSources,
   runPluginOperation,
-  runPluginStaticRender,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
@@ -185,6 +186,35 @@ function canonicalOf(html: string): string {
   return m[1];
 }
 
+/**
+ * The switcher's links per language (epic #1893): core's page links, the
+ * canonical's path without the origin. A link between the hosts of the
+ * subdomain / domain strategies is not covered yet (plugin README), so the
+ * host-strategy version is linked by its path too.
+ */
+async function switcherLinks(style: PageUrlStyle): Promise<Map<string, Record<string, string>>> {
+  const lists = await resolveListSources(
+    pages.map((p) => p.id),
+    MAIN_RENDER,
+    style,
+    "read",
+  );
+  return new Map(
+    pages.map((p) => [
+      p.id,
+      Object.fromEntries(
+        (lists.get(p.id)?.language_links ?? []).map((i) => [
+          String(plain(i.values.locale)),
+          (plain(i.values.href) as { href: string }).href,
+        ]),
+      ),
+    ]),
+  );
+}
+
+const pathsOf = (urls: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(urls).map(([code, url]) => [code, new URL(url).pathname]));
+
 function hreflangsOf(html: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const m of html.matchAll(/<link rel="alternate" hreflang="([^"]+)" href="([^"]+)"/g)) {
@@ -257,33 +287,9 @@ describe("#590 — canonical, sitemap, hreflang and switcher share one URL build
         }
       }
 
-      // --- language switcher (data list + ready-made markup) -------------
-      const lists = await resolveListSources(
-        pages.map((p) => p.id),
-        MAIN_RENDER,
-        style,
-        "skip",
-      );
-      for (const p of pages) {
-        const items = lists.get(p.id)?.language_links ?? [];
-        expect(
-          Object.fromEntries(
-            items.map((i) => [
-              plain(i.values.locale),
-              (plain(i.values.href) as { href: string }).href,
-            ]),
-          ),
-        ).toEqual(expected);
-      }
-      const selector = await runPluginStaticRender({
-        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-        pluginSlug: "international-site",
-        pageId: pages[1]?.id ?? "",
-        pageUrlStyle: style,
-        lang: "de",
-      });
-      for (const href of Object.values(expected)) {
-        expect(selector).toContain(`<a href="${href}"`);
+      // --- language switcher: the canonical's path, per URL style ---------
+      for (const links of (await switcherLinks(style)).values()) {
+        expect(links).toEqual(pathsOf(expected));
       }
 
       // --- editor preview: same URLs as the build ------------------------
@@ -340,29 +346,11 @@ describe("#590 — canonical, sitemap, hreflang and switcher share one URL build
       expect(hreflangsOf(html)).toEqual(allAlternates);
     }
 
-    const urlContext = { siteBaseUrl: STAGING, pageUrlStyle: style };
-    const lists = await localBuildPluginServices.resolveListSources(
-      pages.map((p) => p.id),
-      urlContext,
-    );
-    for (const p of pages) {
-      const items = lists.get(p.id)?.language_links ?? [];
-      expect(
-        Object.fromEntries(
-          items.map((i) => [
-            plain(i.values.locale),
-            (plain(i.values.href) as { href: string }).href,
-          ]),
-        ),
-      ).toEqual(expected);
+    // The switcher names no host at all (epic #1893): on the staging host
+    // its links stay there.
+    for (const links of (await switcherLinks(style)).values()) {
+      expect(links).toEqual(pathsOf(expected));
     }
-    const selector = await localBuildPluginServices.staticRender(
-      "international-site",
-      pages[1]?.id ?? "",
-      { ...urlContext, lang: "de", runId: crypto.randomUUID() },
-    );
-    for (const href of Object.values(expected)) expect(selector).toContain(`<a href="${href}"`);
-    expect(selector).not.toContain(`href="${BASE}/`);
   }, 60_000);
 
   it("pages.resolve_public_urls refuses AI actors and stale ids with a next step", async () => {

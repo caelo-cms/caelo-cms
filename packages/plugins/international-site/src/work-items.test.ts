@@ -92,7 +92,7 @@ function world() {
   const writes: unknown[] = [];
 
   // The host's read rule in front of list() (#1536).
-  const q = indexCheckedQuery(plugin, "adminSchema", {
+  const q = indexCheckedQuery(plugin, "tables", {
     insert: async (table: string, data: Record<string, unknown>) => {
       const id = `row-${nextId++}`;
       const rows = tables[table] ?? [];

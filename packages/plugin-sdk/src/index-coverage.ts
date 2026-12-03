@@ -32,6 +32,7 @@ import {
   type PluginTables,
   tableHasDraft,
   tableHasEnvironment,
+  tableHasOutsideTwin,
 } from "./tables.js";
 
 /** The columns one `list()` reads by. */
@@ -194,6 +195,35 @@ export function tableIndexLeads(decl: PluginTableDecl): IndexLeads {
   return { any, ordered };
 }
 
+/**
+ * Epic #1893 — the first columns of the indexes on a format-2 table's
+ * outside twin, which a visitor call reads (`outsideTablesFromSpec`): `id`
+ * and every `outside` index. The pending and claim indexes serve the
+ * collect, never a visitor's read, and are left out.
+ */
+export function outsideTableIndexLeads(decl: PluginTableDecl): IndexLeads {
+  const any = new Set<string>(["id"]);
+  const ordered = new Set<string>(["id"]);
+  for (const index of normalizeTableIndexes(decl.indexes)) {
+    const lead = index.columns[0];
+    if (lead === undefined || !index.outside) continue;
+    any.add(lead);
+    if (index.method === "btree") ordered.add(lead);
+  }
+  return { any, ordered };
+}
+
+/** The keys of a list filter that name no column. */
+const LIST_RESERVED_KEYS: ReadonlySet<string> = new Set([
+  "limit",
+  "orderBy",
+  "orderDir",
+  "since",
+  "before",
+  "anyOf",
+  "afterId",
+]);
+
 /** The parts of a plugin definition the read rule needs. */
 export interface IndexedStorageManifest {
   readonly schema: Readonly<Record<string, Readonly<Record<string, string>>>>;
@@ -211,8 +241,10 @@ export interface IndexedStorageManifest {
  * operation fails with, so a test that reaches the read fails before the
  * plugin ships (#1536). Other methods pass through.
  *
- * A plugin of manifest format 2 passes the zone `"tables"`: its
- * `ctx.adminQuery` reads every one of its `tables` ({@link tableIndexLeads}).
+ * A plugin of manifest format 2 passes the zone `"tables"` for its
+ * `ctx.adminQuery`, which reads every one of its `tables`
+ * ({@link tableIndexLeads}), and `"outside"` for a visitor call's
+ * `ctx.query`, which reads the outside twins ({@link outsideTableIndexLeads}).
  *
  * @example
  * ```ts
@@ -223,28 +255,64 @@ export interface IndexedStorageManifest {
  */
 export function indexCheckedQuery<Q extends { list: (...args: never[]) => Promise<unknown> }>(
   manifest: IndexedStorageManifest,
-  zone: PluginStorageZone | "tables",
+  zone: PluginStorageZone | "tables" | "outside",
   inner: Q,
 ): Q {
-  const family = zone === "schema" ? "plugin_public_storage" : "plugin_storage";
+  const family =
+    zone === "schema" || zone === "outside" ? "plugin_public_storage" : "plugin_storage";
+  /**
+   * The host's column rule for `ctx.adminQuery.list` on a format-2 table:
+   * a filter names declared columns, `created_at` and (on a table with
+   * live and staging rows) `environment`; `id` only inside `anyOf` and as
+   * `orderBy` (one row by id: `readByKeys(table, "id", [id])`).
+   */
+  const checkAdminColumns = (
+    label: string,
+    table: string,
+    filter: Readonly<Record<string, unknown>>,
+  ) => {
+    const decl = manifest.tables?.[table];
+    if (!decl) return;
+    const columns = new Set([
+      ...Object.keys(decl.columns),
+      "created_at",
+      ...(tableHasEnvironment(decl) ? ["environment"] : []),
+    ]);
+    const refuse = (column: string) => {
+      throw new Error(
+        `${label}: column "${column}" not declared in tables.${table}${column === "id" ? ' (one row by id: readByKeys(table, "id", [id]))' : ""}`,
+      );
+    };
+    for (const [key, value] of Object.entries(filter)) {
+      if (key === "anyOf" && value !== null && typeof value === "object") {
+        for (const c of Object.keys(value)) if (c !== "id" && !columns.has(c)) refuse(c);
+      } else if (key === "orderBy") {
+        if (value !== "id" && !columns.has(String(value))) refuse(String(value));
+      } else if (!LIST_RESERVED_KEYS.has(key) && !columns.has(key)) refuse(key);
+    }
+  };
   const leadsOf = (label: string, table: string): IndexLeads => {
-    if (zone === "tables") {
+    if (zone === "tables" || zone === "outside") {
       const decl = manifest.tables?.[table];
-      if (!decl) throw new Error(`${label}: table "${table}" is not declared in tables`);
-      return tableIndexLeads(decl);
+      if (!decl || (zone === "outside" && !tableHasOutsideTwin(decl)))
+        throw new Error(
+          `${label}: table "${table}" is not declared in tables${zone === "outside" ? " with an outside twin" : ""}`,
+        );
+      return zone === "tables" ? tableIndexLeads(decl) : outsideTableIndexLeads(decl);
     }
     const columns = (zone === "schema" ? manifest.schema : (manifest.adminSchema ?? {}))[table];
     if (!columns) throw new Error(`${label}: table "${table}" is not declared in ${zone}`);
     return declaredIndexLeads({ zone, columns, indexes: manifest.indexes, table });
   };
   const check = (label: string, table: string, filter: Readonly<Record<string, unknown>>) => {
+    if (zone === "tables") checkAdminColumns(label, table, filter);
     const leads = leadsOf(label, table);
     const access = listAccessOfFilter(filter);
     if (readsByColumn(access)) {
       const refusal = listIndexRefusal({
         label,
-        // The host words a format-2 refusal as its private zone's.
-        zone: zone === "tables" ? "adminSchema" : zone,
+        // The host words a format-2 refusal as the zone its handle reaches.
+        zone: zone === "tables" ? "adminSchema" : zone === "outside" ? "schema" : zone,
         table,
         leads,
         access,

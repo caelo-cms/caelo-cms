@@ -45,6 +45,8 @@ import { PAGE_AUDIT_TABLE, type PageAuditRow } from "./feed.js";
 import type { PageVariantRow } from "./index.js";
 import { listFindings, loadListTranslationState } from "./list-translation-ops.js";
 import { pendingPropertyMoves } from "./page-prop-move.js";
+import { LANGUAGE_SWITCHER_TEMPLATE } from "./switcher.js";
+import { variantLabelFindings } from "./variant-labels.js";
 
 /** Most findings one answer may carry (the SDK contract). */
 const MAX_FINDINGS_PER_ANSWER = 499;
@@ -125,6 +127,35 @@ async function unmovedPropertyTranslationsFinding(deps: ChromeDeps): Promise<Plu
   ];
 }
 
+/** The placeholder manifest format 1 baked the switcher into; nothing fills it any more. */
+const LEGACY_SWITCHER = 'data-caelo-plugin="international-site"';
+
+/**
+ * Epic #1893 — modules that still hold the switcher's format-1
+ * placeholder (`add_plugin_to_page` wrote it). The plugin bakes nothing
+ * into it now, so the pages that show those modules have no language
+ * switch until the module is replaced by the `language-switcher`
+ * template, which reads the declared `language_links` source.
+ */
+export function legacySwitcherFindings(
+  modules: ReadonlyArray<{ readonly slug: string; readonly html: string }>,
+): PluginAuditFinding[] {
+  const stale = modules.filter((m) => m.html.includes(LEGACY_SWITCHER)).map((m) => m.slug);
+  if (stale.length === 0) return [];
+  const named = `${stale.slice(0, 5).join(", ")}${stale.length > 5 ? ` and ${stale.length - 5} more` : ""}`;
+  return [
+    {
+      rule: "language-switcher-outdated",
+      severity: "warning",
+      message: `Language switcher outdated: module(s) ${named} still hold the old placeholder <div ${LEGACY_SWITCHER} …></div>, which nothing fills any more, so visitors on those pages get no language switch.`,
+      fix: {
+        tool: "insert_module_template",
+        hint: `Insert the template "${LANGUAGE_SWITCHER_TEMPLATE}" where the old module sat (target layout covers every page), adapt its markup to the design, then remove the old module.`,
+      },
+    },
+  ];
+}
+
 /**
  * The rules that need each page's notes and the whole build: the
  * language links, alternates outside a page's group, and findings about
@@ -169,7 +200,7 @@ export async function siteAudit(
   const parsed = siteAuditArgs.parse(args);
   // No language registered: the plugin has no opinion about any page.
   if (deps.locales.size === 0) return { findings: [] };
-  const [variants, shared, defaults, chromeRows, notes] = await Promise.all([
+  const [variants, shared, defaults, chromeRows, notes, modules] = await Promise.all([
     deps.q.readAll("page_variants") as Promise<unknown> as Promise<PageVariantRow[]>,
     deps.cms.call<SharedContent>("pages.list_shared_content", {}),
     deps.cms.call<{
@@ -179,6 +210,7 @@ export async function siteAudit(
     deps.q.readAll(PAGE_AUDIT_TABLE, { noted: true }) as Promise<unknown> as Promise<
       PageAuditRow[]
     >,
+    deps.cms.call<{ modules: { slug: string; html: string }[] }>("modules.list", {}),
   ]);
   const labels = new Map(chromeTargetsOf(shared).map((t) => [t.key, t.label]));
   const state: SiteRuleState = {
@@ -205,8 +237,10 @@ export async function siteAudit(
   const unmoved = await unmovedPropertyTranslationsFinding(deps);
   return {
     findings: capFindings([
+      ...legacySwitcherFindings(modules.modules),
       ...unmoved,
       ...listed,
+      ...variantLabelFindings(deps.locales, variants, new Set(parsed.pages.map((p) => p.pageId))),
       ...siteFindings(model),
       ...noteFindings(model, notes),
     ]),

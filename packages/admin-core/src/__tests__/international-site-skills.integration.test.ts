@@ -122,9 +122,11 @@ describe("#399 — plugin-shipped i18n skills", () => {
     expect(addLang?.body).toContain("clean 404, never a fallback");
 
     const qa = skills.get("international-qa");
-    // The audit's fix contract: the switch comes from language_links, and
-    // nothing short of a clean report is the stopping point.
-    expect(qa?.body).toContain("{{#language_links}}");
+    // The audit's fix contract: the switch is the plugin's template copied
+    // into the layout (epic #1893), and nothing short of a clean report is
+    // the stopping point.
+    expect(qa?.body).toContain('template: "language-switcher"');
+    expect(qa?.body).not.toContain("add_plugin_to_page");
     expect(qa?.body).toContain("never 'good enough'");
     // #1309 — the translation forks shared nested content itself; what it
     // still cannot write comes back with a next step to follow.

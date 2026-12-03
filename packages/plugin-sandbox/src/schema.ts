@@ -778,7 +778,7 @@ export function adminSchemaFromSpec(opts: {
  * storage read (plugin-host `privateList`) selects exactly these and a
  * column a plugin update dropped from its spec never comes back.
  */
-export function privateReadColumns(columns: Readonly<Record<string, string>>): string[] {
+export function privateReadColumns(columns: Readonly<Record<string, unknown>>): string[] {
   return [
     ...new Set([
       "id",

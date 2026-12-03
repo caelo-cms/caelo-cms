@@ -54,6 +54,18 @@
 
 import { checkMailHtml } from "@caelo-cms/shared/mail-html";
 import { MAIL_HTML_MAX_BYTES } from "@caelo-cms/shared/plugin-tables";
+
+/**
+ * The mail HTML rules, for a plugin that takes HTML for an `html: true`
+ * value slot (a campaign body): check it when it is written or approved,
+ * not first when every recipient's mail is refused.
+ */
+export {
+  checkMailHtml,
+  describeMailHtmlFindings,
+  type MailHtmlFinding,
+} from "@caelo-cms/shared/mail-html";
+
 import { z } from "zod";
 import { configLeaves, type PluginConfigSchema } from "./config.js";
 import { keyedUnion } from "./keyed-union.js";

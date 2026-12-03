@@ -34,6 +34,7 @@
 
 import { isPluginDisabled, loadedPlugins } from "@caelo-cms/plugin-host";
 import { privateReadColumns } from "@caelo-cms/plugin-sandbox";
+import { adminTablesOf } from "@caelo-cms/plugin-sdk";
 import { defineOperation, textArray, uuidArray } from "@caelo-cms/query-api";
 import { err, getPluginDraftRowsToolInput, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -66,7 +67,7 @@ interface HeadRow {
 
 /** The row's values reduced to what the plugin's own reads return. */
 function declaredValues(
-  columns: Readonly<Record<string, string>>,
+  columns: Readonly<Record<string, unknown>>,
   values: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   const readable = new Set(privateReadColumns(columns));
@@ -115,7 +116,8 @@ export const getDraftRowsOp = defineOperation({
     const unavailable = new Set<string>();
     const shown = rows.flatMap((r) => {
       const plugin = loadedPlugins.byId(r.plugin_id);
-      const columns = plugin?.definition.adminSchema?.[r.table_name];
+      // Epic #1893 — format 2 declares the tables in `tables`, format 1 in adminSchema.
+      const columns = plugin ? adminTablesOf(plugin.definition).tables[r.table_name] : undefined;
       if (!plugin || !columns || isPluginDisabled(plugin.slug)) {
         unavailable.add(r.id);
         return [];

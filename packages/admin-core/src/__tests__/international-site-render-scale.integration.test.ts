@@ -156,10 +156,10 @@ async function seedGroups(tag: string, groups: number): Promise<{ en: string; de
     await tx.unsafe(
       `WITH pairs(en, de, g) AS (VALUES ${values})
        INSERT INTO plugin_international_site.page_variants
-         (group_id, page_id, locale_code, translation_status, created_at)
-       SELECT g, en::uuid, 'en', 'source', now() - interval '1 second' FROM pairs
+         (group_id, page_id, locale_code, translation_status, label, created_at)
+       SELECT g, en::uuid, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
        UNION ALL
-       SELECT g, de::uuid, 'de', 'up_to_date', now() FROM pairs`,
+       SELECT g, de::uuid, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`,
     );
     return pairs;
   });
@@ -231,7 +231,8 @@ async function preview(
         args: { pageIds: [pageId] },
       });
       if (!annotated.ok) throw new Error(annotated.error.message);
-      const sources = await resolveListSources([pageId], scope, "directory", "skip");
+      // The editor preview reads the declared switcher source (epic #1893).
+      const sources = await resolveListSources([pageId], scope, "directory", "read");
       await resolveContentVariants([{ pageId, placements: [] }], scope);
       await resolveLinkVariants([pageId, ...referenced], scope, { keep: true });
       const contributed = await collectContributions([pageId], {
@@ -406,7 +407,9 @@ describe("#1213 — international-site render hooks at scale", () => {
     try {
       const after = await preview(target.de, []);
       expect(after.hreflang).toEqual([]);
-      expect(after.switcher).toEqual([]);
+      // The preview shows the draft, so its switcher still links the
+      // unpublished version; a build drops it (international-site-switcher).
+      expect(after.switcher).toEqual(["en", "de"]);
     } finally {
       await sysOp("pages.set_status", { pageId: target.en, status: "published" });
     }
@@ -434,7 +437,9 @@ describe("#1213 — international-site render hooks at scale", () => {
       expect(contributed.sitemap.get(id)?.alternates?.length).toBe(3);
     }
 
-    const sources = await resolveListSources(ids, MAIN_RENDER, "directory", "skip");
+    // The switcher is a declared source (epic #1893): read by its group
+    // key, every page's group complete past 1000 rows.
+    const sources = await resolveListSources(ids, MAIN_RENDER, "directory", "read");
     for (const id of ids) {
       expect(
         (sources.get(id)?.language_links ?? []).map(
@@ -481,7 +486,6 @@ describe("#1213 — international-site render hooks at scale", () => {
         statuses: { [first.en]: "published", [second.en]: "published", [second.de]: "published" },
         noindex: [],
       });
-      expect((await preview(second.de, [], session.chatBranchId)).switcher).toEqual([]);
       expect((await preview(first.de, [], session.chatBranchId)).switcher).toEqual(["en", "de"]);
       expect((await preview(second.de, [])).switcher).toEqual(["en", "de"]);
 
@@ -680,8 +684,8 @@ describe("#1213 — international-site render hooks at scale", () => {
     await sqlSystem(async (tx) => {
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
       await tx.unsafe(
-        `INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status)
-         SELECT group_id, '${z.id}', 'de', 'up_to_date' FROM plugin_international_site.page_variants
+        `INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status, label)
+         SELECT group_id, '${z.id}', 'de', 'up_to_date', 'Deutsch' FROM plugin_international_site.page_variants
           WHERE page_id = '${b.en}'`,
       );
     });

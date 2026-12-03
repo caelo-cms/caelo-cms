@@ -5,8 +5,9 @@
  * pass's other composition points.
  *
  * An editor preview asks this plugin, for the same page, for URL
- * annotations, the language switcher (`language_links`), hreflang
- * (`head_contributions`), the link partition and the chrome variants. Each
+ * annotations, hreflang (`head_contributions`), the link partition and the
+ * chrome variants (the language switcher is core's read of a declared
+ * source since epic #1893, ./switcher.ts). Each
  * of them needs the locale registry and the page's variant group; reading
  * them once per point made a preview cost a dozen reads more than it needs.
  *
@@ -14,8 +15,8 @@
  * same `invocation.renderId` (an editor preview) or `invocation.buildPassId`
  * (one build, across its page batches, #1843) and the next pass a new one.
  * Nothing tells this plugin when its rows or the page statuses change
- * between passes, so a cache that outlived the pass would serve a stale
- * switcher. Outside a pass (tools, workers) every call reads fresh. The
+ * between passes, so a cache that outlived the pass would serve stale
+ * alternates. Outside a pass (tools, workers) every call reads fresh. The
  * store keeps a handful of recent passes and drops them after a minute; a
  * pass that is still running past that (a long build) simply reads again.
  *

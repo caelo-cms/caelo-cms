@@ -21,7 +21,7 @@
  * calls and `/__test/requests` lists the page requests the server saw.
  */
 
-import { ANSWER_MARKUP, ASK_MARKUP } from "@caelo-cms/plugin-site-assistant";
+import { ANSWER_MARKUP, ASK_MARKUP, SETTINGS_MARKUP } from "@caelo-cms/plugin-site-assistant";
 import { RUNTIME_JS } from "@caelo-cms/plugin-site-assistant/runtime";
 import {
   RUNTIME_CSS as SEARCH_CSS,
@@ -84,22 +84,24 @@ const CARD_TEXTS: Record<string, string> = {
   handoff: "Kontakt",
 };
 
+/** The settings element the pages carry while feedback is kept (the `assistant_settings` source). */
+const FEEDBACK_ON = '<div data-caelo-assistant-settings data-feedback="on" hidden></div>';
+
 /** #1701 — a card as the AI writes it: the plugin's markup with the site's texts. */
 function answerCard(disclosure: string, markup = ANSWER_MARKUP): string {
-  return markup
-    .replace(/\{\{site_text\.assistant_([a-z_]+)\}\}/g, (_, key: string) => {
-      if (key === "disclosure") return disclosure;
-      const text = CARD_TEXTS[key];
-      if (text === undefined) throw new Error(`the fixture has no text for assistant_${key}`);
-      return text;
-    })
-    .replace("<privacy page link>", "/datenschutz/")
-    .replace("<contact page link: the same page as assistant.handoff_page>", "/kontakt/")
-    .replace("{{page.id}}", "results")
-    .replace(
-      '<div data-caelo-plugin="site-assistant" data-page-id="results"></div>',
-      '<div data-caelo-plugin="site-assistant" data-page-id="results"><div data-caelo-assistant-settings data-feedback="on" hidden></div></div>',
-    );
+  return (
+    markup
+      .replace(/\{\{site_text\.assistant_([a-z_]+)\}\}/g, (_, key: string) => {
+        if (key === "disclosure") return disclosure;
+        const text = CARD_TEXTS[key];
+        if (text === undefined) throw new Error(`the fixture has no text for assistant_${key}`);
+        return text;
+      })
+      .replace("<privacy page link>", "/datenschutz/")
+      .replace("<contact page link: the same page as assistant.handoff_page>", "/kontakt/")
+      // What the assistant_settings source renders while feedback is kept.
+      .replace(SETTINGS_MARKUP, FEEDBACK_ON)
+  );
 }
 
 const SEARCH_FORM = `<form data-caelo-search data-caelo-search-mode="hash" action="/suche/" role="search">
@@ -139,7 +141,7 @@ const WIDGET = `<div data-caelo-assistant>
     <a data-text="privacy" href="/datenschutz/">Datenschutz</a>
     <a data-text="handoff" href="/kontakt/">Kontakt</a>
   </template>
-  <div data-caelo-plugin="site-assistant"><div data-caelo-assistant-settings data-feedback="on" hidden></div></div>
+  ${FEEDBACK_ON}
 </div>`;
 
 function page(title: string, body: string): Response {

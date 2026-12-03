@@ -281,7 +281,7 @@ describe("through the content feed", () => {
           throw new Error(`unexpected core call ${op}`);
         },
       },
-      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "adminSchema", {
+      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "tables", {
         readByKeys: async () => [],
       }),
     } as unknown as PluginContextTier1;

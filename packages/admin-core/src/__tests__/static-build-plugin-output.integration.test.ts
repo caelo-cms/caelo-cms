@@ -14,8 +14,8 @@
  *
  * With international-site and consent-manager active, the production
  * build must carry: hreflang + x-default and the per-language document
- * language (head contributions), the language switcher (data list AND
- * staticRender), the consent categories (data list), the consent runtime
+ * language (head contributions), the language switcher (international-site's
+ * declared source, epic #1893), the consent categories (data list), the consent runtime
  * (client assets) and the withheld YouTube embed (module deferral). And a
  * build that would still ship a raw plugin data-list marker fails loudly.
  */
@@ -162,10 +162,6 @@ async function module(slug: string, html: string, fields: unknown[] = []): Promi
   ).moduleId;
 }
 
-/** The language-switcher placeholder staticRender fills, one per page. */
-const switcherPlaceholder = (pageId: string) =>
-  `<div data-caelo-plugin="international-site" data-page-id="${pageId}"><!-- loads here --></div>`;
-
 function published(rel: string): string {
   const file = join(testRoot, "output", "production", "current", rel);
   if (!existsSync(file)) throw new Error(`not published: ${rel}`);
@@ -268,13 +264,9 @@ beforeAll(async () => {
     })
   ).pageId;
   for (const pageId of [homeId, aboutId]) {
-    const placeholder = await module(
-      `${PFX}switch-${pageId.slice(0, 8)}`,
-      switcherPlaceholder(pageId),
-    );
     await op(SYS, "pages.set_modules", {
       pageId,
-      blocks: [{ blockName: "content", moduleIds: [switcherList, placeholder, banner, video] }],
+      blocks: [{ blockName: "content", moduleIds: [switcherList, banner, video] }],
     });
   }
   await pluginOp("international-site", "set_locales", {
@@ -350,11 +342,13 @@ describe("#605 — the published site carries every plugin's output", () => {
     expect(sitemap).toContain(`hreflang="de"`);
   });
 
-  it("the language switcher: the data list and the staticRender placeholder", () => {
+  it("the language switcher: international-site's declared source (epic #1893)", () => {
     const about = published(`${PFX}about/index.html`);
-    expect(about).toContain(`<a href="${BASE}/de/${PFX}ueber-uns/" hreflang="de">Deutsch</a>`);
-    expect(about).toContain('<nav class="caelo-language-selector" aria-label="Language">');
-    expect(about).toContain(`href="${BASE}/de/${PFX}ueber-uns/" hreflang="de"`);
+    // Core's page links: the canonical's path, on whatever host serves it.
+    expect(about).toContain(`<a href="/de/${PFX}ueber-uns/" hreflang="de">Deutsch</a>`);
+    expect(about).toContain(`<a href="/${PFX}about/" hreflang="en">English</a>`);
+    // No plugin code renders it: international-site bakes nothing.
+    expect(about).not.toContain('data-caelo-plugin="international-site"');
   });
 
   it("#1220 — the bake cache is written over the build's own transaction", async () => {
@@ -364,12 +358,10 @@ describe("#605 — the published site carries every plugin's output", () => {
     const rows = (await sqlSystem(
       (tx) => tx`
         SELECT b.rendered_html FROM static_bakes b JOIN plugins p ON p.id = b.plugin_id
-        WHERE p.slug = 'international-site'
+        WHERE p.slug = 'comments'
       `,
     )) as unknown as { rendered_html: string }[];
-    expect(rows.some((r) => r.rendered_html.includes('class="caelo-language-selector"'))).toBe(
-      true,
-    );
+    expect(rows.some((r) => r.rendered_html.includes('class="comment-author"'))).toBe(true);
   });
 
   it("the consent banner's categories, runtime and withheld embed", () => {

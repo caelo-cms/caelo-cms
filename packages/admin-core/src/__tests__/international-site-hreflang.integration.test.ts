@@ -9,8 +9,9 @@
  * #391 parity suite proves the shared path renders byte-identically).
  * Here we assert the plugin's side of the contract: published-only
  * variants, x-default on the default locale, absolute URLs (host swap
- * for host-strategy locales), silence for sub-threshold groups, and
- * the staticRender selector markup.
+ * for host-strategy locales), silence for sub-threshold groups, and the
+ * language switcher's declared source as the editor preview reads it
+ * (epic #1893; a build's switcher: international-site-switcher).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -21,7 +22,6 @@ import {
   resetPluginHost,
   resolveListSources,
   runPluginOperation,
-  runPluginStaticRender,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
@@ -54,13 +54,11 @@ let registry: OperationRegistry;
 
 /**
  * The base URL is ambient config: `collectContributions` is TOLD the
- * base (it takes `siteBaseUrl`), but `staticRender` READS it from
- * `site_defaults.get_seo`. Asserting the selector's absolute hrefs
- * against a hardcoded BASE therefore only holds if the site happens to
- * be configured that way — a fresh database has it unset (#551), a dev
- * box holds whatever the operator set. Pin it for the duration of the file
- * so both halves of the contract are measured against one base, and
- * put it back afterwards so the file leaves no config drift behind.
+ * base (it takes `siteBaseUrl`), but core's URL builder READS it from
+ * `site_defaults.get_seo` (#551: a fresh database has it unset, a dev box
+ * holds whatever the operator set). Pin it for the duration of the file
+ * so the contract is measured against one base, and put it back
+ * afterwards so the file leaves no config drift behind.
  */
 let seoBeforeFile: SiteDefaultsSetSeoInput | null = null;
 let seoBaseUnset = false;
@@ -151,6 +149,14 @@ async function sysOp<T>(name: string, args: unknown): Promise<T> {
   const r = await execute(registry, adapter, SYS_CTX, name, args);
   if (!r.ok) throw new Error(`${name}: ${JSON.stringify(r.error)}`);
   return r.value as T;
+}
+
+/** The language switcher's entries on `pageId`, as the editor preview reads them (plain values). */
+async function switcherEntries(pageId: string): Promise<Record<string, unknown>[]> {
+  const lists = await resolveListSources([pageId], MAIN_RENDER, "directory", "read");
+  return (lists.get(pageId)?.language_links ?? []).map((i) =>
+    Object.fromEntries(Object.entries(i.values).map(([k, v]) => [k, pluginValueOf(v)?.value ?? v])),
+  );
 }
 
 async function seedPage(slug: string): Promise<string> {
@@ -255,31 +261,20 @@ describe("#398 — hreflang + sitemap contributions, language selector", () => {
       { hreflang: "x-default", href: `${BASE}/t398-pricing/` },
     ]);
 
-    // Language selector: build-time HTML, links to both published
-    // variants, aria-current on self, display names as labels.
-    const html = await runPluginStaticRender({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "international-site",
-      pageId: de.pageId,
-      pageUrlStyle: "directory",
-      lang: "de",
-    });
-    expect(html).toContain('aria-label="Language"');
-    expect(html).toContain(`<a href="${BASE}/t398-pricing/" hreflang="en">English</a>`);
-    expect(html).toContain(
-      `<a href="${BASE}/de/t398-preise/" hreflang="de" aria-current="page">Deutsch</a>`,
-    );
-    expect(html).not.toContain("fr");
-    expect(html).not.toContain("<script");
-    // Below-threshold page renders nothing at all.
-    const solo = await runPluginStaticRender({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "international-site",
-      pageId: soloId,
-      pageUrlStyle: "directory",
-      lang: "en",
-    });
-    expect(solo).toBe("");
+    // The language switcher (epic #1893): a declared source over the
+    // variant rows. The preview shows the draft, so it links the draft fr
+    // version too; a build links only what it ships (switcher suite). The
+    // source and its first version joined in one call (one created_at):
+    // compared by language.
+    const byLocale = (entries: Record<string, unknown>[]) =>
+      [...entries].sort((a, b) => String(a.locale).localeCompare(String(b.locale)));
+    expect(byLocale(await switcherEntries(de.pageId))).toEqual([
+      { href: { href: "/de/t398-preise/" }, label: "Deutsch", locale: "de", is_current: true },
+      { href: { href: "/t398-pricing/" }, label: "English", locale: "en", is_current: false },
+      { href: { href: "/fr/t398-prix/" }, label: "Français", locale: "fr", is_current: false },
+    ]);
+    // A page in no group has no entries.
+    expect(await switcherEntries(soloId)).toEqual([]);
 
     // Host-strategy locale: absolute URL swaps in the locale's host.
     await op("set_locales", {
@@ -364,10 +359,8 @@ describe("#398 — hreflang + sitemap contributions, language selector", () => {
       collectContributions(ids, { ...MAIN_RENDER, siteBaseUrl: BASE, pageUrlStyle: "directory" });
     const hreflangOf = (entries: readonly { kind: string }[] | undefined) =>
       (entries ?? []).map((e) => (e as { hreflang?: string; href?: string }).hreflang);
-    const switcher = async (pageId: string) => {
-      const lists = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
-      return (lists.get(pageId)?.language_links ?? []).map((i) => i.id).sort();
-    };
+    const switcher = async (pageId: string) =>
+      (await switcherEntries(pageId)).map((e) => String(e.locale)).sort();
 
     // Before: an all-indexable group alternates fully.
     const before = await collect([searchEn, searchDe]);
@@ -443,22 +436,15 @@ describe("#398 — hreflang + sitemap contributions, language selector", () => {
     await sysOp("pages.set_status", { pageId: sourceId, status: "published" });
     await sysOp("pages.set_status", { pageId: de.pageId, status: "published" });
 
-    const lists = await resolveListSources([sourceId], MAIN_RENDER, "directory", "skip");
-    // Checked values stay the plugin's until they land (#1729): read them plain.
-    const items = (lists.get(sourceId)?.language_links ?? []).map((i) => ({
-      ...i,
-      values: Object.fromEntries(
-        Object.entries(i.values).map(([k, v]) => [k, pluginValueOf(v)?.value ?? v]),
-      ),
-    }));
-    // Entries are typed by the source's node definition (epic #1107):
-    // the locale code is the stable id, href a link, is_current a boolean.
-    expect(items.map((i) => i.id).sort()).toEqual(["de", "en"]);
-    expect(items.find((i) => i.id === "de")?.values.label).toBe("Deutsch");
-    expect(items.find((i) => i.id === "en")?.values.is_current).toBe(true);
-    expect(items.find((i) => i.id === "de")?.values.is_current).toBe(false);
-    const deHref = items.find((i) => i.id === "de")?.values.href as { href?: unknown } | undefined;
-    expect(typeof deHref?.href).toBe("string");
+    const lists = await resolveListSources([sourceId], MAIN_RENDER, "directory", "read");
+    // Entries are typed by the declared fields (epic #1893): href a link,
+    // label and locale text, is_current a boolean.
+    const items = await switcherEntries(sourceId);
+    expect(items.map((i) => i.locale).sort()).toEqual(["de", "en"]);
+    expect(items.find((i) => i.locale === "de")?.label).toBe("Deutsch");
+    expect(items.find((i) => i.locale === "en")?.is_current).toBe(true);
+    expect(items.find((i) => i.locale === "de")?.is_current).toBe(false);
+    expect(items.find((i) => i.locale === "de")?.href).toEqual({ href: "/de/t398-lang-preise/" });
 
     // The whole point: the MODULE owns the markup. Nothing about this
     // shape comes from the plugin.

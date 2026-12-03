@@ -92,7 +92,6 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     "pages.list_shared_content": { pending: LIST_RESOLVE_1270 },
     "pages.list_statuses": { pending: INTL_1255 },
     "pages.refresh_current_path": { measured: ["pages.refresh_current_path"] },
-    "pages.resolve_public_urls": { pending: LIST_RESOLVE_1270 },
     "pages.update": { notBackground: "variant tools update the pages they name" },
     "pages_seo.apply_translation": { notBackground: "translate tools write one page's SEO" },
     // A translation reads the pages' SEO texts; the draft feed hands its
@@ -153,6 +152,10 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
   "site-assistant": {
     "lists.get": {
       notBackground: "the Stage audit reads the test-question list the settings name, by id",
+    },
+    "modules.list": {
+      notBackground:
+        "the Stage audit reads the modules once, to name those still holding the format-1 placeholder (#1893)",
     },
     "pages.list": {
       notBackground: "the Stage audit reads the one contact page the settings name, by id",

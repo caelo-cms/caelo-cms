@@ -53,6 +53,8 @@ async function wipePlugins(): Promise<void> {
         await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugins WHERE slug = ${s}`;
       }
+      // Epic #1893 — auth's tables (manifest format 2) live in cms_admin too.
+      await tx.unsafe("DROP SCHEMA IF EXISTS plugin_auth CASCADE");
       // Reset email_config to its seeded default so test ordering
       // doesn't depend on previous-suite state.
       await tx`UPDATE email_config SET transport='none', from_address='', config_json='{}'::jsonb WHERE id=1`;
@@ -60,13 +62,17 @@ async function wipePlugins(): Promise<void> {
   } finally {
     await adminSql.end();
   }
-  const pub = new SQL(PUBLIC_URL);
-  try {
-    for (const s of ["auth"]) {
-      await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_${s} CASCADE`);
+  // Both public databases: a format-2 table's outside twin is in each.
+  for (const url of [PUBLIC_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    if (!url) continue;
+    const pub = new SQL(url);
+    try {
+      for (const s of ["auth"]) {
+        await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_${s} CASCADE`);
+      }
+    } finally {
+      await pub.end();
     }
-  } finally {
-    await pub.end();
   }
 }
 

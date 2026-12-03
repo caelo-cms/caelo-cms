@@ -2,53 +2,7 @@
 
 exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surface 1`] = `
 {
-  "mailTemplates": {
-    "password_reset": {
-      "body": [
-        "Someone asked to reset the password of the account with this e-mail address. The link works once, for one hour.",
-        "If it was not you, ignore this mail: your password stays as it is.",
-      ],
-      "link": {
-        "done": "Your password is changed. You can log in with it now.",
-        "fields": [
-          {
-            "label": "New password",
-            "name": "newPassword",
-            "type": "password",
-          },
-        ],
-        "label": "Set a new password",
-        "operation": "reset_password",
-      },
-      "subject": "Reset your password",
-    },
-    "signup_existing_account": {
-      "body": [
-        "Someone tried to create an account with this e-mail address, which already has one.",
-        "If it was you, log in with your password, or reset it if you no longer know it. If not, you can ignore this mail.",
-      ],
-      "subject": "You already have an account",
-    },
-    "verify_email": {
-      "body": [
-        "Please confirm your e-mail address to finish creating your account.",
-        "If you did not sign up, ignore this mail: without the confirmation nobody can use the account.",
-      ],
-      "link": {
-        "done": "Your e-mail address is confirmed. You can log in now.",
-        "fields": [
-          {
-            "label": "The password you signed up with",
-            "name": "password",
-            "type": "password",
-          },
-        ],
-        "label": "Confirm e-mail address",
-        "operation": "verify_email",
-      },
-      "subject": "Confirm your e-mail address",
-    },
-  },
+  "mailTemplates": {},
   "mailUnsubscribe": null,
   "publicOperations": [
     {
@@ -80,16 +34,16 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "auth_config",
-        "public_users",
+        "accounts",
+        "verification_tokens",
       ],
       "run": {
         "action": "block",
         "block": "visitor-auth.signup",
       },
       "writes": [
-        "public_users",
-        "email_verification_tokens",
+        "accounts",
+        "verification_tokens",
       ],
     },
     {
@@ -121,15 +75,16 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "email_verification_tokens",
+        "verification_tokens",
+        "accounts",
       ],
       "run": {
         "action": "block",
         "block": "visitor-auth.verify-email",
       },
       "writes": [
-        "email_verification_tokens",
-        "public_users",
+        "verification_tokens",
+        "accounts",
       ],
     },
     {
@@ -162,7 +117,8 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
       },
       "reads": [
         "login_throttle",
-        "public_users",
+        "accounts",
+        "sessions",
       ],
       "run": {
         "action": "block",
@@ -170,8 +126,7 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
       },
       "writes": [
         "login_throttle",
-        "public_users",
-        "visitor_sessions",
+        "sessions",
       ],
     },
     {
@@ -189,14 +144,14 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "visitor_sessions",
+        "sessions",
       ],
       "run": {
         "action": "block",
         "block": "visitor-auth.logout",
       },
       "writes": [
-        "visitor_sessions",
+        "sessions",
       ],
     },
     {
@@ -214,8 +169,8 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "visitor_sessions",
-        "public_users",
+        "sessions",
+        "accounts",
       ],
       "run": {
         "action": "block",
@@ -247,14 +202,15 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "public_users",
+        "accounts",
+        "reset_tokens",
       ],
       "run": {
         "action": "block",
         "block": "visitor-auth.request-password-reset",
       },
       "writes": [
-        "password_reset_tokens",
+        "reset_tokens",
       ],
     },
     {
@@ -286,81 +242,25 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
         "windowSeconds": 60,
       },
       "reads": [
-        "auth_config",
-        "password_reset_tokens",
-        "visitor_sessions",
+        "accounts",
+        "reset_tokens",
+        "sessions",
       ],
       "run": {
         "action": "block",
         "block": "visitor-auth.reset-password",
       },
       "writes": [
-        "public_users",
-        "password_reset_tokens",
-        "visitor_sessions",
+        "accounts",
+        "reset_tokens",
+        "sessions",
       ],
     },
   ],
   "requires": [
     "email",
   ],
-  "tables": {
-    "auth_config": {
-      "kind": "published",
-      "visitorPrivileges": [
-        "SELECT",
-      ],
-    },
-    "auth_config_proposals": {
-      "kind": "private",
-      "visitorPrivileges": [],
-    },
-    "email_verification_tokens": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-    "login_throttle": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-    "password_reset_tokens": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-    "public_users": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-    "visitor_sessions": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-  },
+  "tables": {},
 }
 `;
 
@@ -821,20 +721,7 @@ exports[`shipped plugins' public surface (#1332) international-site: matches the
 
 exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewed surface 1`] = `
 {
-  "mailTemplates": {
-    "confirm_subscription": {
-      "body": [
-        "Please confirm that you want to receive this site's newsletter.",
-        "If you did not sign up, ignore this mail: without your confirmation you will not get any newsletter.",
-      ],
-      "link": {
-        "done": "Thank you, your subscription is confirmed.",
-        "label": "Confirm subscription",
-        "operation": "confirm",
-      },
-      "subject": "Confirm your newsletter subscription",
-    },
-  },
+  "mailTemplates": {},
   "mailUnsubscribe": {
     "done": "You are unsubscribed and will get no more of this newsletter.",
     "label": "Unsubscribe",
@@ -876,8 +763,8 @@ exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewe
         "block": "double-opt-in.subscribe",
         "options": {
           "hours": 48,
+          "mail": "confirm_subscription",
           "table": "subscribers",
-          "template": "confirm_subscription",
         },
       },
       "writes": [
@@ -961,25 +848,7 @@ exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewe
   "requires": [
     "email",
   ],
-  "tables": {
-    "campaigns": {
-      "kind": "private",
-      "visitorPrivileges": [],
-    },
-    "sends": {
-      "kind": "private",
-      "visitorPrivileges": [],
-    },
-    "subscribers": {
-      "kind": "visitor-state",
-      "visitorPrivileges": [
-        "SELECT",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-      ],
-    },
-  },
+  "tables": {},
 }
 `;
 
@@ -1197,14 +1066,7 @@ exports[`shipped plugins' public surface (#1332) site-assistant: matches the rev
   "requires": [
     "visitor-ai",
   ],
-  "tables": {
-    "feedback": {
-      "kind": "inbox",
-      "visitorPrivileges": [
-        "INSERT",
-      ],
-    },
-  },
+  "tables": {},
 }
 `;
 

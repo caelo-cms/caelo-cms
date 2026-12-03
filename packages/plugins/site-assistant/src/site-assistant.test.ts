@@ -3,7 +3,10 @@
 import { describe, expect, it } from "bun:test";
 import {
   checkAiChatOperations,
+  indexCheckedQuery,
   manifestFromDefinition,
+  type PluginContextTier1,
+  type PluginQueryFilter,
   pluginManifest,
   visitorVisibleLeaves,
 } from "@caelo-cms/plugin-sdk";
@@ -12,6 +15,7 @@ import plugin, {
   ANSWER_MARKUP,
   ASK_MARKUP,
   linkedPageId,
+  SETTINGS_MARKUP,
   SITE_TEXT_KEYS,
   testQuestionsOf,
   WIDGET_MARKUP,
@@ -62,7 +66,13 @@ describe("the site assistant's declaration", () => {
   it("composes its prompt only from released, visitor-visible settings", () => {
     const visible = visitorVisibleLeaves(manifest.config ?? {}).map((l) => l.path);
     expect(visible.sort()).toEqual(
-      ["assistant.handoff", "assistant.persona", "assistant.scope", "feedback.enabled"].sort(),
+      [
+        "assistant.handoff",
+        "assistant.persona",
+        "assistant.scope",
+        "feedback.enabled",
+        "questions.enabled",
+      ].sort(),
     );
     const [op] = manifest.aiChatOperations ?? [];
     expect(op?.prompt.fields).toEqual([
@@ -74,6 +84,47 @@ describe("the site assistant's declaration", () => {
     const leaves = visitorVisibleLeaves(manifest.config ?? {});
     expect(leaves.find((l) => l.path === "assistant.handoff")?.field.gate).toBe("approval");
     expect(leaves.find((l) => l.path === "feedback.enabled")?.field.gate).toBe("approval");
+    expect(leaves.find((l) => l.path === "questions.enabled")?.field.gate).toBe("approval");
+  });
+
+  it("keeps every question by default, behind the Owner's switch, without personal data (#1893)", () => {
+    const [op] = manifest.aiChatOperations ?? [];
+    expect(op?.questions).toEqual({
+      table: "questions",
+      onlyIf: { config: "questions.enabled", equals: true },
+      drop: { patterns: ["email", "phone", "long-number"] },
+    });
+    const leaf = visitorVisibleLeaves(manifest.config ?? {}).find(
+      (l) => l.path === "questions.enabled",
+    );
+    expect(leaf?.field.default).toBe(true);
+    expect(manifest.tables?.questions?.direction).toEqual({ collect: { within: "1h" } });
+    expect(manifest.tables?.questions?.visitors).toEqual({ insert: ["question", "lang"] });
+    expect(manifest.tables?.questions?.retention).toEqual({ live: "30d" });
+  });
+
+  it("is manifest format 2 with no format-1 field (#1893)", () => {
+    expect(manifest.manifestFormat).toBe(2);
+    expect(manifest.schema).toEqual({});
+    for (const field of ["adminSchema", "tableKinds", "indexes", "workers"])
+      expect(Object.hasOwn(manifest, field)).toBe(false);
+    expect(manifest.hasStaticRender).toBe(false);
+    expect(manifest.requestedCapabilities).not.toContain("cms_admin_schema");
+    expect(manifest.requestedCapabilities).not.toContain("background_workers");
+    expect(manifest.tables?.gaps?.direction).toEqual({ adminOnly: { draft: false } });
+  });
+
+  it("shows the feedback switch to the pages as a config source, not a static render (#1893)", () => {
+    expect(manifest.listSources).toEqual([
+      expect.objectContaining({
+        name: "assistant_settings",
+        from: { config: { feedback: "feedback.enabled" } },
+      }),
+    ]);
+    expect(SETTINGS_MARKUP).toBe(
+      '{{#assistant_settings}}{{#feedback}}<div data-caelo-assistant-settings data-feedback="on" hidden></div>{{/feedback}}{{/assistant_settings}}',
+    );
+    expect(manifest.requestedCapabilities).toContain("list_sources");
   });
 
   it("keeps feedback only while it is on, without personal data in the question or the note", () => {
@@ -95,7 +146,8 @@ describe("the site assistant's declaration", () => {
       store: "nothing",
       answer: { recorded: true },
     });
-    expect(manifest.tableKinds).toEqual({ feedback: "inbox" });
+    expect(manifest.tables?.feedback?.direction).toEqual({ collect: { within: "1h" } });
+    expect(op?.writes).toEqual(["feedback"]);
   });
 
   it("gives the AI the widget and answer-card markup with every text as a site text", () => {
@@ -104,7 +156,8 @@ describe("the site assistant's declaration", () => {
     // Every key a markup names is a documented site text.
     for (const m of all.matchAll(/\{\{site_text\.([a-z_]+)\}\}/g))
       expect(Object.keys(SITE_TEXT_KEYS)).toContain(m[1] as string);
-    expect(WIDGET_MARKUP).toContain('data-caelo-plugin="site-assistant"');
+    expect(WIDGET_MARKUP).toContain(SETTINGS_MARKUP);
+    expect(WIDGET_MARKUP).not.toContain("data-caelo-plugin");
   });
 
   it("#1701 — both cards are the site's own markup, hidden until they answer, with the disclosure", () => {
@@ -122,12 +175,13 @@ describe("the site assistant's declaration", () => {
         "data-caelo-assistant-input",
         "data-caelo-assistant-new hidden",
         'data-text="handoff"',
-        'data-caelo-plugin="site-assistant"',
+        SETTINGS_MARKUP,
       ])
         expect(card).toContain(contract);
       // No floating panel, no Web Component: neither is the widget.
       expect(card).not.toContain("data-caelo-assistant-open");
       expect(card).not.toContain("<script");
+      expect(card).not.toContain("data-caelo-plugin");
       // Several cards on a page: no fixed ids to collide.
       expect(card).not.toContain(" id=");
     }
@@ -398,5 +452,168 @@ describe("test questions", () => {
     ]);
     expect(linkedPageId(`caelo:page/${id}#x`)).toBe(id);
     expect(linkedPageId("/preise/")).toBeNull();
+  });
+});
+
+type Row = Record<string, unknown> & { id: string };
+
+/** The plugin's admin tables in memory, behind the host's read rule. */
+function tables(seed: Record<string, Row[]> = {}) {
+  const data: Record<string, Row[]> = { feedback: [], questions: [], gaps: [], ...seed };
+  const collected: string[] = [];
+  let seq = 0;
+  const matching = (table: string, filter: PluginQueryFilter) => {
+    const { limit: _l, orderBy: _o, orderDir: _d, since, before, ...equals } = filter;
+    return (data[table] ?? []).filter(
+      (r) =>
+        Object.entries(equals).every(([k, v]) => (r[k] ?? null) === v) &&
+        (typeof since !== "string" || String(r.created_at) >= since) &&
+        (typeof before !== "string" || String(r.created_at) < before),
+    );
+  };
+  const q = indexCheckedQuery(manifest, "tables", {
+    list: async <T>(table: string, filter: PluginQueryFilter = {}) => {
+      let rows = matching(table, filter);
+      if (filter.orderBy === "created_at")
+        rows = [...rows].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      return rows.slice(0, filter.limit ?? 100) as unknown as T[];
+    },
+    readAll: async <T>(table: string, filter: PluginQueryFilter = {}) =>
+      matching(table, filter) as unknown as T[],
+    insert: async (table: string, row: Record<string, unknown>) => {
+      seq += 1;
+      const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+      data[table]?.push({ id, created_at: new Date().toISOString(), ...row });
+      return { id };
+    },
+    update: async (table: string, id: string, patch: Record<string, unknown>) => {
+      Object.assign(data[table]?.find((r) => r.id === id) ?? {}, patch);
+    },
+    delete: async (table: string, id: string) => {
+      data[table] = (data[table] ?? []).filter((r) => r.id !== id);
+    },
+    collectNow: async (table: string) => {
+      collected.push(table);
+      return { collected: 0 };
+    },
+  });
+  return { data, collected, q };
+}
+
+async function op(ctx: unknown, name: string, args: unknown = {}): Promise<unknown> {
+  const fn = plugin.operations[name];
+  if (!fn) throw new Error(`no operation ${name}`);
+  return fn(ctx as PluginContextTier1, args);
+}
+
+const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+
+describe("the tables the panels read (#1893)", () => {
+  it("builds the gap report from the live ratings of the window, after collecting them", async () => {
+    const rating = (question: string, environment: string, created_at: string): Row => ({
+      id: crypto.randomUUID(),
+      kind: "unanswered",
+      question,
+      note: null,
+      lang: "de",
+      day: created_at.slice(0, 10),
+      environment,
+      created_at,
+    });
+    const t = tables({
+      feedback: [
+        rating("Liefert ihr in die Schweiz?", "live", at(10)),
+        rating("Versand in die Schweiz?", "live", at(20)),
+        rating("Was kostet der Versand in die Schweiz", "live", at(30)),
+        rating("Versandkosten Schweiz?", "live", at(40)),
+        // Test data and ratings older than the window are no gap.
+        ...[1, 2, 3].map(() => rating("Rabatt für Studenten?", "staging", at(5))),
+        ...[1, 2, 3].map(() => rating("Öffnungszeiten am Sonntag?", "live", at(60 * 24 * 40))),
+      ],
+    });
+    const r = (await op({ adminQuery: t.q }, "gaps", { trigger: "operator" })) as {
+      ratings: number;
+      added: number;
+    };
+    expect(t.collected).toEqual(["feedback"]);
+    expect(r).toMatchObject({ ratings: 4, added: 1 });
+    expect(t.data.gaps?.map((g) => g.status)).toEqual(["open"]);
+    expect(String(t.data.gaps?.[0]?.words)).toContain("schweiz");
+  });
+
+  it("counts the live ratings and questions of the window", async () => {
+    const t = tables({
+      feedback: [
+        { id: "f1", kind: "helpful", environment: "live", created_at: at(1) },
+        { id: "f2", kind: "not_helpful", environment: "staging", created_at: at(1) },
+      ],
+      questions: [
+        { id: "q1", question: "Preise?", lang: "de", environment: "live", created_at: at(2) },
+        { id: "q2", question: "Test?", lang: "de", environment: "staging", created_at: at(2) },
+      ],
+    });
+    expect(await op({ adminQuery: t.q }, "stats")).toEqual({
+      helpful: 1,
+      notHelpful: 0,
+      unanswered: 0,
+      openGaps: 0,
+      questions: 1,
+    });
+  });
+
+  it("lists the questions newest first, by environment, a page at a time, and deletes one", async () => {
+    const t = tables({
+      questions: [
+        { id: "q1", question: "Erste", lang: "de", environment: "live", created_at: at(30) },
+        { id: "q2", question: "Zweite", lang: "en", environment: "staging", created_at: at(20) },
+        { id: "q3", question: "Dritte", lang: "de", environment: "live", created_at: at(10) },
+      ],
+    });
+    const first = (await op({ adminQuery: t.q }, "list_questions", { limit: 2 })) as {
+      untrusted: boolean;
+      questions: { id: string; environment: string; created_at: string }[];
+      hasMore: boolean;
+    };
+    expect(first.untrusted).toBe(true);
+    expect(first.questions.map((q) => q.id)).toEqual(["q3", "q2"]);
+    expect(first.hasMore).toBe(true);
+    const next = (await op({ adminQuery: t.q }, "list_questions", {
+      limit: 2,
+      before: first.questions[1]?.created_at,
+    })) as { questions: { id: string }[]; hasMore: boolean };
+    expect(next.questions.map((q) => q.id)).toEqual(["q1"]);
+    expect(next.hasMore).toBe(false);
+    const live = (await op({ adminQuery: t.q }, "list_questions", { environment: "live" })) as {
+      questions: { id: string }[];
+    };
+    expect(live.questions.map((q) => q.id)).toEqual(["q3", "q1"]);
+    await op({ adminQuery: t.q }, "delete_question", {
+      id: "00000000-0000-4000-8000-000000000001",
+    });
+    expect(t.data.questions).toHaveLength(3);
+  });
+});
+
+describe("the Stage audit's legacy check (#1893)", () => {
+  it("names modules that still hold the placeholder nothing fills any more", async () => {
+    const modules = [
+      {
+        id: "m1",
+        slug: "footer",
+        html: '<div data-caelo-plugin="site-assistant" data-page-id="{{page.id}}"></div>',
+      },
+      { id: "m2", slug: "results", html: SETTINGS_MARKUP },
+    ];
+    const ctx = {
+      config: { get: async () => ({}) },
+      cms: { call: async () => ({ modules }) },
+    };
+    const r = (await op(ctx, "audit", { runId: crypto.randomUUID(), pages: [] })) as {
+      findings: { rule: string; message: string; fix?: { tool: string } }[];
+    };
+    expect(r.findings.map((f) => f.rule)).toEqual(["assistant-markup-outdated"]);
+    expect(r.findings[0]?.message).toContain("footer");
+    expect(r.findings[0]?.message).not.toContain("results");
+    expect(r.findings[0]?.fix?.tool).toBe("update_modules_many");
   });
 });

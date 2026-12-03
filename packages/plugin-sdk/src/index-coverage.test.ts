@@ -189,4 +189,27 @@ describe("indexCheckedQuery over format-2 tables (epic #1893)", () => {
     const q = indexCheckedQuery(format2, "tables", inner);
     await expect(q.list("nope", {})).rejects.toThrow('table "nope" is not declared in tables');
   });
+
+  it("refuses a filter on a column the admin twin does not have, as the host does", async () => {
+    const q = indexCheckedQuery(format2, "tables", inner);
+    await expect(q.list("subscribers", { id: "r1" })).rejects.toThrow(
+      'column "id" not declared in tables.subscribers (one row by id: readByKeys(table, "id", [id]))',
+    );
+    expect(await q.list("subscribers", { anyOf: { id: ["r1"] } })).toEqual(rows);
+    await expect(q.list("subscribers", { nope: 1 })).rejects.toThrow(
+      'column "nope" not declared in tables.subscribers',
+    );
+  });
+
+  it("reads the outside twin by its outside indexes only (zone outside)", async () => {
+    const q = indexCheckedQuery(format2, "outside", inner);
+    expect(await q.list("subscribers", { email_hash: "x" })).toEqual(rows);
+    expect(await q.list("subscribers", { id: "r1" })).toEqual(rows);
+    await expect(q.list("subscribers", { confirmed_at: null })).rejects.toThrow(
+      'plugin_public_storage.list: no index covers this read of "subscribers" (it filters by confirmed_at)',
+    );
+    await expect(q.list("mappings", {})).rejects.toThrow(
+      'table "mappings" is not declared in tables with an outside twin',
+    );
+  });
 });

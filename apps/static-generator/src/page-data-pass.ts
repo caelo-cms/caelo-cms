@@ -30,6 +30,11 @@ export interface BuildPageData {
   readonly view: PageDataView;
   /** URLs of the pages this build ships (a page link to any other drops its entry). */
   readonly pageUrls: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * Each shipped page's absolute public URL (its host included): a page
+   * link to a page on another host is absolute (read.ts `publicUrls`).
+   */
+  readonly publicUrls: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** Sources a shared list type generates entries from: shown wherever its lists are. */
   readonly everywhere: ReadonlySet<string>;
 }
@@ -109,6 +114,7 @@ export async function readBatchPageData(
     uses: data.uses.filter((u) => used.has(u.source.name)),
     view: data.view,
     pageUrls: data.pageUrls,
+    publicUrls: data.publicUrls,
   });
   // A page keeps only what it shows: another page's source is none of its data.
   for (const [pageId, bySource] of read.entries) {
@@ -130,22 +136,67 @@ export async function readBatchPageData(
 /**
  * The URLs of the pages a build of `env` ships, for page links in declared
  * sources: a link to a page the build does not ship (a draft, a deleted
- * page) drops its entry instead of linking a 404.
+ * page) drops its entry instead of linking a 404. So does a link to the
+ * site's 404 page (`notFoundPageId`): it ships as /404.html, never at its
+ * own path (#802, #1305).
  */
 export function buildPageUrls(
   tx: TransactionRunner,
   env: "dev" | "staging" | "production",
   style: PageUrlStyle,
+  notFoundPageId: string | null,
+): (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>> {
+  const statusFilter = env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
+  return async (pageIds) => {
+    const ids = pageIds.filter((id) => id !== notFoundPageId);
+    if (ids.length === 0) return new Map();
+    const rows = (await tx.execute(sql`
+      SELECT p.id::text AS id, p.current_path
+      FROM pages p
+      WHERE p.id = ANY(${uuidArray(ids)}) AND p.deleted_at IS NULL
+        AND p.chat_branch_id IS NULL${statusFilter}
+    `)) as unknown as { id: string; current_path: string }[];
+    return new Map(rows.map((r) => [r.id, pageHrefForStyle(r.current_path, style)]));
+  };
+}
+
+/**
+ * The absolute public URLs of the pages a build of `env` ships, from core's
+ * one URL builder (`resolve`: the build services' `resolvePublicPageUrls`,
+ * the URL composition's host slot included), each page's own address: a
+ * canonical override names another page and is no link target.
+ */
+export function buildPublicUrls(
+  tx: TransactionRunner,
+  env: "dev" | "staging" | "production",
+  urlContext: { readonly siteBaseUrl: string; readonly pageUrlStyle: PageUrlStyle },
+  resolve: (
+    pages: Array<{
+      id: string;
+      slug: string;
+      currentPath: string;
+      canonicalOverride: string | null;
+    }>,
+    urlContext: { readonly siteBaseUrl: string; readonly pageUrlStyle: PageUrlStyle },
+  ) => Promise<ReadonlyMap<string, string>>,
 ): (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>> {
   const statusFilter = env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   return async (pageIds) => {
     if (pageIds.length === 0) return new Map();
     const rows = (await tx.execute(sql`
-      SELECT p.id::text AS id, p.current_path
+      SELECT p.id::text AS id, p.slug, p.current_path
       FROM pages p
       WHERE p.id = ANY(${uuidArray(pageIds)}) AND p.deleted_at IS NULL
         AND p.chat_branch_id IS NULL${statusFilter}
-    `)) as unknown as { id: string; current_path: string }[];
-    return new Map(rows.map((r) => [r.id, pageHrefForStyle(r.current_path, style)]));
+    `)) as unknown as { id: string; slug: string; current_path: string }[];
+    return resolve(
+      rows.map((r) => ({
+        id: r.id,
+        slug: r.slug,
+        currentPath: r.current_path,
+        canonicalOverride: null,
+      })),
+      urlContext,
+    );
   };
 }
