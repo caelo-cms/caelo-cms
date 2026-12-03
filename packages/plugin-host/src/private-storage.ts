@@ -19,6 +19,7 @@
  * main and on a branch (the overlay comes from JSON snapshots).
  */
 
+import { externalArtifactDigest } from "@caelo-cms/plugin-sandbox/artifact";
 import { privateReadColumns } from "@caelo-cms/plugin-sandbox/schema";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -471,7 +472,10 @@ function jsonEqual(a: unknown, b: unknown): boolean {
  *
  * Every plugin holds its own `tables` without a grant (epic #1893); a
  * plugin installed as an external artifact may touch them only while that
- * exact artifact is the active one (CMS_REQUIREMENTS §14.5).
+ * exact artifact is the active one (CMS_REQUIREMENTS §14.5): the active
+ * installation version, or — for a package that asks for no capability,
+ * which the Owner activates without an installation review
+ * (`plugins.activate`) — the artifact its registry row holds.
  *
  * A read (`access: "read"`) checks the same state without the lock: there
  * is no write for a change to wait for.
@@ -525,7 +529,12 @@ export async function privateGrantRefusal(
   if (ctx.pluginArtifactDigest !== undefined) {
     // An installed artifact may write only while it is the active,
     // granted one — not a successor finalised while it was running.
-    if (!active || active.artifact_digest !== ctx.pluginArtifactDigest) {
+    const running = active
+      ? active.artifact_digest
+      : capability === null
+        ? await registryArtifactDigest(tx, ctx.pluginId)
+        : null;
+    if (running !== ctx.pluginArtifactDigest) {
       return "this plugin version is no longer the active one — reload it";
     }
   }
@@ -539,6 +548,23 @@ export async function privateGrantRefusal(
     return `the Owner has not granted (or has revoked) ${what} for this plugin version`;
   }
   return null;
+}
+
+/**
+ * The artifact a plugin's registry row holds (its manifest and source), as
+ * `plugin_external.approval` digests it: the running artifact of a
+ * package the Owner activated without an installation review. Read in the
+ * transaction that locked the row, so it is the state the check holds.
+ */
+async function registryArtifactDigest(
+  tx: TransactionRunner,
+  pluginId: string,
+): Promise<string | null> {
+  const rows = (await tx.execute(sql`
+    SELECT manifest_json, source_code FROM plugins WHERE id = ${pluginId}::uuid
+  `)) as unknown as { manifest_json: unknown; source_code: string | null }[];
+  const row = rows[0];
+  return row?.source_code ? externalArtifactDigest(row.manifest_json, row.source_code) : null;
 }
 
 function notFoundMany(
