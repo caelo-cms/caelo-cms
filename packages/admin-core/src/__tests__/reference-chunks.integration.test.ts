@@ -13,12 +13,27 @@
  * up their pages: one placed unsynced on two pages, one placed on a draft
  * page and nested on a published one, one nested on a draft page and
  * placed on a published one. Each is top-level, renders on two pages and
- * is fixed on the instance. The whole scan is the reader before #1882
- * (every row in one model); the chunked one runs with one, two, three and
- * four pages per chunk and with the default.
+ * is fixed on the instance. Instances also reach pages only through the
+ * design, which a chunk must load whatever pages it holds: one embedded by a
+ * layout module's list field default, one by a shared list's entry (and
+ * one entry embedding a deleted instance). And through a plugin: link
+ * locations of its own rows (one site-wide, one a German version of the
+ * shared instance), language versions from its link-resolve answers (a
+ * German page linking a page without one), and a page's term naming a
+ * vocabulary entry that was removed. The whole scan is the reader before
+ * #1882 (every row in one model); the chunked one runs with one, two, three
+ * and four pages per chunk and with the default.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import {
+  bootstrap,
+  hasLinkResolveContributors,
+  resetPluginHost,
+  resolveLinkVariants,
+  runPluginOperation,
+} from "@caelo-cms/plugin-host";
+import { definePlugin, type PluginAdminQuery } from "@caelo-cms/plugin-sdk";
 import {
   DatabaseAdapter,
   execute,
@@ -36,6 +51,7 @@ import {
 } from "../links/reference-integrity.js";
 import { loadReferenceSources } from "../links/reference-sources.js";
 import { loadPageRows } from "../lists/pages-view.js";
+import { lockPluginRow } from "../locks.js";
 import { loadPublishPageUrlStyle } from "../ops/content/public-urls.js";
 import { registerAdminOps } from "../register.js";
 
@@ -60,6 +76,77 @@ const acrossChunks: Record<"placedTwice" | "placedOnDraft" | "nestedOnDraft", st
 };
 /** A draft page every page's header links to. */
 let draftTarget = "";
+/** Rows the design and plugin cases name. */
+const fx: Record<string, string> = {};
+
+const PLUGIN_SLUG = "t1882-chunks";
+/** page id → its link-resolve answer. */
+const variants: Record<string, { variant: string; group: string | null }> = {};
+
+/**
+ * A plugin with link-resolve answers (language versions) and link
+ * locations: each row of its `links` table is a value checked like core
+ * content, site-wide or as a language's own version of a shared instance.
+ */
+const plugin = definePlugin({
+  slug: PLUGIN_SLUG,
+  version: "0.1.0",
+  tier: 1,
+  schema: {},
+  adminSchema: { links: { label: "text", data: "jsonb", variant: "text", replaces: "text" } },
+  requestedCapabilities: ["cms_admin_schema", "link_resolve"],
+  linkResolveOperation: "resolve",
+  linkResolveReads: { tables: [] },
+  linkLocationsOperation: "link_locations",
+  operations: {
+    resolve: async (_ctx, args) => {
+      const { pageIds } = args as { pageIds: string[] };
+      return {
+        pages: Object.fromEntries(
+          pageIds.filter((id) => variants[id]).map((id) => [id, variants[id]]),
+        ),
+      };
+    },
+    add: async (ctx, args) => {
+      const q = (ctx as { adminQuery?: PluginAdminQuery }).adminQuery;
+      if (!q) throw new Error("adminQuery missing");
+      return q.insert("links", args as Record<string, unknown>);
+    },
+    link_locations: async (ctx) => {
+      const q = (ctx as { adminQuery?: PluginAdminQuery }).adminQuery;
+      if (!q) throw new Error("adminQuery missing");
+      const rows = (await q.list("links", {})) as {
+        id: string;
+        label: string;
+        variant: string | null;
+        replaces: string | null;
+      }[];
+      return {
+        locations: rows.map((r) => ({
+          table: "links",
+          rowId: r.id,
+          column: "data",
+          label: r.label,
+          ...(r.variant && r.replaces
+            ? {
+                variant: r.variant,
+                replaces: { contentInstanceId: r.replaces },
+                fields: [{ name: "cta", kind: "url" }],
+              }
+            : {}),
+        })),
+      };
+    },
+  },
+});
+
+async function cleanupPlugin(): Promise<void> {
+  resetPluginHost();
+  await admin(async (tx) => {
+    await tx.unsafe(`DELETE FROM plugins WHERE slug = '${PLUGIN_SLUG}'`);
+    await tx.unsafe(`DROP SCHEMA IF EXISTS plugin_${PLUGIN_SLUG.replace(/-/g, "_")} CASCADE`);
+  });
+}
 
 async function admin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   const db = new SQL(ADMIN_URL as string);
@@ -86,11 +173,18 @@ async function wholeScan(tx: TransactionRunner): Promise<ReferenceIssue[]> {
   const pageRows = await loadPageRows(tx, null);
   const lookup = await loadLinkTargetLookup(tx, null, [], null, { pageRows });
   const model = await loadReferenceSources(tx, null, { pageRows });
+  const pageVariants = hasLinkResolveContributors()
+    ? await resolveLinkVariants(
+        lookup.targets.pages.map((p) => p.id),
+        { chatBranchId: null },
+      )
+    : undefined;
   const index = createSiteLinkIndex({
     pages: lookup.targets.pages,
     media: lookup.targets.media,
     env: "production",
     pageUrlStyle,
+    ...(pageVariants ? { pageVariants } : {}),
   });
   return referenceIssuesUnder(
     findReferenceIssues({ model, lookup, targets: lookup.targets, index }),
@@ -114,6 +208,14 @@ beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   registry = new OperationRegistry();
   registerAdminOps(registry);
+  await cleanupPlugin();
+  const report = await bootstrap({
+    infra: { adapter, registry, lockPluginRow },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYS.actorId,
+    testPlugins: [{ definition: plugin }],
+  });
+  if (report.failed.length > 0) throw new Error(`plugin bootstrap: ${JSON.stringify(report)}`);
   const layoutId = await admin(async (tx) => {
     const rows = (await tx`
       INSERT INTO layouts (slug, display_name, html, css)
@@ -193,6 +295,7 @@ beforeAll(async () => {
     };
 
     const gone = await page("gone", "published");
+    fx.gone = gone;
     draftTarget = await page("draft-target", "draft");
     const toGone = { cta: `caelo:page/${gone}` };
     const toDraft = { cta: `caelo:page/${draftTarget}` };
@@ -213,16 +316,22 @@ beforeAll(async () => {
     acrossChunks.placedTwice = await instance(promo, toDraft);
     await place(await page("p1c", "published"), promo, acrossChunks.placedTwice, "unsynced");
     const shared = await instance(promo, toDraft);
-    await place(await page("p2", "published"), promo, shared, "synced");
-    await place(await page("p3", "published"), promo, await instance(promo, toGone), "unsynced");
+    fx.shared = shared;
+    fx.p2 = await page("p2", "published");
+    await place(fx.p2, promo, shared, "synced");
+    fx.p3 = await page("p3", "published");
+    await place(fx.p3, promo, await instance(promo, toGone), "unsynced");
     const card = await instance(promo, toGone);
+    fx.promo = promo;
+    fx.p4 = await page("p4", "published");
     await place(
-      await page("p4", "published"),
+      fx.p4,
       cards,
       await instance(cards, { cards: [{ moduleId: promo, contentInstanceId: card }] }),
       "unsynced",
     );
     const p5 = await page("p5", "published");
+    fx.p5 = p5;
     await place(p5, promo, await instance(promo, toDraft), "unsynced");
     await tx`UPDATE pages SET properties = (${JSON.stringify({ related: `caelo:page/${gone}` })}::text)::jsonb
              WHERE id = ${p5}::uuid`;
@@ -236,13 +345,14 @@ beforeAll(async () => {
       await instance(promo, { cta: `/${PFX}-p3` }),
       "unsynced",
     );
-    await place(await page("p8", "published"), promo, shared, "synced");
-    await place(
-      await page("p9", "published"),
-      promo,
-      await instance(promo, { cta: `/${PFX}-nowhere` }),
-      "unsynced",
-    );
+    fx.p8 = await page("p8", "published");
+    await place(fx.p8, promo, shared, "synced");
+    // On the German page, a link to a page that has no German version.
+    await tx`INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+             VALUES (${fx.p8}::uuid, 'content', 1, ${promo}::uuid,
+                     ${await instance(promo, { cta: `caelo:page/${fx.p3}` })}::uuid, 'unsynced')`;
+    fx.p9 = await page("p9", "published");
+    await place(fx.p9, promo, await instance(promo, { cta: `/${PFX}-nowhere` }), "unsynced");
     await place(await page("unshipped", "draft"), promo, await instance(promo, toGone), "unsynced");
     await tx`UPDATE pages SET deleted_at = now() WHERE id = ${gone}::uuid`;
 
@@ -271,8 +381,145 @@ beforeAll(async () => {
       },
     ],
   });
-  await run("layout_modules.set", { layoutId, blockName: "header", moduleIds: [header.moduleId] });
+  await designAndPluginCases(layoutId, header.moduleId);
 }, 120_000);
+
+/**
+ * The cases a chunk sees only through the design or a plugin: instances
+ * embedded by a layout module's list field default and by a shared
+ * list's entries, a page term naming a removed entry, plugin link
+ * locations and language versions.
+ */
+async function designAndPluginCases(layoutId: string, headerId: string): Promise<void> {
+  const typeSlug = `${PFX}-slots`;
+  await run("list_types.upsert_many", {
+    listTypes: [
+      {
+        slug: typeSlug,
+        name: "Slots",
+        purpose: "test",
+        role: "content",
+        root: { allow: ["slot"] },
+        nodes: {
+          slot: {
+            label: "Slot",
+            fields: [
+              { name: "label", label: "Label", type: "text" },
+              { name: "link", label: "Link", type: "link" },
+              { name: "block", label: "Block", type: "module" },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  await admin(async (tx) => {
+    const one = async (q: Promise<unknown>) => ((await q) as { id: string }[])[0]?.id as string;
+    const instance = (moduleId: string, values: unknown) =>
+      one(tx`INSERT INTO content_instances (module_id, "values")
+             VALUES (${moduleId}::uuid, (${JSON.stringify(values)}::text)::jsonb)
+             RETURNING id::text AS id`);
+    const toGone = { cta: `caelo:page/${fx.gone}` };
+    // Reached only through the design: a layout module's list field default
+    // and a shared list's entry embed them on every page that renders those.
+    fx.viaDefault = await instance(fx.promo as string, toGone);
+    fx.viaList = await instance(fx.promo as string, toGone);
+    const deletedInstance = await instance(fx.promo as string, toGone);
+    await tx`UPDATE content_instances SET deleted_at = now() WHERE id = ${deletedInstance}::uuid`;
+    const nest = await one(tx`
+      INSERT INTO modules (slug, display_name, type, html, fields)
+      VALUES (${`${PFX}-nest`}, 'Chunk Nest', 'content', '<div>{{#slots}}{{block}}{{/slots}}</div>',
+              (${JSON.stringify([
+                {
+                  name: "slots",
+                  kind: "list",
+                  label: "Slots",
+                  listType: typeSlug,
+                  default: [
+                    {
+                      id: "00000000-0000-4000-9000-0000000000b1",
+                      node: "slot",
+                      values: { block: { moduleId: fx.promo, contentInstanceId: fx.viaDefault } },
+                    },
+                  ],
+                },
+              ])}::text)::jsonb)
+      RETURNING id::text AS id`);
+    const entryId = "00000000-0000-4000-9000-0000000000a1";
+    fx.list = await one(tx`
+      INSERT INTO lists (slug, name, purpose, list_type_id, items)
+      SELECT ${`${PFX}-menu`}, 'Chunk Menu', 'test', id, (${JSON.stringify([
+        {
+          id: entryId,
+          node: "slot",
+          values: { label: "Gone", link: { href: `caelo:page/${fx.gone}` } },
+        },
+        {
+          id: "00000000-0000-4000-9000-0000000000a2",
+          node: "slot",
+          values: { block: { moduleId: fx.promo, contentInstanceId: fx.viaList } },
+        },
+        {
+          id: "00000000-0000-4000-9000-0000000000a3",
+          node: "slot",
+          values: { block: { moduleId: fx.promo, contentInstanceId: deletedInstance } },
+        },
+      ])}::text)::jsonb
+        FROM list_types WHERE slug = ${typeSlug} AND deleted_at IS NULL
+      RETURNING id::text AS id`);
+    // The shared list renders where a module binds it: on p4 and p9.
+    const menu = await one(tx`
+      INSERT INTO modules (slug, display_name, type, html, fields)
+      VALUES (${`${PFX}-menu-module`}, 'Chunk Menu Module', 'content',
+              '<nav>{{#menu}}<a href="{{link}}">{{label}}</a>{{block}}{{/menu}}</nav>',
+              (${JSON.stringify([
+                {
+                  name: "menu",
+                  kind: "list",
+                  label: "Menu",
+                  listType: typeSlug,
+                  bind: "shared",
+                  list: `caelo:list/${fx.list}`,
+                },
+              ])}::text)::jsonb)
+      RETURNING id::text AS id`);
+    for (const pageId of [fx.p4, fx.p9]) {
+      const ci = await instance(menu, {});
+      await tx`INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+               VALUES (${pageId}::uuid, 'content', 5, ${menu}::uuid, ${ci}::uuid, 'unsynced')`;
+    }
+    // A vocabulary term of p5 that the list no longer has.
+    await tx`INSERT INTO page_terms (page_id, list_id, item_id)
+             VALUES (${fx.p5}::uuid, ${fx.list}::uuid, '00000000-0000-4000-9000-0000000000ff')`;
+    fx.nest = nest;
+  });
+  await run("layout_modules.set", {
+    layoutId,
+    blockName: "header",
+    moduleIds: [headerId, fx.nest],
+  });
+  // Language versions: p2 in English, p8 its German version; p3 English only.
+  variants[fx.p2 as string] = { variant: "en", group: `${PFX}-g2` };
+  variants[fx.p8 as string] = { variant: "de", group: `${PFX}-g2` };
+  variants[fx.p3 as string] = { variant: "en", group: `${PFX}-g3` };
+  for (const args of [
+    { label: "Site-wide links", data: { links: [{ href: `caelo:page/${fx.gone}` }] } },
+    {
+      label: "German version of the shared call to action",
+      data: { cta: `caelo:page/${fx.gone}` },
+      variant: "de",
+      replaces: fx.shared,
+    },
+  ]) {
+    const added = await runPluginOperation({
+      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
+      pluginSlug: PLUGIN_SLUG,
+      operationName: "add",
+      args,
+    });
+    if (!added.ok) throw new Error(added.error.message);
+  }
+}
 
 afterAll(async () => {
   // Templates and layouts survive the per-file reset: remove ours.
@@ -281,6 +528,7 @@ afterAll(async () => {
     await tx`UPDATE templates SET deleted_at = now() WHERE slug LIKE ${`${PFX}%`}`;
     await tx`UPDATE layouts SET deleted_at = now() WHERE slug LIKE ${`${PFX}%`}`;
   });
+  await cleanupPlugin();
   await adapter.close();
 });
 
@@ -288,11 +536,19 @@ describe("#1882 — the reference check in chunks of pages", () => {
   it("finds exactly what one scan of the whole site finds, however the pages are split", async () => {
     const whole = await adapter.withAdminTransaction(SYS, wholeScan);
     const problems = new Set(whole.map((i) => i.problem));
-    for (const p of ["missing-target", "unpublished-target", "literal-link", "broken-literal"]) {
+    for (const p of [
+      "missing-target",
+      "unpublished-target",
+      "literal-link",
+      "broken-literal",
+      "variant-missing",
+      "missing-module",
+      "missing-term",
+    ]) {
       expect(problems.has(p as ReferenceIssue["problem"])).toBe(true);
     }
     const kinds = new Set(whole.map((i) => i.place.kind));
-    for (const k of ["content", "module-default", "layout-html", "page"]) {
+    for (const k of ["content", "module-default", "layout-html", "page", "list", "plugin"]) {
       expect(kinds.has(k as ReferenceIssue["place"]["kind"])).toBe(true);
     }
     expect(whole.some((i) => !i.shipped)).toBe(true);
@@ -309,6 +565,16 @@ describe("#1882 — the reference check in chunks of pages", () => {
       });
     }
 
+    // Instances only the design reaches render where it renders, nested.
+    for (const id of [fx.viaDefault, fx.viaList]) {
+      const issue = whole.find(
+        (i) => i.place.kind === "content" && i.place.contentInstanceId === id,
+      );
+      expect({ id, nested: issue?.place }).toMatchObject({ id, nested: { nested: true } });
+    }
+    // The German version of the shared instance renders on its German page.
+    const german = whole.find((i) => i.place.kind === "plugin" && i.pageIds.length > 0);
+    expect(german?.pageIds).toEqual([fx.p8]);
     for (const chunkPages of [1, 2, 3, 4, undefined]) {
       const chunked = await adapter.withAdminTransaction(SYS, (tx) => chunkedScan(tx, chunkPages));
       expect({ chunkPages, issues: chunked }).toEqual({ chunkPages, issues: whole });
