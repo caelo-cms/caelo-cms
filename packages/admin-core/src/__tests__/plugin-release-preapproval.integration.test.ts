@@ -35,7 +35,10 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import { CAELO_VERSION, type ExecutionContext, type ReleasePlugin } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { formatCaeloUpdate } from "../ai/tools/caelo-updates.js";
-import type { OfferedPluginChanges } from "../ops/plugins/release_preapproval.js";
+import {
+  candidatePluginEntry,
+  type OfferedPluginChanges,
+} from "../ops/plugins/release_preapproval.js";
 import { configurePluginUninstallFinalizer } from "../ops/plugins/uninstall.js";
 import { registerAdminOps } from "../register.js";
 
@@ -208,7 +211,8 @@ async function offer(version: string | null, plugins: ReleasePlugin[] | null): P
   await admin(
     (tx) => tx`UPDATE release_check_cache SET latest_version = ${version},
       published_at = now() - interval '48 hours',
-      latest_plugins = (${plugins === null ? null : JSON.stringify(plugins)}::text)::jsonb
+      latest_plugins = (${plugins === null ? null : JSON.stringify(plugins)}::text)::jsonb,
+      recent_releases = NULL
       WHERE id = 1`,
   );
 }
@@ -533,10 +537,24 @@ describe("#1894 — the plugin host applies the approval when the update loads t
 });
 
 describe("#1894 — automatic installs wait for the approval and say why", () => {
-  const FACTS = { security: false, advisories: [], contractMigrations: false, infraChange: false };
+  const FACTS = {
+    security: false,
+    advisories: [],
+    contractMigrations: false,
+    infraChange: false,
+    withdrawn: [],
+  };
 
+  /**
+   * One tick as the scheduler runs it: it reads the offered release's
+   * plugins from the same manifest the release check stored (#1910).
+   */
   async function tick() {
     await admin((tx) => tx`UPDATE platform_update_scheduler SET last_run_at = NULL WHERE id = 1`);
+    const [cache] = (await admin(
+      (tx) => tx`SELECT latest_plugins FROM release_check_cache WHERE id = 1`,
+    )) as unknown as { latest_plugins: ReleasePlugin[] | null }[];
+    const plugins = cache?.latest_plugins ? cache.latest_plugins.map(candidatePluginEntry) : null;
     return okValue<{
       ran: boolean;
       action: string | null;
@@ -546,8 +564,7 @@ describe("#1894 — automatic installs wait for the approval and say why", () =>
     }>(SYSTEM, "platform_updates.scheduler_tick", {
       holder: `${P}-instance`,
       intervalSeconds: 900,
-      factsVersion: NEXT,
-      facts: FACTS,
+      candidates: [{ version: NEXT, facts: FACTS, plugins }],
       upgraderAvailable: true,
       upgraderProblem: null,
       convergeAvailable: true,

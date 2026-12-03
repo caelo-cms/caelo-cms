@@ -88,6 +88,19 @@ export const ReleasePluginSchema = z.object({
 });
 export type ReleasePlugin = z.infer<typeof ReleasePluginSchema>;
 
+/** The longest reason a withdrawal may give: one or two sentences. */
+export const WITHDRAWAL_REASON_MAX_CHARS = 300;
+
+/** At most this many withdrawn releases in one manifest. */
+export const RELEASE_WITHDRAWN_MAX = 200;
+
+/** #1910 — one release withdrawn from automatic installs, and why. */
+export const ReleaseWithdrawalSchema = z.object({
+  version: z.string().regex(SEMVER, "expected a SemVer version without a leading v"),
+  reason: z.string().min(1).max(WITHDRAWAL_REASON_MAX_CHARS),
+});
+export type ReleaseWithdrawal = z.infer<typeof ReleaseWithdrawalSchema>;
+
 /** Zod schema of `release-manifest.json` (manifestVersion 1). */
 export const ReleaseManifestSchema = z.object({
   manifestVersion: z.literal(1),
@@ -159,6 +172,16 @@ export const ReleaseManifestSchema = z.object({
    * pre-approval at all (docs/dev/release-manifest.md).
    */
   plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).optional(),
+  /**
+   * #1910 — earlier releases that must not install automatically any more
+   * (one turned out broken and a later release fixes it). Cumulative: every
+   * release carries the whole list from `release-withdrawn.json`, and the
+   * auto-update scheduler reads it from the newest release, so a withdrawal
+   * reaches every install with the next release. Installing one by hand
+   * stays possible. Optional, so manifestVersion stays 1 and older readers
+   * strip the key.
+   */
+  withdrawn: z.array(ReleaseWithdrawalSchema).max(RELEASE_WITHDRAWN_MAX).optional(),
 });
 export type ReleaseManifest = z.infer<typeof ReleaseManifestSchema>;
 
