@@ -328,6 +328,7 @@ export function withPluginAuditChecks(
   const out = new CheckRegistry();
   for (const entry of base.list()) {
     if (entry.kind === "lighthouse") out.registerLighthouse(entry.run);
+    else if (entry.kind === "rendered") out.registerRendered(entry.check, entry.source);
     else out.register(entry.check, entry.source);
   }
   for (const slug of slugs) {

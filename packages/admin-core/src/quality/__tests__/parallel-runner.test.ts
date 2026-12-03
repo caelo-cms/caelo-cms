@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
+import { PERFORMANCE_RUNS, QUALITY_AUDIT_PAGE_CAP } from "../../ops/quality/lifecycle.js";
+import { JOB_TIMING } from "../../reporting-jobs/protocol.js";
 import { pickOrders, readdress } from "../audit-task.js";
-import type { AuditTaskBatch, AuditTaskOrder, AuditTaskResult } from "../audit-task-protocol.js";
+import {
+  type AuditTaskBatch,
+  type AuditTaskOrder,
+  type AuditTaskResult,
+  auditTaskResultSchema,
+} from "../audit-task-protocol.js";
+import {
+  AUDIT_FINISH_RESERVE_MS,
+  findingChecksDeadline,
+  lighthouseCeilingMs,
+} from "../audit-time.js";
+import { LAYOUT_MESSAGE_MAX, layoutFailure, type PageLayout } from "../layout-measure.js";
 import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
+import { auditTimeoutMs } from "../lighthouse-runner.js";
+import { PAGE_BROWSER_BUDGET_MS, type PageBrowser } from "../page-browser.js";
 import {
   type AuditTaskLauncher,
   assemble,
@@ -14,6 +29,7 @@ import {
   planConfirmationTasks,
 } from "../parallel-runner.js";
 import { QUALITY_CATEGORIES } from "../ratchet.js";
+import { MEDIAN_RUNS } from "../run-selection.js";
 import { recordedRuns } from "./fixtures/sample-metrics.js";
 
 const JOB_ID = "00000000-0000-4000-8000-000000000001";
@@ -30,6 +46,31 @@ const job: AuditJob = {
 
 const [FULL, PERF_ONLY] = recordedRuns();
 
+/** The layout measurement a page's full task reports (layout-measure.ts). */
+const LAYOUT: PageLayout = {
+  kind: "measured",
+  widths: [
+    {
+      width: 1280,
+      measurement: { viewportWidth: 1280, clipped: [], pageOverflow: null, truncated: false },
+      settled: true,
+    },
+  ],
+};
+
+/** The browser's one pass a page's full task reports (page-browser.ts). */
+const PAGE_BROWSER: PageBrowser = {
+  layout: LAYOUT,
+  renderedText: { ok: true, differences: [] },
+};
+
+/** A full run's result carries the browser's pass, as the task writes it. */
+function withPageBrowser(order: AuditTaskOrder, result: AuditTaskResult): AuditTaskResult {
+  return result.kind === "run" && order.categories === "all" && result.pageBrowser === undefined
+    ? { ...result, pageBrowser: PAGE_BROWSER }
+    : result;
+}
+
 /** A wire run with the given Performance score (the recorded runs' shape). */
 function wire(
   full: boolean,
@@ -44,6 +85,7 @@ function fakeLauncher(
   answer: (order: AuditTaskOrder) => AuditTaskResult | "crash" | "hang",
   ticks = 1,
   granted?: number,
+  omitLayout = false,
 ): AuditTaskLauncher & {
   batches: AuditTaskBatch[];
   widths: number[];
@@ -90,7 +132,7 @@ function fakeLauncher(
         const a = answer(order);
         if (a === "crash") failed += 1;
         else if (a === "hang") hanging += 1;
-        else store.set(order.resultKey, JSON.stringify(a));
+        else store.set(order.resultKey, JSON.stringify(omitLayout ? a : withPageBrowser(order, a)));
       }
       return { failed, finished: hanging === 0 };
     },
@@ -207,6 +249,38 @@ describe("createParallelAuditRunner", () => {
     ]);
     expect(result.pages[0]?.performanceRuns).toEqual([99, 100, 98]);
     expect(result.pages[0]?.measurement.metrics).toMatchObject({ runs: 3, scoredBy: "best" });
+  });
+
+  it("carries the full run's browser pass to the page: its layout and its rendered text", async () => {
+    const launcher = fakeLauncher((o) => ({
+      kind: "run",
+      taskId: o.taskId,
+      run: wire(o.categories === "all", 100),
+    }));
+    const result = await runner(launcher)(job);
+    if (!result.ok) throw new Error(result.failure.message);
+    expect(result.pages.map((p) => p.layout)).toEqual([LAYOUT, LAYOUT]);
+    expect(result.pages.map((p) => p.renderedText)).toEqual([
+      PAGE_BROWSER.renderedText,
+      PAGE_BROWSER.renderedText,
+    ]);
+  });
+
+  it("reports a page whose full run made no browser pass as a page error, never a silent skip", async () => {
+    const launcher = fakeLauncher(
+      (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
+      1,
+      undefined,
+      true,
+    );
+    const result = await runner(launcher)(job);
+    if (!result.ok) throw new Error(result.failure.message);
+    expect(result.pages).toEqual([]);
+    expect(result.pageErrors.map((e) => [e.pageId, e.code])).toEqual([
+      [PAGE_A, "PROTOCOL"],
+      [PAGE_B, "PROTOCOL"],
+    ]);
+    expect(result.pageErrors[0]?.message).toContain("no browser pass");
   });
 
   it("confirms a page whose runs disagree in a second batch and scores it by the median of five (#1370)", async () => {
@@ -330,7 +404,8 @@ describe("createParallelAuditRunner", () => {
 
   it("waits a narrower batch's rounds out instead of timing out after one run's time", async () => {
     // 6 runs, 2 at once: 3 rounds. The batch finishes after 7 polls of a
-    // minute, beyond the 5 minutes one round has, within the 10 of three.
+    // minute, beyond the 5 minutes of a batch's floor, within the about 10
+    // its busiest task may take.
     const launcher = fakeLauncher(
       (o) => ({ kind: "run", taskId: o.taskId, run: wire(o.categories === "all", 100) }),
       7,
@@ -348,8 +423,12 @@ describe("createParallelAuditRunner", () => {
       },
     })(job);
     expect(result.ok).toBe(true);
-    expect(parallelAuditTimeoutMs(3)).toBe(600_000);
-    expect(parallelAuditTimeoutMs()).toBe(300_000);
+    // Each task: its start (170 s), three runs (75 s each) and the browser's
+    // pass over the one page it runs in full (page-browser.ts).
+    const orders = planAuditTasks(job, JOB_ID).map((t) => t.order);
+    expect(parallelAuditTimeoutMs(orders, 2)).toBe(170_000 + 3 * 75_000 + PAGE_BROWSER_BUDGET_MS);
+    // One Performance run: the audit job's 5-minute floor.
+    expect(parallelAuditTimeoutMs(orders.slice(1, 2), 1)).toBe(300_000);
     // #1776 — the batch ran as wide as it booked, and gave its CPU back.
     expect(launcher.widths).toEqual([2]);
     expect(launcher.booked).toEqual([{ wanted: 6, released: true }]);
@@ -470,6 +549,33 @@ describe("readdress", () => {
       message: "http://127.0.0.1:4000/about/ failed, see http://127.0.0.1:4000/_assets/a.css",
     });
   });
+
+  it("keeps a failed layout message within the wire bound after it grew with a longer origin", () => {
+    const from = "https://127.0.0.1:5555";
+    const to = "https://caelo-staging-abcdefghij-ew.a.run.app";
+    // The longest message a task builds, naming its URL a dozen times.
+    const message = layoutFailure(`could not measure: ${`${from}/a `.repeat(400)}`).message;
+    expect(message.length).toBe(LAYOUT_MESSAGE_MAX);
+    const unread = `could not read: ${`${from}/a `.repeat(400)}`.slice(0, 1000);
+    const result: AuditTaskResult = {
+      kind: "run",
+      taskId: "p0-r0",
+      run: wire(true, 90),
+      pageBrowser: {
+        layout: { kind: "failed", message },
+        renderedText: { ok: false, message: unread },
+      },
+    };
+    const moved = readdress(result, from, to);
+    expect(auditTaskResultSchema.safeParse(moved).success).toBe(true);
+    const pass = moved.kind === "run" ? moved.pageBrowser : undefined;
+    expect(pass?.layout.kind === "failed" && pass.layout.message).toStartWith(
+      `could not measure: ${to}/a `,
+    );
+    expect(pass?.renderedText.ok === false && pass.renderedText.message).toStartWith(
+      `could not read: ${to}/a `,
+    );
+  });
 });
 
 describe("assemble — the rendered text of the page's full run (#1886)", () => {
@@ -485,11 +591,14 @@ describe("assemble — the rendered text of the page's full run (#1886)", () => 
           run: wire(t.runIndex === 0, 100),
           ...(withText && t.runIndex === 0
             ? {
-                renderedText: {
-                  ok: true as const,
-                  differences: [
-                    { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
-                  ],
+                pageBrowser: {
+                  layout: LAYOUT,
+                  renderedText: {
+                    ok: true as const,
+                    differences: [
+                      { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+                    ],
+                  },
                 },
               }
             : {}),
@@ -516,12 +625,48 @@ describe("assemble — the rendered text of the page's full run (#1886)", () => 
     ]);
   });
 
-  it("reads a full run without one as an unread page, never as unchanged text", () => {
+  it("reads a full run without one as a page error, never as unchanged text", () => {
     const result = assemble(job, planned, answers(false));
-    if (!result.ok) throw new Error("expected pages");
-    for (const p of result.pages) {
-      expect(p.renderedText.ok).toBe(false);
-      if (!p.renderedText.ok) expect(p.renderedText.message).toContain("bug_report");
+    if (!result.ok) throw new Error("expected page errors");
+    expect(result.pages).toEqual([]);
+    for (const e of result.pageErrors) {
+      expect(e.code).toBe("PROTOCOL");
+      expect(e.message).toContain("bug_report");
     }
+    expect(result.pageErrors).toHaveLength(job.pages.length);
+  });
+});
+
+describe("the audit's run — every phase fits its job (#1906 review)", () => {
+  it("reserves Lighthouse's ceiling for any grant, down to one task, and leaves the findings checks most of an hour", () => {
+    // The largest audit: QUALITY_AUDIT_PAGE_CAP pages, PERFORMANCE_RUNS each,
+    // then confirmation runs up to MEDIAN_RUNS for every page.
+    const pages = Array.from({ length: QUALITY_AUDIT_PAGE_CAP }, (_, i) => ({
+      pageId: `00000000-0000-4000-8000-00000000000${i}`,
+      url: `http://x/${i}/`,
+    }));
+    const largest: AuditJob = { ...job, pages, performanceRuns: PERFORMANCE_RUNS };
+    const first = planAuditTasks(largest, JOB_ID).map((t) => t.order);
+    const confirmation = Array.from(
+      { length: QUALITY_AUDIT_PAGE_CAP * (MEDIAN_RUNS - PERFORMANCE_RUNS) },
+      () => ({ categories: "performance" as const }),
+    );
+    const ceiling = lighthouseCeilingMs(QUALITY_AUDIT_PAGE_CAP, PERFORMANCE_RUNS);
+    for (let width = 1; width <= first.length; width += 1) {
+      for (let again = 1; again <= confirmation.length; again += 1) {
+        const total =
+          parallelAuditTimeoutMs(first, width) + parallelAuditTimeoutMs(confirmation, again);
+        expect(total).toBeLessThanOrEqual(ceiling);
+      }
+    }
+    // The in-process child is covered too.
+    expect(auditTimeoutMs(largest)).toBeLessThanOrEqual(ceiling);
+    // The findings checks run first, until their deadline; Lighthouse's
+    // ceiling and the finish reserve come after it, and the sum is the
+    // job's run. The checks keep at least 45 minutes of it.
+    const run = JOB_TIMING.quality_audit.maxRunSeconds * 1000;
+    const checks = findingChecksDeadline(0, QUALITY_AUDIT_PAGE_CAP, PERFORMANCE_RUNS);
+    expect(checks + ceiling + AUDIT_FINISH_RESERVE_MS).toBe(run);
+    expect(checks).toBeGreaterThanOrEqual(45 * 60_000);
   });
 });

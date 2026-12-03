@@ -17,7 +17,13 @@
  * admin reports the execution as failed with a pointer to its log.
  */
 
-import { CAELO_VERSION, mediaSecurityHeaders, STAGING_RUN_TOKEN_HEADER } from "@caelo-cms/shared";
+import {
+  CAELO_VERSION,
+  clippedTextMeasurementSchema,
+  measureClippedText,
+  mediaSecurityHeaders,
+  STAGING_RUN_TOKEN_HEADER,
+} from "@caelo-cms/shared";
 import {
   createPlaywrightScreenshotter,
   EXTERNAL_URL_BLOCKED,
@@ -106,6 +112,10 @@ export function previewServer(
 }
 
 function captureResult(captureId: string, shot: Screenshot): CaptureResult {
+  // The job measured with its own code: a result that does not fit the
+  // schema is a bug, and fails the capture loudly instead of going missing.
+  const clippedText =
+    shot.measured === undefined ? undefined : clippedTextMeasurementSchema.parse(shot.measured);
   return {
     kind: "capture",
     captureId,
@@ -119,6 +129,7 @@ function captureResult(captureId: string, shot: Screenshot): CaptureResult {
     ...(shot.renderedHtml !== undefined ? { renderedHtml: shot.renderedHtml } : {}),
     ...(shot.visibleHtml !== undefined ? { visibleHtml: shot.visibleHtml } : {}),
     ...(shot.hiddenRemoved !== undefined ? { hiddenRemoved: shot.hiddenRemoved } : {}),
+    ...(clippedText ? { clippedText } : {}),
   };
 }
 
@@ -202,6 +213,7 @@ export async function runOrder(
             fullPage: op.fullPage,
             ...(op.selector ? { selector: op.selector } : {}),
             serve: previewServer(input, op.pageId, fetchFn),
+            ...(op.measureClippedText ? { measure: measureClippedText } : {}),
           },
         );
         return captureResult(captureId, shot);
