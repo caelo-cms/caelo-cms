@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { findingSchema } from "../checks/findings.js";
 import {
   MAX_LISTED_WORDS,
   moduleTextDifferences,
@@ -176,5 +177,20 @@ describe("renderedTextFindings", () => {
     expect(findings[1]?.message).toContain(`module ${CARD}`);
     expect(findings[1]?.message).toContain("(+13 more words)");
     expect(findings[1]?.message).not.toContain("no longer reads");
+  });
+});
+
+describe("renderedTextFindings — message length (Codex on #1914)", () => {
+  it("stays within the finding schema with the longest words on both sides and a long name", () => {
+    const words = (c: string) =>
+      Array.from({ length: MAX_LISTED_WORDS }, (_, i) => `${c.repeat(38)}${i}x`);
+    const [finding] = renderedTextFindings(
+      PAGE,
+      [{ moduleId: BOARD, added: words("a"), addedCount: 400, lost: words("b"), lostCount: 300 }],
+      () => "N".repeat(300),
+    );
+    expect(finding?.message.length).toBeLessThanOrEqual(1000);
+    expect(finding?.message).toContain(BOARD);
+    expect(() => findingSchema.parse(finding)).not.toThrow();
   });
 });

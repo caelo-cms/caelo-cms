@@ -36,7 +36,7 @@
  *   wrappers, which the consent runtime swaps.
  */
 
-import { MODULE_ID_ATTRIBUTE } from "@caelo-cms/shared";
+import { MODULE_ID_ATTRIBUTE, truncateKeepingIds } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { z } from "zod";
 import type { Finding } from "./checks/findings.js";
@@ -271,7 +271,13 @@ export function renderedTextFindings(
       ruleId: RENDERED_TEXT_RULE_ID,
       severity: "error" as const,
       pageId,
-      message: `Text changed by JavaScript: in ${module}, ${sides.join("; ")}. Google indexes the rendered text and AI crawlers read the source, so both must say the same.`,
+      // Within the finding schema's 1,000 characters whatever the words
+      // and the module's name: an over-long message would make
+      // record_result refuse the whole audit (Codex on #1914).
+      message: truncateKeepingIds(
+        `Text changed by JavaScript: in ${module}, ${sides.join("; ")}. Google indexes the rendered text and AI crawlers read the source, so both must say the same.`,
+        MAX_MESSAGE_CHARS,
+      ),
       fix: {
         tool: "update_modules_many",
         hint: "put every text the module shows into its html (repeated entries as a `list` field) and let the JS only show, hide or reorder it; letters an animation draws (split-flap, typewriter) go into data-* attributes shown with CSS `content: attr(...)`, which leaves no text in the page",
@@ -280,7 +286,13 @@ export function renderedTextFindings(
   });
 }
 
+/** The finding schema's limit (checks/findings.ts `findingText(1000)`). */
+const MAX_MESSAGE_CHARS = 1000;
+/** Words a message quotes per side; the rest are counted. */
+const QUOTED_WORDS = 6;
+
 function quoted(words: readonly string[], count: number): string {
-  const list = words.map((w) => `"${w}"`).join(", ");
-  return count > words.length ? `${list} (+${count - words.length} more words)` : list;
+  const shown = words.slice(0, QUOTED_WORDS);
+  const list = shown.map((w) => `"${w}"`).join(", ");
+  return count > shown.length ? `${list} (+${count - shown.length} more words)` : list;
 }
