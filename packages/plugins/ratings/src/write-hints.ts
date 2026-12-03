@@ -19,7 +19,7 @@ import { RATINGS_CONTRACT as C } from "./runtime.js";
 
 const SOURCE = RATING_SUMMARY_SOURCE.name;
 /** The Web Component of ratings 1.x, which nothing defines any more. */
-const OLD_COMPONENT_RE = /<caelo-rating\b/i;
+export const OLD_COMPONENT_RE = /<caelo-rating\b/i;
 const VOTE_RE = new RegExp(`<[a-z][a-z0-9]*\\b[^>]*\\b${C.vote}\\b[^>]*>`, "i");
 const PAGE_ID_RE = /\bdata-page-id\s*=\s*"([^"]*)"/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

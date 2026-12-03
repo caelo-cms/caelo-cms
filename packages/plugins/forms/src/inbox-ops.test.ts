@@ -6,8 +6,9 @@
  *   - an empty `status` reads as new; "new" filters and writes as empty;
  *   - `environment` filters live and staging (test) messages (#1857);
  *   - a status change resolves every id first, all or nothing;
- *   - only the Owner (an approved call or the Owner's panel) sets who gets
- *     the mails; the panel's typed addresses are checked like the tool's.
+ *   - who gets the mails is declared `writes: "approved"` (the host holds
+ *     every origin to it); the panel's typed addresses are checked like
+ *     the tool's.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -154,19 +155,16 @@ describe("mail addresses", () => {
     expect(s.tables.form_notifications?.map((x) => x.form_slug)).toEqual(["enquiry"]);
   });
 
-  it("refuse every origin but the Owner's, naming the way to ask", async () => {
-    for (const origin of ["chat", "worker", "system"]) {
-      const s = store(origin);
-      await expect(
-        op("set_form_notifications")(s.ctx, {
-          items: [{ formSlug: "enquiry", addresses: ["a@example.com"] }],
-        }),
-      ).rejects.toThrow(/Owner's decision.*set_form_notifications.*Nothing was changed/);
-      await expect(op("clear_form_notifications")(s.ctx, { formSlug: "enquiry" })).rejects.toThrow(
-        /Owner's decision/,
-      );
-      expect(s.tables.form_notifications).toEqual([]);
-    }
+  it("are a person's decision by declaration: the host refuses every other write", () => {
+    // The host holds the rule (tables/approved-writes.ts in plugin-host,
+    // run against the real storage in forms-plugin.integration.test.ts);
+    // the plugin only declares it.
+    expect(plugin.tables?.form_notifications?.writes).toBe("approved");
+    expect(
+      Object.entries(plugin.tables ?? {})
+        .filter(([, decl]) => decl.writes === "approved")
+        .map(([table]) => table),
+    ).toEqual(["form_notifications"]);
   });
 
   it("take the Owner's typed addresses in the panel, and refuse what is no address", async () => {

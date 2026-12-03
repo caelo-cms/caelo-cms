@@ -608,9 +608,11 @@ describe("the Stage audit's legacy check (#1893)", () => {
       cms: { call: async () => ({ modules }) },
     };
     const r = (await op(ctx, "audit", { runId: crypto.randomUUID(), pages: [] })) as {
-      findings: { rule: string; message: string; fix?: { tool: string } }[];
+      findings: { rule: string; severity: string; message: string; fix?: { tool: string } }[];
     };
     expect(r.findings.map((f) => f.rule)).toEqual(["assistant-markup-outdated"]);
+    // Blocks Publish live (only errors count at the gate).
+    expect(r.findings[0]?.severity).toBe("error");
     expect(r.findings[0]?.message).toContain("footer");
     expect(r.findings[0]?.message).not.toContain("results");
     expect(r.findings[0]?.fix?.tool).toBe("update_modules_many");

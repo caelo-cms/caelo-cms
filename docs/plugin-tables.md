@@ -65,6 +65,13 @@ tables: {
     dailyCap: 5000,
     indexes: [["form_id", "created_at"]],
   },
+  recipients: {
+    description: "Who gets a mail for each new message of a form.",
+    columns: { form_id: "uuid", addresses: { list: "email", max: 5 } },
+    direction: { adminOnly: { draft: false } },
+    writes: "approved",
+    indexes: [["form_id"]],
+  },
 }
 ```
 
@@ -79,7 +86,9 @@ tables: {
 | `adminOnly: { draft }` | as declared | declared | none | none |
 
 A table without a draft is operational data: a write acts at once on the
-main line, audited, without a snapshot, also from a chat.
+main line, audited, without a snapshot, also from a chat. A table whose
+every change must be a person's decision declares `writes: "approved"`
+(§2.12).
 
 `within` is at most 24 hours. The admin collects everything outside within
 that time, so no visitor row stays outside longer.
@@ -111,6 +120,7 @@ starts with `caelo_` (`isPluginColumnName`). The host columns are in
 - a check of type `string`, `text`, `email`, `fields`, `list` or `jsonb`;
 - a check `{ until }` that does not name a timestamp column that is itself a check;
 - `publish.columns` or `team.*` that name undeclared columns, and `team` on a table with a draft;
+- `writes: "approved"` on a collect or both table, or on a table with a draft, and on any table of a plugin that offers no way to make the change (no tool with `approvalMode: "user-approval"` and no admin page) (§2.12);
 - `retention` on a table without an environment, and `dailyCap` on a table that is not collect or both;
 - a `fields` column whose definition table is not `publish release`, or whose key, definition or row key is not declared or published;
 - indexes on `jsonb`, `list` or `fields` columns, a duplicate index, an index led by `id`, `unique` or `outside` where there is no outside twin, and `hash` with more than one column or with `unique`;
@@ -244,14 +254,22 @@ inbox clearing at a Stage stays for format 1 only.
 ### 2.10 Legacy data
 
 A one-time step in the loader moves format-1 data
-(`tables/legacy.ts`, `tables/block-legacy.ts`). It does nothing once done.
+(`tables/legacy.ts`, `tables/legacy-history.ts`, `tables/block-legacy.ts`). It does nothing once done.
 
-- Old inbox and visitor-state tables are altered in place. Their rows become pending and are collected normally.
+- **Old inbox and visitor-state tables keep their history.** After the admin DDL and before the outside DDL, every collect or both table whose old table of the same name has not been altered yet (no `caelo_claim`) has its rows copied straight into the admin twin by id, in each public database. The collect is not used: its window would date a months-old row to the update, and the outside DDL drops every column visitors never wrote. Each copied row keeps:
+  - its time as `created_at`: the old `created_at`, or, where format 1 gave the table none, its one `timestamp` column (`timestamptz NOT NULL DEFAULT now()`, the time format 1 wrote the row: forms' and comments' `submitted_at`). A time in the future, or a table with no such column, gives the copy's time;
+  - every declared column the old table has, also those only the team wrote (forms' `status`, comments' `status`, `submitted_at` and `parent_id`);
+  - `environment` from the database it came from: the staging database's rows are test data, as the collect marks them, and go after the staging retention.
+
+  Every value is untrusted (#635) and checked against its declared column, as the collect checks it. A row whose visitor or check value does not fit is dropped and counted, as the collect drops it (ratings' votes on a page key that is no page id, a consent record whose `granted` is no list). A value of a column visitors never wrote that format 2 cannot hold is cleared and counted: NULL, or the row's time for a required `timestamp`. That is how an old status `new` (forms) or `pending` (comments) arrives: format 2 reads NULL as new. A column the old table lacks gets the same value.
+
+  A collect table's rows are then deleted from the old table (the dropped ones too), and the outside DDL alters an empty table. A both table's rows stay outside, because they hold the check values the gateway reads; the outside DDL marks them pending, and the collect brings in only what visitors may change, so the copied time stays. Rows are deleted only after the admin holds them, so a load that stopped part way is finished by the next one without duplicates.
+- **A list column format 1 kept as jsonb** (consent's `granted`) is converted to the declared array type on every outside twin, before the outside DDL, which never changes a column's type: a new column with the declared CHECK, filled from the jsonb array where every element and the list fit (else NULL), the old column dropped, in one transaction. Without it the gateway, which binds the declared `text[]`, could store no decision after the update.
 - Old public tables that now live in the admin are copied in once, validated as untrusted, then dropped.
 - An old public table that now publishes with the release (`publish: { when: "release" }`) was what visitors read. Before it is dropped, its rows are carried into the release state each public database serves (the frozen state its pointer names): the live database's rows into the live state, the staging database's into the staging state (when both serve one state, live's rows win). The drain then publishes that state, so visitors are served as before the update until the next Publish live replaces it. No pointer moves and nothing is frozen; it is the one write to a frozen state after its freeze, and it adds only rows that were live already (auth's `auth_config`).
 - Rows core holds for a plugin (`plugin_legacy_rows`, migration 1043) are drained into its table. A row's `caelo_import_id` in its values carries over, so imported comments keep following their import's release (§2.11). A row from a public table never brings one.
-- **visitor-auth:** `public_users`, `visitor_sessions`, `password_reset_tokens` and `email_verification_tokens` move into `accounts`, `sessions`, `reset_tokens` and `verification_tokens` by id, in each public database. An account's `email_hash` is its #1334 `email_key`, or the hash of its normalised address for an older account, so it can still log in. A login throttle row gets its `expires_at`.
-- **double-opt-in:** format 1 kept a 64-bit address hash. Every row that still has its address gets the SHA-256 the format-2 block looks up. A pending confirmation link from format 1 stops working (format 1 stored the raw token).
+- **visitor-auth:** after the outside DDL, `public_users`, `visitor_sessions`, `password_reset_tokens` and `email_verification_tokens` move into `accounts`, `sessions`, `reset_tokens` and `verification_tokens` by id, with their `created_at`, in each public database. An account's `email_hash` is its #1334 `email_key`, or the hash of its normalised address for an older account, so it can still log in. Before the old rows are deleted, the moved ones are copied into the admin twins as the history copy copies an old row, so an account keeps when it signed up (the Accounts panel's date); a load that stopped part way copies them again by id. A login throttle row gets its `expires_at`.
+- **double-opt-in:** format 1 kept a 64-bit address hash and the address as typed. Before the history copy, every row of a subscriber table still in format-1 shape that has its address gets the SHA-256 of the normalised address the format-2 block looks up, and the normalised address where the format-2 `email` column takes it (the collect would drop an address with a capital letter). The copy therefore takes the hash the gateway reads: a team change publishes the admin's check values outside. A pending confirmation link from format 1 stops working (format 1 stored the raw token).
 - A row the new table refuses (an address its CHECK refuses, a second spelling of one address) stays in the old table, is counted and logged. The old table is dropped only when it is empty.
 
 ### 2.11 Imports
@@ -263,6 +281,53 @@ A data import (docs/data-imports.md) writes into a format-2 plugin's tables thro
 - The database checks the import: the plugin's, release `stage`, neither shipped nor undone.
 
 Every read applies `importedRowShownSql` (`import-rows.ts`) to stamped rows: the handle's reads by the call's view (`importViewOfTableRead`: a build's render what the build carries, a Stage's content feed that Stage, every other call the editors' draft), the release freeze by the run it freezes, and the page-data reader by its view. A rollback therefore takes imported rows back with the release. Undo before any build removes the stamped rows from every table of the plugin (`plugin_tables.remove_import_rows`); undo after one leaves them for the reads to hide.
+
+### 2.12 Writes a person approves
+
+`writes: "approved"` says that every change of a table is a person's
+decision: who receives visitors' messages, say, where a wrong address hands
+visitor data to a stranger. The plugin only declares it; the host holds
+every plugin to it, so a plugin carries no origin check of its own
+(`plugin-host/src/tables/approved-writes.ts`).
+
+- **Who writes.** The storage handle takes a write only from a call a
+  person approved on its card in the chat (origin `approved`, a tool with
+  `approvalMode: "user-approval"`) or from the plugin's admin page
+  (`owner-panel`). It refuses every other origin: a chat (the AI acting
+  alone), a worker, a batch job, the content feed, a render, a visitor and
+  `system`. A data import is refused from every origin, the Owner panel's
+  too.
+- **Every method.** `insert`, `update`, `updateMany`, `delete`,
+  `compareAndSwap`, `upsert`, `insertMany`, `upsertMany` and `deleteMany`,
+  in-process, from the Deno sandbox, from a batch job (each call is a
+  report the admin answers with the same handle) and from the content feed
+  (a Stage's answer rows are refused already when they are kept).
+- **Why `system` is refused.** The host's own steps never write through
+  the handle: the legacy step, the drain of `plugin_legacy_rows`,
+  uninstall, the collect, publish now, retention and the removal of an
+  import's rows run their own operations. A `system` call that reaches
+  the handle is the plugin's own code acting for nobody: its setup
+  (`onActivate`), a prompt-context or consent hook.
+- **Where it fits.** Only on tables without a draft that visitors do not
+  write: `adminOnly: { draft: false }` and publish `now`, where a write
+  acts at once. Visitors write collect and both tables outside, and a
+  table with a draft changes again by an undo, a revert or a branch merge,
+  without asking. Page addresses have their own gate (`urlTables`).
+- **A way to ask.** The plugin offers an approval-gated tool or an admin
+  page that makes the change; a draft content feed does not own the
+  table's rows without `keepWhenGone` (the end of a pass would delete
+  them on its own).
+- **The error** names the call, the table, the refused origin and the
+  next step: the plugin's approval-gated tools by name and its admin
+  pages by title and address. Nothing is written.
+- **What the Owner reads.** The declaration is part of the manifest and its
+  digest. A release's manifest changes list "Tables only a person's
+  approval changes" on their own line (a table that loses it shows as
+  removed), and the pinned public surface names the tables.
+
+The forms plugin declares it on `form_notifications`: the AI asks with
+`set_form_notifications` (approval-gated), the Owner's panel writes with
+`set_form_notifications_panel` and `clear_form_notifications`.
 
 ## 3. Page data: declared list sources
 
@@ -331,7 +396,8 @@ offered, never forced. A template must also pass the checks
 `requires: ["email"]` and a daily cap,
 `capabilityConstraints.email.maxDailySends` (1 to 100,000, #1735), are
 needed: the Owner approves the cap with the artifact and the admin's
-ledger holds the plugin to it ([dev/mail.md](./dev/mail.md)).
+ledger holds the plugin to it, or to a lower cap the Owner sets at
+Settings → Plugins ([dev/mail.md](./dev/mail.md)).
 
 - `on`: `{ insert: table, unless? }`, `{ operation }` or `{ send: true }`.
 - `to`: `{ team: leaf }` (a config leaf of type `emails`, or a table lookup), `{ field }`, `{ request }` or `{ recipient: true }` (only with `send`). A team lookup never reads a collect or both table: a visitor would choose the recipients.

@@ -1,7 +1,7 @@
 {
   "slug": "site-search",
   "version": "2.0.0",
-  "declarationsDigest": "4ecc9eb8eafbeacbf5ded14a8e155543a50849d17f2fa50dc0a0e4e38b3498a1",
+  "declarationsDigest": "45bcf74594ca701e8b2b4690a3491436cc08ad7c37e7d6f7f0c2cf580d6f0d92",
   "handlers": [
     {
       "handler": "observe (pages)",

@@ -363,6 +363,8 @@ async function collect(table: keyof typeof TABLES): Promise<void> {
 
 const LEGACY_PASSWORD = "the old password";
 const LEGACY_SESSION = "f".repeat(64);
+/** When the format-1 account `old@example.com` signed up. */
+const LEGACY_SIGNED_UP = "2025-04-05T06:07:08.000Z";
 
 /**
  * What the format-1 blocks left in the live public database: a verified
@@ -379,17 +381,19 @@ async function seedFormatOneState(): Promise<void> {
     await tx.unsafe(`CREATE SCHEMA "${SCHEMA}"`);
     await tx.unsafe(`
       CREATE TABLE "${SCHEMA}".public_users (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        email text, email_key text, password_hash text, email_verified_at timestamptz, last_login_at timestamptz);
+        email text, email_key text, password_hash text, email_verified_at timestamptz, last_login_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE "${SCHEMA}".visitor_sessions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         public_user_id uuid, token_hash text, expires_at timestamptz);
       CREATE TABLE "${SCHEMA}".subscribers (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         email text, email_hash text, confirm_token text, confirm_expires_at timestamptz,
         confirmed_at timestamptz, unsub_token text);`);
     const old = crypto.randomUUID();
-    await tx`INSERT INTO ${tx(SCHEMA)}.public_users (id, email, email_key, password_hash, email_verified_at)
-             VALUES (${old}::uuid, 'old@example.com', ${await sha256HexOf("old@example.com")}, ${password}, now()),
-                    (gen_random_uuid(), 'Dup@Example.com', NULL, ${password}, now()),
-                    (gen_random_uuid(), 'dup@example.com', NULL, ${password}, now())`;
+    await tx`INSERT INTO ${tx(SCHEMA)}.public_users (id, email, email_key, password_hash, email_verified_at, created_at)
+             VALUES (${old}::uuid, 'old@example.com', ${await sha256HexOf("old@example.com")}, ${password}, now(),
+                     ${LEGACY_SIGNED_UP}),
+                    (gen_random_uuid(), 'Dup@Example.com', NULL, ${password}, now(), now()),
+                    (gen_random_uuid(), 'dup@example.com', NULL, ${password}, now(), now())`;
     await tx`INSERT INTO ${tx(SCHEMA)}.visitor_sessions (public_user_id, token_hash, expires_at)
              VALUES (${old}::uuid, ${await sha256HexOf(LEGACY_SESSION)}, now() + interval '1 day')`;
     await tx`INSERT INTO ${tx(SCHEMA)}.subscribers (email, email_hash, confirmed_at)
@@ -507,6 +511,17 @@ describe("the core blocks' legacy step (#1893)", () => {
       ),
     )) as { n: number }[];
     expect(gone[0]?.n).toBe(0);
+  });
+
+  it("copied the moved accounts into the admin with the time they signed up", async () => {
+    const rows = (await admin((tx) =>
+      tx.unsafe(`SELECT email, environment, created_at FROM ${SCHEMA}.accounts ORDER BY email`),
+    )) as { email: string; environment: string; created_at: Date }[];
+    expect(rows.map((r) => [r.email, r.environment])).toEqual([
+      ["dup@example.com", "live"],
+      ["old@example.com", "live"],
+    ]);
+    expect(rows[1]?.created_at.toISOString()).toBe(LEGACY_SIGNED_UP);
   });
 
   it("a moved session and a moved account work with the format-2 blocks", async () => {

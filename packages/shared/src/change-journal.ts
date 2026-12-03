@@ -277,6 +277,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   email_config: "Owner email configuration; read per send",
   mail_delivery_caps:
     "#1337: the Owner's delivery caps of the public mail outboxes; read per drain",
+  plugin_mail_caps:
+    "#1735: the Owner's lower daily mail cap per plugin; read per send, nothing is derived from it",
   visitor_ai_settings:
     "#1654: the Owner's visitor-AI settings; read per call, and published to the gateways by its projection trigger",
   public_mail_deliveries:

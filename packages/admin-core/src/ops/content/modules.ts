@@ -190,11 +190,16 @@ async function overlayBranchEdits(
  * it names, however many pages place them: `placementCount` stops at
  * `MODULE_USAGE_COUNT_CAP` and `placementCountCapped` says so. One row per
  * requested id; no page, layout or parent is what "unplaced" means.
+ *
+ * Epic #1893 — plugins read it too: a plugin's Stage audit names where a
+ * module holding its retired markup shows (plugin-sdk
+ * `outdatedModuleFindings`) without reading page by page.
  */
 export const listModulesUsageOp = defineOperation({
   name: "modules.list_usage",
+  pluginAccess: "read",
   readScope: "request",
-  actorScope: ["human", "ai", "system"],
+  actorScope: ["human", "ai", "plugin", "system"],
   database: "cms_admin",
   input: z.object({ moduleIds: z.array(z.string().uuid()).min(1).max(MAX_USAGE_MODULES) }).strict(),
   output: z.object({

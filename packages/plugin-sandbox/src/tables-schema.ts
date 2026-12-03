@@ -36,6 +36,7 @@ import {
   checkColumns,
   columnKind,
   enumValues,
+  type ListColumnSpec,
   normalizeTableIndexes,
   outsideTableColumns,
   type PluginDeclaredSource,
@@ -159,6 +160,40 @@ function literal(s: string): string {
   return `'${s.replace(/'/g, "''")}'`;
 }
 
+/** The SQL array type a list column is stored as (`text[]`, `integer[]`, `uuid[]`). */
+export function listColumnSqlType(spec: ListColumnSpec): string {
+  return `${LIST_SQL_TYPES[spec.list]}[]`;
+}
+
+/**
+ * The bound the database holds a list column's value to, over `expr` (the
+ * column, or an expression of the column's type): the element count, one
+ * dimension and, for text elements, the total size. Postgres has no
+ * per-element CHECK without a function; the host checks each element.
+ * The column's CHECK and the legacy step's conversion of an old jsonb
+ * column (plugin-host tables/legacy-history.ts) both use it, so a
+ * converted column holds exactly what a new one may.
+ */
+export function listColumnCheck(expr: string, spec: ListColumnSpec): string {
+  const textual = spec.list === "string" || spec.list === "email";
+  const longest =
+    spec.list === "email" ? EMAIL_COLUMN_MAX : (spec.maxLength ?? LIST_COLUMN_DEFAULT_MAX_LENGTH);
+  const size = textual
+    ? ` AND octet_length(array_to_string(${expr}, '')) <= ${spec.max * longest * 4}`
+    : "";
+  return `cardinality(${expr}) <= ${spec.max} AND array_ndims(${expr}) <= 1${size}`;
+}
+
+/**
+ * The definition of a declared column on an outside twin, as
+ * {@link outsideTablesFromSpec} emits it. The legacy step adds a column
+ * it converts with it, so an upgraded install's column carries the same
+ * CHECK as a new install's.
+ */
+export function outsideColumnDef(name: string, spec: TableColumnSpec): string {
+  return columnDef(name, spec, "outside");
+}
+
 /**
  * The definition of a declared column. `side` decides what differs: the
  * admin twin has foreign keys and a not-null `timestamp`; on the outside
@@ -176,18 +211,8 @@ function columnDef(name: string, spec: TableColumnSpec, side: "admin" | "outside
     case "fields":
       return `${ident} jsonb CHECK (jsonb_typeof(${ident}) = 'object' AND octet_length(${ident}::text) <= ${FIELDS_VALUE_MAX_BYTES})`;
     case "list": {
-      const list = spec as Extract<TableColumnSpec, { list: string }>;
-      const textual = list.list === "string" || list.list === "email";
-      const longest =
-        list.list === "email"
-          ? EMAIL_COLUMN_MAX
-          : (list.maxLength ?? LIST_COLUMN_DEFAULT_MAX_LENGTH);
-      // Postgres has no per-element CHECK without a function; the host
-      // checks each element, the database bounds the count and the size.
-      const size = textual
-        ? ` AND octet_length(array_to_string(${ident}, '')) <= ${list.max * longest * 4}`
-        : "";
-      return `${ident} ${LIST_SQL_TYPES[list.list]}[] CHECK (cardinality(${ident}) <= ${list.max} AND array_ndims(${ident}) <= 1${size})`;
+      const list = spec as ListColumnSpec;
+      return `${ident} ${listColumnSqlType(list)} CHECK (${listColumnCheck(ident, list)})`;
     }
     case "ref":
       return side === "admin" ? emitAdminColumnDef(name, spec as string) : `${ident} uuid`;

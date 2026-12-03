@@ -221,7 +221,11 @@ describe("what the Owner approves (#1511, epic #1893)", () => {
     expect(plugin.manifestFormat).toBe(2);
     expect(plugin.schema).toEqual({});
     expect(plugin.publicOperations?.map((o) => o.name)).toEqual(["submit"]);
-    expect(plugin.requestedCapabilities).not.toContain("cms_admin");
+    // Core content only for the Stage audit's two module reads (#1893).
+    expect(plugin.capabilityConstraints?.cms_admin?.operations).toEqual([
+      "modules.list",
+      "modules.list_usage",
+    ]);
   });
 
   it("declares the site-wide runtime, the page data, the mail and the skill it ships", () => {

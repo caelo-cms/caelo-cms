@@ -18,6 +18,9 @@
  *   template `page-rating` onto the pages that should be rated; the build
  *   renders each page's rating into it and the plugin-data tick refreshes
  *   it after a recount. The runtime only posts votes (`runtime.ts`).
+ * - The Stage audit names every placed module that still holds the
+ *   `<caelo-rating>` element of ratings 1.x, which shows nothing now
+ *   (`page-rating-outdated`, `outdated-markup.ts`).
  *
  * Consent: ratings is the plugin the gateway's visitor id (an entry of its
  * `__session` cookie) exists for. It declares the `visitor_id` purpose
@@ -38,6 +41,7 @@ import {
   z,
 } from "@caelo-cms/plugin-sdk";
 import { PAGE_RATING, RATING_SUMMARY_SOURCE, RATINGS_TABLES } from "./data.js";
+import { outdatedRatingModules } from "./outdated-markup.js";
 import { RUNTIME_CSS, VOTE_RUNTIME_JS } from "./runtime.js";
 import { RATINGS_SKILLS } from "./skills.js";
 import { writeHints } from "./write-hints.js";
@@ -187,15 +191,21 @@ export default definePlugin<PluginContextTier1>({
   /**
    * `background_workers`: the recount. `client_assets`: the vote runtime
    * on every page. `companion_skills`: the setup skill. `list_sources`: the
-   * rating as page data. Declared so the Owner sees them at approval.
+   * rating as page data. `cms_admin`: the Stage audit reads the modules
+   * and where they show, and nothing else (`capabilityConstraints`).
+   * Declared so the Owner sees them at approval.
    */
   requestedCapabilities: [
     "background_workers",
     "chat_runner_tools",
     "client_assets",
+    "cms_admin",
     "companion_skills",
     "list_sources",
   ],
+  capabilityConstraints: {
+    cms_admin: { operations: ["modules.list", "modules.list_usage"] },
+  },
   // The visitor id below exists only with the visitor's consent, and only
   // a consent provider can ask for it.
   requiresPlugins: ["consent-manager"],
@@ -320,6 +330,12 @@ export default definePlugin<PluginContextTier1>({
         })),
       };
     },
+
+    /**
+     * The Stage audit's whole-site call (`siteAuditOperation`): the
+     * modules that still hold the ratings 1.x element. Reads only.
+     */
+    audit: async (ctx) => ({ findings: await outdatedRatingModules(ctx) }),
 
     /** Core's write-hints hook (`write-hints.ts`): reads the AI's own module markup, writes nothing. */
     write_hints: async (_ctx, args) => ({
@@ -517,6 +533,7 @@ export default definePlugin<PluginContextTier1>({
   ],
   /** The vote buttons' behaviour; loads on every page and stops at once where no rating control exists. */
   clientFiles: { "runtime.js": VOTE_RUNTIME_JS, "runtime.css": RUNTIME_CSS },
+  siteAuditOperation: "audit",
   writeHintsOperation: "write_hints",
   // The hints read module markup only.
   writeHintsKinds: ["module"],

@@ -5,12 +5,17 @@
  * Postgres, through the real loader:
  *
  *   - the legacy step moves a format-1 install: the registered forms stay
- *     in the admin (`forms` gains `mail_answers`), and the old public inbox
- *     is altered in place and collected into the admin, the live site's;
+ *     in the admin (`forms` gains `mail_answers`), and the old public
+ *     inbox's messages move into the admin as the live site's, with their
+ *     date and the status the team set, before the inbox is altered in place;
  *   - `save_forms` reads a form module through the plugin's `modules.list`
  *     grant and stores its fields and mail setting in the `forms` table;
  *     a change of the module replaces them on the next save;
- *   - another plugin with a table of the same name sees none of it.
+ *   - another plugin with a table of the same name sees none of it;
+ *   - who gets the mails (`form_notifications`, declared `writes:
+ *     "approved"`) changes only in an approved call or on the admin page:
+ *     the host refuses a chat, a worker and the plugin's own system call,
+ *     with the gated tool and the page as the next step.
  *
  * The visitor's way in (gateway, release, mails, the staging site) is
  * `apps/api-gateway/src/forms-submit.integration.test.ts`.
@@ -30,6 +35,7 @@ import {
   definePlugin,
   manifestFromDefinition,
   type PluginContextTier1,
+  type PluginInvocation,
   type PluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
@@ -118,7 +124,7 @@ async function boot(...definitions: { slug: string }[]): Promise<void> {
 }
 
 async function op(
-  invocation: typeof SYS | typeof OWNER,
+  invocation: PluginInvocation,
   operationName: string,
   args: unknown,
   pluginSlug = SLUG,
@@ -256,7 +262,7 @@ afterAll(async () => {
 setDefaultTimeout(120_000);
 
 describe("forms on the admin (#1829, epic #1893)", () => {
-  it("moves a format-1 install: the forms stay registered, the old inbox is collected as the live site's", async () => {
+  it("moves a format-1 install: the forms stay registered, the old inbox moves in as the live site's, with its date and status", async () => {
     await seedFormatOne();
     // The new version waits for the Owner's approval; nothing of it runs before.
     await boot(formsPlugin);
@@ -274,7 +280,7 @@ describe("forms on the admin (#1829, epic #1893)", () => {
         fields: ["message (textarea, required)"],
       }),
     ]);
-    // The panel's read collects what waits outside first.
+    // The message sent on 1 October and marked read stays so.
     const inbox = (await op(OWNER, "list_submissions", {})) as {
       submissions: {
         id: string;
@@ -282,11 +288,31 @@ describe("forms on the admin (#1829, epic #1893)", () => {
         page_id: string;
         environment: string;
         data: unknown;
+        status: string;
+        created_at: string;
       }[];
     };
     expect(
-      inbox.submissions.map((s) => [s.id, s.form_slug, s.page_id, s.environment, s.data]),
-    ).toEqual([[OLD_ID, FORM_SLUG, PAGE_ID, "live", { message: "From the old inbox." }]]);
+      inbox.submissions.map((s) => [
+        s.id,
+        s.form_slug,
+        s.page_id,
+        s.environment,
+        s.data,
+        s.status,
+        new Date(s.created_at).toISOString(),
+      ]),
+    ).toEqual([
+      [
+        OLD_ID,
+        FORM_SLUG,
+        PAGE_ID,
+        "live",
+        { message: "From the old inbox." },
+        "read",
+        "2026-10-01T12:00:00.000Z",
+      ],
+    ]);
     // Nothing waits outside any more, and a second load moves nothing twice.
     const left = await as(PUBLIC_URL as string, (tx) =>
       tx.unsafe(`SELECT count(*)::int AS n FROM "${SCHEMA}".form_submissions`),
@@ -354,5 +380,65 @@ describe("forms on the admin (#1829, epic #1893)", () => {
       ((await op(OWNER, "list_submissions", {})) as { submissions: unknown[] }).submissions,
     ).toHaveLength(1);
     expect(await op(SYS, "peek", {}, OTHER)).toEqual([]);
+  });
+
+  it("who gets the mails changes only in an approved call or on the admin page: the host refuses the rest", async () => {
+    const set = { items: [{ formSlug: FORM_SLUG, addresses: ["team@forms.test"] }] };
+    const notifications = async () =>
+      ((await op(OWNER, "list_form_notifications", {})) as { notifications: unknown[] })
+        .notifications;
+    // forms itself checks no origin (epic #1893): `form_notifications` is
+    // declared writes: "approved", and the host's storage handle refuses.
+    for (const origin of ["chat", "worker", "system"] as const) {
+      const r = await runPluginOperation({
+        // A chat acts for the Owner, who holds the tool's settings.write;
+        // the refusal comes before anything reads the chat's branch.
+        invocation:
+          origin === "chat"
+            ? {
+                origin,
+                actorId: OWNER_ID,
+                operatorActorId: OWNER_ID,
+                chatBranchId: crypto.randomUUID(),
+              }
+            : { origin, actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: SLUG,
+        operationName: "set_form_notifications",
+        args: set,
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error.message).toContain(
+          `"form_notifications" of plugin "forms" changes only with a person's decision`,
+        );
+        // The next step: the gated tool, and the panel by its title and address.
+        expect(r.error.message).toContain("Call set_form_notifications:");
+        expect(r.error.message).toContain('"Form submissions" (/plugins/forms/submissions)');
+        expect(r.error.message).toEndWith("Nothing was changed.");
+      }
+    }
+    expect(await notifications()).toEqual([]);
+
+    await op({ origin: "approved", actorId: OWNER_ID }, "set_form_notifications", set);
+    expect(await notifications()).toEqual([
+      { formSlug: FORM_SLUG, addresses: ["team@forms.test"] },
+    ]);
+    await op(OWNER, "set_form_notifications_panel", {
+      formSlug: FORM_SLUG,
+      addresses: "desk@forms.test, team@forms.test",
+    });
+    expect(await notifications()).toEqual([
+      { formSlug: FORM_SLUG, addresses: ["desk@forms.test", "team@forms.test"] },
+    ]);
+    // A worker cannot stop them either; the Owner's row action can.
+    const stop = await runPluginOperation({
+      invocation: { origin: "worker", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: SLUG,
+      operationName: "clear_form_notifications",
+      args: { formSlug: FORM_SLUG },
+    });
+    expect(stop.ok).toBe(false);
+    await op(OWNER, "clear_form_notifications", { formSlug: FORM_SLUG });
+    expect(await notifications()).toEqual([]);
   });
 });

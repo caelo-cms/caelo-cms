@@ -77,8 +77,14 @@ removes them. Text with HTML tags is refused.
   named like the columns, plus `created_at` and `caelo_import_id`), and the
   loader drains them into the table on the first load.
 - A module that still carries `data-caelo-plugin="comments"` shows nothing.
-  The write hints and the skill tell the AI to replace it with a copy of the
-  template.
+  The Stage audit names each placed one (`comment-section-outdated`, an
+  error, so Publish live waits) with the pages, layouts or modules that
+  show it; the write hints and the skill tell the AI to replace it with a
+  copy of the template in the same place and remove the old module. The
+  audit (`siteAuditOperation`, `src/outdated-markup.ts`) reads the modules
+  and where the matching ones show through `cms_admin`, held to exactly
+  `modules.list` and `modules.list_usage` by its
+  `capabilityConstraints.cms_admin.operations`.
 
 ## Behaviour changes from 1.x
 

@@ -57,6 +57,16 @@ export function valueSql(
   return sql`${value}`;
 }
 
+/**
+ * The SQL array type a list column type (`list:<element>`) stores, or
+ * null for any other type: a cast of a bound list names it, since a
+ * VALUES list has no target column to take the type from.
+ */
+export function listArrayType(type: string): string | null {
+  const element = LIST_ELEMENT_TYPES[type];
+  return element ? `${element}[]` : null;
+}
+
 /** The SQL element type of each list column type (plugin-host tables/definition.ts). */
 const LIST_ELEMENT_TYPES: Readonly<Record<string, string>> = {
   "list:string": "text",

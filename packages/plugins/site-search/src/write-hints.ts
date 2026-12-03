@@ -28,7 +28,8 @@ const RESULTS_PARTS: ReadonlyArray<{ readonly re: RegExp; readonly label: string
   { re: /<template\b[^>]*data-caelo-search-hit\b/, label: "a `<template data-caelo-search-hit>`" },
 ];
 
-const PLACEHOLDER = /<[a-z][^>]*data-caelo-plugin\s*=\s*["']site-search["'][^>]*>/i;
+/** The placeholder of site-search 1.x, which the build no longer fills. */
+export const PLACEHOLDER = /<[a-z][^>]*data-caelo-plugin\s*=\s*["']site-search["'][^>]*>/i;
 const RESULTS = /data-caelo-search-results\b/;
 /** A search form: `data-caelo-search` itself, not one of its `-…` siblings. */
 const SEARCH_FORM = /<form\b[^>]*\sdata-caelo-search(?=[\s=>/])/i;

@@ -20,7 +20,11 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { VISITOR_TABLE_PRIVILEGES } from "@caelo-cms/plugin-sandbox";
-import { manifestFromDefinition, type PluginDefinition } from "@caelo-cms/plugin-sdk";
+import {
+  approvedWriteTables,
+  manifestFromDefinition,
+  type PluginDefinition,
+} from "@caelo-cms/plugin-sdk";
 import fc from "fast-check";
 import { refusePublicCall } from "./public-contract.js";
 
@@ -78,8 +82,10 @@ describe("shipped plugins' public surface (#1332)", () => {
         // Epic #1893 — a format-2 plugin's tables have no table kind: what a
         // visitor reaches is each outside table's direction (what is
         // collected, what is published), the columns visitors insert and
-        // the door's daily cap; and the declared mails, which say what a
-        // visitor's write makes the gateway send.
+        // the door's daily cap; the declared mails, which say what a
+        // visitor's write makes the gateway send; and the tables only a
+        // person's approval changes (writes: "approved"), such as who
+        // receives visitors' messages.
         ...(m.manifestFormat === 2
           ? {
               outsideTables: Object.fromEntries(
@@ -95,6 +101,7 @@ describe("shipped plugins' public surface (#1332)", () => {
                   ]),
               ),
               mails: m.mails ?? {},
+              approvedWriteTables: approvedWriteTables(m.tables),
             }
           : {}),
       };

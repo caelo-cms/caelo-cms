@@ -18,7 +18,10 @@
  * results template shows), live with the next Publish live.
  *
  * Manifest format 2 (epic #1893): the tables, sources and template are in
- * tables.ts and template.ts; the "Search queries" view in searches.ts.
+ * tables.ts and template.ts; the "Search queries" view in searches.ts. The
+ * Stage audit names every placed module that still holds the placeholder
+ * of site-search 1.x, which shows nothing now (`search-results-outdated`,
+ * outdated-markup.ts).
  */
 
 import {
@@ -47,6 +50,7 @@ import {
   type SearchEvent,
 } from "./learn.js";
 import { type ModuleReportRow, observe, PROFILE_LISTS } from "./observe.js";
+import { outdatedResultsSections } from "./outdated-markup.js";
 import { linkedPageId } from "./profile.js";
 import { moduleReportWrites, type StoredModuleRow } from "./report.js";
 import { RUNTIME_CSS, RUNTIME_JS } from "./runtime.js";
@@ -604,12 +608,12 @@ export default definePlugin({
     audit: async (ctx, args) => {
       const a = args as PluginSiteAuditArgs;
       const c = ctx as Ctx;
+      const findings: PluginAuditFinding[] = await outdatedResultsSections(c);
       const tests = await testQueries(c);
-      if (tests.length === 0 || !a.runId) return { findings: [] };
+      if (tests.length === 0 || !a.runId) return { findings };
       const pages = c.collections?.pages;
       if (!pages) throw new Error("site-search: the collections grant is missing");
       const pinned = await pinnedQueries(c);
-      const findings: PluginAuditFinding[] = [];
       const until = Date.now() + AUDIT_INDEX_WAIT_MS;
       for (const t of tests) {
         let r = await pages.query(
