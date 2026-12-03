@@ -85,6 +85,10 @@ const PAGE_SLUG = "home";
 const LEGACY_APPROVED = "1893c0aa-0000-4000-8000-000000000001";
 const LEGACY_IMPORTED = "1893c0aa-0000-4000-8000-000000000002";
 const LEGACY_IMPORT_ID = "1893c0aa-0000-4000-8000-0000000000ff";
+/** #1329 — a team post core kept (contract 1076 maps `posted_by`), under another page. */
+const LEGACY_TEAM = "1893c0aa-0000-4000-8000-000000000003";
+const LEGACY_TEAM_PAGE = "1893c0aa-0000-4000-8000-0000000000aa";
+const TEAM_MEMBER = "1893c0aa-0000-4000-8000-0000000000bb";
 
 let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
@@ -94,7 +98,6 @@ let registry: OperationRegistry;
 let testRoot = "";
 let pageId = "";
 let pluginId = "";
-let moduleId = "";
 let prevSkipServeCheck: string | undefined;
 let prevOutputRoot: string | undefined;
 let restoreSiteBaseUrl: (() => Promise<void>) | null = null;
@@ -286,6 +289,16 @@ async function seedFormatOne(): Promise<void> {
         created_at: "2019-05-04T10:00:00Z",
         caelo_import_id: LEGACY_IMPORT_ID,
       });
+      await legacy(LEGACY_TEAM, {
+        page_id: LEGACY_TEAM_PAGE,
+        author_name: "Tom (team)",
+        content: "A team post from 1.x",
+        status: "approved",
+        submitted_at: "2025-06-01T08:00:00Z",
+        created_at: "2025-06-01T08:00:00Z",
+        team_post: true,
+        posted_by: TEAM_MEMBER,
+      });
     },
     false,
   );
@@ -367,7 +380,7 @@ async function shownAuthors(): Promise<string[]> {
   const rows = await admin(
     (tx) => tx`SELECT author_name FROM plugin_comments.comments
                WHERE status = 'approved' AND environment = 'live' AND caelo_deleted_at IS NULL
-                 AND id <> ${LEGACY_IMPORTED}::uuid
+                 AND id <> ${LEGACY_IMPORTED}::uuid AND page_id = ${pageId}::uuid
                ORDER BY submitted_at DESC, id ASC`,
   );
   return (rows as { author_name: string }[]).map((r) => r.author_name);
@@ -519,6 +532,21 @@ describe("comments 2.0 takes over a 1.x install (epic #1893 legacy step)", () =>
     });
   });
 
+  it("keeps a team post's mark and who posted it (#1329)", async () => {
+    const rows = (await admin(
+      (
+        tx,
+      ) => tx`SELECT team_post, posted_by::text AS posted_by, status FROM plugin_comments.comments
+                 WHERE id = ${LEGACY_TEAM}::uuid`,
+    )) as { team_post: boolean | null; posted_by: string | null; status: string }[];
+    expect(rows).toEqual([{ team_post: true, posted_by: TEAM_MEMBER, status: "approved" }]);
+    const ada = (await admin(
+      (tx) =>
+        tx`SELECT team_post FROM plugin_comments.comments WHERE id = ${LEGACY_APPROVED}::uuid`,
+    )) as { team_post: boolean | null }[];
+    expect(ada[0]?.team_post ?? false).toBe(false);
+  });
+
   it("moves the comments that waited in the old inbox, live and staging, as waiting, with their time", async () => {
     const { comments } = await panel<{ comments: { author_name: string; environment: string }[] }>(
       "list_pending",
@@ -646,7 +674,7 @@ describe("moderation, page data and the module template (epic #1893)", () => {
       { registry, adapter } as unknown as ToolContext,
     );
     expect(r.ok).toBe(true);
-    moduleId = (r.value as { moduleId: string }).moduleId;
+    expect((r.value as { moduleId: string }).moduleId).toMatch(/^[0-9a-f-]{36}$/);
     await stageAndPublish();
     const html = await livePage();
     expect(html).toContain(">Kommentare</h2>");
@@ -679,6 +707,42 @@ describe("moderation, page data and the module template (epic #1893)", () => {
     const authors = await liveAuthors();
     expect(authors).not.toContain("Olga");
     expect(authors).toContain("Vera live");
+  });
+
+  it("a team post from the panel shows with the team badge with the next tick, a visitor's never does (#1329)", async () => {
+    // As the Owner's panel calls it for a signed-in team member.
+    const r = await runPluginOperation({
+      invocation: { origin: "owner-panel", actorId: TEAM_MEMBER },
+      pluginSlug: "comments",
+      operationName: "post_team",
+      args: { page: pageId, authorName: "Tina (team)", content: "Thanks, we fixed the link." },
+    });
+    if (!r.ok) throw new Error(`post_team failed: ${JSON.stringify(r.error)}`);
+    const posted = r.value as { commentId: string; pageId: string };
+    expect(posted.pageId).toBe(pageId);
+    const row = (await admin(
+      (tx) => tx`SELECT status, team_post, posted_by::text AS posted_by, environment
+                 FROM plugin_comments.comments WHERE id = ${posted.commentId}::uuid`,
+    )) as { status: string; team_post: boolean; posted_by: string; environment: string }[];
+    expect(row).toEqual([
+      { status: "approved", team_post: true, posted_by: TEAM_MEMBER, environment: "live" },
+    ]);
+    expect((await tick()).outcome).toBe("built");
+    const html = await livePage();
+    const tina = html.slice(html.indexOf("Tina (team)"));
+    expect(tina.slice(0, 200)).toContain('<span class="comment-team">Team</span>');
+    const otto = html.slice(html.indexOf(">Otto<"));
+    expect(otto.slice(0, 120)).not.toContain("comment-team");
+    // Taken down again, so the next cases count the comments they wrote.
+    await panel("moderate", { commentId: posted.commentId, decision: "rejected" });
+    expect((await tick()).outcome).toBe("built");
+    expect(await liveAuthors()).not.toContain("Tina (team)");
+  });
+
+  it("refuses a team post whose page words name no page, with the next step", async () => {
+    await expect(
+      panel("post_team", { page: "no such page anywhere", authorName: "Tina", content: "x" }),
+    ).rejects.toThrow("no page matches");
   });
 
   it("an imported comment lands in the same table, stamped, and shows only once a Stage released it", async () => {

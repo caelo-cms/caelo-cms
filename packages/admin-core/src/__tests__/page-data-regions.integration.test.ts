@@ -104,6 +104,7 @@ let templateId = "";
 let pageId = "";
 let targetId = "";
 let languageBefore: string | null = null;
+let baseUrlBefore: string | null = null;
 const runId = crypto.randomUUID();
 const liveRunId = crypto.randomUUID();
 let root = "";
@@ -194,8 +195,12 @@ beforeAll(async () => {
   pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
   if (!pluginId) throw new Error("the fixture plugin did not load");
 
-  const row = await asSystem((tx) => tx`SELECT site_language FROM site_defaults WHERE id = 1`);
-  languageBefore = (row[0] as { site_language: string | null }).site_language;
+  const row = await asSystem(
+    (tx) => tx`SELECT site_language, site_base_url FROM site_defaults WHERE id = 1`,
+  );
+  const before = row[0] as { site_language: string | null; site_base_url: string | null };
+  languageBefore = before.site_language;
+  baseUrlBefore = before.site_base_url;
   await asSystem(
     (tx) =>
       tx`UPDATE site_defaults SET site_base_url = 'https://pagedata.example', site_language = 'en' WHERE id = 1`,
@@ -250,7 +255,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await wipe();
   await asSystem(
-    (tx) => tx`UPDATE site_defaults SET site_language = ${languageBefore} WHERE id = 1`,
+    (tx) =>
+      tx`UPDATE site_defaults SET site_language = ${languageBefore}, site_base_url = ${baseUrlBefore} WHERE id = 1`,
   );
   await adapter.close();
   await stagingAdapter?.close();

@@ -11,6 +11,8 @@
  * - The team moderates in the panel or through the chat: approved,
  *   rejected or spam. A decision is written at once (a collect table has
  *   no draft) and audited.
+ * - The team posts its own comments (`post_team_comment`, #1329): approved
+ *   at once and shown with a team badge (`team-post.ts`).
  * - The approved comments are page data (`approved_comments`). The AI
  *   copies the plugin's module template (`comment-section`) onto the pages
  *   that should have comments; the build renders each page's comments into
@@ -46,6 +48,7 @@ import { commentsMails } from "./mails.js";
 import { outdatedCommentSections } from "./outdated-markup.js";
 import { FORM_RUNTIME_JS, MAX_AUTHOR_LENGTH, MAX_CONTENT_LENGTH, RUNTIME_CSS } from "./runtime.js";
 import { COMMENTS_SKILLS } from "./skills.js";
+import { postTeamComment } from "./team-post.js";
 import { writeHints } from "./write-hints.js";
 
 /** The most mails the plugin may send per day (new-comment notices). */
@@ -216,8 +219,9 @@ export default definePlugin<PluginContextTier1>({
    * `client_assets`: `clientFiles` puts the form runtime on every page.
    * `companion_skills`: the setup skill. `list_sources`: the approved
    * comments as page data. `email`: the new-comment notice. `cms_admin`:
-   * the Stage audit reads the modules and where they show, and nothing
-   * else (`capabilityConstraints`). All declared so the Owner sees them
+   * the Stage audit reads the modules and where they show, and a team post
+   * finds its page by words (`pages.search`), and nothing else
+   * (`capabilityConstraints`). All declared so the Owner sees them
    * at approval (CMS_REQUIREMENTS §14.5).
    */
   requestedCapabilities: [
@@ -231,7 +235,7 @@ export default definePlugin<PluginContextTier1>({
   ],
   requires: ["email"],
   capabilityConstraints: {
-    cms_admin: { operations: ["modules.list", "modules.list_usage"] },
+    cms_admin: { operations: ["modules.list", "modules.list_usage", "pages.search"] },
     email: { maxDailySends: MAX_DAILY_MAILS },
   },
   config: {
@@ -366,6 +370,9 @@ export default definePlugin<PluginContextTier1>({
         })),
       };
     },
+
+    /** A team post (#1329): approved at once, marked as the team's (`team-post.ts`). */
+    post_team: async (ctx, args) => postTeamComment(ctx, store(ctx), args),
 
     moderate: async (ctx, args) => {
       const input = moderateInput.parse(args);
@@ -567,6 +574,41 @@ export default definePlugin<PluginContextTier1>({
             },
           ],
         },
+        {
+          kind: "form",
+          id: "team-post",
+          title: "Write as the team",
+          description:
+            "A comment of yours under a page, for example an answer to a question. It is approved at once, shows with the team badge, and reaches the live page within minutes.",
+          operation: "post_team",
+          fields: [
+            {
+              arg: "page",
+              label: "Page",
+              input: "text",
+              required: true,
+              placeholder: "Words of its title or address",
+              maxLength: 200,
+            },
+            {
+              arg: "authorName",
+              label: "Your name as it shows",
+              input: "text",
+              required: true,
+              placeholder: "Anna, editor",
+              maxLength: MAX_AUTHOR_LENGTH,
+            },
+            {
+              arg: "content",
+              label: "Comment",
+              input: "textarea",
+              required: true,
+              maxLength: MAX_CONTENT_LENGTH,
+            },
+          ],
+          submitLabel: "Post comment",
+          successMessage: "Posted. It shows under the page within minutes.",
+        },
       ],
     },
   ],
@@ -626,6 +668,25 @@ export default definePlugin<PluginContextTier1>({
             items: { type: "string", format: "uuid" },
           },
           decision: { type: "string", enum: ["approved", "rejected", "spam"] },
+        },
+      },
+    },
+    {
+      name: "post_team_comment",
+      description:
+        "Post a comment as the site's team under one page (an answer to a visitor, a note from the editors): approved at once, shown with the team badge, live within minutes without Publish live. " +
+        "USE when the operator asks to answer or add a comment in their name. Write plain text (no HTML) in the page's language; authorName is the name it shows under (ask the operator if unclear). " +
+        "`page` is the page id or words of its title or address; several matches are refused with their names. Not for moderating visitor comments (moderate_comment).",
+      operationName: "post_team",
+      requiredPermission: "plugins.approve",
+      inputJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["page", "authorName", "content"],
+        properties: {
+          page: { type: "string", minLength: 1, maxLength: 200 },
+          authorName: { type: "string", minLength: 1, maxLength: MAX_AUTHOR_LENGTH },
+          content: { type: "string", minLength: 1, maxLength: MAX_CONTENT_LENGTH },
         },
       },
     },

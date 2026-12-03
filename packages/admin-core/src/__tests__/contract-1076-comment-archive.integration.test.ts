@@ -9,7 +9,8 @@
  * migration is replayed on the pre-1076 shape in a scratch schema inside
  * one transaction that rolls back (the 0649 test's pattern). What must
  * hold: every archived comment becomes one legacy row under its own id,
- * with the keys the comments plugin's legacy drain reads; each row's
+ * with the keys the comments plugin's legacy drain reads (a team post
+ * keeps its mark and who posted it, #1329); each row's
  * values pass the comments 2.0 table declaration exactly as a collected
  * row would (`tableValueProblem`), so the drain keeps them; the archive,
  * its pointer trigger and the `comments` outbox section are gone.
@@ -46,6 +47,8 @@ const ID = {
   approved: "10000000-0000-4000-8000-000000000001",
   reply: "10000000-0000-4000-8000-000000000002",
   spam: "10000000-0000-4000-8000-000000000003",
+  team: "10000000-0000-4000-8000-000000000004",
+  owner: "40000000-0000-4000-8000-000000000001",
   page: "20000000-0000-4000-8000-000000000001",
   import: "30000000-0000-4000-8000-000000000001",
 };
@@ -76,6 +79,8 @@ VALUES
   ('${ID.approved}', gen_random_uuid(), '${ID.page}', NULL, 'Ada', 'Approved in 1.x', 'approved', '2025-03-01T10:00:00Z', NULL),
   ('${ID.reply}', gen_random_uuid(), '${ID.page}', '${ID.approved}', 'Imre', 'An imported reply', 'approved', '2019-05-04T10:00:00Z', '${ID.import}'),
   ('${ID.spam}', gen_random_uuid(), '${ID.page}', NULL, 'Bot', 'Buy now', 'spam', '2025-04-01T00:00:00Z', NULL);
+INSERT INTO comment_archive (id, public_row_id, page_id, author_name, content, status, submitted_at, posted_by)
+VALUES ('${ID.team}', gen_random_uuid(), '${ID.page}', 'Anna (editor)', 'Thanks, fixed!', 'approved', '2025-05-01T09:00:00Z', '${ID.owner}');
 `;
 
 describe("1076 hands core's comment archive to the comments plugin (#1895)", () => {
@@ -103,6 +108,7 @@ describe("1076 hands core's comment archive to the comments plugin (#1895)", () 
         [ID.approved, "comments", "comments"],
         [ID.reply, "comments", "comments"],
         [ID.spam, "comments", "comments"],
+        [ID.team, "comments", "comments"],
       ]);
       expect(values[0]).toEqual({
         page_id: ID.page,
@@ -118,6 +124,14 @@ describe("1076 hands core's comment archive to the comments plugin (#1895)", () 
         submitted_at: "2019-05-04T10:00:00.000Z",
       });
       expect(values[2]).toMatchObject({ status: "spam" });
+      expect(values[2]).not.toHaveProperty("team_post");
+      // #1329 — a team post keeps its mark and who posted it.
+      expect(values[3]).toMatchObject({
+        author_name: "Anna (editor)",
+        status: "approved",
+        team_post: true,
+        posted_by: ID.owner,
+      });
 
       // The drain keeps a row only when its values fit the declaration.
       const decl = commentsPlugin.tables?.comments;

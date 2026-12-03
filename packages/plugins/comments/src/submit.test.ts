@@ -216,10 +216,12 @@ describe("what the Owner approves (#1511, epic #1893)", () => {
     expect(pluginManifest.safeParse(manifest).success).toBe(true);
     expect(plugin.manifestFormat).toBe(2);
     expect(plugin.publicOperations?.map((o) => o.name)).toEqual(["submit"]);
-    // Core content only for the Stage audit's two module reads (#1893).
+    // Core content only for the Stage audit's two module reads and a team
+    // post's page search (#1893, #1329).
     expect(plugin.capabilityConstraints?.cms_admin?.operations).toEqual([
       "modules.list",
       "modules.list_usage",
+      "pages.search",
     ]);
   });
 

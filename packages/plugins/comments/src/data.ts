@@ -17,6 +17,12 @@
  *   imported comment keeps its original date there. The page shows it.
  * - `parent_id` only comes with imported comments that answered another
  *   one. Visitors cannot name a parent (#1529): threads stay flat.
+ * - `team_post` marks a team post (#1329): a comment a team member, or the
+ *   AI for one, wrote from the admin (`post_team_comment`). It is inserted
+ *   approved, never passes the outside table, so no visitor can forge one,
+ *   and the template shows it with a team badge. `posted_by` keeps the
+ *   actor who posted it (the human a chat belongs to); it never reaches a
+ *   page.
  * - `approved_comments` is the page-keyed source the copied module shows:
  *   the build renders it into the page, the plugin-data tick refreshes it
  *   between releases when the team approves or removes a comment. Only
@@ -59,10 +65,24 @@ export const COMMENTS_TABLES = {
       status: "enum:approved,rejected,spam",
       submitted_at: "timestamp",
       parent_id: "uuid",
+      team_post: "bool",
+      posted_by: "uuid",
     },
     direction: { collect: { within: "1h" } },
     visitors: { insert: ["page_id", "author_name", "content"] },
-    team: { update: ["status"], delete: true },
+    team: {
+      insert: [
+        "page_id",
+        "author_name",
+        "content",
+        "status",
+        "submitted_at",
+        "team_post",
+        "posted_by",
+      ],
+      update: ["status"],
+      delete: true,
+    },
     retention: { live: "forever" },
     dailyCap: COMMENTS_DAILY_CAP,
     // The moderation queue reads the comments without a status, newest first.
@@ -86,6 +106,7 @@ export const APPROVED_COMMENTS_SOURCE: PluginDeclaredSource = {
     author_name: { column: "author_name", type: "text", label: "Author" },
     content: { column: "content", type: "text", label: "Comment" },
     submitted_at: { column: "submitted_at", type: "date", label: "Written" },
+    team_post: { column: "team_post", type: "boolean", label: "Written by the team" },
   },
 };
 
@@ -98,7 +119,7 @@ const OPEN_WINDOW = `${SOURCE}.first_${OPEN_COMMENTS}`;
 /** Every comment after them, collapsed (`{{#approved_comments.after_10}}`). */
 const OLDER_WINDOW = `${SOURCE}.after_${OPEN_COMMENTS}`;
 /** One comment; inside a window `{{#approved_comments}}` iterates that window's comments. */
-const commentList = `<div class="comment-list">{{#${SOURCE}}}<article class="comment"><header><span class="comment-author">{{author_name}}</span> <time datetime="{{submitted_at}}">{{submitted_at.formatted}}</time></header><div class="comment-body">{{content}}</div></article>{{/${SOURCE}}}</div>`;
+const commentList = `<div class="comment-list">{{#${SOURCE}}}<article class="comment"><header><span class="comment-author">{{author_name}}</span>{{#team_post}} <span class="comment-team">{{team_label}}</span>{{/team_post}} <time datetime="{{submitted_at}}">{{submitted_at.formatted}}</time></header><div class="comment-body">{{content}}</div></article>{{/${SOURCE}}}</div>`;
 
 const html = [
   `<section class="comments" ${C.section} aria-labelledby="comments-heading">`,
@@ -119,6 +140,7 @@ const css = [
   ".comment{border-top:1px solid;padding-top:.75em}",
   ".comment header{display:flex;flex-wrap:wrap;gap:.5em;font-size:.875em}",
   ".comment-author{font-weight:700}",
+  ".comment-team{border:1px solid;border-radius:.25em;padding:0 .35em;font-size:.875em}",
   ".comment-body{white-space:pre-wrap;margin-top:.25em}",
   ".comment-older summary{cursor:pointer;font-weight:700}",
   ".comment-older>.comment-list{margin-top:1em}",
@@ -143,6 +165,7 @@ export const COMMENT_SECTION: PluginModuleTemplate = {
   css,
   fields: [
     { name: "heading", kind: "text", label: "Heading", default: "Comments" },
+    { name: "team_label", kind: "text", label: "Team post badge", default: "Team" },
     {
       name: "older_label",
       kind: "text",
