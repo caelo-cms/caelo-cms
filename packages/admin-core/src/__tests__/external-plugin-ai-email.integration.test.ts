@@ -31,7 +31,7 @@ import {
   runPluginOperation,
   verifyMailUnsubscribeToken,
 } from "@caelo-cms/plugin-host";
-import { manifestFromDefinition, type PluginInvocation } from "@caelo-cms/plugin-sdk";
+import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
@@ -449,15 +449,48 @@ describe("#1729 ai_provider — an installed plugin spends under the cap approve
 });
 
 describe("#1729 email — an installed plugin queues its reviewed templates (Q5 A)", () => {
-  const base = manifestFromDefinition(newsletter);
-  /** The newsletter's double opt-in, as an installed plugin declares it. */
+  const token = {
+    type: "object",
+    additionalProperties: false,
+    required: ["token"],
+    properties: { token: { type: "string", maxLength: 128 } },
+  };
+  /**
+   * A double opt-in as an installed plugin of manifest format 1 declares
+   * it: the visitor-state table and the core blocks the newsletter used
+   * before it moved to format 2 (epic #1893). The format-1 mail paths this
+   * suite covers go with format 1.
+   */
+  const optInOperation = (name: string, run: Record<string, unknown>, input: unknown) => ({
+    name,
+    kind: "write",
+    captcha: "required",
+    rateLimit: { max: 10, windowSeconds: 60 },
+    // An installed plugin's schemas keep to the safe subset (no `pattern`).
+    inputJsonSchema: input,
+    reads: ["subscribers"],
+    writes: ["subscribers"],
+    run,
+  });
   const mailManifest = (slug: string) => ({
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: { subscribers: base.schema.subscribers },
+    schema: {
+      subscribers: {
+        id: "uuid",
+        email: "string",
+        email_hash: "string",
+        confirm_token: "string",
+        confirm_expires_at: "timestamp_nullable",
+        confirmed_at: "timestamp_nullable",
+        unsub_token: "string",
+        unsubscribed_at: "timestamp_nullable",
+        created_at: "timestamp",
+      },
+    },
     tableKinds: { subscribers: "visitor-state" },
-    indexes: { schema: { subscribers: base.indexes?.schema?.subscribers } },
+    indexes: { schema: { subscribers: [["email_hash"], ["confirm_token"], ["unsub_token"]] } },
     requires: ["email"],
     requestedCapabilities: ["email"],
     capabilityReasons: { email: "Confirm sign-ups and send a note" },
@@ -470,32 +503,39 @@ describe("#1729 email — an installed plugin queues its reviewed templates (Q5 
       note: { subject: "A note", body: ["Just a note."] },
     },
     mailUnsubscribe: { operation: "leave", label: "Leave", done: "You left." },
-    publicOperations: (base.publicOperations ?? [])
-      .filter((op) => ["subscribe", "confirm", "unsubscribe"].includes(op.name))
-      .map((op) =>
-        op.name === "subscribe"
-          ? {
-              ...op,
-              // An installed plugin's schemas keep to the safe subset (no `pattern`).
-              inputJsonSchema: {
-                type: "object",
-                additionalProperties: false,
-                required: ["email"],
-                properties: {
-                  email: { type: "string", maxLength: 254, format: "email" },
-                  hp_address: { type: "string", maxLength: 500 },
-                },
-              },
-              run: {
-                action: "block",
-                block: "double-opt-in.subscribe",
-                options: { table: "subscribers", template: "confirm_it", hours: 48 },
-              },
-            }
-          : op.name === "unsubscribe"
-            ? { ...op, name: "leave" }
-            : op,
+    publicOperations: [
+      optInOperation(
+        "subscribe",
+        {
+          action: "block",
+          block: "double-opt-in.subscribe",
+          options: { table: "subscribers", template: "confirm_it", hours: 48 },
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["email"],
+          properties: {
+            email: { type: "string", maxLength: 254, format: "email" },
+            hp_address: { type: "string", maxLength: 500 },
+          },
+        },
       ),
+      optInOperation(
+        "confirm",
+        { action: "block", block: "double-opt-in.confirm", options: { table: "subscribers" } },
+        token,
+      ),
+      optInOperation(
+        "leave",
+        {
+          action: "block",
+          block: "mail.unsubscribe",
+          options: { table: "subscribers", column: "unsubscribed_at" },
+        },
+        token,
+      ),
+    ],
     operations: ["notify", "flood", "foreign", "link"],
   });
   const mailSource = (

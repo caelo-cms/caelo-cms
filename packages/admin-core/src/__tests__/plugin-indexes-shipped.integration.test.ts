@@ -21,7 +21,6 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
@@ -34,7 +33,6 @@ import {
   publicListSql,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
-import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import {
   adminGrantTarget,
@@ -81,16 +79,30 @@ interface Shipped {
   };
 }
 
+/**
+ * Manifest format 1 only: a format-2 plugin (auth, newsletter, seo,
+ * site-assistant, epic #1893) declares `tables`, whose reads the host and
+ * the SDK's `indexCheckedQuery` hold to the same rule (zone "tables").
+ */
 const PLUGINS: Record<string, Shipped> = {
-  auth: authPlugin,
   comments: commentsPlugin,
   "consent-manager": consentPlugin,
   forms: formsPlugin,
   "international-site": intlPlugin,
-  newsletter: newsletterPlugin,
   ratings: ratingsPlugin,
-  // The control: auth's tables without its index declaration.
-  control: { slug: "control", schema: authPlugin.schema, tableKinds: authPlugin.tableKinds },
+  // The control: a visitor table without any index declaration.
+  control: {
+    slug: "control",
+    schema: {
+      public_users: {
+        id: "uuid",
+        email: "string",
+        password_hash: "string",
+        created_at: "timestamp",
+      },
+    },
+    tableKinds: { public_users: "visitor-state" },
+  },
 };
 
 const U = "6f1d2c3b-4a59-4e6f-8a7b-9c0d1e2f3a4b";
@@ -99,20 +111,6 @@ const T = "2026-11-01T00:00:00.000Z";
 type Zone = "schema" | "adminSchema";
 /** [plugin, zone, table, filter] — the filtered/ordered reads of each plugin's code. */
 const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> = [
-  ["auth", "schema", "auth_config_proposals", { id: U }],
-  ["auth", "schema", "auth_config_proposals", { status: "pending", orderBy: "created_at" }],
-  ["auth", "schema", "password_reset_tokens", { orderBy: "expires_at", orderDir: "asc" }],
-  ["auth", "schema", "password_reset_tokens", { token_hash: "h" }],
-  ["auth", "schema", "email_verification_tokens", { token_hash: "h" }],
-  ["auth", "schema", "email_verification_tokens", { public_user_id: U }],
-  ["auth", "schema", "email_verification_tokens", { orderBy: "expires_at", orderDir: "asc" }],
-  ["auth", "schema", "login_throttle", { email_hash: "h" }],
-  ["auth", "schema", "login_throttle", { orderBy: "window_started_at", orderDir: "asc" }],
-  ["auth", "schema", "public_users", { anyOf: { email: ["a@b.c", "A@b.c"] } }],
-  ["auth", "schema", "public_users", { id: U }],
-  ["auth", "schema", "visitor_sessions", { orderBy: "expires_at", orderDir: "asc" }],
-  ["auth", "schema", "visitor_sessions", { token_hash: "h" }],
-  ["auth", "schema", "visitor_sessions", { public_user_id: U }],
   ["comments", "schema", "comments", { id: U }],
   ["comments", "schema", "comments", { status: "pending", orderBy: "submitted_at" }],
   ["consent-manager", "schema", "consent_log", { orderBy: "created_at", orderDir: "asc" }],
@@ -231,19 +229,6 @@ const READS: ReadonlyArray<readonly [string, Zone, string, PluginQueryFilter]> =
     "term_translations",
     { locale_code: "de", list_id: U, item_id: U },
   ],
-  ["newsletter", "schema", "campaigns", { orderBy: "created_at" }],
-  ["newsletter", "schema", "campaigns", { id: U }],
-  ["newsletter", "schema", "sends", { status: "pending", orderBy: "created_at" }],
-  ["newsletter", "schema", "subscribers", { email_hash: "h" }],
-  ["newsletter", "schema", "subscribers", { confirm_token: "t" }],
-  ["newsletter", "schema", "subscribers", { unsub_token: "t" }],
-  ["newsletter", "schema", "subscribers", { id: U }],
-  ["newsletter", "adminSchema", "send_progress", { orderBy: "created_at" }],
-  ["newsletter", "adminSchema", "send_progress", { id: U }],
-  ["newsletter", "adminSchema", "send_runs", { orderBy: "created_at" }],
-  ["newsletter", "adminSchema", "send_runs", { campaign_id: U }],
-  ["newsletter", "adminSchema", "send_runs", { campaign_id: U, orderBy: "created_at" }],
-  ["newsletter", "adminSchema", "send_runs", { status: "approved", orderBy: "created_at" }],
   ["ratings", "schema", "rating_aggregates", { page_id: U, orderBy: "count" }],
   ["ratings", "schema", "rating_aggregates", { orderBy: "count" }],
   ["ratings", "schema", "ratings", { orderBy: "id", orderDir: "asc", afterId: U }],

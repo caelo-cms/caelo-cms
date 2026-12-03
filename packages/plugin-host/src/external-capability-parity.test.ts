@@ -126,7 +126,15 @@ async function fixtureManifest(): Promise<PluginManifest> {
   return {
     ...search,
     ...assistant,
-    mailTemplates: newsletter.mailTemplates,
+    // Format 1's mail templates: no shipped plugin declares them any more
+    // (epic #1893), and the brokering stays until the format-1 paths go.
+    mailTemplates: {
+      confirm_subscription: {
+        subject: "Confirm your newsletter subscription",
+        body: ["Please confirm that you want to receive this site's newsletter."],
+        link: { operation: "confirm", label: "Confirm subscription", done: "Confirmed." },
+      },
+    },
     mailUnsubscribe: newsletter.mailUnsubscribe,
     // Epic #1893 part C — the newsletter's declared mails (format 2).
     mails: (
