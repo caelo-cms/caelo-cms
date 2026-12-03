@@ -6,12 +6,14 @@
  * live public database (`consent_log`, an inbox, `granted` as a jsonb
  * array) and the settings, categories, verdicts and tags in the admin's
  * private storage, of which the settings' policy version and the category
- * keys were published to the gateway (`visitorProjection`).
+ * keys were published to the gateway with each release.
  *
- * The fixture builds that state the way format 1 did: a format-1
- * definition under the same slug is loaded first (the host emits its
- * schemas), rows go in as the old code wrote them, and the release
- * publishes the projection. Then the real plugin loads.
+ * Format-1 plugins no longer load, so the fixture builds that state by
+ * SQL (`fixtures/format-one-table.ts`): the plugin loads once, the
+ * release publishes its settings, then the old inbox replaces the
+ * outside twin in both public databases with format 1's rows and the
+ * admin tables lose what format 2 added and get back the column format 1
+ * had. The next load is the update.
  *
  * What holds: the records arrive in the admin's `consent_log`, marked
  * live, with their consent id, categories, policy version and the time
@@ -28,16 +30,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
-import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
-import {
-  definePlugin,
-  manifestFromDefinition,
-  type PluginContextTier1,
-} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { releaseProjectionForTests, stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
+import { rewindAdminTableToFormatOne, rewindToFormatOne } from "./fixtures/format-one-table.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -50,95 +47,6 @@ const SCHEMA = "plugin_consent_manager";
 const OLD_DECISION = "11111111-2222-4333-8444-555555555555";
 const RECENT_DECISION = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 const NEW_DECISION = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
-
-/** consent-manager 0.3.0's storage declarations, as it shipped in manifest format 1. */
-const formatOne = definePlugin<PluginContextTier1>({
-  slug: "consent-manager",
-  version: "0.3.0",
-  tier: 1,
-  // The grants 0.3.0 held: the update asks the Owner for nothing new.
-  requestedCapabilities: [
-    "cms_admin_schema",
-    "chat_runner_tools",
-    "cms_admin",
-    "change_journal",
-    "page_output",
-    "background_workers",
-    "list_sources",
-    "consent_provider",
-    "client_assets",
-  ],
-  schema: {
-    consent_log: {
-      consent_id: "uuid",
-      granted: "jsonb",
-      policy_version: "int",
-      created_at: "timestamp",
-    },
-  },
-  adminSchema: {
-    categories: {
-      key: "string",
-      display_name: "string",
-      description: "text",
-      required: "bool",
-      position: "int",
-      created_at: "timestamp",
-    },
-    settings: {
-      policy_version: "int",
-      retention_days: "int",
-      placeholder_module_slug: "string",
-      declaration_updated_at: "timestamp",
-      value_hosts_filled_at: "timestamp_nullable",
-      created_at: "timestamp",
-    },
-    module_guards: {
-      module_id: "ref:modules:cascade",
-      category_key: "string",
-      detected_hosts: "jsonb",
-      status: "enum:pending,gated,allowed",
-      decided_by: "string",
-      created_at: "timestamp",
-    },
-    value_hosts: {
-      module_id: "uuid",
-      instance_id: "uuid",
-      key: "string",
-      host: "string",
-      created_at: "timestamp",
-    },
-    tags: {
-      name: "string",
-      vendor: "string",
-      category_key: "string",
-      script_src: "text",
-      inline_snippet: "text",
-      position: "enum:head,body_end",
-      justification: "text",
-      enabled: "bool",
-      config: "jsonb",
-      cookies: "jsonb",
-      vendor_info: "jsonb",
-      scope: "jsonb",
-      updated_at: "timestamp",
-      created_at: "timestamp",
-    },
-  },
-  indexes: {
-    schema: { consent_log: [["created_at"]] },
-    adminSchema: {
-      settings: [["created_at"]],
-      categories: [["position"], ["created_at"]],
-      module_guards: [["status", "category_key"], ["created_at"]],
-      value_hosts: [["instance_id"], ["module_id"]],
-      tags: [["name"], ["category_key", "enabled"]],
-    },
-  },
-  tableKinds: { consent_log: "inbox" },
-  visitorProjection: { settings: ["policy_version"], categories: ["key", "position"] },
-  operations: {},
-});
 
 let adapter: DatabaseAdapter;
 let staging: DatabaseAdapter;
@@ -198,27 +106,99 @@ async function panel(operationName: string, args: unknown = {}) {
   return r.value;
 }
 
-/** What format 1 left behind: two records outside, the Owner's settings and a tag inside. */
-async function seedFormatOne(): Promise<void> {
-  await onDb(PUBLIC_URL as string, async (tx) => {
-    await tx.unsafe(`INSERT INTO ${SCHEMA}.consent_log (consent_id, granted, policy_version, created_at)
-      VALUES ('${OLD_DECISION}', '["necessary","analytics"]'::jsonb, 3, now() - interval '200 days'),
-             ('${RECENT_DECISION}', '["necessary"]'::jsonb, 3, now() - interval '2 hours')`);
-  });
+const DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * The Owner's settings and categories, written before the release that
+ * publishes them, in place of the defaults the first load wrote.
+ */
+async function seedSettings(): Promise<void> {
   await onDb(ADMIN_URL as string, async (tx) => {
+    await tx.unsafe(`DELETE FROM ${SCHEMA}.categories; DELETE FROM ${SCHEMA}.settings;`);
     await tx.unsafe(`INSERT INTO ${SCHEMA}.categories (key, display_name, description, required, position)
       VALUES ('necessary', 'Necessary', 'Needed for the site to work.', true, 0),
              ('functional', 'Functional', 'Remembers choices.', false, 1),
              ('analytics', 'Statistik', 'Counts visits.', false, 2),
              ('marketing', 'Marketing', 'Ads and embeds.', false, 3)`);
     await tx.unsafe(`INSERT INTO ${SCHEMA}.settings
-        (policy_version, retention_days, placeholder_module_slug, declaration_updated_at, value_hosts_filled_at)
-      VALUES (3, 400, 'consent-placeholder', now() - interval '30 days', now() - interval '60 days')`);
-    await tx.unsafe(`INSERT INTO ${SCHEMA}.tags
-        (name, vendor, category_key, script_src, inline_snippet, position, justification, enabled,
-         config, cookies, vendor_info, scope, updated_at)
-      VALUES ('Legacy stats', 'custom', 'analytics', 'https://stats.example.com/s.js', '', 'head', '', true,
-              '{}'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now())`);
+        (policy_version, retention_days, placeholder_module_slug, declaration_updated_at)
+      VALUES (3, 400, 'consent-placeholder', now() - interval '30 days')`);
+  });
+}
+
+/**
+ * What format 1 left behind: two records in the old live inbox (`granted`
+ * as jsonb), the settings column nothing reads since #1843, a tag.
+ */
+async function rewindToFormatOneState(): Promise<void> {
+  await rewindToFormatOne({
+    slug: "consent-manager",
+    pluginId,
+    table: "consent_log",
+    columns: `consent_id uuid, granted jsonb, policy_version integer,
+      created_at timestamptz NOT NULL DEFAULT now()`,
+    rows: {
+      live: [
+        {
+          id: crypto.randomUUID(),
+          consent_id: OLD_DECISION,
+          granted: ["necessary", "analytics"],
+          policy_version: 3,
+          created_at: new Date(Date.now() - 200 * DAY).toISOString(),
+        },
+        {
+          id: crypto.randomUUID(),
+          consent_id: RECENT_DECISION,
+          granted: ["necessary"],
+          policy_version: 3,
+          created_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+      staging: [],
+    },
+  });
+  for (const table of ["categories", "module_guards", "value_hosts"])
+    await rewindAdminTableToFormatOne({
+      slug: "consent-manager",
+      pluginId,
+      table,
+      drop: ["caelo_import_id"],
+      rows: [],
+    });
+  await rewindAdminTableToFormatOne({
+    slug: "consent-manager",
+    pluginId,
+    table: "settings",
+    drop: ["caelo_import_id"],
+    add: ["value_hosts_filled_at timestamptz"],
+    rows: [],
+  });
+  await onDb(ADMIN_URL as string, (tx) =>
+    tx.unsafe(`UPDATE ${SCHEMA}.settings SET value_hosts_filled_at = now() - interval '60 days'`),
+  );
+  await rewindAdminTableToFormatOne({
+    slug: "consent-manager",
+    pluginId,
+    table: "tags",
+    drop: ["caelo_import_id"],
+    rows: [
+      {
+        id: crypto.randomUUID(),
+        name: "Legacy stats",
+        vendor: "custom",
+        category_key: "analytics",
+        script_src: "https://stats.example.com/s.js",
+        inline_snippet: "",
+        position: "head",
+        justification: "",
+        enabled: true,
+        config: {},
+        cookies: [],
+        vendor_info: {},
+        scope: {},
+        updated_at: new Date().toISOString(),
+      },
+    ],
   });
 }
 
@@ -228,22 +208,17 @@ beforeAll(async () => {
   registry = new OperationRegistry();
   registerAdminOps(registry);
   await wipe();
-  await load(formatOne);
+  await load(consentPlugin);
   pluginId = (
     (await onDb(ADMIN_URL as string, (tx) =>
       tx.unsafe(`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`),
     )) as { id: string }[]
   )[0]?.id as string;
-  await seedFormatOne();
-  // The format-1 projection, as the last Publish live before the update left it.
+  await seedSettings();
+  // The last Publish live before the update released the settings.
   await releaseProjectionForTests(adapter, staging);
-  // 0.4.0 changes what it declares: the Owner approves the release (#1894).
-  const digest = releaseManifestDigest(manifestFromDefinition(consentPlugin));
-  await onDb(
-    ADMIN_URL as string,
-    (tx) =>
-      tx`UPDATE plugins SET approved_manifest_digest = ${digest} WHERE slug = 'consent-manager'`,
-  );
+  await rewindToFormatOneState();
+  // The update.
   await load(consentPlugin);
 });
 
@@ -275,11 +250,10 @@ describe("consent-manager's legacy step (#1893)", () => {
       policyVersion: 3,
       environment: "live",
     });
-    // The record made 200 days ago keeps its time (seeded `now() - 200 days`).
-    const day = 24 * 60 * 60 * 1000;
+    // The record made 200 days ago keeps its time.
     const oldAge = Date.now() - Date.parse(byId.get(OLD_DECISION)?.recordedAt ?? "");
-    expect(oldAge).toBeGreaterThan(199 * day);
-    expect(oldAge).toBeLessThan(201 * day);
+    expect(oldAge).toBeGreaterThan(199 * DAY);
+    expect(oldAge).toBeLessThan(201 * DAY);
     // Copied rows leave the public database.
     const left = (await onDb(PUBLIC_URL as string, (tx) =>
       tx.unsafe(`SELECT count(*)::int AS n FROM ${SCHEMA}.consent_log`),

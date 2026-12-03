@@ -18,7 +18,7 @@
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import auth from "@caelo-cms/plugin-auth";
-import { definePlugin, type PluginContextTier1, sha256HexOf } from "@caelo-cms/plugin-sdk";
+import { sha256HexOf } from "@caelo-cms/plugin-sdk";
 import {
   type CookieJar,
   dropShippedPlugin,
@@ -39,94 +39,6 @@ if (Object.values(URLS).some((u) => u === ""))
 
 setDefaultTimeout(120_000);
 
-/** The auth tables as manifest format 1 declared them: what an install holds before the update. */
-const FORMAT_ONE = definePlugin<PluginContextTier1>({
-  slug: "auth",
-  version: "1.4.0",
-  tier: 1,
-  schema: {
-    public_users: {
-      id: "uuid",
-      email: "string",
-      email_key: "string",
-      password_hash: "string",
-      email_verified_at: "timestamp_nullable",
-      created_at: "timestamp",
-      last_login_at: "timestamp_nullable",
-    },
-    visitor_sessions: {
-      id: "uuid",
-      public_user_id: "string",
-      token_hash: "string",
-      expires_at: "timestamp",
-      created_at: "timestamp",
-    },
-    password_reset_tokens: {
-      id: "uuid",
-      public_user_id: "string",
-      token_hash: "string",
-      expires_at: "timestamp",
-      used_at: "timestamp_nullable",
-      created_at: "timestamp",
-    },
-    email_verification_tokens: {
-      id: "uuid",
-      public_user_id: "string",
-      token_hash: "string",
-      password_hash: "string",
-      expires_at: "timestamp",
-      used_at: "timestamp_nullable",
-      created_at: "timestamp",
-    },
-    login_throttle: {
-      id: "uuid",
-      email_hash: "string",
-      failures: "int",
-      window_started_at: "timestamp",
-      created_at: "timestamp",
-    },
-    auth_config: {
-      id: "uuid",
-      signup_open: "bool",
-      password_min_length: "int",
-      updated_at: "timestamp",
-    },
-    auth_config_proposals: {
-      id: "uuid",
-      proposed_signup_open: "bool",
-      proposed_password_min_length: "int",
-      proposed_by: "string",
-      status: "enum:pending,applied,rejected",
-      decided_at: "timestamp_nullable",
-      reason: "text",
-      created_at: "timestamp",
-    },
-  },
-  indexes: {
-    schema: {
-      public_users: [
-        { columns: ["email"], method: "hash" },
-        { columns: ["email_key"], unique: true },
-      ],
-      visitor_sessions: [["token_hash"], ["public_user_id"], ["expires_at"]],
-      password_reset_tokens: [["token_hash"], ["expires_at"]],
-      email_verification_tokens: [["token_hash"], ["public_user_id"], ["expires_at"]],
-      login_throttle: [{ columns: ["email_hash"], unique: true }, ["window_started_at"]],
-      auth_config_proposals: [["status", "created_at"]],
-    },
-  },
-  tableKinds: {
-    public_users: "visitor-state",
-    visitor_sessions: "visitor-state",
-    password_reset_tokens: "visitor-state",
-    email_verification_tokens: "visitor-state",
-    login_throttle: "visitor-state",
-    auth_config: "published",
-    auth_config_proposals: "private",
-  },
-  operations: {},
-});
-
 const OLD = { id: crypto.randomUUID(), email: "old@example.com", password: "the old password" };
 const PROPOSAL = crypto.randomUUID();
 const KIM = { email: "kim@example.com", password: "correct horse battery" };
@@ -134,26 +46,107 @@ const KIM = { email: "kim@example.com", password: "correct horse battery" };
 let site: ShippedPluginSite;
 let pointersBefore: Record<string, string> = {};
 
-/** The format-1 state: a verified account, the released settings, a pending proposal. */
+/**
+ * The format-1 state, by SQL (format-1 plugins no longer load): auth
+ * 1.4.0's seven public tables as its manifest declared them, holding a
+ * verified account with a session (format 1 kept the account reference
+ * as text), the released settings and a pending proposal.
+ */
 async function seedFormatOne(): Promise<void> {
   const hash = await Bun.password.hash(OLD.password, {
     algorithm: "argon2id",
     memoryCost: 19_456,
     timeCost: 2,
   });
-  const key = await sha256HexOf(OLD.email);
-  await site.onPublic(async (tx) => {
-    await tx`INSERT INTO plugin_auth.public_users (id, email, email_key, password_hash, email_verified_at)
-             VALUES (${OLD.id}::uuid, ${OLD.email}, ${key}, ${hash}, now())`;
-    // Format 1 kept the account reference as text.
-    await tx`INSERT INTO plugin_auth.visitor_sessions (public_user_id, token_hash, expires_at)
-             VALUES (${OLD.id}, ${await sha256HexOf("a legacy session")}, now() + interval '1 day')`;
-    await tx`INSERT INTO plugin_auth.auth_config (signup_open, password_min_length, updated_at)
-             VALUES (true, 10, now())`;
-    await tx`INSERT INTO plugin_auth.auth_config_proposals
-               (id, proposed_signup_open, proposed_password_min_length, proposed_by, status, reason)
-             VALUES (${PROPOSAL}::uuid, false, 12, 'ai', 'pending', '')`;
-  });
+  const none = { live: [], staging: [] };
+  const created = `created_at timestamptz NOT NULL DEFAULT now()`;
+  const expires = `expires_at timestamptz NOT NULL DEFAULT now()`;
+  await site.formatOne(
+    "public_users",
+    `email text, email_key text, password_hash text, email_verified_at timestamptz, ${created},
+     last_login_at timestamptz`,
+    {
+      live: [
+        {
+          id: OLD.id,
+          email: OLD.email,
+          email_key: await sha256HexOf(OLD.email),
+          password_hash: hash,
+          email_verified_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        },
+      ],
+      staging: [],
+    },
+  );
+  await site.formatOne(
+    "visitor_sessions",
+    `public_user_id text, token_hash text, ${expires}, ${created}`,
+    {
+      live: [
+        {
+          id: crypto.randomUUID(),
+          public_user_id: OLD.id,
+          token_hash: await sha256HexOf("a legacy session"),
+          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+          created_at: new Date().toISOString(),
+        },
+      ],
+      staging: [],
+    },
+  );
+  await site.formatOne(
+    "password_reset_tokens",
+    `public_user_id text, token_hash text, ${expires}, used_at timestamptz, ${created}`,
+    none,
+  );
+  await site.formatOne(
+    "email_verification_tokens",
+    `public_user_id text, token_hash text, password_hash text, ${expires}, used_at timestamptz,
+     ${created}`,
+    none,
+  );
+  await site.formatOne(
+    "login_throttle",
+    `email_hash text, failures integer, window_started_at timestamptz NOT NULL DEFAULT now(),
+     ${created}`,
+    none,
+  );
+  await site.formatOne(
+    "auth_config",
+    `signup_open boolean, password_min_length integer, updated_at timestamptz NOT NULL DEFAULT now()`,
+    {
+      live: [
+        {
+          id: crypto.randomUUID(),
+          signup_open: true,
+          password_min_length: 10,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      staging: [],
+    },
+  );
+  await site.formatOne(
+    "auth_config_proposals",
+    `proposed_signup_open boolean, proposed_password_min_length integer, proposed_by text,
+     status text CHECK (status IN ('pending', 'applied', 'rejected')), decided_at timestamptz,
+     reason text, ${created}`,
+    {
+      live: [
+        {
+          id: PROPOSAL,
+          proposed_signup_open: false,
+          proposed_password_min_length: 12,
+          proposed_by: "ai",
+          status: "pending",
+          reason: "",
+          created_at: new Date().toISOString(),
+        },
+      ],
+      staging: [],
+    },
+  );
 }
 
 /** The token of the link to `operation` in the last mail to `to`. */
@@ -176,11 +169,14 @@ async function account(email: string): Promise<{ id: string; status: string } | 
 beforeAll(async () => {
   await dropShippedPlugin(URLS, "auth");
   site = await prepareShippedPluginSite(URLS, auth);
-  await site.admin(FORMAT_ONE);
-  await seedFormatOne();
-  // The format-1 site is live: its last Publish live pointed both databases.
+  await site.admin();
+  // Format 1 kept the sign-up settings outside, never in the admin: the
+  // last Publish live before the update released none of them.
+  await site.onAdmin((tx) => tx.unsafe("DELETE FROM plugin_auth.auth_config"));
+  // The site is live: its last Publish live pointed both databases.
   await site.release();
   pointersBefore = await site.pointers();
+  await seedFormatOne();
   // The update: the Owner approves the new release, the loader moves the
   // data and carries the live settings into the live state. The publisher's
   // drain follows, as after any admin write; nobody stages or publishes.

@@ -24,7 +24,7 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { runPluginOperation } from "@caelo-cms/plugin-host";
 import newsletter from "@caelo-cms/plugin-newsletter";
-import { definePlugin, type PluginContextTier1, sha256HexOf } from "@caelo-cms/plugin-sdk";
+import { sha256HexOf } from "@caelo-cms/plugin-sdk";
 import { SQL } from "bun";
 import {
   dropShippedPlugin,
@@ -45,76 +45,6 @@ if (Object.values(URLS).some((u) => u === ""))
 
 setDefaultTimeout(120_000);
 
-/**
- * The newsletter's tables as manifest format 1 declared them (version
- * 1.1.0): what an install holds before the update. Only the storage; the
- * update replaces the plugin.
- */
-const FORMAT_ONE = definePlugin<PluginContextTier1>({
-  slug: "newsletter",
-  version: "1.1.0",
-  tier: 1,
-  requestedCapabilities: ["cms_admin_schema"],
-  schema: {
-    subscribers: {
-      id: "uuid",
-      email: "string",
-      email_hash: "string",
-      confirm_token: "string",
-      confirm_expires_at: "timestamp_nullable",
-      confirmed_at: "timestamp_nullable",
-      unsub_token: "string",
-      unsubscribed_at: "timestamp_nullable",
-      created_at: "timestamp",
-    },
-    campaigns: {
-      id: "uuid",
-      slug: "string",
-      subject: "string",
-      body_html: "text",
-      status: "enum:draft,queued,sending,sent",
-      created_at: "timestamp",
-      sent_at: "timestamp_nullable",
-    },
-    sends: {
-      id: "uuid",
-      run_id: "string",
-      campaign_id: "string",
-      subscriber_id: "string",
-      status: "enum:pending,sent,failed",
-      error: "text",
-      created_at: "timestamp",
-      sent_at: "timestamp_nullable",
-    },
-  },
-  adminSchema: {
-    send_runs: {
-      campaign_id: "string",
-      subject: "string",
-      body_html: "text",
-      recipients: "jsonb",
-      recipient_count: "int",
-      status: "enum:approved,done,superseded",
-      approved_by: "string",
-      created_at: "timestamp",
-    },
-    send_progress: { id: "uuid", cursor: "int", created_at: "timestamp" },
-  },
-  indexes: {
-    schema: {
-      subscribers: [["email_hash"], ["confirm_token"], ["unsub_token"]],
-      campaigns: [["created_at"]],
-      sends: [["status", "created_at"]],
-    },
-    adminSchema: {
-      send_runs: [["campaign_id", "created_at"], ["status", "created_at"], ["created_at"]],
-      send_progress: [["created_at"]],
-    },
-  },
-  tableKinds: { subscribers: "visitor-state", campaigns: "private", sends: "private" },
-  operations: {},
-});
-
 const OLD = { id: crypto.randomUUID(), email: "old@example.com" };
 const SECOND = { id: crypto.randomUUID(), email: "second@example.com" };
 const PENDING = { id: crypto.randomUUID(), email: "pending@example.com" };
@@ -124,25 +54,96 @@ const RUN = crypto.randomUUID();
 
 let site: ShippedPluginSite;
 
-/** The format-1 state: subscribers, two campaigns, a run approved and half sent. */
+/**
+ * The format-1 state of version 1.1.0, by SQL (format-1 plugins no longer
+ * load): subscribers, two campaigns and the send log in its public
+ * tables as its manifest declared them; in the admin's private storage a
+ * run approved and half sent, whose progress was a table of its own (the
+ * run had no cursor).
+ */
 async function seedFormatOne(): Promise<void> {
-  await site.onPublic(async (tx) => {
-    await tx`INSERT INTO plugin_newsletter.subscribers
-               (id, email, email_hash, confirm_token, confirmed_at, unsub_token)
-             VALUES (${OLD.id}::uuid, ${OLD.email}, '00ab00ab00ab00ab', 'c-old', now(), 'u-old'),
-                    (${SECOND.id}::uuid, ${SECOND.email}, '00cd00cd00cd00cd', 'c-second', now(), 'u-second'),
-                    (${PENDING.id}::uuid, ${PENDING.email}, '00ef00ef00ef00ef', 'c-pending', NULL, 'u-pending')`;
-    await tx`INSERT INTO plugin_newsletter.campaigns (id, slug, subject, body_html, status, sent_at)
-             VALUES (${SENT_CAMPAIGN}::uuid, 'winter', 'Winter news', '<p>Winter</p>', 'sent', now()),
-                    (${HALF_SENT}::uuid, 'spring', 'Spring news', '<p>Spring</p>', 'sending', NULL)`;
-    await tx`INSERT INTO plugin_newsletter.sends (run_id, campaign_id, subscriber_id, status, sent_at)
-             VALUES (${RUN}, ${HALF_SENT}, ${OLD.id}, 'sent', now())`;
-  });
+  const now = new Date().toISOString();
+  const subscriber = (s: { id: string; email: string }, hash: string, confirmed: boolean) => {
+    const name = s.email.split("@")[0];
+    return {
+      id: s.id,
+      email: s.email,
+      email_hash: hash,
+      confirm_token: `c-${name}`,
+      confirmed_at: confirmed ? now : null,
+      unsub_token: `u-${name}`,
+      created_at: now,
+    };
+  };
+  await site.formatOne(
+    "subscribers",
+    `email text, email_hash text, confirm_token text, confirm_expires_at timestamptz,
+     confirmed_at timestamptz, unsub_token text, unsubscribed_at timestamptz,
+     created_at timestamptz NOT NULL DEFAULT now()`,
+    {
+      live: [
+        subscriber(OLD, "00ab00ab00ab00ab", true),
+        subscriber(SECOND, "00cd00cd00cd00cd", true),
+        subscriber(PENDING, "00ef00ef00ef00ef", false),
+      ],
+      staging: [],
+    },
+  );
+  await site.formatOne(
+    "campaigns",
+    `slug text, subject text, body_html text,
+     status text CHECK (status IN ('draft', 'queued', 'sending', 'sent')),
+     created_at timestamptz NOT NULL DEFAULT now(), sent_at timestamptz`,
+    {
+      live: [
+        {
+          id: SENT_CAMPAIGN,
+          slug: "winter",
+          subject: "Winter news",
+          body_html: "<p>Winter</p>",
+          status: "sent",
+          created_at: now,
+          sent_at: now,
+        },
+        {
+          id: HALF_SENT,
+          slug: "spring",
+          subject: "Spring news",
+          body_html: "<p>Spring</p>",
+          status: "sending",
+          created_at: now,
+        },
+      ],
+      staging: [],
+    },
+  );
+  await site.formatOne(
+    "sends",
+    `run_id text, campaign_id text, subscriber_id text,
+     status text CHECK (status IN ('pending', 'sent', 'failed')), error text,
+     created_at timestamptz NOT NULL DEFAULT now(), sent_at timestamptz`,
+    {
+      live: [
+        {
+          id: crypto.randomUUID(),
+          run_id: RUN,
+          campaign_id: HALF_SENT,
+          subscriber_id: OLD.id,
+          status: "sent",
+          created_at: now,
+          sent_at: now,
+        },
+      ],
+      staging: [],
+    },
+  );
   const recipients = [
     { subscriberId: OLD.id, email: OLD.email, unsubToken: "u-old" },
     { subscriberId: SECOND.id, email: SECOND.email, unsubToken: "u-second" },
   ];
   await site.onAdmin(async (tx) => {
+    await tx.unsafe(`ALTER TABLE plugin_newsletter.send_runs DROP COLUMN cursor, DROP COLUMN caelo_import_id;
+      ALTER TABLE plugin_newsletter.send_progress DROP COLUMN caelo_import_id`);
     await tx`INSERT INTO plugin_newsletter.send_runs
                (id, campaign_id, subject, body_html, recipients, recipient_count, status, approved_by)
              VALUES (${RUN}::uuid, ${HALF_SENT}, 'Spring news', '<p>Spring</p>',
@@ -200,11 +201,11 @@ async function drainAll(): Promise<void> {
 beforeAll(async () => {
   await dropShippedPlugin(URLS, "newsletter");
   site = await prepareShippedPluginSite(URLS, newsletter);
-  await site.admin(FORMAT_ONE);
-  await seedFormatOne();
-  // The format-1 site is live: its last Publish live pointed both databases,
-  // and its mails wear that release's design and address.
+  await site.admin();
+  // The site is live: its last Publish live pointed both databases, and
+  // its mails wear that release's design and address.
   await site.release();
+  await seedFormatOne();
   // The update: the Owner approves the new release, the loader moves the
   // data; the publisher's drain follows. Nobody stages or publishes.
   await site.approve(newsletter);

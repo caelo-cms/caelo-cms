@@ -11,6 +11,9 @@
  * uuid, `int` → integer, `jsonb` → jsonb, `timestamp` → `timestamptz NOT
  * NULL DEFAULT now()`, `timestamp_nullable` → timestamptz, `enum:a,b` →
  * text with a CHECK; every table had `id uuid PRIMARY KEY`.
+ *
+ * {@link rewindAdminTableToFormatOne} does the same for a table format 1
+ * kept in the admin's private storage.
  */
 
 import { SQL } from "bun";
@@ -74,4 +77,44 @@ export async function rewindToFormatOne(opts: {
           [JSON.stringify(rows)],
         );
     });
+}
+
+/**
+ * Put an admin table of a loaded format-2 plugin back the way format 1's
+ * private storage held it, by SQL: the same table (format 1's admin
+ * tables had the same `caelo_` branch and history columns) without the
+ * host columns format 2 added, with the columns format 1 had and format 2
+ * dropped, and with its rows on the main line. The admin's provisioning
+ * digest goes, so the next load runs the legacy step and the admin DDL.
+ *
+ * @param opts.drop the format-2 columns format 1 did not have (`environment`, `caelo_import_id`, …)
+ * @param opts.add format 1's columns that format 2 dropped, each as an SQL column definition
+ * @param opts.rows the rows format 1 held, each naming the same columns
+ */
+export async function rewindAdminTableToFormatOne(opts: {
+  readonly slug: string;
+  readonly pluginId: string;
+  readonly table: string;
+  readonly drop: readonly string[];
+  readonly add?: readonly string[];
+  readonly rows: Rows;
+}): Promise<void> {
+  const schema = `plugin_${opts.slug.replaceAll("-", "_")}`;
+  const fq = `"${schema}"."${opts.table}"`;
+  const url = process.env.ADMIN_DATABASE_URL;
+  if (!url) throw new Error("DB URLs required");
+  await onDb(url, opts.pluginId, async (tx) => {
+    for (const column of opts.drop)
+      await tx.unsafe(`ALTER TABLE ${fq} DROP COLUMN IF EXISTS "${column}"`);
+    for (const def of opts.add ?? []) await tx.unsafe(`ALTER TABLE ${fq} ADD COLUMN ${def}`);
+    await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${schema}`;
+    const columns = Object.keys(opts.rows[0] ?? {});
+    if (columns.length > 0) {
+      const list = columns.map((c) => `"${c}"`).join(", ");
+      await tx.unsafe(
+        `INSERT INTO ${fq} (${list}) SELECT ${list} FROM jsonb_populate_recordset(NULL::${fq}, ($1::text)::jsonb)`,
+        [JSON.stringify(opts.rows)],
+      );
+    }
+  });
 }
