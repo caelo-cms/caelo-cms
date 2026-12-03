@@ -1,5 +1,6 @@
 <script lang="ts">
   // SPDX-License-Identifier: MPL-2.0
+  import { withoutSiteDataMarkers } from "@caelo-cms/shared";
   import { Gauge } from "lucide-svelte";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { acceptedValue, groupLiveAcceptances } from "#lib/quality-acceptance-groups.js";
@@ -144,11 +145,11 @@
               {#each checks.siteProblems as pr, i (pr.ruleId)}
                 <li>
                   {#if data.detail.siteProblemAccepted[i]}<Badge variant="outline">accepted</Badge>{/if}
-                  <code>{pr.ruleId}</code> — {pr.findings[0]?.message ?? ""} ({pr.count}×)
+                  <code>{pr.ruleId}</code> — {withoutSiteDataMarkers(pr.findings[0]?.message ?? "")} ({pr.count}×)
                 </li>
               {/each}
               {#each checks.siteFindings.filter((f) => f.severity !== "error") as f, i (i)}
-                <li class="text-muted-foreground">{f.severity}: <code>{f.ruleId}</code> — {f.message}</li>
+                <li class="text-muted-foreground">{f.severity}: <code>{f.ruleId}</code> — {withoutSiteDataMarkers(f.message)}</li>
               {/each}
             </ul>
           </div>
@@ -212,7 +213,7 @@
                     {#if pr.kind === "failing_audit"}
                       <code>{pr.auditId}</code> — {pr.title}{pr.displayValue ? ` (${pr.displayValue})` : ""}
                     {:else if pr.kind === "check_rule"}
-                      <code>{pr.ruleId}</code> — {pr.findings[0]?.message ?? ""}
+                      <code>{pr.ruleId}</code> — {withoutSiteDataMarkers(pr.findings[0]?.message ?? "")}
                       ({pr.count}×{pr.allowed > 0 ? `, ${pr.allowed} accepted` : ""})
                     {:else}
                       {CATEGORY_LABEL[pr.category] ?? pr.category} {pr.score} is below 100
@@ -224,7 +225,7 @@
             {#if p.checkFindings.some((f) => f.severity !== "error")}
               <ul class="mt-2 list-disc pl-5 text-muted-foreground" data-testid="quality-check-notes">
                 {#each p.checkFindings.filter((f) => f.severity !== "error") as f, i (i)}
-                  <li>{f.severity}: <code>{f.ruleId}</code> — {f.message}</li>
+                  <li>{f.severity}: <code>{f.ruleId}</code> — {withoutSiteDataMarkers(f.message)}</li>
                 {/each}
               </ul>
             {/if}

@@ -15,6 +15,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,7 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 // mock.module below (issue #305 — same pattern as the GCS test).
 import * as realGoogleAuth from "google-auth-library";
 import {
+  assetReferences,
   storedMediaReference,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
@@ -48,6 +50,7 @@ import {
   VERSION_CONFIG_HEADERS,
   withCurrentFixedHeaders,
 } from "../firebase-version-headers.js";
+import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
 import { setStagingBucketForTests } from "../staging-slots.js";
 
 /** The build's page headers, as the generator writes them on every build (#1454). */
@@ -112,6 +115,9 @@ function robotsHeaders(config: VersionConfig): HeaderEntry[] {
 }
 
 beforeEach(async () => {
+  // Unpaced and quick retries: the pace and the retries have tests of their own.
+  setBucketWriteRateForTests(1_000_000);
+  setWriteBackoffForTests(1);
   fake = new FakeFirebase(SITE);
   // #1330 — a Stage mirrors its build into the private staging bucket.
   slots = fakeStagingBucket();
@@ -145,6 +151,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setBucketWriteRateForTests(null);
+  setWriteBackoffForTests(null);
   globalThis.fetch = realFetch;
   setStagingBucketForTests(null);
   for (const k of ENV_KEYS) {
@@ -184,6 +192,30 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
       ...VERSION_CONFIG_HEADERS,
       siteHeaderEntry(parseSiteHeaderSet(SITE_HEADERS_FILE)),
     ]);
+  });
+
+  it("#1877 review: refuses a destination other than production; nothing is released", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-to-dev",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    const versionsBefore = fake.versions.size;
+    await expect(
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation: fake.lastFinalized,
+        sourceRunId: "run-to-dev",
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: { ...PRODUCTION, name: "dev", env: "dev", robotsDefault: "noindex" },
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      }),
+    ).rejects.toThrow(/dev target.*Publish live from staging to production/);
+    expect(fake.live).toEqual([]);
+    expect(fake.versions.size).toBe(versionsBefore);
   });
 
   it("Publish live drops the noindex header, keeps content, and serves production robots + sitemap", async () => {
@@ -902,20 +934,17 @@ describe("firebaseHostingPublisher — referenced media (#1271)", () => {
 });
 
 describe("firebaseHostingPublisher — a build streamed into the version (#1271)", () => {
-  async function descriptionOnly(): Promise<string> {
-    // What a streamed build leaves on disk: its description, nothing served.
-    const dir = await mkdtemp(join(tmpdir(), "caelo-fb-stream-"));
-    await writeAssetReferences(dir);
-    return dir;
-  }
-
   it("takes each file as it is written, populates in batches, and needs no file on disk", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    const dir = await descriptionOnly();
+    const { firebaseHostingPublisher, POPULATE_BATCH } = await import(
+      "../static-publisher-firebase.js"
+    );
+    // #1877 — not even the build's description is on disk: it is streamed.
+    const dir = join(tmpdir(), `caelo-fb-stream-never-written-${process.pid}`);
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-stream",
       target: STAGING,
     });
+    upload.describe(assetReferences(dir));
     await upload.put({ relPath: "_redirects", body: Buffer.from("# generated\n/old / 301\n") });
     await upload.put({
       relPath: "_static-files.json",
@@ -931,7 +960,7 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
       body: Buffer.from(SITE_HEADERS_FILE),
     });
     await upload.put({ relPath: "robots.txt", body: Buffer.from("User-agent: *\nDisallow: /\n") });
-    for (let i = 0; i < 600; i += 1) {
+    for (let i = 0; i < 2_400; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
     }
     const summary = await firebaseHostingPublisher.publishStaging({
@@ -943,17 +972,71 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     });
     const version = fake.versions.get(summary.location.split("/").pop() ?? "");
     expect(version?.status).toBe("FINALIZED");
-    // 600 pages, the static-files manifest, robots.txt and the page headers.
-    expect(Object.keys(version?.files ?? {})).toHaveLength(604);
+    // 2,400 pages, the static-files manifest, robots.txt and the page headers.
+    expect(Object.keys(version?.files ?? {})).toHaveLength(2_404);
     // #1461 — a static file's Content-Type rides the config too.
     expect(JSON.stringify(version?.config)).toContain("text/plain; charset=utf-8");
-    expect(fake.populateCalls).toBeGreaterThanOrEqual(3);
-    expect(fake.fileBody(version!, "/p599/index.html")).toBe("<p>page 599</p>");
+    // #1877 — batches of at most Hosting's 1,000 entries, each file told once.
+    expect(fake.populateCalls).toBe(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.populateSizes.reduce((a, b) => a + b, 0)).toBe(2_404);
+    expect(fake.fileBody(version!, "/p2399/index.html")).toBe("<p>page 2399</p>");
     // The redirects ride the config set at finalize.
     expect(version?.config.redirects).toEqual([
       expect.objectContaining({ regex: "^/old/?$", statusCode: 301 }),
     ]);
-    await rm(dir, { recursive: true, force: true });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("#1877 keeps up to 200 uploads and several populate calls in flight while files arrive", async () => {
+    const { firebaseHostingPublisher, PARALLEL_UPLOADS, PARALLEL_POPULATES, POPULATE_BATCH } =
+      await import("../static-publisher-firebase.js");
+    // Hosting answers nothing until the test lets it: what the publisher
+    // keeps in flight is counted, not timed.
+    const releasePopulates = fake.hold("populate");
+    const releaseUploads = fake.hold("upload");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-lanes",
+      target: STAGING,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    // Every `put` returns once the file is in a batch: all 6,000 pages are
+    // taken (well within the held-bytes window) while Hosting has answered
+    // no populateFiles call and taken no upload.
+    for (let i = 0; i < 6_000; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
+    }
+    expect(fake.uploadCount).toBe(0);
+    // Six full batches of 1,000 wait for their answer, never more than 10 at once.
+    while (fake.populatesInFlight < 6) await Bun.sleep(1);
+    expect(fake.populatesInFlight).toBe(6);
+    expect(fake.populateSizes.every((n) => n === POPULATE_BATCH)).toBe(true);
+    // Their answers start the uploads: exactly 200 in flight, the rest wait for a lane.
+    releasePopulates();
+    while (fake.uploadsInFlight < PARALLEL_UPLOADS) await Bun.sleep(1);
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(fake.uploadsInFlight).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    releaseUploads();
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-lanes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    // One upload per page Hosting lacked, never more than 200 at once.
+    expect(fake.uploadCount).toBe(6_003);
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
   });
 
   it("hands the staging slot the bytes it was given, not a copy of them", async () => {
@@ -992,5 +1075,184 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     expect(fake.versions.size).toBe(1);
     await upload.abort();
     expect(fake.versions.size).toBe(0);
+  });
+});
+
+describe("firebaseHostingPublisher — Publish live and rollback in batches (#1884)", () => {
+  /** A staged version of `n` pages, as a Stage finalized it. */
+  function stagedVersion(channel: string, n: number, label: string): string {
+    const files: Record<string, string> = { "/robots.txt": "staging-robots" };
+    for (let i = 0; i < n; i += 1) files[`/p${i}/index.html`] = `${label}-${i}`;
+    fake.seedVersion(
+      channel,
+      { headers: [{ glob: "**", headers: { "X-Robots-Tag": "noindex" } }] },
+      files,
+    );
+    return fake.lastFinalized as string;
+  }
+
+  it("no populateFiles request carries more than 1,000 entries; several run at once", async () => {
+    const { firebaseHostingPublisher, POPULATE_BATCH, PARALLEL_POPULATES } = await import(
+      "../static-publisher-firebase.js"
+    );
+    fake.latencyMs = 10;
+    const staged = stagedVersion("runid-big", 2_500, "a");
+    await firebaseHostingPublisher.promoteToProduction({
+      sourceLocation: staged,
+      sourceRunId: "run-big",
+      sourceBuildDir: buildDir,
+      fromTarget: STAGING,
+      toTarget: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+    });
+    expect(fake.populateSizes).toHaveLength(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.peakPopulates).toBeGreaterThan(1);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    // Every page is in the live version, robots.txt replaced.
+    const live = fake.liveVersion();
+    expect(Object.keys(live.files)).toHaveLength(2_501);
+    expect(live.files["/p2499/index.html"]).toBe("a-2499");
+    expect(live.files["/robots.txt"]).not.toBe("staging-robots");
+  });
+
+  it("a rollback after a later Publish live restores the earlier live files", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const promote = (sourceLocation: string, runId: string) =>
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation,
+        sourceRunId: runId,
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: PRODUCTION,
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      });
+    const first = await promote(stagedVersion("runid-a", 1_200, "a"), "run-a");
+    const firstFiles = { ...fake.liveVersion().files };
+    await promote(stagedVersion("runid-b", 1_200, "b"), "run-b");
+    expect(fake.liveVersion().files["/p0/index.html"]).toBe("b-0");
+    await firebaseHostingPublisher.rollback({
+      targetBuildId: "run-a",
+      sourceBuildDir: buildDir,
+      target: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+      sourceLocation: first.location,
+    });
+    expect(fake.liveVersion().files).toEqual(firstFiles);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(1_000);
+  });
+});
+
+describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 review)", () => {
+  it("uploads a body two pages share once", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-dupes",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    for (let i = 0; i < 50; i += 1) {
+      await upload.put({ relPath: `same${i}/index.html`, body: Buffer.from("<p>one body</p>") });
+    }
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-dupes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    // Three site files and one page body.
+    expect(fake.uploadCount).toBe(4);
+  });
+
+  it("abort waits for the staging slot's writes in flight", async () => {
+    const slow = fakeStagingBucket({ latencyMs: 40 });
+    setStagingBucketForTests(slow.bucket);
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-abort-slot",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
+    }
+    // Each slot save is one request with the body's CRC32C for the server to check.
+    for (const o of slow.writeOptions) {
+      expect(o).toMatchObject({ resumable: false, validation: false });
+      expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
+        /^[A-Za-z0-9+/]{6}==$/,
+      );
+    }
+    await upload.abort();
+    expect(slow.writes.filter((w) => w.startsWith("_slots/a/p"))).toHaveLength(10);
+    expect(fake.versions.size).toBe(0);
+  });
+});
+
+describe("firebaseHostingPublisher — 429s and a given-up upload (#1877 review)", () => {
+  it("retries uploads and populateFiles calls Hosting answers with 429 or 503", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    fake.faults.push(429, 503, 429);
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-busy",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+      ["index.html", "<p>home</p>"],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    const summary = await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-busy",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    const version = fake.versions.get(summary.location.split("/").pop() ?? "");
+    expect(version?.status).toBe("FINALIZED");
+    expect(fake.fileBody(version!, "/index.html")).toBe("<p>home</p>");
+    expect(fake.faults).toHaveLength(0);
+  });
+
+  it("abort resolves only after every slot write, those waiting for room included", async () => {
+    const slow = fakeStagingBucket({ latencyMs: 30 });
+    setStagingBucketForTests(slow.bucket);
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const { SLOT_PARALLEL_WRITES } = await import("../staging-slots.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-waiting",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    const puts = Array.from({ length: SLOT_PARALLEL_WRITES + 40 }, (_, i) =>
+      upload
+        .put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) })
+        .catch(() => "refused"),
+    );
+    await Bun.sleep(5);
+    await upload.abort();
+    const atAbort = slow.writes.length;
+    await Promise.all(puts);
+    await Bun.sleep(80);
+    expect(slow.writes.length).toBe(atAbort);
+    expect((await Promise.all(puts)).filter((r) => r === "refused").length).toBeGreaterThan(0);
   });
 });

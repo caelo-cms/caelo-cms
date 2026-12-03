@@ -16,6 +16,7 @@
     CHAT_MAX_ATTACHMENTS,
     CHAT_MAX_ATTACHMENT_BYTES,
     isLiveTopic,
+    measureClippedTextWhenFontsReady,
     screenshotTargetNotRendered,
   } from "@caelo-cms/shared";
   import { ArrowDown, Brain, Bug, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
@@ -1237,6 +1238,16 @@
         await uploadFailure(notRendered);
         return;
       }
+      // Text cut off in its box, measured on the render the pixels come
+      // from, once its web fonts are in (a wider web font can cut a line
+      // its fallback fits): the tool result names each clipped element,
+      // so the AI fixes it before a Stage's layout check blocks it.
+      let clipped: { clippedText: unknown } | { clippedTextError: string };
+      try {
+        clipped = { clippedText: await measureClippedTextWhenFontsReady(doc) };
+      } catch (e) {
+        clipped = { clippedTextError: (e as Error).message ?? "unknown measurement error" };
+      }
       // html2canvas-pro: maintained fork with modern CSS color support
       // (color-mix(), oklch, color()) — the original html2canvas parser
       // threw "unsupported color function" on AI-authored module CSS and
@@ -1317,7 +1328,7 @@
       const res = await fetch(`/content/chat/${session.id}/screenshot/${req.requestId}`, {
         method: "POST",
         headers: { "x-csrf-token": csrfToken, "content-type": "application/json" },
-        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta }),
+        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta, ...clipped }),
       });
       if (!res.ok) {
         // Best-effort: log + continue. The server-side awaitScreenshot

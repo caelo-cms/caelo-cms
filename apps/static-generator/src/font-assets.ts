@@ -11,12 +11,13 @@
  * matches the file (a license text written again), is taken again.
  */
 
-import { copyFile, link, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { AssetReference } from "./asset-references.js";
 import type { MediaDelivery } from "./media-pass.js";
 import { digestFile, digestProfile, type PublishedDigest } from "./published-digest.js";
+import { writeAtomic } from "./write-atomic.js";
 
 /** Where the theme's fonts are published in every build. */
 export const FONTS_PUBLIC_DIR = "_assets/fonts";
@@ -48,7 +49,7 @@ async function cachedFontDigest(cachePath: string): Promise<PublishedDigest> {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT" && !(e instanceof SyntaxError)) throw e;
   }
   const digest = await digestFile(cachePath);
-  await writeFile(recordPath, JSON.stringify(digest), "utf8");
+  await writeAtomic(recordPath, JSON.stringify(digest));
   return digest;
 }
 
