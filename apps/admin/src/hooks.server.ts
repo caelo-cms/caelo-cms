@@ -35,6 +35,7 @@ import {
   configureProviderResolver,
   createGatewayRefresher,
   createPublicProjectionPublisher,
+  drainAfterMainLineWrites,
   type EmailConfigRow,
   generateKekHex,
   getActiveProvider,
@@ -290,6 +291,9 @@ async function bootPluginHost(): Promise<void> {
   ensureChangeConsumers({ adapter, registry }).catch((e) =>
     console.error("[hooks] plugin change consumers did not start (the next tick retries)", e),
   );
+  // #1853 — Publish live, a revert and an approved write drain them at
+  // once, whatever tool calls on this instance hold their wake-ups.
+  drainAfterMainLineWrites();
   const publishMs = performance.now() - publishStarted;
   // #724 rollout E — after the plugin host, so plugins' link hooks take
   // part, and after the gateway projection, which must not wait on a

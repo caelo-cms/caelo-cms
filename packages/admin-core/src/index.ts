@@ -11,6 +11,7 @@ export {
   resolveThemeFonts,
 } from "@caelo-cms/static-generator";
 export * from "./ai/chat-runner.js";
+export { drainAfterMainLineWrites, drainsAfterCommit } from "./ai/consumer-hold.js";
 // issue #298 — the calls×context import cost model + calibration helpers.
 export * from "./ai/import-cost-model.js";
 export * from "./ai/model-catalog.js";

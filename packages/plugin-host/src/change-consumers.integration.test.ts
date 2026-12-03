@@ -38,8 +38,10 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import {
   bootstrap,
+  CHANGE_CONSUMER_HOLD_MAX_MS,
   changeConsumerName,
   drainChangeConsumers,
+  drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
   loadedPlugins,
@@ -48,6 +50,7 @@ import {
   resumeDueChangeConsumers,
   runPluginOperation,
   startChangeConsumers,
+  withChangeConsumersHeld,
 } from "./index.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -609,6 +612,113 @@ describe("#1267 — a plugin's change consumer", () => {
       expect(await drainChangeConsumersOnTick(infra)).toContain("t1267c-listener");
     } finally {
       await (await ensureChangeConsumers(infra)).stop();
+    }
+  }, 30_000);
+
+  /** A tool call that holds the wake-ups until `release` (withChangeConsumersHeld). */
+  function holdOpen(): { release: () => void; ended: Promise<void> } {
+    let release = () => {};
+    const ended = withChangeConsumersHeld(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    return { release: () => release(), ended };
+  }
+
+  const moduleOf = async (slug: string) =>
+    (
+      await op<{ moduleId: string }>(SYS, "modules.create", {
+        slug: `${PFX}${slug}`,
+        displayName: slug,
+        html: `<p>${slug}</p>`,
+      })
+    ).moduleId;
+
+  it("#1853: a wake-up a hold deferred stays due through a round that read before it, and runs at the request start after its due time", async () => {
+    await drain();
+    received.length = 0;
+    const loop = await startChangeConsumers(infra);
+    const call = holdOpen();
+    try {
+      await loop.drain();
+      // A round reads the first change; during its dispatch the held call
+      // commits a second one, whose wake-up the hold defers.
+      let second = "";
+      duringDispatch = async () => {
+        second = await moduleOf("held-second");
+        await Bun.sleep(300);
+      };
+      const first = await moduleOf("held-first");
+      await loop.drain();
+      expect(delivered(first)).toBe(true);
+      expect(second).not.toBe("");
+      // That round read before the second commit: it is not delivered, and
+      // it stays due although the round ended.
+      expect(delivered(second)).toBe(false);
+      expect(loop.resumeIfDue(Date.now())).toBe(false);
+      expect(loop.resumeIfDue(Date.now() + CHANGE_CONSUMER_HOLD_MAX_MS + 1)).toBe(true);
+      await until(() => delivered(second));
+    } finally {
+      duringDispatch = null;
+      call.release();
+      await call.ended;
+      await loop.stop();
+    }
+  }, 30_000);
+
+  it("#1853: a drain after a main-line write, and the tick, run whatever holds are open", async () => {
+    await drain();
+    received.length = 0;
+    const loop = await startChangeConsumers(infra);
+    const call = holdOpen();
+    try {
+      await loop.drain();
+      const staged = await moduleOf("held-stage");
+      // The held call keeps the NOTIFY's wake-up waiting.
+      await Bun.sleep(300);
+      expect(delivered(staged)).toBe(false);
+      // A Stage after its merge drains anyway, and waits for it.
+      await drainChangeConsumersNow();
+      expect(delivered(staged)).toBe(true);
+      const ticked = await moduleOf("held-tick");
+      await Bun.sleep(300);
+      expect(delivered(ticked)).toBe(false);
+      expect(await drainChangeConsumersOnTick(infra)).toBeUndefined();
+      expect(delivered(ticked)).toBe(true);
+    } finally {
+      call.release();
+      await call.ended;
+      await loop.stop();
+    }
+  }, 30_000);
+
+  it("#1853: the end of the last held call drains its changes once, at once", async () => {
+    await drain();
+    received.length = 0;
+    const loop = await startChangeConsumers(infra);
+    try {
+      await loop.drain();
+      received.length = 0;
+      let drained: Promise<void> | null = null;
+      let written = "";
+      await withChangeConsumersHeld(
+        async () => {
+          written = await moduleOf("held-call");
+          await Bun.sleep(200);
+          expect(delivered(written)).toBe(false);
+        },
+        (d) => {
+          drained = d;
+        },
+      );
+      expect(drained).not.toBeNull();
+      await drained;
+      expect(delivered(written)).toBe(true);
+      expect(received.length).toBe(1);
+    } finally {
+      await loop.stop();
     }
   }, 30_000);
 

@@ -65,11 +65,13 @@ export {
 export { makePluginContext } from "./capabilities.js";
 // #1267 — plugins react to the change journal (replaces #1214's module push).
 export {
+  CHANGE_CONSUMER_HOLD_MAX_MS,
   type ChangeConsumersHandle,
   changeConsumerName,
   type DrainLimits,
   type DrainReport,
   drainChangeConsumers,
+  drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
   pluginChangeFilter,

@@ -35,11 +35,11 @@ The tick is an ordinary request: before it runs, `hooks.server.ts` calls the plu
 
 - the instance follows the plugin rows (`syncPluginHost`, throttled to one read per 2 s);
 - it confirms its plugin runtime rows once they are older than 30 s (`refreshRuntimeHeartbeat`), so plugin health keeps counting a server that serves;
-- it starts a change-consumer retry that came due (`resumeDueChangeConsumers`: a failed batch's backoff ended, a claim another instance held lapsed), without waiting for it.
+- it starts a change-consumer retry that came due (`resumeDueChangeConsumers`: a failed batch's backoff ended, a claim another instance held lapsed, a wake-up a tool call held for 10 s, #1853), without waiting for it.
 
 None of this has an idle timer. On request-billed CPU a timer would not fire between requests, and an instance that serves no request does nothing a stale view could spoil. While a request is in flight (a chat turn, a Stage, the tick itself), the admin's `handle` holds the heartbeat (`holdRuntimeHeartbeat`, released when the response body ends or the client goes away: an event stream, a streamed page, a media download; at once for a page SvelteKit rendered whole; a load's own `fetch` during SSR holds nothing of its own), and the heartbeat is renewed every 30 s, so a busy server keeps counting as live for the others. Plugin health counts the server that answers a health read whatever its heartbeat says. A server that idled past the 2-minute live window counts neither as running nor as failing, so idling is never read as "not running" and never blocks Publish live (#1008).
 
-The tick's `core:plugin-change-consumers` task drains every change consumer and waits for the drain. So a quiet site also delivers a retry, a consumer whose claim another instance held, or a wake-up the LISTEN never got. A consumer in its failure backoff still waits it out; the task's summary names it. On an instance whose boot could not start the consumer loop, the task starts it.
+The tick's `core:plugin-change-consumers` task drains every change consumer and waits for the drain. So a quiet site also delivers a retry, a consumer whose claim another instance held, or a wake-up the LISTEN never got. A consumer in its failure backoff still waits it out; the task's summary names it. On an instance whose boot could not start the consumer loop, the task starts it. The tick drains whatever AI tool calls on the instance hold the consumers' wake-ups at that moment (#1853, [state-and-changes.md](./state-and-changes.md) §5): it is the backstop, and it never waits for a call to end.
 
 ## Adding a task
 

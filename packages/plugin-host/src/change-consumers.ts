@@ -930,7 +930,14 @@ export async function drainChangeConsumers(
 /** A running consumer loop; `stop` unlistens. */
 export interface ChangeConsumersHandle {
   stop(): Promise<void>;
-  /** Run a drain now and wait for it (activation, the scheduler tick, tests). */
+  /**
+   * Run a drain now, whatever tool calls hold the wake-ups and without the
+   * wake-up's coalescing delay, and wait for a round that started after
+   * this call (activation, the scheduler tick, the end of a held call, a
+   * Stage after its merge, tests). A round already running when it is
+   * called does not count: it may have read the journal before the
+   * caller's commit.
+   */
   drain(): Promise<void>;
   /**
    * #1361 — run a drain when a retry came due (a failed consumer's backoff
@@ -964,12 +971,23 @@ let activeLoop: ChangeConsumersHandle | null = null;
 export const CHANGE_CONSUMER_HOLD_MAX_MS = 10_000;
 
 /**
- * The holds of this process's wake-ups: how many are open, and since when
- * a wake-up waits for them (null: none waits).
+ * The holds of this process's wake-ups: how many are open, and the
+ * wake-ups that waited for them until a drain round covers them.
+ *
+ * A wake-up stays due until a round that started after it has finished
+ * ({@link covered}): only such a round read the journal after the commit
+ * that woke the loop. Until then its due time ({@link dueAt}) is what the
+ * next request start or wake-up runs it by, so no round that read too early
+ * can drop it, and the end of the last open hold asks for a drain once.
  */
 export class ChangeConsumerHolds {
   #open = 0;
+  /** The first wake-up that waited and that no finished round covered; null: none. */
   #waitingSince: number | null = null;
+  /** The last such wake-up. */
+  #lastWaited: number | null = null;
+  /** A drain was asked for the waiting wake-ups and has not covered them yet. */
+  #asked = false;
 
   constructor(private readonly maxMs: number = CHANGE_CONSUMER_HOLD_MAX_MS) {}
 
@@ -981,13 +999,13 @@ export class ChangeConsumerHolds {
   /**
    * A hold ends.
    *
-   * @returns true when it was the last one and a wake-up waited for it:
-   *   the caller runs that drain now.
+   * @returns true when it was the last one and wake-ups wait that no drain
+   *   was asked for yet: the caller drains now.
    */
   close(): boolean {
     this.#open -= 1;
-    if (this.#open > 0 || this.#waitingSince === null) return false;
-    this.#waitingSince = null;
+    if (this.#open > 0 || this.#waitingSince === null || this.#asked) return false;
+    this.#asked = true;
     return true;
   }
 
@@ -995,17 +1013,38 @@ export class ChangeConsumerHolds {
    * A wake-up arrives at `now`. While a hold is open it waits, at most
    * `maxMs` from the first wake-up that waited.
    *
-   * @returns when the waiting wake-up is due at the latest (the loop's next
-   *   retry time), or null when it runs now
+   * @returns when the waiting wake-ups are due at the latest, or null when
+   *   it runs now (no hold is open, or the cap is reached)
    */
   defer(now: number): number | null {
     if (this.#open > 0) {
       this.#waitingSince ??= now;
       const due = this.#waitingSince + this.maxMs;
-      if (now < due) return due;
+      if (now < due) {
+        this.#lastWaited = now;
+        return due;
+      }
     }
-    this.#waitingSince = null;
+    if (this.#waitingSince !== null) this.#asked = true;
     return null;
+  }
+
+  /** When the waiting wake-ups are due at the latest; null when none waits. */
+  dueAt(): number | null {
+    return this.#waitingSince === null ? null : this.#waitingSince + this.maxMs;
+  }
+
+  /**
+   * A drain round that started at `roundStartedAt` finished: the wake-ups
+   * that waited before it are covered. One that waited after it stays due,
+   * and the end of the last hold asks for its drain again.
+   */
+  covered(roundStartedAt: number): void {
+    if (this.#waitingSince === null) return;
+    this.#asked = false;
+    if (this.#lastWaited !== null && this.#lastWaited >= roundStartedAt) return;
+    this.#waitingSince = null;
+    this.#lastWaited = null;
   }
 }
 
@@ -1013,7 +1052,7 @@ const holds = new ChangeConsumerHolds();
 
 /**
  * #1853 — run one tool call with this process's change-consumer wake-ups
- * held, and start one drain when the last hold ends.
+ * held, and drain once when the last hold ends.
  *
  * A tool that writes in many transactions (`create_variant`: 72 plugin row
  * writes) woke the consumers after every commit, and how many drain rounds
@@ -1026,20 +1065,48 @@ const holds = new ChangeConsumerHolds();
  * Not throttling (#1253): the work is the same, only its drain waits for
  * the end of the call that caused it. No timer ends a hold (#1140, CLAUDE.md
  * §11.B): a wake-up that has waited {@link CHANGE_CONSUMER_HOLD_MAX_MS}
- * runs at the next wake-up (the call's own next commit), the next request
- * start or the next tick, whatever holds are open, so a long call (a
- * Stage, an image) or overlapping calls never stall the consumers longer.
- * The drain starts inside the request whose call ends (as a due retry does
- * at a request start, {@link resumeDueChangeConsumers}) and is not waited
- * for: the call answers as before.
+ * runs at the next wake-up (the call's own next commit) or the next request
+ * start, whatever holds are open, and the scheduler tick drains whatever
+ * holds are open; so a long call (an image) or overlapping calls never
+ * stall the consumers longer. The holds are per process: what must see the
+ * consumers' state at once (a Stage's audit after its merge) drains itself
+ * with {@link drainChangeConsumersNow}, which ignores them.
+ *
+ * The drain the end of a call starts begins at once, inside the call's
+ * request (no coalescing delay): `onEndDrain` gets it, so a caller whose
+ * request ends with the call (an MCP tool call) waits for it before it
+ * answers (§11.B: a request-billed instance has no CPU after the response).
  */
-export async function withChangeConsumersHeld<T>(work: () => Promise<T>): Promise<T> {
+export async function withChangeConsumersHeld<T>(
+  work: () => Promise<T>,
+  onEndDrain?: (drained: Promise<void>) => void,
+): Promise<T> {
   holds.open();
   try {
     return await work();
   } finally {
-    if (holds.close()) void activeLoop?.drain();
+    if (holds.close() && activeLoop) {
+      const drained = activeLoop.drain();
+      onEndDrain?.(drained);
+    }
   }
+}
+
+/**
+ * #1853 — drain this process's change consumers now, whatever tool calls
+ * hold the wake-ups, and wait for a round that read after the caller's
+ * commits. For writes whose consumer-derived state must be current at once
+ * although a held call of another agent runs on this instance: a Stage
+ * after its merge (its audit reads international-site's staleness marks),
+ * Publish live, a revert, an approved main-line write.
+ *
+ * Without a loop in this process (tests, or before the boot started it)
+ * nothing here defers a wake-up, so there is nothing to catch up: the
+ * other instances' loops heard the commit's NOTIFY. A failed drain is the
+ * loop's to retry (its backoff), never the caller's failure.
+ */
+export async function drainChangeConsumersNow(): Promise<void> {
+  await activeLoop?.drain();
 }
 let startingLoop: Promise<ChangeConsumersHandle> | null = null;
 
@@ -1059,7 +1126,10 @@ let startingLoop: Promise<ChangeConsumersHandle> | null = null;
  * This is the retry backoff of a failing batch, NOT throttling of healthy
  * work (#1253: healthy work is never held back programmatically): a
  * consumer without a failure, and every other consumer next to a failing
- * one, still drains on every wake-up. The failed batch stays uncommitted
+ * one, still drains on every wake-up. (#1853 — a wake-up an AI tool call
+ * holds starts its drain when the call ends, or at the cap: the hold
+ * changes when a drain starts, never what it drains;
+ * {@link withChangeConsumersHeld}.) The failed batch stays uncommitted
  * (at least once is unchanged) and is retried once its time has come: at
  * the next wake-up, request start ({@link ChangeConsumersHandle.resumeIfDue})
  * or scheduler tick after that (#1361: never by a timer, which a
@@ -1132,22 +1202,29 @@ export async function startChangeConsumers(
     const earliest = Math.min(...[...backoffs.values()].map((b) => b.notBefore));
     scheduleRetry(earliest - Date.now());
   }
-  function wake(): Promise<void> {
-    // #1853 — a tool call holds the wake-ups; its end drains (withChangeConsumersHeld).
-    const heldUntil = holds.defer(Date.now());
-    if (heldUntil !== null) {
-      if (retryAt === null || heldUntil < retryAt) retryAt = heldUntil;
-      return Promise.resolve();
-    }
+  // #1853 — rounds started and finished, so a caller can wait for a round
+  // that read the journal after its own commit (`drain`).
+  let roundsStarted = 0;
+  let roundsFinished = 0;
+  let inRound = false;
+  let roundWaiters: { readonly after: number; readonly resolve: () => void }[] = [];
+  function releaseWaiters(all = false): void {
+    const ready = roundWaiters.filter((w) => all || roundsFinished >= w.after);
+    roundWaiters = roundWaiters.filter((w) => !ready.includes(w));
+    for (const w of ready) w.resolve();
+  }
+  /** Run the drain rounds; `coalesce`: wait first, so a burst of commits drains once. */
+  function run(coalesce: boolean): Promise<void> {
     if (running) {
-      again = true;
+      // A round in progress may have read before the caller's commit.
+      if (inRound) again = true;
       return running;
     }
     running = (async () => {
       try {
         // One drain per burst: the commits of one agent turn arrive within
         // milliseconds of each other.
-        await new Promise((resolve) => setTimeout(resolve, WAKE_COALESCE_MS));
+        if (coalesce) await new Promise((resolve) => setTimeout(resolve, WAKE_COALESCE_MS));
         do {
           again = false;
           // This round serves every retry that is due; it schedules again
@@ -1155,13 +1232,23 @@ export async function startChangeConsumers(
           retryAt = null;
           forgetStale();
           const now = Date.now();
-          const reports = await drainChangeConsumers(infra, undefined, limits, (plugin) =>
-            isWaiting(plugin, now),
-          );
-          for (const r of reports) settle(r);
-          if (reports.some((r) => r.more)) again = true;
-          const waits = reports.flatMap((r) => (r.retryInMs !== undefined ? [r.retryInMs] : []));
-          if (waits.length > 0) scheduleRetry(Math.min(...waits));
+          roundsStarted += 1;
+          inRound = true;
+          try {
+            const reports = await drainChangeConsumers(infra, undefined, limits, (plugin) =>
+              isWaiting(plugin, now),
+            );
+            for (const r of reports) settle(r);
+            if (reports.some((r) => r.more)) again = true;
+            const waits = reports.flatMap((r) => (r.retryInMs !== undefined ? [r.retryInMs] : []));
+            if (waits.length > 0) scheduleRetry(Math.min(...waits));
+            // The wake-ups the holds deferred before this round read are served.
+            holds.covered(now);
+          } finally {
+            inRound = false;
+            roundsFinished += 1;
+            releaseWaiters();
+          }
         } while (again);
         scheduleBackoffRetry();
         loopFailureRetryMs = retryMinMs;
@@ -1171,9 +1258,29 @@ export async function startChangeConsumers(
         loopFailureRetryMs = Math.min(loopFailureRetryMs * 2, retryMaxMs);
       } finally {
         running = null;
+        // A round that threw ended the loop: nobody waits for one that won't run.
+        releaseWaiters(true);
       }
     })();
     return running;
+  }
+  /** A journal NOTIFY or a due retry: held while a tool call holds the wake-ups. */
+  function wake(now: number = Date.now()): Promise<void> {
+    // #1853 — a tool call holds the wake-ups; its end drains (withChangeConsumersHeld),
+    // and the next request start runs them once they are due (resumeIfDue).
+    if (holds.defer(now) !== null) return Promise.resolve();
+    return run(true);
+  }
+  /** Drain now, ignoring the holds, and wait for a round that starts after this call. */
+  function drainNow(): Promise<void> {
+    if (stopped) return Promise.resolve();
+    // Rounds run one after the other: the next one to start is number
+    // `roundsStarted + 1`, and it has finished once that many have.
+    const done = new Promise<void>((resolve) => {
+      roundWaiters.push({ after: roundsStarted + 1, resolve });
+    });
+    void run(false);
+    return done;
   }
   // The consumers' cursors are the truth: a reconnect drains from them, so
   // the gap's changes are caught up, never lost.
@@ -1190,12 +1297,17 @@ export async function startChangeConsumers(
       if (activeLoop === loop) activeLoop = null;
       await handle.unlisten();
       await running;
+      releaseWaiters(true);
       for (const slug of [...backoffs.keys()]) clearBackoff(slug);
     },
-    drain: wake,
+    drain: drainNow,
     resumeIfDue(now = Date.now()) {
-      if (stopped || retryAt === null || retryAt > now) return false;
-      void wake();
+      if (stopped) return false;
+      // A retry, or a wake-up the holds deferred, that came due.
+      const heldDue = holds.dueAt();
+      const due = (retryAt !== null && retryAt <= now) || (heldDue !== null && heldDue <= now);
+      if (!due) return false;
+      void wake(now);
       return true;
     },
     backingOff: () => [...backoffs.keys()].sort(),
@@ -1237,7 +1349,8 @@ export function resumeDueChangeConsumers(now: number = Date.now()): boolean {
  * #1361 — the scheduler tick's drain of every change consumer, waited for,
  * so a quiet site delivers what no request or NOTIFY ran: a due retry, a
  * consumer another instance's claim held, a wake-up the LISTEN missed. A
- * consumer in its failure backoff still waits it out.
+ * consumer in its failure backoff still waits it out. #1853 — it drains
+ * whatever tool calls hold the wake-ups: the tick is the backstop.
  *
  * @returns a one-line summary for the tick, or undefined when all is well
  */

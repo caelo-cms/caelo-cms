@@ -30,6 +30,7 @@
  * human step behind the #553 quality gate.
  */
 
+import { drainChangeConsumersNow } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry, QueryError } from "@caelo-cms/query-api";
 import { execute } from "@caelo-cms/query-api";
 import { type ExecutionContext, PhaseTimer, type PhaseTiming } from "@caelo-cms/shared";
@@ -358,6 +359,15 @@ export async function stageChatSessions(
 
   // A unit classified again because its changes moved on mid-Stage counts here.
   timer.lap("merge");
+  // #1853 — the merge's changes are on the main line now: drain the change
+  // consumers before the build, whatever tool calls hold their wake-ups on
+  // this instance (the holds are per process, ai/consumer-hold.ts), so the
+  // build and its audit read what the main-line consumers derive from
+  // them (international-site's staleness marks: `chrome-translation-stale`).
+  if (merged.some((m) => m.entityCount > 0)) {
+    await drainChangeConsumersNow();
+    timer.lap("consumers");
+  }
   if (options.abortSignal?.aborted) {
     return {
       ok: false,
