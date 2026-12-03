@@ -430,7 +430,7 @@ describe("measureClippedText — the cases it reports", () => {
     }
   });
 
-  it("reports a line a fixed-height pill slices through once its text wraps, not one it hides whole", async () => {
+  it("reports a fixed-height pill whose wrapped text is cut, sliced or hidden below its first line", async () => {
     if (!browser) return;
     const pill = (lineHeight: number) =>
       page(
@@ -443,9 +443,12 @@ describe("measureClippedText — the cases it reports", () => {
       [".pill", "y", "hidden", "error"],
     ]);
     expect(sliced.result.clipped[0]?.px).toBeGreaterThanOrEqual(5);
-    // One line exactly fills the box: the next one is hidden whole, and the
-    // visitor sees no cut (a gate finding is text seen cut).
-    expect((await measure(pill(36), MOBILE)).result.clipped).toEqual([]);
+    // One line exactly fills the box: the rest is hidden whole, but its first
+    // line shows, so the visitor sees the text stop mid-way.
+    const hidden = await measure(pill(36), MOBILE);
+    expect(hidden.result.clipped.map((c) => [c.selector, c.axis, c.severity])).toEqual([
+      [".pill", "y", "error"],
+    ]);
   });
 
   it("reports a cut a declared -webkit-line-clamp does not apply to (no vertical -webkit-box)", async () => {
@@ -825,6 +828,65 @@ describe("measureClippedText — round 2: only text a visitor sees cut", () => {
   });
 });
 
+describe("measureClippedText — round 3", () => {
+  it("reports the incident pill with a Copy button, scrolling or clipping", async () => {
+    if (!browser) return;
+    for (const overflow of ["overflow-x:auto", "overflow:hidden"]) {
+      const { result } = await measure(
+        page(
+          `.pill{display:flex;gap:8px;align-items:center;width:302px;box-sizing:border-box;padding:8px 12px;${overflow};white-space:nowrap;font:14px monospace} .pill > *{flex:0 0 auto}`,
+          `<div class="pill"><span class="prompt">$</span><code>caelo branch create pricing-refresh</code><button class="copy">Copy</button></div>`,
+        ),
+      );
+      expect(result.clipped.map((c) => c.selector)).toEqual([".pill"]);
+    }
+  });
+
+  it("reports a cut next to a menu toggle or a disclosure in a neighbour: only the control itself marks a collapse", async () => {
+    if (!browser) return;
+    const txt =
+      "We design, build and run websites for companies that want their site to work. ".repeat(6);
+    const hero = await measure(
+      page(
+        ".hero{height:170px;overflow:hidden;padding:16px;box-sizing:border-box} .hero p{line-height:24px;margin:0}",
+        `<header><nav><button type="button" aria-expanded="false" aria-label="Menu">=</button><ul><li><a href="/">Home</a></li></ul></nav></header><section class="hero"><p>${txt}</p></section>`,
+      ),
+      MOBILE,
+    );
+    expect(hero.result.clipped.map((c) => [c.selector, c.axis])).toEqual([[".hero", "y"]]);
+    const cards = await measure(
+      page(
+        ".grid{display:grid;grid-template-columns:repeat(3,300px);gap:16px} .card{height:120px;overflow:hidden;padding:12px} .card p{line-height:22px;margin:0}",
+        `<div class="grid"><div class="card"><p>${txt}</p></div><div class="card"><p>Short</p><button aria-expanded="false">Details</button></div><div class="card"><p>Short</p></div></div>`,
+      ),
+    );
+    expect(cards.result.clipped.map((c) => [c.selector, c.axis])).toEqual([[".card", "y"]]);
+  });
+
+  it("counts cut boxes, not ellipses or SVG shapes: a correct page is never incomplete", async () => {
+    if (!browser) return;
+    const circles = Array.from(
+      { length: 52_000 },
+      (_, i) => `<circle cx="${i % 600}" cy="${(i * 7) % 300}" r="1"/>`,
+    ).join("");
+    const titles = Array.from(
+      { length: 60 },
+      (_, i) => `<div class="t">A card title number ${i} that is far too long</div>`,
+    ).join("");
+    const { result } = await measure(
+      page(
+        ".t{width:150px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis} .cut{width:150px;overflow:hidden;white-space:nowrap}",
+        `<svg width="600" height="300">${circles}</svg>${titles}<div class="cut">A label after the chart that is cut off</div>`,
+      ),
+    );
+    expect(result.truncated).toBe(false);
+    expect(result.clipped.filter((c) => c.severity === "error").map((c) => c.selector)).toEqual([
+      ".cut",
+    ]);
+    expect(result.clipped.filter((c) => c.severity === "info")).toHaveLength(1);
+  });
+});
+
 describe("measureClippedTextWhenFontsReady — the operator's capture frame", () => {
   // A real web font, served slowly: monospace `i` is twice as wide as a
   // serif one, so the line fits in the fallback and is cut in the font.
@@ -993,6 +1055,35 @@ document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
         if (layout.kind !== "measured") throw new Error(layout.message);
         const w1280 = layout.widths.find((w) => w.width === 1280);
         expect(w1280?.measurement.clipped).toEqual([]);
+      }
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("measures text in decorative repeating motion at rest when the cut is larger than the motion", async () => {
+    if (!browser) return;
+    const floating = page(
+      ".float{animation:float 4s ease-in-out infinite;width:260px;padding:16px} @keyframes float{50%{transform:translateY(-6px)}} .float code{display:block;overflow-x:auto;white-space:nowrap}",
+      `<div class="float"><code>$ caelo branch create pricing-refresh --sandbox</code></div>`,
+    );
+    const pulsing = page(
+      ".btn{display:inline-block;width:140px;padding:10px 12px;overflow:hidden;white-space:nowrap;animation:pulse 2s infinite} @keyframes pulse{50%{transform:scale(1.05)}}",
+      `<a class="btn" href="#">Start your free trial today</a>`,
+    );
+    const server = serve({
+      "/float": () => htmlResponse(floating),
+      "/pulse": () => htmlResponse(pulsing),
+    });
+    try {
+      for (const [path, selector] of [
+        ["/float", ".float code"],
+        ["/pulse", ".btn"],
+      ] as const) {
+        const layout = await measurePageLayout(browser as LayoutBrowser, `${server.base}${path}`);
+        if (layout.kind !== "measured") throw new Error(layout.message);
+        const w1280 = layout.widths.find((w) => w.width === 1280);
+        expect(w1280?.measurement.clipped.map((c) => c.selector)).toEqual([selector]);
       }
     } finally {
       server.stop();

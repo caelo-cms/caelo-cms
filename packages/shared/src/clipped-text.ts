@@ -122,7 +122,12 @@ export interface ClippedTextMeasurement {
     readonly px: number;
     readonly culprits: readonly PageOverflowItem[];
   } | null;
-  /** More boxes or elements than `maxItems` (or the walk's element cap) were found. */
+  /**
+   * More cut boxes (errors and warnings) than `maxItems` were found, so
+   * `clipped` is not the whole count. An ellipsis (information) never
+   * counts; past the walk's element cap the measurement reads the first
+   * elements only (an inline SVG's shapes are not counted).
+   */
   readonly truncated: boolean;
 }
 
@@ -287,18 +292,24 @@ export function measureClippedText(
       ? check.call(el, { opacityProperty: true, visibilityProperty: true })
       : true;
   };
-  // What the audit's settle step had to stop or fast-forward (a ticker, a
-  // rotating headline: endless or repeating motion), handed over in this
-  // isolated world (quality/layout-measure.ts `settleForLayout`): where such
-  // text stands depends on when one looks, so it is not measured.
-  const motion = (w as unknown as { __caeloSettledMotion?: Set<Element> }).__caeloSettledMotion;
-  const movingMemo = new Map<Element, boolean>();
-  const inMotion = (el: Element | null): boolean => {
-    if (!motion || motion.size === 0 || !el || el === html) return false;
-    const known = movingMemo.get(el);
-    if (known !== undefined) return known;
-    const v = motion.has(el) || inMotion(parentOf(el));
-    movingMemo.set(el, v);
+  // How far the repeating motion the audit's settle step stopped (a
+  // ticker, a rotating headline, a floating card) moves an element, per
+  // axis, handed over in this isolated world (quality/layout-measure.ts
+  // `settleForLayout`). A cut no larger than the motion around the text
+  // depends on when one looks, so it is no finding; a cut larger than it
+  // (a 6px float around a pill cut by 40px) shows at every moment.
+  type Range2 = { readonly x: number; readonly y: number };
+  const motion = (w as unknown as { __caeloSettledMotion?: Map<Element, Range2> })
+    .__caeloSettledMotion;
+  const motionMemo = new Map<Element, Range2>();
+  const motionOf = (el: Element | null): Range2 => {
+    if (!motion || motion.size === 0 || !el || el === html) return { x: 0, y: 0 };
+    const known = motionMemo.get(el);
+    if (known) return known;
+    const own = motion.get(el);
+    const up = motionOf(parentOf(el));
+    const v = own ? { x: own.x + up.x, y: own.y + up.y } : up;
+    motionMemo.set(el, v);
     return v;
   };
   const snippet = (text: string): string => {
@@ -373,6 +384,9 @@ export function measureClippedText(
         truncatedWalk = true;
         break;
       }
+      // An inline SVG's shapes are drawing, not layout boxes: a chart of
+      // 50,000 circles must not exhaust the walk.
+      if (el.namespaceURI === "http://www.w3.org/2000/svg" && el.localName !== "svg") continue;
       all.push(el);
       if (el.shadowRoot) roots.push(el.shadowRoot);
     }
@@ -645,13 +659,15 @@ export function measureClippedText(
     return n;
   };
   // A scroller or carousel moves whole items: the cut line fits an item no
-  // wider than the box, laid beside other items on its row. In a box the
-  // visitor scrolls (`overflow-x` auto or scroll): three or more items of
-  // any kind, with nothing but separators between them (gallery cards,
-  // chips, a breadcrumb), and a table's cells. In a box that only clips:
-  // items of the same kind making up the row on their own. Everywhere: the
-  // snap items of a scroll-snap container. One text run, a prompt next to
-  // its command, and the tokens of a code block are text, never items.
+  // wider than the box, laid beside items of its own kind (same tag and
+  // first class) on its row. In a box the visitor scrolls (`overflow-x` auto
+  // or scroll): at least two such siblings, classless ones too, with
+  // nothing but separators between them (gallery cards, chips, `<code>`
+  // chips, a breadcrumb), and a table's cells. Everywhere: one such
+  // sibling when the items are classed or list items, links, buttons or
+  // cells and the row holds no loose text, and the snap items of a
+  // scroll-snap container. One text run, a prompt next to its command (with
+  // or without a Copy button), and the tokens of a code block are text.
   const movesWholeItem = (from: Element, f: Frame, line: DOMRectReadOnly): boolean => {
     const ox = style(f.el).overflowX;
     const scrolls = f !== screen && f.el !== body && (ox === "auto" || ox === "scroll");
@@ -669,7 +685,9 @@ export function measureClippedText(
       const row = parentOf(el);
       // The tokens of a code block sit on the block's own lines.
       if (!row || inCode(row)) continue;
-      if (scrolls && !rowHasLooseText(el, true) && besideOnRow(el, r, null) >= 2) return true;
+      if (scrolls && !rowHasLooseText(el, true) && besideOnRow(el, r, kindOf(el)) >= 2) {
+        return true;
+      }
       if (el.classList.length === 0 && !ITEM_TAGS.has(el.tagName)) continue;
       if (rowHasLooseText(el)) continue;
       if (besideOnRow(el, r, kindOf(el)) >= 1) return true;
@@ -717,23 +735,46 @@ export function measureClippedText(
       }
     }
   }
-  // ... or a collapsed control right beside the box (a "Read more" button
-  // under an excerpt, a menu button above its list) without aria-controls.
+  // ... or a sibling that is itself the collapsed control (a "Read more"
+  // button right under its excerpt, a menu button right above its list),
+  // without aria-controls. A toggle somewhere inside a neighbour (the
+  // header's menu button next to the hero) says nothing about this box.
   const collapsedRegion = (box: Element): boolean => {
     for (const sibling of [box.previousElementSibling, box.nextElementSibling]) {
-      if (!sibling) continue;
-      if (
-        sibling.getAttribute("aria-expanded") === "false" ||
-        sibling.querySelector('[aria-expanded="false"]')
-      ) {
-        return true;
-      }
+      if (sibling?.getAttribute("aria-expanded") === "false") return true;
     }
     if (collapsedIds.size === 0) return false;
     for (let el: Element | null = box; el && el !== html; el = parentOf(el)) {
       if (el.id && collapsedIds.get(el.getRootNode())?.has(el.id)) return true;
     }
     return false;
+  };
+  // Whether any text of a block shows inside a box (memoised per box): a
+  // line hidden below counts as cut only when its block visibly started in
+  // the box.
+  const shownBlocks = new Map<Element, Map<Element, boolean>>();
+  const blockShowsIn = (container: Element, f: Frame): boolean => {
+    let perBox = shownBlocks.get(f.el);
+    if (!perBox) {
+      perBox = new Map();
+      shownBlocks.set(f.el, perBox);
+    }
+    const known = perBox.get(container);
+    if (known !== undefined) return known;
+    let shows = false;
+    const texts = d.createTreeWalker(container, 4 /* NodeFilter.SHOW_TEXT */);
+    const r = d.createRange();
+    for (let t = texts.nextNode(); t && !shows; t = texts.nextNode()) {
+      if ((t.nodeValue ?? "").trim().length === 0) continue;
+      r.selectNodeContents(t);
+      shows = Array.from(r.getClientRects()).some((q) => {
+        if (q.width === 0 || q.height === 0) return false;
+        const b = f.local(q);
+        return b.top < f.clipBottom - TOLERANCE && b.bottom > f.clipTop + TOLERANCE;
+      });
+    }
+    perBox.set(container, shows);
+    return shows;
   };
   // A line box can be taller than its line-height (the font's ascent and
   // descent): what reaches into that half-leading carries no ink.
@@ -821,7 +862,7 @@ export function measureClippedText(
       if (text.trim().length === 0) continue;
       const parent = parentOf(node);
       if (!parent || SKIP_TEXT_IN.has(parent.tagName) || parent.closest("svg")) continue;
-      if (isConcealed(parent) || inMotion(parent)) continue;
+      if (isConcealed(parent)) continue;
       const chain = chainOf(parent);
       if (chain.length === 0 && !viewportCuts) continue;
       let shown = parentRendered.get(parent);
@@ -861,12 +902,23 @@ export function measureClippedText(
                 settled = true;
                 if (lineClamped(box)) {
                   record("y", box, b.bottom - f.clipBottom, text, "info", "line-clamp");
+                } else if (
+                  blockShowsIn(lineContainerOf(parent, box), f) &&
+                  inFlowWithin(parent, box) &&
+                  !collapsedRegion(box) &&
+                  b.bottom - f.clipBottom > motionOf(parent).y
+                ) {
+                  // ...unless another line of the same text block shows in
+                  // the box: then the text visibly stops mid-way (a pill's
+                  // wrapped rest under a fixed height). A rotating word, a
+                  // testimonial or a collapsed menu is a block of its own.
+                  record("y", box, b.bottom - f.clipBottom, text, "error", style(box).overflowY);
                 }
                 break;
               }
               const below = b.bottom - f.clipBottom - slackOf(parent, b.bottom - b.top);
               const deliberate = !inFlowWithin(parent, box) || collapsedRegion(box);
-              if (!deliberate && below >= MIN_CUT) {
+              if (!deliberate && below >= MIN_CUT && below > motionOf(parent).y) {
                 settled = true;
                 const clamped = lineClamped(box);
                 record(
@@ -890,7 +942,9 @@ export function measureClippedText(
           const cut = cutOf(f, b);
           if (cut < MIN_CUT) continue;
           settled = true;
-          if (!movesWholeItem(parent, f, line)) recordX(parent, f, cut, text);
+          if (!movesWholeItem(parent, f, line) && cut > motionOf(parent).x) {
+            recordX(parent, f, cut, text);
+          }
           break;
         }
         // Overflow hidden on <html> / <body>: the screen's edge cuts what no
@@ -899,7 +953,9 @@ export function measureClippedText(
         const b = screen.local(line);
         if (!startsInside(screen, b) && !rowStartsInside(node, parent, screen, line)) continue;
         const cut = cutOf(screen, b);
-        if (cut < MIN_CUT || movesWholeItem(parent, screen, line)) continue;
+        if (cut < MIN_CUT || cut <= motionOf(parent).x || movesWholeItem(parent, screen, line)) {
+          continue;
+        }
         recordX(parent, screen, cut, text);
       }
     }
@@ -938,6 +994,14 @@ export function measureClippedText(
     (a, b) =>
       rank[a.severity] - rank[b.severity] || b.px - a.px || a.selector.localeCompare(b.selector),
   );
+  // The cap counts cut boxes (errors and warnings); an ellipsis is only
+  // information and rides along up to the wire schema's 200 entries.
+  const cutBoxes = clipped.filter((c) => c.severity !== "info");
+  const shownCuts = cutBoxes.slice(0, maxItems);
+  const reported = [
+    ...shownCuts,
+    ...clipped.filter((c) => c.severity === "info").slice(0, Math.max(0, 200 - shownCuts.length)),
+  ];
 
   // 2. A page wider than the screen: it scrolls sideways, and the outermost
   //    elements that reach past the edge (inside no box that clips them,
@@ -950,7 +1014,6 @@ export function measureClippedText(
   const bodyContains = !bodyPropagates && style(body).overflowX !== "visible";
   const pageWidth = bodyContains ? html.scrollWidth : Math.max(html.scrollWidth, body.scrollWidth);
   const over = pageWidth - viewportWidth;
-  let culpritsTruncated = false;
   if (!viewportCuts && over >= MIN_CUT) {
     const sticksOut = new Set<Element>();
     const culprits: PageOverflowItem[] = [];
@@ -978,10 +1041,8 @@ export function measureClippedText(
         }
       }
       if (!outermost || contained) continue;
-      if (culprits.length >= maxItems) {
-        culpritsTruncated = true;
-        continue;
-      }
+      // The first ones name what to fix; the page's width says how much.
+      if (culprits.length >= maxItems) continue;
       culprits.push({ selector: selectorOf(el), moduleId: moduleOf(el), px: clampPx(reach) });
     }
     pageOverflow = { px: clampPx(over), culprits };
@@ -989,9 +1050,9 @@ export function measureClippedText(
 
   return {
     viewportWidth: Math.min(MAX_PX, Math.max(1, Math.round(viewportWidth))),
-    clipped: clipped.slice(0, maxItems),
+    clipped: reported,
     pageOverflow,
-    truncated: truncatedWalk || culpritsTruncated || clipped.length > maxItems,
+    truncated: cutBoxes.length > maxItems,
   };
 }
 

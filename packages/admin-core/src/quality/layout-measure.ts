@@ -218,16 +218,20 @@ export async function settleForLayout(options: {
   await frame();
   const active = (): Animation[] =>
     document.getAnimations().filter((a) => a.playState === "running" || a.pending);
-  // Elements whose motion repeats (a ticker, a rotating headline): wherever
-  // the settle step leaves them, a visitor sees them elsewhere a moment
-  // later, so the measurement leaves their text out
-  // (`measureClippedText` reads this set in the same isolated world). A
+  // Elements whose motion repeats (a ticker, a rotating headline, a
+  // floating card), with how far it moves them along each axis: the
+  // measurement takes them at rest, and a cut no larger than that range
+  // depends on when a visitor looks, so it is no finding
+  // (`measureClippedText` reads this map in the same isolated world). A
   // single run (a reveal) comes to rest where `finish()` puts it, and is
-  // measured there. Only motion counts: a pulsing glow moves no text.
+  // measured there. Only motion counts: a pulsing glow moves no text. The
+  // range is sampled from the animation itself, over one iteration.
   const MOVES =
     /^(transform|translate|scale|rotate|left|right|top|bottom|inset|margin|width|height|offset)/i;
-  const motion = new Set<Element>();
-  (window as unknown as { __caeloSettledMotion?: Set<Element> }).__caeloSettledMotion = motion;
+  const motion = new Map<Element, { x: number; y: number }>();
+  (
+    window as unknown as { __caeloSettledMotion?: Map<Element, { x: number; y: number }> }
+  ).__caeloSettledMotion = motion;
   const markMotion = (a: Animation): void => {
     const effect = a.effect as KeyframeEffect | null;
     const target = effect?.target;
@@ -237,7 +241,33 @@ export async function settleForLayout(options: {
     const moves = effect
       .getKeyframes()
       .some((k) => Object.keys(k).some((prop) => MOVES.test(prop)));
-    if (moves) motion.add(target);
+    const duration = Number(timing.duration) || 0;
+    if (!moves || duration <= 0) return;
+    const edges = {
+      left: [] as number[],
+      right: [] as number[],
+      top: [] as number[],
+      bottom: [] as number[],
+    };
+    try {
+      a.pause();
+      for (let k = 0; k < 8; k += 1) {
+        a.currentTime = (Number(timing.delay) || 0) + (duration * k) / 8;
+        const r = target.getBoundingClientRect();
+        edges.left.push(r.left);
+        edges.right.push(r.right);
+        edges.top.push(r.top);
+        edges.bottom.push(r.bottom);
+      }
+    } catch {
+      return;
+    }
+    const spread = (v: number[]) => Math.max(...v) - Math.min(...v);
+    const known = motion.get(target) ?? { x: 0, y: 0 };
+    motion.set(target, {
+      x: Math.max(known.x, spread(edges.left), spread(edges.right)),
+      y: Math.max(known.y, spread(edges.top), spread(edges.bottom)),
+    });
   };
   for (let round = 0; round < 10 && left() > 0; round += 1) {
     const now = active();

@@ -305,6 +305,7 @@ describe("runRenderedChecks", () => {
     expect(out.findings.map((f) => f.pageId)).toEqual([PAGE]);
     expect(out.errors.map((e) => [e.code, e.pageId])).toEqual([["check-incomplete", PAGE]]);
     expect(out.errors[0]?.message).toContain("no acceptance can cover the rest");
+    expect(out.errors[0]?.message).toContain("Next step: fix the boxes named here");
     expect(out.ran[0]?.pageIds).toEqual([]);
   });
 
