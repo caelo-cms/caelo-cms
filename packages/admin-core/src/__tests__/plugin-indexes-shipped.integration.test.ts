@@ -295,6 +295,8 @@ function seedValue(spec: string): string {
       : `CASE WHEN i % 50 = 0 THEN '${values[0]}' ELSE ${array(rest)}[1 + i % ${rest.length}] END`;
   }
   if (spec.startsWith("ref:") || spec === "uuid") return "gen_random_uuid()";
+  // An email column's CHECK takes only an address (EMAIL_COLUMN_SQL_PATTERN).
+  if (spec === "email") return "md5(i::text) || '@example.com'";
   if (spec === "list:email") return "ARRAY[md5(i::text) || '@example.com']";
   if (spec.startsWith("list:")) return "ARRAY[md5(i::text)]";
   if (spec === "int") return "i";
