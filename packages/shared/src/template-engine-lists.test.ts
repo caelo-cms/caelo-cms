@@ -20,6 +20,7 @@ import {
   TERM,
 } from "./lists/list-fixtures.test.js";
 import { PAGE_KEY_TYPES } from "./lists/page-paths.js";
+import { makeDateFormatter, pageUpdatedToken, setPageUpdatedDates } from "./lists/page-updated.js";
 import { refusedPluginValue } from "./lists/plugin-values.js";
 import type { LoadedPageType } from "./lists/render-data.js";
 import {
@@ -567,6 +568,37 @@ describe("lists — {{page.*}}", () => {
       );
       expect(typo.html).toBe("{{props.ratng}};{{props.ratng}};");
       expect(typo.missingSlots).toContain("page-prop-unknown:ratng");
+    });
+  });
+
+  // #1900 — the date what a page shows last changed live is known once the
+  // build has compared the page with the live record: the render leaves a
+  // token per page that the build (or the preview) replaces.
+  describe("{{page.updated_at}} (#1900)", () => {
+    it("leaves a token per page and form, which the caller dates", () => {
+      const r = render(
+        '<time datetime="{{page.updated_at}}">{{page.updated_at.formatted}}</time>',
+        [],
+        {},
+        ctx(PAGE.newsA),
+      );
+      expect(r.missingSlots).toEqual([]);
+      expect(r.html).toBe(
+        `<time datetime="${pageUpdatedToken(PAGE.newsA, "iso")}">${pageUpdatedToken(PAGE.newsA, "formatted")}</time>`,
+      );
+      expect(
+        setPageUpdatedDates(r.html, () => "2026-12-02T08:38:58.388Z", makeDateFormatter("de")),
+      ).toBe('<time datetime="2026-12-02T08:38:58.388Z">2. Dezember 2026</time>');
+    });
+
+    it("is empty for a page that never went live and does not go live with the build", () => {
+      const r = render(
+        "{{#page.updated_at}}dated{{/page.updated_at}}{{^page.updated_at}}none{{/page.updated_at}}",
+        [],
+        {},
+        ctx(PAGE.newsDraft),
+      );
+      expect(r.html).toBe("none");
     });
   });
 

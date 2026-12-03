@@ -20,8 +20,10 @@ export {
 } from "./bake-regions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
-  bodyContentDigest,
+  type BodyDigests,
+  bodyContentDigests,
   pageContentFingerprint,
+  pageContentFingerprintV1,
   pluginRegionsDigest,
 } from "./content-fingerprint.js";
 export { ContentStates, type FeedEntry } from "./content-states.js";
