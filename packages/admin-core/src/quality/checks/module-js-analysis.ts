@@ -26,6 +26,17 @@
  *    into `textContent` is reported softer: it may be a status message,
  *    but it still belongs in the HTML, hidden until shown.
  *
+ * #1886 — this reads how a script is written, so it can only ever catch
+ * the spellings it knows. Since #1886 the Stage also measures the outcome
+ * (quality/rendered-text.ts: a module's words in the browser against its
+ * words in the source), which blocks whatever spelling a script uses; the
+ * rules here are the early hint at write time. They follow a string split
+ * into entries (`"a|b".split("|")`) like an array literal, and report a
+ * script that takes the page's own text and puts it back piece by piece
+ * (a split-flap board): as a warning, because splitting words into spans
+ * once leaves the text a crawler reads as it was, and only the
+ * measurement can tell the two apart.
+ *
  * A deliberate site-wide script (scroll reveal on `[data-reveal]` across
  * many modules) says so in a comment, `caelo:site-wide: <reason>`. The
  * check verifies the claim (foreignHooks, module-js-hooks.ts): a site-wide script may use
@@ -143,6 +154,10 @@ function staticText(expr: unknown, scopes: JsScopes | null = null, depth = 0): s
       parts.push(text);
       return;
     }
+    // `chars[i]`, `labels[n]`: one entry of a string or array is a value
+    // written at runtime, not the literal it is read from (#1886: a
+    // split-flap's character set is no text the page shows).
+    if (v.type === "MemberExpression" && v.computed === true) return;
     if (v.type === "Identifier") {
       const bound = scopes !== null ? boundString(scopes.resolve(v)) : null;
       if (bound && depth < MAX_BINDING_DEPTH) parts.push(staticText(bound, scopes, depth + 1));
@@ -293,9 +308,34 @@ function excerpt(s: string): string {
   return t.length > MAX_EXCERPT ? `${t.slice(0, MAX_EXCERPT)}…` : t;
 }
 
-/** An array literal of content entries: its size and a sample, or null. */
+/**
+ * The entries of a literal split into an array, `"Flight|Gate|Status".split("|")`,
+ * or null. A split is an array literal spelled as one string (#1886).
+ */
+function splitParts(n: unknown): string[] | null {
+  if (!isNode(n) || n.type !== "CallExpression" || memberName(n.callee) !== "split") return null;
+  const receiver = (n.callee as Node).object;
+  const text =
+    stringLiteral(receiver) ??
+    (isNode(receiver) &&
+    receiver.type === "TemplateLiteral" &&
+    (receiver.expressions as unknown[]).length === 0
+      ? staticText(receiver)
+      : null);
+  const separator = stringLiteral((n.arguments as unknown[])[0]);
+  if (text === null || separator === null) return null;
+  return text.split(separator);
+}
+
+/** An array of content entries (an array literal or a split literal): its size and a sample, or null. */
 function contentArray(n: Node): { count: number; sample: string[] } | null {
-  const elements = (n.elements as unknown[]).filter(isNode);
+  const parts = splitParts(n);
+  const elements =
+    parts !== null
+      ? parts.map((value) => ({ type: "Literal", value }) as Node)
+      : n.type === "ArrayExpression"
+        ? (n.elements as unknown[]).filter(isNode)
+        : [];
   if (elements.length < MIN_CONTENT_ENTRIES) return null;
   const sample: string[] = [];
   let entries = 0;
@@ -341,6 +381,7 @@ export function analyseModuleJs(js: string): ModuleJsFacts {
   const bindings = new Map<Node, { name: string; owner: Node | null; viaProperty: boolean }>();
   const scope = new JsScopes(parsed.program as unknown as Node);
   const rendered = new Rendered(scope);
+  let rewritesText = false;
 
   for (const n of nodes(parsed.program)) {
     const s = stringLiteral(n);
@@ -406,7 +447,34 @@ export function analyseModuleJs(js: string): ModuleJsFacts {
       }
     }
 
-    if (n.type === "ArrayExpression") {
+    // #1886 — the page's own text taken apart and written back piece by
+    // piece: `for (const ch of cell.textContent)` / `text.split("").forEach`
+    // with a DOM write inside.
+    const iteration =
+      n.type === "ForOfStatement"
+        ? { over: n.right, body: n.body }
+        : n.type === "CallExpression" && ITERATE_CALLS.has(memberName(n.callee) ?? "")
+          ? { over: (n.callee as Node).object, body: n.arguments }
+          : null;
+    if (
+      iteration !== null &&
+      derivesFromDomText(iteration.over, scope) &&
+      containsSink(iteration.body, scope)
+    ) {
+      rewritesText = true;
+    }
+    if ((n.type === "ForStatement" || n.type === "WhileStatement") && containsSink(n.body, scope)) {
+      for (const m of nodes(n.body)) {
+        if (
+          m.type === "MemberExpression" &&
+          m.computed === true &&
+          derivesFromDomText(m.object, scope)
+        )
+          rewritesText = true;
+      }
+    }
+
+    if (n.type === "ArrayExpression" || splitParts(n) !== null) {
       const a = contentArray(n);
       if (a) arrays.set(n, a);
     }
@@ -435,7 +503,37 @@ export function analyseModuleJs(js: string): ModuleJsFacts {
     );
   }
 
+  if (rewritesText) writesText.push(REWRITE_DESCRIPTION);
   return { hooks: [...hooks].sort(), siteWide, rendersContent, writesText };
+}
+
+/** How a `writesText` entry names a script that rewrites the page's own text (#1886). */
+export const REWRITE_DESCRIPTION =
+  "the page's own text again, piece by piece (a textContent read split into letters or words, each written into new elements)";
+
+/** DOM reads that hand a script the page's text. */
+const DOM_TEXT_READS = new Set(["textContent", "innerText"]);
+
+/**
+ * Does an expression hold the page's text: a `textContent` / `innerText`
+ * read in it, or in the declaration of a variable it reads
+ * (`const text = cell.textContent.trim()`)?
+ */
+function derivesFromDomText(expr: unknown, scopes: JsScopes, depth = 0): boolean {
+  for (const n of nodes(expr)) {
+    const name = memberName(n);
+    if (name !== null && DOM_TEXT_READS.has(name)) return true;
+    if (n.type === "Identifier" && depth < MAX_BINDING_DEPTH) {
+      const decl = scopes.resolve(n);
+      if (
+        decl?.type === "VariableDeclarator" &&
+        isNode(decl.init) &&
+        derivesFromDomText(decl.init, scopes, depth + 1)
+      )
+        return true;
+    }
+  }
+  return false;
 }
 
 /** Array members that hand entries on (everything else is metadata: `length`, `includes`, …). */
@@ -477,7 +575,7 @@ class Rendered {
   /** One reference: `items`, `config.items` or an inline array literal. */
   add(ref: unknown): void {
     if (!isNode(ref)) return;
-    if (ref.type === "ArrayExpression") this.nodes.add(ref);
+    if (ref.type === "ArrayExpression" || splitParts(ref) !== null) this.nodes.add(ref);
     else if (ref.type === "Identifier") {
       const decl = this.scopes.resolve(ref);
       if (decl?.type === "VariableDeclarator" && isNode(decl.init)) this.decls.add(decl.init);
@@ -519,22 +617,27 @@ class Rendered {
 
 /** `const items = [ … ]` / `{ items: [ … ] }` → the name and the array literal (owner: JsScopes.ownerOf). */
 function bindingOfArray(n: Node): { name: string; array: Node; viaProperty: boolean } | null {
-  if (n.type === "VariableDeclarator" && isNode(n.init) && n.init.type === "ArrayExpression") {
+  if (n.type === "VariableDeclarator" && isArrayValue(n.init)) {
     const id = n.id;
     return isNode(id) && id.type === "Identifier"
-      ? { name: id.name as string, array: n.init, viaProperty: false }
+      ? { name: id.name as string, array: n.init as Node, viaProperty: false }
       : null;
   }
-  if (n.type === "Property" && isNode(n.value) && n.value.type === "ArrayExpression") {
+  if (n.type === "Property" && isArrayValue(n.value)) {
     const key = n.key;
     const name = isNode(key)
       ? key.type === "Identifier"
         ? (key.name as string)
         : stringLiteral(key)
       : null;
-    return name !== null ? { name, array: n.value, viaProperty: true } : null;
+    return name !== null ? { name, array: n.value as Node, viaProperty: true } : null;
   }
   return null;
+}
+
+/** An array literal or a split literal (`"a|b".split("|")`). */
+function isArrayValue(n: unknown): n is Node {
+  return isNode(n) && (n.type === "ArrayExpression" || splitParts(n) !== null);
 }
 
 /** Does a subtree write to the page (a markup / text sink or a DOM insert)? */

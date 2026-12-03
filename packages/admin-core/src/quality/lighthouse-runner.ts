@@ -15,6 +15,8 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { type AuditJob, childEventSchema } from "./lighthouse-protocol.js";
 import type { PageMeasurement } from "./ratchet.js";
+import type { RenderedTextCapture } from "./rendered-text.js";
+import { RENDERED_TEXT_CAPTURE_BUDGET_MS } from "./rendered-text-capture.js";
 import { MEDIAN_RUNS } from "./run-selection.js";
 
 export interface AuditedPage {
@@ -23,6 +25,8 @@ export interface AuditedPage {
   readonly finalUrl?: string;
   readonly measurement: PageMeasurement;
   readonly performanceRuns: readonly number[];
+  /** #1886 — the modules whose text the page's scripts changed (rendered-text.ts). */
+  readonly renderedText: RenderedTextCapture;
 }
 
 export interface PageAuditError {
@@ -47,10 +51,15 @@ export type AuditJobResult =
 
 /** Per-page budget: 1 full + (n-1) Performance runs at up to ~45 s each
  *  (Lighthouse's own page-load ceiling), counted at `MEDIAN_RUNS` because
- *  any page may need confirmation runs (run-selection.ts), plus browser
- *  start and the few-second CPU benchmark (cpu-calibration.ts). */
+ *  any page may need confirmation runs (run-selection.ts), plus the page's
+ *  rendered-text capture (#1886), plus browser start and the few-second
+ *  CPU benchmark (cpu-calibration.ts). */
 export function auditTimeoutMs(job: AuditJob): number {
-  return 30_000 + job.pages.length * Math.max(job.performanceRuns, MEDIAN_RUNS) * 60_000;
+  return (
+    30_000 +
+    job.pages.length *
+      (Math.max(job.performanceRuns, MEDIAN_RUNS) * 60_000 + RENDERED_TEXT_CAPTURE_BUDGET_MS)
+  );
 }
 
 /**
@@ -187,6 +196,7 @@ export async function runAuditJob(
           ...(ev.finalUrl ? { finalUrl: ev.finalUrl } : {}),
           measurement: ev.measurement as PageMeasurement,
           performanceRuns: ev.performanceRuns,
+          renderedText: ev.renderedText,
         });
       } else if (ev.kind === "page-error") {
         pageErrors.push({ pageId: ev.pageId, url: ev.url, code: ev.code, message: ev.message });

@@ -73,6 +73,20 @@ describe("evaluateCheckFindings (the per-rule ratchet)", () => {
       ["img/size", 0],
     ]);
   });
+
+  it("leaves a rule its check did not measure here alone (#1886: a browser-measured rule)", () => {
+    const accepted = new Map([
+      ["structure/rendered-text-differs", 2],
+      ["structure/js-rendered-content", 1],
+    ]);
+    const next = tightenedAcceptances(
+      accepted,
+      [],
+      new Set(["structure"]),
+      new Set(["structure/rendered-text-differs"]),
+    );
+    expect([...next]).toEqual([["structure/js-rendered-content", 0]]);
+  });
 });
 
 describe("the gate with page-check problems", () => {

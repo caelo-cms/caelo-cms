@@ -46,6 +46,7 @@ import {
   type PageMeasurement,
   type QualityProblem,
 } from "../../quality/ratchet.js";
+import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { deletePluginCallsOf } from "./plugin-calls.js";
 import {
@@ -54,6 +55,10 @@ import {
   measuredCheckIdsFor,
   summarizeChecks,
 } from "./record-checks.js";
+
+/** #1886 — the rules a page has only when the audit browser read it. */
+const BROWSER_MEASURED: ReadonlySet<string> = new Set(BROWSER_MEASURED_RULE_IDS);
+const NONE: ReadonlySet<string> = new Set();
 
 type Tx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
 
@@ -268,6 +273,7 @@ async function recordCompleted(
   for (const e of lighthouseErrors) rowFor(e.pageId, e.url).lighthouseError = e;
 
   // The per-rule ratchet of the findings checks.
+  const browserMeasured = new Set(outcome.pages.map((p) => p.pageId));
   const accepted = await loadCheckAcceptances(
     tx,
     checkedPages.map((p) => p.pageId),
@@ -299,6 +305,9 @@ async function recordCompleted(
     findingsByPage,
     siteFindings,
     measured: (pageId) => measuredCheckIdsFor(checks, pageId),
+    // #1886 — the browser measured only the pages Lighthouse audited.
+    unmeasuredRules: (pageId) =>
+      pageId !== null && browserMeasured.has(pageId) ? NONE : BROWSER_MEASURED,
   });
 
   let problemCount = siteProblems.length;

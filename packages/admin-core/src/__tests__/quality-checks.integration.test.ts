@@ -113,6 +113,7 @@ const cleanLighthouse = async (job: AuditJob): Promise<AuditJobResult> => ({
       metrics: sampleMetrics(),
     },
     performanceRuns: [100, 100, 100],
+    renderedText: { ok: true as const, differences: [] },
   })),
   pageErrors: [],
 });
@@ -507,5 +508,98 @@ describe("a broken check", () => {
         }[],
     );
     expect(after[0]?.n).toBe(before[0]?.n);
+  });
+});
+
+describe("#1886 — the text the audit browser measured", () => {
+  const BOARD = "18861886-1886-4886-8886-188618861886";
+  const RENDERED = "structure/rendered-text-differs";
+
+  /** Lighthouse that finds the board's text changed on `pageId`. */
+  const boardChangedOn =
+    (pageId: string) =>
+    async (job: AuditJob): Promise<AuditJobResult> => {
+      const clean = await cleanLighthouse(job);
+      if (!clean.ok) return clean;
+      return {
+        ...clean,
+        pages: clean.pages.map((p) =>
+          p.pageId === pageId
+            ? {
+                ...p,
+                renderedText: {
+                  ok: true as const,
+                  differences: [
+                    {
+                      moduleId: BOARD,
+                      added: ["flight"],
+                      addedCount: 1,
+                      lost: ["about"],
+                      lostCount: 1,
+                    },
+                  ],
+                },
+              }
+            : p,
+        ),
+      };
+    };
+
+  /** A chat Stage whose own changes need no Lighthouse (content only). */
+  async function contentOnlyStage(): Promise<{ runId: string; reasons: string[] }> {
+    const built = await op<{ runId: string }>(SYS, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: testRoot,
+      qualityAudit: {
+        chatSessionId: await newChat("rendered-text"),
+        branch: {
+          classification: { auditNeeded: false, reasons: [], skipped: ["field values: x"] },
+          touchedPageIds: [],
+        },
+      },
+    });
+    const rows = await withSql(
+      async (tx) =>
+        (await tx`SELECT classification FROM quality_audit_runs WHERE deploy_run_id = ${built.runId}::uuid`) as unknown as {
+          classification: { reasons: { rule: string }[] };
+        }[],
+    );
+    return {
+      runId: built.runId,
+      reasons: (rows[0]?.classification.reasons ?? []).map((r) => r.rule),
+    };
+  }
+
+  it("blocks Publish live, and the next Stage measures the page again until the text is fixed", async () => {
+    // A Stage outside a chat always runs Lighthouse, on the homepage first.
+    const first = await op<{ runId: string }>(SYS, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: testRoot,
+    });
+    await audit(boardChangedOn(homeId));
+    const measured = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: first.runId });
+    expect(measured.run.status).toBe("problems");
+    const home = measured.pages.find((p) => p.pageId === homeId);
+    expect(home?.problems).toEqual([
+      expect.objectContaining({ kind: "check_rule", ruleId: RENDERED, count: 1 }),
+    ]);
+    expect(await gate()).toMatchObject({ open: false, state: "problems" });
+
+    // Nothing in the next Stage renders differently, but only the browser
+    // sees the board again: its problem makes Lighthouse run on the page.
+    const again = await contentOnlyStage();
+    expect(again.reasons).toEqual(["previous_not_clean"]);
+    const audited: string[] = [];
+    await audit(async (job) => {
+      audited.push(...job.pages.map((p) => p.pageId));
+      return cleanLighthouse(job);
+    });
+    expect(audited).toContain(homeId);
+    const fixed = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: again.runId });
+    expect(fixed.run).toMatchObject({ status: "passed", problemCount: 0 });
+
+    // Clean now: the Stage after that needs no browser.
+    expect((await contentOnlyStage()).reasons).toEqual([]);
+    await audit(noLighthouse);
   });
 });
