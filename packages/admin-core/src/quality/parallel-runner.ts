@@ -98,7 +98,11 @@ export interface ParallelRunnerOptions {
  * headroom for a cold image pull; then, per further round, one more
  * Lighthouse run with its own browser and benchmark, but no container
  * start. A batch whose orders all run at once has one round, so the page
- * count does not add up; a confirmation batch gets its own budget.
+ * count does not add up; a confirmation batch gets its own budget. A
+ * page's full run also reads its rendered text (#1886, at most
+ * `RENDERED_TEXT_CAPTURE_BUDGET_MS`, 57 s), which the headroom of a round
+ * holds: a Lighthouse run and the capture at their ceilings take about
+ * 100 s of a further round's 150.
  *
  * @param rounds - orders the busiest task runs one after another.
  */
@@ -402,16 +406,25 @@ export function assemble(
       });
       return;
     }
-    const runs = own.map(({ r }) => (r as Extract<AuditTaskResult, { kind: "run" }>).run);
+    const ownRuns = own.map(({ r }) => r as Extract<AuditTaskResult, { kind: "run" }>);
+    const runs = ownRuns.map((r) => r.run);
     try {
       const { measurement, performanceRuns } = combineRuns(runs as RunMeasurement[]);
       const finalUrl = runs[0]?.finalUrl;
+      // #1886 — the full run (run 0) carries it; its absence is a protocol
+      // fault, reported as an unread page rather than as a clean one.
+      const renderedText = ownRuns[0]?.renderedText ?? {
+        ok: false as const,
+        message:
+          "the page's full audit run reported no rendered text — a Caelo bug; report it with bug_report",
+      };
       pages.push({
         pageId: page.pageId,
         url: page.url,
         ...(finalUrl ? { finalUrl } : {}),
         measurement: measurement as PageMeasurement,
         performanceRuns,
+        renderedText,
       });
     } catch (e) {
       pageErrors.push({

@@ -71,6 +71,7 @@ export * from "./mcp-access.js";
 export * from "./media.js";
 export {
   CONTENT_INSTANCE_ATTRIBUTE,
+  MODULE_ID_ATTRIBUTE,
   markNosnippet,
   stripContentInstances,
   tagContentInstance,

@@ -14,6 +14,10 @@
  * (cpu-calibration.ts): the multiplier is the host's index over the
  * target device's, so every run emulates the same device whatever CPU
  * its host has.
+ *
+ * #1886 — the same browser also reads each audited page's text once its
+ * scripts ran (`renderedText`), in a context of its own after the
+ * page's Lighthouse runs, so it never shares a CPU with a measurement.
  */
 
 import { createServer } from "node:net";
@@ -33,6 +37,8 @@ import {
   reduceRun,
 } from "./lighthouse-extract.js";
 import type { QualityCategory } from "./ratchet.js";
+import type { RenderedTextCapture } from "./rendered-text.js";
+import { captureRenderedText } from "./rendered-text-capture.js";
 
 type LighthouseFn = (
   url: string,
@@ -68,6 +74,11 @@ export interface LighthouseSession {
    * @throws LighthouseRunError when the run produced no usable result.
    */
   run(url: string, categories: readonly QualityCategory[]): Promise<RunMeasurement>;
+  /**
+   * #1886 — the modules whose text differs between the page's HTML source
+   * and the page once its scripts ran. Call it after the page's runs.
+   */
+  renderedText(url: string): Promise<RenderedTextCapture>;
   close(): Promise<void>;
 }
 
@@ -179,6 +190,7 @@ export async function startLighthouseSession(
           result.artifacts?.InspectorIssues?.contentSecurityPolicyIssue ?? [],
         );
       },
+      renderedText: (url) => captureRenderedText(launched.browser, url),
       close: () => launched.browser.close(),
     },
   };

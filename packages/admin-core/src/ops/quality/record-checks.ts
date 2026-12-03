@@ -95,6 +95,8 @@ export async function applyAcceptanceTightening(
     readonly findingsByPage: ReadonlyMap<string, readonly Finding[]>;
     readonly siteFindings: readonly Finding[];
     readonly measured: (pageId: string | null) => ReadonlySet<string>;
+    /** #1886 — rules of a measuring check that this audit did not measure there. */
+    readonly unmeasuredRules: (pageId: string | null) => ReadonlySet<string>;
   },
 ): Promise<void> {
   const scopes: (string | null)[] = [...args.checkedPageIds, null];
@@ -104,6 +106,7 @@ export async function applyAcceptanceTightening(
       args.accepted.counts(pageId),
       findings,
       args.measured(pageId),
+      args.unmeasuredRules(pageId),
     );
     for (const [ruleId, count] of next) {
       const id = args.accepted.idOf(pageId, ruleId);

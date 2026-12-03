@@ -7,6 +7,7 @@ import { reduceRun } from "../lighthouse-extract.js";
 import type { AuditJob } from "../lighthouse-protocol.js";
 import {
   type AuditTaskLauncher,
+  assemble,
   createParallelAuditRunner,
   parallelAuditTimeoutMs,
   planAuditTasks,
@@ -468,5 +469,59 @@ describe("readdress", () => {
       ...result,
       message: "http://127.0.0.1:4000/about/ failed, see http://127.0.0.1:4000/_assets/a.css",
     });
+  });
+});
+
+describe("assemble — the rendered text of the page's full run (#1886)", () => {
+  const BOARD = "11111111-1111-4111-8111-111111111111";
+  const planned = planAuditTasks(job, JOB_ID);
+  const answers = (withText: boolean) =>
+    new Map<number, AuditTaskResult>(
+      planned.map((t, i) => [
+        i,
+        {
+          kind: "run",
+          taskId: t.order.taskId,
+          run: wire(t.runIndex === 0, 100),
+          ...(withText && t.runIndex === 0
+            ? {
+                renderedText: {
+                  ok: true as const,
+                  differences: [
+                    { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+                  ],
+                },
+              }
+            : {}),
+        },
+      ]),
+    );
+
+  it("hands the full run's capture to the page", () => {
+    const result = assemble(job, planned, answers(true));
+    if (!result.ok) throw new Error("expected pages");
+    expect(result.pages.map((p) => p.renderedText)).toEqual([
+      {
+        ok: true,
+        differences: [
+          { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+        ],
+      },
+      {
+        ok: true,
+        differences: [
+          { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: [], lostCount: 0 },
+        ],
+      },
+    ]);
+  });
+
+  it("reads a full run without one as an unread page, never as unchanged text", () => {
+    const result = assemble(job, planned, answers(false));
+    if (!result.ok) throw new Error("expected pages");
+    for (const p of result.pages) {
+      expect(p.renderedText.ok).toBe(false);
+      if (!p.renderedText.ok) expect(p.renderedText.message).toContain("bug_report");
+    }
   });
 });

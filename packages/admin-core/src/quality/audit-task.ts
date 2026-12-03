@@ -99,7 +99,11 @@ async function runOnce(
       url,
       categories === "all" ? QUALITY_CATEGORIES : ["performance"],
     );
-    return { kind: "run", taskId, run: wireRun(run) };
+    if (categories !== "all") return { kind: "run", taskId, run: wireRun(run) };
+    // #1886 — the page's full run also reads its text after the scripts
+    // ran, once the Lighthouse run is over.
+    const renderedText = await started.session.renderedText(url);
+    return { kind: "run", taskId, run: wireRun(run), renderedText };
   } catch (e) {
     return {
       kind: "run-error",

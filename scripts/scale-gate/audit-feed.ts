@@ -325,6 +325,7 @@ async function main(): Promise<void> {
         metrics: sampleMetrics(),
       },
       performanceRuns: [100, 100, 100],
+      renderedText: { ok: true as const, differences: [] },
     })),
     pageErrors: [],
   });

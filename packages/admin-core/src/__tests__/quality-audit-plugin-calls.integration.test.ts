@@ -239,6 +239,7 @@ const allGood = async (job: AuditJob): Promise<AuditJobResult> => {
       url: p.url,
       measurement: { scores, failingAudits: [], metrics: sampleMetrics() },
       performanceRuns: [100, 100, 100],
+      renderedText: { ok: true as const, differences: [] },
     })),
     pageErrors: [],
   };
