@@ -11,7 +11,6 @@
 
 import { describe, expect, test } from "bun:test";
 import {
-  checkManifestFormat,
   indexCheckedQuery,
   manifestFromDefinition,
   type PluginContextTier1,
@@ -271,10 +270,6 @@ describe("what the Owner approves (epic #1893)", () => {
     const manifest = manifestFromDefinition(plugin);
     const parsed = pluginManifest.safeParse(manifest);
     expect(parsed.success).toBe(true);
-    const issues: string[] = [];
-    checkManifestFormat(manifest, (path, message) => issues.push(`${path.join(".")}: ${message}`));
-    expect(issues).toEqual([]);
-    expect(plugin.schema).toEqual({});
     expect(plugin.component).toBeUndefined();
   });
 
@@ -283,7 +278,6 @@ describe("what the Owner approves (epic #1893)", () => {
     expect(plugin.tables?.rating_aggregates?.direction).toEqual({ adminOnly: { draft: false } });
     const w = plugin.workers?.find((x) => x.name === "refresh_aggregates");
     expect(w).toMatchObject({ cron: "*/5 * * * *", operationName: "_refresh" });
-    expect(w).not.toHaveProperty("publicDatabases");
   });
 
   test("the panel shows the newest votes with the Live/Test filter", () => {

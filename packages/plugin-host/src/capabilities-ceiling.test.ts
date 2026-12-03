@@ -46,7 +46,8 @@ function makeLoaded(overrides: Partial<LoadedPlugin>): LoadedPlugin {
     slug: "ceiling-probe",
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: { noop: async () => ({}) },
     // The over-reach under test: every elevated capability requested.
     requestedCapabilities: ["cms_admin", "ai_provider", "email", "change_journal"],
@@ -81,7 +82,7 @@ describe("#388 — provenance grantability ceiling at the capability factory", (
       plugin: makeLoaded({ provenance: "runtime-authored", tier: 2 }),
       infra: FAKE_INFRA,
     })) as PluginContextTier1;
-    expect(ctx.query).toBeDefined();
+    expect(ctx.api).toBeDefined();
     expect(ctx.captcha).toBeDefined();
     expect(ctx.cms).toBeUndefined();
     expect(ctx.ai).toBeUndefined();

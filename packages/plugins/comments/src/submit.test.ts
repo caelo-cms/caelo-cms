@@ -20,7 +20,6 @@ import { describe, expect, it } from "bun:test";
 import { HONEYPOT_FIELD_NAME } from "@caelo-cms/plugin-component-kit";
 import { runDeclaredPublicOperation } from "@caelo-cms/plugin-host";
 import {
-  checkManifestFormat,
   indexCheckedQuery,
   manifestFromDefinition,
   type PluginContextTier1,
@@ -215,11 +214,7 @@ describe("what the Owner approves (#1511, epic #1893)", () => {
   it("is a valid format-2 manifest with nothing of format 1 left", () => {
     const manifest = manifestFromDefinition(plugin);
     expect(pluginManifest.safeParse(manifest).success).toBe(true);
-    const issues: string[] = [];
-    checkManifestFormat(manifest, (path, message) => issues.push(`${path.join(".")}: ${message}`));
-    expect(issues).toEqual([]);
     expect(plugin.manifestFormat).toBe(2);
-    expect(plugin.schema).toEqual({});
     expect(plugin.publicOperations?.map((o) => o.name)).toEqual(["submit"]);
     // Core content only for the Stage audit's two module reads (#1893).
     expect(plugin.capabilityConstraints?.cms_admin?.operations).toEqual([

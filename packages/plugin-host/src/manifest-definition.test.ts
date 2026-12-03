@@ -13,7 +13,6 @@
 import { describe, expect, it } from "bun:test";
 import { MANIFEST_FORMAT, type PluginManifest, pluginMails } from "@caelo-cms/plugin-sdk";
 import { declarativeDefinition } from "./manifest-definition.js";
-import { format2Tables } from "./tables/definition.js";
 
 const mails = pluginMails.parse({
   confirm: {
@@ -28,7 +27,8 @@ const manifest = {
   slug: "decl-probe",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: [],
   mails,
   mailUnsubscribe: { operation: "leave", label: "Leave", done: "Done." },
@@ -46,7 +46,7 @@ describe("declarativeDefinition", () => {
     expect("mails" in declarativeDefinition(rest as PluginManifest)).toBe(false);
   });
 
-  it("carries a format-2 plugin's manifest format and tables", () => {
+  it("carries the manifest format and the tables", () => {
     const tables = {
       subscribers: {
         description: "Subscribers.",
@@ -62,7 +62,7 @@ describe("declarativeDefinition", () => {
       manifestFormat: MANIFEST_FORMAT,
       tables,
     } as unknown as PluginManifest);
-    expect(format2Tables(d)).toEqual(tables as unknown as ReturnType<typeof format2Tables>);
-    expect(format2Tables(declarativeDefinition(manifest))).toBeNull();
+    expect(d.manifestFormat).toBe(MANIFEST_FORMAT);
+    expect(d.tables).toEqual(tables as unknown as typeof d.tables);
   });
 });

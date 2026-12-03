@@ -71,7 +71,7 @@ describe("seo plugin definition", () => {
   it("has no visitor-facing surface", () => {
     const manifest = manifestFromDefinition(seo);
     expect(manifest.publicOperations ?? []).toEqual([]);
-    expect(Object.keys(manifest.schema)).toEqual([]);
+    expect(manifest.listSources ?? []).toEqual([]);
   });
 });
 

@@ -49,10 +49,16 @@ function feedPlugin(
     slug,
     version: "0.1.0",
     tier: 1,
-    schema: {},
-    adminSchema: { page_index: { page_id: "text", title: "text" } },
-    indexes: { adminSchema: { page_index: [["page_id"]] } },
-    requestedCapabilities: ["cms_admin_schema", "page_output", ...extra],
+    manifestFormat: 2,
+    tables: {
+      page_index: {
+        description: "page index.",
+        columns: { page_id: "text", title: "text" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["page_id"]],
+      },
+    },
+    requestedCapabilities: ["page_output", ...extra],
     contentFeed: {
       operation: "feed",
       subscriptions: [

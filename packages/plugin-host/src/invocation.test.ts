@@ -136,7 +136,8 @@ describe("ctx.invocation", () => {
       definition: {
         slug: "invocation-probe",
         version: "1.0.0",
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: {},
       } as unknown as PluginDefinition<PluginContextTier1>,
     } as unknown as LoadedPlugin;

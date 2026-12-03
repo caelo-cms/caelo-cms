@@ -35,17 +35,25 @@ const manifest: PluginManifest = {
   slug: "markets",
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: {
-    page_markets: { page_id: "uuid", market: "text" },
-    markets: { code: "text", segment: "text", host: "text" },
+  manifestFormat: 2,
+  tables: {
+    page_markets: {
+      description: "page markets.",
+      columns: { page_id: "uuid", market: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"], ["market"]],
+    },
+    markets: {
+      description: "markets.",
+      columns: { code: "text", segment: "text", host: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  indexes: { adminSchema: { page_markets: [["page_id"], ["market"]] } },
   operations: ["set_market"],
   urlTables: TABLES,
   urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
-  requestedCapabilities: ["cms_admin_schema", "url_slots"],
-  capabilityReasons: { cms_admin_schema: "markets", url_slots: "market prefixes" },
+  requestedCapabilities: ["url_slots"],
+  capabilityReasons: { url_slots: "market prefixes" },
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,
@@ -440,14 +448,18 @@ describe("#1729 — what a runtime-installed plugin may claim", () => {
   });
 
   it("refuses tables without the indexes the host reads by, or with the wrong claims", () => {
+    const unindexed = {
+      ...manifest.tables,
+      page_markets: { ...manifest.tables.page_markets, indexes: undefined },
+    } as PluginManifest["tables"];
     const v = validatePlugin({
-      manifest: { ...manifest, indexes: undefined, urlContributions: [{ slot: "host" }] },
+      manifest: { ...manifest, tables: unindexed, urlContributions: [{ slot: "host" }] },
       source,
       allowExternalCapabilities: true,
     });
     const hints = v.failures.map((f) => f.hint).join(" | ");
     expect(hints).toContain(
-      'declare an index that starts with it — indexes: { adminSchema: { page_markets: [["page_id"]] } }',
+      'declare an index that starts with it — tables.page_markets.indexes: [["page_id"]]',
     );
     expect(hints).toContain('[["market"]]');
     expect(hints).toContain("urlContributions must claim exactly those");
@@ -457,9 +469,18 @@ describe("#1729 — what a runtime-installed plugin may claim", () => {
     const v = validatePlugin({
       manifest: {
         ...manifest,
-        adminSchema: {
-          page_markets: { page_id: "text", market: "text" },
-          markets: { code: "int" },
+        manifestFormat: 2,
+        tables: {
+          page_markets: {
+            description: "page markets.",
+            columns: { page_id: "text", market: "text" },
+            direction: { adminOnly: { draft: true } },
+          },
+          markets: {
+            description: "markets.",
+            columns: { code: "int" },
+            direction: { adminOnly: { draft: true } },
+          },
         },
       },
       source,
@@ -477,8 +498,8 @@ describe("#1729 — what a runtime-installed plugin may claim", () => {
     const v = validatePlugin({
       manifest: {
         ...manifest,
-        requestedCapabilities: ["cms_admin_schema"],
-        capabilityReasons: { cms_admin_schema: "markets" },
+        requestedCapabilities: [],
+        capabilityReasons: {},
       },
       source,
       allowExternalCapabilities: true,

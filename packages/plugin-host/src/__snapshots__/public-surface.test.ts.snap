@@ -480,7 +480,6 @@ exports[`shipped plugins' public surface (#1332) auth: matches the reviewed surf
   "requires": [
     "email",
   ],
-  "tables": {},
 }
 `;
 
@@ -615,7 +614,6 @@ exports[`shipped plugins' public surface (#1332) comments: matches the reviewed 
   "requires": [
     "email",
   ],
-  "tables": {},
 }
 `;
 
@@ -753,7 +751,6 @@ exports[`shipped plugins' public surface (#1332) consent-manager: matches the re
     },
   ],
   "requires": [],
-  "tables": {},
 }
 `;
 
@@ -927,7 +924,6 @@ exports[`shipped plugins' public surface (#1332) forms: matches the reviewed sur
   "requires": [
     "email",
   ],
-  "tables": {},
 }
 `;
 
@@ -939,7 +935,6 @@ exports[`shipped plugins' public surface (#1332) international-site: matches the
   "outsideTables": {},
   "publicOperations": [],
   "requires": [],
-  "tables": {},
 }
 `;
 
@@ -1147,7 +1142,6 @@ exports[`shipped plugins' public surface (#1332) newsletter: matches the reviewe
   "requires": [
     "email",
   ],
-  "tables": {},
 }
 `;
 
@@ -1232,7 +1226,6 @@ exports[`shipped plugins' public surface (#1332) ratings: matches the reviewed s
     },
   ],
   "requires": [],
-  "tables": {},
 }
 `;
 
@@ -1244,7 +1237,6 @@ exports[`shipped plugins' public surface (#1332) seo: matches the reviewed surfa
   "outsideTables": {},
   "publicOperations": [],
   "requires": [],
-  "tables": {},
 }
 `;
 
@@ -1397,7 +1389,6 @@ exports[`shipped plugins' public surface (#1332) site-assistant: matches the rev
   "requires": [
     "visitor-ai",
   ],
-  "tables": {},
 }
 `;
 
@@ -1555,6 +1546,5 @@ exports[`shipped plugins' public surface (#1332) site-search: matches the review
     },
   ],
   "requires": [],
-  "tables": {},
 }
 `;

@@ -9,12 +9,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import {
-  adminTablesOf,
-  checkManifestFormat,
-  manifestFromDefinition,
-  tableHasDraft,
-} from "@caelo-cms/plugin-sdk";
+import { manifestFromDefinition, tableHasDraft } from "@caelo-cms/plugin-sdk";
 import plugin from "./index.js";
 import {
   LANGUAGE_LINKS_SOURCE,
@@ -28,24 +23,11 @@ describe("international-site manifest (format 2, #1893)", () => {
     // module-template checks; it throws on any issue.
     const manifest = manifestFromDefinition(plugin);
     expect(manifest.manifestFormat).toBe(2);
-    const issues: string[] = [];
-    checkManifestFormat(plugin, (path, message) => issues.push(`${path.join(".")}: ${message}`));
-    expect(issues).toEqual([]);
   });
 
-  it("declares no format-1 field", () => {
+  it("answers no list source with code", () => {
     const def = plugin as unknown as Record<string, unknown>;
-    for (const field of [
-      "adminSchema",
-      "indexes",
-      "tableKinds",
-      "visitorProjection",
-      "listSourcesOperation",
-    ]) {
-      expect(def[field]).toBeUndefined();
-    }
-    expect(Object.keys(plugin.schema)).toEqual([]);
-    expect(plugin.requestedCapabilities).not.toContain("cms_admin_schema");
+    expect(def.listSourcesOperation).toBeUndefined();
     // The switcher reads core's page list; the capability stays.
     expect(plugin.requestedCapabilities).toContain("list_sources");
   });
@@ -63,8 +45,7 @@ describe("international-site manifest (format 2, #1893)", () => {
   });
 
   it("resolves its table references against tables", () => {
-    const own = adminTablesOf(plugin);
-    expect(own.field).toBe("tables");
+    const own = { tables: plugin.tables };
     for (const t of plugin.aiReadableTables ?? []) expect(own.tables[t]).toBeDefined();
     for (const t of plugin.linkResolveReads?.tables ?? []) expect(own.tables[t]).toBeDefined();
     const feed = plugin.contentFeed;
