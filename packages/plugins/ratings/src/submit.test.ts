@@ -11,6 +11,7 @@
 import { describe, expect, it } from "bun:test";
 import { refusePublicCall, runDeclaredPublicOperation } from "@caelo-cms/plugin-host";
 import {
+  indexCheckedQuery,
   type PluginContextTier1,
   type PublicOperationDef,
   publicOperationOf,
@@ -43,7 +44,7 @@ function harness(visitorId: string | null = null) {
     visitor: { id: visitorId },
     captcha: { requireProof: async () => true },
     // The gateway's handle on the outside twin: insert only.
-    query: {
+    query: indexCheckedQuery(plugin, "tables", {
       list: async () => {
         throw new Error("submit must not read: votes are collected, never read outside");
       },
@@ -57,7 +58,7 @@ function harness(visitorId: string | null = null) {
         inserted.push(row);
         return { id: "r1" };
       },
-    },
+    }),
   } as unknown as PluginContextTier1;
   return { ctx, inserted };
 }
