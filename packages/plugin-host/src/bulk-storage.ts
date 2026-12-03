@@ -60,6 +60,7 @@ import {
   checkColumn,
   fail,
   IDENT_RE,
+  listArrayType,
   undefinedValueProblem,
   upsertKeyOf,
   valueSql,
@@ -116,6 +117,9 @@ const tableSql = (t: Target) => sql.raw(`"${t.schema}"."${t.table}"`);
 
 /** The SQL type a declared column holds (plugin-sandbox schema.ts), for casts of bound values. */
 function sqlTypeOf(spec: string): string {
+  // Epic #1893 — a list column holds an array, never text.
+  const list = listArrayType(spec);
+  if (list) return list;
   if (spec === "uuid" || spec.startsWith("ref:")) return "uuid";
   if (spec === "int") return "integer";
   if (spec === "bool") return "boolean";
