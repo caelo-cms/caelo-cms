@@ -20,7 +20,6 @@
  *     an offer with the running template's version (in a chat too, through
  *     the merge); a revert brings the old version and the offer back; it is
  *     refused for a module that is no copy and while the plugin is off;
- *   - `add_plugin_to_page` points such a plugin at the templates.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -29,7 +28,6 @@ import { type PluginModuleTemplate, pluginModuleTemplate } from "@caelo-cms/plug
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { addPluginToPageTool } from "../ai/tools/add-plugin-to-page.js";
 import { updateModulesManyTool } from "../ai/tools/bulk-pages-modules.js";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { insertModuleTemplateTool } from "../ai/tools/insert-module-template.js";
@@ -538,15 +536,5 @@ describe("module templates", () => {
       load("1.0.0", TEMPLATE);
     }
     expect(await rowOf(copy.id)).toEqual(before);
-  });
-
-  it("add_plugin_to_page points a plugin with templates at insert_module_template", async () => {
-    const r = await addPluginToPageTool.handler(
-      AI,
-      { pageId, pluginSlug: SLUG, blockName: "content", position: "bottom" },
-      toolCtx,
-    );
-    expect(r.ok).toBe(false);
-    expect(r.content).toContain("insert_module_template");
   });
 });

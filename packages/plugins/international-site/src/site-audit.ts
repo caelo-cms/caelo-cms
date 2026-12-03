@@ -132,7 +132,7 @@ const LEGACY_SWITCHER = 'data-caelo-plugin="international-site"';
 
 /**
  * Epic #1893 — modules that still hold the switcher's format-1
- * placeholder (`add_plugin_to_page` wrote it). The plugin bakes nothing
+ * placeholder (a removed AI tool wrote it). The plugin bakes nothing
  * into it now, so the pages that show those modules have no language
  * switch until the module is replaced by the `language-switcher`
  * template, which reads the declared `language_links` source.

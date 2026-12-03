@@ -6,7 +6,6 @@ import { withPluginModuleHints } from "./_plugin-write-hints.js";
 import { placementTargets } from "./_repeated-value-guard.js";
 import { activatePluginTool } from "./activate-plugin.js";
 import { addModuleTool } from "./add-module.js";
-import { addPluginToPageTool } from "./add-plugin-to-page.js";
 import { autofillPageSeoManyTool } from "./autofill-page-seo.js";
 import { bootstrapSiteScaffoldTool } from "./bootstrap-site-scaffold.js";
 import { bugReportTool } from "./bug-report.js";
@@ -485,7 +484,6 @@ export function createDefaultToolRegistry(): ToolRegistry {
   // v0.2.16 — place a plugin's output on a page (synthetic placeholder
   // module). Tier-1 plugins go live at next deploy; Tier-2 stubs reject
   // with a clear "execution runtime pending" message.
-  registry.register(addPluginToPageTool);
   // Epic #1893 — ready-made modules plugins ship, copied into the library.
   registry.register(listModuleTemplatesTool);
   registry.register(insertModuleTemplateTool);

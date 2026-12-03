@@ -126,7 +126,6 @@ describe("#399 — plugin-shipped i18n skills", () => {
     // into the layout (epic #1893), and nothing short of a clean report is
     // the stopping point.
     expect(qa?.body).toContain('template: "language-switcher"');
-    expect(qa?.body).not.toContain("add_plugin_to_page");
     expect(qa?.body).toContain("never 'good enough'");
     // #1309 — the translation forks shared nested content itself; what it
     // still cannot write comes back with a next step to follow.

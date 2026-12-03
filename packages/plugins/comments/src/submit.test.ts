@@ -260,7 +260,6 @@ describe("what the Owner approves (#1511, epic #1893)", () => {
     const allowed = plugin.skills?.[0]?.allowlistedTools ?? [];
     for (const name of allowed) if (name.includes("comment")) expect(tools).toContain(name);
     expect(allowed).toContain("insert_module_template");
-    expect(allowed).not.toContain("add_plugin_to_page");
     expect(plugin.skills?.[0]?.body).not.toContain("site_text");
   });
 

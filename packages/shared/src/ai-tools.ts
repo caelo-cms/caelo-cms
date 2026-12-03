@@ -263,26 +263,6 @@ export const addModuleToolInput = z
   });
 export type AddModuleToolInput = z.infer<typeof addModuleToolInput>;
 
-/**
- * v0.2.16 — `add_plugin_to_page` AI tool. Inserts a plugin's
- * `<div data-caelo-plugin>` placeholder into a page's block via a
- * synthetic module. The placeholder is what the static-generator's
- * plugin pass (apps/static-generator/src/plugin-pass.ts) replaces
- * with the plugin's `staticRender` output at deploy time, and what
- * the plugin's Web Component hydrates against on the client. The
- * tool resolves `plugin-host`'s in-memory registry to confirm the
- * plugin is loaded + active before creating the module.
- */
-export const addPluginToPageToolInput = z
-  .object({
-    pageId: z.string().uuid(),
-    pluginSlug: z.string().min(1).max(80),
-    blockName: z.string().min(1).max(80),
-    /** "top" | "bottom" | a 0-based integer index. */
-    position: positionInputSchema,
-  })
-  .strict();
-
 // ─── v0.12.0 — content_instances + placement AI tools ─────────────────
 
 /**
@@ -320,7 +300,6 @@ export const deleteContentInstanceToolInput = contentInstanceDeleteSchema;
 export const setPlacementContentToolInput = setPlacementContentSchema;
 export const forkPlacementContentToolInput = forkPlacementContentSchema;
 
-export type AddPluginToPageToolInput = z.infer<typeof addPluginToPageToolInput>;
 export type ListContentInstancesToolInput = z.infer<typeof listContentInstancesToolInput>;
 export type GetContentInstanceToolInput = z.infer<typeof getContentInstanceToolInput>;
 export type CreateContentInstanceToolInput = z.infer<typeof createContentInstanceToolInput>;
