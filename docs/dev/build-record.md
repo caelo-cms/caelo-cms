@@ -12,7 +12,8 @@ Per staging target (migration 1130):
 | Table | Holds |
 |---|---|
 | `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
-| `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the read keys its build read (`deps`, GIN-indexed), the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`) |
+| `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
+| `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
 | `stage_page_records_pending` | the rows a running Stage writes; `deploy.finish_trigger` applies them (`applyBuildRecord`), `deploy.fail_run` drops them |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |

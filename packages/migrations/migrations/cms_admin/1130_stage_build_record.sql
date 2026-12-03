@@ -65,7 +65,6 @@ CREATE TABLE IF NOT EXISTS stage_page_records (
   built         boolean NOT NULL,
   -- [{path, hash}] of the files the page ships (page 1 and follow-up pages).
   files         jsonb NULL CHECK (files IS NULL OR jsonb_typeof(files) = 'array'),
-  deps          text[] NOT NULL DEFAULT '{}',
   page_sets     jsonb NULL CHECK (page_sets IS NULL OR jsonb_typeof(page_sets) = 'array'),
   clock         boolean NOT NULL DEFAULT false,
   -- What the page contributes to the site's files (sitemap, feed, routing,
@@ -73,10 +72,19 @@ CREATE TABLE IF NOT EXISTS stage_page_records (
   entries       jsonb NULL CHECK (entries IS NULL OR jsonb_typeof(entries) = 'object'),
   PRIMARY KEY (target_id, page_id),
   CHECK (built = (files IS NOT NULL)),
-  CHECK (built OR (entries IS NULL AND cardinality(deps) = 0 AND page_sets IS NULL AND NOT clock))
+  CHECK (built OR (entries IS NULL AND page_sets IS NULL AND NOT clock))
+);
+-- The read keys of a built page's last build, apart from the rest of its
+-- record: a Stage rewrites the record of every page it builds, while the
+-- keys rarely change, and an unchanged row costs the index nothing.
+CREATE TABLE IF NOT EXISTS stage_page_deps (
+  target_id     uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
+  page_id       uuid NOT NULL,
+  deps          text[] NOT NULL CHECK (cardinality(deps) > 0),
+  PRIMARY KEY (target_id, page_id)
 );
 -- The planner's join: the pages whose record holds a changed key.
-CREATE INDEX IF NOT EXISTS stage_page_records_deps_idx ON stage_page_records USING gin (deps);
+CREATE INDEX IF NOT EXISTS stage_page_deps_idx ON stage_page_deps USING gin (deps);
 -- Pages built again at every Stage (they show the run's start time).
 CREATE INDEX IF NOT EXISTS stage_page_records_clock_idx ON stage_page_records (target_id) WHERE clock;
 -- Readers whose page sets the planner evaluates.
@@ -144,6 +152,13 @@ ALTER TABLE stage_page_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stage_page_records FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS stage_page_records_authenticated_scope ON stage_page_records;
 CREATE POLICY stage_page_records_authenticated_scope ON stage_page_records
+  USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL)
+  WITH CHECK (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
+
+ALTER TABLE stage_page_deps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE stage_page_deps FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS stage_page_deps_authenticated_scope ON stage_page_deps;
+CREATE POLICY stage_page_deps_authenticated_scope ON stage_page_deps
   USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL)
   WITH CHECK (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
 

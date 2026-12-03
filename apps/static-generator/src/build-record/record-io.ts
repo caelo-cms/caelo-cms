@@ -114,8 +114,8 @@ export function recordReader(tx: TransactionRunner, targetId: string): RecordRea
     },
     async readersOf(keys: readonly ReadKey[]) {
       const rows = (await tx.execute(sql`
-        SELECT page_id::text AS page_id FROM stage_page_records
-        WHERE deps && ${textArray(keys)} AND target_id = ${targetId}::uuid AND built
+        SELECT page_id::text AS page_id FROM stage_page_deps
+        WHERE deps && ${textArray(keys)} AND target_id = ${targetId}::uuid
       `)) as unknown as { page_id: string }[];
       return new Set(rows.map((r) => r.page_id));
     },

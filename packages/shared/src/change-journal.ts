@@ -310,6 +310,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived build record of a Stage (#1878): rebuilt by every full build; the journal is its source",
   stage_page_records_pending:
     "a running Stage's rows of the build record (#1878), applied when it finishes",
+  stage_page_deps:
+    "derived build record of a Stage (#1878): each built page's read keys; rebuilt by every full build",
   stage_changed_keys:
     "the Stage's change consumer's output (#1878): what changed since the record, drained from the journal",
   stage_run_pages: "build state of a Stage (#1878): which pages a run built or removed",

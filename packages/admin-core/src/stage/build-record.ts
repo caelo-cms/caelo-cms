@@ -271,20 +271,51 @@ export async function applyBuildRecord(
     LEFT JOIN stage_page_records r ON r.target_id = ${target}::uuid AND r.page_id = p.page_id
     WHERE p.run_id = ${runId}::uuid AND (p.removed OR p.built)
   `);
-  if (full) await tx.execute(sql`DELETE FROM stage_page_records WHERE target_id = ${target}::uuid`);
+  // A build of every page leaves no other page in the record.
+  if (full) {
+    for (const table of [sql`stage_page_records`, sql`stage_page_deps`]) {
+      await tx.execute(sql`
+        DELETE FROM ${table} r WHERE r.target_id = ${target}::uuid
+          AND NOT EXISTS (
+            SELECT 1 FROM stage_page_records_pending p
+            WHERE p.run_id = ${runId}::uuid AND p.page_id = r.page_id AND NOT p.removed)
+      `);
+    }
+  }
+  // A row the build wrote as it was is left alone: writing it again costs
+  // a new row version and its index entries for nothing.
   await tx.execute(sql`
-    INSERT INTO stage_page_records
-      (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files, deps,
+    INSERT INTO stage_page_records AS r
+      (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
        page_sets, clock, entries)
-    SELECT target_id, page_id, run_id, face_digest, link_digest, set_face, built, files, deps,
+    SELECT target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
            page_sets, clock, entries
     FROM stage_page_records_pending
     WHERE run_id = ${runId}::uuid AND NOT removed
     ON CONFLICT (target_id, page_id) DO UPDATE SET
       run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest,
       link_digest = EXCLUDED.link_digest, set_face = EXCLUDED.set_face,
-      built = EXCLUDED.built, files = EXCLUDED.files, deps = EXCLUDED.deps,
+      built = EXCLUDED.built, files = EXCLUDED.files,
       page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries
+    WHERE (r.face_digest, r.link_digest, r.set_face, r.built, r.files, r.page_sets, r.clock,
+           r.entries)
+          IS DISTINCT FROM
+          (EXCLUDED.face_digest, EXCLUDED.link_digest, EXCLUDED.set_face, EXCLUDED.built,
+           EXCLUDED.files, EXCLUDED.page_sets, EXCLUDED.clock, EXCLUDED.entries)
+  `);
+  // The read keys: a row only for a built page that read any, rewritten
+  // only when they changed (the planner's GIN index).
+  await tx.execute(sql`
+    INSERT INTO stage_page_deps AS d (target_id, page_id, deps)
+    SELECT target_id, page_id, deps FROM stage_page_records_pending
+    WHERE run_id = ${runId}::uuid AND NOT removed AND built AND cardinality(deps) > 0
+    ON CONFLICT (target_id, page_id) DO UPDATE SET deps = EXCLUDED.deps
+    WHERE d.deps IS DISTINCT FROM EXCLUDED.deps
+  `);
+  await tx.execute(sql`
+    DELETE FROM stage_page_deps d USING stage_page_records_pending p
+    WHERE p.run_id = ${runId}::uuid AND d.target_id = ${target}::uuid AND d.page_id = p.page_id
+      AND (p.removed OR NOT p.built OR cardinality(p.deps) = 0)
   `);
   await tx.execute(sql`
     DELETE FROM stage_page_records r USING stage_page_records_pending p

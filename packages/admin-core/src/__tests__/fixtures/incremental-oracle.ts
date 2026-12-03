@@ -389,8 +389,19 @@ export class OracleSite {
         bytes: await comparable(oracleDir, f),
       });
     }
-    const record = await this.#record("stage_page_records", "target_id", this.stagingTargetId);
-    const oracle = await this.#record("stage_page_records_pending", "run_id", runId);
+    const record = await this.#record(
+      `stage_page_records x LEFT JOIN stage_page_deps d
+         ON d.target_id = x.target_id AND d.page_id = x.page_id`,
+      "coalesce(d.deps, '{}')",
+      "x.target_id",
+      this.stagingTargetId,
+    );
+    const oracle = await this.#record(
+      "stage_page_records_pending x",
+      "x.deps",
+      "x.run_id",
+      runId,
+    );
     expect(record).toEqual(oracle);
     await this.sql(async (tx) => {
       await tx`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`;
@@ -399,12 +410,17 @@ export class OracleSite {
     await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
   }
 
-  async #record(table: string, column: string, value: string): Promise<Record<string, unknown>[]> {
+  async #record(
+    from: string,
+    deps: string,
+    column: string,
+    value: string,
+  ): Promise<Record<string, unknown>[]> {
     return (await this.sql((tx) =>
       tx.unsafe(
-        `SELECT page_id::text AS page_id, face_digest, link_digest, set_face, built, files, deps,
-                page_sets, clock, entries
-         FROM ${table} WHERE ${column} = $1::uuid ORDER BY page_id`,
+        `SELECT x.page_id::text AS page_id, x.face_digest, x.link_digest, x.set_face, x.built,
+                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries
+         FROM ${from} WHERE ${column} = $1::uuid ORDER BY x.page_id`,
         [value],
       ),
     )) as Record<string, unknown>[];
