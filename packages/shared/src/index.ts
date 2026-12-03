@@ -83,6 +83,8 @@ export * from "./phase-timer.js";
 export * from "./platform-updates.js";
 export * from "./plugin-preview.js";
 export * from "./pool-budget.js";
+export * from "./pool-budget-fit.js";
+export * from "./pool-budget-memory.js";
 export * from "./preview-compose.js";
 export * from "./preview-scanner.js";
 export * from "./proposal-status.js";
