@@ -298,13 +298,21 @@ export async function prepareAssistantSite(urls: {
 
   const assistantId = idOf("site-assistant");
   const schema = "plugin_site_assistant";
-  /** What visitors left, on both sides: a run that broke off kept its rows. */
+  /**
+   * Every row of the assistant's tables, in each database (epic #1893: the
+   * admin twins and the outside twins of both public databases): a run
+   * that broke off kept its rows.
+   */
   const clearVisitorRows = async (): Promise<void> => {
-    for (const url of [urls.publicAdmin, urls.admin])
+    for (const url of [urls.publicAdmin, urls.stagingAdmin, urls.admin])
       await onDb(url, async (tx) => {
         await tx`SELECT set_config('caelo.plugin_id', ${assistantId}, true)`;
-        await tx.unsafe(`DELETE FROM ${schema}.feedback`);
-        await tx.unsafe(`DELETE FROM ${schema}.questions`);
+        const tables = (await tx`SELECT table_name FROM information_schema.tables
+                                  WHERE table_schema = ${schema} AND table_type = 'BASE TABLE'
+                                    AND table_name NOT LIKE 'caelo\\_%'`) as {
+          table_name: string;
+        }[];
+        for (const t of tables) await tx.unsafe(`DELETE FROM ${schema}."${t.table_name}"`);
       });
   };
   await clearVisitorRows();
