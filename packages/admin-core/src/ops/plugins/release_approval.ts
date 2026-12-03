@@ -77,6 +77,12 @@ export const releaseApproval = z.object({
    * lists no change, in the Owner's words; null otherwise.
    */
   unchangedSummary: z.string().nullable(),
+  /**
+   * #1843 (decision 5), #1845 — what the release's content-feed handlers
+   * read per page, in the Owner's words, as CI measured exactly this
+   * release (nothing of it runs to tell); empty without a content feed.
+   */
+  costPerPage: z.array(z.string()),
 });
 export type ReleaseApproval = z.infer<typeof releaseApproval>;
 
@@ -127,6 +133,8 @@ export interface ReleaseUnderReview {
   readonly approvedCapabilities: readonly string[] | null;
   /** The manifest approved now; null: never recorded, so the change is unknown. */
   readonly approvedManifest: unknown;
+  /** What it reads per page as CI measured this release (plugin-host cost-measure); empty without a content feed. */
+  readonly costPerPage: readonly string[];
 }
 
 /**
@@ -193,6 +201,7 @@ export function describeReleaseForApproval(release: ReleaseUnderReview): Release
     }),
     changes,
     unchangedSummary: unchangedSummary(release, unapproved.length, changes),
+    costPerPage: [...release.costPerPage],
   };
 }
 
@@ -210,6 +219,8 @@ function toReleaseApproval(row: WaitingRow): ReleaseApproval | null {
     manifestDigest,
     approvedCapabilities: row.approved_capabilities,
     approvedManifest: row.approved_manifest_json,
+    // The image's feed-cost.json, read when the loader held the release back.
+    costPerPage: waitingReleaseCost(row.slug, row.version, manifestDigest) ?? [],
   });
 }
 
@@ -380,18 +391,8 @@ async function waitingRelease(tx: Tx, operation: string, input: ProposeApproveRe
   return ok({ pluginId: row.id, release });
 }
 
-/**
- * #1843 (decision 5) — what the release's content-feed handlers cost per
- * page on a site of 50 and of 5,000 pages, as CI measured exactly this
- * release (its package's feed-cost.json, plugin-host cost-measure/shipped.ts);
- * nothing of the waiting release runs to tell. Empty when it has none.
- */
-function costOf(release: ReleaseApproval): string[] {
-  return waitingReleaseCost(release.slug, release.version, release.manifestDigest) ?? [];
-}
-
 /** The release in the Owner's words, for the chat's approval card. */
-function describeRelease(release: ReleaseApproval, cost: readonly string[] = []): string {
+function describeRelease(release: ReleaseApproval): string {
   const lines = [`Approve the new release of ${release.slug} (${release.version}). It runs again.`];
   if (release.capabilities.length > 0) {
     lines.push("", "New permissions:");
@@ -411,7 +412,7 @@ function describeRelease(release: ReleaseApproval, cost: readonly string[] = [])
     }
   }
   if (release.unchangedSummary !== null) lines.push("", release.unchangedSummary);
-  if (cost.length > 0) lines.push("", ...cost);
+  if (release.costPerPage.length > 0) lines.push("", ...release.costPerPage);
   return lines.join("\n");
 }
 
@@ -425,7 +426,7 @@ export const previewApproveReleaseOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const found = await waitingRelease(tx, "plugins.preview_approve_release", input);
     if (!found.ok) return found;
-    return ok({ preview: describeRelease(found.value.release, costOf(found.value.release)) });
+    return ok({ preview: describeRelease(found.value.release) });
   },
 });
 
@@ -451,7 +452,7 @@ export const proposeApproveReleaseOp = defineOperation({
           ? "unknown: the approved version was not recorded"
           : release.changes.map((c) => c.area),
       effect: `"${input.slug}" runs again, with these permissions.`,
-      costPerPage: costOf(release),
+      costPerPage: release.costPerPage,
     };
     const chatSessionId = await resolveChatSessionId(tx, ctx.chatBranchId, ctx.chatTaskId);
     let inserted: { id: string }[];

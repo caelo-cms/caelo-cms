@@ -10,8 +10,12 @@
  */
 
 import type { PluginDefinition, PluginManifest } from "@caelo-cms/plugin-sdk";
-import { describeCost } from "./measure.js";
-import { feedCostDigest, readShippedFeedCost, type ShippedCostReading } from "./shipped.js";
+import {
+  costLines,
+  feedCostDigest,
+  readShippedFeedCost,
+  type ShippedCostReading,
+} from "./shipped.js";
 
 interface WaitingRelease {
   readonly version: string;
@@ -69,8 +73,5 @@ export function waitingReleaseCost(
     !release.reading
   )
     return null;
-  if (release.reading.kind === "measured") return describeCost(release.reading.cost);
-  return [
-    `Not measured: ${release.reading.why}. Caelo measures every shipped plugin before a release; this release came without its result, so what it reads per page is unknown. Report it (bug_report) before you approve it.`,
-  ];
+  return costLines(release.reading);
 }

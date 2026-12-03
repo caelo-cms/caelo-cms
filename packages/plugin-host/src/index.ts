@@ -195,8 +195,10 @@ export {
 export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
 export {
   costMeasurement,
+  feedCostDigest,
   measureShippedRelease,
   readShippedFeedCost,
+  releaseEntryCost,
   SHIPPED_FEED_COST_FILE,
   shippedFeedCost,
 } from "./cost-measure/shipped.js";

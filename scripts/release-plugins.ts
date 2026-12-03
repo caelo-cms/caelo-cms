@@ -21,6 +21,10 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  feedCostDigest,
+  SHIPPED_FEED_COST_FILE,
+} from "../packages/plugin-host/src/cost-measure/shipped.ts";
 import { releaseManifestDigest } from "../packages/plugin-sandbox/src/artifact.ts";
 import {
   manifestFromDefinition,
@@ -58,11 +62,18 @@ async function importDefinition(dir: string): Promise<PluginDefinition<never>> {
 /**
  * One shipped plugin as the release names it.
  *
+ * @param feedCost the plugin's `feed-cost.json` (CI's measurement of this
+ *   release, #1845); undefined when its package carries none.
  * @throws Error when the manifest does not survive the loader's parse
  *   unchanged: its digest would then differ from the one the plugin host
- *   computes, and an approval given ahead would never apply.
+ *   computes, and an approval given ahead would never apply. Also when a
+ *   plugin with a content feed carries no measurement of exactly this
+ *   release: its approval card would say "not measured".
  */
-export function releasePluginEntry(definition: PluginDefinition<never>): ReleasePlugin {
+export function releasePluginEntry(
+  definition: PluginDefinition<never>,
+  feedCost?: unknown,
+): ReleasePlugin {
   // Plain data, as `manifest.json` in the image holds it.
   const manifest = JSON.parse(JSON.stringify(manifestFromDefinition(definition))) as Record<
     string,
@@ -78,19 +89,38 @@ export function releasePluginEntry(definition: PluginDefinition<never>): Release
   if (manifest.tier !== 1) {
     throw new Error(`plugin "${definition.slug}" ships with the release but is not tier 1`);
   }
+  if (definition.contentFeed) {
+    const record = feedCost as { slug?: unknown; version?: unknown; declarationsDigest?: unknown };
+    const declarations = feedCostDigest(manifest as never);
+    if (
+      record?.slug !== definition.slug ||
+      record?.version !== definition.version ||
+      record?.declarationsDigest !== declarations
+    )
+      throw new Error(
+        `plugin "${definition.slug}": its ${SHIPPED_FEED_COST_FILE} is missing or measured another release, so its approval card would say "not measured" — write it with CAELO_WRITE_FEED_COST=1 bun test packages/admin-core/src/quality/__tests__/shipped-feed-cost.test.ts`,
+      );
+  }
   return ReleasePluginSchema.parse({
     slug: definition.slug,
     version: definition.version,
     manifestDigest,
     manifest,
+    ...(definition.contentFeed ? { feedCost } : {}),
   });
+}
+
+/** The package's measurement file, parsed; undefined when it has none. */
+function feedCostOf(dir: string): unknown {
+  const path = resolve(dir, SHIPPED_FEED_COST_FILE);
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 }
 
 /** Every shipped plugin as the release names it, sorted by slug. */
 export async function shippedReleasePlugins(repoRoot: string): Promise<ReleasePlugin[]> {
   const entries: ReleasePlugin[] = [];
   for (const dir of shippedPluginDirs(repoRoot)) {
-    entries.push(releasePluginEntry(await importDefinition(dir)));
+    entries.push(releasePluginEntry(await importDefinition(dir), feedCostOf(dir)));
   }
   const slugs = entries.map((e) => e.slug);
   const duplicate = slugs.find((s, i) => slugs.indexOf(s) !== i);

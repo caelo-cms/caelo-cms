@@ -25,7 +25,12 @@ import {
   type PluginManifest,
 } from "@caelo-cms/plugin-sdk";
 import { z } from "zod";
-import { type CostMeasurement, measureFeedCost, type OperationRunner } from "./measure.js";
+import {
+  type CostMeasurement,
+  describeCost,
+  measureFeedCost,
+  type OperationRunner,
+} from "./measure.js";
 
 /** The file a shipped plugin's package carries its measurement in. */
 export const SHIPPED_FEED_COST_FILE = "feed-cost.json";
@@ -124,6 +129,42 @@ export type ShippedCostReading =
   | { readonly kind: "measured"; readonly cost: CostMeasurement }
   | { readonly kind: "missing"; readonly why: string };
 
+/** The release a measurement must be of. */
+interface MeasuredRelease {
+  readonly slug: string;
+  readonly version: string;
+  readonly declarationsDigest: string;
+}
+
+/**
+ * A measurement record (`raw`, the file's or a release entry's) read for
+ * `release`: measured when it is of exactly that release.
+ *
+ * @param where what carried it, for the reason it does not count.
+ */
+function readingOf(raw: unknown, release: MeasuredRelease, where: string): ShippedCostReading {
+  const parsed = shippedFeedCost.safeParse(raw);
+  if (!parsed.success)
+    return {
+      kind: "missing",
+      why: `its ${where} is unreadable (${parsed.error.issues
+        .slice(0, 3)
+        .map((i) => `${i.path.join(".")}: ${i.message}`)
+        .join("; ")})`,
+    };
+  const record = parsed.data;
+  if (
+    record.slug !== release.slug ||
+    record.version !== release.version ||
+    record.declarationsDigest !== release.declarationsDigest
+  )
+    return {
+      kind: "missing",
+      why: `its ${where} measured another release (${record.slug} ${record.version}, declarations ${record.declarationsDigest.slice(0, 12)}), not this one (${release.version}, declarations ${release.declarationsDigest.slice(0, 12)})`,
+    };
+  return { kind: "measured", cost: { handlers: record.handlers, refusal: record.refusal } };
+}
+
 /**
  * The measurement `pluginDir` carries for the release `slug`@`version`
  * with declarations digest `declarationsDigest` ({@link feedCostDigest}).
@@ -133,32 +174,59 @@ export type ShippedCostReading =
  */
 export function readShippedFeedCost(
   pluginDir: string | null,
-  release: {
-    readonly slug: string;
-    readonly version: string;
-    readonly declarationsDigest: string;
-  },
+  release: MeasuredRelease,
 ): ShippedCostReading {
   const path = pluginDir === null ? null : join(pluginDir, SHIPPED_FEED_COST_FILE);
   if (path === null || !existsSync(path))
     return { kind: "missing", why: `the release carries no ${SHIPPED_FEED_COST_FILE}` };
-  let parsed: ShippedFeedCost;
+  let raw: unknown;
   try {
-    parsed = shippedFeedCost.parse(JSON.parse(readFileSync(path, "utf8")));
+    raw = JSON.parse(readFileSync(path, "utf8"));
   } catch (e) {
     return {
       kind: "missing",
       why: `its ${SHIPPED_FEED_COST_FILE} is unreadable (${e instanceof Error ? e.message.slice(0, 200) : String(e)})`,
     };
   }
-  if (
-    parsed.slug !== release.slug ||
-    parsed.version !== release.version ||
-    parsed.declarationsDigest !== release.declarationsDigest
-  )
-    return {
-      kind: "missing",
-      why: `its ${SHIPPED_FEED_COST_FILE} measured another release (${parsed.slug} ${parsed.version}, declarations ${parsed.declarationsDigest.slice(0, 12)}), not this one (${release.version}, declarations ${release.declarationsDigest.slice(0, 12)})`,
-    };
-  return { kind: "measured", cost: { handlers: parsed.handlers, refusal: parsed.refusal } };
+  return readingOf(raw, release, SHIPPED_FEED_COST_FILE);
+}
+
+/**
+ * #1894 — the approval card of a release offered before it is installed
+ * (Settings → Updates): the measurement the signed release manifest names
+ * for the plugin (`plugins[].feedCost`, the same record as its
+ * feed-cost.json), in the Owner's words. Nothing of the release is on this
+ * install yet; nothing runs to tell.
+ *
+ * @returns no line for a plugin without a content feed.
+ */
+export function releaseEntryCost(entry: {
+  readonly slug: string;
+  readonly version: string;
+  readonly manifest: unknown;
+  readonly feedCost?: unknown;
+}): string[] {
+  const manifest = entry.manifest as PluginManifest;
+  if (!manifest?.contentFeed) return [];
+  const reading =
+    entry.feedCost === undefined
+      ? ({ kind: "missing", why: "the release names no measurement of it" } as const)
+      : readingOf(
+          entry.feedCost,
+          {
+            slug: entry.slug,
+            version: entry.version,
+            declarationsDigest: feedCostDigest(manifest),
+          },
+          "release entry's measurement",
+        );
+  return costLines(reading);
+}
+
+/** A reading in the Owner's words: the measurement, or that it is not measured. */
+export function costLines(reading: ShippedCostReading): string[] {
+  if (reading.kind === "measured") return describeCost(reading.cost);
+  return [
+    `Not measured: ${reading.why}. Caelo measures every shipped plugin before a release; this release came without its result, so what it reads per page is unknown. Report it (bug_report) before you approve it.`,
+  ];
 }

@@ -66,7 +66,8 @@ from:
 - `packages/provisioning/src/release-contract.ts` —
   `RELEASE_MIN_FROM_VERSION`, `INFRA_CONTRACT_PATHS`;
 - `scripts/release-plugins.ts` — every shipped plugin (`packages/plugins/*`)
-  as `{ slug, version, manifestDigest, manifest }` (`plugins`, #1894).
+  as `{ slug, version, manifestDigest, manifest }` (`plugins`, #1894), and
+  for a plugin with a content feed its `feedCost` (#1845).
 
 ### Shipped plugins (`plugins`, #1894)
 
@@ -80,6 +81,15 @@ entry against the built dist and against the digest the plugin host
 computes when it loads it; a manifest the host would read differently stops
 the release cut. Ten plugins come to about 300 KB; `RELEASE_PLUGINS_MAX`
 caps the list.
+
+A plugin with a content feed also carries `feedCost` (#1845): CI's
+measurement of exactly this release, its package's `feed-cost.json`
+(`docs/content-feed.md`, "Measurement before activation"), bound to its
+slug, version and the manifest digest without client files. The approval
+card shows it before the update installs (Settings → Updates), as the card
+of a release that waits after the update does; nothing of the release runs
+on the install to tell. A plugin with a content feed whose file is missing
+or measured another release stops the release cut.
 
 How an install uses it:
 

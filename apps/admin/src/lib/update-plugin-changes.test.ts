@@ -17,6 +17,7 @@ function change(slug: string, state: OfferedPluginChange["state"]): OfferedPlugi
     capabilities: [],
     changes: [],
     unchangedSummary: "Only the version number changed.",
+    costPerPage: [],
     state,
     problem: null,
   };
