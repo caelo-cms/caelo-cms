@@ -1,0 +1,25 @@
+{
+  "epoch": 1,
+  "files": {
+    "<indexnow-key>.txt": "7c51aa7c33abdba54918278d0ba86be0b105665caf95c6628a560d30aed75e3a",
+    "_content-types.json": "fa74bec5bcac336edc3457ca1a91bf92b50771cb5ae5e4fbf324086c6c255104",
+    "_redirects": "bf44f1717e0ad0c3b9ab642a4d42be97e53eb119643555334a69645237528065",
+    "_redirects.caddy": "5855c587da0caf28b1dcecd00c47e5034bf0d3359b83a3f18fde284b206d02d3",
+    "_redirects.cloudflare": "bf44f1717e0ad0c3b9ab642a4d42be97e53eb119643555334a69645237528065",
+    "_security-headers.json": "9cf3898bb099ce09b1b8e5eb62f0af1bf9509b75ee89624cfb8f48784c5d36f1",
+    "_static-files.json": "d40cc3a5adaef5b855e594b5234ff32d5b0dae209e4ec57a22be805f7e4fb610",
+    "cdn_manifest.json": "5777bacab57898220e9a59a197b495281f7427a973f64b75ace8ae05a891211e",
+    "feed.xml": "1ef5443918dedf232357590efc7cf9997c8bf3d88f34b6cf5c8859916117a6fe",
+    "index.html": "93b38dd8144e2a0fefde4b01ed8b5c8d962a1032e5ca0ee907ab7e565ba2c706",
+    "robots.txt": "331ea9090db0c9f6f597bd9840fd5b171830f6e0b3ba1cb24dfa91f0c95aedc1",
+    "routing-manifest.json": "c14e7406dea93893385d720155e7b8de129eeafd531f225a9d508a9254fa85f3",
+    "t1881-golden-about/index.html": "fa13f15863b3c3af6367c514e25b7a8a114f4013abca92f8924266f1bf90fc4c",
+    "t1881-golden-about/t1881-golden-team/index.html": "3596f42d853670ec2982cd70024941693558ce64a322da39c574cfb35842a6d3",
+    "t1881-golden-news/index.html": "0e2c7a3f7efc431e2a314d1cb8c4f418361a1ed21ac6b13553a1bc631cfbe170",
+    "t1881-golden-news/t1881-golden-n1/index.html": "404103b1f12b3a993554c507214f4b2ab4350a14ed4ac4eb2a6fdd480779947e",
+    "t1881-golden-news/t1881-golden-n2/index.html": "9619740e3e2844d4e902e3cc90f1cef454b045c9aa5116391e820577431b3c83",
+    "t1881-golden-news/t1881-golden-n3/index.html": "ca04b52f506104739779c5bf2673c1e51da9c065478efa9c60e053d92a09b458",
+    "t1881-golden-news/t1881-golden-n4/index.html": "3435111d25718505bbd54a61af939ec9957c6015658de5b24328ccee7717f855",
+    "<sitemap>": "910de422b70ccdfbc32dbf2632d482c7890e33707e28d5c47537cee994850012"
+  }
+}
