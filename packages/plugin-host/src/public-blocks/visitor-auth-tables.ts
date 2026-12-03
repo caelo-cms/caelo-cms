@@ -38,13 +38,13 @@ import {
   normaliseVisitorEmail,
   PASSWORD_MIN_LENGTH_CEILING,
   PASSWORD_MIN_LENGTH_FLOOR,
-  type PluginContextTier1,
   type PluginQuery,
   PublicOperationError,
   sha256HexOf,
   type visitorAuthInputs,
 } from "@caelo-cms/plugin-sdk";
 import type { z } from "zod";
+import type { PublicRunContext } from "../public-run-context.js";
 import type { BlockMail } from "../visitor-write-hooks.js";
 import {
   answerAtFloor,
@@ -63,7 +63,7 @@ import {
 
 /** A format-2 block: it may name mails to send through `mails`. */
 export type TablesBlockFn = (
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   args: unknown,
   options: Readonly<Record<string, unknown>>,
   mails: BlockMail[],
@@ -81,7 +81,7 @@ const releasedAuthConfig = authConfigRow.pick({ signup_open: true, password_min_
 
 /** The released `auth_config` row; none released, or an invalid one, is a loud error. */
 async function authConfig(
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   op: string,
 ): Promise<z.infer<typeof releasedAuthConfig>> {
   if (!ctx.adminQuery)
@@ -158,7 +158,7 @@ async function deleteAllOf(
 }
 
 /** Issue a session and hand its token to the gateway's HttpOnly cookie. */
-async function startSession(ctx: PluginContextTier1, accountId: string): Promise<void> {
+async function startSession(ctx: PublicRunContext, accountId: string): Promise<void> {
   const token = makeToken();
   const expiresAt = new Date(Date.now() + SESSION_DURATION_MS).toISOString();
   await ctx.query.insert("sessions", {
@@ -171,7 +171,7 @@ async function startSession(ctx: PluginContextTier1, accountId: string): Promise
 
 /** Store a verification token carrying the password to set, and name its mail. */
 async function queueVerification(
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   mails: BlockMail[],
   accountId: string,
   to: string,

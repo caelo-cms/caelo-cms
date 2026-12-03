@@ -463,18 +463,18 @@ function jsonEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
- * May this plugin touch its private storage right now? Runs first in every
+ * May this plugin touch its own tables right now? Runs first in every
  * private storage operation, in the operation's own transaction: it holds
- * the plugin's registry row `FOR SHARE`, so disabling the plugin or
- * revoking its grant (both lock that row) waits for an accepted write to
- * commit, and no write starts after the revocation committed.
+ * the plugin's registry row `FOR SHARE`, so disabling the plugin (which
+ * locks that row) waits for an accepted write to commit, and no write
+ * starts after the change committed.
  *
- * A plugin installed as an external artifact additionally needs an
- * unrevoked `cms_admin_schema` receipt for the artifact it runs
- * (CMS_REQUIREMENTS §14.5).
+ * Every plugin holds its own `tables` without a grant (epic #1893); a
+ * plugin installed as an external artifact may touch them only while that
+ * exact artifact is the active one (CMS_REQUIREMENTS §14.5).
  *
  * A read (`access: "read"`) checks the same state without the lock: there
- * is no write for a revocation to wait for.
+ * is no write for a change to wait for.
  *
  * @returns null when allowed, else the reason
  */
@@ -483,31 +483,19 @@ export function privateStorageRefusal(
   ctx: ExecutionContext,
   access: "read" | "write" = "write",
 ): Promise<string | null> {
-  return privateGrantRefusal(tx, ctx, "cms_admin_schema", access);
+  return privateGrantRefusal(tx, ctx, null, access);
 }
 
 /**
- * Epic #1893 — an installed artifact of manifest format 2 needs no grant
- * for its own `tables`: they are its base (CMS_REQUIREMENTS §14). Its
- * stored manifest says the format, read in the same statement as the
- * grant, so the check stays one round trip.
- */
-const OWN_TABLES_FORMAT = "2";
-
-/**
- * The same check for any author-side grant (`cms_admin_schema`,
- * `private_files`): plugin active, and — for an installed artifact — that
- * exact artifact active with an unrevoked receipt for `capability`.
+ * The same check for an author-side grant (`private_files`, …): plugin
+ * active, and — for an installed artifact — that exact artifact active
+ * with an unrevoked receipt for `capability`. `null`: the plugin's own
+ * tables, which need no receipt.
  */
 export async function privateGrantRefusal(
   tx: TransactionRunner,
   ctx: ExecutionContext,
-  capability:
-    | "cms_admin_schema"
-    | "private_files"
-    | "image_generation"
-    | "font_assets"
-    | "site_media_read",
+  capability: "private_files" | "image_generation" | "font_assets" | "site_media_read" | null,
   access: "read" | "write" = "write",
 ): Promise<string | null> {
   if (!ctx.pluginId) return "no plugin id on the context";
@@ -520,14 +508,16 @@ export async function privateGrantRefusal(
     SELECT status FROM plugins WHERE id = ${ctx.pluginId}::uuid ${lock}
   `)) as unknown as { status: string }[];
   if (plugin[0]?.status !== "active") return "the plugin is not active";
-  const rows = (await tx.execute(sql`
-    SELECT v.artifact_digest,
-           EXISTS (
+  const granted =
+    capability === null
+      ? sql`true`
+      : sql`EXISTS (
              SELECT 1 FROM plugin_capability_grants g
              WHERE g.plugin_id = v.plugin_id AND g.artifact_digest = v.artifact_digest
                AND g.capability = ${capability} AND g.revoked_at IS NULL
-           ) OR (${capability} = 'cms_admin_schema'
-                 AND v.manifest_json->>'manifestFormat' = ${OWN_TABLES_FORMAT}) AS granted
+           )`;
+  const rows = (await tx.execute(sql`
+    SELECT v.artifact_digest, ${granted} AS granted
     FROM plugin_installation_versions v
     WHERE v.plugin_id = ${ctx.pluginId}::uuid AND v.status = 'active'
   `)) as unknown as { artifact_digest: string; granted: boolean }[];
@@ -539,9 +529,8 @@ export async function privateGrantRefusal(
       return "this plugin version is no longer the active one — reload it";
     }
   }
-  if (active && !active.granted) {
+  if (active && !active.granted && capability !== null) {
     const what = {
-      cms_admin_schema: "private storage",
       private_files: "private files",
       image_generation: "image generation",
       font_assets: "the font library",

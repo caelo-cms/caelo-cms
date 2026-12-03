@@ -19,7 +19,6 @@ export function previewContext(ctx: PluginContext | PluginContextTier1): PluginC
   const author = ctx as PluginContextTier1;
   const adminQuery = author.adminQuery;
   return Object.freeze({
-    query: query(ctx.query),
     api: Object.freeze({ list: forbidden, get: forbidden }),
     captcha: Object.freeze({ requireProof: forbidden }),
     theme: ctx.theme,

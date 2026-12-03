@@ -18,11 +18,11 @@
  *     reverts with core's.
  *
  * Loud (CLAUDE.md §2): a failing hook, an ill-formed answer, or a
- * location outside the plugin's declared `adminSchema` throws — the
+ * location outside the plugin's declared `tables` throws — the
  * migration refuses rather than silently skipping a plugin's links.
  */
 
-import { adminTablesOf, type PluginLinkLocation, pluginLinkLocations } from "@caelo-cms/plugin-sdk";
+import { type PluginLinkLocation, pluginLinkLocations } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import {
@@ -93,16 +93,14 @@ export async function collectPluginLinkLocations(
           .join("; ")}`,
       );
     }
-    // Epic #1893 — format 2 declares the tables in `tables`, format 1 in adminSchema.
-    const own = adminTablesOf(lp.definition);
     for (const loc of parsed.data.locations) {
-      const columns = own.tables[loc.table];
+      const columns = lp.definition.tables[loc.table]?.columns;
       if (!columns) {
         throw new Error(
-          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not in its ${own.field}`,
+          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not one of its tables`,
         );
       }
-      // A format-2 form or list column is an object spec, never a link column.
+      // A form or list column is an object spec, never a link column.
       const type = columns[loc.column];
       if (typeof type !== "string" || !LINK_COLUMN_TYPES.has(type)) {
         throw new Error(

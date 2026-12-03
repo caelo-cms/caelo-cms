@@ -52,7 +52,6 @@ export const sandboxMethod = z.enum([
   "adminQuery.updateMany",
   "adminQuery.compareAndSwap",
   "adminQuery.delete",
-  // #1659 — private storage only: `query.upsert` does not exist.
   "adminQuery.upsert",
   // #1843 — bulk reads (byte-bounded pages the child pages through) and writes.
   "adminQuery.readAllPage",
@@ -67,12 +66,6 @@ export const sandboxMethod = z.enum([
   "feed.requestFullPass",
   // #1729 — core operations through the cms_admin broker (§7.1).
   "cms.call",
-  "query.insert",
-  "query.list",
-  "query.update",
-  "query.updateMany",
-  "query.delete",
-  "query.compareAndSwap",
   "api.list",
   "api.get",
   "captcha.requireProof",

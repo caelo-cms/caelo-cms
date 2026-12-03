@@ -41,7 +41,6 @@ import {
   tablesContext,
 } from "./collect.js";
 import { COLLECT_OPS, type CollectStateRow, registerCollectOps } from "./collect-ops.js";
-import { format2Tables } from "./definition.js";
 import { drainPublishNow, publishedTablesOf } from "./publish-now.js";
 
 /** What the table work needs from the process. */
@@ -51,7 +50,7 @@ export interface TablesInfra {
   readonly registry: OperationRegistry;
 }
 
-/** One format-2 table of a running plugin. */
+/** One table of a running plugin. */
 export interface RunningTable {
   readonly pluginId: string;
   readonly slug: string;
@@ -59,14 +58,12 @@ export interface RunningTable {
   readonly decl: PluginTableDecl;
 }
 
-/** Every table of every active format-2 plugin this process loaded. */
+/** Every table of every active plugin this process loaded. */
 export function runningTables(): RunningTable[] {
   const out: RunningTable[] = [];
   for (const p of loadedPlugins.all()) {
     if (isPluginDisabled(p.slug)) continue;
-    const tables = format2Tables(p.definition);
-    if (!tables) continue;
-    for (const [table, decl] of Object.entries(tables))
+    for (const [table, decl] of Object.entries(p.definition.tables))
       out.push({ pluginId: p.pluginId, slug: p.slug, table, decl });
   }
   return out;

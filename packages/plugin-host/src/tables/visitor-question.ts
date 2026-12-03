@@ -13,16 +13,12 @@
  * the plugin's data that a public operation lacks.
  */
 
-import type {
-  AiChatOperationManifest,
-  PluginContextTier1,
-  PublicOperationDef,
-} from "@caelo-cms/plugin-sdk";
+import type { AiChatOperationManifest, PublicOperationDef } from "@caelo-cms/plugin-sdk";
 import { z } from "zod";
 import { makePluginContext } from "../capabilities.js";
 import { hostInfra, isPluginDisabled, loadedPlugins } from "../dispatch.js";
+import type { PublicRunContext } from "../public-run-context.js";
 import { runDeclaredPublicOperation } from "../public-run-host.js";
-import { format2Tables } from "./definition.js";
 import { isTooManyTodayError } from "./door.js";
 
 /** What became of a question. */
@@ -49,9 +45,9 @@ export async function recordVisitorQuestion(opts: {
   if (!kept) return "not-kept";
   const plugin = loadedPlugins.bySlug(opts.slug);
   if (!plugin || isPluginDisabled(opts.slug)) return "not-kept";
-  const tables = format2Tables(plugin.definition);
-  const decl = tables?.[kept.table];
-  if (!tables || !decl)
+  const tables = plugin.definition.tables;
+  const decl = tables[kept.table];
+  if (!decl)
     throw new Error(
       `visitor question: "${opts.slug}" keeps questions in "${kept.table}", which its tables do not declare`,
     );
@@ -89,7 +85,7 @@ export async function recordVisitorQuestion(opts: {
       captcha: { enforced: false, proofVerified: false },
     },
     publicOperation: op,
-  })) as PluginContextTier1;
+  })) as PublicRunContext;
   try {
     await runDeclaredPublicOperation(
       op,

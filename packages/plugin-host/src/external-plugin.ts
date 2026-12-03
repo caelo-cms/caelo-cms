@@ -151,10 +151,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     slug: manifest.slug,
     version: manifest.version,
     tier: 2,
-    schema: manifest.schema,
-    adminSchema: manifest.adminSchema,
-    // #1292 — reviewed manifest data: the broker refuses reads no index covers.
-    ...(manifest.indexes ? { indexes: manifest.indexes } : {}),
+    // Epic #1893 — the plugin's tables, which the host provisions and its
+    // storage handle reaches, like a shipped plugin's (one plugin model).
+    manifestFormat: manifest.manifestFormat,
+    tables: manifest.tables,
     // #1387 — reviewed manifest data: what the host may show the AI of a row.
     ...(manifest.aiReadableTables ? { aiReadableTables: manifest.aiReadableTables } : {}),
     requestedCapabilities: manifest.requestedCapabilities,
@@ -199,7 +199,6 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.publicOperations
       ? { publicOperations: manifest.publicOperations.map(publicOperationFromManifest) }
       : {}),
-    ...(manifest.tableKinds ? { tableKinds: manifest.tableKinds } : {}),
     ...(manifest.requires ? { requires: manifest.requires } : {}),
     // #1432 — reviewed manifest data: the unsubscribe link its tokens are
     // signed for.
@@ -239,10 +238,9 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.renderOwnRows ? { renderOwnRows: manifest.renderOwnRows } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
-    // extension core validates, the private columns published to visitors
-    // (#635), and the Web Component the plugin's markup mounts.
+    // extension core validates, and the Web Component the plugin's markup
+    // mounts.
     ...(manifest.listExt ? { listExt: manifest.listExt } : {}),
-    ...(manifest.visitorProjection ? { visitorProjection: manifest.visitorProjection } : {}),
     ...(manifest.component ? { component: manifest.component } : {}),
     // #1729 (decision Q7 A) — the `host` / `path-prefix` slots as tables the
     // host reads while it composes addresses (url-tables.ts); no plugin

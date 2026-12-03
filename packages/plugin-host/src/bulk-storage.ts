@@ -201,7 +201,7 @@ async function assertIndexed(
   if (!readsByColumn(access)) return;
   const unindexed = listIndexRefusal({
     label: op,
-    zone: "adminSchema",
+    zone: "tables",
     table: t.table,
     leads: await rememberedIndexLeadColumns(
       tx,
@@ -798,7 +798,7 @@ const upsertMany = (locker: PluginRowLocker | undefined) =>
       // The index rule of `upsert`: a key column must lead a declared index.
       const unindexed = listIndexRefusal({
         label: op,
-        zone: "adminSchema",
+        zone: "tables",
         table: input.table,
         leads: await rememberedIndexLeadColumns(tx, pluginId, "private", input.schema, input.table),
         access: listAccessOf(upsertKeyPlan(entries[0]?.key ?? {})),

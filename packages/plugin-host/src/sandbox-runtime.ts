@@ -433,54 +433,59 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
   }
   if (method.startsWith("adminQuery.")) {
     const adminQuery = (ctx as PluginContextTier1).adminQuery;
-    if (!adminQuery) throw new Error("SandboxCapabilityDenied: cms_admin_schema");
+    // Epic #1893 — every plugin holds its own tables; a call that may not
+    // read or write them (a visitor's, or one for someone who may not
+    // author) has no handle.
+    if (!adminQuery) throw new Error("SandboxCapabilityDenied: tables");
     const bulk = await brokerBulkStorage(adminQuery as HostAdminQuery, method, args);
     if (bulk !== NOT_BULK) return bulk;
-    if (method === "adminQuery.upsert") {
-      // #1659 — private storage only, so it never reaches the `query.` switch.
-      const [t, key, values, options] = z
-        .tuple([
-          table,
-          z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
-          record,
-          z
-            .object({ ifExists: z.enum(["update", "keep"]).optional() })
-            .strict()
-            .optional(),
-        ])
-        .parse([args[0], args[1], args[2], args[3]]);
-      if (args.length > 4) throw new Error("InvalidArguments");
-      return adminQuery.upsert(t, key, values, options);
+    switch (method) {
+      case "adminQuery.upsert": {
+        const [t, key, values, options] = z
+          .tuple([
+            table,
+            z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+            record,
+            z
+              .object({ ifExists: z.enum(["update", "keep"]).optional() })
+              .strict()
+              .optional(),
+          ])
+          .parse([args[0], args[1], args[2], args[3]]);
+        if (args.length > 4) throw new Error("InvalidArguments");
+        return adminQuery.upsert(t, key, values, options);
+      }
+      case "adminQuery.compareAndSwap": {
+        const a = z.tuple([table, id, record, record]).parse(args);
+        return adminQuery.compareAndSwap(...a);
+      }
+      case "adminQuery.insert": {
+        const a = z.tuple([table, record]).parse(args);
+        return adminQuery.insert(...a);
+      }
+      case "adminQuery.list": {
+        const a = z.tuple([table, record.optional()]).parse([args[0], args[1]]);
+        if (args.length > 2) throw new Error("InvalidArguments");
+        return adminQuery.list(...a);
+      }
+      case "adminQuery.update": {
+        const a = z.tuple([table, id, record]).parse(args);
+        return adminQuery.update(...a);
+      }
+      case "adminQuery.updateMany": {
+        // The op caps the list at UPDATE_MANY_MAX; the bridge only checks the shape.
+        const a = z.tuple([table, z.array(id), record]).parse(args);
+        return adminQuery.updateMany(...a);
+      }
+      case "adminQuery.delete": {
+        const a = z.tuple([table, id]).parse(args);
+        return adminQuery.delete(...a);
+      }
+      default:
+        throw new Error("SandboxMethodDenied");
     }
-    return broker({ ...ctx, query: adminQuery }, method.replace("adminQuery.", "query."), args);
   }
   switch (method) {
-    case "query.compareAndSwap": {
-      const a = z.tuple([table, id, record, record]).parse(args);
-      return ctx.query.compareAndSwap(...a);
-    }
-    case "query.insert": {
-      const a = z.tuple([table, record]).parse(args);
-      return ctx.query.insert(...a);
-    }
-    case "query.list": {
-      const a = z.tuple([table, record.optional()]).parse([args[0], args[1]]);
-      if (args.length > 2) throw new Error("InvalidArguments");
-      return ctx.query.list(...a);
-    }
-    case "query.update": {
-      const a = z.tuple([table, id, record]).parse(args);
-      return ctx.query.update(...a);
-    }
-    case "query.updateMany": {
-      // The op caps the list at UPDATE_MANY_MAX; the bridge only checks the shape.
-      const a = z.tuple([table, z.array(id), record]).parse(args);
-      return ctx.query.updateMany(...a);
-    }
-    case "query.delete": {
-      const a = z.tuple([table, id]).parse(args);
-      return ctx.query.delete(...a);
-    }
     case "api.list":
       return ctx.api.list(z.tuple([record]).parse(args)[0]);
     case "api.get":

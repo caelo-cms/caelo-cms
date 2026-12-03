@@ -44,6 +44,7 @@ import { runOperationHooks } from "./operation-hooks.js";
 import { previewContext } from "./preview-context.js";
 import type { PluginRowLocker } from "./private-storage.js";
 import { refusePublicCall, VISITOR_MESSAGE_MAX, visitorSafeResult } from "./public-contract.js";
+import type { PublicRunContext } from "./public-run-context.js";
 import { runDeclaredPublicOperation } from "./public-run-host.js";
 import {
   isProjectionNotPublished,
@@ -58,7 +59,6 @@ import {
   type SandboxKind,
   type SandboxKindCarrier,
 } from "./sandbox-kind.js";
-import { format2Tables } from "./tables/definition.js";
 import { isTooManyTodayError } from "./tables/door.js";
 import { consumeExternalToolApproval } from "./tool-approval-binding.js";
 import type { AIProvider } from "./types.js";
@@ -262,8 +262,9 @@ export interface DeclaredMailSender {
 /** The capability factory is injected to break a circular import between
  *  dispatch + capabilities (capabilities call dispatch.runPluginOperation
  *  for `ctx.cms.call`-style cases). The loader sets this once at boot. */
-let makeContext: ((opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1>) | null =
-  null;
+let makeContext:
+  | ((opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1 | PublicRunContext>)
+  | null = null;
 
 interface MakeContextOpts {
   readonly plugin: LoadedPlugin;
@@ -273,10 +274,8 @@ interface MakeContextOpts {
   /** Visitor-facing context if dispatched from the API gateway. */
   readonly visitorContext?: VisitorDispatchContext;
   /** #1332 — the declared contract of the visitor call being served; its
-   *  `reads` / `writes` bound what `ctx.query` may touch. */
+   *  `reads` / `writes` bound which outside twins the run may touch. */
   readonly publicOperation?: PublicOperationDef;
-  /** #1333 — see `MakePluginContextOpts.publicTarget`. */
-  readonly publicTarget?: "live" | "staging";
   /** #1729 — see `MakePluginContextOpts.sandboxKind`. */
   readonly sandboxKind?: SandboxKind;
 }
@@ -323,7 +322,7 @@ export interface VisitorDispatchContext {
 }
 
 export function setContextFactory(
-  fn: (opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1>,
+  fn: (opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1 | PublicRunContext>,
 ): void {
   makeContext = fn;
 }
@@ -347,12 +346,6 @@ export interface RunPluginOperationOpts {
   /** Required: who the call acts for and on which branch. A call without
    *  it would silently act as "main, nobody" — the defect §14.7 closes. */
   readonly invocation: PluginInvocation;
-  /**
-   * #1333 — the public database `ctx.query` works on; live unless given.
-   * `"staging"` is for a worker declared `publicDatabases: "each"` and
-   * attaches no other handle (capabilities.ts).
-   */
-  readonly publicTarget?: "live" | "staging";
   /**
    * #1729 — what a plugin's call is for, when the origin alone does not
    * say it: a change-journal batch or a rebuild chunk. For a sandboxed
@@ -735,11 +728,18 @@ async function runPluginOperationNow(
       : undefined;
   const handler: ((ctx: PluginContext, args: unknown) => unknown) | undefined = declared
     ? (ctx, args) => {
-        const tables = format2Tables(plugin.definition);
+        const tables = plugin.definition.tables;
+        // Epic #1893 — a run reaches the outside twins of the plugin's
+        // tables, which only the gateway's context carries.
+        if (!("query" in ctx))
+          throw new Error(
+            `${opts.operationName}: a public operation runs on the API gateway, which holds the outside twins of the plugin's tables; this host does not`,
+          );
+        const runCtx = ctx as PublicRunContext;
         if (opts.visitorContext)
           return runDeclaredPublicOperation(
             declared,
-            ctx as PluginContextTier1,
+            runCtx,
             args,
             plugin.pluginId,
             { pluginId: plugin.pluginId, pluginSlug: opts.pluginSlug },
@@ -750,7 +750,7 @@ async function runPluginOperationNow(
           throw new Error(`${opts.operationName}: the input does not match its declared schema`);
         return runDeclaredPublicOperation(
           declared,
-          ctx as PluginContextTier1,
+          runCtx,
           parsed.data,
           plugin.pluginId,
           undefined,
@@ -930,7 +930,6 @@ async function runPluginOperationNow(
       visitorContext: opts.visitorContext,
       invocation: opts.invocation,
       ...(publicOperation ? { publicOperation } : {}),
-      ...(opts.publicTarget ? { publicTarget: opts.publicTarget } : {}),
       ...(opts.sandboxKind ? { sandboxKind: opts.sandboxKind } : {}),
     });
   } catch (e) {

@@ -24,7 +24,6 @@ import {
   type LoadedPlugin,
   loadedPlugins,
 } from "../dispatch.js";
-import { format2Tables } from "../tables/definition.js";
 
 /** True when the plugin holds the capability (an Owner grant). */
 export function hasGrantedCapability(plugin: LoadedPlugin, capability: PluginCapability): boolean {
@@ -37,17 +36,6 @@ export function hasGrantedCapability(plugin: LoadedPlugin, capability: PluginCap
 export interface PageSubscriber {
   readonly plugin: LoadedPlugin;
   readonly subscription: ContentFeedSubscription;
-}
-
-/**
- * True when the host may hand the plugin's feed calls its own rows: a
- * format-2 plugin's `tables` are its base (epic #1893, as in
- * makePluginContext), a format-1 plugin needs the cms_admin_schema grant.
- */
-export function holdsOwnStorage(plugin: LoadedPlugin): boolean {
-  return (
-    format2Tables(plugin.definition) !== null || hasGrantedCapability(plugin, "cms_admin_schema")
-  );
 }
 
 /** Active plugins with a granted feed subscription to staged pages, in slug order. */

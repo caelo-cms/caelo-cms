@@ -46,9 +46,8 @@ export function publicOperationFromManifest(op: PublicOperationManifest): Public
 
 /**
  * The definition of a plugin built from its manifest alone: the data the
- * gateway serves from (format, tables, schema, table kinds, published admin columns,
- * public and collection operations, consent and mail declarations) and an
- * empty `operations`.
+ * gateway serves from (format, tables, public and collection operations,
+ * consent and mail declarations) and an empty `operations`.
  */
 export function declarativeDefinition(manifest: PluginManifest): PluginDefinition<PluginContext> {
   const m = manifest;
@@ -56,16 +55,10 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     slug: m.slug,
     version: m.version,
     tier: m.tier,
-    // Epic #1893 — a format-2 plugin's visitor operations run on its
-    // `tables` (their blocks, doors and daily caps); without both the
-    // gateway would run the format-1 blocks on tables that do not exist.
-    ...(m.manifestFormat !== undefined ? { manifestFormat: m.manifestFormat } : {}),
-    ...(m.tables ? { tables: m.tables } : {}),
-    schema: m.schema,
-    ...(m.adminSchema ? { adminSchema: m.adminSchema } : {}),
-    ...(m.indexes ? { indexes: m.indexes } : {}),
-    ...(m.tableKinds ? { tableKinds: m.tableKinds } : {}),
-    ...(m.visitorProjection ? { visitorProjection: m.visitorProjection } : {}),
+    // Epic #1893 — the plugin's visitor operations run on its `tables`
+    // (their blocks, doors and daily caps).
+    manifestFormat: m.manifestFormat,
+    tables: m.tables,
     requestedCapabilities: m.requestedCapabilities,
     operations: Object.freeze({}),
     ...(m.publicOperations

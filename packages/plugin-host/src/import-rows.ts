@@ -94,18 +94,13 @@ export function importViewOfRender(view: RenderImportView | undefined): ImportVi
 }
 
 /**
- * The view a plugin call reads its imports in: what the public database it
- * writes shows. A staging run reads what staging shows; a build's render
- * what the build carries; every other admin-side call (a worker, a chat
- * tool, the Owner's panel) writes the live public database, so it reads
- * what the live release shows. Drafts are the editors' to see, through
- * core's own tools, never a plugin's to publish.
+ * The view a plugin call reads its imports in (`ctx.imports`): a build's
+ * render what the build carries; every other admin-side call (a worker, a
+ * chat tool, the Owner's panel) what the live release shows. Drafts are
+ * the editors' to see, through core's own tools, never a plugin's to
+ * publish.
  */
-export function importViewOf(
-  invocation: PluginInvocation,
-  publicTarget: "live" | "staging" | undefined,
-): ImportView {
-  if (publicTarget === "staging") return "staging";
+export function importViewOf(invocation: PluginInvocation): ImportView {
   if (invocation.origin === "render" && invocation.importView)
     return importViewOfRender(invocation.importView);
   return "live";

@@ -152,13 +152,13 @@ const handles = (prefix, names) => {
   }
   return ObjectFreeze(out);
 };
-const QUERY_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
+const ROW_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
 // #1659 — upsert is private storage only. Its call is checked like a
 // compare-and-swap (no undefined), so options left out stay out of the call.
 const adminQueryHandle = () => {
   const out = {};
-  for (let i = 0; i < QUERY_METHODS.length; i++) {
-    const name = QUERY_METHODS[i];
+  for (let i = 0; i < ROW_METHODS.length; i++) {
+    const name = ROW_METHODS[i];
     out[name] = (...args) => rpc("adminQuery." + name, ...args);
   }
   out.upsert = (table, key, values, options) => options === undefined
@@ -261,7 +261,6 @@ let buffer = "";
 const execute = async (message) => {
   if (NumberIsFinite(message.callLimit)) callLimit = message.callLimit;
   const ctx = ObjectFreeze({
-    query: handles("query", QUERY_METHODS),
     ...(message.hasAdminQuery ? { adminQuery: adminQueryHandle() } : {}),
     ...(message.hasImages ? { images: handles("images", ["describe", "get", "generate", "edit", "transform"]) } : {}),
     ...(message.hasFonts ? { fonts: handles("fonts", ["find", "inspect", "resolve", "readChunk"]) } : {}),

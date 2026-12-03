@@ -46,7 +46,6 @@ import { feedAdminQuery, readOwnRowsWithGroups, readRunInputs, readSettings } fr
 import {
   feedConfigReader,
   feedDigestOf,
-  holdsOwnStorage,
   type PageSubscriber,
   placementThresholdsOf,
   stagePageSubscribers,
@@ -170,7 +169,7 @@ async function openRun(runId: string): Promise<RunState> {
       return {
         ...p,
         caughtUp: s?.digest === p.digest && s.passDigest === null,
-        query: holdsOwnStorage(p.sub.plugin) ? feedAdminQuery(p.sub.plugin, runId) : null,
+        query: feedAdminQuery(p.sub.plugin, runId),
         run: null,
       };
     }),

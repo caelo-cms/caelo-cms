@@ -28,12 +28,10 @@ export {
 } from "./collect-ops.js";
 export {
   adminSchemaMapOf,
-  format2Tables,
   outsideReadableColumns,
   outsideSchemaMapOf,
   releaseProjectionOf,
   tableValueProblem,
-  visitorProjectionOf,
 } from "./definition.js";
 export { isTooManyTodayError, TOO_MANY_TODAY_MESSAGE, TooManyTodayError } from "./door.js";
 export { registerTableImportOps, removeImportRowsOp, TABLE_IMPORT_OPS } from "./imports.js";
