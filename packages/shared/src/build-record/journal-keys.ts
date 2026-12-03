@@ -119,6 +119,7 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
     "a page's address: every page that links to it",
     "a new child page: the overview, the latest news and the new page",
     "an unpublished and a deleted page: their files go, their readers follow",
+    "the author's short title, which the article's HTML does not show: the article is built again",
   ],
   page_seo: ["a page's meta description: that page and the pages that show it"],
   page_layout: ["one page's content: that page only"],

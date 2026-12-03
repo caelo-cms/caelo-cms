@@ -57,6 +57,49 @@ the run's time, and new pages; built pages no longer shipped are removed.
 Faces are compared for every page on every Stage (cheap digests), which
 catches what the journal does not report as a change of the page itself.
 
+## Precise only where proven
+
+A read the recorder does not see would mean "nothing to rebuild", and a
+stale page would ship with Publish live. So the Stage follows a kind of
+change page by page only where that is proven (review of #1927, decision
+A); a change of any other kind builds every page and names the kind.
+A kind is precise when every path that reads it during a render records a
+key and an oracle mutation test proves it: a page that reads the kind,
+changed, builds to the same bytes and record as a build of every page.
+`PRECISE_KINDS` (`packages/shared/src/build-record/journal-keys.ts`) names
+the tests; `journal-keys.test.ts` fails on a name no oracle test has, and
+each named test checks that its mutation wrote the kind.
+
+| Kind | How a Stage follows it | Proof |
+|---|---|---|
+| `page` | page by page | short title, address, new child page, unpublish and delete |
+| `page_seo` | page by page | a page's meta description |
+| `page_layout`, `content_instance` | page by page | one page's content |
+| `module` | page by page | one page's content, the header module's markup |
+| `list` | page by page | the shared menu |
+| `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `media`, `media_variant`, `media_crop`, `site_defaults` | every page, the kind named | — (not yet proven) |
+| `theme`, `font` | every page (the site key moves) | site key unit test |
+| `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
+| `plugin_row`, `plugin_storage`, `plugin_file` | the pages carrying the plugin's region (`placeholder:<plugin>`); every page when a per-page render point read the table | plugin oracle |
+| `redirect`, `pending_redirect`, `static_file`, `site_settings` | none: site files every Stage writes | oracle (files compared) |
+
+Beyond the journal:
+
+- **Plugin regions of data the journal does not see** (`bakedData`:
+  comments, site search; visitor rows, stamped imports) are built at every
+  Stage, so each bake carries the Stage's start, as Publish live's rewind of
+  the plugin-data build assumes.
+- **A news sitemap entry** depends on the clock (the news window): its page
+  is built at every Stage while it has one.
+- **The site key** carries Caelo's release and a digest of the code that
+  renders (`code-identity.ts`): an update builds every page once, whether
+  or not someone raised `RENDER_EPOCH`.
+- **The drain mark**: a Stage plans only from changed keys up to its own
+  drain; a key the tick notes later waits for the next Stage, because the
+  build may have read the data before it.
+- **Kept entries** are read through a schema (`pageEntriesSchema`); one this
+  Caelo cannot read, or a record without its facts, builds every page.
+
 ## The change consumer
 
 `core:stage-build/<targetId>` is a journal consumer (CLAUDE.md §2) in
@@ -96,10 +139,13 @@ a Stage that crosses a size writes every part anew under its new name. Every rea
   every page from the same state, byte for byte and record for record, also
   with every shipped plugin active and a second language.
 - **The sample check** (`build-record/sample.ts`): every incremental Stage
-  builds a few kept pages again (3; `CAELO_STAGE_SAMPLE_PAGES` in tests) and
+  builds kept pages again (3 at random, plus one per template, page type and
+  plugin region, at most 24 more; `CAELO_STAGE_SAMPLE_PAGES` in tests) and
   compares their files and entries with the record. A difference stops the
-  build before a file is kept; the admin files the bug and builds every page
-  in the same Stage. Loud and filed, never a silent fallback.
+  build before a file is kept and the admin builds every page in the same
+  Stage; it files the bug unless the main line changed while the Stage built
+  (then the build read a change the record could not have). Loud and filed,
+  never a silent fallback.
 - **The render epoch** (`RENDER_EPOCH`, `build-record/site-key.ts`): a release
   that changes how Caelo renders the same content raises it, and the next
   Stage builds every page. `render-epoch.integration.test.ts` builds a fixed
@@ -114,7 +160,9 @@ a Stage that crosses a size writes every part anew under its new name. Every rea
 
 `deploy.trigger` answers `buildPlan`: `full` with its cause, or `incremental`
 with the pages built (the reach), sampled, kept and removed and the reasons.
-`stage_changes` prepends it to its answer (`describeBuildPlan`).
+`stage_changes` prepends it to its answer (`describeBuildPlan`). The run
+keeps it (`deploy_runs.build_plan`, migration 1132); the Publish live review
+shows it.
 
 ## Not yet
 
