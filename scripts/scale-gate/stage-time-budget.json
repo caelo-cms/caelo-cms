@@ -1,0 +1,12 @@
+{
+  "pages": 3620,
+  "perPage": {
+    "stage": 18.6,
+    "generator": 15.8,
+    "compose": 1.8
+  },
+  "tolerance": 0.5,
+  "recordedFrom": [
+    "provisional: twice the M3 Pro medians of #1875 D1/D2 at 3,620 pages; recorded from five CI runs of stage-time.yml before this PR merges"
+  ]
+}
