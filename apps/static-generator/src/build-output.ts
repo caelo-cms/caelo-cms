@@ -215,6 +215,13 @@ export class DiskOutput implements BuildOutput {
   }
 }
 
+/** #1881 — a file kept from the build staging serves: the admin takes it over unread. */
+export interface StreamedKeep {
+  readonly kind: "keep";
+  readonly id: number;
+  readonly relPath: string;
+}
+
 /** A file event sent to the admin, and its answer. */
 export interface StreamedFile {
   readonly kind: "file";
@@ -257,15 +264,39 @@ export class StreamOutput implements BuildOutput {
    */
   static readonly WINDOW_BYTES = 8 * 1024 * 1024;
   readonly local = false;
-  readonly #send: (event: StreamedFile) => void;
+  readonly #send: (event: StreamedFile | StreamedKeep) => void;
   /** Size of each file sent and not yet acknowledged, by id. */
   readonly #pending = new Map<number, number>();
   readonly #window = new FilesInFlight(StreamOutput.WINDOW, StreamOutput.WINDOW_BYTES);
   #nextId = 0;
+  /** #1881 — the run whose files the admin's upload can keep; null: none. */
+  #keepFrom: string | null = null;
 
   /** @param send writes one event line to the admin. */
-  constructor(send: (event: StreamedFile) => void) {
+  constructor(send: (event: StreamedFile | StreamedKeep) => void) {
     this.#send = send;
+  }
+
+  /** #1881 — the admin said which build its upload can keep files from (cli.ts config). */
+  keepsFrom(runId: string | null): void {
+    this.#keepFrom = runId;
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    return this.#keepFrom !== null && this.#keepFrom === runId;
+  }
+
+  /** #1881 — ask the admin to take `relPath` over from the served build; counted in the window as nothing. */
+  async keep(relPath: string, runId: string): Promise<void> {
+    if (runId !== this.#keepFrom) {
+      throw new Error(
+        `static-generator: cannot keep ${relPath} from build ${runId}: the upload keeps from ${this.#keepFrom ?? "none"}`,
+      );
+    }
+    await this.#window.enter(0);
+    const id = ++this.#nextId;
+    this.#pending.set(id, 0);
+    this.#send({ kind: "keep", id, relPath });
   }
 
   async write(file: BuildFileWrite): Promise<void> {

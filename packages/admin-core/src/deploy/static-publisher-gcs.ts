@@ -639,6 +639,20 @@ class GcsBuildUpload implements BuildUpload {
     this.#references = references;
   }
 
+  /** #1881 — the build staging serves now: a kept file is copied from its slot. */
+  get keepsFrom(): string | null {
+    return this.#slot.servedRunId;
+  }
+
+  async keep(relPath: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    if (this.#paths.has(relPath)) {
+      throw new Error(`static-publisher-gcs: ${relPath} was written twice`);
+    }
+    this.#paths.add(relPath);
+    await this.#slot.keep(relPath);
+  }
+
   async put(file: BuildUploadFile): Promise<void> {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
     if (this.#paths.has(file.relPath)) {

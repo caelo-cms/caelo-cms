@@ -55,5 +55,14 @@ export function uploadOutput(
     // `put` returns once the upload holds a file; the publish waits for the
     // uploads themselves (publishStaging).
     flush: async () => undefined,
+    // #1881 — a file of the build staging serves, taken over unread.
+    canKeepFrom: async (runId) => upload.keep !== undefined && upload.keepsFrom === runId,
+    keep: (relPath, runId) =>
+      around(async () => {
+        if (!upload.keep || upload.keepsFrom !== runId) {
+          throw new Error(`the upload cannot keep ${relPath} from build ${runId}`);
+        }
+        await upload.keep(relPath);
+      }),
   };
 }

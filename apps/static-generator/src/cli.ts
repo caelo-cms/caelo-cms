@@ -30,6 +30,8 @@
  *   goes to the admin's publisher instead of the build directory, and so
  *   does the build's description (`_caelo-asset-references.json`, #1877):
  *     {kind:"file", id, relPath, body (base64), contentType?}
+ *     {kind:"keep", id, relPath}  #1881: a file of the build staging serves,
+ *                                 taken over unread by the upload
  *     ← {kind:"file-ack", id, ok:true} | {…, ok:false, message}
  *   At most StreamOutput.WINDOW files are unacknowledged at once; the admin
  *   acknowledges a file once its upload holds it, so the build goes on
@@ -75,8 +77,12 @@ interface CliInput {
   mediaDelivery?: MediaDelivery;
   /** #1271 — "stream": hand every served file to the admin (see generateSite's `output`). */
   outputMode?: "stream";
-  /** #1878 — a Stage of a target with a build record (see generateSite's `record`). */
-  record?: { targetId: string; force: string | null };
+  /**
+   * #1878 — a Stage of a target with a build record (see generateSite's
+   * `record`); #1881 — `keepFrom`: the run whose files a streamed build's
+   * upload can keep.
+   */
+  record?: { targetId: string; force: string | null; keepFrom?: string | null };
 }
 
 interface FileAck {
@@ -119,7 +125,11 @@ async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let config: CliInput | null = null;
-  const stream = new StreamOutput((event) => process.stdout.write(fileEventLine(event)));
+  const stream = new StreamOutput((event) =>
+    process.stdout.write(
+      event.kind === "file" ? fileEventLine(event) : `${JSON.stringify(event)}\n`,
+    ),
+  );
   let resolveConfig: (c: CliInput) => void = () => undefined;
   const configReady = new Promise<CliInput>((r) => {
     resolveConfig = r;
@@ -155,6 +165,8 @@ async function main(): Promise<void> {
   });
 
   const input = await configReady;
+  // #1881 — the build the admin's upload can keep files from.
+  stream.keepsFrom(input.record?.keepFrom ?? null);
   let nextId = 0;
   const plugins = remoteBuildPluginServices(
     (method: BuildPluginMethod, args: unknown[]) =>
@@ -188,7 +200,9 @@ async function main(): Promise<void> {
           retainBuilds: input.retainBuilds,
           mediaDelivery: input.mediaDelivery,
           ...(input.outputMode === "stream" ? { output: stream } : {}),
-          ...(input.record ? { record: input.record } : {}),
+          ...(input.record
+            ? { record: { targetId: input.record.targetId, force: input.record.force } }
+            : {}),
           onProgress: (p) => emit({ kind: "progress", ...p }),
           onServing: () => {
             servingGuard.markServing();

@@ -60,6 +60,7 @@ import { createGcsStaticPublisher } from "../deploy/static-publisher-gcs.js";
 import { selfHostedStaticPublisher } from "../deploy/static-publisher-self-hosted.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import { registerAdminOps } from "../register.js";
+import { applyBuildRecord } from "../stage/build-record.js";
 import { FakeFirebase } from "./fixtures/fake-firebase-release.js";
 import { type MockBucket, makeBucket } from "./fixtures/fake-gcs-bucket.js";
 import { type FakeStagingBucket, fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
@@ -227,9 +228,22 @@ interface Harness {
  * (promote it to production) through `h`, the way deploy.trigger and
  * deploy.promote drive the publisher.
  */
-async function stageAndPublish(h: Harness): Promise<Published> {
+async function stageAndPublish(
+  h: Harness,
+  /** #1881 — a Stage with a build record: planned, keeping what its changes do not reach. */
+  incremental?: { readonly targetId: string },
+): Promise<Published & { readonly built: GenerateResult }> {
   const runId = crypto.randomUUID();
   const { publisher } = h;
+  if (incremental) {
+    await asSystem(
+      (tx) => tx`
+        INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+        VALUES (${runId}::uuid, ${incremental.targetId}::uuid, ${SYSTEM.actorId}::uuid, 'running', now())`,
+    );
+    // As deploy.trigger does with the staging publication held.
+    await ok("stage_build.drain_changes", { targetId: incremental.targetId });
+  }
   const upload: BuildUpload | null = publisher.openBuildUpload
     ? await h.inEnv(async () =>
         (publisher.openBuildUpload as NonNullable<StaticPublisher["openBuildUpload"]>)({
@@ -252,6 +266,7 @@ async function stageAndPublish(h: Harness): Promise<Published> {
       mediaDelivery: mediaDeliveryFor(publisher),
       // The admin side of the generator's file stream (generator-subprocess.ts).
       ...(upload ? { output: uploadOutput(upload, h.inEnv) } : {}),
+      ...(incremental ? { record: { targetId: incremental.targetId, force: null } } : {}),
     }),
   );
   // #1877 — an uploading publisher's build writes nothing to the local
@@ -268,6 +283,13 @@ async function stageAndPublish(h: Harness): Promise<Published> {
     const location = staged.stagingLocation;
     if (!location) throw new Error(`${h.name}: the Stage named no staging location`);
     h.servedStagingLocation = location;
+    // #1881 — what deploy.finish_trigger does with a Stage's record.
+    if (incremental && built.record) {
+      const summary = built.record;
+      await adapter.withAdminTransaction(SYSTEM, (tx) =>
+        applyBuildRecord(tx, { runId, summary, pluginReads: {} }),
+      );
+    }
     await publisher.promoteToProduction({
       sourceRunId: runId,
       sourceBuildDir: built.buildDir,
@@ -286,6 +308,7 @@ async function stageAndPublish(h: Harness): Promise<Published> {
         outputRoot: root,
       }),
       served: await publisher.readServedFiles({ target: PRODUCTION, outputRoot: root }),
+      built,
     };
   });
 }
@@ -544,4 +567,56 @@ describe("#1812 — through deploy.trigger and deploy.promote (self-hosted)", ()
     expect(files.length).toBeGreaterThan(1);
     expect(pageFilesOf(await stageAndPublishThroughTheOps())).toEqual(files);
   }, 180_000);
+});
+
+describe("#1881 — an incremental Stage keeps every page it does not build, on every publisher", () => {
+  /** Each publisher plans from its own record. */
+  const targetOf = (i: number): string => `00000000-0000-4000-8000-00000000188${i}`;
+
+  it("the first Stage with a record builds every page; the next one builds the changed page and keeps the rest", async () => {
+    for (const [i, h] of harnesses.entries()) {
+      await asSystem(
+        (tx) => tx`
+          INSERT INTO deploy_targets (id, name, env, out_dir, base_url, robots_default)
+          VALUES (${targetOf(i)}::uuid, ${`${PFX}-rec-${i}`}, 'staging', 'output/staging',
+                  ${SITE_BASE_URL}, 'noindex')
+          ON CONFLICT (id) DO NOTHING`,
+      );
+    }
+    for (const [i, h] of harnesses.entries()) {
+      const first = await stageAndPublish(h, { targetId: targetOf(i) });
+      expect({ publisher: h.name, plan: first.built.record?.plan.kind }).toEqual({
+        publisher: h.name,
+        plan: "full",
+      });
+    }
+    await ok("pages.update", { pageId: ids.alpha, title: "Alpha, changed once more" });
+    const expected = await publishedPageFiles();
+    for (const [i, h] of harnesses.entries()) {
+      const before = gcsBuckets.get("inv-staging")?.requests.upload ?? 0;
+      const out = await stageAndPublish(h, { targetId: targetOf(i) });
+      const plan = out.built.record?.plan;
+      expect({ publisher: h.name, plan: plan?.kind === "full" ? plan.cause : plan?.kind }).toEqual({
+        publisher: h.name,
+        plan: "incremental",
+      });
+      expect(plan?.kind === "incremental" && plan.rendered).toBe(1);
+      expect({ publisher: h.name, staged: pageFilesOf(out.staged) }).toEqual({
+        publisher: h.name,
+        staged: expected,
+      });
+      expect({ publisher: h.name, served: pageFilesOf(out.served) }).toEqual({
+        publisher: h.name,
+        served: expected,
+      });
+      // gcp: no kept page's bytes went into the staging bucket (they were
+      // copied there, or the slot held them already): at most every file
+      // but the kept pages was uploaded.
+      if (h.name === "gcp") {
+        const uploads = (gcsBuckets.get("inv-staging")?.requests.upload ?? 0) - before;
+        const kept = expected.length - 1;
+        expect(uploads).toBeLessThanOrEqual(out.staged.size - kept);
+      }
+    }
+  }, 240_000);
 });

@@ -181,6 +181,12 @@ interface SubprocessFile {
   contentType?: string;
   alwaysUpload?: true;
 }
+/** #1881 — a file the generator keeps from the build staging serves (no bytes). */
+interface SubprocessKeep {
+  kind: "keep";
+  id: number;
+  relPath: string;
+}
 /**
  * #1271 — a streamed file as the upload takes it: its bytes, decoded from
  * the event's base64. Throws when the event carries no body text.
@@ -218,7 +224,8 @@ type SubprocessEvent =
   | GeneratorDone
   | SubprocessError
   | SubprocessPluginCall
-  | SubprocessFile;
+  | SubprocessFile
+  | SubprocessKeep;
 
 /** Everything one generator run is told on stdin. */
 export interface GeneratorRunArgs {
@@ -407,7 +414,14 @@ async function runGeneratorProcess(
         mediaDelivery: args.mediaDelivery,
         ...(args.upload ? { outputMode: "stream" } : {}),
         ...(args.record
-          ? { record: { targetId: args.record.targetId, force: args.record.force } }
+          ? {
+              record: {
+                targetId: args.record.targetId,
+                force: args.record.force,
+                // #1881 — the run the upload can keep files from.
+                keepFrom: args.upload?.keep ? (args.upload.keepsFrom ?? null) : null,
+              },
+            }
           : {}),
       })}\n`,
     );
@@ -485,6 +499,19 @@ async function runGeneratorProcess(
           return;
         }
         void takeFile(ev.id, file);
+      } else if (ev.kind === "keep") {
+        // #1881 — a file of the build staging serves, taken over unread.
+        void (async () => {
+          try {
+            if (!args.upload?.keep) {
+              throw new Error("the generator kept a file but the upload cannot keep files");
+            }
+            await args.upload.keep(ev.relPath);
+            ackFile(ev.id, null);
+          } catch (e) {
+            ackFile(ev.id, e);
+          }
+        })();
       } else if (ev.kind === "serving") {
         serving = true;
       } else if (ev.kind === "progress") {
