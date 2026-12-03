@@ -486,6 +486,14 @@ afterAll(async () => {
   await adapter.close();
   await stagingAdapter.close();
   await gateway.close();
+  // The format-1 seed has no row security (the fixture is no emitter's
+  // output); left behind, it fails the next migration run's RLS drift check.
+  for (const url of [
+    process.env.ADMIN_DATABASE_URL,
+    process.env.PUBLIC_ADMIN_DATABASE_URL,
+    process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
+  ])
+    await as(url as string, (tx) => tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`));
 });
 
 const EMAIL = "Kim@Example.com";
