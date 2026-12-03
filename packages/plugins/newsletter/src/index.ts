@@ -257,7 +257,6 @@ export default definePlugin<PluginContextTier1>({
   version: "2.0.0",
   tier: 1,
   manifestFormat: 2,
-  schema: {},
   tables: TABLES,
   requestedCapabilities: ["ai_provider", "email", "background_workers", "chat_runner_tools"],
   /**

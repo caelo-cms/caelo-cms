@@ -223,7 +223,6 @@ export default definePlugin({
     "ai_provider",
     "background_workers",
   ],
-  schema: {},
   tables: SITE_SEARCH_TABLES,
   publicOperations: [
     {

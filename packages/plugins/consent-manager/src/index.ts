@@ -322,7 +322,6 @@ export default definePlugin<PluginContextTier1>({
   ],
 
   manifestFormat: 2,
-  schema: {},
   /**
    * Epic #1893 — every table once, with its direction
    * (docs/plugin-tables.md). The names are the format-1 names, so the

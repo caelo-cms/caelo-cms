@@ -112,7 +112,6 @@ export default definePlugin<PluginContextTier1>({
   },
   requires: ["email"],
   capabilityConstraints: { email: { maxDailySends: MAX_DAILY_MAILS } },
-  schema: {},
   tables: FORMS_TABLES,
   mails: formsMails,
   /** Visitor-facing surface (default deny). */
