@@ -23,8 +23,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { PRECISE_KINDS } from "@caelo-cms/shared";
-import { isSitemapPart, sitemapPartIn } from "@caelo-cms/static-generator";
-import { OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
+import { isSitemapPart, loadChanges, sitemapPartIn } from "@caelo-cms/static-generator";
+import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881-${Date.now().toString(36)}`;
 const STEPS = Number(process.env.CAELO_ORACLE_STEPS ?? "8");
@@ -294,6 +294,43 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
       delete process.env.CAELO_STAGE_SAMPLE_PAGES;
     }
   }, 300_000);
+
+  it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
+    await site.stage();
+    const drain = () =>
+      site.run<{ mark: string | null }>("stage_build.drain_changes", {
+        targetId: site.stagingTargetId,
+      });
+    await site.body(site.ids.team as string, "The team, drained by the Stage", null);
+    const { mark } = await drain();
+    // Between the Stage's drain and its plan, a change lands and the tick
+    // drains it: the build may have read the data before it.
+    await site.body(
+      site.ids.about as string,
+      "About us, drained by the tick",
+      site.ids.team ?? null,
+    );
+    await drain();
+    const keys = (await site.sql(
+      (tx) => tx`SELECT key, seq::text AS seq FROM stage_changed_keys
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { key: string; seq: string }[];
+    const planned = await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
+      loadChanges(tx, site.stagingTargetId, mark),
+    );
+    const upTo = (k: { seq: string }) => BigInt(k.seq) <= BigInt(mark ?? "0");
+    expect(keys.some((k) => !upTo(k))).toBe(true);
+    expect([...planned.keys].sort()).toEqual(
+      keys
+        .filter((k) => upTo(k) && !k.key.startsWith("full:"))
+        .map((k) => k.key)
+        .sort(),
+    );
+    expect(planned.throughSeq).not.toBeNull();
+    expect(BigInt(planned.throughSeq ?? "0") <= BigInt(mark ?? "0")).toBe(true);
+    // The next Stage drains both and builds both pages.
+    await site.expectOracleEquals(await site.stage());
+  }, 180_000);
 
   it(`a seeded random sequence of ${STEPS} mutations (seed ${SEED})`, async () => {
     let state = SEED;

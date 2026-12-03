@@ -10,17 +10,20 @@
  */
 
 import { expect } from "bun:test";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { PluginRenderReads, resetCollectionStores } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { resolveGeneratorCli, runGenerator } from "../../deploy/generator-subprocess.js";
+import { LocalVolumeAdapter, setMediaStorage } from "../../media/storage.js";
 import { setDeployBridge } from "../../ops/deploy.js";
 import { registerAdminOps } from "../../register.js";
+import { TEST_MEDIA_DIGEST } from "./media-digest.js";
 import { pinSiteBaseUrl } from "./site-base-url.js";
 import { pinSiteLanguage } from "./site-language.js";
 
@@ -61,6 +64,7 @@ export class OracleSite {
   menuListId = "";
   headerModuleId = "";
   templateId = "";
+  layoutId = "";
   root = "";
   stagingTargetId = "";
   readonly #restore: (() => Promise<void>)[] = [];
@@ -79,6 +83,8 @@ export class OracleSite {
     setDeployBridge({ registry, adapter });
     const site = new OracleSite(prefix, adapter, registry);
     site.root = await mkdtemp(join(tmpdir(), `${prefix}-`));
+    // The library's files, where the build reads them (MEDIA_ROOT_DIR below).
+    setMediaStorage(new LocalVolumeAdapter(join(site.root, "media")));
     site.#restore.push(await pinSiteBaseUrl(ADMIN_URL, BASE));
     site.#restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
     for (const [name, value] of [
@@ -123,6 +129,37 @@ export class OracleSite {
     });
     await rm(this.root, { recursive: true, force: true });
     await this.adapter.close();
+  }
+
+  /** An image in the media library, its file where the build reads it. */
+  async media(name: string): Promise<string> {
+    const sha256 = createHash("sha256").update(`${this.prefix}${name}`).digest("hex");
+    const storageKey = `${this.prefix}/${sha256}.webp`;
+    const file = join(this.root, "media", storageKey);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, `bytes of ${name}`);
+    const { assetId } = await this.run<{ assetId: string }>("media.upload", {
+      sha256,
+      originalName: `${this.prefix}-${name}.png`,
+      mime: "image/png",
+      sizeBytes: 10,
+      width: 1280,
+      height: 720,
+      alt: name,
+      storageKey,
+      variants: [
+        {
+          variant: "webp-1200",
+          format: "webp",
+          width: 1200,
+          height: 675,
+          sizeBytes: 10,
+          storageKey,
+          digest: TEST_MEDIA_DIGEST,
+        },
+      ],
+    });
+    return assetId;
   }
 
   /** Now, as the change journal dates its rows. */
@@ -238,6 +275,7 @@ export class OracleSite {
         { name: "content", displayName: "Content", position: 1 },
       ],
     });
+    this.layoutId = layoutId;
     const lists = await this.run<{ lists: { id: string }[] }>("lists.upsert_many", {
       lists: [this.menu([])],
     });
@@ -383,6 +421,7 @@ export class OracleSite {
     };
     // As a Stage runs it: the generator in its own process, its plugin calls
     // answered by this process's plugin host.
+    const pluginReads = new PluginRenderReads();
     const built = await runGenerator(this.registry, this.adapter, ORACLE_SYS, {
       cliPath: resolveGeneratorCli(),
       runId,
@@ -396,7 +435,7 @@ export class OracleSite {
         targetId: ORACLE_TARGET_ID,
         force: "the oracle builds every page",
         keysThrough: null,
-        pluginReads: new PluginRenderReads(),
+        pluginReads,
       },
     });
     if (!built.ok) throw new Error(`the oracle build failed: ${built.message} ${built.stderr}`);
@@ -423,6 +462,35 @@ export class OracleSite {
       runId,
     );
     expect(record).toEqual(oracle);
+    // Review of #1927 — the record's facts too: the site key, the facts by
+    // read key, the sitemap parts' hashes; what plugins read covers the
+    // oracle's (a Stage keeps its base's reads besides its own).
+    const [state] = (await this.sql(
+      (tx) => tx`SELECT site_key_parts, build_facts, plugin_reads FROM stage_build_state
+                 WHERE target_id = ${this.stagingTargetId}::uuid`,
+    )) as {
+      site_key_parts: Record<string, string>;
+      build_facts: { keyFacts: unknown; siteFiles: unknown };
+      plugin_reads: Record<string, { tables: string[]; coreOps: string[] }>;
+    }[];
+    const summary = built.result.record;
+    // The target part names the target (the oracle builds for one of its own).
+    const { target: _stage, ...stagedParts } = state?.site_key_parts ?? {};
+    const { target: _oracle, ...oracleParts } = summary?.siteKey.parts ?? {};
+    expect({
+      siteKeyParts: stagedParts,
+      keyFacts: state?.build_facts.keyFacts,
+      siteFiles: state?.build_facts.siteFiles,
+    }).toEqual({
+      siteKeyParts: oracleParts,
+      keyFacts: summary?.keyFacts,
+      siteFiles: summary?.siteFiles,
+    });
+    for (const [plugin, reads] of Object.entries(pluginReads.toJSON())) {
+      const stored = state?.plugin_reads[plugin];
+      for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
+      for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
+    }
     await this.sql(async (tx) => {
       await tx`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;

@@ -482,6 +482,33 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(JSON.stringify(r)).toContain("Stage again");
   });
 
+  it("a sample check that finds a kept page off its record builds every page through a fresh upload (review of #1927)", async () => {
+    await ok("deploy.trigger", { targetName: "staging", repoRoot: testRoot });
+    // The record claims every kept page built to other bytes.
+    await withSql(
+      (tx) => tx`UPDATE stage_page_records SET files = jsonb_set(files, '{0,hash}', '"planted"')
+                 WHERE target_id = (SELECT id FROM deploy_targets WHERE name = 'staging') AND built`,
+    );
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1000";
+    try {
+      const out = await ok<{ runId: string; buildPlan: { kind: string; cause?: string } | null }>(
+        "deploy.trigger",
+        { targetName: "staging", repoRoot: testRoot },
+      );
+      expect(out.buildPlan?.kind).toBe("full");
+      expect(out.buildPlan?.cause).toMatch(/sample check|while the Stage built/);
+      const [run] = (await withSql(
+        (tx) => tx`SELECT publish_summary FROM deploy_runs WHERE id = ${out.runId}::uuid`,
+      )) as { publish_summary: { stagingLocation: string } }[];
+      // The second build's upload filled the slot: every page is there.
+      expect(
+        slots.objects.get(`${run?.publish_summary.stagingLocation}/${PAGE_SLUG}/index.html`),
+      ).toBeDefined();
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  });
+
   it("#1003 a Stage and a Publish live record where their time went, step by step", async () => {
     const staged = await ok<{ runId: string; phases: { phase: string; ms: number }[] }>(
       "deploy.trigger",

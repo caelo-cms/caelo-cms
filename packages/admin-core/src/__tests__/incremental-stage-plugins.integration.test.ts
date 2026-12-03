@@ -13,6 +13,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
@@ -109,6 +111,56 @@ beforeAll(async () => {
       SELECT group_id, ${site.ids.ueber}::uuid, 'de', 'up_to_date', now()
       FROM plugin_international_site.page_variants WHERE page_id = ${site.ids.about}::uuid`;
   });
+  // Review of #1927 — a story whose JSON-LD names a library image its HTML
+  // does not show (the seo plugin maps the poster property to `image`).
+  const poster = await site.media("poster");
+  const { templateId } = await site.run<{ templateId: string }>("templates.create", {
+    newPageType: {
+      slug: `${PFX}-story`,
+      name: "story",
+      purpose: "Story pages of the test site",
+      collection: true,
+      properties: [{ name: "poster", label: "Poster", type: "media" }],
+      vocabularies: [],
+    },
+    slug: `${PFX}-story-tpl`,
+    displayName: `${PFX} story`,
+    html: '<!doctype html><html><head><title>T</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>',
+    css: "",
+    layoutId: site.layoutId,
+  });
+  await site.run("template_blocks.set", {
+    templateId,
+    blocks: [{ name: "content", displayName: "Content", position: 0 }],
+  });
+  site.ids.story = (
+    await site.run<{ pageId: string }>("pages.create", {
+      slug: `${PFX}-story`,
+      title: "Page story",
+      shortTitle: "story",
+      pageType: `${PFX}-story`,
+      status: "published",
+      properties: { poster: `caelo:media/${poster}` },
+    })
+  ).pageId;
+  await site.run("pages_seo.autofill_many", {
+    items: [{ pageId: site.ids.story, metaDescription: "About the story." }],
+  });
+  await site.sql(
+    (tx) =>
+      tx`UPDATE pages SET first_published_at = now() - interval '2 days' WHERE id = ${site.ids.story}::uuid`,
+  );
+  const mapped = await runPluginOperation({
+    invocation: { origin: "system", actorId: ORACLE_SYS.actorId },
+    pluginSlug: "seo",
+    operationName: "set_schema_mappings_many",
+    args: {
+      mappings: [
+        { pageType: `${PFX}-story`, schemaType: "Article", roles: { image: "prop:poster" } },
+      ],
+    },
+  });
+  if (!mapped.ok) throw new Error(`set_schema_mappings_many: ${mapped.error.message}`);
 }, 300_000);
 
 afterAll(async () => {
@@ -130,13 +182,38 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
   it("the first Stage", async () => {
     const plan = await mutateAndCompare(async () => {});
     expect(plan.kind).toBe("full");
+    // The first build makes the share images' renditions (media variants),
+    // a kind the Stage does not follow page by page: the next one builds
+    // every page once more, and names it.
+    expect(await mutateAndCompare(async () => {})).toMatchObject({
+      kind: "full",
+      cause: expect.stringContaining("media file"),
+    });
   }, 300_000);
 
   it("nothing changed: nothing is built", async () => {
-    expect(await mutateAndCompare(async () => {})).toMatchObject({
-      kind: "incremental",
-      rendered: 0,
-    });
+    // No sample: every page is kept, the story too, whose JSON-LD image
+    // only its entries name (review of #1927).
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      expect(await mutateAndCompare(async () => {})).toMatchObject({
+        kind: "incremental",
+        rendered: 0,
+      });
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+    const story = readFileSync(
+      join(site.root, "output/staging/current", `${PFX}-story`, "index.html"),
+      "utf8",
+    );
+    const graph =
+      /<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(story)?.[1] ?? "";
+    const image = /\/(_assets\/[^"]+)"/.exec(graph)?.[1];
+    expect(image).toBeDefined();
+    // The kept story's image is part of the build (the oracle also
+    // compared the file lists).
+    expect(existsSync(join(site.root, "output/staging/current", image as string))).toBe(true);
   }, 300_000);
 
   it("one page's content", async () => {

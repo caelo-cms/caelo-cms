@@ -29,7 +29,7 @@ export {
 // assembled from every built page's entries, and how a Stage plans.
 export type { PageEntries } from "./build-record/entries.js";
 export type { PlanReason, StagePlan } from "./build-record/plan.js";
-export { stageConsumerName } from "./build-record/record-io.js";
+export { loadChanges, stageConsumerName } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH } from "./build-record/site-key.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
