@@ -2084,11 +2084,8 @@ export interface PluginQuery {
    * on several rows: 10,000 single updates cost minutes of database time,
    * the same rows in ten calls seconds.
    *
-   * On `ctx.adminQuery` (private rows) the call is one change: one
-   * snapshot for all rows, one undo step, and from a chat it lands on the
-   * chat's branch like `update`. On `ctx.query` (public, visitor data) it
-   * writes the live rows directly, with no snapshot or undo, like `update`
-   * there.
+   * The call is one change: one snapshot for all rows, one undo step,
+   * and from a chat it lands on the chat's branch like `update`.
    *
    * @example
    * ```ts
@@ -2591,9 +2588,9 @@ export type PluginInvocationOrigin =
   | "visitor"
   | "system"
   /** #1843 — core calls the plugin's content-feed handler, or reads for
-   *  it ({@link PluginInvocation.feed} says which feed): it never writes a
-   *  public table, which visitors would see before Publish live, and it
-   *  reads no core content itself. A stage-feed call (at a Stage or in its
+   *  it ({@link PluginInvocation.feed} says which feed): it never writes
+   *  what visitors would see before Publish live, and it reads no core
+   *  content itself. A stage-feed call (at a Stage or in its
    *  full pass) may write its collections and private storage on main; a
    *  draft-feed call writes private storage on the change's line and no
    *  collection. */
@@ -3237,8 +3234,8 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * the host validates the body against `input` before the handler
    * runs, refuses a write without a proof-of-work bound to
    * `<slug>.<name>` unless the entry says `captcha: "none"`, applies
-   * `rateLimit`, and lets `ctx.query` touch only the `reads` / `writes`
-   * tables. A handler that refuses the visitor throws a
+   * `rateLimit`, and lets the declared `run` touch only the `reads` /
+   * `writes` tables. A handler that refuses the visitor throws a
    * `PublicOperationError` (answered `Rejected`); any other error is a
    * failure. Visitors get only the error kind and a request id.
    *

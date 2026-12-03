@@ -203,8 +203,8 @@ export interface IndexedStorageManifest {
 }
 
 /**
- * For a plugin's unit tests: `inner` (a fake `ctx.query` or
- * `ctx.adminQuery`) with the host's read rule in front of `list()` and
+ * For a plugin's unit tests: `inner` (a fake `ctx.adminQuery`, or of the
+ * gateway's handle on the outside twins) with the host's read rule in front of `list()` and
  * of `upsert()`, whose key the host reads the same way (#1659). A read no
  * index of the manifest can drive throws the message the host's storage
  * operation fails with, so a test that reaches the read fails before the

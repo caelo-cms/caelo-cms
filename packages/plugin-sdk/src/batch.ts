@@ -14,8 +14,8 @@
  * stored data, aggregating a week of queries) belongs here instead of
  * being chunked across scheduler ticks.
  *
- * What a batch sees: `ctx.query`, `ctx.adminQuery` (shipped plugins with
- * the grant), `ctx.privateFiles` (shipped plugins with the grant),
+ * What a batch sees: `ctx.adminQuery` (shipped plugins), `ctx.privateFiles`
+ * (shipped plugins with the grant),
  * `ctx.config`, `ctx.collections`, `ctx.api`. Nothing that sends mail,
  * calls an AI or reaches the network. An installed plugin's private
  * storage is author data and reaches only a call made for an author, so

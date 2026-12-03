@@ -203,7 +203,7 @@ export interface PluginHostInfra {
   /**
    * #1329 — the staging site's public database (cms_public_staging) as a
    * public-only adapter connected as admin_role: every load provisions a
-   * plugin's public tables there too (public-schemas.ts). The admin process
+   * plugin's outside tables there too (tables/provision.ts). The admin process
    * always has one (apps/admin query.ts refuses to start without it);
    * tests and tooling that never touch the staging database leave it out.
    */
