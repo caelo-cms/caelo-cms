@@ -43,6 +43,12 @@ export function linkEnvOfTarget(env: "dev" | "staging" | "production"): LinkRend
 export interface BuildLinkIndex extends SiteLinkIndex {
   /** The page's title, or null when unknown. */
   titleOf(pageId: string): string | null;
+  /**
+   * #1875 — the variant the page's references resolve in (its language), or
+   * null: two pages of one variant get the same resolution of every
+   * reference (`forPage`).
+   */
+  variantOf(pageId: string): string | null;
 }
 
 /**
@@ -80,5 +86,6 @@ export async function loadBuildLinkIndex(
       ...(pageVariants ? { pageVariants } : {}),
     }),
     titleOf: (pageId) => titles.get(pageId) ?? null,
+    variantOf: (pageId) => pageVariants?.get(pageId)?.variant ?? null,
   };
 }

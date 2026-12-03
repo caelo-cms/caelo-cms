@@ -86,6 +86,9 @@
  * one rendered without a resolver, and `link-ref-malformed:<text>` for
  * text that starts like a reference but breaks the grammar (see
  * `link-refs.ts`).
+ * #1875: `template-unparseable:<what Mustache says>` for a module template
+ * Mustache cannot parse (an unclosed section or tag); the module renders as
+ * a `caelo:missing` comment, a Stage reports it, Publish live refuses it.
  * The chat-runner diag pass + editor missing-content surface read
  * these literal strings; any rename is a silent regression for them.
  *
@@ -395,6 +398,20 @@ export function caeloMissingComment(reason: string): string {
 
 const comment = caeloMissingComment;
 
+/** #1875 — marker kind of a module template Mustache cannot parse. */
+export const TEMPLATE_UNPARSEABLE = "template-unparseable";
+
+/** #1875 — whether `marker` says a module template could not be parsed (its module renders as nothing). */
+export function isTemplateUnparseableMarker(marker: string): boolean {
+  return marker.startsWith(`${TEMPLATE_UNPARSEABLE}:`);
+}
+
+/** The marker of a template Mustache refused: its message, on one line, at most 160 characters. */
+function templateUnparseableMarker(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  return `${TEMPLATE_UNPARSEABLE}:${message.replace(/\s+/g, " ").trim().slice(0, 160)}`;
+}
+
 /**
  * `missingSlots` marker prefix for a `module` / `module-list` ref the
  * caller gave the engine no partial for — it rendered without the
@@ -664,7 +681,22 @@ export function renderTemplate(input: RenderTemplateInput): RenderTemplateOutput
     literals.push(text);
     return `${literalPrefix}${literals.length - 1}__`;
   });
-  let rendered = renderMustache(shielded, view, keys);
+  let rendered: string;
+  try {
+    rendered = renderMustache(shielded, view, keys);
+  } catch (e) {
+    // #1875 review (CLAUDE.md §2, #1604) — a template Mustache cannot parse
+    // (an unclosed section or tag) is the site's content, never a reason to
+    // stop a Stage or a reference check: the module renders as a loud
+    // comment, and the marker is a render failure Publish live refuses.
+    // Nothing of the module ships, so none of its values does.
+    const marker = templateUnparseableMarker(e);
+    return {
+      html: caeloMissingComment(TEMPLATE_UNPARSEABLE),
+      missingSlots: [...missing, marker],
+      pluginValues: false,
+    };
+  }
   if (literals.length > 0) {
     rendered = replaceKeys(rendered, literalPrefix, (_key, i) => literals[i]);
   }

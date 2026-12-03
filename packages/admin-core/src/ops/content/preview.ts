@@ -75,6 +75,7 @@ import {
   injectSeoIntoHead,
   isFieldPathMarker,
   isListFailureMarker,
+  isTemplateUnparseableMarker,
   isValueBreaksMarkupMarker,
   linkMarkersOf,
   listThemeCssVarNames,
@@ -662,6 +663,9 @@ async function renderPreview(
       fieldPathMarkers.push(...result.missingSlots.filter(isFieldPathMarker));
       // #1748 — a value that breaks the markup around it renders as written.
       fieldPathMarkers.push(...result.missingSlots.filter(isValueBreaksMarkupMarker));
+      // #1875 — a template Mustache cannot parse renders as nothing; the
+      // Stage reports it and Publish live refuses it, so it shows here too.
+      fieldPathMarkers.push(...result.missingSlots.filter(isTemplateUnparseableMarker));
       withheldNestedMarkers.push(...result.missingSlots.filter(isWithheldNestedMarker));
       // Every module the recursion touched gets its CSS/JS staged (the
       // composer dedupes by moduleId, issue #158) through a virtual
@@ -1114,6 +1118,8 @@ async function renderPreview(
         ...fieldPathMarkers,
         ...composed.moduleFailures.map((f) => f.reason).filter(isFieldPathMarker),
         ...composed.moduleFailures.map((f) => f.reason).filter(isValueBreaksMarkupMarker),
+        // #1875 — a layout module whose template cannot be parsed.
+        ...composed.moduleFailures.map((f) => f.reason).filter(isTemplateUnparseableMarker),
       ]),
       // #1708 — a withheld module nested in a field: left out here as in
       // the build, which reports it; Publish live refuses it.
