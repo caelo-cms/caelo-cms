@@ -205,6 +205,16 @@ async function preview(pageId: string): Promise<{ html: string; calls: ListResol
 
 const buildRoots: string[] = [];
 
+/**
+ * The build's plugin services without the content feed. This file calls
+ * the generator inside a transaction of its own with a run id no Stage
+ * recorded, which the feed's delivery cannot join (a Stage's feed reads in
+ * transactions of its own, and records against the Stage's deploy run).
+ * What is under test here is list and link resolution; the feed's delivery
+ * of a Stage is content-feed.integration's and collections-stage's.
+ */
+const buildServices = { ...localBuildPluginServices, hasFeedSubscribers: async () => false };
+
 /** A staging build of the whole site: its build dir and list_resolve calls. */
 async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
   const root = mkdtempSync(join(tmpdir(), "caelo-t1307-"));
@@ -224,7 +234,7 @@ async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
     generateSite({
       publishAt: new Date().toISOString(),
       tx,
-      plugins: localBuildPluginServices,
+      plugins: buildServices,
       target,
       runId,
       repoRoot: root,

@@ -199,6 +199,16 @@ function buildTarget(env: "staging" | "production"): DeployTarget {
   };
 }
 
+/**
+ * The build's plugin services without the content feed. This file calls
+ * the generator inside a transaction of its own with a run id no Stage
+ * recorded, which the feed's delivery cannot join (a Stage's feed reads in
+ * transactions of its own, and records against the Stage's deploy run).
+ * What is under test here is list and link resolution; the feed's delivery
+ * of a Stage is content-feed.integration's and collections-stage's.
+ */
+const buildServices = { ...localBuildPluginServices, hasFeedSubscribers: async () => false };
+
 /** Build the site; returns the build dir. */
 async function build(runId: string, env: "staging" | "production" = "staging"): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "caelo-link-resolve-"));
@@ -207,7 +217,7 @@ async function build(runId: string, env: "staging" | "production" = "staging"): 
     generateSite({
       publishAt: new Date().toISOString(),
       tx,
-      plugins: localBuildPluginServices,
+      plugins: buildServices,
       target: buildTarget(env),
       runId,
       repoRoot: root,
