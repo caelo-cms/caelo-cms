@@ -288,8 +288,8 @@ const convertOp = defineOperation({
   },
 });
 
-/** Register the history copy's operations (and the legacy step's it reuses); idempotent. */
-export function registerLegacyHistoryOps(registry: OperationRegistry): void {
+/** Register the history copy's own operations; idempotent. */
+function registerLegacyHistoryOps(registry: OperationRegistry): void {
   for (const op of [scanOp, releaseOp, convertOp]) {
     if (!registry.has(op.name)) registry.register(op as OperationDefinition<unknown, unknown>);
   }
