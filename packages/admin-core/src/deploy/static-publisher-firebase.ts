@@ -440,12 +440,8 @@ async function releasePluginDataVersion(args: {
   });
   const versionName = created.name;
   const versionId = versionName.split("/").pop() ?? "";
-  const populate = await firebaseFetch<PopulateFilesResponse>(
-    `sites/${site}/versions/${versionId}:populateFiles`,
-    { method: "POST", body: JSON.stringify({ files: filesMap }), token: await token() },
-  );
-  const required = new Set(populate.uploadRequiredHashes ?? []);
-  const toUpload = [...replaced.entries()].filter(([hash]) => required.has(hash));
+  const populate = await populateAll(site, versionId, filesMap, token);
+  const toUpload = [...replaced.entries()].filter(([hash]) => populate.required.has(hash));
   await runBatched(toUpload, PARALLEL_UPLOADS, async ([hash, gzipped]) => {
     await uploadGzippedFile(populate.uploadUrl, hash, gzipped, await token());
   });
@@ -537,11 +533,8 @@ async function releaseAsTarget(args: {
   // populateFiles — the server returns which hashes still need upload.
   // That is at most the patched robots.txt: every other file is already
   // content-addressed in the site's storage from the staging upload.
-  const populate = await firebaseFetch<PopulateFilesResponse>(
-    `sites/${site}/versions/${versionId}:populateFiles`,
-    { method: "POST", body: JSON.stringify({ files: filesMap }), token: await token() },
-  );
-  const required = new Set(populate.uploadRequiredHashes ?? []);
+  const populate = await populateAll(site, versionId, filesMap, token);
+  const required = populate.required;
   if (required.has(robotsSha256)) {
     await uploadGzippedFile(populate.uploadUrl, robotsSha256, robotsGzipped, await token());
   }
@@ -580,6 +573,55 @@ const POPULATE_BATCH_BYTES = 16 * 1024 * 1024;
 
 /** `populateFiles` calls in flight at once (firebase-tools: 10). */
 export const PARALLEL_POPULATES = 10;
+
+/**
+ * #1884 — tell Hosting every file of a new version that copies files it
+ * already stores (Publish live, rollback, a plugin-data release): a version
+ * is a complete file set, so every path is named. In `populateFiles`
+ * requests of at most {@link POPULATE_BATCH} entries, Hosting's maximum,
+ * {@link PARALLEL_POPULATES} at once; one request carried all of them before
+ * (50,000 at the target site size). Returns the upload URL and every hash
+ * Hosting still needs.
+ *
+ * Still one entry per file: a one-page change at 50,000 pages is 50 calls.
+ * `versions.clone` (a copy of a version with include/exclude filters) could
+ * make it one if `populateFiles` may then overwrite a path of the clone; the
+ * documentation does not say, and it is not tested yet (#1884: it needs a
+ * throwaway Hosting site, which this change had no access to).
+ */
+async function populateAll(
+  site: string,
+  versionId: string,
+  filesMap: Readonly<Record<string, string>>,
+  token: AccessToken,
+): Promise<{ uploadUrl: string; required: Set<string> }> {
+  const entries = Object.entries(filesMap);
+  const lanes = new UploadLanes(PARALLEL_POPULATES);
+  const required = new Set<string>();
+  let uploadUrl: string | null = null;
+  const batches: Record<string, string>[] = [];
+  for (let at = 0; at < entries.length; at += POPULATE_BATCH) {
+    batches.push(Object.fromEntries(entries.slice(at, at + POPULATE_BATCH)));
+  }
+  await Promise.all(
+    batches.map((files) =>
+      lanes.run(async () => {
+        const populate = await firebaseFetch<PopulateFilesResponse>(
+          `sites/${site}/versions/${versionId}:populateFiles`,
+          { method: "POST", body: JSON.stringify({ files }), token: await token() },
+        );
+        uploadUrl = populate.uploadUrl;
+        for (const h of populate.uploadRequiredHashes ?? []) required.add(h);
+      }),
+    ),
+  );
+  if (uploadUrl === null) {
+    throw new Error(
+      `static-publisher-firebase: version ${versionId} was populated with no file. A build always has files: Stage again.`,
+    );
+  }
+  return { uploadUrl, required };
+}
 
 /**
  * Gzipped bytes the upload holds at once: the batch being filled, the

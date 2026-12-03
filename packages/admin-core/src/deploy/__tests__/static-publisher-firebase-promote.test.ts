@@ -1037,3 +1037,71 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     expect(fake.versions.size).toBe(0);
   });
 });
+
+describe("firebaseHostingPublisher — Publish live and rollback in batches (#1884)", () => {
+  /** A staged version of `n` pages, as a Stage finalized it. */
+  function stagedVersion(channel: string, n: number, label: string): string {
+    const files: Record<string, string> = { "/robots.txt": "staging-robots" };
+    for (let i = 0; i < n; i += 1) files[`/p${i}/index.html`] = `${label}-${i}`;
+    fake.seedVersion(
+      channel,
+      { headers: [{ glob: "**", headers: { "X-Robots-Tag": "noindex" } }] },
+      files,
+    );
+    return fake.lastFinalized as string;
+  }
+
+  it("no populateFiles request carries more than 1,000 entries; several run at once", async () => {
+    const { firebaseHostingPublisher, POPULATE_BATCH, PARALLEL_POPULATES } = await import(
+      "../static-publisher-firebase.js"
+    );
+    fake.latencyMs = 10;
+    const staged = stagedVersion("runid-big", 2_500, "a");
+    await firebaseHostingPublisher.promoteToProduction({
+      sourceLocation: staged,
+      sourceRunId: "run-big",
+      sourceBuildDir: buildDir,
+      fromTarget: STAGING,
+      toTarget: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+    });
+    expect(fake.populateSizes).toHaveLength(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.peakPopulates).toBeGreaterThan(1);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    // Every page is in the live version, robots.txt replaced.
+    const live = fake.liveVersion();
+    expect(Object.keys(live.files)).toHaveLength(2_501);
+    expect(live.files["/p2499/index.html"]).toBe("a-2499");
+    expect(live.files["/robots.txt"]).not.toBe("staging-robots");
+  });
+
+  it("a rollback after a later Publish live restores the earlier live files", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const promote = (sourceLocation: string, runId: string) =>
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation,
+        sourceRunId: runId,
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: PRODUCTION,
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      });
+    const first = await promote(stagedVersion("runid-a", 1_200, "a"), "run-a");
+    const firstFiles = { ...fake.liveVersion().files };
+    await promote(stagedVersion("runid-b", 1_200, "b"), "run-b");
+    expect(fake.liveVersion().files["/p0/index.html"]).toBe("b-0");
+    await firebaseHostingPublisher.rollback({
+      targetBuildId: "run-a",
+      sourceBuildDir: buildDir,
+      target: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+      sourceLocation: first.location,
+    });
+    expect(fake.liveVersion().files).toEqual(firstFiles);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(1_000);
+  });
+});

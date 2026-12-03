@@ -16,6 +16,7 @@
  */
 
 import { Writable } from "node:stream";
+import { crc32cBase64 } from "../../deploy/crc32c.js";
 
 /** Options an upload was given, as the publisher passes them. */
 interface UploadOptions {
@@ -91,11 +92,12 @@ async function asWrite(bucket: MockBucket, run: () => void): Promise<void> {
 
 /** A handle on object `key` of `bucket`, stored or not (as `bucket.file(key)` gives one). */
 export function makeFile(bucket: MockBucket, key: string): MockFile {
+  // Cloud Storage keeps every object's CRC32C, sent along or not.
   const store = (body: Buffer, opts?: UploadOptions) => {
     bucket.files.set(key, {
       ...f,
       body,
-      metadata: { contentType: opts?.contentType, ...opts?.metadata },
+      metadata: { contentType: opts?.contentType, ...opts?.metadata, crc32c: crc32cBase64(body) },
     });
   };
   const f: MockFile = {
@@ -190,7 +192,11 @@ export function makeBucket(name: string, opts: { latencyMs?: number } = {}): Moc
         bucket.files.set(opts.destination, {
           ...makeFile(bucket, opts.destination),
           body: Buffer.from(body),
-          metadata: { contentType: opts.contentType, ...opts.metadata },
+          metadata: {
+            contentType: opts.contentType,
+            ...opts.metadata,
+            crc32c: crc32cBase64(Buffer.from(body)),
+          },
         });
       });
     },

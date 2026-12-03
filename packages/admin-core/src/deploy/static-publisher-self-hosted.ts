@@ -26,12 +26,18 @@
  * delivery), so promote, rollback and plugin-data builds work on complete
  * trees as before. The build's internal files (asset references, parity
  * digests) never reach `current/`.
+ *
+ * #1877 / #1884 — nothing is copied: `current/` names the build's files by
+ * hard links, promote's overlay and a plugin-data build name their source
+ * build's files the same way, and a file that changes is a new file renamed
+ * over the old name. A build directory is never written into once it is
+ * complete, so the archive a rollback restores stays as it was.
  */
 
 import { existsSync } from "node:fs";
 import {
   copyFile,
-  type FileHandle,
+  link,
   mkdir,
   open,
   readdir,
@@ -51,6 +57,7 @@ import {
   isSafeStagedPath,
   parseSiteHeaderSet,
   parseStaticFilesManifest,
+  runBatched,
   SECURITY_HEADERS_BUILD_FILE,
   type SiteHeaderSet,
   STATIC_FILES_MANIFEST_FILE,
@@ -165,7 +172,9 @@ export const selfHostedStaticPublisher: StaticPublisher = {
     // serves byte by byte while the copy runs.
     await rm(overlayDir, { recursive: true, force: true });
     await mkdir(overlayDir, { recursive: true });
-    await copyTreeExcept(sourceBuildDir, overlayDir, ["robots.txt", "routing-manifest.json"]);
+    // #1884 — the overlay names the staged build's files, it does not copy
+    // them: a hard link each, then the two per-target files written anew.
+    await linkTreeExcept(sourceBuildDir, overlayDir, ["robots.txt", "routing-manifest.json"]);
     // The env-level staging noindex lives in robots.txt + the staging
     // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
     // vhost sends no such header, so rewriting robots.txt for the
@@ -328,9 +337,11 @@ export const selfHostedStaticPublisher: StaticPublisher = {
     // rewritten in place (see syncContentsInto).
     await rm(buildDir, { recursive: true, force: true });
     await mkdir(buildDir, { recursive: true });
-    await copyTreeExcept(live.localBuildDir, buildDir, []);
+    // #1884 — links to the live build, and each re-baked file a new file
+    // renamed over its link: the live build's archive stays as it was.
+    await linkTreeExcept(live.localBuildDir, buildDir, []);
     for (const [path, body] of files) {
-      await overwriteExistingFile(insideBuild(buildDir, path), path, body);
+      await replaceExistingFile(insideBuild(buildDir, path), path, body);
     }
     const currentDir = join(dirname(dirname(live.localBuildDir)), "current");
     await mkdir(currentDir, { recursive: true });
@@ -368,15 +379,13 @@ export const selfHostedStaticPublisher: StaticPublisher = {
 };
 
 /**
- * Replaces the contents of a file the build already has. Opening with `r+`
- * (no create flag) makes "the file exists" and "write it" one step, so a
- * path the live build lacks fails here instead of being created between a
- * check and the write.
+ * Replaces a file the build already has with `body`: a new file renamed over
+ * it, so the file it was (a link into the live build's archive) is left as
+ * it was. A path the live build lacks fails instead of being created.
  */
-async function overwriteExistingFile(file: string, path: string, body: Buffer): Promise<void> {
-  let handle: FileHandle;
+async function replaceExistingFile(file: string, path: string, body: Buffer): Promise<void> {
   try {
-    handle = await open(file, "r+");
+    await (await open(file, "r")).close();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(
@@ -385,12 +394,9 @@ async function overwriteExistingFile(file: string, path: string, body: Buffer): 
     }
     throw err;
   }
-  try {
-    await handle.truncate(0);
-    await handle.writeFile(body);
-  } finally {
-    await handle.close();
-  }
+  const temporary = `${file}.caelo-replace-${process.pid}`;
+  await writeFile(temporary, body);
+  await rename(temporary, file);
 }
 
 /** `path` under `dir`, refusing anything that would leave it. */
@@ -502,12 +508,19 @@ async function countFiles(dir: string): Promise<number> {
   return n;
 }
 
+/** Links made at once: a syscall each, on the runtime's worker threads. */
+const LINK_PARALLELISM = 32;
+
 /**
- * Copy every file in `src` into `dst` at the same relative path,
- * skipping the names listed in `exceptNames` at the root level.
+ * Name every file of `src` in `dst` at the same relative path, skipping the
+ * names listed in `exceptNames` at the root level. #1884 — by a hard link
+ * (across filesystems the kernel copies), never by copying the bytes: a
+ * build directory is immutable once written, and whoever changes a file of
+ * `dst` replaces it by a rename ({@link replaceExistingFile}).
  */
-async function copyTreeExcept(src: string, dst: string, exceptNames: string[]): Promise<void> {
+async function linkTreeExcept(src: string, dst: string, exceptNames: string[]): Promise<void> {
   const skip = new Set(exceptNames);
+  const files: string[] = [];
   const walk = async (rel: string): Promise<void> => {
     const entries = await readdir(join(src, rel), { withFileTypes: true });
     for (const entry of entries) {
@@ -516,13 +529,22 @@ async function copyTreeExcept(src: string, dst: string, exceptNames: string[]): 
       if (entry.isDirectory()) {
         await mkdir(join(dst, childRel), { recursive: true });
         await walk(childRel);
-      } else {
-        await mkdir(join(dst, childRel, ".."), { recursive: true });
-        await copyFile(join(src, childRel), join(dst, childRel));
-      }
+      } else files.push(childRel);
     }
   };
   await walk("");
+  await runBatched(files, LINK_PARALLELISM, (rel) => linkFile(join(src, rel), join(dst, rel)));
+}
+
+/** Hard-link `from` at `to`; a copy across filesystems. */
+async function linkFile(from: string, to: string): Promise<void> {
+  try {
+    await link(from, to);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EXDEV" || code === "EPERM") await copyFile(from, to);
+    else throw e;
+  }
 }
 
 /**
