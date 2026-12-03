@@ -314,6 +314,9 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
         `worker off the schedule: ${w.workerName} (cron "${w.cron}": ${w.reason}). The plugin's other workers run; this one runs only after a release of the plugin fixes its pattern.`,
       );
     }
+    // #1845 — current state, for as long as its running release declares them.
+    if (h.runsWithout)
+      lines.push(`runs without part of its release, Publish live refuses: ${h.runsWithout.reason}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
     lines.push(...pluginBackgroundLines(h));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);

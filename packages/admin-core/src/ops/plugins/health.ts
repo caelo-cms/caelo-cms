@@ -29,7 +29,12 @@
  * records so the plugin does not silently vanish.
  */
 
-import { hostInstanceId, LIVE_WINDOW_MS } from "@caelo-cms/plugin-host";
+import {
+  hostInstanceId,
+  LIVE_WINDOW_MS,
+  type RemovedDeclaration,
+  runsWithoutReason,
+} from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -149,6 +154,13 @@ export const pluginHealth = z.object({
   consumerRebuild: z.object({ resumable: z.boolean(), since: z.string() }).nullable(),
   /** #1728 — workers a live server keeps off the schedule, for as long as they are off. */
   unscheduledWorkers: z.array(unscheduledWorker),
+  /**
+   * #1845 — its running release declares fields #1843 removed
+   * (`changeConsumer`, `auditFindingsOperation`): it runs without them, and
+   * Publish live refuses until a version on the content feed is approved.
+   * `reason` says what does not run and the next step. Null otherwise.
+   */
+  runsWithout: z.object({ declarations: z.array(z.string()), reason: z.string() }).nullable(),
   /** The core operations it called and their time (#1390). */
   callCost: callCostSummary,
 });
@@ -276,6 +288,8 @@ export async function readPluginHealth(
     releaseUnapproved: boolean;
     /** The digest of the manifest it asks to have approved. */
     manifestDigest: string | null;
+    /** #1845 — the fields #1843 removed that its running release declares. */
+    runsWithout: readonly RemovedDeclaration[];
   }>,
 ): Promise<Map<string, PluginHealth>> {
   const out = new Map<string, PluginHealth>();
@@ -421,6 +435,10 @@ export async function readPluginHealth(
       consumerBackoff: backoffBySlug.get(p.slug) ?? null,
       consumerRebuild: rebuildBySlug.get(p.slug) ?? null,
       unscheduledWorkers: unscheduledBySlug.get(p.slug) ?? [],
+      runsWithout:
+        p.status === "active" && p.runsWithout.length > 0
+          ? { declarations: [...p.runsWithout], reason: runsWithoutReason(p.runsWithout) }
+          : null,
       callCost: costSummary(costs.filter((c) => c.plugin_slug === p.slug)),
     });
   }

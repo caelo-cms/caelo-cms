@@ -53,3 +53,38 @@ describe("describeStagedPluginProblems", () => {
     expect(m).toContain("Stage again");
   });
 });
+
+describe("#1845 — a plugin that runs without part of its release", () => {
+  const partly = {
+    slug: "old-notes",
+    reason:
+      "its approved release declares changeConsumer … with submit_plugin, and the Owner approves it.",
+    kind: "runs_without" as const,
+  };
+
+  it("blocks Publish live with its own next step, beside one that does not run", () => {
+    const m = describePluginProblems([
+      { slug: "forms", reason: "not running on this server: boom" },
+      partly,
+    ]);
+    expect(m).toContain("an active plugin is not running");
+    expect(m).toContain("an active plugin runs without part of its release");
+    expect(m).toContain('"old-notes" (its approved release declares changeConsumer');
+    expect(m).toContain("reload_plugin");
+    expect(m).toContain("have the Owner approve it");
+    const only = describePluginProblems([partly]);
+    expect(only).not.toContain("not running");
+    expect(only).not.toContain("reload_plugin");
+    expect(only).toContain("Stage again");
+  });
+
+  it("says a Stage built meanwhile lacks its checks, and refuses that Stage", () => {
+    const staged = describeStagedPluginProblems([partly]);
+    expect(staged).toContain("ran without part of its release");
+    expect(staged).toContain("Publish live will refuse this Stage");
+    expect(staged).not.toContain("lacks what they add");
+    const stale = stagedWithoutPlugins([partly]);
+    expect(stale).toContain("its audit lacks that plugin's checks");
+    expect(stale).toContain("Stage again");
+  });
+});

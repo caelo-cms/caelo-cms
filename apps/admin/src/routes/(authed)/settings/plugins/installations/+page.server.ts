@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { activateApprovedExternalPlugin, pluginManifest } from "@caelo-cms/plugin-host";
+import {
+  activateApprovedExternalPlugin,
+  pluginManifest,
+  removedDeclarationsOf,
+  runsWithoutReason,
+  withoutRemovedDeclarations,
+} from "@caelo-cms/plugin-host";
 import {
   adminPanelOperations,
   externalCapabilityRefusal,
@@ -43,7 +49,10 @@ export const load: PageServerLoad = async ({ locals }) => {
   ).installations;
   return {
     installations: rows.map((row) => {
-      const manifest = pluginManifest.parse(row.manifest);
+      // #1845 — a version approved before #1843 may still declare a field
+      // it removed: the page shows it all the same, and says so.
+      const manifest = pluginManifest.parse(withoutRemovedDeclarations(row.manifest));
+      const removed = removedDeclarationsOf(row.manifest);
       return {
         ...row,
         manifest,
@@ -56,6 +65,12 @@ export const load: PageServerLoad = async ({ locals }) => {
           ),
           // #1737 — a declaration no runtime-installed plugin can make yet.
           ...externalDeclarationRefusals(manifest),
+          // #1845 — a running version runs without them; another is refused.
+          removed.length > 0
+            ? row.status === "active"
+              ? `Runs without part of this version: ${runsWithoutReason(removed)}`
+              : `This version declares ${removed.join(" and ")}, which Caelo removed (#1843): it cannot be approved. Submit a version on the content feed.`
+            : null,
           // A URL slot no runtime-installed plugin can claim (Q7 A).
           ...(manifest.urlContributions ?? []).map((claim) =>
             externalUrlSlotRefusal(claim.slot, manifest.urlTables !== undefined),

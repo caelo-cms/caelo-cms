@@ -7,6 +7,7 @@ import {
   inactiveRequiredPlugins,
   measureSubmittedFeedCost,
   requirementsMessage,
+  withoutRemovedDeclarations,
 } from "@caelo-cms/plugin-host";
 import {
   externalArtifactDigest,
@@ -590,7 +591,11 @@ export const getApprovedPluginInstallationOp = defineOperation({
       sql`SELECT id::text AS id, capability FROM plugin_capability_grants WHERE plugin_id=${row.plugin_id}::uuid AND artifact_digest=${row.artifact_digest} AND revoked_at IS NULL ORDER BY id`,
     )) as unknown as { id: string; capability: z.infer<typeof pluginCapability> }[];
     validateSelectedGrants(
-      pluginManifest.parse(row.manifest_json),
+      // #1845 — the running artifact may still declare a field #1843
+      // removed; it runs without it (plugin-host removed-declarations.ts).
+      pluginManifest.parse(
+        row.status === "active" ? withoutRemovedDeclarations(row.manifest_json) : row.manifest_json,
+      ),
       grants.map((g) => g.capability),
     );
     return ok({

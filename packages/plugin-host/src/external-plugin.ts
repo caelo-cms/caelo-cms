@@ -19,6 +19,7 @@ import { z } from "zod";
 import type { PluginHostInfra } from "./dispatch.js";
 import { assertExternalApproval, type ExternalApproval } from "./external-authorization.js";
 import { publicOperationFromManifest } from "./manifest-definition.js";
+import { withoutRemovedDeclarations } from "./removed-declarations.js";
 import { renderPointDefinition } from "./render-points.js";
 import { ExternalDeclarationUnavailableError } from "./runtime-health.js";
 import {
@@ -39,7 +40,10 @@ export function externalPluginDefinition(opts: {
   readonly systemActorId: string;
 }): PluginDefinition<PluginContext> {
   const validation = validatePlugin({
-    manifest: opts.manifest,
+    // #1845 — an approved release that still declares a field #1843
+    // removed runs without it (removed-declarations.ts); the digest below
+    // is taken of the manifest as approved.
+    manifest: withoutRemovedDeclarations(opts.manifest),
     source: opts.source,
     allowExternalCapabilities: true,
     // #1720 — an approved artifact loads; a worker cron croner refuses is

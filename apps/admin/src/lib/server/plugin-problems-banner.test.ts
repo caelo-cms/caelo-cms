@@ -85,4 +85,22 @@ describe("plugin problems banner (#1008)", () => {
     ]);
     expect(html).toContain("Reload on all servers");
   });
+
+  it("#1845 — says a plugin runs without part of its release, not that the page misses it", () => {
+    const problems = previewPluginProblems([], undefined, [
+      {
+        slug: "old-notes",
+        removed: ["changeConsumer"],
+        reason: "its release declares changeConsumer",
+      },
+    ]);
+    expect(problems).toEqual([
+      { slug: "old-notes", reason: "its release declares changeConsumer", kind: "runs-without" },
+    ]);
+    const banner = pluginProblemsBanner(problems);
+    expect(banner).toContain("A plugin runs without part of its release");
+    expect(banner).toContain("<strong>old-notes</strong> runs without part of its release");
+    expect(banner).not.toContain("This preview is missing");
+    expect(banner).toContain("its new version, once approved, ends it");
+  });
 });
