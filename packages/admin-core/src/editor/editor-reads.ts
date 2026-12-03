@@ -88,6 +88,42 @@ async function composed<T>(body: () => Promise<T>): Promise<Result<T, QueryError
   }
 }
 
+/**
+ * Run a best-effort part of a composed read (a badge, the workflow chips)
+ * in a savepoint of its own. A statement of it that fails (a statement
+ * timeout under load) rolls back to the savepoint and answers as an error,
+ * and the rest of the composed read goes on: without the savepoint the
+ * failed statement aborts the transaction, and the page fails with its
+ * badge. An error Result of the part is passed through as it is.
+ */
+async function bestEffort<T>(
+  tx: TransactionRunner,
+  operation: string,
+  part: (t: TransactionRunner) => Promise<Result<T, QueryError>>,
+): Promise<Result<T, QueryError>> {
+  try {
+    return await tx.transaction((t) => part(t));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error(`[${operation}] a best-effort read failed; the rest is read without it`, {
+      error: message,
+    });
+    return err({ kind: "HandlerError", operation, message });
+  }
+}
+
+/** The longest `?page=` / `?chat=` the editor reads; a longer one names no page or chat. */
+export const EDITOR_QUERY_PARAM_MAX = 200;
+
+/**
+ * A `?page=` or `?chat=` as `editor.read_open` takes it: a value longer
+ * than {@link EDITOR_QUERY_PARAM_MAX} is ignored (null), as before the
+ * composed read. Ids are 36 characters, so such a value names no page or chat.
+ */
+export function editorQueryParam(raw: string | null): string | null {
+  return raw !== null && raw.length <= EDITOR_QUERY_PARAM_MAX ? raw : null;
+}
+
 // ─── admin_shell.read ────────────────────────────────────────────────
 
 /** The authenticated layout's reads (`(authed)/+layout.server.ts`). */
@@ -102,7 +138,7 @@ export const readAdminShellOp = defineOperation({
   input: z.object({ spendDays: z.number().int().min(1).max(365) }).strict(),
   output: z.object({
     mode: z.enum(["provider", "mcp_only", "unset"]),
-    /** Null when the spend read failed: the badge is best effort. */
+    /** Null when the spend read failed (an error or a failed statement): the badge is best effort. */
     spend: z.object({ costMicrocents: z.number(), days: z.number() }).nullable(),
   }),
   handler: (ctx, input, tx) =>
@@ -110,7 +146,9 @@ export const readAdminShellOp = defineOperation({
       const { mode } = await must<{ mode: "provider" | "mcp_only" | "unset" }>(
         callWithin(tx, getInstallAiModeOp, ctx, {}),
       );
-      const spend = await callWithin(tx, spendWindowOp, ctx, { days: input.spendDays });
+      const spend = await bestEffort(tx, "admin_shell.read", (t) =>
+        callWithin(t, spendWindowOp, ctx, { days: input.spendDays }),
+      );
       return { mode, spend: spend.ok ? spend.value : null };
     }),
 });
@@ -249,10 +287,10 @@ export const readEditorOpenOp = defineOperation({
   database: "cms_admin",
   input: z
     .object({
-      /** `?page=` of the URL. */
-      queryPage: z.string().max(200).nullable(),
-      /** `?chat=` of the URL. */
-      queryChat: z.string().max(200).nullable(),
+      /** `?page=` of the URL ({@link editorQueryParam}). */
+      queryPage: z.string().max(EDITOR_QUERY_PARAM_MAX).nullable(),
+      /** `?chat=` of the URL ({@link editorQueryParam}). */
+      queryChat: z.string().max(EDITOR_QUERY_PARAM_MAX).nullable(),
       /**
        * A chat the loader knows is this operator's open chat (one it just
        * created, or the one the per-page gate refused a second for, #1201):
@@ -339,28 +377,37 @@ export const readEditorOpenOp = defineOperation({
       const userSpoke = (transcript?.messages ?? []).some((m) => m.role === "user");
       let workflowSuggestions: Result<WorkflowSuggestion[], QueryError> | null = null;
       if (!chatOff && !userSpoke) {
-        const visible = await callWithin(tx, listSkillsOp, ctx, { status: "active" });
-        if (visible.ok) {
-          const pluginOf = new Map(input.pluginSkills.map((s) => [s.slug, s.plugin] as const));
-          try {
-            workflowSuggestions = ok(
-              await offeredPluginWorkflows(
-                visible.value.skills,
-                pluginOf,
-                new Date(input.now),
-                async (slugs, since) =>
-                  (
-                    await must<{ loaded: string[] }>(
-                      callWithin(tx, skillsLoadedInChatsOp, ctx, { slugs, since }),
-                    )
-                  ).loaded,
-              ),
-            );
-          } catch (e) {
-            if (!(e instanceof ComposedReadError)) throw e;
-            workflowSuggestions = err(e.queryError);
-          }
-        }
+        // Best effort: without its answer the chat opens without chips.
+        const chips = await bestEffort<Result<WorkflowSuggestion[], QueryError> | null>(
+          tx,
+          "editor.read_open",
+          async (t) => {
+            const visible = await callWithin(t, listSkillsOp, ctx, { status: "active" });
+            if (!visible.ok) return ok(null);
+            const pluginOf = new Map(input.pluginSkills.map((s) => [s.slug, s.plugin] as const));
+            try {
+              return ok(
+                ok(
+                  await offeredPluginWorkflows(
+                    visible.value.skills,
+                    pluginOf,
+                    new Date(input.now),
+                    async (slugs, since) =>
+                      (
+                        await must<{ loaded: string[] }>(
+                          callWithin(t, skillsLoadedInChatsOp, ctx, { slugs, since }),
+                        )
+                      ).loaded,
+                  ),
+                ),
+              );
+            } catch (e) {
+              if (!(e instanceof ComposedReadError)) throw e;
+              return ok(err(e.queryError));
+            }
+          },
+        );
+        workflowSuggestions = chips.ok ? chips.value : chips;
       }
       let identity: { siteName: string | null; sitePurpose: string | null } | null = null;
       if (branch.page === null && !chatOff) {

@@ -27,6 +27,7 @@ import {
   EDITOR_TRANSCRIPT_PAGE,
   type EditorOpenRead,
   type EditorPartsRead,
+  editorQueryParam,
   pickActiveChat,
 } from "../editor/editor-reads.js";
 import { registerAdminOps } from "../register.js";
@@ -349,5 +350,82 @@ describe("#1853 — the editor's composed reads equal the reads they replace", (
     expect(
       (parts.changeCount as { ok: true; value: { count: number } }).value.count,
     ).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * A statement of `table`'s readers fails while `fn` runs: the admin role
+ * (its owner) gives up reading it, as a statement timeout under load would
+ * fail it. The failed statement aborts the transaction it runs in.
+ */
+async function withUnreadable<T>(table: "ai_calls" | "skills", fn: () => Promise<T>): Promise<T> {
+  const admin = new SQL(ADMIN_URL as string);
+  try {
+    await admin.unsafe(`REVOKE SELECT ON ${table} FROM admin_role`);
+    try {
+      return await fn();
+    } finally {
+      await admin.unsafe(`GRANT SELECT ON ${table} TO admin_role`);
+    }
+  } finally {
+    await admin.end();
+  }
+}
+
+describe("#1853 — a best-effort part never takes the composed read down", () => {
+  it("admin_shell.read answers the AI mode without the badge when the spend read throws", async () => {
+    const mode = (await op<{ mode: string }>(OWNER, "ai_providers.get_mode", {})).mode;
+    const shell = await withUnreadable("ai_calls", () =>
+      execute(registry, adapter, OWNER, "admin_shell.read", { spendDays: 7 }),
+    );
+    expect(shell.ok).toBe(true);
+    expect(shell.ok && shell.value).toEqual({ mode, spend: null });
+  });
+
+  it("editor.read_open opens the chat without chips when the chip read throws", async () => {
+    // A chat nobody spoke in yet: first paint reads the workflow chips.
+    const fresh = await op<{ chatSessionId: string }>(OWNER, "chat.create_session", {
+      title: `${PFX}chips`,
+      pageId: homeId,
+    });
+    const input = {
+      queryPage: homeId,
+      queryChat: fresh.chatSessionId,
+      pluginSkills: [],
+      now: new Date().toISOString(),
+    };
+    const healthy = await op<EditorOpenRead>(OWNER, "editor.read_open", input);
+    expect(healthy.opened?.workflowSuggestions).toEqual({ ok: true, value: [] });
+    const r = await withUnreadable("skills", () =>
+      execute(registry, adapter, OWNER, "editor.read_open", input),
+    );
+    expect(r.ok).toBe(true);
+    const composed = (r.ok ? r.value : null) as EditorOpenRead;
+    expect(composed.opened?.workflowSuggestions?.ok).toBe(false);
+    // Everything else is read as without the failure.
+    expect(composed.activeChat).toEqual(healthy.activeChat);
+    expect(composed.opened?.branch).toEqual(healthy.opened?.branch as never);
+    expect(composed.opened?.transcript).toEqual(healthy.opened?.transcript as never);
+    expect(composed.opened?.aiMode).toBe(healthy.opened?.aiMode as never);
+  });
+});
+
+describe("#1853 — a ?page= or ?chat= longer than any id", () => {
+  it("is ignored, as before the composed read, not refused", async () => {
+    const long = "x".repeat(201);
+    expect(editorQueryParam(long)).toBeNull();
+    expect(editorQueryParam(aboutId)).toBe(aboutId);
+    expect(editorQueryParam(null)).toBeNull();
+    const read = (queryPage: string | null, queryChat: string | null) =>
+      op<EditorOpenRead>(OWNER, "editor.read_open", {
+        queryPage: editorQueryParam(queryPage),
+        queryChat: editorQueryParam(queryChat),
+        pluginSkills: [],
+        now: new Date().toISOString(),
+      });
+    const ignored = await read(long, long);
+    const none = await read(null, null);
+    expect(ignored.main).toEqual(none.main);
+    expect(ignored.activeChat).toEqual(none.activeChat);
   });
 });

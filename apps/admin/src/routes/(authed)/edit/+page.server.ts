@@ -4,6 +4,7 @@ import {
   carryStage,
   describeError,
   type EditorOpenRead,
+  editorQueryParam,
   executeBuild,
 } from "@caelo-cms/admin-core";
 import { loadedPlugins } from "@caelo-cms/plugin-host";
@@ -137,8 +138,9 @@ async function readOpen(
 ): Promise<EditorOpenRead> {
   const { adapter, registry } = getQueryContext();
   const r = await execute(registry, adapter, ctx, "editor.read_open", {
-    queryPage,
-    queryChat,
+    // A value longer than any id names nothing: ignored, never a refusal.
+    queryPage: editorQueryParam(queryPage),
+    queryChat: editorQueryParam(queryChat),
     resumeChat,
     pluginSkills: loadedPluginSkills(),
     now: new Date().toISOString(),

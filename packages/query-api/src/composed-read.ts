@@ -22,7 +22,12 @@
 
 import type { ExecutionContext, Result } from "@caelo-cms/shared";
 import { err } from "@caelo-cms/shared";
-import { branchNotFound, firstInvisibleBranch, namedBranches } from "./branch-access.js";
+import {
+  branchNotFound,
+  firstInvisibleBranch,
+  firstMalformedBranch,
+  namedBranches,
+} from "./branch-access.js";
 import type { QueryError } from "./errors.js";
 import {
   type AnyOperationDefinition,
@@ -52,6 +57,12 @@ export async function callWithin<I, O>(
   if (!op.actorScope.includes(ctx.actorKind)) {
     return err({ kind: "ActorScopeRejected", operation: op.name, actorKind: ctx.actorKind });
   }
+  // As `execute()`: a malformed branch id names no branch. Checked before
+  // any statement, because the visibility check below would cast it to a
+  // uuid, and the failed cast would abort the composed transaction for
+  // every call after this one.
+  const malformed = firstMalformedBranch(namedBranches(ctx, input));
+  if (malformed !== null) return err(branchNotFound(op.name, malformed));
   const parsed = op.input.safeParse(input);
   if (!parsed.success) return err({ kind: "ValidationFailed", issues: parsed.error.issues });
   const denied = await firstInvisibleBranch(tx, namedBranches(ctx, parsed.data), ctx);

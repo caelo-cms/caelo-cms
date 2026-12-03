@@ -59,12 +59,25 @@ const readOp = defineOperation({
   },
 });
 
+/** A read that names a branch in its input, as `execute()` checks it. */
+const branchInputOp = defineOperation({
+  name: "read_only.branch_input",
+  readOnly: true,
+  readScope: "request",
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ chatBranchId: z.string().uuid().optional() }).strict(),
+  output: z.object({}),
+  handler: async () => ok({}),
+});
+
 beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   await seedActors(adapter.rawAdmin(), [{ id: actorId, kind: "system", displayName: "read-only" }]);
   // A publisher, as the admin has: the dirty check runs only with one.
   adapter.setProjectionPublisher(async () => undefined);
   registry.register(readOp);
+  registry.register(branchInputOp);
   registry.register(
     defineOperation({
       name: "read_only.wrongly_declared",
@@ -123,6 +136,24 @@ beforeAll(async () => {
       input: z.object({ inner: z.unknown() }).strict(),
       output: z.object({ inner: z.unknown() }),
       handler: async (c, input, tx) => ok({ inner: await callWithin(tx, readOp, c, input.inner) }),
+    }),
+  );
+  registry.register(
+    defineOperation({
+      name: "read_only.composed_branch",
+      readOnly: true,
+      readScope: "request",
+      actorScope: ["system"],
+      database: "cms_admin",
+      input: z.object({ branch: z.string() }).strict(),
+      output: z.object({ inContext: z.unknown(), inInput: z.unknown(), after: z.unknown() }),
+      // Calls naming a branch, then one more call in the same transaction.
+      handler: async (c, input, tx) =>
+        ok({
+          inContext: await callWithin(tx, readOp, { ...c, chatBranchId: input.branch }, {}),
+          inInput: await callWithin(tx, branchInputOp, c, { chatBranchId: input.branch }),
+          after: await callWithin(tx, readOp, c, {}),
+        }),
     }),
   );
 });
@@ -186,5 +217,23 @@ describe("#1853 — callWithin", () => {
     const refused = await callWithin(tx, readOp, human, {});
     expect(refused.ok).toBe(false);
     expect(!refused.ok && refused.error.kind).toBe("ActorScopeRejected");
+  });
+
+  it("answers a malformed branch id as BranchNotFound, as execute() does, and runs on", async () => {
+    // Named in the input, it was a ValidationFailed before: the schema ran
+    // first, so the answer told a malformed id from an unknown one (#569).
+    const r = await execute(registry, adapter, ctx, "read_only.composed_branch", {
+      branch: "not-a-branch",
+    });
+    expect(r.ok).toBe(true);
+    type Inner = { ok: boolean; error?: { kind: string } };
+    const value = (r.ok ? r.value : {}) as { inContext: Inner; inInput: Inner; after: Inner };
+    expect(value.inContext.error?.kind).toBe("BranchNotFound");
+    expect(value.inInput.error?.kind).toBe("BranchNotFound");
+    const direct = await execute(registry, adapter, ctx, "read_only.branch_input", {
+      chatBranchId: "not-a-branch",
+    });
+    expect(!direct.ok && direct.error.kind).toBe("BranchNotFound");
+    expect(value.after.ok).toBe(true);
   });
 });
