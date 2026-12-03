@@ -13,6 +13,7 @@ export * from "./page-paths.js";
 export * from "./page-props.js";
 export * from "./page-refs.js";
 export * from "./page-type.js";
+export * from "./page-updated.js";
 export * from "./paginated-render.js";
 export * from "./pagination.js";
 export * from "./plugin-values.js";
