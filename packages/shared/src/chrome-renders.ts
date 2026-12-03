@@ -27,6 +27,12 @@
  * record is the one a render would have left. Nothing is skipped: what is
  * reused is the output of the same pure render with the same inputs.
  *
+ * Why a render that read nothing of one page reads nothing of the next: the
+ * render is deterministic, and the only answers that can differ between two
+ * pages with one key are the page's own ones, which it did not ask for. So
+ * every answer it got is the same on the next page, it takes the same path,
+ * asks the same questions and writes the same bytes.
+ *
  * The cache lives as long as its owner keeps it: the static generator keeps
  * one per batch of pages, whose list context, nested modules and plugin
  * answers are fixed for the batch. The editor preview renders one page and
