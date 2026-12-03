@@ -46,6 +46,7 @@ import {
 import { type MockBucket, makeBucket, makeFile } from "../../__tests__/fixtures/fake-gcs-bucket.js";
 import { crc32cBase64 } from "../crc32c.js";
 import type { GcpUrlMap } from "../gcp-url-map-redirects.js";
+import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
 import { SLOT_PARALLEL_WRITES } from "../staging-slots.js";
 import type { PublishSummary, StaticPublisher } from "../static-publisher.js";
 import { CACHE_POLICY_VERSION } from "../static-publisher-gcs.js";
@@ -121,6 +122,9 @@ async function publisher() {
 }
 
 beforeEach(async () => {
+  // Unpaced and quick retries: the pace and the retries have tests of their own.
+  setBucketWriteRateForTests(1_000_000);
+  setWriteBackoffForTests(1);
   staticBucket = makeBucket("test-static");
   stagingBucket = makeBucket("test-staging");
   process.env.CAELO_STATIC_BUCKET = "test-static";
@@ -144,6 +148,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setBucketWriteRateForTests(null);
+  setWriteBackoffForTests(null);
   await rm(buildDir, { recursive: true, force: true });
   delete process.env.CAELO_STATIC_BUCKET;
   delete process.env.CAELO_STAGING_BUCKET;
@@ -262,7 +268,9 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
     // Cloud Storage checks the bytes, and the library does not hash them
     // again (`validation: false`).
     expect(stagingBucket.requests.upload).toBe(5 + 2); // + the redirect plan and the manifest
-    const fileUploads = stagingBucket.uploadOptions.filter((o) => o.metadata?.crc32c);
+    const fileUploads = stagingBucket.uploadOptions.filter(
+      (o) => o.metadata?.crc32c && o.metadata.cacheControl === "no-store",
+    );
     expect(fileUploads).toHaveLength(5);
     for (const o of fileUploads) {
       expect(o.resumable).toBe(false);
@@ -1066,5 +1074,87 @@ describe("gcsStaticPublisher — a Publish live that stops halfway (#1877 review
     await promote(pub, "run-3", await stage(pub, "run-3", "_slots/b"));
     expect(staticBucket.files.has("en/added/index.html")).toBe(false);
     expect(staticBucket.requests.list).toBe(listsBefore + 1);
+  });
+});
+
+describe("gcsStaticPublisher — 429s, checksums and a given-up upload (#1877 review)", () => {
+  it("retries slot writes and live copies Cloud Storage answers with 429 or 503", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    stagingBucket.faults.push(429, 503, 429);
+    const staged = await stage(pub, "run-busy");
+    expect(slotManifest().runId).toBe(run("run-busy"));
+    staticBucket.faults.push(429, 429);
+    await promote(pub, "run-busy", staged);
+    expect(staticBucket.files.get("en/about/index.html")?.body?.toString()).toBe(
+      "<html>about</html>",
+    );
+  });
+
+  it("fails a Publish live whose copy does not hold the bytes the slot's manifest names, and records nothing live", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    const staged = await stage(pub, "run-damaged");
+    // The slot object changed after the Stage recorded its CRC32C.
+    const object = stagingBucket.files.get("_slots/a/en/about/index.html");
+    if (!object) throw new Error("the page is not in the slot");
+    object.body = Buffer.from("<html>not what was staged</html>");
+    await expect(promote(pub, "run-damaged", staged)).rejects.toThrow(
+      /does not hold the bytes its manifest names.*Stage again, then Publish live/,
+    );
+    expect(staticBucket.files.has("_state/last-build-manifest.json")).toBe(false);
+  });
+
+  it("records in the live manifest the CRC32C Cloud Storage reports for each copy", async () => {
+    await writePromotableManifest();
+    const pub = await publisher();
+    await promote(pub, "run-crc", await stage(pub, "run-crc"));
+    const manifest = JSON.parse(
+      staticBucket.files.get("_state/last-build-manifest.json")?.body?.toString("utf8") ?? "{}",
+    ) as { files: Record<string, { hash: string }> };
+    for (const [path, entry] of Object.entries(manifest.files)) {
+      const body = staticBucket.files.get(path)?.body;
+      if (!body) throw new Error(`${path} is in the manifest but not live`);
+      expect(entry.hash).toBe(crc32cBase64(body));
+    }
+  });
+
+  it("abort resolves only after every slot write, those waiting for room included", async () => {
+    stagingBucket.latencyMs = 30;
+    const pub = await publisher();
+    const upload = await pub.openBuildUpload!({
+      runId: run("run-waiting"),
+      target: TARGET,
+      servedStagingLocation: null,
+    });
+    // More files than the window, handed over at once as the intake does.
+    const puts = Array.from({ length: SLOT_PARALLEL_WRITES + 40 }, (_, i) =>
+      upload
+        .put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) })
+        .catch(() => "refused"),
+    );
+    await Bun.sleep(5);
+    await upload.abort();
+    const atAbort = stagingBucket.requests.upload;
+    await Promise.all(puts);
+    await Bun.sleep(80);
+    expect(stagingBucket.requests.upload).toBe(atAbort);
+    expect((await Promise.all(puts)).filter((r) => r === "refused").length).toBeGreaterThan(0);
+  });
+});
+
+describe("gcsStaticPublisher.openBuildUpload — only a Stage writes a staging slot (#1877 review)", () => {
+  it("refuses a dev or production build before it writes anything", async () => {
+    const pub = await publisher();
+    for (const env of ["dev", "production"] as const) {
+      await expect(
+        pub.openBuildUpload!({
+          runId: run(`run-${env}`),
+          target: { ...TARGET, name: env, env },
+          servedStagingLocation: null,
+        }),
+      ).rejects.toThrow(/On gcp only a Stage builds: Stage, then Publish live/);
+    }
+    expect(stagingBucket.requests.upload + stagingBucket.requests.delete).toBe(0);
   });
 });

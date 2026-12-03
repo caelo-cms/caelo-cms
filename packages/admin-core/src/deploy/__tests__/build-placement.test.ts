@@ -10,7 +10,8 @@
 
 import { describe, expect, it } from "bun:test";
 import { effectiveOutDir } from "../../ops/deploy-common.js";
-import { mirrorsIntoCurrent } from "../build-cleanup.js";
+import { cloudBuildRefusal, mirrorsIntoCurrent } from "../build-cleanup.js";
+import { slotOfStagedLocation, stagingSlotLease } from "../staging-slot-pin.js";
 import { firebaseHostingPublisher } from "../static-publisher-firebase.js";
 import { gcsStaticPublisher } from "../static-publisher-gcs.js";
 import { selfHostedStaticPublisher } from "../static-publisher-self-hosted.js";
@@ -59,5 +60,46 @@ describe("promoteReadsStagingSlot", () => {
     expect(gcsStaticPublisher.promoteReadsStagingSlot).toBe(true);
     expect(firebaseHostingPublisher.promoteReadsStagingSlot).toBeUndefined();
     expect(selfHostedStaticPublisher.promoteReadsStagingSlot).toBeUndefined();
+  });
+});
+
+describe("cloudBuildRefusal", () => {
+  it("gcp builds only a Stage: dev and production are refused with the next step", () => {
+    expect(cloudBuildRefusal("gcp", { name: "staging", env: "staging" })).toBeNull();
+    expect(cloudBuildRefusal("gcp", { name: "dev", env: "dev" })).toMatch(/Stage instead/);
+    expect(cloudBuildRefusal("gcp", { name: "production", env: "production" })).toMatch(
+      /Stage, then Publish live/,
+    );
+  });
+
+  it("gcp-firebase refuses only the production build, which it never released; dev builds stay", () => {
+    expect(cloudBuildRefusal("gcp-firebase", { name: "staging", env: "staging" })).toBeNull();
+    expect(cloudBuildRefusal("gcp-firebase", { name: "dev", env: "dev" })).toBeNull();
+    expect(cloudBuildRefusal("gcp-firebase", { name: "production", env: "production" })).toMatch(
+      /Stage, then Publish live.*#1923/,
+    );
+  });
+
+  it("self-hosted (and a development checkout) builds every target", () => {
+    for (const provider of ["self-hosted", undefined]) {
+      for (const env of ["dev", "staging", "production"]) {
+        expect(cloudBuildRefusal(provider, { name: env, env })).toBeNull();
+      }
+    }
+  });
+});
+
+describe("staging slot pins", () => {
+  it("names the slot a staged location lies in, and nothing else", () => {
+    expect(slotOfStagedLocation("gs://caelo-staging/_slots/a")).toBe("a");
+    expect(slotOfStagedLocation("_slots/b")).toBe("b");
+    expect(slotOfStagedLocation("gs://caelo-staging/builds/r1")).toBeNull();
+    expect(slotOfStagedLocation("gs://caelo-staging/_slots/a/x")).toBeNull();
+    expect(slotOfStagedLocation(null)).toBeNull();
+  });
+
+  it("each slot has a lease of its own", () => {
+    expect(stagingSlotLease("a")).toBe("staging-slot-a");
+    expect(stagingSlotLease("b")).toBe("staging-slot-b");
   });
 });

@@ -61,8 +61,12 @@ import {
   stagedFileKey,
   stagingSlotLocation,
 } from "@caelo-cms/shared";
-import { type AssetReferences, assetSourcePath } from "@caelo-cms/static-generator";
-import type { Bucket, Storage as StorageType } from "@google-cloud/storage";
+import {
+  type AssetReferences,
+  assetSourcePath,
+  type DeployTarget,
+} from "@caelo-cms/static-generator";
+import type { Bucket, File as GcsFile, Storage as StorageType } from "@google-cloud/storage";
 import { z } from "zod";
 import { bytesOfUpload, readBuildFiles, uniqueAssets } from "./build-files.js";
 import { crc32cBase64 } from "./crc32c.js";
@@ -73,6 +77,7 @@ import {
   type GcpComputeApi,
   type GcpRedirectApplyResult,
 } from "./gcp-url-map-redirects.js";
+import { bucketWrite } from "./provider-writes.js";
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import {
   GcsSlotSync,
@@ -123,18 +128,20 @@ const PER_TARGET_FILES = ["robots.txt", "routing-manifest.json"] as const;
  *       @caelo-cms/provisioning); this bump makes the next publish rewrite
  *       every object too, so a converge that could not reach the bucket is
  *       caught up by the first Publish live.
- *   3 — #1877: the manifest is the staged slot's (each file's type and
- *       CRC32C), written by Publish live instead of listed from the bucket,
- *       and Publish live copies only what differs from it.
+ *   3 — #1877: the manifest names each file's type and CRC32C, written by
+ *       Publish live from what Cloud Storage reported for its writes instead
+ *       of listed from the bucket, and Publish live copies only what
+ *       differs from it.
  */
 export const CACHE_POLICY_VERSION = 3;
 
 /**
  * `_state/last-build-manifest.json`: what the live bucket serves, every
- * object but `_state/` with the type and hash it was published with (a
- * referenced media or font file's hash is its name, {@link ASSET_HASH_PREFIX}).
- * Publish live writes it from the staged slot's manifest; it is what the
- * next Publish live copies and prunes against, so neither lists the bucket.
+ * object but `_state/` with its type and the CRC32C Cloud Storage reported
+ * when it was written live (a copy whose CRC32C is not the one the staged
+ * slot's manifest names fails the Publish live, so the two agree). Publish
+ * live writes it; it is what the next Publish live copies and prunes
+ * against, so neither lists the bucket.
  */
 interface LiveManifest {
   readonly buildId: string;
@@ -206,11 +213,11 @@ export function createGcsStaticPublisher(
     servesCurrentDir: false,
     // #1877 — Publish live copies from the slot the Stage filled.
     promoteReadsStagingSlot: true,
-    openBuildUpload: async ({ runId, servedStagingLocation }) =>
-      GcsBuildUpload.open(runId, servedStagingLocation),
+    openBuildUpload: async ({ runId, target, servedStagingLocation }) =>
+      GcsBuildUpload.open(runId, target, servedStagingLocation),
 
     async publishStaging({ buildDir, runId, target, upload, servedStagingLocation }) {
-      const filled = await gcsUploadOf(upload, buildDir, runId, servedStagingLocation);
+      const filled = await gcsUploadOf(upload, buildDir, runId, target, servedStagingLocation);
       return filled.finish({ pageUrlStyle: target.pageUrlStyle ?? "directory" });
     },
 
@@ -275,14 +282,26 @@ export function createGcsStaticPublisher(
       // halfway leaves no manifest, and the next one copies everything and
       // lists the bucket, so whatever this one left behind is pruned then.
       await invalidateLiveManifest(h.staticBucket);
+      // What is live after this run, each file with the CRC32C Cloud
+      // Storage reports for it: an unchanged file keeps its verified entry.
+      const liveNow: Record<string, StagedFileEntry> = {};
+      if (live) {
+        for (const [path, entry] of Object.entries(live.files)) {
+          if (path in staged.files) liveNow[path] = entry;
+        }
+      }
       let copied = 0;
       await runBatched(changed, PARALLEL_WRITES, async ([path, entry]) => {
         // The type the build gave the file (a bare-slug page's text/html,
         // a static file's declared type), never re-derived from its name.
-        await stagedFile(path).copy(h.staticBucket.file(path), {
-          contentType: entry.type,
-          metadata: gcsObjectMetadata(entry.type, path),
-        });
+        const crc32c = await copyVerified(
+          h.staticBucketName,
+          stagedFile(path),
+          h.staticBucket.file(path),
+          { contentType: entry.type, metadata: gcsObjectMetadata(entry.type, path) },
+          entry.hash.startsWith(ASSET_HASH_PREFIX) ? null : entry.hash,
+        );
+        liveNow[path] = { type: entry.type, hash: crc32c };
         copied += 1;
       });
       // robots.txt + routing-manifest are per-target: the destination's
@@ -299,7 +318,7 @@ export function createGcsStaticPublisher(
         },
         robotsRules,
       );
-      await uploadBytes(
+      liveNow["robots.txt"] = await uploadBytes(
         h.staticBucket,
         "robots.txt",
         Buffer.from(robotsBody, "utf8"),
@@ -311,7 +330,7 @@ export function createGcsStaticPublisher(
           const manifest = JSON.parse(routingManifestBody) as Record<string, unknown>;
           manifest.target = toTarget.name;
           manifest.env = toTarget.env;
-          await uploadBytes(
+          liveNow["routing-manifest.json"] = await uploadBytes(
             h.staticBucket,
             "routing-manifest.json",
             Buffer.from(JSON.stringify(manifest, null, 2), "utf8"),
@@ -325,9 +344,9 @@ export function createGcsStaticPublisher(
       // After every file of the build is live, so no URL the build serves
       // is ever missing in between.
       await pruneStaleObjects(h.staticBucket, live, Object.keys(staged.files));
-      // The live manifest is the staged one: what is live now, without a
-      // listing of the bucket.
-      await writeLiveManifest(h.staticBucket, { buildId: sourceRunId, files: staged.files });
+      // What is live now, as Cloud Storage reported it for every write, and
+      // without a listing of the bucket.
+      await writeLiveManifest(h.staticBucket, { buildId: sourceRunId, files: liveNow });
       // #587 — after the files: the redirects of the build now live.
       const compute = await deps.computeApi();
       await applyRedirectPlan(redirectPlan, compute);
@@ -444,12 +463,14 @@ export function createGcsStaticPublisher(
         const contentType =
           typeof meta.contentType === "string" ? meta.contentType : contentTypeFor(path);
         const crc32c = crc32cBase64(body);
-        await file.save(body, {
-          contentType,
-          resumable: false,
-          validation: false,
-          metadata: { ...gcsObjectMetadata(contentType, path), crc32c },
-        });
+        await bucketWrite(h.staticBucketName, () =>
+          file.save(body, {
+            contentType,
+            resumable: false,
+            validation: false,
+            metadata: { ...gcsObjectMetadata(contentType, path), crc32c },
+          }),
+        );
         replaced[path] = { type: contentType, hash: crc32c };
       });
       // #1884 — the manifest gains the replaced files' new hashes; the
@@ -583,8 +604,22 @@ class GcsBuildUpload implements BuildUpload {
     this.#runId = runId;
   }
 
-  /** Open the sync of the slot `servedStagingLocation` does not name (#1330). */
-  static async open(runId: string, servedStagingLocation: string | null): Promise<GcsBuildUpload> {
+  /**
+   * Open the sync of the slot `servedStagingLocation` does not name (#1330).
+   * Only a Stage writes a staging slot: it holds the staging publication
+   * lease that orders the slots. Any other build is refused before it
+   * touches one (deploy.trigger refuses it earlier, cloudBuildRefusal).
+   */
+  static async open(
+    runId: string,
+    target: DeployTarget,
+    servedStagingLocation: string | null,
+  ): Promise<GcsBuildUpload> {
+    if (target.env !== "staging") {
+      throw new Error(
+        `static-publisher-gcs: a ${target.env} build of "${target.name}" would write a staging slot it holds no lease for. On gcp only a Stage builds: Stage, then Publish live.`,
+      );
+    }
     const h = await bucketHandles();
     const live = await readLiveManifest(h.staticBucket);
     const slot = await GcsSlotSync.open(h.stagingBucket, servedStagingLocation);
@@ -735,6 +770,7 @@ async function gcsUploadOf(
   upload: BuildUpload | undefined,
   buildDir: string,
   runId: string,
+  target: DeployTarget,
   servedStagingLocation: string | null,
 ): Promise<GcsBuildUpload> {
   if (upload !== undefined) {
@@ -743,7 +779,7 @@ async function gcsUploadOf(
     }
     return upload;
   }
-  const opened = await GcsBuildUpload.open(runId, servedStagingLocation);
+  const opened = await GcsBuildUpload.open(runId, target, servedStagingLocation);
   const build = await readBuildFiles(buildDir);
   // v0.2.85 — the per-key Content-Type sidecar of a build on disk.
   const contentTypes = await readContentTypeOverrides(buildDir);
@@ -829,7 +865,9 @@ async function pruneStaleObjects(
     live !== null ? Object.keys(live.files) : (await staticBucket.getFiles())[0].map((f) => f.name);
   const stale = names.filter((name) => !keep.has(name) && !name.startsWith("_state/"));
   await runBatched(stale, PARALLEL_WRITES, async (name) => {
-    await staticBucket.file(name).delete({ ignoreNotFound: true });
+    await bucketWrite(staticBucket.name, () =>
+      staticBucket.file(name).delete({ ignoreNotFound: true }),
+    );
   });
 }
 
@@ -909,7 +947,9 @@ async function listLiveManifest(staticBucket: Bucket, buildId: string): Promise<
  * halfway would leave objects no later prune finds.
  */
 async function invalidateLiveManifest(staticBucket: Bucket): Promise<void> {
-  await staticBucket.file(MANIFEST_KEY).delete({ ignoreNotFound: true });
+  await bucketWrite(staticBucket.name, () =>
+    staticBucket.file(MANIFEST_KEY).delete({ ignoreNotFound: true }),
+  );
 }
 
 async function writeLiveManifest(staticBucket: Bucket, manifest: LiveManifest): Promise<void> {
@@ -989,17 +1029,19 @@ async function uploadFile(
     contentType: string;
   },
 ): Promise<void> {
-  await bucket.upload(args.absolutePath, {
-    destination: args.key,
-    contentType: args.contentType,
-    // v0.2.85 — Cache-Control follows the content-type, not the key
-    // extension, so bare-slug HTML pages get the same short
-    // max-age + SWR as keyed `.html` files. The policy is keyed on the
-    // site path, not the object key, so the staging `<runId>/` prefix
-    // can't hide a content-hashed path.
-    // #891 — and an SVG is served as a download (gcsObjectMetadata).
-    metadata: gcsObjectMetadata(args.contentType, args.sitePath),
-  });
+  await bucketWrite(bucket.name, () =>
+    bucket.upload(args.absolutePath, {
+      destination: args.key,
+      contentType: args.contentType,
+      // v0.2.85 — Cache-Control follows the content-type, not the key
+      // extension, so bare-slug HTML pages get the same short
+      // max-age + SWR as keyed `.html` files. The policy is keyed on the
+      // site path, not the object key, so the staging `<runId>/` prefix
+      // can't hide a content-hashed path.
+      // #891 — and an SVG is served as a download (gcsObjectMetadata).
+      metadata: gcsObjectMetadata(args.contentType, args.sitePath),
+    }),
+  );
 }
 
 async function readContentTypeOverrides(buildDir: string): Promise<Record<string, string>> {
@@ -1013,16 +1055,52 @@ async function readContentTypeOverrides(buildDir: string): Promise<Record<string
   }
 }
 
+/** Save `body` at `key` in one checked request; returns the entry it is live with. */
 async function uploadBytes(
   bucket: Bucket,
   key: string,
   body: Buffer,
   contentType: string,
-): Promise<void> {
-  await bucket.file(key).save(body, {
-    contentType,
-    metadata: { cacheControl: cacheControlFor(key) },
-  });
+): Promise<StagedFileEntry> {
+  const crc32c = crc32cBase64(body);
+  await bucketWrite(bucket.name, () =>
+    bucket.file(key).save(body, {
+      contentType,
+      resumable: false,
+      validation: false,
+      metadata: { cacheControl: cacheControlFor(key), crc32c },
+    }),
+  );
+  return { type: contentType, hash: crc32c };
+}
+
+/**
+ * Copy `from` to `to` server-side, at the bucket's pace and with retries,
+ * and return the CRC32C Cloud Storage reports for the copy. #1877 — a copy
+ * whose bytes are not the ones the staged manifest names (`expected`; null
+ * for a media or font file, named by its hash) fails the Publish live: the
+ * live manifest records what is live, never what a slot claims.
+ */
+async function copyVerified(
+  bucketName: string,
+  from: GcsFile,
+  to: GcsFile,
+  options: { contentType: string; metadata: Record<string, string> },
+  expected: string | null,
+): Promise<string> {
+  const [, response] = await bucketWrite(bucketName, () => from.copy(to, options));
+  const crc32c = (response as { resource?: { crc32c?: unknown } } | undefined)?.resource?.crc32c;
+  if (typeof crc32c !== "string") {
+    throw new Error(
+      `static-publisher-gcs: Cloud Storage reported no CRC32C for the copy of ${from.name} to ${to.name}. Publish live again.`,
+    );
+  }
+  if (expected !== null && crc32c !== expected) {
+    throw new Error(
+      `static-publisher-gcs: ${from.name} in the staging slot does not hold the bytes its manifest names (CRC32C ${crc32c}, not ${expected}): the slot is damaged. Stage again, then Publish live.`,
+    );
+  }
+  return crc32c;
 }
 
 function cacheControlFor(key: string): string {

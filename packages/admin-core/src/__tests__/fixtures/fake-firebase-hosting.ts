@@ -31,6 +31,8 @@ export class FakeFirebaseHosting {
   peakPopulates = 0;
   /** #1877 — how long each upload and `populateFiles` call takes. */
   latencyMs = 0;
+  /** #1877 — statuses the next uploads and `populateFiles` calls answer with, one each (a 429 under load). */
+  readonly faults: number[] = [];
   /** #1877 — every API request (not uploads), by method and route without ids. */
   readonly requests = new Map<string, number>();
   #uploadsInFlight = 0;
@@ -51,6 +53,10 @@ export class FakeFirebaseHosting {
     if (!url.startsWith(API) && !url.startsWith(UPLOAD)) return this.passThrough(input, init);
     const method = init?.method ?? "GET";
     const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.startsWith(UPLOAD) || /:populateFiles$/.test(url)) {
+      const fault = this.faults.shift();
+      if (fault !== undefined) return new Response("{}", { status: fault });
+    }
     if (url.startsWith(UPLOAD)) {
       this.#uploadsInFlight += 1;
       this.peakUploads = Math.max(this.peakUploads, this.#uploadsInFlight);

@@ -37,6 +37,7 @@ import {
   stagingSlotLocation,
 } from "@caelo-cms/shared";
 import type { Bucket, File } from "@google-cloud/storage";
+import { bucketWrite } from "./provider-writes.js";
 import { StagedRunError } from "./staged-build-files.js";
 
 const PARALLEL_DELETES = 100;
@@ -93,7 +94,7 @@ export class GcsSlotSync {
       );
       // A manifest this release cannot read is no base: everything is written.
       previous = parsed.success ? parsed.data : null;
-      await manifestFile.delete({ ignoreNotFound: true });
+      await bucketWrite(bucket.name, () => manifestFile.delete({ ignoreNotFound: true }));
     }
     return new GcsSlotSync(bucket, location, previous);
   }
@@ -129,8 +130,13 @@ export class GcsSlotSync {
       return;
     }
     while (this.#inflight.size >= SLOT_PARALLEL_WRITES) await Promise.race(this.#inflight);
+    // Again after the wait: the sync may have been given up meanwhile, and a
+    // write started now would land after abort() returned.
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#failure) throw this.#failure;
-    const running: Promise<void> = write(this.#bucket.file(stagedFileKey(this.#location, path)))
+    const destination = this.#bucket.file(stagedFileKey(this.#location, path));
+    // #1877 — at the bucket's pace, retried when Cloud Storage says later.
+    const running: Promise<void> = bucketWrite(this.#bucket.name, () => write(destination))
       .then(
         () => {
           this.#written += 1;
@@ -177,7 +183,7 @@ export class GcsSlotSync {
     }
     const stale = await this.#stale();
     await runBatched(stale, PARALLEL_DELETES, async (o) => {
-      await o.delete({ ignoreNotFound: true });
+      await bucketWrite(this.#bucket.name, () => o.delete({ ignoreNotFound: true }));
     });
     const manifest: StagedManifest = {
       version: 1,
@@ -186,10 +192,12 @@ export class GcsSlotSync {
       files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
       ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
     };
-    await this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
-      contentType: "application/json",
-      metadata: { cacheControl: "no-store" },
-    });
+    await bucketWrite(this.#bucket.name, () =>
+      this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
+        contentType: "application/json",
+        metadata: { cacheControl: "no-store" },
+      }),
+    );
     return {
       location: this.#location,
       written: this.#written,

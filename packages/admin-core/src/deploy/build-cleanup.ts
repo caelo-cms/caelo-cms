@@ -58,6 +58,39 @@ export function mirrorsIntoCurrent(
 }
 
 /**
+ * #1877 — why a build for `target` cannot run on `provider`, or null when it
+ * can. Only the builds that were broken are refused:
+ *
+ *   - gcp: every build fills the staging slot staging does not serve, and
+ *     nothing writes the live bucket but Publish live. A dev build
+ *     overwrote a staging slot without the staging lease, and an Owner's
+ *     production build was recorded as live without being released. Only a
+ *     Stage builds.
+ *   - gcp-firebase: an Owner's production build finalized a Hosting version
+ *     that nothing released (only Publish live, a rollback and a plugin-data
+ *     build release one), yet was recorded as live; the next plugin-data
+ *     build then refused, the live channel serving another version. A dev
+ *     build stays: it finalizes a version that is served nowhere and
+ *     touches neither staging nor live.
+ *
+ * Self-hosted serves every target's own directory and builds them all.
+ * Production builds on the cloud publishers: #1923.
+ */
+export function cloudBuildRefusal(
+  provider: string | undefined,
+  target: { readonly name: string; readonly env: string },
+): string | null {
+  if (target.env === "staging") return null;
+  if (target.env === "production" && (provider === "gcp" || provider === "gcp-firebase")) {
+    return `On this ${provider} install a build goes live only by Publish live: Stage, then Publish live the staged build (a direct build of "${target.name}" would not be released, #1923).`;
+  }
+  if (provider === "gcp") {
+    return `On this gcp install nothing serves the ${target.env} target "${target.name}", and its build would overwrite a staging slot, so it is not built. Stage instead; the staging site serves the build.`;
+  }
+  return null;
+}
+
+/**
  * #1271 — how a build for `publisher` carries its media and fonts: linked
  * into the build directory when the serving layer reads that directory
  * (self-hosted), referenced by stored digest otherwise — the uploading

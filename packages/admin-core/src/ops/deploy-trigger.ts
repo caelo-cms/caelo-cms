@@ -18,6 +18,9 @@
  *   deploy.acquire_staging_publication  (a Stage: before the upload opens,
  *                          #1330 — the upload fills the staging slot staging
  *                          does not serve, and no other Stage may fill it too)
+ *   deploy.acquire_staging_slot  (a Stage on gcp, #1877: the lease of the
+ *                          slot it fills, so no Publish live copies out of
+ *                          it meanwhile; staging-slot-pin.ts)
  *   (publisher upload)     no transaction
  *   deploy.finish_trigger  record the origin + the run, release the lease;
  *                          a production build releases the Staged redirect
@@ -67,6 +70,7 @@ import {
   CAELO_VERSION,
   type ExecutionContext,
   err,
+  nextStagingSlot,
   ok,
   PhaseTimer,
   type PhaseTiming,
@@ -83,6 +87,7 @@ import { afterFailedStage, afterStageBuild } from "../collections/stage.js";
 import { stampImportsForRun } from "../data-imports/release.js";
 import {
   buildDirOf,
+  cloudBuildRefusal,
   mediaDeliveryFor,
   mirrorsIntoCurrent,
   removeUploadedBuild,
@@ -124,6 +129,7 @@ import {
   releaseStagingPublication,
   STAGING_PUBLICATION_WAIT_MS,
 } from "../deploy/staging-publication-lock.js";
+import { releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
 import {
   type BuildUpload,
   loadStaticPublisher,
@@ -400,6 +406,17 @@ export const startTriggerOp = defineOperation({
         kind: "HandlerError",
         operation: "deploy.trigger",
         message: `target "${target.name}" is a ${target.env} target — only staging builds are quality-audited, so qualityAudit applies to staging builds only. Drop it, or build the staging target.`,
+      });
+    }
+    // #1877 — the builds a cloud install got wrong are refused: a gcp dev
+    // build and a cloud production build (cloudBuildRefusal).
+    const cloudRefusal = cloudBuildRefusal(process.env.CAELO_PROVIDER, target);
+    if (cloudRefusal !== null) {
+      return err({
+        kind: "HandlerError",
+        operation: "deploy.trigger",
+        message: cloudRefusal,
+        refusal: true,
       });
     }
     // Production reaches visitors, so it ships only through the §11.A
@@ -726,6 +743,12 @@ export const finishTriggerOp = defineOperation({
           `staging build ${input.runId} lost its place in the staging publish order (its lease lapsed), so another Stage may have changed what staging serves. Staging keeps serving that; Stage again.`,
         );
       }
+      // #1877 — on gcp the slot it filled is pinned too (null: none held).
+      if ((await releaseStagingSlotPin(tx, input.runId)) === false) {
+        refuse(
+          `staging build ${input.runId} lost its staging slot (its lease lapsed), so a Publish live may have copied from the slot while it was filled. Staging keeps serving what it served; Stage again.`,
+        );
+      }
       const servedLocation =
         input.stagingLocation ??
         refuse(
@@ -1037,6 +1060,32 @@ async function runTrigger(
     // needs the copy) and whether builds stay on disk (#1211).
     try {
       publisher = await loadStaticPublisher(provider);
+    } catch (e) {
+      timer.lap("prepare");
+      return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // #1877 — where a Publish live copies out of the staging slots (gcp),
+    // the Stage pins the slot it fills: it waits only for a Publish live
+    // copying that very slot, never for one copying the slot staging serves.
+    if (publisher.promoteReadsStagingSlot && plan.target.env === "staging") {
+      const fills = nextStagingSlot(servedStagingLocation);
+      timer.lap("prepare");
+      const pin = await acquireLeaseStep(steps, sys, {
+        op: "deploy.acquire_staging_slot",
+        runId,
+        ttlMs,
+        stop,
+        slot: fills,
+        waitMs: STAGING_PUBLICATION_WAIT_MS,
+        what: `staging slot ${fills}`,
+        busyMessage: (heldBy) =>
+          `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+      });
+      timer.lap("slot-wait");
+      if (!pin.ok) return await fail(pin.message);
+      heartbeat.expectSlotPin(true);
+    }
+    try {
       // #1271 — an uploading publisher takes the build file by file while it
       // is written, so it never lands on this container's disk (memory on
       // Cloud Run).

@@ -8,6 +8,7 @@
 
 import { Writable } from "node:stream";
 import type { Bucket, File } from "@google-cloud/storage";
+import { crc32cBase64 } from "../../deploy/crc32c.js";
 
 /** The fake and what was written into it. */
 export interface FakeStagingBucket {
@@ -20,6 +21,8 @@ export interface FakeStagingBucket {
   readonly listings: { count: number };
   /** #1877 — the most writes in flight at once. */
   readonly peak: { writes: number };
+  /** #1877 — statuses the next writes fail with, one each, in order (a 429 under load). */
+  readonly faults: number[];
 }
 
 /**
@@ -36,6 +39,7 @@ export function fakeStagingBucket(
   } = {},
 ): FakeStagingBucket {
   const writeOptions: Record<string, unknown>[] = [];
+  const faults: number[] = [];
   const listings = { count: 0 };
   const peak = { writes: 0 };
   let inFlight = 0;
@@ -45,6 +49,10 @@ export function fakeStagingBucket(
     peak.writes = Math.max(peak.writes, inFlight);
     try {
       if (opts.latencyMs) await Bun.sleep(opts.latencyMs);
+      const fault = faults.shift();
+      if (fault !== undefined) {
+        throw Object.assign(new Error(`fake staging bucket: HTTP ${fault}`), { code: fault });
+      }
       run();
     } finally {
       inFlight -= 1;
@@ -85,6 +93,13 @@ export function fakeStagingBucket(
         opts.onSave?.(name, body);
         writeOptions.push(options);
         await asWrite(() => {
+          // As Cloud Storage: a CRC32C sent along must be the body's.
+          const sent = (options.metadata as { crc32c?: string } | undefined)?.crc32c;
+          if (sent !== undefined && sent !== crc32cBase64(Buffer.from(body))) {
+            throw Object.assign(new Error(`fake staging bucket: wrong CRC32C for ${name}`), {
+              code: 400,
+            });
+          }
           writes.push(name);
           stored(name, keep(name) ? Buffer.from(body) : Buffer.alloc(0));
         });
@@ -115,5 +130,5 @@ export function fakeStagingBucket(
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes, writeOptions, listings, peak };
+  return { bucket, objects, writes, writeOptions, listings, peak, faults };
 }

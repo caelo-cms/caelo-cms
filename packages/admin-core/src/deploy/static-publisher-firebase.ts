@@ -78,6 +78,7 @@ import {
   VERSION_CONFIG_HEADERS,
   withCurrentFixedHeaders,
 } from "./firebase-version-headers.js";
+import { retryingWrite } from "./provider-writes.js";
 import { GcsSlotSync, stagedSlotFiles, stagingBucket } from "./staging-slots.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
@@ -293,27 +294,34 @@ export async function firebaseFetch<T>(
 /**
  * Upload a single gzipped file to the version's signed upload URL.
  * Firebase Hosting's upload endpoint accepts the gzipped body
- * keyed by the sha256 hash returned from populateFiles.
+ * keyed by the sha256 hash returned from populateFiles. #1877 — retried
+ * when Hosting answers 429, 408 or 5xx or the connection drops
+ * (firebase-tools retries 5 times), with a token asked for per attempt.
  */
 async function uploadGzippedFile(
   uploadUrlBase: string,
   sha256: string,
   body: Buffer,
-  token: string,
+  token: AccessToken,
 ): Promise<void> {
-  const res = await fetch(`${uploadUrlBase}/${sha256}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/octet-stream",
-    },
-    // Convert Buffer → Uint8Array to satisfy the fetch BodyInit shape.
-    body: new Uint8Array(body),
+  await retryingWrite(async () => {
+    const res = await fetch(`${uploadUrlBase}/${sha256}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${await token()}`,
+        "Content-Type": "application/octet-stream",
+      },
+      // Convert Buffer → Uint8Array to satisfy the fetch BodyInit shape.
+      body: new Uint8Array(body),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new FirebaseHostingHttpError(
+        res.status,
+        `firebase-hosting upload ${sha256} → ${res.status}: ${detail}`,
+      );
+    }
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`firebase-hosting upload ${sha256} → ${res.status}: ${detail}`);
-  }
 }
 
 /** Every channel an older Stage created is named `runid-<runId>`; nothing else is. */
@@ -448,7 +456,7 @@ async function releasePluginDataVersion(args: {
   const required = new Set(populate.uploadRequiredHashes ?? []);
   const toUpload = [...replaced.entries()].filter(([hash]) => required.has(hash));
   await runBatched(toUpload, PARALLEL_UPLOADS, async ([hash, gzipped]) => {
-    await uploadGzippedFile(populate.uploadUrl, hash, gzipped, await token());
+    await uploadGzippedFile(populate.uploadUrl, hash, gzipped, token);
   });
   await firebaseFetch(`sites/${site}/versions/${versionId}?updateMask=status`, {
     method: "PATCH",
@@ -544,7 +552,7 @@ async function releaseAsTarget(args: {
   );
   const required = new Set(populate.uploadRequiredHashes ?? []);
   if (required.has(robotsSha256)) {
-    await uploadGzippedFile(populate.uploadUrl, robotsSha256, robotsGzipped, await token());
+    await uploadGzippedFile(populate.uploadUrl, robotsSha256, robotsGzipped, token);
   }
 
   await firebaseFetch(`sites/${site}/versions/${versionId}?updateMask=status`, {
@@ -793,7 +801,7 @@ class FirebaseBuildUpload implements BuildUpload {
         this.#uploads
           .run(async () => {
             if (this.#failure) throw this.#failure;
-            await uploadGzippedFile(populated.uploadUrl, f.sha256, f.gzipped, await this.#token());
+            await uploadGzippedFile(populated.uploadUrl, f.sha256, f.gzipped, this.#token);
             this.#uploaded += 1;
           })
           .finally(() => this.#release(f.gzipped.byteLength)),
@@ -819,9 +827,12 @@ class FirebaseBuildUpload implements BuildUpload {
     const filesMap: Record<string, string> = {};
     // Firebase expects paths to start with `/` (e.g. "/about").
     for (const [path, sha] of files) filesMap[`/${path}`] = sha;
-    const populate = await firebaseFetch<PopulateFilesResponse>(
-      `sites/${this.#site}/versions/${this.#versionId}:populateFiles`,
-      { method: "POST", body: JSON.stringify({ files: filesMap }), token: await this.#token() },
+    // #1877 — retried like an upload: Hosting answers 429 under load.
+    const populate = await retryingWrite(async () =>
+      firebaseFetch<PopulateFilesResponse>(
+        `sites/${this.#site}/versions/${this.#versionId}:populateFiles`,
+        { method: "POST", body: JSON.stringify({ files: filesMap }), token: await this.#token() },
+      ),
     );
     if (!populate.uploadUrl) {
       throw new Error("static-publisher-firebase: populateFiles returned no upload URL");
@@ -900,11 +911,14 @@ class FirebaseBuildUpload implements BuildUpload {
         await Promise.all(
           [...toUpload.values()].map((a) =>
             this.#uploads.run(async () => {
-              await uploadAsset(
-                populated.uploadUrl,
-                a,
-                assetSourcePath(references, a),
-                await this.#token(),
+              // The stream is opened anew on every attempt.
+              await retryingWrite(async () =>
+                uploadAsset(
+                  populated.uploadUrl,
+                  a,
+                  assetSourcePath(references, a),
+                  await this.#token(),
+                ),
               );
             }),
           ),
@@ -1150,7 +1164,8 @@ async function uploadAsset(
   if (sent && hash.digest("hex") !== asset.gzipSha256) throw changedOutsideCaelo(asset);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(
+    throw new FirebaseHostingHttpError(
+      res.status,
       `firebase-hosting upload ${asset.path} (${asset.gzipSha256}) → ${res.status}: ${detail}`,
     );
   }

@@ -59,6 +59,8 @@ export class FakeFirebase {
   readonly requests = new Map<string, number>();
   /** #1877 — how long each upload and `populateFiles` call takes. */
   latencyMs = 0;
+  /** #1877 — statuses the next uploads and `populateFiles` calls answer with, one each (a 429 under load). */
+  readonly faults: number[] = [];
   #uploadsInFlight = 0;
   #populatesInFlight = 0;
   /** When each channel expires, as the live API keeps it (#969). */
@@ -119,6 +121,10 @@ export class FakeFirebase {
       const hash = v?.files[key];
       const gz = hash ? this.blobs.get(hash) : undefined;
       return gz ? new Response(gunzipSync(gz)) : new Response("", { status: 404 });
+    }
+    if (url.startsWith(UPLOAD) || /:populateFiles$/.test(url)) {
+      const fault = this.faults.shift();
+      if (fault !== undefined) return new Response("{}", { status: fault });
     }
     if (url.startsWith(UPLOAD)) {
       const sha = url.split("/").pop() ?? "";

@@ -12,10 +12,15 @@
  * publisher keeps in flight overlap as they would against Cloud Storage,
  * and the most writes in flight at once is kept ({@link MockBucket.peakWrites}).
  * The options of every upload are kept too: a single-request upload says
- * `resumable: false`.
+ * `resumable: false`. As Cloud Storage does, an upload that sends a
+ * `crc32c` the body does not have is refused (400), and a copy answers with
+ * the copy's CRC32C (`resource.crc32c`). Status codes pushed on
+ * {@link MockBucket.faults} are answered, one per write, before any write
+ * succeeds (a 429 under load).
  */
 
 import { Writable } from "node:stream";
+import { crc32cBase64 } from "../../deploy/crc32c.js";
 
 /** Options an upload was given, as the publisher passes them. */
 interface UploadOptions {
@@ -38,7 +43,7 @@ export interface MockFile {
   copy: (
     dest: MockFile,
     opts?: { contentType?: string; metadata?: { cacheControl?: string } },
-  ) => Promise<void>;
+  ) => Promise<[MockFile, { resource: { crc32c: string } }]>;
   delete: (opts?: { ignoreNotFound?: boolean }) => Promise<void>;
 }
 
@@ -71,6 +76,15 @@ export interface MockBucket {
   peakWrites: number;
   /** #1877 — how long each write takes. */
   latencyMs: number;
+  /** #1877 — statuses the next writes fail with, one each, in order. */
+  readonly faults: number[];
+  /** #1877 — runs before every write (holds a Publish live mid-release in a test). */
+  beforeWrite: (() => Promise<void>) | null;
+}
+
+/** The error the storage library throws for an HTTP status. */
+function apiError(code: number, message: string): Error {
+  return Object.assign(new Error(message), { code });
 }
 
 const inFlightOf = new WeakMap<MockBucket, { n: number }>();
@@ -82,7 +96,10 @@ async function asWrite(bucket: MockBucket, run: () => void): Promise<void> {
   inFlight.n += 1;
   bucket.peakWrites = Math.max(bucket.peakWrites, inFlight.n);
   try {
+    await bucket.beforeWrite?.();
     if (bucket.latencyMs > 0) await Bun.sleep(bucket.latencyMs);
+    const fault = bucket.faults.shift();
+    if (fault !== undefined) throw apiError(fault, `fake ${bucket.name}: HTTP ${fault}`);
     run();
   } finally {
     inFlight.n -= 1;
@@ -95,7 +112,8 @@ export function makeFile(bucket: MockBucket, key: string): MockFile {
     bucket.files.set(key, {
       ...f,
       body,
-      metadata: { contentType: opts?.contentType, ...opts?.metadata },
+      // Cloud Storage keeps every object's CRC32C, sent along or not.
+      metadata: { contentType: opts?.contentType, ...opts?.metadata, crc32c: crc32cBase64(body) },
     });
   };
   const f: MockFile = {
@@ -117,9 +135,14 @@ export function makeFile(bucket: MockBucket, key: string): MockFile {
     save: async (body: Buffer | string, opts?: UploadOptions) => {
       bucket.requests.upload += 1;
       bucket.uploadOptions.push(opts ?? {});
-      await asWrite(bucket, () =>
-        store(typeof body === "string" ? Buffer.from(body) : body, opts),
-      );
+      const bytes = typeof body === "string" ? Buffer.from(body) : body;
+      await asWrite(bucket, () => {
+        const sent = opts?.metadata?.crc32c;
+        if (sent !== undefined && sent !== crc32cBase64(bytes)) {
+          throw apiError(400, `fake ${bucket.name}: the CRC32C sent for ${key} is not the body's`);
+        }
+        store(bytes, opts);
+      });
     },
     createWriteStream: (opts?: UploadOptions) => {
       bucket.requests.upload += 1;
@@ -138,7 +161,7 @@ export function makeFile(bucket: MockBucket, key: string): MockFile {
     copy: async (
       dest: MockFile,
       opts?: { contentType?: string; metadata?: { cacheControl?: string } },
-    ) => {
+    ): Promise<[MockFile, { resource: { crc32c: string } }]> => {
       const src = bucket.files.get(key);
       if (!src?.body) throw new Error(`no source body for copy from ${key}`);
       // The destination's bucket, as `bucket.file()` recorded it: a copy
@@ -157,10 +180,13 @@ export function makeFile(bucket: MockBucket, key: string): MockFile {
           metadata: { contentType: opts?.contentType, ...opts?.metadata, crc32c },
         });
       });
+      return [dest, { resource: { crc32c: crc32cBase64(body) } }];
     },
     delete: async () => {
       bucket.requests.delete += 1;
-      bucket.files.delete(key);
+      await asWrite(bucket, () => {
+        bucket.files.delete(key);
+      });
     },
   };
   return f;
@@ -177,6 +203,8 @@ export function makeBucket(name: string, opts: { latencyMs?: number } = {}): Moc
     uploadOptions: [],
     peakWrites: 0,
     latencyMs: opts.latencyMs ?? 0,
+    faults: [],
+    beforeWrite: null,
     file: (key: string) => {
       const f = bucket.files.get(key) ?? makeFile(bucket, key);
       destBucketRegistry.set(f, bucket);

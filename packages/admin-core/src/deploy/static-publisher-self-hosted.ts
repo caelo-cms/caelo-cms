@@ -160,42 +160,49 @@ export const selfHostedStaticPublisher: StaticPublisher = {
       throw envNoindexBuildError(basename(sourceBuildDir));
     }
     // #1877 — `current/` shares its files with the overlay it mirrors, so an
-    // overlay of the same build from an earlier Publish live is replaced,
-    // never rewritten in place: rewriting it would change what `current/`
-    // serves byte by byte while the copy runs.
-    await rm(overlayDir, { recursive: true, force: true });
-    await mkdir(overlayDir, { recursive: true });
-    await copyTreeExcept(sourceBuildDir, overlayDir, ["robots.txt", "routing-manifest.json"]);
-    // The env-level staging noindex lives in robots.txt + the staging
-    // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
-    // vhost sends no such header, so rewriting robots.txt for the
-    // destination is all promote has to do.
-    await writeFile(
-      join(overlayDir, "robots.txt"),
-      buildRobotsTxtWithSitemap(
-        toTarget.robotsDefault,
-        siteBaseUrl,
-        {
-          sitemap: existsSync(join(sourceBuildDir, "sitemap.xml")),
-          feed: existsSync(join(sourceBuildDir, FEED_FILE)),
-          extraSitemaps: extraSitemapFiles((f) => existsSync(join(sourceBuildDir, f))),
-        },
-        robotsRules,
-      ),
-      "utf8",
-    );
+    // overlay of the same build from an earlier Publish live (the build live
+    // now, maybe) is never rewritten in place, and never deleted before its
+    // successor is complete: the new overlay is built aside and renamed into
+    // place, and a copy that fails halfway leaves the archive as it was.
+    const next = `${overlayDir}.next-${process.pid}-${Date.now()}`;
+    await mkdir(next, { recursive: true });
     try {
-      const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
-      manifest.target = toTarget.name;
-      manifest.env = toTarget.env;
+      await copyTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]);
+      // The env-level staging noindex lives in robots.txt + the staging
+      // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
+      // vhost sends no such header, so rewriting robots.txt for the
+      // destination is all promote has to do.
       await writeFile(
-        join(overlayDir, "routing-manifest.json"),
-        JSON.stringify(manifest, null, 2),
+        join(next, "robots.txt"),
+        buildRobotsTxtWithSitemap(
+          toTarget.robotsDefault,
+          siteBaseUrl,
+          {
+            sitemap: existsSync(join(sourceBuildDir, "sitemap.xml")),
+            feed: existsSync(join(sourceBuildDir, FEED_FILE)),
+            extraSitemaps: extraSitemapFiles((f) => existsSync(join(sourceBuildDir, f))),
+          },
+          robotsRules,
+        ),
         "utf8",
       );
-    } catch {
-      // Malformed manifest — overlay just won't have one.
+      try {
+        const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
+        manifest.target = toTarget.name;
+        manifest.env = toTarget.env;
+        await writeFile(
+          join(next, "routing-manifest.json"),
+          JSON.stringify(manifest, null, 2),
+          "utf8",
+        );
+      } catch {
+        // Malformed manifest — overlay just won't have one.
+      }
+    } catch (e) {
+      await rm(next, { recursive: true, force: true });
+      throw e;
     }
+    await replaceDirectory(overlayDir, next);
     await mkdir(toCurrent, { recursive: true });
     await syncContentsInto(overlayDir, toCurrent);
     const fileCount = await countFiles(overlayDir);
@@ -391,6 +398,20 @@ async function overwriteExistingFile(file: string, path: string, body: Buffer): 
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Put the complete directory `next` at `dir`, replacing what was there:
+ * the old directory moves aside first and goes only once `next` is in
+ * place, so `dir` is never left half-written. Files `current/` links from
+ * the old directory stay readable through those links.
+ */
+async function replaceDirectory(dir: string, next: string): Promise<void> {
+  const old = `${dir}.old-${process.pid}-${Date.now()}`;
+  const hadOld = existsSync(dir);
+  if (hadOld) await rename(dir, old);
+  await rename(next, dir);
+  if (hadOld) await rm(old, { recursive: true, force: true });
 }
 
 /** `path` under `dir`, refusing anything that would leave it. */
