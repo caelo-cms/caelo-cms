@@ -17,6 +17,13 @@
  * neutralised and only then are the stand-ins replaced by the real,
  * wrapped regions. So the first end marker after a start marker is always
  * the real one, whatever module HTML or field values contain.
+ *
+ * Media: the build's media pass turns every `/_caelo/media/…` URL of a
+ * page into its published file, the regions' bytes included. A template
+ * gets the same rewrite before it is stored ({@link PageDataRegions.rewriteTemplateMedia}),
+ * so the plugin-data build, which publishes no file, renders the files
+ * this build published: the image tag a re-render writes is the one the
+ * build shipped, and an image no row showed yet is published all the same.
  */
 
 import { randomUUID } from "node:crypto";
@@ -35,6 +42,7 @@ import {
   wrapSourceRegion,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import type { MediaPass, UnresolvedMediaRef } from "./media-pass.js";
 
 /** One stored region template. */
 interface StoredTemplate {
@@ -69,6 +77,8 @@ export class PageDataRegions {
   readonly #uses: ReadonlyMap<string, DeclaredSourceUse>;
   readonly #keys = new Map<string, ReadonlySet<string>>();
   readonly #templates = new Map<string, StoredTemplate>();
+  /** Templates the media pass has not rewritten yet, with the page that recorded each first. */
+  readonly #unrewritten = new Map<string, string>();
   readonly #regions = new Map<string, StoredRegion>();
   readonly #secret = randomUUID();
   #next = 0;
@@ -114,12 +124,15 @@ export class PageDataRegions {
             siteLanguage: this.siteLanguage,
             template,
           });
-          this.#templates.set(tplHash, {
-            pluginId: use.pluginId,
-            source: name,
-            digest: use.digest,
-            template,
-          });
+          if (!this.#templates.has(tplHash)) {
+            this.#templates.set(tplHash, {
+              pluginId: use.pluginId,
+              source: name,
+              digest: use.digest,
+              template,
+            });
+            this.#unrewritten.set(tplHash, pageId);
+          }
           this.#regions.set(`${use.pluginId}/${name}/${pageId}/${tplHash}`, {
             pluginId: use.pluginId,
             source: name,
@@ -144,6 +157,34 @@ export class PageDataRegions {
         return out;
       },
     };
+  }
+
+  /**
+   * Give the templates recorded since the last call the media rewrite their
+   * pages got, after the pages of the same chunk (`pages`, which hold every
+   * page that recorded one). A reference no asset answers is reported on
+   * the page that recorded the template, as the page's own would be.
+   */
+  async rewriteTemplateMedia<P extends { readonly pageId: string; readonly pageSlug: string }>(
+    media: Pick<MediaPass, "rewriteTemplates">,
+    pages: readonly P[],
+  ): Promise<UnresolvedMediaRef<P & { html: string }>[]> {
+    if (this.#unrewritten.size === 0) return [];
+    const pageById = new Map(pages.map((p) => [p.pageId, p]));
+    const templates = [...this.#unrewritten].map(([tplHash, pageId]) => {
+      const page = pageById.get(pageId);
+      const stored = this.#templates.get(tplHash);
+      if (page === undefined || stored === undefined)
+        throw new Error(
+          `static-generator: the region template ${tplHash} of page ${pageId} was recorded outside the chunk that rewrites it`,
+        );
+      return { tplHash, stored, fragment: { ...page, html: stored.template } };
+    });
+    this.#unrewritten.clear();
+    const unresolved = await media.rewriteTemplates(templates.map((t) => t.fragment));
+    for (const t of templates)
+      this.#templates.set(t.tplHash, { ...t.stored, template: t.fragment.html });
+    return unresolved;
   }
 
   /**
