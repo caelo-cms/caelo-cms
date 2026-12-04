@@ -21,7 +21,7 @@ import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
-import { orphanedFeedStateStatement } from "../ops/content_feed_commit.js";
+import { discardOrphanedFeedState, orphanedRunsStatement } from "../ops/content_feed_commit.js";
 import { beginRunInTx, failRunIfOrphanedInTx } from "../ops/deploy-run-lifecycle.js";
 import { registerAdminOps } from "../register.js";
 import {
@@ -55,6 +55,27 @@ async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
     });
   } finally {
     await sql.end();
+  }
+}
+
+/**
+ * Statistics for the planner, as a database in use has them: the plans
+ * the backstop must not depend on appear once the tables are analyzed.
+ * The superuser runs it (admin_role does not own the tables).
+ */
+async function analyze(): Promise<void> {
+  const u = new URL("postgres://localhost/cms_admin");
+  u.hostname = process.env.PGHOST ?? "localhost";
+  u.port = process.env.POSTGRES_PORT as string;
+  u.username = process.env.POSTGRES_USER as string;
+  if (process.env.POSTGRES_PASSWORD) u.password = process.env.POSTGRES_PASSWORD;
+  const su = new SQL(u.toString());
+  try {
+    await su.unsafe(
+      "ANALYZE stage_page_fact_sets, stage_page_facts, stage_output_commits, deploy_runs, plugin_feed_rows_pending, plugin_feed_delivery_pending, plugin_feed_findings_pending",
+    );
+  } finally {
+    await su.end();
   }
 }
 
@@ -267,33 +288,54 @@ describe("a Stage whose process died (#1845 review)", () => {
   });
 
   it("a run that committed and then failed is not read by the backstop (review round 3)", async () => {
-    // Its commit named 2,000 sets; a DELETE over them read every set's row
-    // at every build's start.
+    // Its commit named its sets; a DELETE over them read every set's row
+    // at every build's start. What the backstop reads must not grow with
+    // them, whatever plan the planner picks: measured with and without
+    // sequential scans (main's query index gate runs every test with them
+    // off, and picked a join over every named set there), after ANALYZE,
+    // at 2,000 and at 20,000 named sets.
     const committed = await seedRun("failed", null);
-    await sqlSystem(async (tx) => {
-      await seedStoredPages(
-        tx,
-        committed,
-        Array.from({ length: 2000 }, () => ({
-          pageId: crypto.randomUUID(),
-          sourceHash: HASH,
-          factsHash: HASH,
-          facts: { texts: ["x".repeat(400)] },
-          auditHash: HASH,
-          audit: {},
-        })),
+    await sqlSystem(
+      (tx) =>
+        tx`INSERT INTO stage_output_commits (run_id, started_at) VALUES (${committed}::uuid, now())`,
+    );
+    const name = async (count: number) => {
+      await sqlSystem((tx) =>
+        seedStoredPages(
+          tx,
+          committed,
+          Array.from({ length: count }, () => ({
+            pageId: crypto.randomUUID(),
+            sourceHash: HASH,
+            factsHash: HASH,
+            facts: { texts: ["x".repeat(400)] },
+            auditHash: HASH,
+            audit: {},
+          })),
+        ),
       );
-      await tx`INSERT INTO stage_output_commits (run_id, started_at) VALUES (${committed}::uuid, now())`;
-    });
-    const [plan] = (await adapter.withAdminTransaction(SYS, (tx) =>
-      tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${orphanedFeedStateStatement()}`),
-    )) as unknown as { "QUERY PLAN": { Plan: Record<string, number> }[] }[];
-    const top = plan?.["QUERY PLAN"][0]?.Plan ?? {};
-    const buffers = (top["Shared Hit Blocks"] ?? 0) + (top["Shared Read Blocks"] ?? 0);
-    // A probe of each table's key per run, not the 2,000 named sets.
-    expect(buffers).toBeLessThan(300);
-    expect((await leftOf(committed)).stage_page_fact_sets).toBe(2000);
-  });
+      await analyze();
+    };
+    const read = async (seqscan: "on" | "off") => {
+      const [plan] = (await adapter.withAdminTransaction(SYS, async (tx) => {
+        await tx.execute(sql.raw(`SET LOCAL enable_seqscan = ${seqscan}`));
+        return tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${orphanedRunsStatement()}`);
+      })) as unknown as { "QUERY PLAN": { Plan: Record<string, number> }[] }[];
+      const top = plan?.["QUERY PLAN"][0]?.Plan ?? {};
+      return (top["Shared Hit Blocks"] ?? 0) + (top["Shared Read Blocks"] ?? 0);
+    };
+    await name(2000);
+    const at2k = { on: await read("on"), off: await read("off") };
+    await name(18000);
+    const at20k = { on: await read("on"), off: await read("off") };
+    for (const mode of ["on", "off"] as const) {
+      // A key lookup or two per run: the same at ten times the sets.
+      expect(at20k[mode]).toBeLessThanOrEqual(at2k[mode] + 10);
+      expect(at20k[mode]).toBeLessThan(200);
+    }
+    await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
+    expect((await leftOf(committed)).stage_page_fact_sets).toBe(20000);
+  }, 120_000);
 
   it("drops the pending rows of a run that failed before its commit (a zombie build)", async () => {
     // The sweep marked it failed while its process lived on; it wrote on,
@@ -301,7 +343,7 @@ describe("a Stage whose process died (#1845 review)", () => {
     const zombie = await seedRun("failed", null);
     await seedPending(zombie);
     await sqlSystem((tx) => tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${zombie}::uuid`);
-    await adapter.withAdminTransaction(SYS, (tx) => tx.execute(orphanedFeedStateStatement()));
+    await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
     expect(await leftOf(zombie)).toEqual(none);
   });
 });

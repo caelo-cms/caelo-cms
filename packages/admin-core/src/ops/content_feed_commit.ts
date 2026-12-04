@@ -427,43 +427,39 @@ function runsOf(table: string) {
 }
 
 /**
- * #1845 review — the backstop's statement ({@link discardOrphanedFeedState}).
- * Exported so a test can read its plan.
+ * #1845 review — the backstop's read ({@link discardOrphanedFeedState}): the
+ * runs that failed before their commit, or whose record is gone, and still
+ * have feed state. Exported so a test can read its plan.
+ *
+ * Its cost must not depend on the planner's mood. Every check of a
+ * candidate is a correlated scalar subquery with `LIMIT 1`, which Postgres
+ * runs per candidate and never flattens into a join: a key lookup each. The
+ * first version wrote them as `NOT EXISTS` and `LEFT JOIN`, which the planner
+ * turned into hash and merge joins over every named set, every commit and
+ * every run once the tables had statistics (12,086 buffers for 2,000 named
+ * sets with `enable_seqscan = off`, 1,355 with it on; main's query index
+ * gate, #1845 follow-up). A committed run (`stage_output_commits`) is never
+ * dead. A run whose record is gone is dead unless its first set (by key) is
+ * one the store names: a commit leaves only named sets of its run behind,
+ * so the first one says it for all of them.
  */
-export function orphanedFeedStateStatement() {
+export function orphanedRunsStatement() {
   return sql`
     WITH candidates AS (
       SELECT run_id FROM ${runsOf("stage_page_fact_sets")} s
       UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
       UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
       UNION SELECT run_id FROM ${runsOf("plugin_feed_findings_pending")} f
-    ), dead AS (
-      SELECT c.run_id FROM candidates c LEFT JOIN deploy_runs d ON d.id = c.run_id
-      WHERE (d.id IS NULL OR d.status = 'failed')
-        -- A Stage that committed and failed afterwards: the store names its
-        -- sets, and its commit and discard dropped the rest.
-        AND NOT EXISTS (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id)
-        -- A run whose record is gone, with it its commit's: one named set
-        -- (the first probed, as a rule) says it committed.
-        AND NOT EXISTS (
-          SELECT 1 FROM stage_page_fact_sets s JOIN stage_page_facts f
-            ON f.page_id = s.page_id AND f.run_id = s.run_id
-          WHERE s.run_id = c.run_id
-        )
-    ), rows_pending AS (
-      DELETE FROM plugin_feed_rows_pending p USING dead WHERE p.run_id = dead.run_id
-    ), deliveries AS (
-      DELETE FROM plugin_feed_delivery_pending p USING dead WHERE p.run_id = dead.run_id
-    ), findings AS (
-      DELETE FROM plugin_feed_findings_pending p USING dead WHERE p.run_id = dead.run_id
-    ), counts AS (
-      DELETE FROM plugin_module_count_pending p USING dead WHERE p.run_id = dead.run_id
-    ), run_plugins AS (
-      DELETE FROM plugin_feed_run_plugins p USING dead WHERE p.run_id = dead.run_id
-    ), store_end AS (
-      DELETE FROM stage_page_store_pending p USING dead WHERE p.run_id = dead.run_id
     )
-    DELETE FROM stage_page_fact_sets s USING dead WHERE s.run_id = dead.run_id
+    SELECT c.run_id::text AS run_id FROM candidates c
+    WHERE coalesce((SELECT d.status FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1), 'gone')
+            IN ('failed', 'gone')
+      AND (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id LIMIT 1) IS NULL
+      AND (SELECT 1 FROM stage_page_facts f
+           WHERE f.run_id = c.run_id
+             AND f.page_id = (SELECT s.page_id FROM stage_page_fact_sets s
+                              WHERE s.run_id = c.run_id ORDER BY s.page_id LIMIT 1)
+           LIMIT 1) IS NULL
   `;
 }
 
@@ -478,17 +474,16 @@ export function orphanedFeedStateStatement() {
  * failure path that died before its discard.
  *
  * Never read: a running run (it is still writing), a succeeded one, and
- * one that committed (`stage_output_commits`), whose sets the store names.
- * Reading those again at every build would read every named set's row: a
- * DELETE cannot use an index-only scan, about 400 MB per build start at
- * 50,000 pages (review round 3).
+ * one that committed, whose sets the store names (a read of them at every
+ * build's start would be about 400 MB at 50,000 pages, review round 3).
  *
- * One statement, run at the start of each site build: the runs come from
- * each table's own key (a loose index scan, one probe per run), never from
- * a scan of the rows.
+ * Run at the start of each site build: one read ({@link orphanedRunsStatement}),
+ * whose cost does not grow with the sets; nothing else unless a run is
+ * dead, whose state then goes run by run, by key.
  */
 export async function discardOrphanedFeedState(tx: TransactionRunner): Promise<void> {
-  await tx.execute(orphanedFeedStateStatement());
+  const dead = (await tx.execute(orphanedRunsStatement())) as unknown as { run_id: string }[];
+  for (const { run_id } of dead) await discardContentFeedRun(tx, run_id);
 }
 
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */
