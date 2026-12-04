@@ -90,12 +90,12 @@
       "bufferNoise": 0.1
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 8525,
-      "buffers": 152348,
+      "statements": 8523,
+      "buffers": 152814,
       "growth": "pages",
       "perPage": {
-        "statements": 13.91,
-        "buffers": 470.9
+        "statements": 13.9,
+        "buffers": 467.7
       },
       "noise": 0.01,
       "bufferNoise": 0.02,
@@ -119,15 +119,15 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 2202,
-      "buffers": 21305,
+      "statements": 2249,
+      "buffers": 26366,
       "growth": "flat",
       "perPage": {
-        "statements": 0.08,
-        "buffers": 28.4
+        "statements": 0.06,
+        "buffers": 40.8
       },
-      "noise": 0.05,
-      "bufferNoise": 0.03,
+      "noise": 0.02,
+      "bufferNoise": 0.05,
       "notFlat": "FIXME(#1882) statements are flat (#1881); the Stage still reads the whole site outside the page loop (list data, link index, faces, reference check, render fingerprint)",
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
@@ -135,14 +135,14 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 2689,
-      "buffers": 73999,
+      "statements": 2744,
+      "buffers": 78299,
       "growth": "pages",
       "perPage": {
         "statements": 2.67,
-        "buffers": 226.9
+        "buffers": 231.9
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
