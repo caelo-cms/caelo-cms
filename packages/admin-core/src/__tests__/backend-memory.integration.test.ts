@@ -30,10 +30,12 @@
  * left in the database:
  *
  * - the core schema (`public`) alone: an install with no plugin active;
- * - the core schema with every shipped plugin's tables, provisioned here
- *   from each plugin's own definition under a throwaway slug, as
- *   plugin-indexes-shipped.integration.test.ts does: the most a release
- *   can ask of a connection.
+ * - the core schema with every shipped plugin active, provisioned here by
+ *   the plugin-host loader as an install that activated them all: the
+ *   admin twins with their journal triggers and declared sources'
+ *   indexes, the host's `caelo_*` configuration tables, and the outside
+ *   twins in cms_public and cms_public_staging. That is the most a
+ *   release can ask of a connection, in the shape production holds it.
  *
  * The prepared statements a pooled connection adds on top are not a
  * property of the schema; the doc has their measurement, and
@@ -53,36 +55,32 @@ import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
+import { bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
-import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
-import {
-  adminTablesFromSpec,
-  outsideTablesFromSpec,
-} from "@caelo-cms/plugin-sandbox/tables-schema";
-import {
-  declaredListSources,
-  type PluginListSourceEntry,
-  type PluginTables,
-  tableHasOutsideTwin,
-} from "@caelo-cms/plugin-sdk";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
-import { DatabaseAdapter } from "@caelo-cms/query-api";
+import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import {
   BACKEND_MEMORY_MB,
   installNamesFromEnv,
   MEASURED_POSTGRES_MAJORS,
 } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { lockPluginRow } from "../locks.js";
+import { stagingPublicAdapter } from "../public-projection.js";
+import { registerAdminOps } from "../register.js";
 
 const env = process.env;
 const missing = ["POSTGRES_USER", "POSTGRES_PORT", "ADMIN_DATABASE_URL"].filter((n) => !env[n]);
 if (missing.length > 0) throw new Error(`${missing.join(", ")} required (see .env.example)`);
 const ADMIN_URL = env.ADMIN_DATABASE_URL as string;
 const PUBLIC_URL = (env.PUBLIC_ADMIN_DATABASE_URL ?? env.PUBLIC_DATABASE_URL) as string;
+const STAGING_URL = env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
+if (!STAGING_URL) throw new Error("PUBLIC_STAGING_ADMIN_DATABASE_URL required (see .env.example)");
+const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 
 const names = installNamesFromEnv();
 
@@ -95,14 +93,12 @@ const superuserUrl = (db: string) => {
   return u.toString();
 };
 
-/** The part of a shipped plugin's definition that declares tables (manifest format 2). */
-interface Shipped {
-  readonly tables: PluginTables;
-  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
-}
-
-/** Every plugin a release ships (packages/plugins/*). */
-const SHIPPED: readonly Shipped[] = [
+/**
+ * Every plugin a release ships (packages/plugins/*), a required plugin
+ * before the plugins that require it (the loader refuses one whose
+ * required plugin is not active yet).
+ */
+const SHIPPED = [
   authPlugin,
   commentsPlugin,
   consentPlugin,
@@ -111,16 +107,12 @@ const SHIPPED: readonly Shipped[] = [
   newsletterPlugin,
   ratingsPlugin,
   seoPlugin,
-  siteAssistantPlugin,
   siteSearchPlugin,
+  siteAssistantPlugin,
 ];
 
-/** Short, so every generated identifier stays within 63 bytes like a real slug's. */
-const slugOf = (i: number) => `bm${i}`;
-const schemaOf = (i: number) => `plugin_bm${i}`;
-/** One stable fake plugin id per plugin (the RLS policies scope to it). */
-const idOf = (i: number) => `1772${i.toString(16).padStart(4, "0")}-0000-4000-8000-000000001772`;
-const PLUGIN_SCHEMAS = SHIPPED.map((_, i) => schemaOf(i));
+/** A plugin's schema, in every database (the loader's naming). */
+const PLUGIN_SCHEMAS = SHIPPED.map((p) => `plugin_${p.slug.replace(/-/g, "_")}`);
 
 type Tx = Parameters<Parameters<SQL["begin"]>[0]>[0];
 
@@ -263,8 +255,14 @@ function expectWithin(
   expect(measured).toBeLessThanOrEqual(budgetMb);
 }
 
+/**
+ * Drop every shipped plugin's schema in all three databases: what an
+ * earlier test file left there (another shape, another version) must not
+ * be measured, and this file's must not outlive it.
+ */
 async function dropPluginSchemas(): Promise<void> {
-  for (const database of [names.databases.admin, names.databases.public]) {
+  const { admin, public: live, publicStaging } = names.databases;
+  for (const database of [admin, live, publicStaging]) {
     const sql = new SQL(superuserUrl(database), { max: 1 });
     try {
       await sql.begin(async (tx) => {
@@ -281,38 +279,34 @@ async function dropPluginSchemas(): Promise<void> {
 }
 
 /**
- * Provision every shipped plugin's tables from its own definition, as the
- * loader does (`provisionPluginStorage`): the admin twins with their
- * declared sources' indexes, and the outside twins on cms_public.
+ * Activate every shipped plugin through the plugin-host loader, as an
+ * install does (`provisionPluginStorage` and the journal attach): the
+ * admin twins with their declared sources' indexes and journal triggers,
+ * the host's configuration tables, and the outside twins in cms_public
+ * and cms_public_staging. The host is reset again; the schemas stay for
+ * the measurements.
  */
 async function provisionShippedPlugins(): Promise<void> {
   const adapter = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_URL,
   });
+  const staging = stagingPublicAdapter(STAGING_URL as string);
   try {
-    for (const [i, plugin] of SHIPPED.entries()) {
-      const pluginId = idOf(i);
-      const admin = adminTablesFromSpec({
-        pluginId,
-        slug: slugOf(i),
-        tables: plugin.tables,
-        sources: declaredListSources(plugin.listSources),
-        target: adminGrantTarget(names.roles),
-      });
-      await adapter.provisionPluginAdminSchema({ pluginId, sql: admin.sql });
-      if (Object.values(plugin.tables).some(tableHasOutsideTwin)) {
-        const outside = outsideTablesFromSpec({
-          pluginId,
-          slug: slugOf(i),
-          tables: plugin.tables,
-          target: publicGrantTargets(names.roles).live,
-        });
-        await adapter.provisionPluginPublicSchema({ pluginId, sql: outside.sql });
-      }
-    }
+    const registry = new OperationRegistry();
+    registerAdminOps(registry);
+    const report = await bootstrap({
+      infra: { adapter, stagingAdapter: staging, registry, lockPluginRow },
+      pluginsRoot: "/dev/null/unused",
+      systemActorId: SYSTEM_ACTOR_ID,
+      testPlugins: SHIPPED.map((definition) => ({ definition })),
+    });
+    expect(report.failed).toEqual([]);
+    expect(report.loaded.map((p) => p.slug)).toEqual(SHIPPED.map((p) => p.slug));
   } finally {
+    resetPluginHost();
     await adapter.close();
+    await staging.close();
   }
 }
 
@@ -323,7 +317,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
   beforeAll(async () => {
     await dropPluginSchemas();
     await provisionShippedPlugins();
-  }, 120_000);
+  }, 300_000);
 
   afterAll(async () => {
     await dropPluginSchemas();
@@ -403,5 +397,25 @@ describe("#1772 — what a connection holds stays within the connection budget's
       readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
     );
     expectWithin(mb, "small", `the admin read every table of cms_public (${tables})`);
+  });
+
+  it("the staging gateway's and the admin's connections on cms_public_staging: small", async () => {
+    const gateway = await heldAfter(names.databases.publicStaging, (tx) =>
+      readEveryTable(tx, names.roles.publicStaging, WITH_PLUGINS),
+    );
+    expect(gateway.result).toBeGreaterThan(10);
+    expectWithin(
+      gateway.mb,
+      "small",
+      `the staging gateway's login read every table it may (${gateway.result})`,
+    );
+    const admin = await heldAfter(names.databases.publicStaging, (tx) =>
+      readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
+    );
+    expectWithin(
+      admin.mb,
+      "small",
+      `the admin read every table of cms_public_staging (${admin.result})`,
+    );
   });
 });
