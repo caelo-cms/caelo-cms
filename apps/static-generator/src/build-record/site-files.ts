@@ -48,6 +48,7 @@ const byKey =
 
 /** One page's sitemap entries, with its sort key and part. */
 interface SitemapEntry {
+  readonly slug: string;
   readonly path: string;
   readonly pageId: string;
   readonly xml: readonly string[];
@@ -91,6 +92,7 @@ export class SiteFiles {
     if (e.sitemap && e.sitemap.length > 0) {
       // The page id breaks a tie, so the order never depends on which pages a Stage built.
       this.#sitemap.push({
+        slug: e.slug,
         path: `${e.path}\u0000${pageId}`,
         pageId,
         xml: e.sitemap,
@@ -132,7 +134,7 @@ export class SiteFiles {
   /**
    * #1879 — the sitemap: an index (`sitemap.xml`) and its parts by page-id
    * bucket (sitemap-index.ts), each a `<urlset>` over its indexable pages
-   * and their indexable follow-up pages, by path. The number of parts
+   * and their indexable follow-up pages, by slug. The number of parts
    * follows the URL count (`partUrls` a part, about).
    */
   sitemapFiles(
@@ -155,7 +157,8 @@ export class SiteFiles {
     const parts = new Map<string, string>();
     const refs: SitemapPartRef[] = [];
     for (const [file, list] of [...byPart].sort(byKey(([file]) => file))) {
-      const entries = list.sort(byKey((e) => e.path));
+      // In the pages' order of a build (by slug), as before the index.
+      const entries = list.sort(byKey((e) => `${e.slug}\u0000${e.path}\u0000${e.pageId}`));
       const lines = entries.flatMap((e) => e.xml);
       parts.set(
         file,
