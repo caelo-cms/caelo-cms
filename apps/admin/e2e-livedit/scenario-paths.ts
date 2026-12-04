@@ -122,6 +122,8 @@ const MODULES = [
   `${SHARED}/preview-compose.ts`,
   // #1875 — a layout module's render kept for the pages that render it alike.
   `${SHARED}/chrome-renders.ts`,
+  // #1878 — what a render read, which the list resolver and the composer report.
+  `${SHARED}/build-record/*.ts`,
   // #1729 — where the page puts each module, for its plugins' values.
   `${SHARED}/page-reading.ts`,
   // #1822 — a module's rendered HTML read as a browser reads it, for the verification.

@@ -24,7 +24,8 @@
  * complete by construction.
  */
 
-import { resolve } from "node:path";
+import { copyFile, link, mkdir, stat } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 /** One file the build writes. */
 export interface BuildFileWrite {
@@ -57,6 +58,14 @@ export interface BuildOutput {
   write(file: BuildFileWrite): Promise<void>;
   /** Resolves once every file written is at its destination; rejects with the first failure. */
   flush(): Promise<void>;
+  /**
+   * Epic #1872 (#1881) — whether this output can take a file over from an
+   * earlier build unread ({@link keep}); a Stage builds every page where it
+   * cannot. Undefined: it cannot.
+   */
+  canKeepFrom?(runId: string): Promise<boolean>;
+  /** Take `relPath` over, byte for byte, from the build of run `runId`. */
+  keep?(relPath: string, runId: string): Promise<void>;
 }
 
 /**
@@ -160,6 +169,57 @@ export class DiskOutput implements BuildOutput {
   flush(): Promise<void> {
     return this.#window.drain();
   }
+
+  /** The earlier build lies beside this one (`builds/<runId>/`), as self-hosted keeps them. */
+  #baseDir(runId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(runId))
+      throw new Error(`static-generator: invalid run id "${runId}"`);
+    return resolve(this.buildDir, "..", runId);
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    try {
+      return (await stat(this.#baseDir(runId))).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A hard link to the earlier build's file: no byte is read or written, and
+   * neither build directory is ever written in place, so both stay intact.
+   */
+  async keep(relPath: string, runId: string): Promise<void> {
+    const base = this.#baseDir(runId);
+    const from = resolve(base, relPath);
+    const to = resolve(this.buildDir, relPath);
+    if (!from.startsWith(`${base}/`) || !to.startsWith(`${this.buildDir}/`)) {
+      throw new Error(`static-generator: kept path "${relPath}" escapes its build directory`);
+    }
+    await mkdir(dirname(to), { recursive: true });
+    try {
+      await link(from, to);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EXDEV") {
+        await copyFile(from, to);
+        return;
+      }
+      if (code === "ENOENT") {
+        throw new Error(
+          `static-generator: the build record keeps ${relPath} from build ${runId}, but that file is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll), which writes every file anew.`,
+        );
+      }
+      throw e;
+    }
+  }
+}
+
+/** #1881 — a file kept from the build staging serves: the admin takes it over unread. */
+export interface StreamedKeep {
+  readonly kind: "keep";
+  readonly id: number;
+  readonly relPath: string;
 }
 
 /** A file event sent to the admin, and its answer. */
@@ -204,15 +264,39 @@ export class StreamOutput implements BuildOutput {
    */
   static readonly WINDOW_BYTES = 8 * 1024 * 1024;
   readonly local = false;
-  readonly #send: (event: StreamedFile) => void;
+  readonly #send: (event: StreamedFile | StreamedKeep) => void;
   /** Size of each file sent and not yet acknowledged, by id. */
   readonly #pending = new Map<number, number>();
   readonly #window = new FilesInFlight(StreamOutput.WINDOW, StreamOutput.WINDOW_BYTES);
   #nextId = 0;
+  /** #1881 — the run whose files the admin's upload can keep; null: none. */
+  #keepFrom: string | null = null;
 
   /** @param send writes one event line to the admin. */
-  constructor(send: (event: StreamedFile) => void) {
+  constructor(send: (event: StreamedFile | StreamedKeep) => void) {
     this.#send = send;
+  }
+
+  /** #1881 — the admin said which build its upload can keep files from (cli.ts config). */
+  keepsFrom(runId: string | null): void {
+    this.#keepFrom = runId;
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    return this.#keepFrom !== null && this.#keepFrom === runId;
+  }
+
+  /** #1881 — ask the admin to take `relPath` over from the served build; counted in the window as nothing. */
+  async keep(relPath: string, runId: string): Promise<void> {
+    if (runId !== this.#keepFrom) {
+      throw new Error(
+        `static-generator: cannot keep ${relPath} from build ${runId}: the upload keeps from ${this.#keepFrom ?? "none"}`,
+      );
+    }
+    await this.#window.enter(0);
+    const id = ++this.#nextId;
+    this.#pending.set(id, 0);
+    this.#send({ kind: "keep", id, relPath });
   }
 
   async write(file: BuildFileWrite): Promise<void> {

@@ -31,6 +31,7 @@
  * (cli.ts), which hold nothing of this transaction.
  */
 
+import { createHash } from "node:crypto";
 import type { BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import { type PageUrlStyle, readDocumentLanguage } from "@caelo-cms/shared";
@@ -59,6 +60,28 @@ export interface BakedPage {
 export interface PluginPassResult {
   readonly bakedCount: number;
   readonly skippedCount: number;
+  /**
+   * Review of #1927 — per page, the plugins whose region it carries, and
+   * for each that bakes data the change journal does not see, the digest
+   * of the signature its region was baked under ({@link bakeSignatureDigest}).
+   */
+  readonly placed: ReadonlyMap<string, PlacedRegions>;
+}
+
+/** The regions one page carries (see {@link PluginPassResult.placed}). */
+export interface PlacedRegions {
+  readonly pluginIds: string[];
+  readonly bakes: Record<string, string>;
+}
+
+/**
+ * The digest of a plugin's bake signature (`metaSignature`) a page's record
+ * keeps: the region's content follows the signature (the bake cache reuses
+ * a region whose signature did not move), and the digest keeps the record
+ * small whatever a plugin's signature holds.
+ */
+export function bakeSignatureDigest(signature: string): string {
+  return createHash("sha256").update(signature).digest("base64url").slice(0, 24);
 }
 
 interface BakeRow {
@@ -211,7 +234,7 @@ export async function runPluginRenderPass(args: {
   for (const page of pages) page.html = neutralizeBakeMarkers(page.html);
 
   const activePlugins = await plugins.staticRenderPlugins();
-  if (activePlugins.length === 0) return { bakedCount: 0, skippedCount: 0 };
+  if (activePlugins.length === 0) return { bakedCount: 0, skippedCount: 0, placed: new Map() };
 
   // P13 perf-pass — pre-resolve metaSignatures in one batch when the
   // plugin exposes metaSignatureBatch. Saves N DB roundtrips on large
@@ -258,6 +281,8 @@ export async function runPluginRenderPass(args: {
   // (plugin, page) → its region, so the follow-up pages of a paginated
   // overview (#1257) splice the same bake instead of rendering again.
   const regions = new Map<string, string>();
+  // (plugin, page) → the digest of the bake signature its region carries.
+  const signatures = new Map<string, string>();
 
   for (const page of pages) {
     const target = bakeTargets.get(page.pageId);
@@ -294,6 +319,7 @@ export async function runPluginRenderPass(args: {
       // page's language: a German page's dates are not an English page's
       // (#1511), and a page whose language changed must render again.
       const cacheKey = `${plugin.version}:${pageUrlStyle}:${siteBaseUrl}:${lang}:${metaSig}`;
+      if (plugin.bakesData) signatures.set(regionKey, bakeSignatureDigest(metaSig));
 
       const cached = cache.get(bakeKey(plugin.id, target.pageId));
 
@@ -349,5 +375,15 @@ export async function runPluginRenderPass(args: {
   }
 
   await args.bakes.add(tx, fresh);
-  return { bakedCount, skippedCount };
+  const placed = new Map<string, PlacedRegions>();
+  for (const plugin of activePlugins) {
+    for (const pageId of placedPages.get(plugin.slug) ?? []) {
+      const p = placed.get(pageId) ?? { pluginIds: [], bakes: {} };
+      p.pluginIds.push(plugin.id);
+      const signature = signatures.get(bakeKey(plugin.id, pageId));
+      if (signature !== undefined) p.bakes[plugin.id] = signature;
+      placed.set(pageId, p);
+    }
+  }
+  return { bakedCount, skippedCount, placed };
 }

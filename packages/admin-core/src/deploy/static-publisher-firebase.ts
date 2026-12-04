@@ -642,7 +642,12 @@ const HELD_BYTES = 32 * 1024 * 1024;
 interface PendingFile {
   readonly path: string;
   readonly sha256: string;
-  readonly gzipped: Buffer;
+  /**
+   * The gzipped bytes; null for a file kept from the build staging serves
+   * (#1881): Hosting knows it by its hash, and the bytes are read from the
+   * served slot only when Hosting says it lacks them.
+   */
+  readonly gzipped: Buffer | null;
 }
 
 /**
@@ -736,6 +741,33 @@ class FirebaseBuildUpload implements BuildUpload {
     this.#references = references;
   }
 
+  /** #1881 — the build staging serves now: a kept file is named by its hash, its slot copy copied. */
+  get keepsFrom(): string | null {
+    return this.#slot?.servedRunId ?? null;
+  }
+
+  /**
+   * #1881 — take `relPath` over from the build staging serves: its slot
+   * copy server-side, and the version names it by the hash the served
+   * manifest holds (Hosting's own key, the SHA-256 of its gzip), so neither
+   * its bytes nor a gzip pass the admin unless Hosting lacks them.
+   */
+  async keep(relPath: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    const slot = this.#slot;
+    if (!slot) throw new Error("static-publisher-firebase: only a Stage keeps files");
+    if (this.#paths.has(relPath)) {
+      throw new Error(`static-publisher-firebase: ${relPath} was written twice`);
+    }
+    this.#paths.add(relPath);
+    const entry = await slot.keep(relPath);
+    this.#batch.push({ path: relPath, sha256: entry.hash, gzipped: null });
+    if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
+      this.#launch();
+    }
+  }
+
   async put(file: BuildUploadFile): Promise<void> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
     if (this.#failure) throw this.#failure;
@@ -824,7 +856,7 @@ class FirebaseBuildUpload implements BuildUpload {
       );
     } catch (e) {
       // A failed batch lets its bytes go too: the upload is failed anyway.
-      for (const f of batch.splice(0)) this.#release(f.gzipped.byteLength);
+      for (const f of batch.splice(0)) this.#release(f.gzipped?.byteLength ?? 0);
       throw e;
     }
     // One upload per distinct hash Hosting lacks (two pages can be the same
@@ -833,19 +865,35 @@ class FirebaseBuildUpload implements BuildUpload {
     for (const f of batch.splice(0)) {
       if (populated.required.has(f.sha256) && !toUpload.has(f.sha256)) {
         toUpload.set(f.sha256, f);
-      } else this.#release(f.gzipped.byteLength);
+      } else this.#release(f.gzipped?.byteLength ?? 0);
     }
     await Promise.all(
       [...toUpload.values()].map((f) =>
         this.#uploads
           .run(async () => {
             if (this.#failure) throw this.#failure;
-            await uploadGzippedFile(populated.uploadUrl, f.sha256, f.gzipped, this.#token);
+            // #1881 — a kept file Hosting no longer has: its bytes from the
+            // served slot, gzipped as when it was built.
+            const gzipped = f.gzipped ?? (await this.#keptBytes(f));
+            await uploadGzippedFile(populated.uploadUrl, f.sha256, gzipped, this.#token);
             this.#uploaded += 1;
           })
-          .finally(() => this.#release(f.gzipped.byteLength)),
+          .finally(() => this.#release(f.gzipped?.byteLength ?? 0)),
       ),
     );
+  }
+
+  /** #1881 — a kept file's gzipped bytes, read from the served slot; checked against its hash. */
+  async #keptBytes(f: PendingFile): Promise<Buffer> {
+    const slot = this.#slot;
+    if (!slot) throw new Error("static-publisher-firebase: only a Stage keeps files");
+    const { body, sha256 } = gzipAndHashBytes(await slot.servedBytes(f.path));
+    if (sha256 !== f.sha256) {
+      throw new Error(
+        `static-publisher-firebase: the served copy of ${f.path} no longer hashes to what its manifest says. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    return body;
   }
 
   /**

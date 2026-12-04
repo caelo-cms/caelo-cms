@@ -51,6 +51,7 @@ import {
   liveSourceBuild,
   newestStagedBuild,
 } from "../deploy/release-runs.js";
+import { buildPlanSummarySchema, describeBuildPlan } from "../stage/build-record.js";
 import { SITE_WIDE_WHAT } from "./chat/draft-summary.js";
 import { loadPartPlacements, partKey, placementOf } from "./content/part-placement.js";
 import { wherePartShows } from "./content/part-where.js";
@@ -71,7 +72,13 @@ const pageGroupSchema = z
 const outputSchema = z.object({
   /** The staged build Publish live copies; null when nothing is staged. */
   staged: z
-    .object({ runId: z.string(), startedAt: z.string(), finishedAt: z.string().nullable() })
+    .object({
+      runId: z.string(),
+      startedAt: z.string(),
+      finishedAt: z.string().nullable(),
+      /** Review of #1927 — how the Stage was built, in a sentence (why every page, or how many). */
+      built: z.string().nullable(),
+    })
     .nullable(),
   /** The live production build; null before the first Publish live. */
   live: z
@@ -156,6 +163,7 @@ export const publishPreviewOp = defineOperation({
             runId: staged.id,
             startedAt: iso(staged.started_at),
             finishedAt: isoOrNull(staged.finished_at),
+            built: describeStoredPlan(staged.build_plan),
           }
         : null,
       live: live
@@ -455,4 +463,10 @@ async function securityHeadersDiffer(
      WHERE s.id = ${stagedRunId}::uuid AND l.id = ${liveRunId}::uuid
   `)) as unknown as { differ: boolean }[];
   return rows[0]?.differ === true;
+}
+
+/** Review of #1927 — the run's stored build plan in a sentence; null when it has none. */
+function describeStoredPlan(stored: unknown): string | null {
+  const plan = buildPlanSummarySchema.safeParse(stored);
+  return plan.success ? describeBuildPlan(plan.data) : null;
 }

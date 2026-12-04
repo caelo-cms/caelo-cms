@@ -12,7 +12,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -31,6 +31,7 @@ import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -262,7 +263,7 @@ describe("#391 — generator/preview parity + sitemap contributions", () => {
     expect(page.html).toStartWith(`<html lang="${CONTRIBUTED_LANGUAGE}">`);
     expect(plainPage.html).toStartWith(`<!doctype html><html lang="${SITE_LANGUAGE}">`);
 
-    const sitemap = readFileSync(join(buildDir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(buildDir)) ?? "";
     expect(sitemap).toContain(
       '<xhtml:link rel="alternate" hreflang="de" href="https://example.com/t391p-plain/" />',
     );

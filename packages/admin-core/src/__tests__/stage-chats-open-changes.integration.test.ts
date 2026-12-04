@@ -313,16 +313,31 @@ describe("#620 Open changes + multi-chat Stage", () => {
   });
 
   it("lists and stages a chat whose only change is a theme edit (PR #622 review)", async () => {
-    const t = await openChat(OWNER, "Theme only");
-    await op(t.branch, "themes.update_tokens", {
-      themeSlug: "site-default",
-      set: { fontBody: "serif" },
-    });
-    const row = (await openChanges(OWNER)).find((r) => r.chatSessionId === t.id);
-    expect(row?.pendingCount).toBe(1);
-    const staged = await stageChatSessions({ registry, adapter }, OWNER, [t.id]);
-    if (!staged.ok) throw new Error(JSON.stringify(staged.error));
-    expect(staged.value.mergedEntityCount).toBe(1);
+    // The seeded theme is every test file's: its tokens go back as they were.
+    const [seeded] = await withSql(
+      (tx) =>
+        tx`SELECT tokens::text AS tokens FROM themes WHERE slug = 'site-default'` as Promise<
+          { tokens: string }[]
+        >,
+    );
+    try {
+      const t = await openChat(OWNER, "Theme only");
+      await op(t.branch, "themes.update_tokens", {
+        themeSlug: "site-default",
+        set: { fontBody: "serif" },
+      });
+      const row = (await openChanges(OWNER)).find((r) => r.chatSessionId === t.id);
+      expect(row?.pendingCount).toBe(1);
+      const staged = await stageChatSessions({ registry, adapter }, OWNER, [t.id]);
+      if (!staged.ok) throw new Error(JSON.stringify(staged.error));
+      expect(staged.value.mergedEntityCount).toBe(1);
+    } finally {
+      if (seeded)
+        await withSql(
+          (tx) =>
+            tx`UPDATE themes SET tokens = ${seeded.tokens}::text::jsonb WHERE slug = 'site-default'`,
+        );
+    }
   });
 
   it("keeps an older chat with open work although many newer chats are idle (PR #622 review)", async () => {

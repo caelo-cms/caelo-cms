@@ -45,6 +45,7 @@ import { registerAdminOps } from "../register.js";
 import { openQualityGate } from "./fixtures/quality-gate.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -413,7 +414,7 @@ describe("a comment thread on the published page (#1169)", () => {
 });
 
 describe("#605 — the published site carries every plugin's output", () => {
-  it("hreflang alternates, x-default and the page language (head contributions)", () => {
+  it("hreflang alternates, x-default and the page language (head contributions)", async () => {
     const de = published(`de/${PFX}ueber-uns/index.html`);
     expect(de).toContain(`<link rel="alternate" hreflang="en" href="${BASE}/${PFX}about/"`);
     expect(de).toContain(`<link rel="alternate" hreflang="de" href="${BASE}/de/${PFX}ueber-uns/"`);
@@ -421,7 +422,7 @@ describe("#605 — the published site carries every plugin's output", () => {
     expect(de).toMatch(/<html[^>]* lang="de"/);
     const home = published("index.html");
     expect(home).toContain(`<link rel="alternate" hreflang="de" href="${BASE}/de/"`);
-    const sitemap = published("sitemap.xml");
+    const sitemap = (await wholeSitemap(join(testRoot, "output", "production", "current"))) ?? "";
     expect(sitemap).toContain(`hreflang="de"`);
   });
 

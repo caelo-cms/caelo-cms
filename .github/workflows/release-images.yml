@@ -23,6 +23,12 @@
 # high + critical findings, and a boot smoke. The push build then reuses the
 # checked build's layers from the cache. See docs/dev/service-images.md.
 #
+# The admin and ops images (entries with `trivy_pkg_types`) pass a Trivy
+# gate on the same severities and .trivyignore.yaml before the push build,
+# for the package types the entry names: their OS packages for now, while a
+# second run prints their language-package findings without blocking
+# (#1932).
+#
 # Also runs build-only on every pull_request against main + every
 # merge_group speculative run (issue #54) — catches Dockerfile
 # regressions that the post-merge push trigger only surfaces after they
@@ -111,6 +117,10 @@ jobs:
           - service: admin
             dockerfile: apps/admin/Dockerfile
             platforms: linux/amd64
+            # The Trivy gate's package types (below): OS packages until the
+            # image's npm and Go-binary findings are fixed (#1932), then
+            # `os,library`.
+            trivy_pkg_types: os
           - service: gateway
             dockerfile: apps/api-gateway/Dockerfile
             platforms: linux/amd64
@@ -129,6 +139,9 @@ jobs:
           - service: ops
             dockerfile: packages/provisioning/Dockerfile.ops
             platforms: linux/amd64,linux/arm64
+            # OS packages until cosign, pulumi, gcloud and the npm closure
+            # are clean (#1932), then `os,library`.
+            trivy_pkg_types: os
 
     steps:
       - name: Checkout
@@ -228,6 +241,66 @@ jobs:
           done
           docker run --rm --entrypoint caelo-ops caelo-ops:smoke converge-job destroy >/dev/null 2>&1 \
             && { echo "::error::caelo-ops converge-job destroy was not refused"; exit 1; } || true
+
+      # ──────────────────────────────────────────────────────────────
+      # The admin and ops images (matrix entries with `trivy_pkg_types`):
+      # before anything is pushed, a Trivy gate on the package types the
+      # entry names, with the minimal images' severities and ignore file.
+      # The ops smoke build above is the image it scans (amd64); the admin
+      # gets its own amd64 build here, whose layers the push build reuses.
+      # ──────────────────────────────────────────────────────────────
+      - name: Build admin image for the checks (amd64, no push)
+        if: matrix.service == 'admin'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: caelo-admin:smoke
+          # Read, never written: the push build is the scope's one writer
+          # (see the ops smoke build above, #1559).
+          cache-from: type=gha,scope=${{ matrix.service }}
+
+      - name: Trivy gate (high + critical, entry's package types)
+        if: matrix.trivy_pkg_types
+        env:
+          IMAGE: caelo-${{ matrix.service }}:smoke
+          PKG_TYPES: ${{ matrix.trivy_pkg_types }}
+          # The same pinned scanner as the minimal images' gate below.
+          TRIVY: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/trivy-cache"
+          trivy() {
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "${RUNNER_TEMP}/trivy-cache:/root/.cache/trivy" \
+              -v "${GITHUB_WORKSPACE}/.trivyignore.yaml:/trivyignore.yaml:ro" \
+              "${TRIVY}" "$@"
+          }
+          trivy image --scanners vuln,secret --pkg-types "${PKG_TYPES}" --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /trivyignore.yaml --exit-code 1 "${IMAGE}"
+
+      - name: Trivy report, language packages (does not block yet, #1932)
+        # The npm, Go-binary and bundled-Python findings the gate above leaves
+        # out, printed so they stay visible. This step goes when the entry's
+        # trivy_pkg_types becomes `os,library`.
+        if: matrix.trivy_pkg_types == 'os'
+        continue-on-error: true
+        env:
+          IMAGE: caelo-${{ matrix.service }}:smoke
+          TRIVY: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+        run: |
+          set -euo pipefail
+          trivy() {
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "${RUNNER_TEMP}/trivy-cache:/root/.cache/trivy" \
+              -v "${GITHUB_WORKSPACE}/.trivyignore.yaml:/trivyignore.yaml:ro" \
+              "${TRIVY}" "$@"
+          }
+          trivy image --scanners vuln --pkg-types library --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /trivyignore.yaml --exit-code 0 "${IMAGE}"
 
       # ──────────────────────────────────────────────────────────────
       # #1327 — minimal images (matrix entries with a `spec`): before
@@ -466,7 +539,7 @@ jobs:
 
       - name: Install cosign
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign image with cosign (keyless / OIDC)
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'

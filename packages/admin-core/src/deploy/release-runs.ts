@@ -32,6 +32,8 @@ export interface ReleaseRun {
   readonly started_at: string | Date;
   readonly finished_at: string | Date | null;
   readonly has_fingerprint: boolean;
+  /** Review of #1927 — how the Stage was planned; absent on other reads. */
+  readonly build_plan?: unknown;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -42,7 +44,7 @@ export async function newestStagedBuild(
   stagingTargetId: string,
 ): Promise<ReleaseRun | undefined> {
   const rows = (await tx.execute(sql`
-    SELECT id::text AS id, build_id, started_at, finished_at,
+    SELECT id::text AS id, build_id, started_at, finished_at, build_plan,
            render_fingerprint IS NOT NULL AS has_fingerprint
       FROM deploy_runs
      WHERE target_id = ${stagingTargetId}::uuid AND status = 'succeeded' AND build_id IS NOT NULL

@@ -32,6 +32,8 @@ export function pageScriptPath(body: string): string {
 /** A page the pass rewrites in place. */
 export interface ScriptPage {
   html: string;
+  /** #1879 — set by the pass: the script files the page references, for the build record. */
+  scripts?: string[];
 }
 
 /** Moves page scripts into files, each distinct body once per build. */
@@ -42,6 +44,11 @@ export class PageScripts {
   /** @param write puts one file into the build. */
   constructor(write: (relPath: string, content: string) => Promise<void>) {
     this.#write = write;
+  }
+
+  /** Whether the pass wrote `relPath` in this build. */
+  wrote(relPath: string): boolean {
+    return this.#written.has(relPath);
   }
 
   /** How many files the pass wrote so far. */
@@ -58,11 +65,17 @@ export class PageScripts {
       return `<script defer data-source="modules" src="/${relPath}"></script>`;
     };
     for (const page of pages) {
+      const files = new Set<string>();
+      const referenceOf = (body: string): string => {
+        files.add(pageScriptPath(body));
+        return reference(body);
+      };
       page.html = page.html
-        .replace(INLINE_RE, (_m, body: string) => reference(body))
+        .replace(INLINE_RE, (_m, body: string) => referenceOf(body))
         .replace(ENCODED_RE, (_m, encoded: string) =>
-          reference(Buffer.from(encoded, "base64").toString("utf8")),
+          referenceOf(Buffer.from(encoded, "base64").toString("utf8")),
         );
+      page.scripts = [...files].sort();
     }
     for (const [relPath, body] of pending) {
       await this.#write(relPath, body);

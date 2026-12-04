@@ -75,15 +75,15 @@
       }
     },
     "scheduler tick": {
-      "statements": 1010,
-      "buffers": 2011,
+      "statements": 1026,
+      "buffers": 2080,
       "growth": "pages",
       "perPage": {
         "statements": 0.28,
         "buffers": 0.4
       },
       "noise": 0.01,
-      "bufferNoise": 0.1
+      "bufferNoise": 0.08
     },
     "scheduler tick with nothing due": {
       "statements": 224,
@@ -93,14 +93,14 @@
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2431,
-      "buffers": 53821,
+      "statements": 2472,
+      "buffers": 82791,
       "growth": "pages",
       "perPage": {
-        "statements": 0.97,
-        "buffers": 92.7
+        "statements": 0.98,
+        "buffers": 303.2
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -126,16 +126,16 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 1699,
-      "buffers": 21094,
+      "statements": 1583,
+      "buffers": 23911,
       "growth": "flat",
       "perPage": {
-        "statements": 0.87,
-        "buffers": 75.6
+        "statements": 0.04,
+        "buffers": 44.2
       },
-      "noise": 0.01,
-      "bufferNoise": 0.03,
-      "notFlat": "FIXME(#1003) the staging build renders every page, whatever the Stage changed",
+      "noise": 0.06,
+      "bufferNoise": 0.04,
+      "notFlat": "FIXME(#1882) statements are flat (#1881); the Stage still reads the whole site outside the page loop (list data, link index, faces, reference check, render fingerprint)",
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
         "large": [
@@ -152,15 +152,15 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1599,
-      "buffers": 27695,
+      "statements": 1656,
+      "buffers": 61909,
       "growth": "pages",
       "perPage": {
-        "statements": 0.96,
-        "buffers": 96.8
+        "statements": 0.97,
+        "buffers": 188.7
       },
-      "noise": 0.01,
-      "bufferNoise": 0.04,
+      "noise": 0.03,
+      "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
         "large": [

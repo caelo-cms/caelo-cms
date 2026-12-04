@@ -65,6 +65,8 @@ export class GcsSlotSync {
   readonly #bucket: Bucket;
   readonly #location: string;
   readonly #previous: StagedManifest | null;
+  /** #1881 — the slot staging serves now, and its manifest: what a kept file is copied from. */
+  readonly #served: { readonly location: string; readonly manifest: StagedManifest } | null;
   readonly #files = new Map<string, StagedFileEntry>();
   readonly #inflight = new Set<Promise<void>>();
   #failure: Error | null = null;
@@ -72,10 +74,16 @@ export class GcsSlotSync {
   #unchanged = 0;
   #state: "open" | "finished" | "aborted" = "open";
 
-  private constructor(bucket: Bucket, location: string, previous: StagedManifest | null) {
+  private constructor(
+    bucket: Bucket,
+    location: string,
+    previous: StagedManifest | null,
+    served: { readonly location: string; readonly manifest: StagedManifest } | null,
+  ) {
     this.#bucket = bucket;
     this.#location = location;
     this.#previous = previous;
+    this.#served = served;
   }
 
   /**
@@ -86,17 +94,61 @@ export class GcsSlotSync {
   static async open(bucket: Bucket, servedLocation: string | null): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
-    let previous: StagedManifest | null = null;
-    const [exists] = await manifestFile.exists();
-    if (exists) {
-      const parsed = stagedManifestSchema.safeParse(
-        JSON.parse((await manifestFile.download())[0].toString("utf8")),
-      );
-      // A manifest this release cannot read is no base: everything is written.
-      previous = parsed.success ? parsed.data : null;
+    const previous = await readManifest(manifestFile);
+    if (previous !== undefined) {
       await bucketWrite(bucket.name, () => manifestFile.delete({ ignoreNotFound: true }));
     }
-    return new GcsSlotSync(bucket, location, previous);
+    // #1881 — the served slot's manifest: an incremental Stage keeps files
+    // from the build it describes.
+    const servedManifest =
+      servedLocation === null
+        ? undefined
+        : await readManifest(bucket.file(stagedManifestKey(servedLocation)));
+    return new GcsSlotSync(
+      bucket,
+      location,
+      previous ?? null,
+      servedLocation !== null && servedManifest
+        ? { location: servedLocation, manifest: servedManifest }
+        : null,
+    );
+  }
+
+  /** #1881 — the run of the build staging serves now (whose files {@link keep} takes over); null: none. */
+  get servedRunId(): string | null {
+    return this.#served?.manifest.runId ?? null;
+  }
+
+  /** #1881 — the served build's entry for `path` (its type and the provider's hash of it). */
+  servedEntry(path: string): StagedFileEntry {
+    const entry = this.#served?.manifest.files[path];
+    if (!this.#served || entry === undefined) {
+      throw new Error(
+        `staging slot: the build record keeps ${path}, but the build staging serves does not list it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    return entry;
+  }
+
+  /** #1881 — the bytes of `path` in the served build (a provider that lacks them asks). */
+  async servedBytes(path: string): Promise<Buffer> {
+    const served = this.#served;
+    if (!served) throw new Error(`staging slot: no served build to read ${path} from`);
+    return (await this.#bucket.file(stagedFileKey(served.location, path)).download())[0];
+  }
+
+  /**
+   * #1881 — take `path` over from the build staging serves: nothing when the
+   * slot being filled holds the same bytes, else a server-side copy (no
+   * byte passes the admin).
+   */
+  async keep(path: string): Promise<StagedFileEntry> {
+    const entry = this.servedEntry(path);
+    const served = this.#served as { readonly location: string };
+    await this.take(path, entry, async (destination) => {
+      await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
+    });
+    return entry;
   }
 
   /** The slot being filled. */
@@ -224,6 +276,17 @@ export class GcsSlotSync {
     const [objects] = await this.#bucket.getFiles({ prefix });
     return objects.filter((o) => !this.#files.has(o.name.slice(prefix.length)));
   }
+}
+
+/** A slot's manifest, or undefined when it has none (or one this release cannot read). */
+async function readManifest(file: File): Promise<StagedManifest | undefined> {
+  const [exists] = await file.exists();
+  if (!exists) return undefined;
+  const parsed = stagedManifestSchema.safeParse(
+    JSON.parse((await file.download())[0].toString("utf8")),
+  );
+  // A manifest this release cannot read is no base: everything is written.
+  return parsed.success ? parsed.data : undefined;
 }
 
 let bucketForTests: Bucket | null = null;
