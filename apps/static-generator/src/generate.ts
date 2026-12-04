@@ -1496,8 +1496,17 @@ async function buildSite(
     pendingRows.push(row);
     if (pendingRows.length >= 500) await flushRecord();
   };
-  /** #1883 — end the chunk: its record rows, then its transaction; then stop if asked. */
+  /**
+   * #1883 — end the chunk: its files at their destination (a provider slot
+   * records them), then its record rows, then its transaction; then stop if
+   * asked. A stopped build's record so never names a file its destination
+   * lacks.
+   */
   const chunkEnd = async (): Promise<void> => {
+    if (recording !== null) {
+      await output.flush();
+      if ("checkpoint" in output) await output.checkpoint?.(runId);
+    }
     await flushRecord();
     await args.chunkBoundary?.();
     if (args.shouldStop?.()) throw new BuildStopped(pagesDone, pageRows.length);

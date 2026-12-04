@@ -52,7 +52,7 @@ import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
 import { buildRecordSummarySchema } from "../stage/build-record.js";
-import { takeBuildFile } from "./build-upload-intake.js";
+import { keepsFromRunsOf, takeBuildFile } from "./build-upload-intake.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
 import type { BuildUpload, BuildUploadFile } from "./static-publisher.js";
@@ -239,6 +239,14 @@ interface SubprocessKeep {
   kind: "keep";
   id: number;
   relPath: string;
+  /** #1883 — the run whose files hold it (the served build's, or a stopped Stage's). */
+  runId: string;
+}
+/** #1883 — record what the upload took so far, before the generator commits a chunk. */
+interface SubprocessCheckpoint {
+  kind: "checkpoint";
+  id: number;
+  runId: string;
 }
 /**
  * #1271 — a streamed file as the upload takes it: its bytes, decoded from
@@ -272,6 +280,7 @@ interface SubprocessServing {
   kind: "serving";
 }
 type SubprocessEvent =
+  | SubprocessCheckpoint
   | SubprocessProgress
   | SubprocessServing
   | GeneratorDone
@@ -496,7 +505,7 @@ async function runGeneratorProcess(
                 force: args.record.force,
                 keysThrough: args.record.keysThrough,
                 // #1881 — the run the upload can keep files from.
-                keepFrom: args.upload?.keep ? (args.upload.keepsFrom ?? null) : null,
+                keepsFrom: args.upload?.keep ? keepsFromRunsOf(args.upload) : [],
               },
             }
           : {}),
@@ -585,7 +594,18 @@ async function runGeneratorProcess(
             if (!args.upload?.keep) {
               throw new Error("the generator kept a file but the upload cannot keep files");
             }
-            await args.upload.keep(ev.relPath);
+            await args.upload.keep(ev.relPath, ev.runId);
+            ackFile(ev.id, null);
+          } catch (e) {
+            ackFile(ev.id, e);
+          }
+        })();
+      } else if (ev.kind === "checkpoint") {
+        // #1883 — the files taken so far, recorded in the slot before the
+        // generator commits the chunk's record.
+        void (async () => {
+          try {
+            await args.upload?.checkpoint?.(ev.runId);
             ackFile(ev.id, null);
           } catch (e) {
             ackFile(ev.id, e);

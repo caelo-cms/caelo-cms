@@ -40,11 +40,13 @@ import { localBuildPluginServices } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { type ExecutionContext, stagedFileKey } from "@caelo-cms/shared";
 import {
+  BuildStopped,
   type DeployTarget,
   type GenerateResult,
   generateSite,
   NOT_FOUND_PAGE_FILE,
   pageOutputPath,
+  withChunkTransactions,
 } from "@caelo-cms/static-generator";
 // Snapshot the real modules so afterAll can undo the process-global
 // mock.module calls below (issue #305).
@@ -312,6 +314,56 @@ async function stageAndPublish(
       built,
     };
   });
+}
+
+/**
+ * #1883 — a Stage of every page of `targetId` that stops once its first
+ * page batch committed (as one asked to stop between chunks does): its
+ * upload is given up, as deploy.trigger gives up a failed Stage's.
+ */
+async function stageThatStops(h: Harness, targetId: string): Promise<void> {
+  const runId = crypto.randomUUID();
+  const { publisher } = h;
+  await asSystem(
+    (tx) => tx`
+      INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, plugin_problems)
+      VALUES (${runId}::uuid, ${targetId}::uuid, ${SYSTEM.actorId}::uuid, 'running', now(), '[]'::jsonb)`,
+  );
+  await ok("stage_build.drain_changes", { targetId });
+  const upload: BuildUpload | null = publisher.openBuildUpload
+    ? await h.inEnv(async () =>
+        (publisher.openBuildUpload as NonNullable<StaticPublisher["openBuildUpload"]>)({
+          runId,
+          target: STAGING,
+          servedStagingLocation: h.servedStagingLocation,
+        }),
+      )
+    : null;
+  const stopped = await withChunkTransactions(
+    (fn) => adapter.withAdminTransaction(SYSTEM, fn),
+    (chunks) =>
+      generateSite({
+        tx: chunks.tx,
+        chunkBoundary: () => chunks.next(),
+        shouldStop: () => chunks.count >= 3,
+        plugins: localBuildPluginServices,
+        target: STAGING,
+        runId,
+        repoRoot: root,
+        publishAt: new Date().toISOString(),
+        syncCurrent: false,
+        retainBuilds: retainedBuildsFor(publisher),
+        mediaDelivery: mediaDeliveryFor(publisher),
+        ...(upload ? { output: uploadOutput(upload, h.inEnv) } : {}),
+        record: { targetId, force: "a build that stops" },
+      }),
+  ).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(stopped).toBeInstanceOf(BuildStopped);
+  await h.inEnv(async () => upload?.abort());
+  await asSystem((tx) => tx`UPDATE deploy_runs SET status = 'failed' WHERE id = ${runId}::uuid`);
 }
 
 function selfHosted(): Harness {
@@ -627,6 +679,35 @@ describe("#1881 — an incremental Stage keeps every page it does not build, on 
         const kept = expected.length - 1;
         expect(uploads).toBeLessThanOrEqual(out.staged.size - kept);
       }
+    }
+  }, 240_000);
+
+  it("a Stage of every page that stopped after its first batch is continued by the next one, which keeps what it built (#1883)", async () => {
+    const expected = await publishedPageFiles();
+    for (const [i, h] of harnesses.entries()) {
+      process.env.CAELO_PAGE_BATCH = "2";
+      try {
+        await stageThatStops(h, targetOf(i));
+      } finally {
+        delete process.env.CAELO_PAGE_BATCH;
+      }
+      const out = await stageAndPublish(h, { targetId: targetOf(i) });
+      const plan = out.built.record?.plan;
+      expect({ publisher: h.name, plan: plan?.kind === "full" ? plan.cause : plan?.kind }).toEqual({
+        publisher: h.name,
+        plan: "incremental",
+      });
+      // The pages the stopped Stage built are kept from its files (or built
+      // again by the sample check and found as recorded).
+      expect(plan?.kind === "incremental" && plan.kept + plan.sampled).toBeGreaterThan(0);
+      expect({ publisher: h.name, staged: pageFilesOf(out.staged) }).toEqual({
+        publisher: h.name,
+        staged: expected,
+      });
+      expect({ publisher: h.name, served: pageFilesOf(out.served) }).toEqual({
+        publisher: h.name,
+        served: expected,
+      });
     }
   }, 240_000);
 });

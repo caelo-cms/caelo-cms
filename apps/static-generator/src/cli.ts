@@ -83,13 +83,13 @@ interface CliInput {
   outputMode?: "stream";
   /**
    * #1878 — a Stage of a target with a build record (see generateSite's
-   * `record`); #1881 — `keepFrom`: the run whose files a streamed build's
-   * upload can keep.
+   * `record`); #1881, #1883 — `keepsFrom`: the runs whose files a streamed
+   * build's upload can keep (the served build's, a stopped Stage's).
    */
   record?: {
     targetId: string;
     force: string | null;
-    keepFrom?: string | null;
+    keepsFrom?: readonly string[];
     keysThrough?: string | null;
   };
 }
@@ -183,7 +183,7 @@ async function main(): Promise<void> {
 
   const input = await configReady;
   // #1881 — the build the admin's upload can keep files from.
-  stream.keepsFrom(input.record?.keepFrom ?? null);
+  stream.keepsFrom(input.record?.keepsFrom ?? []);
   let nextId = 0;
   const plugins = remoteBuildPluginServices(
     (method: BuildPluginMethod, args: unknown[]) =>

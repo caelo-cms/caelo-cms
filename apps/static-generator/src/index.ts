@@ -32,6 +32,7 @@ export type { PlanReason, StagePlan } from "./build-record/plan.js";
 export { loadChanges, stageConsumerName } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH } from "./build-record/site-key.js";
+export { withChunkTransactions } from "./chunk-transactions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
   type BodyDigests,
@@ -59,6 +60,7 @@ export {
 } from "./fonts-resolver.js";
 export type { BuildRecordSummary } from "./generate.js";
 export {
+  BuildStopped,
   buildRobotsTxt,
   type DeployTarget,
   envNoindexBuildError,

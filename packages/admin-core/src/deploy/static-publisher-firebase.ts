@@ -677,6 +677,8 @@ class FirebaseBuildUpload implements BuildUpload {
   readonly #versionName: string;
   readonly #versionId: string;
   readonly #paths = new Set<string>();
+  /** #1883 — files kept from a stopped Stage: their bytes are in the slot being filled. */
+  readonly #keptHere = new Set<string>();
   /** Hashes this version uploads, uploaded, or Hosting said it has. */
   readonly #claimed = new Set<string>();
   #batch: PendingFile[] = [];
@@ -752,7 +754,19 @@ class FirebaseBuildUpload implements BuildUpload {
    * manifest holds (Hosting's own key, the SHA-256 of its gzip), so neither
    * its bytes nor a gzip pass the admin unless Hosting lacks them.
    */
-  async keep(relPath: string): Promise<void> {
+  /** #1883 — the served build's run and a stopped Stage's runs whose files the slot holds. */
+  get keepsFromRuns(): readonly string[] {
+    const served = this.#slot?.servedRunId;
+    return [...(served ? [served] : []), ...(this.#slot?.partialRuns ?? [])];
+  }
+
+  async checkpoint(runId: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    await this.#slot?.checkpoint(runId);
+  }
+
+  async keep(relPath: string, runId?: string): Promise<void> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
     if (this.#failure) throw this.#failure;
     const slot = this.#slot;
@@ -761,7 +775,10 @@ class FirebaseBuildUpload implements BuildUpload {
       throw new Error(`static-publisher-firebase: ${relPath} was written twice`);
     }
     this.#paths.add(relPath);
-    const entry = await slot.keep(relPath);
+    // #1883 — a file of a stopped Stage is in the slot being filled already.
+    const fromStopped = runId !== undefined && runId !== slot.servedRunId;
+    if (fromStopped) this.#keptHere.add(relPath);
+    const entry = fromStopped ? await slot.keepTaken(relPath) : await slot.keep(relPath);
     this.#batch.push({ path: relPath, sha256: entry.hash, gzipped: null });
     if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
       this.#launch();
@@ -887,7 +904,9 @@ class FirebaseBuildUpload implements BuildUpload {
   async #keptBytes(f: PendingFile): Promise<Buffer> {
     const slot = this.#slot;
     if (!slot) throw new Error("static-publisher-firebase: only a Stage keeps files");
-    const { body, sha256 } = gzipAndHashBytes(await slot.servedBytes(f.path));
+    const { body, sha256 } = gzipAndHashBytes(
+      this.#keptHere.has(f.path) ? await slot.bytesHere(f.path) : await slot.servedBytes(f.path),
+    );
     if (sha256 !== f.sha256) {
       throw new Error(
         `static-publisher-firebase: the served copy of ${f.path} no longer hashes to what its manifest says. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
