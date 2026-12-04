@@ -67,6 +67,10 @@ const PLUGIN_RUNTIME = [
   `${A}/ai/tools/_plugin-write-hints.ts`,
   `${ADMIN}/lib/server/plugin-*.ts`,
   `${SHARED}/plugin-preview.ts`,
+  // Epic #1893 — a plugin's tables (constants, region grammar) and the
+  // renderer of its page-data regions.
+  `${SHARED}/plugin-tables.ts`,
+  `${SHARED}/page-data-regions.ts`,
 ] as const;
 
 /** Lists, list types and page types (epic #1107). */
@@ -521,6 +525,11 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/platform_health.ts`,
   `${A}/email/**`,
   `${A}/ops/email_config*.ts`,
+  // Epic #1893 (#1896) — declared mails: the site's frame and templates,
+  // the gateways' mail settings and deliveries. No scenario sends a mail.
+  `${A}/ops/mail/**`,
+  `${SHARED}/mail-html.ts`,
+  `${SHARED}/mail-release.ts`,
   `${A}/release-check-worker.ts`,
   `${A}/password.ts`,
   `${A}/csrf.ts`,
