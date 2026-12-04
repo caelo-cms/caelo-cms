@@ -3,7 +3,7 @@
 /**
  * #1729 decision Q1 A — what a runtime-installed plugin's context holds in a
  * call that acts for nobody (a worker run, `onActivate`, a journal batch on
- * main, an observer, a batch): private storage on main, as the plugin
+ * main, a content-feed call, a batch): private storage on main, as the plugin
  * actor, when the Owner granted it for the running artifact, and nothing
  * else. Render and visitor calls stay without author handles, and the
  * gateway gets the read-only visitor projection only. No database:
@@ -69,11 +69,11 @@ async function ctxFor(
 const actorId = "22222222-2222-4222-8222-222222222222";
 
 describe("#1729 Q1 A — unattended calls of a runtime-installed plugin", () => {
-  it("worker, system, observer and batch get private storage on main", async () => {
+  it("worker, system, feed and batch get private storage on main", async () => {
     for (const invocation of [
       { origin: "worker", actorId },
       { origin: "system", actorId },
-      { origin: "observer", actorId, stageRunId: actorId },
+      { origin: "feed", feed: "stage", actorId, stageRunId: actorId },
       { origin: "batch", actorId, batchRunId: actorId },
     ] as PluginInvocation[]) {
       const ctx = await ctxFor(external(["cms_admin_schema"]), invocation);

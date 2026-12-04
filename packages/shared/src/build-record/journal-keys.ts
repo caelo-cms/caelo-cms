@@ -92,7 +92,10 @@ export const STAGE_CLASSES: Readonly<Record<JournalKind, StageClass>> = {
     why: "a pending redirect change goes live with Publish live, never into a page",
   },
   static_file: { class: "siteFiles", why: "static files are written from the table" },
-  domain: { class: "none", why: "domains configure hosting, not page content" },
+  domain: {
+    class: "none",
+    why: "domains configure hosting, not page content; the content feed's hosts are in the site key",
+  },
   site_memory: { class: "none", why: "the AI's site memory never renders" },
   skill: { class: "none", why: "skills never render" },
   snapshot: {

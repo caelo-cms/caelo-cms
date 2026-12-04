@@ -78,6 +78,18 @@ describe("decideGate", () => {
   it("no audit, a superseded one, or one still running blocks", () => {
     expect(decideGate(null, NONE)).toMatchObject({ open: false, state: "missing" });
     expect(decideGate(audit({ status: "superseded" }), NONE).state).toBe("missing");
+    // #1843 — a queued audit waiting for a plugin re-checking every page says so.
+    const waiting = decideGate(
+      audit({
+        status: "queued",
+        feedWait: [{ slug: "seo", reason: "settings", done: 120, total: 331 }],
+      }),
+      NONE,
+    );
+    expect(waiting).toMatchObject({ open: false, state: "running" });
+    expect(waiting.message).toContain(
+      "It waits for seo is re-checking 331 pages for its new settings, 120 done; it starts on its own",
+    );
     for (const status of ["queued", "running"] as const) {
       expect(decideGate(audit({ status }), NONE)).toMatchObject({ open: false, state: "running" });
     }

@@ -64,7 +64,7 @@ import {
   loadActiveImportTargets,
   type PendingLinkRecord,
 } from "./import-targets.js";
-import { type LinkTargets, loadLinkTargets } from "./link-targets.js";
+import { type LinkTargetPage, type LinkTargets, loadLinkTargets } from "./link-targets.js";
 
 /**
  * Does `apply` reach the site lookup at all? Most content edits carry no
@@ -117,7 +117,7 @@ export async function loadLinkTargetLookup(
   chatBranchId: string | null,
   extraOwnHosts: readonly string[] = [],
   imports: ActiveImportTargets | null = null,
-  opts: { readonly pageRows?: PageRows } = {},
+  opts: { readonly pageRows?: PageRows; readonly targetPages?: readonly LinkTargetPage[] } = {},
 ): Promise<LinkTargetLookup & { readonly targets: LinkTargets }> {
   const targets = await loadLinkTargets(tx, chatBranchId, opts);
   const byPath = new Map<string, string>();

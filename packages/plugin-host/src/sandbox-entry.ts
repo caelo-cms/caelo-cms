@@ -137,7 +137,7 @@ const rpc = (method, ...args) => new PromiseCtor((resolve, reject) => {
   try {
     // An upsert's key names its row: a value JSON would drop or turn into
     // null names another row, so it is checked like a compare-and-swap.
-    write({ kind: "call", id, method, args }, StringEndsWith(method, ".compareAndSwap") || method === "adminQuery.upsert");
+    write({ kind: "call", id, method, args }, StringEndsWith(method, ".compareAndSwap") || method === "adminQuery.upsert" || method === "adminQuery.upsertMany");
     nextId++;
   } catch (error) {
     MapDelete(pending, id);
@@ -164,6 +164,34 @@ const adminQueryHandle = () => {
   out.upsert = (table, key, values, options) => options === undefined
     ? rpc("adminQuery.upsert", table, key, values)
     : rpc("adminQuery.upsert", table, key, values, options);
+  // #1843 — bulk reads come back in pages that fit one message line; the
+  // host pages each one inside a single transaction.
+  out.readAll = async (table, filter) => {
+    const rows = [];
+    let after = null;
+    for (;;) {
+      const page = await rpc("adminQuery.readAllPage", table, filter || {}, after);
+      for (let i = 0; i < page.rows.length; i++) rows[rows.length] = page.rows[i];
+      if (page.next === null) return rows;
+      after = page.next;
+    }
+  };
+  out.readByKeys = async (table, column, values) => {
+    const rows = [];
+    let cursor = null;
+    for (;;) {
+      const page = await rpc("adminQuery.readByKeysPage", table, column, values, cursor);
+      for (let i = 0; i < page.rows.length; i++) rows[rows.length] = page.rows[i];
+      if (page.next === null) return rows;
+      cursor = page.next;
+    }
+  };
+  out.distinct = (table, column, filter) => rpc("adminQuery.distinct", table, column, filter || {});
+  out.insertMany = (table, rows) => rpc("adminQuery.insertMany", table, rows);
+  out.upsertMany = (table, rows, options) => options === undefined
+    ? rpc("adminQuery.upsertMany", table, rows)
+    : rpc("adminQuery.upsertMany", table, rows, options);
+  out.deleteMany = (table, ids) => rpc("adminQuery.deleteMany", table, ids);
   return ObjectFreeze(out);
 };
 // Epic #1644 — config.entities answers entry pairs (JSON has no Map), and
@@ -238,7 +266,7 @@ const execute = async (message) => {
     ...(message.hasFonts ? { fonts: handles("fonts", ["find", "inspect", "resolve", "readChunk"]) } : {}),
     ...(message.hasSiteMedia ? { siteMedia: handles("siteMedia", ["find", "inspect", "readChunk"]) } : {}),
     ...(message.hasConsentPurposes ? { consentPurposes: handles("consentPurposes", ["list"]) } : {}),
-    ...(message.hasChanges ? { changes: handles("changes", ["cursorState"]) } : {}),
+    ...(message.hasFeed ? { feed: handles("feed", ["requestFullPass"]) } : {}),
     ...(message.hasCms ? { cms: handles("cms", ["call"]) } : {}),
     ...(message.hasPrivateFiles ? { privateFiles: handles("privateFiles", ["begin", "writeChunk", "commit", "stat", "readChunk", "remove"]) } : {}),
     ...(message.hasConfig ? { config: configHandle() } : {}),

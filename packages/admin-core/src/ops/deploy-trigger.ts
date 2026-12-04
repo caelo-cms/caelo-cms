@@ -58,7 +58,7 @@ import {
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
 import {
-  forgetPageOutputRun,
+  forgetFeedStageRun,
   PluginRenderReads,
   pluginHostBootstrapped,
 } from "@caelo-cms/plugin-host";
@@ -1328,7 +1328,7 @@ async function runTrigger(
       await upload?.abort();
       upload = null;
       await afterFailedStage({ adapter, registry }, sys, runId);
-      forgetPageOutputRun(runId);
+      forgetFeedStageRun(runId);
       const discarded = await execute(registry, adapter, sys, "stage_build.discard_run", { runId });
       if (!discarded.ok)
         return await fail(`the build record could not be reset: ${describeError(discarded.error)}`);
@@ -1514,7 +1514,7 @@ async function runTrigger(
         console.error("[deploy] production build", { runId, redirectNote });
     }
 
-    // #1647 / #1648 — the observers' deliveries count now, and the run's
+    // #1843 / #1648 — the content feed's deliveries count now, and the run's
     // collections get their releases (the index job builds the changed ones).
     // Inside the build lease, before finish_trigger releases it: the next
     // Stage's build compares against the observations this one commits, so
@@ -1526,6 +1526,7 @@ async function runTrigger(
         sys,
         runId,
         built.pageOutput?.failed ?? [],
+        (built.pageOutput?.waiting ?? []).map((w) => w.pluginId),
       );
       if (note !== null) console.error("[deploy] Stage collections", { runId, note });
     }
@@ -1624,6 +1625,9 @@ async function runTrigger(
       `the build stopped on an unexpected error: ${e instanceof Error ? e.message : String(e)}`,
     );
   } finally {
+    // #1843 review (X8) — the content feed's state of this Stage, whatever
+    // ended it: a build that failed or was stopped never reached its end.
+    if (plan.target.env === "staging") forgetFeedStageRun(runId);
     await heartbeat.stop();
     timer.close();
     // #1211 — uploaded or failed: an uploading publisher keeps no build in

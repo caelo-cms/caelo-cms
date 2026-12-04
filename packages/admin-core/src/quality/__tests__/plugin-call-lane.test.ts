@@ -14,7 +14,7 @@ import { describe, expect, it } from "bun:test";
 import type { JobReporter } from "../../reporting-jobs/job-reporter.js";
 import { pluginCallLane } from "../audit-job.js";
 import { pluginCallDigest } from "../audit-job-wire.js";
-import { collectPluginFindings, type PluginAuditAnswer } from "../checks/plugin-findings.js";
+import { collectSiteFindings, type PluginAuditAnswer } from "../checks/plugin-findings.js";
 
 interface Sent {
   readonly slug: string;
@@ -60,6 +60,7 @@ function heldReporter(
 }
 
 const PAGES = [{ pageId: "00000000-0000-4000-8000-00000000a001", path: "/a" }];
+const ARGS = { pages: PAGES, pageUrlStyle: "directory" as const };
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 describe("the plugin call lane of an audit attempt (#1839)", () => {
@@ -67,14 +68,14 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     const { reporter, sent } = heldReporter();
     const lane = pluginCallLane(reporter, { limit: 1 });
     const first = new AbortController();
-    const a = lane.call("slow", "pages", { pages: PAGES }, first.signal);
+    const a = lane.call("slow", "site", ARGS, first.signal);
     await tick();
-    expect(sent.map((s) => s.label)).toEqual(["pages"]);
+    expect(sent.map((s) => s.label)).toEqual(["site"]);
     // The check stops waiting: the call raced, and the admin still runs it.
     first.abort();
-    expect(lane.abandoned()).toEqual(["slow: pages"]);
+    expect(lane.abandoned()).toEqual(["slow: site"]);
     const second = new AbortController();
-    const b = lane.call("next", "pages", { pages: PAGES }, second.signal);
+    const b = lane.call("next", "site", ARGS, second.signal);
     await tick();
     // Not sent while the abandoned call holds the only place.
     expect(sent.map((s) => s.slug)).toEqual(["slow"]);
@@ -86,15 +87,15 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     expect(await b).toEqual({ findings: [] });
     expect(lane.inFlight()).toEqual([]);
     // Answered late, it raced all the same.
-    expect(lane.abandoned()).toEqual(["slow: pages"]);
+    expect(lane.abandoned()).toEqual(["slow: site"]);
   });
 
   it("a call whose check gave up before it got a place is never sent", async () => {
     const { reporter, sent } = heldReporter();
     const lane = pluginCallLane(reporter, { limit: 1 });
-    const held = lane.call("a", "pages", { pages: PAGES }, new AbortController().signal);
+    const held = lane.call("a", "site", ARGS, new AbortController().signal);
     const gaveUp = new AbortController();
-    const queued = lane.call("b", "pages", { pages: PAGES }, gaveUp.signal);
+    const queued = lane.call("b", "site", ARGS, gaveUp.signal);
     gaveUp.abort();
     await expect(queued).rejects.toThrow("stopped waiting before the call was sent");
     sent[0]?.answer({ findings: [] });
@@ -104,7 +105,7 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     // Never sent: nothing of it runs in the admin, nothing raced.
     expect(lane.abandoned()).toEqual([]);
     // Its place went to nobody: the next call is sent at once.
-    const next = lane.call("c", "pages", { pages: PAGES }, new AbortController().signal);
+    const next = lane.call("c", "site", ARGS, new AbortController().signal);
     await tick();
     expect(sent.map((s) => s.slug)).toEqual(["a", "c"]);
     sent[1]?.answer({ findings: [] });
@@ -114,11 +115,11 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
   it("a call answered in time is not counted as raced", async () => {
     const { reporter, sent } = heldReporter();
     const lane = pluginCallLane(reporter);
-    const found = collectPluginFindings(
+    const found = collectSiteFindings(
       (args, label, signal) => lane.call("quick", label, args, signal),
       "quick",
       PAGES,
-      async () => [],
+      "directory",
       { callTimeoutMs: 1000 },
     );
     await tick();
@@ -132,49 +133,46 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     const { reporter, sent } = heldReporter();
     const lane = pluginCallLane(reporter);
     await expect(
-      collectPluginFindings(
+      collectSiteFindings(
         (args, label, signal) => lane.call("slow", label, args, signal),
         "slow",
         PAGES,
-        async () => [],
+        "directory",
         { callTimeoutMs: 20 },
       ),
-    ).rejects.toThrow('plugin "slow" (pages) did not finish within 20 ms');
-    expect(lane.abandoned()).toEqual(["slow: pages"]);
-    expect(lane.inFlight()).toEqual(["slow: pages"]);
+    ).rejects.toThrow('plugin "slow" (site) did not finish within 20 ms');
+    expect(lane.abandoned()).toEqual(["slow: site"]);
+    expect(lane.inFlight()).toEqual(["slow: site"]);
     sent[0]?.answer({ findings: [] });
     await tick();
     expect(lane.inFlight()).toEqual([]);
   });
 
   it("a later attempt asks for the recorded answer first and sends the call only without one", async () => {
-    const { reporter, sent, asked } = heldReporter(2, (label) =>
-      label === "pages"
-        ? {
-            state: "answered",
-            answer: { findings: [], factBatches: [[PAGES[0]?.pageId as string]] },
-          }
-        : { state: "unknown" },
-    );
+    const recordedAnswer = {
+      findings: [{ rule: "r", severity: "warning" as const, message: "m" }],
+    };
+    const { reporter, sent, asked } = heldReporter(2, () => ({
+      state: "answered",
+      answer: recordedAnswer,
+    }));
     const lane = pluginCallLane(reporter);
-    const found = collectPluginFindings(
+    const found = await collectSiteFindings(
       (args, label, signal) => lane.call("intl", label, args, signal),
       "intl",
       PAGES,
-      async (ids) => ids.map((pageId) => ({ pageId }) as never),
+      "directory",
       { callTimeoutMs: 1000 },
     );
-    await tick();
-    // The first call's answer was recorded: only its batch is sent.
-    expect(asked).toEqual(["pages", "facts batch 1"]);
-    expect(sent.map((s) => s.label)).toEqual(["facts batch 1"]);
-    sent[0]?.answer({ findings: [{ rule: "r", severity: "warning", message: "m" }] });
-    expect(await found).toHaveLength(1);
+    // The call's answer was recorded: nothing is sent with its arguments.
+    expect(asked).toEqual(["site"]);
+    expect(sent).toEqual([]);
+    expect(found).toEqual(recordedAnswer.findings);
   });
 
   it("the same arguments give the same digest whatever their key order", () => {
-    const a = { pages: PAGES, facts: [{ pageId: "p", path: "/a", texts: [] }], batchPages: "own" };
-    const b = { batchPages: "own", facts: [{ texts: [], path: "/a", pageId: "p" }], pages: PAGES };
+    const a = { pages: PAGES, pageUrlStyle: "directory" };
+    const b = { pageUrlStyle: "directory", pages: [{ path: "/a", pageId: PAGES[0]?.pageId }] };
     expect(pluginCallDigest(a)).toBe(pluginCallDigest(b));
     expect(pluginCallDigest(a)).not.toBe(pluginCallDigest({ ...a, pages: [] }));
   });
@@ -192,16 +190,16 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
         waits.push(ms);
       },
     });
-    const answer = lane.call("intl", "pages", { pages: PAGES }, new AbortController().signal);
+    const answer = lane.call("intl", "site", ARGS, new AbortController().signal);
     await tick();
-    expect(sent.map((s) => s.label)).toEqual(["pages"]);
+    expect(sent.map((s) => s.label)).toEqual(["site"]);
     const first = sent[0];
     if (!first) throw new Error("the call was not sent");
     (first.answer as (v: unknown) => void)({ runningElsewhere: { retryAfterSeconds: 3 } });
     expect(await answer).toEqual({ findings: [{ rule: "r", severity: "info", message: "m" }] });
     // One send with its arguments, then only the record, waiting as told.
     expect(sent).toHaveLength(1);
-    expect(asked).toEqual(["pages", "pages"]);
+    expect(asked).toEqual(["site", "site"]);
     expect(waits).toEqual([3000, 2000]);
   });
 
@@ -209,11 +207,11 @@ describe("the plugin call lane of an audit attempt (#1839)", () => {
     const { reporter } = heldReporter(2, () => ({ state: "running", retryAfterSeconds: 30 }));
     const lane = pluginCallLane(reporter);
     const gaveUp = new AbortController();
-    const answer = lane.call("intl", "pages", { pages: PAGES }, gaveUp.signal);
+    const answer = lane.call("intl", "site", ARGS, gaveUp.signal);
     await tick();
     gaveUp.abort();
     await expect(answer).rejects.toThrow("runs elsewhere; the check stopped waiting");
-    expect(lane.abandoned()).toEqual(["intl: pages"]);
+    expect(lane.abandoned()).toEqual(["intl: site"]);
     expect(lane.inFlight()).toEqual([]);
   });
 });

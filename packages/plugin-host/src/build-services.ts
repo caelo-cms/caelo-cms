@@ -31,6 +31,15 @@ import type { ListOverlayIssue, LiveBuildUrls, PageUrlStyle } from "@caelo-cms/s
 import { resolveAgentFiles, type SiteAgentFiles } from "./agent-files.js";
 import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
 import {
+  type DeliveredPage,
+  type FeedStageFinish,
+  feedStageDeliver,
+  feedStageFinish,
+  feedStageNeeds,
+  hasStageFeedSubscribers,
+  type OfferedPage,
+} from "./content-feed/stage.js";
+import {
   hasContentVariantContributors,
   type ResolvedContentVariants,
   resolveContentVariants,
@@ -70,15 +79,6 @@ import {
   resolveListSources,
 } from "./list-source-resolution.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
-import {
-  type DeliveredPage,
-  finishPageOutput,
-  type OfferedPage,
-  observePageOutputs,
-  type PageOutputFinish,
-  pageOutputNeeds,
-  pageOutputObservers,
-} from "./page-output-host.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import type { PluginRenderReads } from "./render-reads.js";
 import { recordPluginError } from "./runtime-health.js";
@@ -129,7 +129,7 @@ export interface BuildPluginServices {
    * for what one page batch can show (#1307): a build never asks for the
    * whole site. Every call of one build carries the same `passId`, so a
    * plugin reads what does not depend on the scope once per build
-   * (`RenderScope.renderId`).
+   * (`RenderScope.buildPassId`).
    */
   resolveListOverlays(
     variants: string[],
@@ -189,22 +189,22 @@ export interface BuildPluginServices {
   staticRender(pluginSlug: string, pageId: string, context: StaticRenderContext): Promise<string>;
   /** #1763 — the files for agents the build writes (`/llms.txt`), as plugins switch them. */
   resolveAgentFiles(): Promise<SiteAgentFiles>;
-  /** #1647 — whether any active plugin observes page output (else the build sends none). */
-  hasPageOutputObservers(): Promise<boolean>;
-  /** #1647 — which offered pages some observer has not seen in this form. */
-  pageOutputNeeds(
+  /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
+  hasFeedSubscribers(): Promise<boolean>;
+  /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
+  feedStageNeeds(
     runId: string,
     pages: OfferedPage[],
     publishedPageCount: number,
   ): Promise<string[]>;
-  /** #1647 — the facts of pages an observer needs. */
-  observePageOutputs(runId: string, pages: DeliveredPage[]): Promise<void>;
-  /** #1647 — the end of the build: every built page and the placement counts. */
-  finishPageOutput(
+  /** #1843 — the facts of those pages: kept in the store and delivered to the plugins. */
+  feedStageDeliver(runId: string, pages: DeliveredPage[]): Promise<void>;
+  /** #1843 — the end of the build: every built page and the placement counts. */
+  feedStageFinish(
     runId: string,
     builtPageIds: string[],
     moduleCounts: [string, number][],
-  ): Promise<PageOutputFinish>;
+  ): Promise<FeedStageFinish>;
 }
 
 /** What one `staticRender` of a build renders for: the origin, URL style and page language. */
@@ -220,19 +220,18 @@ export interface StaticRenderContext extends PublicUrlContext {
  * carries (docs/data-imports.md), never the editors' draft imports and
  * never those a later Stage stamped while this build still renders.
  */
-function buildRender(runId: string): RenderScope {
-  return { ...MAIN_RENDER, importView: { kind: "build", runId } };
+function buildRender(base: RenderScope, runId: string): RenderScope {
+  return { ...base, importView: { kind: "build", runId } };
 }
 
 /**
- * The plugin host of THIS process — the admin's, where plugins run.
- *
- * Epic #1872 (#1878): with `reads`, every per-page render call (the answers
- * that become part of single pages) notes what the plugin read
- * (render-reads.ts); a Stage passes one and keeps it with its build record.
+ * The plugin host of this process as a build's services, its render
+ * points under `base`: main, and for one build its pass id
+ * ({@link localBuildPluginServicesFor}). With `reads`, the per-page render
+ * points note what they read (render-reads.ts).
  */
-export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPluginServices {
-  const main: RenderScope = reads ? { ...MAIN_RENDER, reads } : MAIN_RENDER;
+function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPluginServices {
+  const main: RenderScope = reads ? { ...base, reads } : base;
   return {
     resolveListSources: (pageIds, urlContext) =>
       resolveListSources(
@@ -243,15 +242,18 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
     dormantListSourceNames: async () => dormantListSourceNames(),
     declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
     hasListResolveContributors: async () => hasListResolveContributors(),
+    // The build's pass (#1307), as its marker and never as a `renderId`: a
+    // render with one has the preview's time budget. Build-scoped services
+    // carry the build's own id; the plain ones take the caller's.
     resolveListOverlays: (variants, scope, passId) =>
-      resolveListOverlays(variants, { ...main, renderId: passId }, scope),
+      resolveListOverlays(variants, { ...main, buildPassId: base.buildPassId ?? passId }, scope),
     reportListOverlayIssues: (resolved, issues) => reportListOverlayIssues(resolved, issues),
     hasDeferralContributors: async () => hasDeferralContributors(),
-    resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, MAIN_RENDER),
+    resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, base),
     hasContentVariantContributors: async () => hasContentVariantContributors(),
     resolveContentVariants: (pages) => resolveContentVariants(pages, main),
     hasLinkResolveContributors: async () => hasLinkResolveContributors(),
-    resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, MAIN_RENDER),
+    resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, base),
     collectContributions: (pageIds, urlContext) =>
       collectContributions(pageIds, { ...main, ...urlContext }),
     resolveShareImages: (pageIds) => resolveShareImages(pageIds, main),
@@ -262,7 +264,7 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
     collectSitemapEntries: (input, urlContext) =>
       collectSitemapEntries(input, { ...main, ...urlContext }),
     resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
-    collectBuildAssets: () => collectBuildAssets(MAIN_RENDER),
+    collectBuildAssets: () => collectBuildAssets(base),
     staticRenderPlugins: async () =>
       loadedPlugins
         .all()
@@ -278,20 +280,20 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
         })),
     metaSignatureBatch: (pluginSlug, pageIds, runId) =>
       runPluginMetaSignatureBatch({
-        invocation: renderInvocation(buildRender(runId)),
+        invocation: renderInvocation(buildRender(base, runId)),
         pluginSlug,
         pageIds,
       }),
     metaSignature: (pluginSlug, pageId, runId) =>
       runPluginMetaSignature({
-        invocation: renderInvocation(buildRender(runId)),
+        invocation: renderInvocation(buildRender(base, runId)),
         pluginSlug,
         pageId,
       }),
     staticRender: async (pluginSlug, pageId, context) =>
       (await runPluginStaticRender({
         invocation: renderInvocation({
-          ...buildRender(context.runId),
+          ...buildRender(base, context.runId),
           // Review of #1927 — a region of baked data follows its signature,
           // which a Stage compares page by page (static-generator
           // bake-keys.ts): what its render reads reaches only the pages
@@ -307,17 +309,40 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
         lang: context.lang,
       })) ?? "",
     resolveAgentFiles: () => resolveAgentFiles(),
-    hasPageOutputObservers: async () => pageOutputObservers().length > 0,
-    pageOutputNeeds: (runId, pages, publishedPageCount) =>
-      pageOutputNeeds(runId, pages, publishedPageCount),
-    observePageOutputs: (runId, pages) => observePageOutputs(runId, pages),
-    finishPageOutput: (runId, builtPageIds, moduleCounts) =>
-      finishPageOutput(runId, builtPageIds, moduleCounts),
+    hasFeedSubscribers: async () => hasStageFeedSubscribers(),
+    feedStageNeeds: (runId, pages, publishedPageCount) =>
+      feedStageNeeds(runId, pages, publishedPageCount),
+    feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
+    feedStageFinish: (runId, builtPageIds, moduleCounts) =>
+      feedStageFinish(runId, builtPageIds, moduleCounts),
   };
 }
 
-/** {@link localBuildPluginServicesFor} without read notes (the editor preview, tests). */
-export const localBuildPluginServices: BuildPluginServices = localBuildPluginServicesFor();
+/** The plugin host of THIS process — the admin's, where plugins run. */
+export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_RENDER);
+
+/**
+ * #1843 — the plugin host of this process for ONE build: every render
+ * point then carries `passId` as `invocation.buildPassId`, so a plugin
+ * reads what does not depend on the page batch once per build and shares
+ * what several points need of the same pages. Without it each point of
+ * each batch asked alone. The admin answers a generator subprocess with
+ * these (generator-subprocess.ts), by the run's id.
+ *
+ * Epic #1872 (#1878): with `reads`, every per-page render call (the answers
+ * that become part of single pages) notes what the plugin read
+ * (render-reads.ts); a Stage passes one and keeps it with its build record.
+ *
+ * A function beside the services, not a method on them: services are
+ * passed around as copies with single methods replaced (tests, wrappers),
+ * and a method that returned fresh services would drop the replacements.
+ */
+export function localBuildPluginServicesFor(
+  passId: string,
+  reads?: PluginRenderReads,
+): BuildPluginServices {
+  return localServices({ ...MAIN_RENDER, buildPassId: passId }, reads);
+}
 
 /**
  * #1495 — re-render one bake region for a plugin-data build, on what the
@@ -399,10 +424,10 @@ export const BUILD_PLUGIN_METHODS = [
   "metaSignature",
   "staticRender",
   "resolveAgentFiles",
-  "hasPageOutputObservers",
-  "pageOutputNeeds",
-  "observePageOutputs",
-  "finishPageOutput",
+  "hasFeedSubscribers",
+  "feedStageNeeds",
+  "feedStageDeliver",
+  "feedStageFinish",
 ] as const satisfies ReadonlyArray<keyof BuildPluginServices>;
 
 export type BuildPluginMethod = (typeof BUILD_PLUGIN_METHODS)[number];

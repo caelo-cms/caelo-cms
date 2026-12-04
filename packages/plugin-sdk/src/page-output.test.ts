@@ -24,3 +24,24 @@ describe("placementStep (#1651 counting steps)", () => {
     expect(placementStep(12, 30, [10, 49], 11)).toBe(1);
   });
 });
+
+describe("removed manifest fields (#1843, #1845)", () => {
+  it("refuses pageOutputObserver with the next step, as changeConsumer and auditFindingsOperation", async () => {
+    const { pluginManifest } = await import("./index.js");
+    const base = { slug: "old-observer", version: "1.0.0", tier: 2, schema: {}, operations: [] };
+    for (const [field, value, said] of [
+      ["pageOutputObserver", { operation: "observe" }, "pageOutputObserver was removed (#1843)"],
+      ["changeConsumer", { operation: "changes" }, "changeConsumer was removed (#1843)"],
+      ["auditFindingsOperation", "audit", "auditFindingsOperation was removed (#1843)"],
+    ] as const) {
+      const r = pluginManifest.safeParse({ ...base, [field]: value });
+      expect(r.success).toBe(false);
+      expect(JSON.stringify(r.error?.issues)).toContain(said);
+    }
+    expect(
+      JSON.stringify(
+        pluginManifest.safeParse({ ...base, pageOutputObserver: { operation: "o" } }).error?.issues,
+      ),
+    ).toContain('subscribe to the staged pages in contentFeed (feed: \\"stage\\"');
+  });
+});

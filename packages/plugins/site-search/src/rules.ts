@@ -18,8 +18,8 @@
  *
  * An explicit mode on the content instance, then on the module, wins over
  * the automatic rule. The thresholds are placement steps the host knows
- * (`pageOutputObserver.placementSteps`), so a module crossing one makes the
- * same Stage deliver every page it is on again.
+ * (`contentFeed` subscription `placementSteps`), so a module crossing one
+ * makes the same Stage deliver every page it is on again.
  */
 
 import { type PageOutputFacts, type PageOutputModule, placementStep } from "@caelo-cms/plugin-sdk";

@@ -189,11 +189,16 @@ async function rows(table: string): Promise<Record<string, unknown>[]> {
 
 /**
  * What an instance woken by the change journal does (#1267): run the
- * plugin's change consumer to the end of the journal.
+ * plugin's draft feed (#1843) to the end of the journal, and a full pass a
+ * change asked for to its end.
  */
 async function tick(): Promise<void> {
-  const reports = await drainChangeConsumers({ adapter, registry });
-  for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+  for (let round = 0; round < 40; round++) {
+    const reports = await drainChangeConsumers({ adapter, registry });
+    for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    if (reports.every((r) => !r.more && !r.rebuilding)) return;
+  }
+  throw new Error("the draft feed did not settle in 40 drains");
 }
 
 async function patch(patches: unknown[]): Promise<void> {
@@ -379,19 +384,34 @@ afterAll(async () => {
   await adapter.close();
 });
 
+/** The list translations as a reconcile leaves them (ids, timestamps aside). */
+async function listState(): Promise<string[]> {
+  const state = (row: Record<string, unknown>, key: string) =>
+    JSON.stringify([key, row.locale_code, row.status, row.orphaned_at !== null]);
+  return [
+    ...(await rows("list_value_translations")).map((r) => state(r, String(r.address))),
+    ...(await rows("term_translations")).map((r) => state(r, `${r.list_id}/${r.item_id}`)),
+  ].sort();
+}
+
 /**
- * #1269 — maintained == rebuilt: after every tick (which reconciles only
- * what its changes name), the whole reconcile finds nothing to change.
+ * #1269, #1843 — maintained == full pass: after every tick (which
+ * reconciles only what its changes name), a full pass of the draft feed,
+ * which reconciles every list and instance, changes nothing.
  */
 async function expectNoDrift(): Promise<void> {
   await tick();
-  const r = await op<{ lists: { updated: number; inserted: number } }>(
-    "rebuild_translation_staleness",
+  const maintained = await listState();
+  const asked = await sqlSystem(
+    async (tx) =>
+      (await tx`
+        UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+         WHERE plugin_id = (SELECT id FROM plugins WHERE slug = 'international-site')
+        RETURNING 1`) as unknown[],
   );
-  expect({ updated: r.lists.updated, inserted: r.lists.inserted }).toEqual({
-    updated: 0,
-    inserted: 0,
-  });
+  expect(asked).toHaveLength(1);
+  await tick();
+  expect(await listState()).toEqual(maintained);
 }
 
 describe("international-site lists — change handling", () => {
@@ -418,8 +438,11 @@ describe("international-site lists — change handling", () => {
         address: `list/${ids.list}/item/${E(2)}`,
       }),
     );
-    const audit = await op<{ findings: { rule: string; message: string }[] }>("audit_findings", {
+    // The Stage audit's whole-site call files the same finding.
+    const audit = await op<{ findings: { rule: string; message: string }[] }>("site_audit", {
       pages: [{ pageId: ids.de, path: "/de/x" }],
+      runId: crypto.randomUUID(),
+      pageUrlStyle: "directory",
     });
     expect(audit.findings.map((f) => f.rule)).toContain("list-link-target-missing");
     // The SKU note is not translated (translate: false): nothing stored for it.
@@ -560,7 +583,7 @@ const TRANSLATION_TABLES = new Set([
   "page_prop_translations",
 ]);
 
-describe("international-site lists — #1269 the change consumer reconciles what a change names", () => {
+describe("international-site lists — #1269 the draft feed reconciles what a change names", () => {
   afterEach(expectNoDrift);
 
   it("a list edit reads that list's translations, not every page, instance or variant", async () => {
@@ -578,7 +601,8 @@ describe("international-site lists — #1269 the change consumer reconciles what
           expect(names(r.input, ["ids", "moduleIds"])).toBe(true);
         }
         if (r.name === "pages.list_shared_content") {
-          expect(names(r.input, ["listInstanceIds", "listPageIds"])).toBe(true);
+          // The layouts' chrome, a run input of the draft feed (#1843).
+          expect(names(r.input, ["listInstanceIds", "listPageIds", "layoutOnly"])).toBe(true);
         }
         const read = r.input as { table?: string; filter?: Record<string, unknown> };
         if (r.name === "plugin_storage.list" && TRANSLATION_TABLES.has(read.table ?? "")) {
@@ -657,6 +681,47 @@ describe("international-site lists — #1269 the change consumer reconciles what
     await sqlSystem((tx) => tx`DELETE FROM page_modules WHERE content_instance_id = ${ciId}::uuid`);
   });
 
+  it("#1843 — a list deleted while the plugin did not follow the journal is orphaned by its full pass, as normal delivery orphans it", async () => {
+    const list = (slug: string) => ({
+      slug,
+      name: `Menu ${slug}`,
+      purpose: "Test menu",
+      type: TYPE,
+      items: [{ id: crypto.randomUUID(), node: "entry", values: { label: `Label ${slug}` } }],
+    });
+    const rowsOf = async (listId: string) =>
+      (await rows("list_value_translations"))
+        .filter((r) => String(r.target) === `list:${listId}`)
+        .map((r) => [r.locale_code, r.status, r.orphaned_at !== null]);
+    const created = await sysOp<{ lists: { id: string; slug: string }[] }>("lists.upsert_many", {
+      lists: [list(`${PFX}-followed`), list(`${PFX}-unfollowed`)],
+    });
+    await tick();
+    const [followed, unfollowed] = created.lists.map((l) => l.id) as [string, string];
+    const fresh = await rowsOf(followed);
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(fresh.every(([, status]) => status === "missing")).toBe(true);
+    expect(await rowsOf(unfollowed)).toEqual(fresh);
+    // Normal delivery: the deletion arrives as a change and orphans the rows.
+    await sysOp("lists.delete_many", { slugs: [`${PFX}-followed`] });
+    await tick();
+    const orphaned = await rowsOf(followed);
+    expect(orphaned).toHaveLength(fresh.length);
+    expect(orphaned.every(([, status, at]) => status === "orphaned" && at === true)).toBe(true);
+    // The plugin stops following the journal (its consumer is gone, as after
+    // a deactivation or a cursor behind the journal's horizon); the list is
+    // deleted meanwhile; the next drain runs the full pass from first sight.
+    await sqlSystem(
+      (tx) => tx`
+        DELETE FROM change_consumers
+         WHERE name = 'feed:' || (SELECT id::text FROM plugins WHERE slug = 'international-site')`,
+    );
+    await sysOp("lists.delete_many", { slugs: [`${PFX}-unfollowed`] });
+    await tick();
+    // The pass ends where normal delivery ends: the gone list's rows are orphaned.
+    expect(await rowsOf(unfollowed)).toEqual(await rowsOf(followed));
+  });
+
   it("a language added gets its rows for every list, without a list change", async () => {
     const locales = [
       { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },
@@ -699,10 +764,50 @@ describe("international-site lists — #1269 the change consumer reconciles what
         VALUES (${t[0]?.id}::uuid, ${SYSTEM_ACTOR_ID}::uuid, 'succeeded', now() + interval '1 second', now() + interval '2 seconds')`;
     });
     await patch([{ op: "add", position: 1, item: about }]);
-    await op("translation_staleness_tick", {
-      chatBranchId: null,
-      changes: [{ kind: "page", op: "update", rowId: ids.about, parentId: null }],
+    // The draft feed's handler, called as an unrelated batch would call it:
+    // it names the orphan's list in its needs, and collects with the list
+    // as it is now.
+    const run = await draftRun();
+    const first = await op<{ needs?: { lists: string[]; sharedContent: string[] } }>(
+      "content_feed",
+      draftCall(run, {
+        pages: [{ id: ids.about, reason: "changed", content: null, ownRows: {} }],
+      }),
+    );
+    if (before) expect(first?.needs?.lists).toContain(ids.list);
+    const lists = await sysOp<{
+      lists: {
+        id: string;
+        slug: string;
+        name: string;
+        type: string;
+        role: string;
+        items: unknown[];
+      }[];
+    }>("lists.list", { includeItems: true });
+    // As the draft feed hands a list over: every entry with its children.
+    type Item = { id?: string; node: string; values?: unknown; children?: Item[] };
+    const entry = (i: Item): unknown => ({
+      id: i.id ?? null,
+      node: i.node,
+      values: i.values ?? {},
+      children: (i.children ?? []).map(entry),
     });
+    const found = lists.lists.find((l) => l.id === ids.list);
+    const list = found ? { ...found, items: (found.items as Item[]).map(entry) } : null;
+    await op(
+      "content_feed",
+      draftCall(run, {
+        more: {
+          modules: [],
+          sharedContent: [],
+          pages: [],
+          ownRowChanges: [],
+          ownRows: {},
+          lists: [{ id: ids.list, reason: "needed", content: list, ownRows: {} }],
+        },
+      }),
+    );
     if (before) {
       // It was still orphaned (not yet collected): the collector restored it.
       const after = await valueRow(labelAddr(2));
@@ -711,6 +816,45 @@ describe("international-site lists — #1269 the change consumer reconciles what
     }
   });
 });
+
+/** The run inputs of a draft-feed call, read as Caelo reads them. */
+async function draftRun(): Promise<Record<string, unknown>> {
+  const listTypes = await sysOp<{ listTypes: unknown[] }>("list_types.list", {});
+  const [live] = (await sqlSystem(
+    (tx) => tx`
+      SELECT max(dr.started_at) AS started FROM deploy_runs dr
+        JOIN deploy_targets dt ON dt.id = dr.target_id
+       WHERE dt.env = 'production' AND dr.status = 'succeeded'`,
+  )) as unknown as { started: Date | null }[];
+  return {
+    lists: {},
+    listsByRole: {},
+    ownTables: { locales: await rows("locales"), settings: await rows("settings") },
+    listTypes: listTypes.listTypes,
+    pageTypes: [],
+    layoutPlacements: [],
+    pluginTexts: { sources: [], failed: [] },
+    liveBuild: live?.started ? { startedAt: new Date(live.started).toISOString() } : null,
+  };
+}
+
+/** A draft-feed call of the plugin's handler on main. */
+function draftCall(run: Record<string, unknown>, part: Record<string, unknown>) {
+  return {
+    feed: "draft",
+    branchId: null,
+    pass: null,
+    final: false,
+    more: null,
+    run,
+    modules: [],
+    sharedContent: [],
+    lists: [],
+    pages: [],
+    ownRowChanges: [],
+    ...part,
+  };
+}
 
 /** A German value row by address. */
 async function valueRow(address: string): Promise<Record<string, unknown> | undefined> {

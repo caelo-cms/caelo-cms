@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootstrap,
+  noteRunsWithout,
   resetPluginHost,
   resetPluginHostSync,
   runPluginOperation,
@@ -797,6 +798,20 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
       });
     }
     expect((await tick()).outcome).toBe("built");
+  });
+
+  it("#1845 review — a plugin that runs without part of its release keeps baking its data", async () => {
+    await approve("eleventh entry");
+    // Its release declares a field #1843 removed: its render points run,
+    // Publish live waits for its new version; its approved data goes live.
+    noteRunsWithout(PLUGIN, ["auditFindingsOperation"]);
+    try {
+      const baked = await tick();
+      expect(baked.outcome).toBe("built");
+      expect(await pendingMarks()).toBe(0);
+    } finally {
+      noteRunsWithout(PLUGIN, []);
+    }
   });
 
   it("a region another plugin version rendered is left for the next Publish live", async () => {

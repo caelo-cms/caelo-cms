@@ -264,6 +264,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
       "chat-runner fixes which plugin skills a chat's pinned `# Skills` index left out (#1008)",
   },
   "chat.mark_message_interrupted": { kind: "internal", reason: "chat-runner abort bookkeeping" },
+  "plugins.stage_installation_version": {
+    kind: "covered",
+    by: ["submit_plugin"],
+    note: "the transaction step of plugins.stage_installation (#1845), which submit_plugin calls: it stages the artifact, then measures it before activation outside the transaction",
+  },
   "plugins.unseen_draft_rows": {
     kind: "internal",
     reason:

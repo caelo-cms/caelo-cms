@@ -32,7 +32,7 @@
  *   set_submission_status  many at once (AI tool, panel bulk actions).
  *   summarize              the site's AI sums the inbox up (AI tool).
  *   write_hints            core's hook after a module write by the AI.
- *   audit_findings         core's hook in every Stage audit.
+ *   audit_findings         core's whole-site call in every Stage audit.
  */
 
 import { HONEYPOT_FIELD_NAME } from "@caelo-cms/plugin-component-kit";
@@ -326,7 +326,7 @@ async function saveForms(ctx: PluginContextTier1, args: unknown) {
 
 export default definePlugin<PluginContextTier1>({
   slug: SLUG,
-  version: "2.0.0",
+  version: "2.1.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin",
@@ -610,7 +610,9 @@ export default definePlugin<PluginContextTier1>({
     },
   },
   writeHintsOperation: "write_hints",
-  auditFindingsOperation: "audit_findings",
+  // #1843 — a whole-site check (every form module against the registered
+  // definitions): one call per Stage audit.
+  siteAuditOperation: "audit_findings",
   clientFiles: { "runtime.js": FORMS_RUNTIME_JS, "runtime.css": RUNTIME_CSS },
   skills: FORMS_SKILLS,
   /** The inbox and the registered forms in the admin (rendered from this declaration). */

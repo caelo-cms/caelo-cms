@@ -46,7 +46,13 @@
  * HTML for this pass; the sitemap is written from the records at the end.
  */
 
-import { type BuildPluginServices, composeHeadBlock } from "@caelo-cms/plugin-host";
+import {
+  type BuildPluginServices,
+  composeHeadBlock,
+  resolveLink,
+  type SiteHosts,
+  type SitemapAlternates,
+} from "@caelo-cms/plugin-host";
 import { SITEMAP_KIND_FILES } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
@@ -175,6 +181,13 @@ export interface SeoPass {
   entriesOf(pages: readonly SeoPagesContext[]): Promise<Map<string, SeoPageEntries>>;
   /** The public URL this build gave a page: what its canonical carries. */
   publicUrl(pageId: string): string;
+  /**
+   * #1843 — the `<xhtml:link>` alternates sitemap.xml gives each page, keyed
+   * by the path key of its `<loc>` as the audit's sitemap parse keys them
+   * (`parseSitemapAlternates`), or "no-sitemap" when the build ships none:
+   * the content feed's audit facts read them before the sitemap is written.
+   */
+  sitemapAlternates(hosts: SiteHosts): SitemapAlternates;
   /**
    * #1719 — on a Stage, every page whose share image the build could not
    * publish (it ships without `og:image`); always empty on other builds,
@@ -848,6 +861,32 @@ export async function prepareSeoPass(args: {
         );
       }
       return batchFailures;
+    },
+
+    sitemapAlternates(hosts) {
+      const sitemapEnabled =
+        seoBundles.length > 0 && settings.sitemapEnabled && settings.siteBaseUrl.length > 0;
+      if (!sitemapEnabled) return "no-sitemap";
+      const out = new Map<string, { hreflang: string; href: string; path: string | null }[]>();
+      for (const b of seoBundles.filter(isIndexable)) {
+        const loc = publicUrlOf(b);
+        const at = resolveLink(loc, loc, hosts);
+        if (at.kind !== "same-site") continue;
+        out.set(
+          at.key,
+          [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
+            .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
+            .map((a) => {
+              const r = resolveLink(a.href, a.href, hosts);
+              return {
+                hreflang: a.hreflang,
+                href: a.href,
+                path: r.kind === "same-site" ? r.key : null,
+              };
+            }),
+        );
+      }
+      return out;
     },
 
     async entriesOf(pages) {

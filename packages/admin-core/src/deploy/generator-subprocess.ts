@@ -180,10 +180,12 @@ const subprocessDoneSchema = z.object({
   securityHeaders: siteHeaderSetSchema,
   /** #1706 — the Owner's robots.txt rules the build was made with. */
   robotsRules: robotsRulesSchema,
-  /** #1647 — page output delivered to observers; null when none observe or the build is no Stage. */
+  /** #1843 — the content feed of a Stage; null when no plugin subscribes or the build is no Stage. */
   pageOutput: z
     .object({
       failed: z.array(z.object({ pluginId: z.string(), slug: z.string(), error: z.string() })),
+      /** Plugins the Stage skipped because they were catching up: its index waits for them. */
+      waiting: z.array(z.object({ pluginId: z.string(), slug: z.string() })),
     })
     .nullable(),
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */
@@ -478,11 +480,13 @@ async function runGeneratorProcess(
           : {}),
       })}\n`,
     );
-    // #1878 — a Stage notes what the plugins' per-page calls read.
-    const services = args.record ? localBuildPluginServicesFor(args.record.pluginReads) : undefined;
     // Answer one plugin call with THIS process's plugin host — the same
     // resolvers the editor preview uses. A failure is handed back to the
     // generator, which fails the build with it.
+    // #1843 — every render point of this build under one pass id (the
+    // run's): plugins share what they read across the build's points and
+    // page batches. #1878 — a Stage notes what the per-page calls read.
+    const services = localBuildPluginServicesFor(args.runId, args.record?.pluginReads);
     const answerPluginCall = async (call: SubprocessPluginCall): Promise<void> => {
       let reply: Record<string, unknown>;
       try {

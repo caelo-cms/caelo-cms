@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { fontReader } from "@caelo-cms/font-service";
-import {
-  type ComposedModuleRef,
-  type PageOutputFinish,
-  placementKey,
-} from "@caelo-cms/plugin-host";
+import { type ComposedModuleRef, type FeedStageFinish, placementKey } from "@caelo-cms/plugin-host";
 import {
   MissingMetaDescriptionRefusal,
   pagesMissingMetaDescription,
 } from "./missing-meta-descriptions.js";
-import { PageOutputCollector } from "./page-output.js";
+import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
 import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "./sitemap-index.js";
 
 /**
@@ -325,10 +321,10 @@ export interface GenerateResult {
   /** How many render failures the build had in all (`renderFailures` lists the first). */
   readonly renderFailureCount: number;
   /**
-   * #1647 — page output delivered to plugin observers: null when no plugin
-   * observes it or the build is no Stage; else whose observer failed.
+   * #1843 — the content feed of this Stage: null when no plugin subscribes
+   * to the staged pages or the build is no Stage; else whose handler failed.
    */
-  readonly pageOutput: PageOutputFinish | null;
+  readonly pageOutput: FeedStageFinish | null;
   /**
    * What the build changes live per page, its feed and its IndexNow key
    * (docs/dev/search-engine-feed.md). A Stage records it with the run; the
@@ -786,7 +782,7 @@ async function buildSite(
   //
   // `dev` keeps the no-filter shape because dev is a debugging
   // surface; it's never reachable from the editor's promote flow.
-  const statusFilter = target.env === "dev" ? sql.raw("") : sql.raw(" AND p.status = 'published'");
+  const statusFilter = target.env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   // #1271 — one lean row per page; each template's and layout's HTML is
   // loaded once (below), not repeated in every page's row.
   const pageRows = (await tx.execute(sql`
@@ -839,6 +835,8 @@ async function buildSite(
         notFoundPageId,
         statusFilter,
         pages: pageRows.map((p) => ({ pageId: p.page_id, path: p.current_path })),
+        // Read on the first page the feed reads, after the seo pass below.
+        sitemapAlternates: (hosts) => seo.sitemapAlternates(hosts),
       })
     : null;
   const outputPathOf = (p: PageRow): string =>
@@ -1225,6 +1223,8 @@ async function buildSite(
         home: listData.homePageId,
         notFound: notFoundPageId,
         language: listData.siteLanguage,
+        // The site's hosts the content feed hashes every page with.
+        feedHosts: pageOutput?.hostsKey() ?? null,
       },
       theme: { theme: activeTheme ?? null, fonts: themeFonts ?? null },
       plugins: {
@@ -1508,7 +1508,7 @@ async function buildSite(
           deferredModules,
           nestedModules,
           linkResolver,
-          // Epic #1644 — observers tell two placements of one design apart by
+          // Epic #1644 — the feed tells two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
           // #1875 — the layout's header, footer and menus render once per
@@ -1729,7 +1729,7 @@ async function buildSite(
       // for room in the output's window of files in flight, never for the
       // destination: the next chunk composes while these upload.
       for (const p of pages) {
-        // The observers' placement stamps never reach a published file.
+        // The feed's placement stamps never reach a published file.
         const content = pageOutput ? stripContentInstances(p.html) : p.html;
         // #1878 — the record names each file by its bytes.
         if (recording !== null) hashOf.set(p, fileHash(content));
@@ -2672,7 +2672,7 @@ function composedRefs(
   }[],
 ): ComposedModuleRef[] {
   // One entry per placement (module and content instance): one design
-  // placed with two instances is two blocks to an observer.
+  // placed with two instances is two blocks to a feed subscriber.
   const out = new Map<string, ComposedModuleRef>();
   const add = (
     m: { readonly moduleId: string; readonly contentInstanceId?: string },

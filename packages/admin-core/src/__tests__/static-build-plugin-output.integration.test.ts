@@ -30,6 +30,7 @@ import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap,
   deregisterPlugin,
+  drainChangeConsumers,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
@@ -37,6 +38,7 @@ import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { lockPluginRow } from "../locks.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
@@ -211,7 +213,7 @@ beforeAll(async () => {
   const report = await bootstrap({
     // A Stage clears the plugins' staging inbox, so the host needs the
     // staging database like the admin's (#1329).
-    infra: { adapter, registry, stagingAdapter },
+    infra: { adapter, registry, stagingAdapter, lockPluginRow },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [
@@ -336,8 +338,10 @@ beforeAll(async () => {
       metaDescription: "A page of the plugin output suite.",
     })),
   });
-  // consent-manager judges embeds at render time; its scan records them.
-  await pluginOp("consent-manager", "scan_modules", {});
+  // consent-manager judges embeds at render time; the content feed's draft
+  // feed records them (its full pass, then the batches, #1843).
+  for (const r of await drainChangeConsumers({ adapter, registry }))
+    if (r.error) throw new Error(`${r.slug}: ${r.error}`);
 
   // The real deploy path: a staged build, its (fixture) quality check,
   // then a production build — both through the generator subprocess.

@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Issue #1721 — a running Stage audit for a test, and a plugin's audit
- * calls the way its job makes them: each call parsed as the admin parses
- * a `plugin-findings` report (`auditPluginCallSchema`, after a JSON round
- * trip like the transport's) and answered by the admin's own handler,
- * which adds the deploy run and, on a batch call with its own pages, the
- * audit run the plugin reads the other pages by. What a self-hosted admin
- * does with the job's reports, minus the lease and the token.
+ * Issue #1721 — a running Stage audit for a test, and a plugin's
+ * whole-site audit call the way its job makes it: parsed as the admin
+ * parses a `plugin-findings` report (`auditPluginCallSchema`, after a JSON
+ * round trip like the transport's) and answered by the admin's own
+ * handler, which adds the deploy run. What a self-hosted admin does with
+ * the job's reports, minus the lease and the token.
  */
 
-import type { PluginAuditFindingsArgs } from "@caelo-cms/plugin-sdk";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
-import { auditPluginCallSchema } from "../../quality/audit-job-wire.js";
+import { auditPluginCallSchema, type SiteAuditCallArgs } from "../../quality/audit-job-wire.js";
 import { qualityAuditJobKind } from "../../quality/audit-job-kind.js";
 import type { PluginAuditAnswer, PluginAuditCall } from "../../quality/checks/plugin-findings.js";
 
@@ -24,7 +22,7 @@ export interface AuditReportSent {
   readonly label: string;
   /** The report's payload as the job sends it (JSON characters). */
   readonly chars: number;
-  readonly args: PluginAuditFindingsArgs;
+  readonly args: SiteAuditCallArgs;
 }
 
 /** A queued-and-claimed audit run of a staging build of its own. */
@@ -33,7 +31,7 @@ export interface RunningAudit {
   readonly deployRunId: string;
   /** Every report the calls of {@link call} sent, in order. */
   readonly reports: AuditReportSent[];
-  /** Plugin `slug`'s audit calls through the admin's `plugin-findings` handler. */
+  /** Plugin `slug`'s whole-site call through the admin's `plugin-findings` handler. */
   call(slug: string): PluginAuditCall;
   /** End the run (`passed`): its handle is dead from then on. */
   end(): Promise<void>;

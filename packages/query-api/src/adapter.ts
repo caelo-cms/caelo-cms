@@ -43,6 +43,7 @@ import {
   namedBranches,
   rememberedFirstInvisible,
 } from "./branch-access.js";
+import { currentCancellation, OperationCancelledError, QUERY_CANCELED } from "./cancellation.js";
 import { classifyDatabaseTrouble, type DatabaseTroubleListener } from "./database-trouble.js";
 import { extractPgFields, isRlsDenial, OperationAbortError, type QueryError } from "./errors.js";
 import {
@@ -77,7 +78,7 @@ import {
   type PostCommitFailure,
   runPostCommitEffects,
 } from "./post-commit.js";
-import { transactionTag } from "./statement-tag.js";
+import { cancellableTransactionTag, transactionTag } from "./statement-tag.js";
 
 /**
  * Two connection pools per process — one per PostgreSQL role. Application code
@@ -648,8 +649,22 @@ export class DatabaseAdapter {
     marker: HeldTransaction,
     fn: (tx: TransactionRunner, joined: boolean) => Promise<T>,
   ): Promise<T> {
+    // #1843 — work of a caller that stopped waiting takes no connection.
+    const cancel = currentCancellation();
+    if (cancel?.aborted) throw new OperationCancelledError(holder, cancel.reason);
     const reserved = await this.#reserve(pool, raw, holder);
+    // The caller may have stopped waiting while the checkout waited: an
+    // abort before the listener below exists would not reach it.
+    if (cancel?.aborted) {
+      reserved.release();
+      throw new OperationCancelledError(holder, cancel.reason);
+    }
     const endHold = this.#demand[pool].beginHold(holder);
+    // A cancellable transaction names itself, so an abort cancels exactly
+    // its backend's statement (cancellation.ts).
+    let onAbort: (() => void) | null = null;
+    const tag = cancel ? cancellableTransactionTag(holder) : null;
+    if (tag !== null) marker.cancelTag = tag;
     try {
       // drizzle's transaction() is `client.begin()`, which on a reserved
       // connection runs on exactly that connection.
@@ -658,16 +673,67 @@ export class DatabaseAdapter {
       const out = await db.transaction((tx) =>
         this.#guard.run(pool, marker, async () => {
           marker.tx = tx;
+          if (cancel && tag !== null) {
+            // #1843 review (X15) — the tag reaches the backend BEFORE the
+            // abort listener exists: an abort from then on finds the
+            // backend by it (an earlier one would have matched nothing and
+            // let the whole transaction run), and one that came first is
+            // seen here.
+            await tx.execute(sql`SELECT set_config('application_name', ${tag}, true)`);
+            onAbort = () => void this.#cancelBackend(pool, tag);
+            cancel.addEventListener("abort", onAbort, { once: true });
+            if (cancel.aborted) throw new OperationCancelledError(holder, cancel.reason);
+          }
           if (exemptFromSessionTimeouts(holder)) await liftSessionTimeouts(tx);
           return fn(tx, false);
         }),
       );
       this.#onStatement?.("COMMIT");
       return out;
+    } catch (thrown) {
+      if (cancel?.aborted && extractPgFields(thrown)?.code === QUERY_CANCELED) {
+        throw new OperationCancelledError(holder, cancel.reason);
+      }
+      throw thrown;
     } finally {
+      // Before the connection goes back: a late abort must not reach the
+      // next transaction on it.
+      if (onAbort) cancel?.removeEventListener("abort", onAbort);
+      marker.cancelTag = null;
       reserved.release();
       endHold();
       await this.#runAfterEnd(marker);
+    }
+  }
+
+  /** #1843 — one connection per pool for cancels only, opened on the first cancel. */
+  readonly #cancellers: Partial<Record<PoolName, SQL>> = {};
+
+  /**
+   * #1843 — cancel the statement of the transaction tagged `tag`, from a
+   * connection of its own outside the work pool (the same role may cancel
+   * its own backends): a saturated pool, its connections held by the very
+   * statements to cancel, must not make the cancel wait for one of them.
+   * Matches nothing once the transaction ended: its tag was LOCAL. A
+   * failure is logged; the caller has stopped waiting already.
+   */
+  async #cancelBackend(pool: PoolName, tag: string): Promise<void> {
+    try {
+      const url = pool === "admin" ? this.#adminUrl : this.#publicUrl;
+      if (url === null) return;
+      this.#cancellers[pool] ??= new SQL(url, {
+        max: 1,
+        idleTimeout: POOL_IDLE_TIMEOUT_SECONDS,
+        ...(this.#tls ? { tls: this.#tls } : {}),
+      });
+      const canceller = this.#cancellers[pool] as SQL;
+      await canceller`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                       WHERE application_name = ${tag} AND pid <> pg_backend_pid()`;
+    } catch (thrown) {
+      console.error("[query-api] could not cancel an abandoned statement", {
+        tag,
+        error: thrown instanceof Error ? thrown.message : String(thrown),
+      });
     }
   }
 
@@ -1042,6 +1108,9 @@ export class DatabaseAdapter {
       if (pgDetail?.code === COMMIT_ROLLED_BACK && handlerError !== null) {
         return handlerError;
       }
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
     // #585 — the commit happened, so both follow-ups run whatever the
@@ -1106,6 +1175,9 @@ export class DatabaseAdapter {
     } catch (thrown) {
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
   }
@@ -1156,7 +1228,11 @@ export class DatabaseAdapter {
   #tagOf(tx: TransactionRunner): string {
     for (const pool of ["admin", "public"] as const) {
       const marker = this.#guard.held(pool);
-      if (marker !== null && marker.tx === tx) return transactionTag(marker.holder);
+      if (marker !== null && marker.tx === tx) {
+        // #1843 — a cancellable transaction keeps its own tag, also while a
+        // joined savepoint runs on its connection.
+        return (marker.root ?? marker).cancelTag ?? transactionTag(marker.holder);
+      }
     }
     return transactionTag("adapter");
   }
@@ -1270,6 +1346,9 @@ export class DatabaseAdapter {
       // #1210 — a nested checkout is a bug in the code, not an outcome.
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "read"));
     }
   }
@@ -1356,6 +1435,8 @@ export class DatabaseAdapter {
     await Promise.all([
       this.#adminRaw?.end(),
       this.#publicRaw.end(),
+      this.#cancellers.admin?.end(),
+      this.#cancellers.public?.end(),
       ...listeners.map((l) => l.close()),
     ]);
   }

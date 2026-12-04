@@ -166,7 +166,7 @@ const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
   code: "the code that renders pages changed",
   target: "the staging target's address or URL style changed",
   settings:
-    "a site setting every page shows changed (base URL, language, name, title template, Organization, feed)",
+    "a site setting every page shows changed (base URL, language, name, title template, Organization, feed, the public domains)",
   theme: "the theme or its fonts changed",
   plugins:
     "a plugin was activated, updated or newly approved, or its files, data lists or build data changed",
