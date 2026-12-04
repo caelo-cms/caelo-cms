@@ -124,6 +124,7 @@ const text = (t: string, over: Partial<PageOutputFacts["texts"][number]> = {}) =
   contentInstanceId: null,
   listItem: null,
   pluginSlug: null,
+  pluginSource: null,
   source: "text",
   heading: null,
   anchor: null,
@@ -160,7 +161,7 @@ function facts(over: Partial<PageOutputFacts> = {}): PageOutputFacts {
       text("Jetzt testen", { moduleId: "m-teaser" }),
       text("Impressum Datenschutz", { moduleId: "m-footer" }),
       text("E-Mail", { inForm: true }),
-      text("Bewertungen", { pluginSlug: "ratings" }),
+      text("Bewertungen", { pluginSlug: "ratings", pluginSource: "stars" }),
     ],
     links: [
       {
@@ -171,6 +172,7 @@ function facts(over: Partial<PageOutputFacts> = {}): PageOutputFacts {
         moduleId: "m-footer",
         zone: "layout",
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "/blog/",
@@ -180,6 +182,7 @@ function facts(over: Partial<PageOutputFacts> = {}): PageOutputFacts {
         moduleId: "m-body",
         zone: "page",
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "https://x.org",
@@ -189,6 +192,7 @@ function facts(over: Partial<PageOutputFacts> = {}): PageOutputFacts {
         moduleId: "m-body",
         zone: "page",
         pluginSlug: null,
+        pluginSource: null,
       },
     ],
     outputHash: "h",
@@ -431,6 +435,39 @@ describe("documents", () => {
     expect(JSON.stringify(doc)).not.toContain("E-Mail");
     expect(JSON.stringify(doc)).not.toContain("Bewertungen");
     expect(doc.values.terms).toEqual(["tags:t1"]);
+  });
+  it("counts no text and no link of a comments region (plugin page data, epic #1893)", () => {
+    // As core reads a page whose module shows the approved comments: the
+    // module's heading is its own, the rows' text and links the plugin's.
+    const region = {
+      moduleId: "m-body",
+      pluginSlug: "comments",
+      pluginSource: "approved_comments",
+    };
+    const f = facts({
+      texts: [
+        text("Kommentare", { heading: 2, anchor: "kommentare" }),
+        text("Ann", { ...region, anchor: "kommentare" }),
+        text("Zauberwort im Kommentar", { ...region, anchor: "kommentare" }),
+      ],
+      links: [
+        {
+          href: "/blog/",
+          path: "/blog/",
+          targetPageId: "p-blog",
+          text: "Zauberwort Blog",
+          contentInstanceId: null,
+          zone: "page",
+          ...region,
+        },
+      ],
+    });
+    const doc = pageDocument(f, new Map([["m-body", { weighting: "full", reason: "own" }]]));
+    expect(doc.values.sections).toEqual([
+      { anchor: "kommentare", heading: "Kommentare", text: "" },
+    ]);
+    expect(JSON.stringify(doc)).not.toContain("Zauberwort");
+    expect(anchorDocuments(f, { chromeLinks: true, placementOf: () => 1 })).toEqual([]);
   });
   it("starts a section at every heading", () => {
     const f = facts({

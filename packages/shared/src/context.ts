@@ -13,12 +13,13 @@
 export type ActorKind = "human" | "ai" | "plugin" | "system";
 
 /**
- * Which imported rows a render shows (docs/data-imports.md): the ones the
- * build of run `runId` carries, or the ones the live release shows.
+ * Which imported rows a plugin call a build makes shows
+ * (docs/data-imports.md): the ones the build of run `runId` carries. No
+ * plugin call shows the live release: the plugin-data build renders its
+ * regions with core's page-data reader (view `live`) and runs no plugin
+ * code.
  */
-export type RenderImportView =
-  | { readonly kind: "build"; readonly runId: string }
-  | { readonly kind: "live" };
+export type RenderImportView = { readonly kind: "build"; readonly runId: string };
 
 export interface ExecutionContext {
   readonly actorId: string;

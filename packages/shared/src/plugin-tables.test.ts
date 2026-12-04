@@ -18,6 +18,7 @@ import {
   PLUGIN_TABLE_HOST_COLUMNS,
   replaceSourceRegions,
   sourceRegionEnd,
+  sourceRegionLookup,
   sourceRegionStart,
   wrapSourceRegion,
 } from "./plugin-tables.js";
@@ -124,6 +125,34 @@ describe("findSourceRegions", () => {
       "A" +
       sourceRegionEnd({ ...KEY, pageId: OTHER_PAGE });
     expect(findSourceRegions(html)).toEqual([]);
+  });
+});
+
+describe("sourceRegionLookup", () => {
+  const one = wrapSourceRegion({ ...KEY, tplHash: HASH }, "<li>A</li>");
+  const two = wrapSourceRegion(
+    { slug: "ratings", source: "stars", pageId: OTHER_PAGE, tplHash: HASH },
+    "<b>B</b>",
+  );
+  const html = `<main>${one}<p>between</p>${two}</main>`;
+
+  it("names the region an offset sits in, in any order, and none outside", () => {
+    const regionAt = sourceRegionLookup(html);
+    const at = (needle: string) => regionAt(html.indexOf(needle))?.slug ?? null;
+    expect(at("B</b>")).toBe("ratings");
+    expect(at("<li>A")).toBe("comments");
+    expect(at("<p>between")).toBeNull();
+    expect(at("<main>")).toBeNull();
+    expect(regionAt(html.indexOf("</main>"))).toBeNull();
+    // The markers belong to their region; the first byte past it does not.
+    expect(regionAt(html.indexOf(one))?.source).toBe("approved_comments");
+    expect(regionAt(html.indexOf(one) + one.length - 1)?.source).toBe("approved_comments");
+    expect(regionAt(html.indexOf(one) + one.length)).toBeNull();
+  });
+
+  it("knows no region for a start marker without its end marker", () => {
+    const cut = `<ul>${sourceRegionStart({ ...KEY, tplHash: HASH })}<li>A</li></ul>`;
+    expect(sourceRegionLookup(cut)(cut.indexOf("<li>"))).toBeNull();
   });
 });
 

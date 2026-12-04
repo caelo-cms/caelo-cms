@@ -424,14 +424,16 @@ const AUTHORING_ORIGINS: ReadonlySet<string> = new Set(["chat", "owner-panel", "
 const UNATTENDED_ORIGINS: ReadonlySet<string> = new Set(["worker", "system", "feed", "batch"]);
 
 // ---------------------------------------------------------------------------
-// PluginQuery (P12 PR1.1) — real cms_public dispatch.
-//
-// Routes against the public Postgres pool. Each call opens its own tx,
-// sets `caelo.plugin_id` + `caelo.actor_kind = 'plugin'` so the per-plugin
-// RLS policy emitted by plugin-sandbox/schema.ts gates every row read +
-// write. Identifiers (table + column names) are validated against the
-// plugin's manifest.schema before being interpolated; values flow through
-// parameterised SQL — no raw SQL crosses the boundary.
+// The plugin's storage handles (epic #1893): `ctx.adminQuery` on the admin
+// twins of the plugin's `tables` (admin pool), `ctx.query` on their outside
+// twins (public pool: the gateway's declared runs and blocks). Both broker
+// the `plugin_storage.*` / `plugin_public_storage.*` Query API operations
+// (storage-ops.ts); their transactions set `caelo.plugin_id` and
+// `caelo.actor_kind = 'plugin'`, so the per-plugin row security the table
+// emitters write (plugin-sandbox tables-schema.ts) scopes every row. Table
+// and column names are checked against the plugin's `tables` declaration
+// before a call reaches an operation; values travel as parameters, and no
+// SQL crosses the boundary.
 // ---------------------------------------------------------------------------
 
 const SAFE_IDENT_RE = /^[a-z_][a-z0-9_]*$/;

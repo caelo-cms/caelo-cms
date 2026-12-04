@@ -68,7 +68,14 @@ export interface PageOutputText {
   /** The content instance of the placement the run sits in ({@link placementKey}). */
   readonly contentInstanceId: string | null;
   readonly listItem: string | null;
+  /**
+   * The plugin whose page data the run sits in: a page-data region
+   * (`<!--caelo-src:…-->`), where a module shows a plugin's declared source
+   * (approved comments, a rating), null outside every region.
+   */
   readonly pluginSlug: string | null;
+  /** That region's declared source (`approved_comments`), null outside every region. */
+  readonly pluginSource: string | null;
   /** `text`, a visible attribute (`alt`, `placeholder`, …), or `literal` (code, `translate="no"`). */
   readonly source: string;
   /** 1–6 when the run is inside a heading ({@link headingLevel}), else null. */
@@ -123,7 +130,10 @@ export interface PageOutputLink {
   readonly contentInstanceId: string | null;
   /** The zone of the module it sits in, null outside every module. */
   readonly zone: PageOutputZone | null;
+  /** The plugin whose page data (a page-data region) it sits in, as {@link PageOutputText.pluginSlug}. */
   readonly pluginSlug: string | null;
+  /** That region's declared source. */
+  readonly pluginSource: string | null;
 }
 
 /** What one staged page shows. */
@@ -147,9 +157,11 @@ export interface PageOutputFacts {
   /** The site's 404 page. */
   readonly notFoundPage: boolean;
   /**
-   * The page carries a module a plugin withholds (`data-caelo-deferred`) or
-   * a baked plugin region: some visitors see different text. Core has no
-   * login-protected pages; withheld content is what a plugin can tell.
+   * The page carries a module a plugin withholds until the visitor consents
+   * (`data-caelo-deferred`): some visitors see different text. Core has no
+   * login-protected pages; withheld content is what a plugin can tell. A
+   * page-data region is not withheld: every visitor gets its rows in the
+   * HTML ({@link PageOutputText.pluginSlug} says which text came with them).
    */
   readonly hasDeferredContent: boolean;
   /** Text past 200,000 characters or links past 2,000 were left out of these facts. */

@@ -5,19 +5,23 @@
  * (docs/data-imports.md, docs/plugin-tables.md) against real Postgres:
  * the apply call's inserts land on the main line stamped with the import;
  * every read shows an imported row as its view shows the import (a
- * build's render what the build carries, the live release what Publish
- * live shipped, everything else the draft), and so does the release
- * freeze of a publish-release table; a rollback takes the rows back with
- * the release; an undo before any build removes them; a table visitors
- * see without a release takes none.
+ * build's render what the build carries, everything else the draft), and
+ * so do the page-data reader of the plugin-data build (what Publish live
+ * shipped: no plugin call shows the live release) and the release freeze
+ * of a publish-release table; a rollback takes the rows back with the
+ * release; an undo before any build removes them; a table visitors see
+ * without a release takes none.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { freezeRelease } from "@caelo-cms/migrations/public-projection";
 import {
+  activePageDataSources,
   bootstrap,
+  declaredSourceUse,
   loadedPlugins,
   makePluginContext,
+  readDeclaredSources,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
@@ -29,7 +33,7 @@ import {
   type PluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
-import type { ExecutionContext, RenderImportView } from "@caelo-cms/shared";
+import { type ExecutionContext, pluginValueOf, type RenderImportView } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import {
   type ImportKind,
@@ -50,6 +54,10 @@ const SLUG = "t1893-imports";
 const LEGACY_ROW = "5d1f0c3a-8b2e-4c7d-9a61-1893b0000001";
 const LEGACY_IMPORT = "5d1f0c3a-8b2e-4c7d-9a61-1893b0000002";
 const SCHEMA = "plugin_t1893_imports";
+/** The site-wide list of remarks the plugin's pages show. */
+const REMARKS_SOURCE = "t1893_remarks_shown";
+/** Any page: a site source shows the same rows on every page. */
+const SOME_PAGE = "5d1f0c3a-8b2e-4c7d-9a61-1893b0000003";
 const SYSTEM: ExecutionContext = {
   actorId: "00000000-0000-0000-0000-00000000ffff",
   actorKind: "system",
@@ -226,6 +234,28 @@ async function read(
 }
 const render = (view: RenderImportView) => ({ origin: "render" as const, importView: view });
 
+/**
+ * The remark bodies the live release shows: the plugin-data build reads
+ * them with core's page-data reader (view `live`); no plugin call does.
+ */
+async function liveRemarks(): Promise<string[]> {
+  const binding = activePageDataSources().find(
+    (b) => b.pluginSlug === SLUG && b.source.name === REMARKS_SOURCE,
+  );
+  if (!binding) throw new Error(`${REMARKS_SOURCE} is not registered`);
+  const read = await adapter.withAdminTransaction(SYSTEM, (tx) =>
+    readDeclaredSources(tx, {
+      pageIds: [SOME_PAGE],
+      uses: [declaredSourceUse(binding, null)],
+      view: { kind: "live" },
+      pageUrls: async () => new Map(),
+    }),
+  );
+  return (read.entries.get(SOME_PAGE)?.[REMARKS_SOURCE] ?? [])
+    .map((e) => String(pluginValueOf(e.values.body)?.value))
+    .sort();
+}
+
 async function stamped(importId: string): Promise<number> {
   const rows = await admin(
     (tx) => tx`
@@ -276,8 +306,22 @@ beforeAll(async () => {
           version: "1.0.0",
           manifestFormat: 2,
           tables: TABLES,
-          requestedCapabilities: ["chat_runner_tools"],
+          requestedCapabilities: ["chat_runner_tools", "list_sources"],
           imports: IMPORTS,
+          listSources: [
+            {
+              name: REMARKS_SOURCE,
+              label: "Remarks",
+              description: "Every remark the site shows, oldest first.",
+              from: {
+                table: "remarks",
+                key: "site",
+                order: [{ column: "created_at", dir: "asc" }],
+                max: 100,
+              },
+              fields: { body: { column: "body", type: "text", label: "Remark" } },
+            },
+          ],
           operations: {
             apply_remarks: applyInto("remarks", "body", "body"),
             apply_entries: applyInto("entries", "title", "title"),
@@ -342,7 +386,7 @@ describe("an import into a collect table and a draft (publish release) table", (
     expect(await read("remarks", "body", render({ kind: "build", runId: before }))).toEqual([
       "collected",
     ]);
-    expect(await read("remarks", "body", render({ kind: "live" }))).toEqual(["collected"]);
+    expect(await liveRemarks()).toEqual(["collected"]);
     // A release frozen while the import waits (for its chat's Stage, say) leaves it out.
     const waiting = await newRun("2026-10-01T10:00:00Z");
     await adapter.withAdminTransaction(HUMAN, (tx) =>
@@ -389,18 +433,14 @@ describe("an import into a collect table and a draft (publish release) table", (
       "imported two, fixed",
     ]);
     await point("staging", r1);
-    expect(await read("remarks", "body", render({ kind: "live" }))).toEqual(["collected"]);
+    expect(await liveRemarks()).toEqual(["collected"]);
   });
 
   it("goes live with Publish live, and leaves with a rollback to a release before it", async () => {
     await point("live", r1);
-    expect(await read("remarks", "body", render({ kind: "live" }))).toEqual([
-      "collected",
-      "imported one",
-      "imported two, fixed",
-    ]);
+    expect(await liveRemarks()).toEqual(["collected", "imported one", "imported two, fixed"]);
     await point("live", before);
-    expect(await read("remarks", "body", render({ kind: "live" }))).toEqual(["collected"]);
+    expect(await liveRemarks()).toEqual(["collected"]);
     await point("live", r1);
   });
 
@@ -411,11 +451,7 @@ describe("an import into a collect table and a draft (publish release) table", (
     }
     expect(await stamped(remarksImport)).toBe(2);
     expect(await read("remarks", "body")).toEqual(["collected"]);
-    expect(await read("remarks", "body", render({ kind: "live" }))).toEqual([
-      "collected",
-      "imported one",
-      "imported two, fixed",
-    ]);
+    expect(await liveRemarks()).toEqual(["collected", "imported one", "imported two, fixed"]);
     const r2 = await stage("2026-11-02T10:00:00Z");
     expect(await read("remarks", "body", render({ kind: "build", runId: r2 }))).toEqual([
       "collected",

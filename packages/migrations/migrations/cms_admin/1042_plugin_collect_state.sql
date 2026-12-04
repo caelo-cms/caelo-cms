@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1042 — epic #1893 part B (package A): where the collect of each plugin
+-- 1042 — epic #1893 part B: where the collect of each plugin
 -- table stands (docs/plugin-tables.md, collect protocol).
 --
 --   plugin_collect_state  per plugin, collect or both table and

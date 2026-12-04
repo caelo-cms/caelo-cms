@@ -278,6 +278,34 @@ export function findSourceRegions(html: string): SourceRegion[] {
 }
 
 /**
+ * The region around an offset of `html`, for readers that say where what a
+ * page shows came from (the page facts plugins read, the links check): the
+ * offset is an HTML parser's index into the same `html` (a tag's start, a
+ * text run's end). The regions are {@link findSourceRegions}', so a start
+ * marker without its end marker is no region here either. Offsets may be
+ * asked in any order; each costs a binary search.
+ *
+ * @example
+ *   const regionAt = sourceRegionLookup(html);
+ *   regionAt(parser.startIndex)?.slug // → "comments" inside a comments region
+ */
+export function sourceRegionLookup(html: string): (offset: number) => SourceRegion | null {
+  const regions = findSourceRegions(html);
+  return (offset) => {
+    let lo = 0;
+    let hi = regions.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const r = regions[mid] as SourceRegion;
+      if (offset < r.start) hi = mid - 1;
+      else if (offset >= r.end) lo = mid + 1;
+      else return r;
+    }
+    return null;
+  };
+}
+
+/**
  * Replace regions. `replace` returns the new region text (markers
  * included, e.g. from {@link wrapSourceRegion}), or null to keep the region
  * as it is. Every byte outside the regions is kept.

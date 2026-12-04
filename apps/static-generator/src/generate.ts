@@ -1384,8 +1384,19 @@ async function buildSite(
       // paths of the stored files (#667, #1271: by stored digest, no read).
       // #1600 — on a Stage, a reference nothing answers stays as written
       // (the preview's broken image) and becomes a render failure.
-      for (const u of await media.rewritePages(pages)) {
-        renderFailures.push(mediaRenderFailure(u, pagePathOf.get(u.page.pageId)));
+      const pageFailures = (await media.rewritePages(pages)).map((u) =>
+        mediaRenderFailure(u, pagePathOf.get(u.page.pageId)),
+      );
+      renderFailures.push(...pageFailures);
+      // Epic #1893 — the regions' templates get the rewrite their pages got
+      // (page-data-regions.ts); a page that already showed a broken image
+      // is not told twice.
+      if (regions?.active) {
+        const told = new Set(pageFailures.map((f) => `${f.pageId} ${f.reason}`));
+        for (const u of await regions.rewriteTemplateMedia(media, pages)) {
+          const failure = mediaRenderFailure(u, pagePathOf.get(u.page.pageId));
+          if (!told.has(`${failure.pageId} ${failure.reason}`)) renderFailures.push(failure);
+        }
       }
     });
     // P8 — SEO: per-page <head> meta + canonical + JSON-LD (env-independent

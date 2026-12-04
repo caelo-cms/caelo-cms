@@ -91,7 +91,14 @@ stand-ins replaced by the wrapped regions
 **One renderer.** A region renders on its own through `renderSourceRegion`
 (`shared/src/page-data-regions.ts`) at build time and on every re-render,
 so the same rows give the same bytes. Region contents skip the page-level
-link and media passes; that is why a region cannot hold a `caelo:` value.
+link pass; that is why a region cannot hold a `caelo:` value. The media
+pass reads them like the rest of the page, and the build gives each stored
+template the same rewrite before it stores it (`MediaPass.rewriteTemplates`,
+`PageDataRegions.rewriteTemplateMedia`): a site image the template names
+(module HTML from before #724 keeps a literal `/_caelo/media/…` URL)
+renders at its published `/_assets/…` file on every re-render, and the
+build publishes it even when no row showed it yet. A plugin's row value
+gets no such rewrite on a re-render: declared sources have no image field.
 
 **Stored with the run.** `deploy_source_templates(run_id, tpl_hash,
 plugin_id, source, source_digest, site_language, template)`,
@@ -298,4 +305,4 @@ reaches the live page with the next plugin-data tick.
 | Module templates | `plugin-host/src/page-data/module-templates.ts`, `admin-core/src/ops/content/module-templates.ts`, tools `insert-module-template.ts`, `list-module-templates.ts` |
 | Contract check | `admin-core/src/quality/checks/plugin-module-contract{,-source}.ts` |
 | Schema | `cms_admin` 1050 (regions), 1051 (module origin) |
-| Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,page-data-build,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |
+| Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,page-data-build,page-data-media,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |

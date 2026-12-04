@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1043 — epic #1893 part B (package A): rows core holds for a plugin's
+-- 1043 — epic #1893 part B: rows core holds for a plugin's
 -- format-2 tables (docs/plugin-tables.md, legacy data).
 --
 --   plugin_legacy_rows  one row of a plugin table that core kept before

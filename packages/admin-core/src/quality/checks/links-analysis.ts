@@ -32,7 +32,7 @@
  */
 
 import { pathKey, resolveLink, type SiteHosts } from "@caelo-cms/plugin-host";
-import { extractMediaUrlPaths, findSourceRegions, type SourceRegion } from "@caelo-cms/shared";
+import { extractMediaUrlPaths, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 
 /** A reference to a page (navigation, canonical, hreflang) or to a file. */
@@ -118,22 +118,6 @@ interface Scope {
 }
 
 /**
- * The region around each offset of `html`, asked in growing order (the
- * parser's document order): one pass over the regions however many tags
- * the page has. The regions are the shared grammar's (`findSourceRegions`),
- * so a start marker without its end marker is no region here either.
- */
-function regionLookup(html: string): (offset: number) => LinkRegion | null {
-  const regions: readonly SourceRegion[] = findSourceRegions(html);
-  let next = 0;
-  return (offset) => {
-    while (next < regions.length && (regions[next] as SourceRegion).end <= offset) next++;
-    const r = regions[next];
-    return r !== undefined && r.start <= offset ? { slug: r.slug, source: r.source } : null;
-  };
-}
-
-/**
  * Every URL-carrying attribute of `html`, in document order.
  *
  * @example
@@ -146,7 +130,8 @@ export function extractLinks(html: string): ExtractedPage {
   let baseHref: string | null = null;
   let truncated = false;
   const top = (): Scope => stack[stack.length - 1] ?? { moduleId: null, listItem: null };
-  const regionAt = regionLookup(html);
+  // The shared grammar's regions, as the page facts plugins read attribute them.
+  const regionAt = sourceRegionLookup(html);
   let region: LinkRegion | null = null;
   const add = (raw: string | undefined, where: string, kind: LinkKind, nav: boolean) => {
     if (raw === undefined) return;
@@ -170,7 +155,8 @@ export function extractLinks(html: string): ExtractedPage {
       onopentag(name, attrs) {
         const parent = top();
         const moduleId = attrs["data-caelo-module-id"];
-        region = regionAt(parser.startIndex);
+        const r = regionAt(parser.startIndex);
+        region = r === null ? null : { slug: r.slug, source: r.source };
         // Scopes push BEFORE the element's own attributes are read: a
         // module root's own href belongs to that module.
         stack.push({

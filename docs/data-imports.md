@@ -87,6 +87,8 @@ Every read applies the rule to each row with a stamp (`importedRowShownSql`); a 
 | The release freeze of a publish-release table (`freezeRelease`, `migrations/src/public-projection.ts`) | the run being frozen carries it; its build stamped its imports in the same transaction |
 | The page-data reader | its view does: a build's run, the live release, the preview's draft |
 
+Only the page-data reader shows the live release: the plugin-data build renders the regions of the live pages with it (view `live`, `plugin-host/src/page-data/live-regions.ts`) and calls no plugin code, so no plugin call carries a live view.
+
 A rollback moves the live pointer to an earlier run, whose frozen release and build view leave the import out. Undo before any build carried the import removes its rows from every table of the plugin by the stamp (`plugin_tables.remove_import_rows`, after the plugin's own `remove` if it declares one), so a plugin whose `apply` writes only its tables needs no `remove`. An undo after a build carried it leaves the rows; the reads hide them from the build that stamps the undo on.
 
 The comments of a 1.x install, imported ones included, move from core's retired archive into the comments plugin's own table through `plugin_legacy_rows` (the contract migration 1076 fills it, the loader drains it, keeping each row's values, its import and a team post's mark).

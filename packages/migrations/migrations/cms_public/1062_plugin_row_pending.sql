@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1062 — epic #1893 part B (package A): the trigger function behind a
+-- 1062 — epic #1893 part B: the trigger function behind a
 -- `both` table's outside twin (docs/plugin-tables.md).
 --
 -- A `both` table keeps a visitor's row outside while its check values are
