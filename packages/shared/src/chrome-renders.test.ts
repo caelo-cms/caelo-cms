@@ -12,7 +12,7 @@ import { describe, expect, it } from "bun:test";
 import { ChromeRenders } from "./chrome-renders.js";
 import type { LinkPageVariant } from "./link-refs.js";
 import { fixtureData, fixtureLinkIndex, LIST, PAGE } from "./lists/list-fixtures.test.js";
-import { createListRenderContext } from "./lists/resolve.js";
+import { createListRenderContext, type SourceRegionRecorder } from "./lists/resolve.js";
 import {
   type ComposeLayoutBlock,
   type ComposeModule,
@@ -227,5 +227,61 @@ describe("a chrome key names the module's template itself (#1875)", () => {
       r.moduleKey("<a>{{x}}</a>", [{ name: "x", kind: "text" }]),
     );
     expect(r.moduleKey("<a>{{x}}</a>", undefined)).not.toBe(r.moduleKey("<a>{{x}}</a>", fields));
+  });
+});
+
+describe("a chrome module that shows a page-data region renders for each page (epic #1893)", () => {
+  // A footer with the site's approved comments as a page-data region: the
+  // region's markers name the page, so a render kept for the next page
+  // would carry the first page's region.
+  const comments: ComposeModule = {
+    moduleId: id(9005),
+    slug: "comments",
+    displayName: "Comments",
+    html: "<aside><ul>{{#approved_comments}}<li>{{author}}</li>{{/approved_comments}}</ul></aside>",
+    css: "",
+    js: "",
+    fields: [],
+  };
+  const asked: string[] = [];
+
+  function composeRegionPage(pageId: string, renders: ChromeRenders) {
+    const linkResolver = links.forPage(pageId);
+    const recorder: SourceRegionRecorder = {
+      entryKeys: new Set(["author", "id", "index", "first", "last", "depth"]),
+      render: () => {
+        asked.push(pageId);
+        return { key: `<!--region:${pageId}-->`, missing: [] };
+      },
+    };
+    const lists = context.forPage(pageId, {
+      linkResolver,
+      pluginSources: {
+        approved_comments: [{ id: `${pageId}-c1`, plugin: "comments", values: { author: "Ann" } }],
+      },
+      sourceRegions: (name) => (name === "approved_comments" ? recorder : null),
+    });
+    return composePageWithLayout({
+      templateHtml: '<caelo-slot name="content"></caelo-slot>',
+      templateCss: "",
+      blocks: [],
+      layoutHtml: LAYOUT,
+      layoutCss: "",
+      layoutBlocks: [{ blockName: "footer", modules: [comments] }],
+      lists,
+      linkResolver,
+      chrome: { renders, variant: "en" },
+    });
+  }
+
+  it("asks each page's region recorder and keeps no render", () => {
+    const renders = new ChromeRenders();
+    const pages = [PAGE.home, PAGE.about, PAGE.team];
+    const out = pages.map((pageId) => composeRegionPage(pageId, renders));
+    expect(asked).toEqual(pages);
+    for (const [i, pageId] of pages.entries()) {
+      expect(out[i]?.html).toContain(`<ul><!--region:${pageId}--></ul>`);
+    }
+    expect(renders.stats()).toEqual({ renders: 3, reused: 0 });
   });
 });
