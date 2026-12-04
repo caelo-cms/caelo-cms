@@ -52,6 +52,7 @@ import { join, resolve } from "node:path";
 import {
   type BuildPluginServices,
   injectPluginAssets,
+  PLUGIN_ASSETS_LEFT_OUT,
   withAssetContent,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
@@ -78,7 +79,9 @@ import {
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
+  type MarkupLeftOpen,
   makeDateFormatter,
+  PAGE_BODY_END,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -1124,6 +1127,8 @@ async function buildSite(
       return [minifyPluginAsset(file).then((content) => withAssetContent(file, content))];
     }),
   );
+  // #1929 review — the build puts plugin scripts or data at each page's body end.
+  const pluginScripts = clientAssets.some((a) => a.kind === "js" || a.kind === "data");
   // #1454 — what the build ships, for the CSP of its pages.
   const csp = new CspScanner(seoSettings.siteBaseUrl);
   for (const asset of builtAssets) {
@@ -1212,6 +1217,8 @@ async function buildSite(
           // Epic #1644 — observers tell two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
+          // #1929 review — where the plugin scripts and data go (plugin-assets pass).
+          markBodyEnd: true,
           // #1875 — the layout's header, footer and menus render once per
           // batch and variant where they read nothing of the page.
           chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
@@ -1250,6 +1257,10 @@ async function buildSite(
             ? outputPathOf(page)
             : pageOutputPath(pagedPath(page.current_path, n), target.pageUrlStyle),
         breadcrumbTrail: lists.breadcrumbTrail(),
+        // #1929 review — whether the plugin scripts and data may go where the
+        // body ends: every part's end is read only when the build has any.
+        bodyEndInContent: pluginScripts ? composed.bodyEndInContent() : true,
+        markupLeftOpen: composed.markupLeftOpen,
         listedPages: lists.listedPages(),
         ...(n > 1 && pagination
           ? { followUp: { page: n, indexable: pagination.followUps === "index" } }
@@ -1384,7 +1395,30 @@ async function buildSite(
     await timer.measure(parts, "plugin-assets", () => {
       // Runs AFTER the plugin render pass so a runtime that hydrates baked
       // markup is guaranteed to find it already in the document.
-      for (const p of pages) p.html = injectPluginAssets(p.html, clientAssets, "linked");
+      // #1929 review — at the composer's mark of the layout's own body end;
+      // left out, as a render failure, where the page does not read as
+      // plain content there.
+      for (const p of pages) {
+        const injected = injectPluginAssets(p.html, clientAssets, "linked", {
+          mark: PAGE_BODY_END,
+          inContent: p.bodyEndInContent,
+        });
+        p.html = injected.html;
+        if (!injected.leftOut) continue;
+        renderFailures.push({
+          pageId: p.pageId,
+          pageTitle: p.pageTitle,
+          pagePath: pagePathOf.get(p.pageId) ?? `/${p.relPath}`,
+          blockName: null,
+          moduleSlug: null,
+          field: null,
+          reason: PLUGIN_ASSETS_LEFT_OUT,
+          target: null,
+          ...(p.markupLeftOpen.length > 0 ? { markupLeftOpen: p.markupLeftOpen } : {}),
+          line: `page "${p.pageSlug}": the plugins' scripts and data were left out — a part of the page leaves markup open before the end of its body`,
+        });
+      }
+      if (!reportsRenderFailures) assertNoRenderFailures(renderFailures);
       // #605 — a plugin list-source section that survived composition means
       // the page would ship raw `{{#source}}` markers to visitors. #1604 — a
       // staging build ships them as the preview shows them and reports
@@ -1938,6 +1972,10 @@ interface BuiltPage {
   followUp?: { page: number; indexable: boolean };
   /** #1647 — the modules the composition placed, with their zone (page 1 only). */
   composed?: ComposedModuleRef[];
+  /** #1929 review — the page reads as plain content where its body ends (the plugin scripts go there). */
+  bodyEndInContent: boolean;
+  /** #1818 — the parts that do not end in content, named when the scripts are left out. */
+  markupLeftOpen: readonly MarkupLeftOpen[];
 }
 
 /** Builds a self-hosted target keeps under `builds/` for rollback. */

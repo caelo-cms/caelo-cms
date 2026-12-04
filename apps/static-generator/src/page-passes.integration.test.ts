@@ -72,8 +72,14 @@ const SYSTEM: ExecutionContext = {
  * process had just checked when the page was written, so the check's
  * in-process memo answered it; a Stage's own generator process has no such
  * memo and parsed it, six passes more (79).
+ *
+ * 72 since the third #1929 review: the plugin scripts and data go where the
+ * layout's own body ends only when every part of the page ends in content
+ * there, so each part's end is read on a page that gets them; on a Stage
+ * after another that is the stored verdict's lookup, one hash of the
+ * module's render.
  */
-const PAGE_PASS_BUDGET = 71;
+const PAGE_PASS_BUDGET = 72;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**

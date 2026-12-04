@@ -296,6 +296,7 @@
       "devDependencies": {
         "@caelo-cms/admin-core": "workspace:*",
         "fast-check": "4.11.0",
+        "parse5": "8.1.1",
       },
     },
     "packages/plugin-sandbox": {

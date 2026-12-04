@@ -38,6 +38,7 @@ import {
   createPluginRenderFailureSink,
   dormantListSourceNames,
   injectPluginAssets,
+  PLUGIN_ASSETS_LEFT_OUT,
   pluginNotRunningMarker,
   pluginRenderFailedMarker,
   pluginsNotRunningHere,
@@ -85,6 +86,7 @@ import {
   type NestedRenderResolver,
   type OpenRefusal,
   ok,
+  PAGE_BODY_END,
   type PaginationRequest,
   PLUGIN_STRUCTURED_DATA_POINT,
   PLUGIN_VALUE_REFUSED,
@@ -830,6 +832,8 @@ async function renderPreview(
       // #1875 D1 — the composer reads the page modules (`callerReading`)
       // with its own in the page's order, and says which values to refuse.
       refuseOpen: refuse,
+      // #1929 review — where the plugin scripts and data go (below).
+      markBodyEnd: true,
     });
     // A part before a plugin value ends outside content: render the page
     // modules again under the composer's refusal (it never moves back).
@@ -1062,7 +1066,17 @@ async function renderPreview(
   // #449 — plugin client assets. The deploy LINKS these files; the preview
   // iframe inlines the identical bytes (same resolver), so the editor can
   // never show behaviour the deployed site won't have.
-  html = injectPluginAssets(html, await collectBuildAssets(renderScope), "inline");
+  // #1929 review — at the composer's mark of the layout's own body end, as
+  // the build puts them; left out, and named, where the page does not read
+  // as plain content there.
+  const pluginAssets = await collectBuildAssets(renderScope);
+  const injected = injectPluginAssets(html, pluginAssets, "inline", {
+    mark: PAGE_BODY_END,
+    inContent: pluginAssets.some((a) => a.kind === "js" || a.kind === "data")
+      ? composed.bodyEndInContent()
+      : true,
+  });
+  html = injected.html;
 
   // issue #156 — unknown `var(--…)` references in the page's CSS bundle
   // (layout + template + placed modules), scanned as one bundle so custom
@@ -1111,6 +1125,8 @@ async function renderPreview(
       // #1008 — an active plugin this server could not load renders
       // without its contribution; loud here (and Publish live refuses).
       ...pluginsNotRunningHere().map((p) => pluginNotRunningMarker(p.slug)),
+      // #1929 review — the plugins' scripts and data were left out.
+      ...(injected.leftOut ? [PLUGIN_ASSETS_LEFT_OUT] : []),
       // #1087 — a plugin that runs here but failed during this render.
       ...new Set(pluginFailureSink.failures().map((f) => pluginRenderFailedMarker(f.slug))),
       // Epic #724 — `link-target-missing:<kind>/<id>`, once per target.

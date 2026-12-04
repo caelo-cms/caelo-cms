@@ -79,8 +79,10 @@ export {
 export {
   collectBuildAssets,
   dataBlockJson,
+  type InjectedPluginAssets,
   injectPluginAssets,
   PLUGIN_ASSET_DIR,
+  PLUGIN_ASSETS_LEFT_OUT,
   PLUGIN_DATA_FILE,
   type PluginClientAsset,
   withAssetContent,

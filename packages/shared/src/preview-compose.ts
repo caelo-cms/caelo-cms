@@ -57,6 +57,7 @@ import {
   readOpenUnits,
   readRenderedParts,
   refusesMore,
+  templateEndsInContent,
 } from "./page-reading.js";
 import {
   applySlotReplacements,
@@ -784,6 +785,16 @@ class RenderedTemplates {
     return readOpenUnits(this.units);
   }
 
+  /** #1929 review — every part's end, its render read, in plain content. */
+  everyPartEndsInContent(): boolean {
+    return !anyPartEndsOutsideContent(
+      readRenderedParts(
+        this.units.flatMap((u) => [...u.end, ...u.within]),
+        true,
+      ),
+    );
+  }
+
   /** The parts, their renders read where the page carries plugin values or refuses them. */
   private readParts(): RenderedPart[] {
     this.read ??= readRenderedParts(
@@ -961,6 +972,13 @@ export interface ComposeWithLayoutInput extends ComposeInput {
   /** Optional layout slug carried into ComposeError messages. */
   readonly layoutSlug?: string;
   /**
+   * #1929 review — mark where the layout's own body ends (after the module
+   * script) with {@link PAGE_BODY_END}, for the plugin-asset pass that runs
+   * after the page's other passes and removes the mark (plugin-host
+   * `injectPluginAssets`). The build and the editor preview set it.
+   */
+  readonly markBodyEnd?: boolean;
+  /**
    * #1729 / #1875 D1 — the refusal an earlier compose of this page said
    * (`ComposeWithLayoutOutput.openRefusal`), which the caller applied to
    * the modules it rendered itself: the composer applies it to its own.
@@ -1058,6 +1076,43 @@ export interface ComposeWithLayoutOutput extends ComposeOutput {
   readonly openRefusal: OpenRefusal;
   /** #1822 — a plugin's value renders in a part this composer rendered, or the caller said its own do. */
   readonly pluginValues: boolean;
+  /**
+   * #1929 review — whether the page reads as plain HTML content where the
+   * layout's own body ends (where `markBodyEnd` marks it): the template in
+   * its layout, every part of the page (each module's render read, nested
+   * modules and placeholders too) and the layout's own text up to its
+   * `</body>` end in content. Where it does not, markup put there (the
+   * plugin scripts and data) would land in what a part left open: raw text,
+   * a script, a comment. Worked out when asked: every part's end is read.
+   */
+  readonly bodyEndInContent: () => boolean;
+}
+
+/**
+ * #1929 review — the mark the composer puts where the layout's own body
+ * ends (`markBodyEnd`). It holds U+0000, which no stored text can hold, and
+ * a token drawn when this process started, which no plugin can know: no
+ * content can forge it.
+ */
+export const PAGE_BODY_END = `\u0000caelo:body-end:${globalThis.crypto.randomUUID()}\u0000`;
+
+/** Whether `frame`'s layout and every part `used` rendered leave plain content where the body ends. */
+function bodyEndInContent(
+  input: ComposeWithLayoutInput,
+  frame: PageFrame,
+  used: RenderedTemplates,
+): () => boolean {
+  let answer: boolean | null = null;
+  return () => {
+    if (answer !== null) return answer;
+    const layoutHtml = input.layoutHtml;
+    const body = frameCloses(layoutHtml).body;
+    answer =
+      !frame.open &&
+      templateEndsInContent(body === null ? layoutHtml : layoutHtml.slice(0, body)) &&
+      used.everyPartEndsInContent();
+    return answer;
+  };
 }
 
 export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWithLayoutOutput {
@@ -1080,6 +1135,7 @@ export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWit
     const refused = open || out !== first;
     return {
       ...out.output,
+      bodyEndInContent: bodyEndInContent(input, frame, out.used),
       openMarkup: refused || out.used.anyEndsOutsideContent(),
       openRefusal: refused || out.used.anyEndsOutsideContent() ? "all" : null,
       markupLeftOpen:
@@ -1108,6 +1164,7 @@ export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWit
   const out = refuse === given ? first : composePageWithLayoutOnce(input, frame, refuse);
   return {
     ...out.output,
+    bodyEndInContent: bodyEndInContent(input, frame, out.used),
     openMarkup: refuse !== null,
     openRefusal: refuse,
     markupLeftOpen: (out === first ? reading : out.used.openUnits()).leftOpen,
@@ -1120,7 +1177,10 @@ function composePageWithLayoutOnce(
   frame: PageFrame,
   refuse: OpenRefusal,
 ): {
-  readonly output: Omit<ComposeWithLayoutOutput, "openMarkup" | "openRefusal" | "markupLeftOpen">;
+  readonly output: Omit<
+    ComposeWithLayoutOutput,
+    "openMarkup" | "openRefusal" | "markupLeftOpen" | "bodyEndInContent"
+  >;
   readonly used: RenderedTemplates;
 } {
   // No-fallbacks (CLAUDE.md §2): validate the layout declares a
@@ -1329,13 +1389,17 @@ function composePageWithLayoutOnce(
   ].join("");
   html = insertAt(html, headAt, head);
   if (bodyAt !== null && headAt !== null && headAt <= bodyAt) bodyAt += head.length;
+  let scriptTag = "";
   if (jsParts.length > 0) {
     const joinedJs = jsParts.join("\n");
-    const scriptTag = scriptNeedsEncoding(joinedJs)
+    scriptTag = scriptNeedsEncoding(joinedJs)
       ? `<script defer data-source="modules" src="data:text/javascript;base64,${utf8ToBase64(joinedJs)}"></script>`
       : `<script defer data-source="modules">\n${joinedJs}\n</script>`;
-    html = insertAt(html, bodyAt, scriptTag);
   }
+  // The module script, then (#1929 review) the mark of the place the
+  // plugin assets go, for the pass that adds them after the page's other
+  // passes (`PAGE_BODY_END`): one insertion.
+  html = insertAt(html, bodyAt, `${scriptTag}${input.markBodyEnd === true ? PAGE_BODY_END : ""}`);
 
   // De-duplicate slot accounting across both passes — the template's
   // `content` slot and the layout's `content` slot are conceptually the
