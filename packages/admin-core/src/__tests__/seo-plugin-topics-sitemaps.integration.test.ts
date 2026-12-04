@@ -206,6 +206,7 @@ function facts(
       contentInstanceId: null,
       zone: "page",
       pluginSlug: null,
+      pluginSource: null,
     })),
     outputHash: createHash("sha256").update(pageId).digest("hex"),
   };

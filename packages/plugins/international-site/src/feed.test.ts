@@ -114,12 +114,14 @@ function page(p: PageInput): ContentFeedPage {
       moduleId: HEADER,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
     })),
     texts: (p.texts ?? []).map(([text, moduleId]) => ({
       text,
       moduleId,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
       source: "text",
     })),
     headings: [],
@@ -162,6 +164,7 @@ function page(p: PageInput): ContentFeedPage {
       contentInstanceId: null,
       zone: "layout",
       pluginSlug: null,
+      pluginSource: null,
     })),
   } as unknown as PageOutputFacts;
   return {

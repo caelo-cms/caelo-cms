@@ -33,7 +33,7 @@ import { pagesAuditRule } from "./pages-check.js";
 import { groupAllows } from "./robots-match.js";
 
 const PAGE = "00000000-0000-4000-8000-000000000001";
-const place = { moduleId: null, listItem: null, pluginSlug: null };
+const place = { moduleId: null, listItem: null, pluginSlug: null, pluginSource: null };
 
 function facts(over: Partial<PluginAuditPageFacts> = {}): PluginAuditPageFacts {
   return {
@@ -168,6 +168,23 @@ describe("link texts", () => {
     );
     expect(rules(found)).toEqual(["link-text-empty", "link-text-generic", "link-text-generic"]);
     expect(linkTextFindings(facts({ links: [link("Read the setup guide")] }))).toEqual([]);
+  });
+});
+
+describe("plugin page data (epic #1893)", () => {
+  it("names the plugin, its list and the module of a fact inside a page-data region", () => {
+    const region = {
+      moduleId: "m-comments",
+      listItem: null,
+      pluginSlug: "comments",
+      pluginSource: "approved_comments",
+    };
+    const [image] = imageFindings(facts({ images: [img({ alt: null, ...region })] }));
+    expect(image?.message).toContain(
+      "among the rows of the comments plugin's list approved_comments in module m-comments",
+    );
+    const [empty] = linkTextFindings(facts({ links: [{ ...link(""), ...region }] }));
+    expect(empty?.message).toContain("comments plugin's list approved_comments");
   });
 });
 

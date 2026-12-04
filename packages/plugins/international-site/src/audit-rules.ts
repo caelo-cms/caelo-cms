@@ -285,9 +285,11 @@ function quote(s: string, max = 60): string {
   return `"${s.length > max ? `${s.slice(0, max - 1)}…` : s}"`;
 }
 
+/** Where a link sits: a module, the rows of a plugin's page data in one, or the page's template. */
 function whereOf(moduleId: string | null, pluginSlug: string | null): string {
+  if (pluginSlug)
+    return `the rows of plugin ${pluginSlug}${moduleId ? ` in module ${moduleId}` : ""}`;
   if (moduleId) return `module ${moduleId}`;
-  if (pluginSlug) return `the output of plugin ${pluginSlug}`;
   return "the page template";
 }
 
@@ -807,8 +809,15 @@ function sitemapAlternatesFindings(
   ];
 }
 
-/** The facts of a page the language-link rules read. */
-export type LinkFacts = Pick<PluginAuditPageFacts, "pageId" | "links">;
+/**
+ * The facts of a page the language-link rules read. A link names the plugin
+ * whose page data it sits in, not that data's list: the stored notes
+ * (`LinkNote`) keep no more.
+ */
+export interface LinkFacts {
+  readonly pageId: string;
+  readonly links: readonly Omit<PluginAuditPageFacts["links"][number], "pluginSource">[];
+}
 
 /**
  * The language-link rules of one page. They ask about pages anywhere on

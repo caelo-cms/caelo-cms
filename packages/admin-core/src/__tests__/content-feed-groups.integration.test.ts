@@ -178,6 +178,7 @@ function factsOf(pageId: string, title: string, linksTo: readonly string[] = [])
       contentInstanceId: null,
       zone: null,
       pluginSlug: null,
+      pluginSource: null,
     })),
   };
   return { ...body, outputHash: hex(JSON.stringify(body)) } as unknown as PageOutputFacts;

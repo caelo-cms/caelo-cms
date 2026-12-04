@@ -29,10 +29,12 @@ siteAuditOperation: "site_audit",
 `PageOutputFacts` per page:
 
 - path, URL, language, title, short title, meta description, page type, properties, terms, breadcrumb;
-- `noindex`, `notFoundPage`, `hasDeferredContent` (a module withheld until consent, `data-caelo-deferred`, or an element a plugin stamped, `data-caelo-plugin`: some visitors see other text), `truncated`;
+- `noindex`, `notFoundPage`, `hasDeferredContent` (a module a plugin withholds until consent, `data-caelo-deferred`: some visitors see other text; a page-data region is not withheld, and `data-caelo-plugin` only marks a plugin's scripts and styles or a 1.x placeholder nothing fills), `truncated`;
 - `modules`, each with its zone (`layout` chrome, `template` block or the page's own `page` placement), kind, content instance, `placementCount` (pages with the module) and `contentPlacementCount` (pages with the same content: the instance's pages, 1 for a page's own content);
-- `texts`, one per visible run, each with its module, list entry, plugin (`data-caelo-plugin`), source (`text`, an attribute, `literal`), heading level, section anchor, `inForm` and `inLink`;
-- `links` with the path and target page id they resolve to.
+- `texts`, one per visible run, each with its module, list entry, the plugin and declared source of the page-data region it sits in (`pluginSlug`, `pluginSource`: rows a module shows between `<!--caelo-src:…-->` markers, [plugin-page-data.md](./plugin-page-data.md); null elsewhere), source (`text`, an attribute, `literal`), heading level, section anchor, `inForm` and `inLink`;
+- `links` with the path and target page id they resolve to, and the same module and region attribution.
+
+The audit facts (`details: ["audit"]`, `PluginAuditPageFacts`) attribute their links, texts, headings, images and JSON-LD the same way. A text run belongs to the region at its own place in the HTML, an element to the region it opens in; a start marker without its end marker is no region (the shared grammar's `sourceRegionLookup`, which the core links check uses too).
 
 A page carries at most 200,000 characters of text and 2,000 links (`truncated` says when it was cut), so one page always fits one call. Source: `packages/plugin-host/src/page-output-facts.ts` (extraction), `apps/static-generator/src/page-output.ts` (collection during the build).
 

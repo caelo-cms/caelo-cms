@@ -892,14 +892,21 @@ export interface PluginAuditUrl {
   readonly path: string | null;
 }
 
-/** Where a fact sits on the page: the module, list entry and baked plugin output around it. */
+/** Where a fact sits on the page: the module, list entry and plugin page data around it. */
 export interface PluginAuditPlace {
   /** The module root it sits in (`data-caelo-module-id`), if any. */
   readonly moduleId: string | null;
   /** The list entry it sits in (`data-caelo-list-item`), if any. */
   readonly listItem: string | null;
-  /** Baked plugin output it sits in (`data-caelo-plugin`), if any. */
+  /**
+   * The plugin whose page data it sits in: a page-data region
+   * (`<!--caelo-src:…-->`), where its module shows the plugin's declared
+   * source (approved comments, a rating); null outside every region. The
+   * module's template writes the markup, the plugin's rows the values.
+   */
   readonly pluginSlug: string | null;
+  /** That region's declared source (`approved_comments`), null outside every region. */
+  readonly pluginSource: string | null;
 }
 
 /** #1755 — one `h1`–`h6` of the body, in document order. */
@@ -1051,8 +1058,10 @@ export interface PluginAuditPageFacts {
     readonly moduleId: string | null;
     /** The list entry it sits in (`data-caelo-list-item`), if any. */
     readonly listItem: string | null;
-    /** Baked plugin output it sits in (`data-caelo-plugin`), if any. */
+    /** The plugin whose page data it sits in, as {@link PluginAuditPlace.pluginSlug}. */
     readonly pluginSlug: string | null;
+    /** That region's declared source. */
+    readonly pluginSource: string | null;
   })[];
   /**
    * The visible text of the body, one entry per text run (and per
@@ -1064,7 +1073,10 @@ export interface PluginAuditPageFacts {
     readonly text: string;
     readonly moduleId: string | null;
     readonly listItem: string | null;
+    /** The plugin whose page data the run sits in, as {@link PluginAuditPlace.pluginSlug}. */
     readonly pluginSlug: string | null;
+    /** That region's declared source. */
+    readonly pluginSource: string | null;
     /**
      * `text` for a text run, else the attribute (`alt`, `placeholder`, …);
      * `literal` for either inside `code`, `pre`, `kbd`, `samp`, `var` or

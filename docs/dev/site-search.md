@@ -15,7 +15,8 @@ Epic #1644, issue #1651. `packages/plugins/site-search` is the visitors' search 
 | a link's words | fully for the target (anchor text), reduced on the page that carries them |
 | form fields, labels, buttons | never |
 | template blocks (the page's own values) | always |
-| plugin regions, noindex, 404, the results page, excluded pages | never; their links still count as anchor text |
+| a plugin's page data (a page-data region: approved comments, ratings) | never, nor its links |
+| noindex, 404, the results page, excluded pages | never; their links still count as anchor text |
 
 "Pages" means pages showing the same content (`contentPlacementCount`): a text module with each page's own words counts on each page; a synced teaser on 300 pages counts only on its home page. An explicit mode wins over the automatic rule, first the content instance's, then the module's (`auto`, `full`, `reduced`, `home`, `never`). The thresholds are placement steps the host knows: a block crossing one makes the same Stage deliver every page it is on again.
 
