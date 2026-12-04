@@ -13,40 +13,49 @@
 -- again for the same answers (about 1 ms per page at 3,620 pages).
 --
 -- Decision 4 of the epic's second round: the safety checks run once per
--- distinct value and template, remembered by fingerprint. One row per input
--- a check found clean: `checks` is the fingerprint of the checks' code (the
--- SHA-256 of their source files and the packages they import, shared
--- `verdict-store.ts`), `input_hash` the SHA-256 of the check's name, that
--- fingerprint and its whole input (`apps/static-generator/src/
--- check-verdicts.ts`). A memo keyed by the full input and the checks' code
--- cannot be stale: any change to either is another key. A problem is never
--- stored: it is worked out again, so the render failure it records is always
--- the check's own.
+-- distinct value and template, remembered by fingerprint. A row holds a
+-- sorted run of the inputs a check found clean: `checks` is the fingerprint
+-- of the checks' code (the SHA-256 of their source files and the packages
+-- they import, shared `verdict-store.ts`), `keys` the SHA-256 of each
+-- input's check name, that fingerprint and its whole input, 32 bytes each,
+-- back to back (`apps/static-generator/src/check-verdicts.ts`). A memo keyed
+-- by the full input and the checks' code cannot be stale: any change to
+-- either is another key. A problem is never stored: it is worked out again,
+-- so the render failure it records is always the check's own.
 --
--- The build reads the keys of the current fingerprint before it composes.
+-- Runs, not a row per key: the build only reads the memo whole, by
+-- fingerprint, and a row per key cost a B-tree insert each (about six
+-- buffers a key; a first Stage of 3,620 pages stores some 18,000 keys). One
+-- row per write holds them in a few hundred buffers. `keys` is stored
+-- uncompressed out of line (`STORAGE EXTERNAL`): hashes do not compress.
+--
+-- The build reads the runs of the current fingerprint before it composes.
 -- It never writes inside its own long transaction (#1271): after it, one
--- short transaction inserts the keys it worked out, in key order, skipping
--- any another build stored meanwhile; a build of every page then deletes,
--- in key order, the stored keys it did not use once they are half of what
--- it read, and the keys of other fingerprints. Two builds lock rows in the
--- same order, so neither waits on the other's build or deadlocks. Derived
--- state: rebuilt from source by emptying it (`check_verdicts.rebuild`),
--- after which the next full build stores every verdict again; that first
--- build is the backfill.
+-- short transaction inserts the keys it worked out as a run of their own; a
+-- build of every page that left half of what it read unused, or a build
+-- that read 16 runs, replaces the runs it read with one merged run (each
+-- key once), skipping a row another transaction holds; a build of every
+-- page then deletes the rows of other fingerprints, skipping what another
+-- holds. No writer waits on another, so none deadlocks. Derived state:
+-- rebuilt from source by emptying it (`check_verdicts.rebuild`), after
+-- which the next full build stores every verdict again; that first build is
+-- the backfill.
 --
 -- Expand-only: one new table. Exempt from the change journal
 -- (packages/shared/src/change-journal.ts): no entity state, nothing reads
--- its changes. Written and read only by the system actor (the build's
--- transaction and the rebuild op).
+-- its changes. Written and read only by the system actor (the build and the
+-- rebuild op).
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
 
 CREATE TABLE IF NOT EXISTS check_verdicts (
-  checks     text  NOT NULL CHECK (checks ~ '^[0-9a-f]{64}$'),
-  input_hash bytea NOT NULL CHECK (octet_length(input_hash) = 32),
-  PRIMARY KEY (checks, input_hash)
+  id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  checks text  NOT NULL CHECK (checks ~ '^[0-9a-f]{64}$'),
+  keys   bytea NOT NULL CHECK (octet_length(keys) > 0 AND octet_length(keys) % 32 = 0)
 );
+ALTER TABLE check_verdicts ALTER COLUMN keys SET STORAGE EXTERNAL;
+CREATE INDEX IF NOT EXISTS check_verdicts_checks ON check_verdicts (checks);
 
 ALTER TABLE check_verdicts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE check_verdicts FORCE ROW LEVEL SECURITY;

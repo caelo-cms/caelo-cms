@@ -10,7 +10,9 @@
  * - maintained == rebuilt: after `check_verdicts.rebuild` empties the table,
  *   the next build stores exactly the keys the maintained table held;
  * - a build of every page prunes the keys the site no longer uses once they
- *   are at least half the table, and keeps the used ones.
+ *   are at least half the table, and keeps the used ones;
+ * - a build writes one row for what it worked out, not a row per key;
+ * - no writer waits on another: a row another transaction holds is skipped.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -68,12 +70,50 @@ async function wipe(): Promise<void> {
   });
 }
 
-/** The stored keys, hex, sorted. */
+/** The stored keys of every run, hex, sorted, each once. */
 async function storedKeys(): Promise<string[]> {
   const rows = (await asSystem(
-    (tx) => tx`SELECT encode(input_hash, 'hex') AS k FROM check_verdicts ORDER BY 1`,
+    (tx) => tx`SELECT encode(keys, 'hex') AS k FROM check_verdicts`,
   )) as { k: string }[];
-  return rows.map((r) => r.k);
+  const keys = new Set<string>();
+  for (const r of rows)
+    for (let at = 0; at < r.k.length; at += 64) keys.add(r.k.slice(at, at + 64));
+  return [...keys].sort();
+}
+
+/** The stored rows. */
+async function storedRows(): Promise<number> {
+  const rows = (await asSystem((tx) => tx`SELECT count(*)::int AS n FROM check_verdicts`)) as {
+    n: number;
+  }[];
+  return rows[0]?.n ?? 0;
+}
+
+/** Keys (hex) as one stored run: sorted, back to back. */
+function runOf(hexKeys: readonly string[]): Buffer {
+  return Buffer.concat(hexKeys.map((k) => Buffer.from(k, "hex")).sort(Buffer.compare));
+}
+
+/** Store `hexKeys` as one run of the current fingerprint (as a build would). */
+async function insertRun(
+  hexKeys: readonly string[],
+  checks = VERDICT_CHECKS_FINGERPRINT,
+): Promise<void> {
+  const run = runOf(hexKeys).toString("hex");
+  await asSystem(
+    (tx) => tx`INSERT INTO check_verdicts (checks, keys) VALUES (${checks}, decode(${run}, 'hex'))`,
+  );
+}
+
+/** A write of `hexKeys` as one new run. */
+function writesOf(hexKeys: readonly string[], more: Partial<VerdictWrites> = {}): VerdictWrites {
+  return {
+    runs: hexKeys.length === 0 ? [] : [runOf(hexKeys)],
+    replaces: [],
+    everyPage: false,
+    stats: { loaded: 0, hits: 0, added: hexKeys.length },
+    ...more,
+  };
 }
 
 const root = mkdtempSync(join(tmpdir(), "caelo-check-verdicts-"));
@@ -188,10 +228,14 @@ describe("#1875 D2: the build's stored check verdicts", () => {
     const maintained = await storedKeys();
     // Each page's rich text in its place: four distinct clean inputs at least.
     expect(maintained.length).toBeGreaterThanOrEqual(4);
+    // One row for everything the build worked out, not a row per key.
+    expect(await storedRows()).toBe(1);
 
     const second = await build("cvb2");
     expect([...second.entries()]).toEqual([...first.entries()]);
     expect(await storedKeys()).toEqual(maintained);
+    // Answered from the stored run: nothing new written.
+    expect(await storedRows()).toBe(1);
 
     const rebuilt = await execute(registry, adapter, SYSTEM, "check_verdicts.rebuild", {});
     expect(rebuilt.ok && (rebuilt.value as { removed: number }).removed).toBe(maintained.length);
@@ -208,22 +252,19 @@ describe("#1875 D2: the build's stored check verdicts", () => {
     const stale = Array.from({ length: used.length + 3 }, (_, i) =>
       new Bun.CryptoHasher("sha256").update(`stale ${i}`).digest("hex"),
     );
-    await asSystem(async (tx) => {
-      for (const k of stale) {
-        await tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${k}, 'hex'))`;
-      }
-    });
+    await insertRun(stale);
     await build("cvb4");
     expect(await storedKeys()).toEqual(used);
+    // The runs it read, replaced by one.
+    expect(await storedRows()).toBe(1);
     // Fewer stale keys than used ones stay until they are half the table.
-    await asSystem(async (tx) => {
-      await tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${stale[0] as string}, 'hex'))`;
-    });
+    await insertRun([stale[0] as string]);
     await build("cvb5");
     expect((await storedKeys()).length).toBe(used.length + 1);
+    expect(await storedRows()).toBe(2);
   }, 120_000);
 
-  it("keeps no lock a concurrent build waits on: the build writes none, two writers in crossing order finish", async () => {
+  it("keeps no lock a concurrent build waits on: the build writes none, two writers of the same keys finish", async () => {
     // The build's transaction leaves the table as it found it.
     await asSystem((tx) => tx`DELETE FROM check_verdicts`);
     const result = await adapter.withAdminTransaction(SYSTEM, (tx) =>
@@ -245,20 +286,15 @@ describe("#1875 D2: the build's stored check verdicts", () => {
       }),
     );
     expect(await storedKeys()).toEqual([]);
-    expect(result.verdicts.added.length).toBeGreaterThanOrEqual(4);
-    // Two builds that met the same new keys, in crossing order, store them
-    // at once, each in its own transaction held open while the other
-    // writes: key order makes the second wait for the first, never both.
+    expect(result.verdicts.stats.added).toBeGreaterThanOrEqual(4);
+    // Two builds that met the same new keys store them at once, each in its
+    // own transaction held open while the other writes: each inserts a row
+    // of its own, so neither waits on the other.
     const keys = Array.from({ length: 400 }, (_, i) =>
-      new Bun.CryptoHasher("sha256").update(`crossing ${i}`).digest("base64"),
+      new Bun.CryptoHasher("sha256").update(`crossing ${i}`).digest("hex"),
     );
-    const one: VerdictWrites = {
-      added: keys,
-      unused: [],
-      everyPage: false,
-      stats: { loaded: 0, hits: 0 },
-    };
-    const two: VerdictWrites = { ...one, added: [...keys].reverse() };
+    const one = writesOf(keys);
+    const two = writesOf([...keys].reverse());
     // Each writer holds every transaction open a while after its statement.
     const slow = <T>(
       fn: (tx: Parameters<Parameters<typeof adapter.withAdminTransaction>[1]>[0]) => Promise<T>,
@@ -270,14 +306,13 @@ describe("#1875 D2: the build's stored check verdicts", () => {
       });
     await Promise.all([storeVerdicts(slow, one), storeVerdicts(slow, two)]);
     expect((await storedKeys()).length).toBe(keys.length);
+    // The duplicate run is merged by the next compaction.
+    expect(await storedRows()).toBe(2);
   }, 120_000);
 
   it("drops the keys of another fingerprint after a build of every page", async () => {
     const other = "f".repeat(64);
-    await asSystem(
-      (tx) =>
-        tx`INSERT INTO check_verdicts (checks, input_hash) VALUES (${other}, decode(${"ab".repeat(32)}, 'hex'))`,
-    );
+    await insertRun(["ab".repeat(32)], other);
     await build("cvb7");
     const left = (await asSystem(
       (tx) => tx`SELECT count(*)::int AS n FROM check_verdicts WHERE checks = ${other}`,
@@ -288,14 +323,9 @@ describe("#1875 D2: the build's stored check verdicts", () => {
   it("never fails the build when the write cannot run, and never waits on a row another holds", async () => {
     await asSystem((tx) => tx`DELETE FROM check_verdicts`);
     const keys = Array.from({ length: 20 }, (_, i) =>
-      new Bun.CryptoHasher("sha256").update(`held ${i}`).digest("base64"),
+      new Bun.CryptoHasher("sha256").update(`held ${i}`).digest("hex"),
     );
-    const writes: VerdictWrites = {
-      added: keys,
-      unused: [],
-      everyPage: false,
-      stats: { loaded: 0, hits: 0 },
-    };
+    const writes = writesOf(keys);
     // A table held by another transaction: the write times out and says so.
     const holder = new SQL(process.env.ADMIN_DATABASE_URL as string);
     let release: () => void = () => {};
@@ -320,13 +350,18 @@ describe("#1875 D2: the build's stored check verdicts", () => {
     await holder.end();
     expect(stored.stored).toBe(false);
     expect(await storedKeys()).toEqual([]);
-    // Stored now; a row another transaction holds is skipped by a prune, never waited on.
+    // Stored now; a row another transaction holds is skipped by a
+    // compaction that replaces it, never waited on.
     await storeVerdicts((fn) => adapter.withAdminTransaction(SYSTEM, fn), writes);
+    const ids = (await asSystem((tx) => tx`SELECT id::text AS id FROM check_verdicts`)) as {
+      id: string;
+    }[];
+    expect(ids.length).toBe(1);
     const holder2 = new SQL(process.env.ADMIN_DATABASE_URL as string);
     let release2: () => void = () => {};
     const held2 = holder2.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      await tx`SELECT 1 FROM check_verdicts WHERE input_hash = decode(${keys[0] as string}, 'base64') FOR UPDATE`;
+      await tx`SELECT 1 FROM check_verdicts FOR UPDATE`;
       await new Promise<void>((r) => {
         release2 = r;
       });
@@ -339,14 +374,32 @@ describe("#1875 D2: the build's stored check verdicts", () => {
           await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
           return fn(tx);
         }),
-      { added: [], unused: keys, everyPage: true, stats: { loaded: keys.length, hits: 0 } },
+      writesOf(keys.slice(1), {
+        replaces: ids.map((r) => r.id),
+        everyPage: true,
+        stats: { loaded: keys.length, hits: keys.length - 1, added: 0 },
+      }),
     );
     const tookMs = performance.now() - started;
     release2();
     await held2;
     await holder2.end();
     expect(tookMs).toBeLessThan(1500);
-    // Every key but the held one is gone.
-    expect((await storedKeys()).length).toBe(1);
+    // The held row stays (a duplicate until the next compaction); the new run is in.
+    expect(await storedRows()).toBe(2);
+    expect((await storedKeys()).length).toBe(keys.length);
+    // Released, the next compaction replaces both with one run.
+    await storeVerdicts(
+      (fn) => adapter.withAdminTransaction(SYSTEM, fn),
+      writesOf(keys, {
+        replaces: (
+          (await asSystem((tx) => tx`SELECT id::text AS id FROM check_verdicts`)) as {
+            id: string;
+          }[]
+        ).map((r) => r.id),
+      }),
+    );
+    expect(await storedRows()).toBe(1);
+    expect((await storedKeys()).length).toBe(keys.length);
   }, 120_000);
 });

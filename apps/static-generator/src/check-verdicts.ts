@@ -7,11 +7,18 @@
  * template, remembered by fingerprint.
  *
  * Before the pages compose, the build reads every input the checks of
- * {@link VERDICT_CHECKS_FINGERPRINT} found clean, as one sorted run of
- * SHA-256 keys (32 bytes each: about 32 MB for a million, read as one
- * value), and installs the store for its run. A check asks it before it
- * parses: a key it holds is clean without a parse. A key the check works out
- * clean is kept for later.
+ * {@link VERDICT_CHECKS_FINGERPRINT} found clean: the table's rows of that
+ * fingerprint, each a sorted run of SHA-256 keys (32 bytes each: about
+ * 32 MB for a million), and installs the store for its run. A check asks it
+ * before it parses: a key it holds is clean without a parse. A key the check
+ * works out clean is kept for later.
+ *
+ * Why runs and not a row per key: the build only ever reads the memo whole,
+ * so a row per key bought nothing and cost a B-tree insert each, about six
+ * buffers per key (a first Stage of 3,620 pages stored 18,335 keys: 112,000
+ * buffers, a quarter of the Stage). One row per write holds the same keys in
+ * a few hundred buffers. Duplicates across runs are harmless (a set read);
+ * a compaction merges them.
  *
  * The build writes nothing in its own transaction, which holds for the whole
  * build (#1271): a write there would hold row locks another build (a Stage
@@ -24,7 +31,9 @@
  *
  * The key is SHA-256 of the check's name, the fingerprint and the input,
  * the whole input each check reads (`verdict-store.ts` says why that skips
- * no check). A problem is never stored.
+ * no check). A problem is never stored. A run is searched by exact match
+ * only, so a run that were not sorted could only miss a key, never answer
+ * one it does not hold.
  */
 
 import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
@@ -37,6 +46,10 @@ import {
 import { sql } from "drizzle-orm";
 
 const KEY_BYTES = 32;
+/** Keys one stored run holds at most (8 MiB); a larger write is several runs. */
+const RUN_KEYS_MAX = 262_144;
+/** Stored runs a build reads before it merges them into one (its lookups search each run). */
+const RUNS_MAX = 16;
 
 /** The key of `check`'s verdict on `input`. */
 export function verdictKey(check: VerdictCheck, input: string): Buffer {
@@ -48,93 +61,112 @@ export function verdictKey(check: VerdictCheck, input: string): Buffer {
 
 /** What a build leaves to store after it ({@link storeVerdicts}). */
 export interface VerdictWrites {
-  /** Keys the checks found clean in this build that were not stored, base64. */
-  readonly added: readonly string[];
-  /** Stored keys this build of every page did not use, base64 (empty unless pruning). */
-  readonly unused: readonly string[];
-  /** The build rendered every page: the keys of other fingerprints go too. */
+  /** Sorted runs of keys to store, one row each. */
+  readonly runs: readonly Buffer[];
+  /** Stored rows (ids) the runs replace: a compaction's, deleted where no one holds them. */
+  readonly replaces: readonly string[];
+  /** The build rendered every page: the rows of other fingerprints go too. */
   readonly everyPage: boolean;
-  readonly stats: { readonly loaded: number; readonly hits: number };
+  readonly stats: {
+    /** Keys read (duplicates across runs counted). */
+    readonly loaded: number;
+    readonly hits: number;
+    /** Keys the checks found clean in this build that were not stored. */
+    readonly added: number;
+  };
+}
+
+/** One stored run as the build reads it. */
+interface StoredRun {
+  readonly id: string;
+  /** The run's keys, sorted, back to back. */
+  readonly keys: Buffer;
+  readonly count: number;
+  /** Which keys this build used (one bit each). */
+  readonly used: Uint8Array;
 }
 
 /** The store of one build run. */
 export class BuildVerdicts implements VerdictStore {
-  /** The stored keys, sorted, back to back. */
-  readonly #keys: Buffer;
-  readonly #count: number;
-  /** Which stored keys this run used (one bit each). */
-  readonly #used: Uint8Array;
+  readonly #runs: readonly StoredRun[];
   #hits = 0;
-  /** Keys worked out clean in this run, base64. */
-  readonly #added = new Set<string>();
+  /** Keys worked out clean in this run and not stored, by base64. */
+  readonly #added = new Map<string, Buffer>();
   /** The last key worked out (a miss is asked, then stored with the same input). */
   #lastInput: string | null = null;
   #lastCheck: VerdictCheck | null = null;
   #lastKey: Buffer | null = null;
 
-  private constructor(keys: Buffer) {
-    this.#keys = keys;
-    this.#count = keys.length / KEY_BYTES;
-    this.#used = new Uint8Array(Math.ceil(this.#count / 8));
+  private constructor(runs: readonly StoredRun[]) {
+    this.#runs = runs;
   }
 
   /** The clean verdicts the checks of this fingerprint found, installed for this process. */
   static async open(tx: TransactionRunner): Promise<BuildVerdicts> {
     const rows = (await tx.execute(sql`
-      SELECT string_agg(input_hash, ''::bytea ORDER BY input_hash) AS keys
-      FROM check_verdicts
+      SELECT id::text AS id, keys FROM check_verdicts
       WHERE checks = ${VERDICT_CHECKS_FINGERPRINT}
-    `)) as unknown as { keys: Uint8Array | null }[];
-    const raw = rows[0]?.keys ?? null;
-    const keys = raw === null ? Buffer.alloc(0) : Buffer.from(raw);
-    if (keys.length % KEY_BYTES !== 0) {
-      throw new Error(
-        `check_verdicts holds a key that is not ${KEY_BYTES} bytes long; empty it with the check_verdicts.rebuild op and Stage again`,
-      );
-    }
-    const store = new BuildVerdicts(keys);
+      ORDER BY id
+    `)) as unknown as { id: string; keys: Uint8Array }[];
+    const runs = rows.map((row) => {
+      const keys = Buffer.from(row.keys);
+      if (keys.length % KEY_BYTES !== 0) {
+        throw new Error(
+          `check_verdicts row ${row.id} holds a key that is not ${KEY_BYTES} bytes long; empty the table with the check_verdicts.rebuild op and Stage again`,
+        );
+      }
+      const count = keys.length / KEY_BYTES;
+      return { id: row.id, keys, count, used: new Uint8Array(Math.ceil(count / 8)) };
+    });
+    const store = new BuildVerdicts(runs);
     useVerdictStore(store);
     return store;
   }
 
   knownClean(check: VerdictCheck, input: string): boolean {
-    const at = this.#find(this.#key(check, input));
-    if (at === -1) return false;
-    const byte = at >> 3;
-    const bit = 1 << (at & 7);
-    if (((this.#used[byte] as number) & bit) === 0) {
-      this.#used[byte] = (this.#used[byte] as number) | bit;
-      this.#hits += 1;
+    const key = this.#key(check, input);
+    for (const run of this.#runs) {
+      const at = find(run.keys, run.count, key);
+      if (at === -1) continue;
+      const byte = at >> 3;
+      const bit = 1 << (at & 7);
+      if (((run.used[byte] as number) & bit) === 0) {
+        run.used[byte] = (run.used[byte] as number) | bit;
+        this.#hits += 1;
+      }
+      return true;
     }
-    return true;
+    return false;
   }
 
   clean(check: VerdictCheck, input: string): void {
     const key = this.#key(check, input);
-    if (this.#find(key) === -1) this.#added.add(key.toString("base64"));
+    if (this.#runs.some((run) => find(run.keys, run.count, key) !== -1)) return;
+    this.#added.set(key.toString("base64"), key);
   }
 
   /**
    * Uninstall the store and say what to write after the build: the keys
-   * worked out, and on a build of every page (`everyPage`) the stored keys
-   * it did not use once they are at least half of what it read.
+   * worked out, as a run of their own. A build of every page (`everyPage`)
+   * whose stored keys it did not use are at least half of what it read
+   * rewrites the stored runs as one, without them; a build that read
+   * {@link RUNS_MAX} runs or more merges them all into one.
    */
   finish(everyPage: boolean): VerdictWrites {
     useVerdictStore(null);
-    const unusedCount = this.#count - this.#hits;
+    const loaded = this.#runs.reduce((n, run) => n + run.count, 0);
+    const unusedCount = loaded - this.#hits;
     const prune = everyPage && unusedCount > 0 && unusedCount >= this.#hits + this.#added.size;
-    const unused: string[] = [];
-    if (prune) {
-      for (let at = 0; at < this.#count; at += 1) {
-        if (((this.#used[at >> 3] as number) & (1 << (at & 7))) !== 0) continue;
-        unused.push(this.#keys.subarray(at * KEY_BYTES, (at + 1) * KEY_BYTES).toString("base64"));
-      }
-    }
+    const compact = prune || this.#runs.length >= RUNS_MAX;
+    const added = [...this.#added.values()].sort(Buffer.compare);
+    const sources = compact
+      ? [...this.#runs.map((run) => (prune ? usedKeys(run) : run.keys)), Buffer.concat(added)]
+      : [Buffer.concat(added)];
     return {
-      added: [...this.#added],
-      unused,
+      runs: splitRun(mergeRuns(sources)),
+      replaces: compact ? this.#runs.map((run) => run.id) : [],
       everyPage,
-      stats: { loaded: this.#count, hits: this.#hits },
+      stats: { loaded, hits: this.#hits, added: added.length },
     };
   }
 
@@ -149,103 +181,144 @@ export class BuildVerdicts implements VerdictStore {
     this.#lastKey = key;
     return key;
   }
+}
 
-  /** The index of `key` among the stored keys, or -1 (binary search). */
-  #find(key: Buffer): number {
-    let lo = 0;
-    let hi = this.#count - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const c = this.#keys.compare(key, 0, KEY_BYTES, mid * KEY_BYTES, (mid + 1) * KEY_BYTES);
-      if (c === 0) return mid;
-      // `compare` orders the stored slice against `key`: positive when the slice sorts after it.
-      if (c > 0) hi = mid - 1;
-      else lo = mid + 1;
-    }
-    return -1;
+/** The index of `key` in a sorted run of `count` keys, or -1 (binary search, exact match only). */
+function find(keys: Buffer, count: number, key: Buffer): number {
+  let lo = 0;
+  let hi = count - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const c = keys.compare(key, 0, KEY_BYTES, mid * KEY_BYTES, (mid + 1) * KEY_BYTES);
+    if (c === 0) return mid;
+    // `compare` orders the stored slice against `key`: positive when the slice sorts after it.
+    if (c > 0) hi = mid - 1;
+    else lo = mid + 1;
   }
+  return -1;
 }
 
-/** Base64 keys sorted by their bytes (the order Postgres sorts `bytea` in). */
-function sortedKeys(keys: readonly string[]): string[] {
-  return keys
-    .map((k) => Buffer.from(k, "base64"))
-    .sort(Buffer.compare)
-    .map((b) => b.toString("base64"));
+/** The keys of `run` this build used, in order. */
+function usedKeys(run: StoredRun): Buffer {
+  const out: Buffer[] = [];
+  for (let at = 0; at < run.count; at += 1) {
+    if (((run.used[at >> 3] as number) & (1 << (at & 7))) === 0) continue;
+    out.push(run.keys.subarray(at * KEY_BYTES, (at + 1) * KEY_BYTES));
+  }
+  return Buffer.concat(out);
 }
 
-const INSERT_CHUNK = 20_000;
-const DELETE_CHUNK = 10_000;
-/** At most this many deletion chunks a build makes; the rest wait for the next one. */
-const DELETE_CHUNKS_PER_BUILD = 50;
+/** Two sorted runs as one, each key once. */
+function mergeTwo(a: Buffer, b: Buffer): Buffer {
+  const out = Buffer.allocUnsafe(a.length + b.length);
+  let i = 0;
+  let j = 0;
+  let n = 0;
+  const put = (from: Buffer, at: number): void => {
+    if (n > 0 && out.compare(from, at, at + KEY_BYTES, n - KEY_BYTES, n) === 0) return;
+    from.copy(out, n, at, at + KEY_BYTES);
+    n += KEY_BYTES;
+  };
+  while (i < a.length && j < b.length) {
+    const c = a.compare(b, j, j + KEY_BYTES, i, i + KEY_BYTES);
+    if (c <= 0) {
+      put(a, i);
+      i += KEY_BYTES;
+      if (c === 0) j += KEY_BYTES;
+    } else {
+      put(b, j);
+      j += KEY_BYTES;
+    }
+  }
+  for (; i < a.length; i += KEY_BYTES) put(a, i);
+  for (; j < b.length; j += KEY_BYTES) put(b, j);
+  return out.subarray(0, n);
+}
+
+/** Sorted runs as one sorted run, each key once (merged pairwise). */
+export function mergeRuns(runs: readonly Buffer[]): Buffer {
+  let level = runs.filter((r) => r.length > 0);
+  if (level.length === 0) return Buffer.alloc(0);
+  if (level.length === 1) return mergeTwo(level[0] as Buffer, Buffer.alloc(0));
+  while (level.length > 1) {
+    const next: Buffer[] = [];
+    for (let k = 0; k < level.length; k += 2) {
+      const b = level[k + 1];
+      next.push(b === undefined ? (level[k] as Buffer) : mergeTwo(level[k] as Buffer, b));
+    }
+    level = next;
+  }
+  return level[0] as Buffer;
+}
+
+/** A sorted run as rows of at most {@link RUN_KEYS_MAX} keys; none when it is empty. */
+function splitRun(run: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  const size = RUN_KEYS_MAX * KEY_BYTES;
+  for (let at = 0; at < run.length; at += size) out.push(run.subarray(at, at + size));
+  return out;
+}
+
+/** Rows of another fingerprint one statement deletes (each up to 8 MiB). */
+const DELETE_ROWS = 8;
+/** At most this many deletion statements a build makes; the rest wait for the next one. */
+const DELETE_STATEMENTS_PER_BUILD = 50;
 
 /** Run `fn` in a short transaction of its own. */
 export type VerdictTransaction = <T>(fn: (tx: TransactionRunner) => Promise<T>) => Promise<T>;
 
 /**
- * Write what a build left (`writes`), after the build, each chunk in a
- * short transaction of its own (`inTx`): the new keys in key order with
- * `ON CONFLICT DO NOTHING`; then, on a build of every page, its unused keys
- * and the keys of other fingerprints, at most {@link DELETE_CHUNK} rows per
- * statement and {@link DELETE_CHUNKS_PER_BUILD} statements per build, each
- * skipping a row another transaction holds (`SKIP LOCKED`). The deletions
- * are optional (a stale key is only space, an unused one only a later
- * check), so they never wait on a concurrent build or a rebuild; the
- * inserts take their locks in key order, so two writers never deadlock. A
- * committed chunk stays, so a large deletion after a new fingerprint makes
- * progress across builds instead of repeating.
+ * Write what a build left (`writes`), after the build, in short
+ * transactions of their own (`inTx`). One transaction inserts the new runs
+ * and deletes the rows they replace, skipping a row another transaction
+ * holds (`SKIP LOCKED`: a concurrent build's compaction of the same rows; a
+ * skipped row is only a duplicate). Then, on a build of every page, the
+ * rows of other fingerprints, at most {@link DELETE_ROWS} a statement and
+ * {@link DELETE_STATEMENTS_PER_BUILD} statements a build, skipping what
+ * another holds. An insert takes no lock another writer waits on, and every
+ * deletion skips instead of waiting, so two writers never wait on each
+ * other or deadlock. A committed statement stays, so a large deletion after
+ * a new fingerprint makes progress across builds instead of repeating.
  */
 export async function storeVerdicts(
   inTx: VerdictTransaction,
   writes: VerdictWrites,
 ): Promise<void> {
-  const added = sortedKeys(writes.added);
-  for (let i = 0; i < added.length; i += INSERT_CHUNK) {
-    const chunk = added.slice(i, i + INSERT_CHUNK);
-    await inTx((tx) =>
-      tx.execute(sql`
-        INSERT INTO check_verdicts (checks, input_hash)
-        SELECT ${VERDICT_CHECKS_FINGERPRINT}, decode(t.k, 'base64')
-        FROM unnest(${textArray(chunk)}) WITH ORDINALITY AS t(k, n)
-        ORDER BY t.n
-        ON CONFLICT DO NOTHING
-      `),
-    );
-  }
-  if (!writes.everyPage) return;
-  let chunks = 0;
-  const unused = sortedKeys(writes.unused);
-  for (let i = 0; i < unused.length && chunks < DELETE_CHUNKS_PER_BUILD; i += DELETE_CHUNK) {
-    chunks += 1;
-    const chunk = unused.slice(i, i + DELETE_CHUNK);
-    await inTx((tx) =>
-      tx.execute(sql`
+  if (writes.runs.length > 0 || writes.replaces.length > 0) {
+    await inTx(async (tx) => {
+      for (const run of writes.runs) {
+        await tx.execute(sql`
+          INSERT INTO check_verdicts (checks, keys)
+          VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${run.toString("base64")}, 'base64'))
+        `);
+      }
+      if (writes.replaces.length === 0) return;
+      await tx.execute(sql`
         WITH doomed AS (
-          SELECT c.ctid AS row FROM check_verdicts c
-          WHERE c.checks = ${VERDICT_CHECKS_FINGERPRINT}
-            AND c.input_hash IN (SELECT decode(k, 'base64') FROM unnest(${textArray(chunk)}) AS k)
+          SELECT c.id FROM check_verdicts c
+          WHERE c.id = ANY(${textArray([...writes.replaces])}::bigint[])
           FOR UPDATE SKIP LOCKED
         )
-        DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed)
-      `),
-    );
+        DELETE FROM check_verdicts WHERE id IN (SELECT id FROM doomed)
+      `);
+    });
   }
-  // Keys of another fingerprint: checks that no longer run.
-  while (chunks < DELETE_CHUNKS_PER_BUILD) {
-    chunks += 1;
+  if (!writes.everyPage) return;
+  // Rows of another fingerprint: checks that no longer run.
+  for (let statements = 0; statements < DELETE_STATEMENTS_PER_BUILD; statements += 1) {
     const rows = (await inTx((tx) =>
       tx.execute(sql`
         WITH doomed AS (
-          SELECT c.ctid AS row FROM check_verdicts c
+          SELECT c.id FROM check_verdicts c
           WHERE c.checks < ${VERDICT_CHECKS_FINGERPRINT} OR c.checks > ${VERDICT_CHECKS_FINGERPRINT}
-          LIMIT ${DELETE_CHUNK}
+          LIMIT ${DELETE_ROWS}
           FOR UPDATE SKIP LOCKED
         ),
-        gone AS (DELETE FROM check_verdicts WHERE ctid IN (SELECT row FROM doomed) RETURNING 1)
+        gone AS (DELETE FROM check_verdicts WHERE id IN (SELECT id FROM doomed) RETURNING 1)
         SELECT count(*)::int AS n FROM gone
       `),
     )) as unknown as { n: number }[];
-    if ((rows[0]?.n ?? 0) < DELETE_CHUNK) break;
+    if ((rows[0]?.n ?? 0) < DELETE_ROWS) break;
   }
 }
 
