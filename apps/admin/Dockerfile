@@ -246,9 +246,42 @@ RUN cd apps/admin && bun x vite build
 # ---------------------------------------------------------------------------
 # Runtime stage
 # ---------------------------------------------------------------------------
-FROM oven/bun:1.4.5-slim AS runtime
+# Pinned by digest (Dependabot's docker entry bumps it), so the packages the
+# upgrade below starts from are the same on every build.
+FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runtime
 
 COPY --from=deno /deno /usr/local/bin/deno
+
+# Every Debian package of this stage comes from one snapshot.debian.org
+# timestamp: the base's packages are upgraded to it, and Playwright's
+# Chromium dependencies below install from it. The base image is built from
+# an older snapshot, so without the upgrade the image kept the libssl3t64,
+# libzstd1 and zlib1g that Debian has since fixed, and the Trivy gate in
+# release-images.yml blocks those. A rebuild installs the same versions; to
+# take newer Debian fixes, move DEBIAN_SNAPSHOT (the same value as
+# packages/provisioning/Dockerfile.ops, scripts/admin-ops-images.test.ts).
+# The snapshot's Release files expire, hence Check-Valid-Until: no; the
+# archive signature is still checked.
+ARG DEBIAN_SNAPSHOT=20261204T081500Z
+RUN printf '%s\n' \
+      'Types: deb' \
+      "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" \
+      'Suites: trixie trixie-updates' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      '' \
+      'Types: deb' \
+      "URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}" \
+      'Suites: trixie-security' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      > /etc/apt/sources.list.d/debian.sources && \
+    echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
 
 # #428 — Chromium for server-side screenshots (chat + MCP screenshot_page,
 # screenshot_external_page, migration ground truth). Without it every
