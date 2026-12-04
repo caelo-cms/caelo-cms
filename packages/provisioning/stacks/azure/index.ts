@@ -100,7 +100,7 @@ const gatewayMinInstances = Number.parseInt(cfg.get("gatewayMinInstances") ?? "0
 // The admin, orchestrator and runner apps all open the admin's pools, so
 // the budget counts their replicas together as admin instances. #1772 — it
 // counts the SKU's memory too, and the three apps scale to the most the
-// server holds: on the default Standard_B2s (4 GiB) three replicas each,
+// server holds: on the default Standard_B2s (4 GiB) two replicas each,
 // not the ten its 429 connections alone would allow.
 const ADMIN_SIDE_APPS = 3;
 const poolBudget = stackScaleOut("azure", {

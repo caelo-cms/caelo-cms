@@ -221,7 +221,7 @@ async function fireEveryTrigger(tx: Tx, role: string, schemas: readonly string[]
  */
 const IF_RAISED: Record<keyof typeof BACKEND_MEMORY_MB, string> = {
   adminPool:
-    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 33 to 35 MB seven gateway instances instead of eight, at 36 six, at 40 five, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
+    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 37 MB still six gateway instances, at 38 to 40 five, at 41 four, at 43 three, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
   schemaWork:
     "schemaWork is part of the reserves (migrations and builds): each MB more takes 4 MB from what a db-f1-micro has for the admin's pool and its gateway instances.",
   small:
@@ -246,7 +246,7 @@ function expectWithin(
   if (measured > budgetMb) {
     throw new Error(
       `${what}: a connection now holds ${measured} MB, more than the ${budgetMb} MB the connection budget counts for it (BACKEND_MEMORY_MB.${constant} in packages/shared/src/pool-budget-memory.ts). ` +
-        "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.12 MB. " +
+        "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.16 MB. " +
         `${IF_RAISED[constant]} ` +
         'So this is a decision about the default database tier for the maintainer, not a constant to raise in passing: docs/dev/connection-budget.md, "What schema growth costs the default tier". ' +
         "After the decision: raise the constant, run the pool-budget tests (they show what each tier then holds) and update that doc.",
@@ -353,7 +353,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
     const { mb, result: tables } = await heldAfter(names.databases.admin, (tx) =>
       readEveryTable(tx, names.roles.admin, CORE),
     );
-    // 210 tables at migration 0950.
+    // 228 tables at migration 1125.
     expect(tables).toBeGreaterThan(200);
     expectWithin(mb, "schemaWork", `read every core table (${tables})`);
   });
@@ -375,7 +375,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
       const triggers = await fireEveryTrigger(tx, names.roles.admin, WITH_PLUGINS);
       return { tables, triggers };
     });
-    // 333 triggers on the core schema at migration 0950.
+    // 335 triggers on the core schema at migration 1125.
     expect(result.triggers).toBeGreaterThan(333);
     expectWithin(
       mb,
