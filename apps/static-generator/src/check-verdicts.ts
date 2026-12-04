@@ -268,31 +268,30 @@ const DELETE_STATEMENTS_PER_BUILD = 50;
 export type VerdictTransaction = <T>(fn: (tx: TransactionRunner) => Promise<T>) => Promise<T>;
 
 /**
- * Write what a build left (`writes`), after the build, in short
- * transactions of their own (`inTx`). One transaction inserts the new runs
- * and deletes the rows they replace, skipping a row another transaction
- * holds (`SKIP LOCKED`: a concurrent build's compaction of the same rows; a
- * skipped row is only a duplicate). Then, on a build of every page, the
- * rows of other fingerprints, at most {@link DELETE_ROWS} a statement and
- * {@link DELETE_STATEMENTS_PER_BUILD} statements a build, skipping what
- * another holds. An insert takes no lock another writer waits on, and every
- * deletion skips instead of waiting, so two writers never wait on each
- * other or deadlock. A committed statement stays, so a large deletion after
- * a new fingerprint makes progress across builds instead of repeating.
+ * Write what a build left (`writes`), after the build, in one short
+ * transaction of its own (`inTx`): the new runs; the rows they replace,
+ * skipping a row another transaction holds (`SKIP LOCKED`: a concurrent
+ * build's compaction of the same rows; a skipped row is only a duplicate);
+ * and on a build of every page the rows of other fingerprints, at most
+ * {@link DELETE_ROWS} a statement and {@link DELETE_STATEMENTS_PER_BUILD}
+ * statements a build, skipping what another holds. An insert takes no lock
+ * another writer waits on, and every deletion skips instead of waiting, so
+ * two writers never wait on each other or deadlock. What a build could not
+ * delete waits for the next one.
  */
 export async function storeVerdicts(
   inTx: VerdictTransaction,
   writes: VerdictWrites,
 ): Promise<void> {
-  if (writes.runs.length > 0 || writes.replaces.length > 0) {
-    await inTx(async (tx) => {
-      for (const run of writes.runs) {
-        await tx.execute(sql`
-          INSERT INTO check_verdicts (checks, keys)
-          VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${run.toString("base64")}, 'base64'))
-        `);
-      }
-      if (writes.replaces.length === 0) return;
+  if (writes.runs.length === 0 && writes.replaces.length === 0 && !writes.everyPage) return;
+  await inTx(async (tx) => {
+    for (const run of writes.runs) {
+      await tx.execute(sql`
+        INSERT INTO check_verdicts (checks, keys)
+        VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${run.toString("base64")}, 'base64'))
+      `);
+    }
+    if (writes.replaces.length > 0) {
       await tx.execute(sql`
         WITH doomed AS (
           SELECT c.id FROM check_verdicts c
@@ -301,13 +300,11 @@ export async function storeVerdicts(
         )
         DELETE FROM check_verdicts WHERE id IN (SELECT id FROM doomed)
       `);
-    });
-  }
-  if (!writes.everyPage) return;
-  // Rows of another fingerprint: checks that no longer run.
-  for (let statements = 0; statements < DELETE_STATEMENTS_PER_BUILD; statements += 1) {
-    const rows = (await inTx((tx) =>
-      tx.execute(sql`
+    }
+    if (!writes.everyPage) return;
+    // Rows of another fingerprint: checks that no longer run.
+    for (let statements = 0; statements < DELETE_STATEMENTS_PER_BUILD; statements += 1) {
+      const rows = (await tx.execute(sql`
         WITH doomed AS (
           SELECT c.id FROM check_verdicts c
           WHERE c.checks < ${VERDICT_CHECKS_FINGERPRINT} OR c.checks > ${VERDICT_CHECKS_FINGERPRINT}
@@ -316,10 +313,10 @@ export async function storeVerdicts(
         ),
         gone AS (DELETE FROM check_verdicts WHERE id IN (SELECT id FROM doomed) RETURNING 1)
         SELECT count(*)::int AS n FROM gone
-      `),
-    )) as unknown as { n: number }[];
-    if ((rows[0]?.n ?? 0) < DELETE_ROWS) break;
-  }
+      `)) as unknown as { n: number }[];
+      if ((rows[0]?.n ?? 0) < DELETE_ROWS) break;
+    }
+  });
 }
 
 /** What storing a build's verdicts came to. */
