@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The release check: ask GitHub for the newest Caelo release and keep the
- * answer in `release_check_cache` (singleton row), which
- * `platform_updates.status` reads for Settings → Updates, the bell and the
- * AI's `get_caelo_version`.
+ * The release check: ask GitHub for the Caelo releases and keep the
+ * answer in `release_check_cache` (singleton row): the newest stable
+ * release, which `platform_updates.status` reads for Settings → Updates,
+ * the bell and the AI's `get_caelo_version`, and the recent stable releases
+ * with their publish dates, which the auto-update scheduler weighs (#1910:
+ * it installs the newest one whose soak period is over).
  *
  * Two callers share it:
  *   - the release-check worker, once at admin start and then hourly;
@@ -30,14 +32,25 @@ import {
   type ExecutionContext,
   isNewerVersion,
   OWNER_ACTION_MAX_CHARS,
+  type PublishedRelease,
+  RELEASE_PLUGINS_MAX,
+  ReleasePluginSchema,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { type ManifestReader, readReleaseFacts } from "./release-facts.js";
 
-export const GITHUB_LATEST_RELEASE_URL =
-  "https://api.github.com/repos/caelo-cms/caelo-cms/releases/latest";
+/**
+ * GitHub's list of releases, newest first. One request answers both what
+ * Settings → Updates offers (the newest stable release) and what the
+ * auto-update scheduler weighs (#1910); 30 covers
+ * `AUTO_UPDATE_MAX_CANDIDATES` with room for pre-releases in between.
+ */
+export const GITHUB_RELEASES_URL =
+  "https://api.github.com/repos/caelo-cms/caelo-cms/releases?per_page=30";
 const FETCH_TIMEOUT_MS = 5_000;
+/** At most this many recent releases are kept (`release_check_cache.recent_releases`). */
+export const RECENT_RELEASES_MAX = 30;
 /** Settings → Updates shows an excerpt; the full notes stay on GitHub. */
 const RELEASE_NOTES_MAX_CHARS = 20_000;
 
@@ -56,6 +69,23 @@ export const RELEASE_CHECK_PROBLEMS = [
   "malformed",
 ] as const;
 
+/**
+ * #1910 — `release_check_cache.recent_releases`: the stable releases the
+ * last check listed, newest first. Read back with this schema too (the
+ * status and scheduler ops): a row that does not parse is a bug, never
+ * "no releases".
+ */
+export const recentReleasesSchema = z
+  .array(
+    z
+      .object({
+        version: z.string().min(1).max(100),
+        publishedAt: z.string().max(100).nullable(),
+      })
+      .strict(),
+  )
+  .max(RECENT_RELEASES_MAX);
+
 const githubReleaseSchema = z
   .object({
     reached: z.literal(true),
@@ -63,6 +93,11 @@ const githubReleaseSchema = z
     releaseUrl: z.string().max(2000).nullable(),
     releaseNotes: z.string().max(RELEASE_NOTES_MAX_CHARS).nullable(),
     publishedAt: z.string().max(100).nullable(),
+    /**
+     * #1910 — the stable releases GitHub listed, newest first, with their
+     * publish dates (the newest one included).
+     */
+    recentReleases: recentReleasesSchema,
   })
   .strict();
 
@@ -100,6 +135,14 @@ export const releaseCheckOutcomeSchema = z.discriminatedUnion("reached", [
        * declared, the manifest could not be read, or nothing to install.
        */
       ownerAction: z.string().min(1).max(OWNER_ACTION_MAX_CHARS).nullable(),
+      /**
+       * #1894 — the release manifest's shipped plugins (their manifests and
+       * digests), so Settings → Updates can show what the release changes
+       * of each and the Owner can approve it before installing. null = the
+       * manifest names none (a release before #1894), could not be read,
+       * or nothing to install.
+       */
+      plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).nullable(),
     })
     .strict(),
   checkFailedSchema,
@@ -113,7 +156,7 @@ export type ReleaseFetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** Options for `fetchLatestRelease`. */
 export interface FetchLatestReleaseOpts {
-  /** Defaults to Caelo's GitHub "latest release" API URL. */
+  /** Defaults to Caelo's GitHub releases list ({@link GITHUB_RELEASES_URL}). */
   readonly url?: string;
   /** Defaults to the global `fetch`. */
   readonly fetchImpl?: ReleaseFetch;
@@ -132,8 +175,22 @@ function rateLimitMessage(res: Response): string | null {
   return `GitHub is limiting how often this server may ask${when}. Caelo checks again by itself every hour.`;
 }
 
+/** One entry of GitHub's releases list, as far as the check reads it. */
+interface GitHubListedRelease {
+  readonly tag_name?: unknown;
+  readonly html_url?: unknown;
+  readonly body?: unknown;
+  readonly published_at?: unknown;
+  readonly draft?: unknown;
+  readonly prerelease?: unknown;
+}
+
+/** A stable SemVer version (no pre-release part, no leading v). */
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
+
 /**
- * Ask GitHub for the newest release. Never throws and never touches the
+ * Ask GitHub for the releases: the newest stable one, and the recent stable
+ * ones with their publish dates (#1910). Never throws and never touches the
  * database: a failure comes back as `{ reached: false, problem, message }`
  * with a sentence the page can show as it is.
  */
@@ -143,7 +200,7 @@ export async function fetchLatestRelease(
   const doFetch = opts.fetchImpl ?? ((url, init) => fetch(url, init));
   let res: Response;
   try {
-    res = await doFetch(opts.url ?? GITHUB_LATEST_RELEASE_URL, {
+    res = await doFetch(opts.url ?? GITHUB_RELEASES_URL, {
       headers: { Accept: "application/vnd.github+json" },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
@@ -166,9 +223,9 @@ export async function fetchLatestRelease(
       message: `GitHub answered the release check with HTTP ${res.status}. Try again in a few minutes.`,
     };
   }
-  let json: { tag_name?: unknown; html_url?: unknown; body?: unknown; published_at?: unknown };
+  let json: unknown;
   try {
-    json = (await res.json()) as typeof json;
+    json = await res.json();
   } catch {
     return {
       reached: false,
@@ -176,23 +233,48 @@ export async function fetchLatestRelease(
       message: "GitHub's answer to the release check was not readable. Try again later.",
     };
   }
-  const tag = typeof json.tag_name === "string" ? json.tag_name.replace(/^v/, "") : "";
-  if (tag === "") {
+  // The list GitHub answers; one release object is what a `url` pointing at
+  // a single release (`/releases/latest` of a fork) answers. Drafts and
+  // pre-releases never install automatically and are not what Settings →
+  // Updates offers; a tag that is no plain version is not a Caelo release.
+  const listed = (Array.isArray(json) ? json : [json]) as GitHubListedRelease[];
+  const stable = listed
+    .filter(
+      (r) =>
+        r !== null &&
+        typeof r === "object" &&
+        r.draft !== true &&
+        r.prerelease !== true &&
+        typeof r.tag_name === "string",
+    )
+    .map((r) => ({ r, version: (r.tag_name as string).replace(/^v/, "") }))
+    .filter((x) => STABLE_VERSION.test(x.version));
+  // Newest by version, not by list position: a fix released for an older
+  // line later than a newer release must not become "the newest".
+  stable.sort((a, b) => (isNewerVersion(b.version, a.version) ? 1 : -1));
+  const newest = stable[0];
+  if (newest === undefined) {
     return {
       reached: false,
       problem: "malformed",
       message: "GitHub's answer to the release check named no release. Try again later.",
     };
   }
+  const publishedAt = (r: GitHubListedRelease) =>
+    typeof r.published_at === "string" ? r.published_at.slice(0, 100) : null;
+  const recentReleases: PublishedRelease[] = stable
+    .slice(0, RECENT_RELEASES_MAX)
+    .map((x) => ({ version: x.version.slice(0, 100), publishedAt: publishedAt(x.r) }));
   return {
     reached: true,
-    latestVersion: tag.slice(0, 100),
-    releaseUrl: typeof json.html_url === "string" ? json.html_url.slice(0, 2000) : null,
+    latestVersion: newest.version.slice(0, 100),
+    releaseUrl: typeof newest.r.html_url === "string" ? newest.r.html_url.slice(0, 2000) : null,
     releaseNotes:
-      typeof json.body === "string" && json.body !== ""
-        ? json.body.slice(0, RELEASE_NOTES_MAX_CHARS)
+      typeof newest.r.body === "string" && newest.r.body !== ""
+        ? newest.r.body.slice(0, RELEASE_NOTES_MAX_CHARS)
         : null,
-    publishedAt: typeof json.published_at === "string" ? json.published_at : null,
+    publishedAt: publishedAt(newest.r),
+    recentReleases,
   };
 }
 
@@ -218,7 +300,7 @@ export async function predictReleaseRoute(
   if (!outcome.reached) return outcome;
   // Not newer than what runs: there is no install to route.
   if (!isNewerVersion(outcome.latestVersion, CAELO_VERSION)) {
-    return { ...outcome, infraChange: null, ownerAction: null };
+    return { ...outcome, infraChange: null, ownerAction: null, plugins: null };
   }
   const facts = await readReleaseFacts(
     {
@@ -234,6 +316,7 @@ export async function predictReleaseRoute(
     ...outcome,
     infraChange: "unavailable" in facts ? null : facts.infraChange,
     ownerAction: target.ok ? (target.manifest.ownerAction ?? null) : null,
+    plugins: target.ok ? (target.manifest.plugins ?? null) : null,
   };
 }
 
@@ -258,8 +341,10 @@ export async function writeReleaseCheck(
         releaseUrl: null,
         releaseNotes: null,
         publishedAt: null,
+        recentReleases: null,
         infraChange: null,
         ownerAction: null,
+        plugins: null,
       };
   const cooldown =
     onlyIfOlderThanMs === undefined
@@ -273,6 +358,8 @@ export async function writeReleaseCheck(
            published_at   = ${release.publishedAt}::timestamptz,
            latest_infra_change = ${release.infraChange}::boolean,
            latest_owner_action = ${release.ownerAction},
+           latest_plugins = (${release.plugins === null ? null : JSON.stringify(release.plugins)}::text)::jsonb,
+           recent_releases = (${release.recentReleases === null ? null : JSON.stringify(release.recentReleases)}::text)::jsonb,
            infra_change_from   = ${outcome.reached ? CAELO_VERSION : null},
            fetched_at     = now()
      WHERE id = 1 AND ${cooldown}

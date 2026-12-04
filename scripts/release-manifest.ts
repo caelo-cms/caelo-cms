@@ -36,6 +36,7 @@ import {
   type ReleaseManifest,
   ReleaseManifestSchema,
 } from "../packages/provisioning/src/release-manifest.ts";
+import type { ReleasePlugin, ReleaseWithdrawal } from "../packages/shared/src/release-manifest.ts";
 import { MIGRATIONS_DIR, migrationHead } from "./migration-lint.ts";
 import { type ReleaseMeta, readReleaseMeta, runReleaseChecks } from "./release-checks.ts";
 
@@ -53,6 +54,10 @@ export function buildReleaseManifest(input: {
   platformDigests: Record<ReleaseImage, string>;
   contractMigrations: boolean;
   migrationHead: string;
+  /** #1894 — the shipped plugins (release-plugins.ts). */
+  plugins: readonly ReleasePlugin[];
+  /** #1910 — the releases withdrawn from automatic installs (release-withdrawn.ts). */
+  withdrawn: readonly ReleaseWithdrawal[];
 }): ReleaseManifest {
   // The schema lets an image added later be absent (OPTIONAL_RELEASE_IMAGES:
   // manifests signed before it must still parse); a release cut now ships
@@ -86,6 +91,8 @@ export function buildReleaseManifest(input: {
     security: input.meta.security,
     advisories: input.meta.advisories,
     ...(input.meta.ownerAction !== null ? { ownerAction: input.meta.ownerAction } : {}),
+    plugins: input.plugins,
+    withdrawn: input.withdrawn,
   });
 }
 
@@ -157,6 +164,8 @@ async function generate(argv: readonly string[], repoRoot: string): Promise<void
     platformDigests: platformDigests as Record<ReleaseImage, string>,
     contractMigrations: checks.contractMigrations,
     migrationHead: migrationHead(readdirSync(resolve(repoRoot, MIGRATIONS_DIR, "cms_admin"))),
+    plugins: checks.plugins,
+    withdrawn: checks.withdrawn,
   });
   writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(JSON.stringify(manifest, null, 2));

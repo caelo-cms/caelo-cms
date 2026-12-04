@@ -20,6 +20,7 @@
  * (the link check resolves every same-site URL against it).
  */
 
+import type { PageLayout } from "../layout-measure.js";
 import type { Finding } from "./findings.js";
 
 /** One page of the staged build, as checks read it. */
@@ -116,3 +117,33 @@ export interface SiteCheck extends CheckBase {
 
 /** A findings check: cheap, runs on every Stage and every page. */
 export type QualityCheck = PageCheck | SiteCheck;
+
+/**
+ * One page the audit browser rendered and measured, after its Lighthouse
+ * runs (the page's `layout`, quality/layout-measure.ts).
+ */
+export interface RenderedPage {
+  readonly pageId: string;
+  /** The page's path on the site. */
+  readonly path: string;
+  /** The URL the browser loaded on the staged origin. */
+  readonly url: string;
+  readonly layout: Extract<PageLayout, { kind: "measured" }>;
+}
+
+export interface RenderedCheckContext {
+  /** Every page the audit browser measured; findings may name only these. */
+  readonly pages: readonly RenderedPage[];
+}
+
+/**
+ * A rendered check reads what only a browser knows (text cut off in its
+ * box). It runs on the pages the audit browser loads, which are
+ * Lighthouse's pages: the audit's own job runs no browser (CLAUDE.md §11.B,
+ * Tier 5), so a rendered check runs when the Stage runs Lighthouse, after
+ * it, never on an SEO-only Stage.
+ */
+export interface RenderedCheck extends CheckBase {
+  readonly scope: "rendered";
+  run(ctx: RenderedCheckContext): readonly Finding[] | Promise<readonly Finding[]>;
+}

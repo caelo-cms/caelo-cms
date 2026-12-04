@@ -50,11 +50,43 @@ export function tagContentInstance(html: string, contentInstanceId: string): str
   return tagRoot(html, CONTENT_INSTANCE_ATTRIBUTE, contentInstanceId);
 }
 
-const STAMP = new RegExp(` ${CONTENT_INSTANCE_ATTRIBUTE}="[0-9a-f-]{36}"`, "g");
+/** What a stamp starts with; 36 characters of `[0-9a-f-]` and a `"` follow. */
+const STAMP_HEAD = ` ${CONTENT_INSTANCE_ATTRIBUTE}="`;
+const STAMP_ID_LENGTH = 36;
 
-/** The HTML without the observers' content-instance stamps (a fixed-width pattern: linear). */
+/** Whether `html[from, to)` holds only `[0-9a-f-]`. */
+function stampIdAt(html: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i += 1) {
+    const c = html.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || c === 45)) return false;
+  }
+  return true;
+}
+
+/**
+ * The HTML without the observers' content-instance stamps: every
+ * ` data-caelo-content-instance="<36 of [0-9a-f-]>"`, left to right, as
+ * the global regex of that fixed-width pattern removes them. Found with
+ * `indexOf` (#1875): the regex's leading space made the engine try a match
+ * at every space of the page.
+ */
 export function stripContentInstances(html: string): string {
-  return html.includes(CONTENT_INSTANCE_ATTRIBUTE) ? html.replace(STAMP, "") : html;
+  let at = html.indexOf(STAMP_HEAD);
+  if (at === -1) return html;
+  let out = "";
+  let from = 0;
+  while (at !== -1) {
+    const id = at + STAMP_HEAD.length;
+    const quote = id + STAMP_ID_LENGTH;
+    if (quote < html.length && html.charCodeAt(quote) === 34 && stampIdAt(html, id, quote)) {
+      out += html.slice(from, at);
+      from = quote + 1;
+      at = html.indexOf(STAMP_HEAD, from);
+    } else {
+      at = html.indexOf(STAMP_HEAD, at + 1);
+    }
+  }
+  return from === 0 ? html : out + html.slice(from);
 }
 
 /** Elements Google reads `data-nosnippet` on. */

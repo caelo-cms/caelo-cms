@@ -102,7 +102,6 @@ import {
   getChatBranchIdOp,
   getChatSessionOp,
   listActivePagesOp,
-  listBranchEditedEntitiesOp,
   listBranchEditedModulesOp,
   listChatSessionsOp,
   renameChatSessionOp,
@@ -273,6 +272,7 @@ import { finishRollbackOp, rollbackDeployOp, startRollbackOp } from "./ops/deplo
 import {
   acquireLiveReleaseOp,
   acquireStagingPublicationOp,
+  acquireStagingSlotOp,
   failDeployRunOp,
   renewDeployRunLeaseOp,
 } from "./ops/deploy-run-lifecycle.js";
@@ -532,6 +532,10 @@ import {
   previewApproveReleaseOp,
   proposeApproveReleaseOp,
 } from "./ops/plugins/release_approval.js";
+import {
+  offeredReleaseChangesOp,
+  preapproveReleasesOp,
+} from "./ops/plugins/release_preapproval.js";
 import { reloadPluginOp } from "./ops/plugins/reload.js";
 import { executeUninstallPluginOp, proposeUninstallPluginOp } from "./ops/plugins/uninstall.js";
 import {
@@ -614,7 +618,11 @@ import {
   rejectRoleProposalOp,
 } from "./ops/role_pending.js";
 import { createRoleOp, deleteRoleOp, listRolesOp, updateRolePermissionsOp } from "./ops/roles.js";
-import { scheduledTasksClaimOp, scheduledTasksFinishOp } from "./ops/scheduled_tasks.js";
+import {
+  scheduledTasksClaimOp,
+  scheduledTasksDueOp,
+  scheduledTasksFinishOp,
+} from "./ops/scheduled_tasks.js";
 import { planPluginDataSearchFeedOp } from "./ops/search-feed.js";
 import {
   claimSearchNotificationsOp,
@@ -734,7 +742,6 @@ import { archiveOlderThanOp } from "./ops/snapshots/archive.js";
 import { getSnapshotWithEntitiesOp } from "./ops/snapshots/get.js";
 import { moduleImpactOp } from "./ops/snapshots/impact.js";
 import { listSnapshotsOp } from "./ops/snapshots/list.js";
-import { publishImpactPagesOp } from "./ops/snapshots/publish_impact_pages.js";
 import { revertModuleOp } from "./ops/snapshots/revert_module.js";
 import { revertPageOp } from "./ops/snapshots/revert_page.js";
 import { revertSiteOp } from "./ops/snapshots/revert_site.js";
@@ -773,6 +780,7 @@ import {
   getSubagentRunOp,
   listSubagentRunsOp,
 } from "./ops/subagents/runs.js";
+import { rebuildContentFontTextsOp } from "./ops/theme-font-content-texts.js";
 import { themeFontDeliveryOp } from "./ops/theme-font-delivery.js";
 import {
   duplicateThemeOp,
@@ -995,6 +1003,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rebuildPageSearchWordsOp);
   registry.register(listModulePeersOp);
   registry.register(rebuildContentValueHashesOp);
+  registry.register(rebuildContentFontTextsOp);
   registry.register(getContentInstanceOp);
   registry.register(createContentInstanceOp);
   registry.register(createContentInstancesManyOp);
@@ -1052,7 +1061,6 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listSnapshotsOp);
   registry.register(getSnapshotWithEntitiesOp);
   registry.register(moduleImpactOp);
-  registry.register(publishImpactPagesOp);
   registry.register(revertSiteOp);
   registry.register(revertModuleOp);
   registry.register(revertTemplateOp);
@@ -1254,6 +1262,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(finishPromoteOp);
   registry.register(recheckPublishAnywayOp);
   registry.register(acquireLiveReleaseOp);
+  // #1877 — the lease of one staging slot (a Stage fills it, a gcp Publish
+  // live copies it).
+  registry.register(acquireStagingSlotOp);
   registry.register(rollbackDeployOp);
   registry.register(startRollbackOp);
   registry.register(finishRollbackOp);
@@ -1592,6 +1603,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(platformUpdatesSkipScheduledOp);
   // #1140 — the scheduler tick's due-table (system only).
   registry.register(scheduledTasksClaimOp);
+  registry.register(scheduledTasksDueOp);
   registry.register(scheduledTasksFinishOp);
   // #1359 — reporting jobs: long work in a container job that reports back.
   registry.register(beginReportingJobAttemptOp);
@@ -1651,7 +1663,6 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(cancelProposalOp);
   registry.register(collectJournalGarbageOp);
   registry.register(listBranchEditedModulesOp);
-  registry.register(listBranchEditedEntitiesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.
   registry.register(listActivePagesOp);
@@ -1754,6 +1765,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listPluginApprovalsOp);
   registry.register(previewApproveReleaseOp);
   registry.register(proposeApproveReleaseOp);
+  // #1894 — approve a release's shipped-plugin changes before installing it.
+  registry.register(offeredReleaseChangesOp);
+  registry.register(preapproveReleasesOp);
   registry.register(rejectPluginOp);
   registry.register(revalidatePluginOp);
   registry.register(reloadPluginOp);

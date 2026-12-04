@@ -43,6 +43,7 @@ import { type DeployTarget, generateSite, pageOutputPath } from "@caelo-cms/stat
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { adoptTemplateIntoHomePageType } from "./_template-page-type.js";
+import { withBuildRun } from "./fixtures/build-run.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
@@ -205,11 +206,10 @@ async function preview(pageId: string): Promise<{ html: string; calls: ListResol
 
 const buildRoots: string[] = [];
 
-/** A staging build of `pageIds` (one page batch): its build dir and list_resolve calls. */
-async function build(pageIds: string[]): Promise<{ dir: string; calls: ListResolveCall[] }> {
+/** A staging build of the whole site: its build dir and list_resolve calls. */
+async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
   const root = mkdtempSync(join(tmpdir(), "caelo-t1307-"));
   buildRoots.push(root);
-  const runId = crypto.randomUUID();
   const target: DeployTarget = {
     id: "00000000-0000-0000-0000-0000000013d7",
     name: "staging",
@@ -220,18 +220,20 @@ async function build(pageIds: string[]): Promise<{ dir: string; calls: ListResol
     pageUrlStyle: "directory",
   };
   calls.length = 0;
-  await adapter.withAdminTransaction(SYS, (tx) =>
-    generateSite({
-      publishAt: new Date().toISOString(),
-      tx,
-      plugins: localBuildPluginServices,
-      target,
-      runId,
-      repoRoot: root,
-      changedPageIds: pageIds,
-    }),
-  );
-  return { dir: join(root, "out", "builds", runId), calls: [...calls] };
+  // In a run of the staging target, as the admin builds (fixtures/build-run.ts).
+  return withBuildRun(ADMIN_URL as string, SYSTEM_ACTOR_ID, "staging", async (runId) => {
+    await adapter.withAdminTransaction(SYS, (tx) =>
+      generateSite({
+        publishAt: new Date().toISOString(),
+        tx,
+        plugins: localBuildPluginServices,
+        target,
+        runId,
+        repoRoot: root,
+      }),
+    );
+    return { dir: join(root, "out", "builds", runId), calls: [...calls] };
+  });
 }
 
 /** Site-wide reads a batch call must not repeat (FIXME(#1269) in the rows-read gate). */
@@ -488,6 +490,9 @@ beforeAll(async () => {
     properties: { tagline: "DE:Fast" },
   });
   await sysOp("pages.set_status", { pageId: ids.de, status: "published" });
+  // issue #302 — a staging build needs a page at the root; the page that
+  // renders no list is it, so no batch gains a page.
+  await sysOp("pages.set_home_page", { pageId: ids.plain });
   await tick();
   await op("translate_chrome", { localeCode: "de" });
 });
@@ -616,10 +621,8 @@ describe("#1223 — list-resolve per previewed page", () => {
   });
 
   let smallBuild: ListResolveCall[] | null = null;
-  const built = () => [ids.en, ids.de, ids.about, ids.plain];
-
   it("#1307 — a build asks per batch, scoped to the batch's pages, and ships the translations", async () => {
-    const r = await build(built());
+    const r = await build();
     // One batch: German and English each asked once, never without a scope.
     expect(r.calls.map((c) => c.args.variants)).toEqual([["de"], ["en"]]);
     for (const c of r.calls) expect(c.args.scope).toBeDefined();
@@ -700,7 +703,11 @@ describe("#1223 — list-resolve per previewed page", () => {
 
   it("#1307 — a build's batch call costs exactly as much on the big site", async () => {
     if (!smallBuild) throw new Error("the small build did not run");
-    const r = await build(built());
+    // A whole build of the big site (#1812: a build renders every page). Its
+    // added pages render no list, so they ask nothing: the build's calls are
+    // the batch calls for the pages that do, as on the small site. A call
+    // per page, or a scope that grows with the site, fails here.
+    const r = await build();
     console.log(
       "[list-resolve-scale] build",
       JSON.stringify({
@@ -711,5 +718,5 @@ describe("#1223 — list-resolve per previewed page", () => {
     expect(r.calls.map((c) => c.args)).toEqual(smallBuild.map((c) => c.args));
     expect(r.calls.map((c) => [...c.ops].sort())).toEqual(smallBuild.map((c) => [...c.ops].sort()));
     expect(r.calls.map((c) => c.statements)).toEqual(smallBuild.map((c) => c.statements));
-  });
+  }, 300_000);
 });

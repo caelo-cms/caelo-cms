@@ -40,14 +40,18 @@
 import { defineOperation, type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import {
   AUTO_UPDATE_ACTIONS,
+  AUTO_UPDATE_MAX_CANDIDATES,
+  type AutoUpdateCandidate,
   type AutoUpdateDecision,
+  autoUpdateCandidates,
   CAELO_VERSION,
   decideAutoUpdate,
   err,
-  isNewerVersion,
   ok,
   PLATFORM_UPDATE_ROUTES,
   type PlatformUpdateRoute,
+  RELEASE_PLUGINS_MAX,
+  RELEASE_WITHDRAWN_MAX,
   UPDATE_NOTIFICATION_KINDS,
   type UpdateNotificationKind,
 } from "@caelo-cms/shared";
@@ -55,8 +59,13 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAuditFromCtx } from "../audit.js";
 import { updateNotificationText } from "../platform-updates/notification-text.js";
+import { recentReleasesSchema } from "../platform-updates/release-check.js";
 import { readUpdatePolicy } from "./platform-update-policy.js";
 import { endStaleRuns, supersedeRequestsAudited } from "./platform-update-requests.js";
+import {
+  candidatePluginEntrySchema,
+  pluginChangesForCandidate,
+} from "./plugins/release_preapproval.js";
 
 const handlerError = (operation: string, message: string) =>
   err({ kind: "HandlerError" as const, operation, message });
@@ -76,6 +85,17 @@ const releaseFactsSchema = z
     advisories: z.array(z.string().max(64)).max(50),
     contractMigrations: z.boolean(),
     infraChange: z.boolean().nullable(),
+    withdrawn: z.array(z.string().max(64)).max(RELEASE_WITHDRAWN_MAX),
+  })
+  .strict();
+
+/** #1910 — one release the scheduler read, as the tick takes it. */
+const tickCandidateSchema = z
+  .object({
+    version: z.string().max(64),
+    facts: z.union([releaseFactsSchema, z.object({ unavailable: z.string().min(1).max(1000) })]),
+    /** Its shipped plugins; null when its manifest names none or could not be read. */
+    plugins: z.array(candidatePluginEntrySchema).max(RELEASE_PLUGINS_MAX).nullable(),
   })
   .strict();
 
@@ -127,7 +147,11 @@ function notificationForDecision(
     case "install":
       return { kind: "scheduled", at: null };
     case "wait":
-      return d.paused ? { kind: "available" } : { kind: "scheduled", at: d.until };
+      // Paused, or waiting for the Owner's approval of plugin changes
+      // (#1894): the Owner acts, so the email offers the release.
+      return d.paused || d.pluginApproval
+        ? { kind: "available" }
+        : { kind: "scheduled", at: d.until };
     default:
       return { kind: "available" };
   }
@@ -137,7 +161,8 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
   name: "platform_updates.scheduler_tick",
   readScope: "request",
   // Why system-only: the admin's own background scheduler (#696 Phase 5).
-  // It can only queue "the newest release, as the Owner's policy allows";
+  // It can only queue a release newer than the running one, as the Owner's
+  // policy allows (#1910: the newest one whose soak period is over);
   // the AI only informs (#696 decision 3).
   actorScope: ["system"],
   database: "cms_admin",
@@ -147,9 +172,12 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       holder: z.string().min(1).max(200),
       /** The tick runs only when the previous one is at least this old. */
       intervalSeconds: z.number().int().min(30).max(86_400),
-      /** The release the facts describe (the cache may move on mid-tick). */
-      factsVersion: z.string().max(64).nullable(),
-      facts: z.union([releaseFactsSchema, z.object({ unavailable: z.string().min(1).max(1000) })]),
+      /**
+       * #1910 — the releases the scheduler read, newest first: exactly
+       * `autoUpdateCandidates` of the cache it read (the cache may move on
+       * mid-tick, which the op detects).
+       */
+      candidates: z.array(tickCandidateSchema).max(AUTO_UPDATE_MAX_CANDIDATES),
       /** This install has an upgrader the admin can hand a request to. */
       upgraderAvailable: z.boolean(),
       /** This install has a converge job the admin can start (#819). */
@@ -235,8 +263,12 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
     }
     const cache = (
       (await tx.execute(sql`
-        SELECT latest_version, published_at FROM release_check_cache WHERE id = 1
-      `)) as unknown as { latest_version: string | null; published_at: Date | string | null }[]
+        SELECT latest_version, published_at, recent_releases FROM release_check_cache WHERE id = 1
+      `)) as unknown as {
+        latest_version: string | null;
+        published_at: Date | string | null;
+        recent_releases: unknown;
+      }[]
     )[0];
     if (!cache) {
       return handlerError(
@@ -244,19 +276,28 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
         "release_check_cache has no row (id = 1); migration 0053 seeds it — re-run the database migrations.",
       );
     }
-    const release =
+    const recent =
+      cache.recent_releases === null ? null : recentReleasesSchema.safeParse(cache.recent_releases);
+    if (recent !== null && !recent.success) {
+      return handlerError(
+        SCHEDULER_TICK,
+        `release_check_cache.recent_releases does not parse (${recent.error.issues[0]?.message ?? "invalid"}); "Check now" on Settings → Updates rewrites it.`,
+      );
+    }
+    const listed = autoUpdateCandidates(
       cache.latest_version === null
         ? null
-        : { version: cache.latest_version, publishedAt: iso(cache.published_at) };
-    // The release check moved on between reading the facts and this tick:
-    // decide nothing now (the next tick reads the new release's facts).
+        : { version: cache.latest_version, publishedAt: iso(cache.published_at) },
+      recent === null ? null : recent.data,
+      CAELO_VERSION,
+    );
+    // The release check moved on between reading the manifests and this
+    // tick: decide nothing new now (the next tick reads the new releases).
+    // The newest release's facts count as unreadable, so nothing older is
+    // chosen either.
     const raced =
-      release !== null &&
-      isNewerVersion(release.version, CAELO_VERSION) &&
-      input.factsVersion !== release.version;
-    const facts = raced
-      ? { unavailable: "the newest release changed while it was being checked" }
-      : input.facts;
+      listed.length !== input.candidates.length ||
+      listed.some((r, i) => r.version !== input.candidates[i]?.version);
 
     // #868 — the release whose automatic install the Owner skipped.
     const skippedVersion =
@@ -266,11 +307,115 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
         `)) as unknown as { skipped_version: string | null }[]
       )[0]?.skipped_version ?? null;
 
+    // 3. One automatic attempt per release: the earlier attempts at every
+    // release weighed (the decision waits for one under way and leaves one
+    // that ended to the Owner).
+    const versions = listed.map((r) => r.version);
+    const prior = new Map(
+      versions.length === 0
+        ? []
+        : (
+            (await tx.execute(sql`
+              SELECT target_version, status FROM platform_update_requests
+               WHERE trigger = 'auto' AND target_version = ANY(${textArray(versions)})
+            `)) as unknown as { target_version: string; status: string }[]
+          ).map((r) => [r.target_version, r.status]),
+    );
+
+    // #1894 — each release's plugin changes and which the Owner approved ahead.
+    const candidates: AutoUpdateCandidate[] = [];
+    for (const [i, r] of listed.entries()) {
+      const read = input.candidates[i];
+      candidates.push({
+        version: r.version,
+        publishedAt: r.publishedAt,
+        facts:
+          raced || read === undefined
+            ? { unavailable: "the newest releases changed while they were being checked" }
+            : read.facts,
+        pluginChanges: await pluginChangesForCandidate(
+          tx,
+          raced || read === undefined ? null : read.plugins,
+        ),
+        priorAttempt: prior.get(r.version) ?? null,
+      });
+    }
+
+    // An automatic install queued earlier that has not started yet (its
+    // start was lost, or the upgrader has not claimed it) must not run once
+    // the tick knows it should not: the upgrader cannot check either reason
+    // at its claim, so the tick refuses it here, as the upgrader refuses one
+    // the policy no longer allows. Like every refused automatic attempt it is
+    // not retried on its own (the decision moves on to the next release),
+    // and the Owner gets the reason by email (6.).
+    //   - #1910: the newest release's manifest withdraws its release (also
+    //     one beyond the candidates: the restart below would pick it up);
+    //   - #1894: a plugin change of its release waits for the Owner (one
+    //     they activated since it was queued, say).
+    const newestFacts = candidates[0]?.facts;
+    const withdrawn =
+      newestFacts === undefined || "unavailable" in newestFacts
+        ? []
+        : newestFacts.withdrawn.filter((v) => v !== candidates[0]?.version);
+    const refusals: { version: string; reason: string; code: string; detail: object }[] = [];
+    if (withdrawn.length > 0) {
+      const pending = (await tx.execute(sql`
+        SELECT DISTINCT target_version FROM platform_update_requests
+         WHERE trigger = 'auto' AND status = 'pending'
+           AND target_version = ANY(${textArray(withdrawn)})
+      `)) as unknown as { target_version: string }[];
+      for (const { target_version: v } of pending) {
+        refusals.push({
+          version: v,
+          reason: `Not installed automatically: a later Caelo release withdrew v${v} from automatic installs. The next suitable release installs automatically instead; v${v} stays installable from Settings → Updates.`,
+          code: "withdrawn",
+          detail: { withdrawn: true },
+        });
+      }
+    }
+    for (const c of candidates) {
+      const held = [...c.pluginChanges.awaitingApproval, ...c.pluginChanges.unapprovable];
+      if (c.priorAttempt !== "pending" || !c.pluginChanges.known || held.length === 0) continue;
+      if (refusals.some((r) => r.version === c.version)) continue;
+      const one = held.length === 1;
+      refusals.push({
+        version: c.version,
+        reason: `Not installed automatically: v${c.version} changes the plugin${one ? "" : "s"} ${held.join(", ")}, and the Owner has not approved ${one ? "that change" : "those changes"} ahead. Installed now, ${one ? "the plugin" : "they"} would stop on the live site. Approve ${one ? "it" : "them"} on Settings → Updates (or afterwards in Settings → Plugins) and install v${c.version} from there.`,
+        code: "plugin-approval",
+        detail: { plugins: held },
+      });
+    }
+    for (const f of refusals) {
+      const refused = (await tx.execute(sql`
+        UPDATE platform_update_requests
+           SET status = 'refused', finished_at = now(), status_reason = ${f.reason},
+               refusal_codes = ARRAY[${f.code}]::text[]
+         WHERE trigger = 'auto' AND target_version = ${f.version} AND status = 'pending'
+         RETURNING id::text AS id
+      `)) as unknown as { id: string }[];
+      for (const r of refused) {
+        await tx.execute(sql`
+          INSERT INTO platform_update_events (request_id, phase, level, message)
+          VALUES (${r.id}::uuid, 'finish', 'error', ${f.reason})
+        `);
+        await recordAuditFromCtx(tx, ctx, {
+          operation: SCHEDULER_TICK,
+          input: { event: "refused", targetVersion: f.version, ...f.detail },
+          succeeded: true,
+          entityId: r.id,
+          resultSummary: `refused the queued automatic install of ${f.version}: ${f.code === "withdrawn" ? "withdrawn by a later release" : "plugin changes not approved"}`,
+        });
+      }
+      const at = candidates.findIndex((c) => c.version === f.version);
+      const c = candidates[at];
+      if (refused.length > 0 && c) candidates[at] = { ...c, priorAttempt: "refused" };
+    }
+
     let decision = decideAutoUpdate({
       policy,
       installedVersion: CAELO_VERSION,
-      release,
-      facts,
+      latestVersion: cache.latest_version,
+      candidates,
       upgraderAvailable: input.upgraderAvailable,
       upgraderProblem: input.upgraderProblem,
       convergeAvailable: input.convergeAvailable,
@@ -278,36 +423,10 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       now: new Date(),
     });
 
-    // 3. One automatic attempt per release: a failed, refused or cancelled
-    // one is not retried on its own, and a running one is not doubled. Its
-    // own emails (below) say how it went; no second "available" mail.
-    let alreadyTried = false;
-    if (decision.action === "install" || decision.action === "wait") {
-      const prior = (
-        (await tx.execute(sql`
-          SELECT status FROM platform_update_requests
-           WHERE trigger = 'auto' AND target_version = ${decision.version}
-        `)) as unknown as { status: string }[]
-      )[0];
-      if (prior) {
-        alreadyTried = true;
-        decision =
-          prior.status === "pending" || prior.status === "running"
-            ? {
-                ...decision,
-                action: "wait",
-                until: null,
-                paused: false,
-                reason: `The automatic install of v${decision.version} is under way.`,
-              }
-            : {
-                action: "notify",
-                version: decision.version,
-                kind: decision.kind,
-                reason: `The automatic install of v${decision.version} was already tried (${prior.status.replace("_", " ")}); it is not retried automatically. Install it from Settings → Updates.`,
-              };
-      }
-    }
+    // An earlier attempt at the chosen release sent its own emails (6.):
+    // no second "available" mail.
+    const chosen = decision.action === "none" ? null : decision.version;
+    const alreadyTried = candidates.some((c) => c.version === chosen && c.priorAttempt !== null);
 
     // 4. Queue the install.
     let requestId: string | null = null;
@@ -322,6 +441,7 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
           action: "wait",
           until: null,
           paused: false,
+          pluginApproval: false,
           reason: `v${decision.version} installs automatically once the update to v${active[0].target_version} in progress has finished.`,
         };
       } else {

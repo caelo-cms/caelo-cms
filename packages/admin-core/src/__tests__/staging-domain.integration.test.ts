@@ -488,6 +488,8 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       { targetName: "staging", repoRoot: testRoot },
     );
     expect(staged.phases.map((p) => p.phase).filter((p) => !p.includes("."))).toEqual([
+      // #1873 — the checks before the build (deploy.start_trigger).
+      "start",
       "lock-wait",
       "prepare",
       "generator",
@@ -495,7 +497,12 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       "finish",
     ]);
     expect(staged.phases.map((p) => p.phase)).toEqual(
-      expect.arrayContaining(["publish.upload-files", "publish.finalize", "publish.staging-slot"]),
+      expect.arrayContaining([
+        "start.references",
+        "publish.upload-files",
+        "publish.finalize",
+        "publish.staging-slot",
+      ]),
     );
     // Nothing on Firebase serves `<outDir>/current/`, and the uploaded build
     // does not stay in the container (#1003, #1211).

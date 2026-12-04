@@ -2,7 +2,9 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  FINGERPRINT_VERSION,
   indexNowKeyFile,
+  isAnnouncedKind,
   isPublicSiteHost,
   pageChangeSchema,
   siteFeedLink,
@@ -57,6 +59,7 @@ describe("pageChangeSchema", () => {
     kind: "changed",
     url: "https://example.com/a/",
     fingerprint: "a".repeat(64),
+    fingerprintVersion: 2,
     pluginFingerprint: null,
     title: "A",
     summary: "",
@@ -111,5 +114,35 @@ describe("pageChangeSchema", () => {
       false,
     );
     expect(pageChangeSchema.safeParse({ ...change, fingerprint: null }).success).toBe(false);
+  });
+});
+
+describe("isAnnouncedKind", () => {
+  it("announces what changed live, never a new date or a new fingerprint formula", () => {
+    expect(isAnnouncedKind("changed")).toBe(true);
+    expect(isAnnouncedKind("added")).toBe(true);
+    expect(isAnnouncedKind("baseline")).toBe(false);
+    expect(isAnnouncedKind("redated")).toBe(false);
+    expect(isAnnouncedKind("rehashed")).toBe(false);
+  });
+
+  it("refuses a fingerprint of a formula this release does not know", () => {
+    const change = {
+      pageId: "11111111-1111-4111-8111-111111111111",
+      kind: "rehashed",
+      url: "https://example.com/a/",
+      fingerprint: "a".repeat(64),
+      fingerprintVersion: FINGERPRINT_VERSION,
+      pluginFingerprint: null,
+      title: "A",
+      summary: "",
+      prevUrl: "https://example.com/a/",
+      changedAt: "2026-11-20T12:00:00.000Z",
+    };
+    expect(pageChangeSchema.safeParse(change).success).toBe(true);
+    expect(
+      pageChangeSchema.safeParse({ ...change, fingerprintVersion: FINGERPRINT_VERSION + 1 })
+        .success,
+    ).toBe(false);
   });
 });

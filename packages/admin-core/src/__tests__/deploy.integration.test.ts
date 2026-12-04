@@ -386,36 +386,20 @@ describe("P6 deploy.trigger", () => {
     }
   });
 
-  it("incremental deploy with changedPageIds re-bakes only those pages", async () => {
-    // v0.2.80 regression — pre-fix this query failed inside a tx
-    // with `Failed query: ... ANY(($1)::uuid[])` because drizzle's
-    // bound-array interpolation through bun-sql doesn't translate
-    // a JS array to PG's array_in cleanly. The cascade-driven Stage
-    // (v0.2.79) was the first caller to actually exercise this code
-    // path with a non-empty changedPageIds, so the regression was
-    // invisible until then.
-    //
-    // Use the existing seeded page (the suite's previous tests
-    // already ran seedPage). Look up its id via pages.list_by_status.
-    const list = await execute(registry, adapter, HUMAN, "pages.list", {});
-    expect(list.ok).toBe(true);
-    if (!list.ok) return;
-    const pages = (list.value as { pages: { id: string; slug: string }[] }).pages;
-    const seeded = pages.find((p) => p.slug === PAGE_SLUG);
-    expect(seeded).toBeDefined();
-    if (!seeded) return;
-
-    await openQualityGate(adapter);
-    const result = await execute(registry, adapter, HUMAN, "deploy.trigger", {
-      targetName: "production",
-      repoRoot: testRoot,
-      changedPageIds: [seeded.id],
-    });
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    const out = result.value as { pageCount: number };
-    // Only the one whitelisted page should have been baked.
-    expect(out.pageCount).toBe(1);
+  it("#1812: refuses an input that names the pages or lists to build", async () => {
+    // A build renders every page: a build of some pages would make every
+    // publisher take the others offline, so no input may ask for one.
+    for (const key of ["changedPageIds", "changedListIds", "changedListTypeIds"]) {
+      const result = await execute(registry, adapter, HUMAN, "deploy.trigger", {
+        targetName: "production",
+        repoRoot: testRoot,
+        [key]: ["00000000-0000-4000-8000-000000000001"],
+      });
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.error.kind).toBe("ValidationFailed");
+      expect(JSON.stringify(result.error)).toContain(key);
+    }
   });
 
   it("records a deploy_runs row with status=succeeded and counts", async () => {
@@ -500,8 +484,9 @@ describe("P6 deploy.trigger", () => {
       );
       const timed = await latestRunTimings();
       expect(timed.status).toBe("failed");
-      // #1330 — a Stage takes the staging publish slot before anything else.
-      expect(timed.phases).toEqual(["lock-wait", "prepare", "generator"]);
+      // #1873 — the checks before the build come first (`start`); #1330 — a
+      // Stage then takes the staging publish slot before anything else.
+      expect(timed.phases).toEqual(["start", "lock-wait", "prepare", "generator"]);
       expect(timed.spanCoversSteps).toBe(true);
     } finally {
       delete process.env.CAELO_GENERATOR_CLI;
@@ -597,7 +582,6 @@ describe("P6 deploy.trigger", () => {
     const result = await execute(registry, adapter, HUMAN, "deploy.trigger", {
       targetName: "production",
       repoRoot: testRoot,
-      changedPageIds: [linker],
     });
     if (!result.ok) throw new Error(`deploy.trigger: ${JSON.stringify(result.error)}`);
     expect((result.value as { unpublishedLinkTargets: unknown[] }).unpublishedLinkTargets).toEqual([

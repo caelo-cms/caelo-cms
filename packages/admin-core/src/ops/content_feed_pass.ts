@@ -7,6 +7,8 @@
  *
  *   content_feed.ensure_passes  start the pass of every plugin whose
  *                               digest moved (or that asked)
+ *   content_feed.passes_idle    whether a tick's slice has nothing to do
+ *                               again, as the last one found
  *   content_feed.read           the store's pages (by id or after a
  *                               cursor) and the plugins' deliveries of them
  *   content_feed.sweep          what a pass still owes a plugin at its end
@@ -16,7 +18,14 @@
  *   content_feed.request_pass   a plugin asks for its own full pass
  */
 
-import { defineOperation, uuidArray } from "@caelo-cms/query-api";
+import { itemHashOf, stepsKeyOf } from "@caelo-cms/plugin-host";
+import {
+  defineOperation,
+  journalHeadSql,
+  journalHorizonSql,
+  snapshotCoversJournal,
+  uuidArray,
+} from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -29,6 +38,7 @@ import {
   passReason,
   planModuleCounts,
   readStates,
+  stateFingerprint,
   stateRow,
   storedModuleCounts,
   uuid,
@@ -65,7 +75,12 @@ export const contentFeedEnsurePassesOp = defineOperation({
       runId: uuid.optional(),
     })
     .strict(),
-  output: z.object({ states: z.array(stateRow), started: z.array(z.string()) }),
+  output: z.object({
+    states: z.array(stateRow),
+    started: z.array(z.string()),
+    /** Each state row as this left it ({@link stateFingerprint}), for `passes_idle`. */
+    fingerprints: z.array(z.object({ pluginId: z.string(), fingerprint: hash })),
+  }),
   handler: async (_ctx, input, tx) => {
     const ids = input.plugins.map((p) => p.pluginId);
     // Rows first, so two ticks deciding at once serialise on them.
@@ -145,7 +160,81 @@ export const contentFeedEnsurePassesOp = defineOperation({
           ON CONFLICT (run_id, plugin_id) DO NOTHING
         `);
     }
-    return ok({ states: after, started });
+    return ok({
+      states: after,
+      started,
+      fingerprints: after.map((s) => ({ pluginId: s.pluginId, fingerprint: stateFingerprint(s) })),
+    });
+  },
+});
+
+/**
+ * #1845's flow budget — whether the tick's slice of the full passes has
+ * nothing to do again, as the last slice on this instance found: nothing
+ * journaled since that slice began (the subscribers' settings, versions
+ * and run inputs are as they were), every subscriber's state row as that
+ * slice left it, and, when it waited for a Stage, still no Stage that
+ * filled the store. Then the slice reads no settings and starts nothing.
+ * Always answers the journal's position now, which a slice that has work
+ * keeps for the next one.
+ */
+export const contentFeedPassesIdleOp = defineOperation({
+  name: "content_feed.passes_idle",
+  readScope: "request",
+  // Why system-only: the tick's own bookkeeping.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      /** What the last slice with nothing to do saw; null when there was none. */
+      since: z
+        .object({
+          at: z
+            .string()
+            .max(100_000)
+            .regex(/^\d{1,20}:\d{1,20}:(\d{1,20}(,\d{1,20})*)?$/),
+          waitingForStage: z.boolean(),
+          plugins: z
+            .array(z.object({ pluginId: uuid, fingerprint: hash }).strict())
+            .min(1)
+            .max(64),
+        })
+        .strict()
+        .nullable(),
+    })
+    .strict(),
+  output: z.object({ at: z.string(), idle: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    const [now] = (await tx.execute(sql`
+      SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
+             ${journalHorizonSql} AS horizon,
+             EXISTS (SELECT 1 FROM stage_page_store WHERE id = true) AS filled
+    `)) as unknown as {
+      at: string;
+      head: string | null;
+      horizon: string | null;
+      filled: boolean;
+    }[];
+    if (!now) throw new Error("content_feed.passes_idle: the snapshot read returned no row");
+    const since = input.since;
+    if (
+      since === null ||
+      !snapshotCoversJournal(since.at, now) ||
+      (since.waitingForStage && now.filled)
+    )
+      return ok({ at: now.at, idle: false });
+    const states = new Map(
+      (
+        await readStates(
+          tx,
+          since.plugins.map((p) => p.pluginId),
+        )
+      ).map((s) => [s.pluginId, stateFingerprint(s)] as const),
+    );
+    return ok({
+      at: now.at,
+      idle: since.plugins.every((p) => states.get(p.pluginId) === p.fingerprint),
+    });
   },
 });
 
@@ -204,20 +293,37 @@ export const contentFeedReadOp = defineOperation({
     ),
   }),
   handler: async (_ctx, input, tx) => {
-    const columns = sql`page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts, audit_hash AS "auditHash", audit_facts AS audit, placements`;
+    // A store row's facts are in the facts set of the Stage it names.
+    const columns = sql`f.page_id::text AS "pageId", f.source_hash AS "sourceHash", f.facts_hash AS "factsHash",
+      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.placements`;
+    const sets = sql`LEFT JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`;
     const after = input.after;
     // One statement per form, so each reads the primary key in order.
-    const pages = (input.pageIds !== undefined
+    const stored = (input.pageIds !== undefined
       ? await tx.execute(
-          sql`SELECT ${columns} FROM stage_page_facts WHERE page_id = ANY(${uuidArray(input.pageIds)})`,
+          sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id = ANY(${uuidArray(input.pageIds)})`,
         )
       : after?.cursor
         ? await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts WHERE page_id > ${after.cursor}::uuid ORDER BY page_id LIMIT ${after.limit}`,
+            sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id > ${after.cursor}::uuid ORDER BY f.page_id LIMIT ${after.limit}`,
           )
         : await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts ORDER BY page_id LIMIT ${after?.limit ?? 1}`,
+            sql`SELECT ${columns} FROM stage_page_facts f ${sets} ORDER BY f.page_id LIMIT ${after?.limit ?? 1}`,
           )) as unknown as {
+      pageId: string;
+      sourceHash: string;
+      factsHash: string;
+      facts: Record<string, unknown> | null;
+      auditHash: string;
+      audit: Record<string, unknown> | null;
+      placements: [string, number][];
+    }[];
+    const missing = stored.find((p) => p.facts === null || p.audit === null);
+    if (missing)
+      throw new Error(
+        `the staged page store names facts of page ${missing.pageId} that its Stage no longer holds: a bug in the store's commit (report it with bug_report)`,
+      );
+    const pages = stored as {
       pageId: string;
       sourceHash: string;
       factsHash: string;
@@ -232,7 +338,7 @@ export const contentFeedReadOp = defineOperation({
       const mine = (await tx.execute(sql`
         SELECT page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts,
                audit_hash AS "auditHash", audit_facts AS audit, placements
-        FROM stage_page_facts_pending
+        FROM stage_page_fact_sets
         WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(input.pageIds)})
       `)) as unknown as (Omit<
         (typeof pages)[number],
@@ -279,54 +385,130 @@ export const contentFeedReadOp = defineOperation({
   },
 });
 
+/** Most pages one sweep call compares (one window of the store, by its primary key). */
+export const SWEEP_WINDOW_MAX = 2000;
+
 export const contentFeedSweepOp = defineOperation({
   name: "content_feed.sweep",
-  // At the end of a full pass: the store's pages the plugin has not
-  // received under the pass's digest (a Stage changed them after the walk
-  // passed them), and the pages it received that are gone.
-  // Why site-wide: the whole store against its deliveries, once per pass end.
+  // At the end of a full pass, one window of the staged page store at a
+  // time (`after`, `window`): the pages the plugin has not received under
+  // the pass's digest (a Stage changed them after the walk passed them),
+  // and, with placement steps, those whose steps moved. The call after the
+  // last window also names the pages the plugin received that are gone,
+  // and the placement counts that changed.
+  // Why site-wide: at the last window, one anti-join of the plugin's page
+  // deliveries against the store (the pages that left it), once per sweep
+  // round; every other call reads one window by the primary key.
   readScope: "site",
   // Why system-only: the full pass's own bookkeeping.
   actorScope: ["system"],
   database: "cms_admin",
   input: z
-    .object({ pluginId: uuid, digest: hash, limit: z.number().int().min(1).max(500) })
+    .object({
+      pluginId: uuid,
+      digest: hash,
+      /** The last page of the previous window; null at the start of a round. */
+      after: uuid.nullable(),
+      window: z.number().int().min(1).max(SWEEP_WINDOW_MAX),
+      /**
+       * The plugin's placement steps (Codex on #1845): a page whose modules
+       * changed step after the walk passed it (a Stage moved a placement
+       * count) is owed too, though its HTML is the same. Its item hash is
+       * computed as delivery computes it: `pageCount` is the page count the
+       * pass delivers under, `settingsHash` the hash of the settings of a
+       * page the plugin keeps none for ("" without page settings). The
+       * pages it keeps settings for carry theirs, which only the host
+       * reads: the host skips them in `stepsMoved` and offers them again
+       * itself.
+       */
+      steps: z
+        .object({
+          thresholds: z.array(z.number().int()).min(1).max(4),
+          halfFrom: z.number().int().min(0).optional(),
+          pageCount: z.number().int().min(0),
+          settingsHash: z.union([z.literal(""), hash]),
+        })
+        .strict()
+        .optional(),
+    })
     .strict(),
   output: z.object({
+    /** The window's pages not received under the digest, or with another source. */
     owed: z.array(z.string()),
+    /** The window's pages received as they are, whose placement steps moved. */
+    stepsMoved: z.array(z.string()),
+    /** The window's last page, to continue after; null when this was the last window. */
+    next: z.string().nullable(),
+    /** At the last window: the pages the plugin received that left the store. */
     removed: z.array(z.string()),
-    /** With nothing owed: the placement counts that changed since the plugin last received the site. */
+    /** At the last window: the placement counts that changed since the plugin last received the site. */
     placementChanges: z.array(
       z.object({ moduleId: z.string(), before: z.number().int(), after: z.number().int() }),
     ),
   }),
   handler: async (_ctx, input, tx) => {
-    // Both sides read whole and compared here: a join of the two would be
-    // a filtered scan of the store, the plain reads use their keys.
+    const { steps } = input;
+    const columns = steps
+      ? sql`page_id::text AS page_id, source_hash, placements`
+      : sql`page_id::text AS page_id, source_hash`;
+    // One statement per form, so each reads the primary key in order.
     const store = (await tx.execute(
-      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
-    )) as unknown as { page_id: string; source_hash: string }[];
-    const received = (await tx.execute(sql`
-      SELECT item_id::text AS item_id, source_hash, digest FROM plugin_feed_deliveries
-      WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
-    `)) as unknown as { item_id: string; source_hash: string; digest: string }[];
+      input.after === null
+        ? sql`SELECT ${columns} FROM stage_page_facts ORDER BY page_id LIMIT ${input.window}`
+        : sql`SELECT ${columns} FROM stage_page_facts WHERE page_id > ${input.after}::uuid
+              ORDER BY page_id LIMIT ${input.window}`,
+    )) as unknown as { page_id: string; source_hash: string; placements?: [string, number][] }[];
+    const received =
+      store.length === 0
+        ? []
+        : ((await tx.execute(sql`
+            SELECT item_id::text AS item_id, source_hash, item_hash, digest FROM plugin_feed_deliveries
+            WHERE plugin_id = ${input.pluginId}::uuid AND item_kind = 'page'
+              AND item_id = ANY(${uuidArray(store.map((f) => f.page_id))})
+          `)) as unknown as {
+            item_id: string;
+            source_hash: string;
+            item_hash: string;
+            digest: string;
+          }[]);
     const got = new Map(received.map((r) => [r.item_id, r] as const));
-    const owed = store
-      .filter((f) => {
-        const d = got.get(f.page_id);
-        return !d || d.digest !== input.digest || d.source_hash !== f.source_hash;
-      })
-      .map((f) => f.page_id)
-      .sort()
-      .slice(0, input.limit);
-    if (owed.length > 0) return ok({ owed, removed: [], placementChanges: [] });
-    const inStore = new Set(store.map((f) => f.page_id));
+    const owed: string[] = [];
+    const stepsMoved: string[] = [];
+    for (const f of store) {
+      const d = got.get(f.page_id);
+      if (!d || d.digest !== input.digest || d.source_hash !== f.source_hash) owed.push(f.page_id);
+      // The item hash as delivery computes it: same thresholds, page count
+      // and settings, the placements the Stage stored.
+      else if (
+        steps &&
+        d.item_hash !==
+          itemHashOf(
+            f.source_hash,
+            steps.settingsHash,
+            stepsKeyOf(steps, f.placements ?? [], steps.pageCount),
+          )
+      )
+        stepsMoved.push(f.page_id);
+    }
+    if (store.length === input.window) {
+      const last = store[store.length - 1] as (typeof store)[number];
+      return ok({ owed, stepsMoved, next: last.page_id, removed: [], placementChanges: [] });
+    }
+    // The last window: the pages that left the store, by the store's key.
+    const removed = (await tx.execute(sql`
+      SELECT d.item_id::text AS item_id FROM plugin_feed_deliveries d
+      WHERE d.plugin_id = ${input.pluginId}::uuid AND d.item_kind = 'page'
+        AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = d.item_id)
+      ORDER BY d.item_id
+    `)) as unknown as { item_id: string }[];
     const [meta] = (await tx.execute(
       sql`SELECT module_counts FROM stage_page_store WHERE id = true`,
     )) as unknown as { module_counts: Record<string, number> }[];
     return ok({
-      owed: [],
-      removed: received.map((r) => r.item_id).filter((id) => !inStore.has(id)),
+      owed,
+      stepsMoved,
+      next: null,
+      removed: removed.map((r) => r.item_id),
       placementChanges: moduleCountChanges(
         await storedModuleCounts(tx, input.pluginId),
         new Map(Object.entries(meta?.module_counts ?? {})),

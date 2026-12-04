@@ -18,10 +18,12 @@
  * assets, redirect chains and loops, orphan pages) and `references` (#724:
  * stored links to deleted, language-less or unpublished pages),
  * `security-headers` (#1454: what the build's CSP cannot allow),
- * `render` (#1604: content the staged build could not render) and
+ * `render` (#1604: content the staged build could not render),
  * `structured-data` (#1753: the integrity of each page's JSON-LD graph),
  * `plugin-module-contract` (epic #1893: copies of a plugin's module
- * templates the running plugin version no longer fits) — maintainer decision:
+ * templates the running plugin version no longer fits) and the rendered
+ * check `layout` (text cut off in its box, a page wider than the screen,
+ * measured in the audit browser) — maintainer decision:
  * core topics like Lighthouse, not plugin add-ons. The rule about pages without a meta description
  * is enforced before the build by `deploy.trigger` (#730,
  * deploy/missing-seo.ts), so a staged build can never contain such a page.
@@ -31,8 +33,9 @@
 
 import type { AuditJob } from "../lighthouse-protocol.js";
 import { type AuditJobResult, runAuditJob } from "../lighthouse-runner.js";
-import type { QualityCheck } from "./check.js";
+import type { QualityCheck, RenderedCheck } from "./check.js";
 import { checkIdSchema } from "./findings.js";
+import { createLayoutCheck, LAYOUT_CHECK_ID } from "./layout.js";
 import { createLinksCheck, type LinkSources } from "./links.js";
 import {
   createPluginModuleContractCheck,
@@ -55,6 +58,13 @@ export type LighthouseRunner = (job: AuditJob) => Promise<AuditJobResult>;
 /** The reserved id of the Lighthouse entry. */
 export const LIGHTHOUSE_CHECK_ID = "lighthouse";
 
+/**
+ * Core's rendered checks: they measure only on Lighthouse's pages, so an
+ * open problem of theirs makes the next Stage run Lighthouse again
+ * (ops/quality/lifecycle.ts), as a Lighthouse problem does.
+ */
+export const RENDERED_CHECK_IDS: readonly string[] = [LAYOUT_CHECK_ID];
+
 export type RegisteredCheck =
   | {
       readonly kind: "findings";
@@ -63,6 +73,14 @@ export type RegisteredCheck =
       readonly scope: QualityCheck["scope"];
       readonly source: CheckSource;
       readonly check: QualityCheck;
+    }
+  | {
+      readonly kind: "rendered";
+      readonly id: string;
+      readonly title: string;
+      readonly scope: "rendered";
+      readonly source: CheckSource;
+      readonly check: RenderedCheck;
     }
   | {
       readonly kind: "lighthouse";
@@ -84,15 +102,7 @@ export class CheckRegistry {
    * that silently shadows another would hide its findings.
    */
   register(check: QualityCheck, source: CheckSource): void {
-    const parsed = checkIdSchema.safeParse(check.id);
-    if (!parsed.success) {
-      throw new Error(
-        `quality check id '${check.id}' is invalid: ${parsed.error.issues[0]?.message ?? "bad id"}`,
-      );
-    }
-    if (check.id === LIGHTHOUSE_CHECK_ID || this.#entries.has(check.id)) {
-      throw new Error(`quality check id '${check.id}' is already registered`);
-    }
+    this.#claimId(check.id);
     this.#entries.set(check.id, {
       kind: "findings",
       id: check.id,
@@ -101,6 +111,35 @@ export class CheckRegistry {
       source,
       check,
     });
+  }
+
+  /**
+   * Add a rendered check (check.ts `RenderedCheck`): it runs after
+   * Lighthouse, on the pages the audit browser measured. Throws like
+   * `register`.
+   */
+  registerRendered(check: RenderedCheck, source: CheckSource): void {
+    this.#claimId(check.id);
+    this.#entries.set(check.id, {
+      kind: "rendered",
+      id: check.id,
+      title: check.title,
+      scope: "rendered",
+      source,
+      check,
+    });
+  }
+
+  #claimId(id: string): void {
+    const parsed = checkIdSchema.safeParse(id);
+    if (!parsed.success) {
+      throw new Error(
+        `quality check id '${id}' is invalid: ${parsed.error.issues[0]?.message ?? "bad id"}`,
+      );
+    }
+    if (id === LIGHTHOUSE_CHECK_ID || this.#entries.has(id)) {
+      throw new Error(`quality check id '${id}' is already registered`);
+    }
   }
 
   /** Set the Lighthouse entry (core only; there is exactly one). */
@@ -128,6 +167,11 @@ export class CheckRegistry {
     return this.list().filter((e) => e.kind === "findings");
   }
 
+  /** The rendered checks (what runs after Lighthouse, on its pages). */
+  renderedChecks(): readonly Extract<RegisteredCheck, { kind: "rendered" }>[] {
+    return this.list().filter((e) => e.kind === "rendered");
+  }
+
   /** The Lighthouse entry, or null when this registry has none. */
   lighthouse(): Extract<RegisteredCheck, { kind: "lighthouse" }> | null {
     const e = this.#entries.get(LIGHTHOUSE_CHECK_ID);
@@ -136,13 +180,14 @@ export class CheckRegistry {
 }
 
 /**
- * The checks core ships: Lighthouse and the `structure`, `links`,
+ * The checks core ships: Lighthouse, the `structure`, `links`,
  * `references`, `security-headers`, `render` and `structured-data`
- * findings checks.
+ * findings checks, and the rendered `layout` check.
  *
  * @param options.structure - where the structure check reads module
- *   templates and layouts (required: a core check that silently did not
- *   run would read as "no findings").
+ *   templates and layouts, and the layout check the modules' names
+ *   (required: a core check that silently did not run would read as "no
+ *   findings").
  * @param options.links - where the link check reads modules, layouts,
  *   redirects and the site's own URLs (required, same reason).
  * @param options.references - where the reference-integrity check (#724
@@ -168,5 +213,6 @@ export function createCoreCheckRegistry(options: {
   registry.register(createRenderCheck(options.render), CORE);
   registry.register(createStructuredDataCheck(), CORE);
   registry.register(createPluginModuleContractCheck(options.moduleContract), CORE);
+  registry.registerRendered(createLayoutCheck(options.structure), CORE);
   return registry;
 }

@@ -11,9 +11,15 @@
  *     operation behind a plugin handle is refused for every plugin;
  *   - #1843: a draft-feed subscription to the plugin's own table gets an
  *     item for a main write on main and for a chat write on that chat's
- *     branch (its answer lands on the branch);
+ *     branch (its answer lands on the branch), with its run inputs;
  *   - a draft subscription without the cms_admin receipt is refused, and so
- *     is a manifest that still declares the removed `changeConsumer`.
+ *     is a manifest that still declares the removed `changeConsumer`;
+ *   - #1845: a plugin whose release, approved before the update, still
+ *     declares `changeConsumer`, `pageOutputObserver` and
+ *     `auditFindingsOperation` keeps running
+ *     after it, without them: the error is recorded and shown, Publish live
+ *     refuses with the next step, and its version on the content feed,
+ *     approved by the Owner, clears it.
  *
  * Integration tier against a throwaway Postgres (never the dev DB).
  */
@@ -26,13 +32,18 @@ import {
   activateApprovedExternalPlugin,
   bootstrap,
   drainChangeConsumers,
+  externalArtifactDigest,
+  loadedPlugins,
+  pluginsRunningWithout,
   resetPluginHost,
+  resetPluginHostSync,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
+import { activePluginProblems, describePluginProblems } from "../deploy/plugin-problems.js";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 import { adoptTemplateIntoHomePageType } from "./_template-page-type.js";
@@ -57,6 +68,7 @@ const SCHEMAS = [
   "b1-grows",
   "b1-keyed",
   "b1-legacy",
+  "b1-removed",
 ].map((slug) => `plugin_${slug.replaceAll("-", "_")}`);
 const dropSchemas = () =>
   adapter.withAdminTransaction(system, async (tx) => {
@@ -304,6 +316,9 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
           subscriptions: [
             { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
           ],
+          // Codex on #1845: a subscriber to its own rows alone has no item
+          // kind; its run inputs are read all the same.
+          runInputs: { ownTables: ["seen"] },
         },
       },
       `export default {slug:"${SLUG}",version:"1.0.0",tier:2,operations:{
@@ -312,6 +327,7 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
         // on the call's branch.
         feed: async (_ctx, args) => {
           if (args.feed !== "draft") return undefined;
+          if (!Array.isArray(args.run.ownTables.seen)) throw new Error("its run input did not come");
           const ids = args.ownRowChanges.filter((c) => c.table === "notes" && c.row).map((c) => c.id);
           if (ids.length === 0) return undefined;
           const branch = args.branchId ?? "main";
@@ -550,4 +566,174 @@ describe("the draft feed through the broker (#1729 §5.2, #1843)", () => {
       ),
     ).rejects.toThrow("changeConsumer was removed (#1843): subscribe in contentFeed");
   });
+});
+
+describe("#1845 — an update keeps running an installed plugin whose release declares removed fields", () => {
+  const SLUG = "b1-removed";
+  const manifest = (version: string, feed: boolean) => ({
+    slug: SLUG,
+    version,
+    tier: 2,
+    schema: {},
+    adminSchema: { notes: { body: "text" } },
+    operations: [
+      "add",
+      "count",
+      ...(feed ? ["feed"] : ["onChanges", "rebuild", "findings", "observe"]),
+    ],
+    requestedCapabilities: ["cms_admin_schema", "change_journal", "cms_admin", "page_output"],
+    capabilityReasons: {
+      cms_admin_schema: "Keep notes",
+      change_journal: "Follow its notes",
+      cms_admin: "The draft feed reads through it",
+      page_output: "Read the staged pages",
+    },
+    capabilityConstraints: { cms_admin: { operations: ["modules.list"] } },
+    ...(feed
+      ? {
+          contentFeed: {
+            operation: "feed",
+            subscriptions: [
+              { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "main" },
+            ],
+          },
+        }
+      : {}),
+  });
+  const source = (version: string, feed: boolean) =>
+    `export default {slug:"${SLUG}",version:"${version}",tier:2,operations:{
+      add: async (ctx, args) => ctx.adminQuery.insert("notes", { body: args.body }),
+      count: async (ctx) => ({ n: (await ctx.adminQuery.list("notes", { limit: 100 })).length }),
+      ${feed ? "feed: async () => undefined," : "onChanges: async () => ({}), rebuild: async () => ({}), findings: async () => ({ findings: [] }), observe: async () => ({}),"}
+    }};`;
+  /** What main's release approved: the same artifact with the two fields #1843 removed. */
+  const REMOVED = {
+    changeConsumer: {
+      operationName: "onChanges",
+      rebuildOperationName: "rebuild",
+      kinds: ["page"],
+      ownTables: ["notes"],
+      lines: "main",
+    },
+    auditFindingsOperation: "findings",
+    pageOutputObserver: { operation: "observe" },
+  };
+  /** The superuser: approved artifacts and their receipts are immutable by trigger. */
+  const superuserUrl = () => {
+    const u = new URL("postgres://localhost/cms_admin");
+    u.hostname = process.env.PGHOST ?? "localhost";
+    u.port = process.env.POSTGRES_PORT as string;
+    u.username = process.env.POSTGRES_USER as string;
+    if (process.env.POSTGRES_PASSWORD) u.password = process.env.POSTGRES_PASSWORD;
+    return u.toString();
+  };
+  const main: PluginInvocation = { origin: "worker", actorId: system.actorId };
+  let pluginId = "";
+
+  beforeAll(async () => {
+    ({ pluginId } = await installExternal(manifest("1.0.0", false), source("1.0.0", false)));
+    // The install as main left it: the approved artifact declares both
+    // fields, and its receipts are bound to that artifact's digest.
+    const su = new SQL(superuserUrl());
+    try {
+      await su.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL session_replication_role = replica");
+        const [before] = (await tx`
+          SELECT manifest_json, source_code FROM plugins WHERE id = ${pluginId}::uuid`) as {
+          manifest_json: Record<string, unknown>;
+          source_code: string;
+        }[];
+        if (!before) throw new Error("plugin row missing");
+        await tx`UPDATE plugins SET manifest_json = manifest_json || ${JSON.stringify(REMOVED)}::text::jsonb
+                 WHERE id = ${pluginId}::uuid`;
+        const [after] =
+          (await tx`SELECT manifest_json FROM plugins WHERE id = ${pluginId}::uuid`) as {
+            manifest_json: Record<string, unknown>;
+          }[];
+        const from = externalArtifactDigest(before.manifest_json, before.source_code);
+        const to = externalArtifactDigest(after?.manifest_json, before.source_code);
+        await tx`UPDATE plugin_installation_versions
+                 SET manifest_json = ${JSON.stringify(after?.manifest_json)}::text::jsonb, artifact_digest = ${to}
+                 WHERE plugin_id = ${pluginId}::uuid AND artifact_digest = ${from}`;
+        await tx`UPDATE plugin_capability_grants SET artifact_digest = ${to}
+                 WHERE plugin_id = ${pluginId}::uuid AND artifact_digest = ${from}`;
+        await tx`DELETE FROM plugin_errors WHERE plugin_slug = ${SLUG}`;
+      });
+    } finally {
+      await su.end();
+    }
+    // The update: a new admin process of the release without the fields.
+    resetPluginHost();
+    resetPluginHostSync();
+    await bootstrap({
+      infra: { adapter, registry, lockPluginRow },
+      pluginsRoot,
+      systemActorId: system.actorId,
+    });
+  }, 120_000);
+
+  it("runs, records what it runs without with the next step, and shows it in its health", async () => {
+    expect(loadedPlugins.bySlug(SLUG)?.provenance).toBe("runtime-authored");
+    await run(SLUG, "add", { body: "after the update" }, main);
+    expect(await run<{ n: number }>(SLUG, "count", {}, main)).toEqual({ n: 1 });
+    expect(pluginsRunningWithout().map((p) => [p.slug, p.removed])).toEqual([
+      [SLUG, ["auditFindingsOperation", "changeConsumer", "pageOutputObserver"]],
+    ]);
+    const errors = await adapter.withAdminTransaction(system, (tx) =>
+      tx.execute(sql`
+        SELECT phase, error_class, message FROM plugin_errors WHERE plugin_slug = ${SLUG}`),
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ phase: "register", error_class: "plugin" });
+    const recorded = String((errors[0] as { message: string }).message);
+    for (const part of [
+      "changeConsumer",
+      "auditFindingsOperation",
+      "pageOutputObserver",
+      "submit_plugin",
+    ])
+      expect(recorded).toContain(part);
+    const got = (await call("plugins.get", { slug: SLUG })) as {
+      plugin: {
+        status: string;
+        health: {
+          state: string;
+          runsWithout: { declarations: string[]; reason: string } | null;
+          recentErrors: { message: string }[];
+        };
+      };
+    };
+    expect(got.plugin.status).toBe("active");
+    expect(got.plugin.health.runsWithout?.declarations).toEqual([
+      "auditFindingsOperation",
+      "changeConsumer",
+      "pageOutputObserver",
+    ]);
+    expect(got.plugin.health.runsWithout?.reason).toContain("Ship a version on the content feed");
+    expect(got.plugin.health.recentErrors.map((e) => e.message)).toEqual([recorded]);
+  }, 60_000);
+
+  it("Publish live refuses while it stands, with the next step", async () => {
+    const problems = await adapter.withAdminTransaction(system, (tx) => activePluginProblems(tx));
+    const mine = problems.filter((p) => p.slug === SLUG);
+    expect(mine).toMatchObject([{ slug: SLUG, kind: "runs_without" }]);
+    const refusal = describePluginProblems(mine);
+    expect(refusal).toContain("Publish live is blocked");
+    expect(refusal).toContain("without part of its release");
+    expect(refusal).toContain("submit_plugin");
+  });
+
+  it("its version on the content feed, approved by the Owner, clears it", async () => {
+    await installExternal(manifest("1.0.1", true), source("1.0.1", true));
+    expect(loadedPlugins.bySlug(SLUG)?.version).toBe("1.0.1");
+    expect(pluginsRunningWithout()).toEqual([]);
+    const problems = await adapter.withAdminTransaction(system, (tx) => activePluginProblems(tx));
+    expect(problems.filter((p) => p.slug === SLUG)).toEqual([]);
+    const got = (await call("plugins.get", { slug: SLUG })) as {
+      plugin: { health: { runsWithout: unknown } };
+    };
+    expect(got.plugin.health.runsWithout).toBeNull();
+    // Its notes came along: nothing was lost on the way.
+    expect(await run<{ n: number }>(SLUG, "count", {}, main)).toEqual({ n: 1 });
+  }, 120_000);
 });

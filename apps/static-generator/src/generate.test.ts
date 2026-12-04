@@ -206,29 +206,23 @@ describe("manifestBakesEnvNoindex (promote guard)", () => {
 // empty site behind a success toast.
 describe("zeroPageBuildError", () => {
   it("fails a full staging build with 0 published pages, pointing at bulk publish", () => {
-    const msg = zeroPageBuildError({ pageCount: 0, env: "staging", incremental: false });
+    const msg = zeroPageBuildError({ pageCount: 0, env: "staging" });
     expect(msg).not.toBeNull();
     expect(msg).toContain("0 published pages");
     expect(msg).toContain("set_pages_status_many");
   });
 
   it("fails a full production build with 0 published pages", () => {
-    expect(zeroPageBuildError({ pageCount: 0, env: "production", incremental: false })).toContain(
-      "0 published pages",
-    );
+    expect(zeroPageBuildError({ pageCount: 0, env: "production" })).toContain("0 published pages");
   });
 
   it("allows 0 pages on the dev target (unfiltered debugging surface)", () => {
-    expect(zeroPageBuildError({ pageCount: 0, env: "dev", incremental: false })).toBeNull();
-  });
-
-  it("allows an incremental build matching 0 published pages (a rebuild of draft pages)", () => {
-    expect(zeroPageBuildError({ pageCount: 0, env: "staging", incremental: true })).toBeNull();
+    expect(zeroPageBuildError({ pageCount: 0, env: "dev" })).toBeNull();
   });
 
   it("allows any build with at least one page", () => {
-    expect(zeroPageBuildError({ pageCount: 1, env: "staging", incremental: false })).toBeNull();
-    expect(zeroPageBuildError({ pageCount: 92, env: "production", incremental: false })).toBeNull();
+    expect(zeroPageBuildError({ pageCount: 1, env: "staging" })).toBeNull();
+    expect(zeroPageBuildError({ pageCount: 92, env: "production" })).toBeNull();
   });
 });
 
@@ -241,7 +235,6 @@ describe("missingRootPageError", () => {
       outputPaths: ["startseite/index.html", "pricing/index.html", "blog/a/index.html"],
       rootEligibleSlugs: ["startseite", "pricing", "blog/a"],
       env: "staging",
-      incremental: false,
     });
     expect(msg).not.toBeNull();
     expect(msg).toContain("no page serves the site root");
@@ -257,18 +250,16 @@ describe("missingRootPageError", () => {
         outputPaths: ["index.html", "pricing/index.html"],
         rootEligibleSlugs: ["home", "pricing"],
         env: "production",
-        incremental: false,
       }),
     ).toBeNull();
   });
 
-  it("skips dev builds and incremental builds", () => {
+  it("skips dev builds", () => {
     const args = {
       outputPaths: ["about/index.html"],
       rootEligibleSlugs: ["about"],
     } as const;
-    expect(missingRootPageError({ ...args, env: "dev", incremental: false })).toBeNull();
-    expect(missingRootPageError({ ...args, env: "staging", incremental: true })).toBeNull();
+    expect(missingRootPageError({ ...args, env: "dev" })).toBeNull();
   });
 
   it("skips when no page could claim the root (all locales prefixed)", () => {
@@ -277,7 +268,6 @@ describe("missingRootPageError", () => {
         outputPaths: ["de/index.html", "fr/index.html"],
         rootEligibleSlugs: [],
         env: "production",
-        incremental: false,
       }),
     ).toBeNull();
   });
@@ -288,7 +278,6 @@ describe("missingRootPageError", () => {
       outputPaths: slugs.map((s) => `${s}/index.html`),
       rootEligibleSlugs: slugs,
       env: "staging",
-      incremental: false,
     });
     expect(msg).toContain("page-9");
     expect(msg).not.toContain("page-10");

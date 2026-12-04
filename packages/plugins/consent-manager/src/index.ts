@@ -482,6 +482,12 @@ export default definePlugin<PluginContextTier1>({
         items: "sharedContent",
         lines: "all",
         ownRows: [{ table: "value_hosts", key: "instance_id" }],
+        // An instance deleted while the plugin did not follow (inactive,
+        // or its cursor behind the journal) comes at the end of a full
+        // pass as its deletion would have: its hosts go and its module is
+        // judged again (Codex on #1845). Without it the pass judged the
+        // module with the gone instance's hosts and then only removed them.
+        goneFrom: [{ table: "value_hosts", column: "instance_id" }],
       },
     ],
   },

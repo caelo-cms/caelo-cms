@@ -25,7 +25,9 @@
 
 import { SQL } from "bun";
 import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts";
+import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
+import { CHANGE_CONSUMER_SLUGS } from "./plugins.ts";
 
 /** One statement of a flow, by its normalised text. */
 export interface FlowStatement {
@@ -35,6 +37,36 @@ export interface FlowStatement {
   readonly tempBytes: number;
   readonly ms: number;
   readonly query: string;
+}
+
+/**
+ * A flow's top-level statements by what they are, so a flow's size can be
+ * read as scaffolding, repetition and work:
+ *
+ * - `transactions`: BEGIN, COMMIT and ROLLBACK;
+ * - `settings`: the per-transaction settings (`set_config`, `SET LOCAL`);
+ * - `access`: the branch and permission checks every operation makes
+ *   (`caelo_branch_visible`, the caller's permissions, the session);
+ * - `audit`: audit log inserts;
+ * - `journal`: journal-mark checks and change polls (cache freshness);
+ * - `repeats`: calls of a statement text beyond its first in the flow,
+ *   not counted in the kinds above (the same read asked again, or the same
+ *   write once per row);
+ * - `distinct`: the statement texts left, each counted once.
+ *
+ * `nested` is not part of the sum: calls of statements run inside
+ * triggers and SQL functions (`pg_stat_statements.track = all`), which
+ * cost the database work without a round trip.
+ */
+export interface FlowBreakdown {
+  readonly transactions: number;
+  readonly settings: number;
+  readonly access: number;
+  readonly audit: number;
+  readonly journal: number;
+  readonly repeats: number;
+  readonly distinct: number;
+  readonly nested: number;
 }
 
 /** One flow's database cost. */
@@ -48,7 +80,25 @@ export interface FlowCost {
   readonly execMs: number;
   /** Rows read by sequential scans, per table (the five largest). */
   readonly seqRows: Readonly<Record<string, number>>;
+  /**
+   * Tables the flow read whole: at least a table's worth of rows through
+   * sequential scans, for tables of {@link WHOLE_READ_MIN_ROWS} rows or
+   * more. The budget names the ones each flow may read whole.
+   */
+  readonly wholeReads: readonly string[];
+  /**
+   * Per table read whole, the statements that name it, the most rows
+   * first (five): which one read it is in their plans (`plan-scans.ts`),
+   * but a cheap scan of a small table is never among {@link top}.
+   */
+  readonly wholeReadStatements?: Readonly<
+    Record<string, readonly { calls: number; rows: number; buffers: number; query: string }[]>
+  >;
   readonly top: readonly FlowStatement[];
+  /** What the statements are, by kind ({@link FlowBreakdown}). */
+  readonly breakdown: FlowBreakdown;
+  /** The statements sent most often (the thirty with the most calls). */
+  readonly topByCalls: readonly { readonly calls: number; readonly query: string }[];
   /**
    * Statements whose planned cost is above `jit_above_cost` (100,000 by
    * default): with `jit = on` Postgres compiles each execution of them.
@@ -72,6 +122,38 @@ function arg(flag: string, fallback?: string): string {
 }
 
 const BLOCK_BYTES = 8192;
+/** What starts a flow's marker statement in the server log (plan-scans.ts). */
+export const FLOW_MARKER = "caelo-flow: ";
+
+/** The plugin host renews its runtime heartbeat at a request's start once it is this old. */
+const HEARTBEAT_REFRESH_SECONDS = 30;
+/**
+ * A flow's requests are done within this many seconds of its start (all
+ * but the Stages of the larger site): it starts with a heartbeat young
+ * enough that none comes due in that time.
+ */
+const FLOW_WINDOW_SECONDS = 10;
+/**
+ * How long the admin is quiet before table statistics are reset or read.
+ * A backend sends its table counters (`pg_stat_user_tables`) at most once
+ * a second; what it counted after its last send goes out once it has been
+ * idle for 10 s (`PGSTAT_IDLE_INTERVAL`, pgstat.c). So the last whole
+ * reads of a busy flow arrived after the profiler had read that flow, and
+ * landed in the next one: in run 46751395833 the undo at 3,620 pages
+ * "read" `pages` and `page_terms` whole, which the Stage before it does
+ * and the undo does not. Measured on Postgres 17: a backend that ran
+ * reads for 1.5 s had the last third of them counted 9.6 s after it went
+ * idle. `pg_stat_statements` counts at each statement's end, without lag.
+ */
+const STATS_FLUSH_MS = 11_000;
+/** A table smaller than this is not a whole read worth a name: the planner scans it by choice. */
+const WHOLE_READ_MIN_ROWS = 1000;
+/** How long the admin is quiet before the next write of a flow that settles between its writes. */
+const STEP_QUIET_MS = 1500;
+/** A Stage that has not finished after this long fails the profile. */
+const STAGE_TIMEOUT_MS = 20 * 60 * 1000;
+/** The draft feed's first full passes that have not ended after this long fail the profile. */
+const DRAFT_PASS_TIMEOUT_MS = 20 * 60 * 1000;
 /** Postgres's default `jit_above_cost`. */
 const JIT_ABOVE_COST = 100_000;
 
@@ -81,12 +163,33 @@ async function main(): Promise<void> {
   const out = arg("--out", "");
   const baselinePath = arg("--baseline", "");
   const quietMs = Number(arg("--quiet-ms", "3000"));
+  if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
+    throw new Error(
+      "profile-flows.ts resets the server's statistics as a superuser, writes through MCP and runs real Stages: point it at the seeded throwaway install and set CAELO_SCALE_GATE_THROWAWAY_DB=1",
+    );
+  }
   const superUrl = process.env.PG_SUPERUSER_URL;
   const secret = process.env.CAELO_INTERNAL_SECRET;
   if (!superUrl || !secret)
     throw new Error("PG_SUPERUSER_URL and CAELO_INTERNAL_SECRET are required");
   const pg = new SQL(superUrl, { max: 1 });
   await pg.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+  // The profiler's own statements (its waits, its checks, this role's) are
+  // no part of any flow: only what the admin's roles sent is counted.
+  const own = (await pg`SELECT oid::text AS oid FROM pg_roles WHERE rolname = current_user`) as {
+    oid: string;
+  }[];
+  const ownRole = Number(own[0]?.oid ?? 0);
+  // Rows per table, counted once: what "read whole" is measured against.
+  const tableRows = new Map<string, number>();
+  for (const t of (await pg`
+    SELECT schemaname || '.' || relname AS t FROM pg_stat_user_tables`) as { t: string }[]) {
+    const [schema, name] = t.t.split(".") as [string, string];
+    const n = (await pg.unsafe(`SELECT count(*)::bigint AS n FROM "${schema}"."${name}"`)) as {
+      n: string;
+    }[];
+    tableRows.set(t.t, Number(n[0]?.n ?? 0));
+  }
 
   const editor = fixture.editors[0];
   const token = fixture.mcpTokens[0];
@@ -119,28 +222,107 @@ async function main(): Promise<void> {
     }
   };
 
-  /** Wait until no statement of the admin has run for `quietMs`. */
-  const quiet = async (): Promise<void> => {
-    let last = -1;
-    let since = Date.now();
+  // The admin's statement count as last seen, and when it last changed:
+  // kept across waits, so a wait for a quiet the admin has already kept
+  // since an earlier one costs nothing.
+  let seenCalls = -1;
+  let seenChangeAt = Date.now();
+  /** Wait until no statement of the admin has run for `ms` (default `quietMs`). */
+  const quiet = async (ms = quietMs): Promise<void> => {
     for (;;) {
       const r = (await pg`
         SELECT COALESCE(sum(calls), 0)::bigint AS n FROM pg_stat_statements
-         WHERE query NOT ILIKE '%pg_stat_statements%'`) as { n: string }[];
+         WHERE userid <> ${ownRole}`) as { n: string }[];
       const n = Number(r[0]?.n ?? 0);
-      if (n !== last) {
-        last = n;
-        since = Date.now();
-      } else if (Date.now() - since >= quietMs) return;
+      if (n !== seenCalls) {
+        seenCalls = n;
+        seenChangeAt = Date.now();
+      } else if (Date.now() - seenChangeAt >= ms) return;
       await Bun.sleep(250);
+    }
+  };
+
+  /**
+   * Keep the plugin host's heartbeat out of the flow. Every admin request
+   * starts by confirming the plugin runtime rows once they are 30 s old
+   * (plugin-host `refreshRuntimeHeartbeat`, 7 statements), so the refresh
+   * lands in whichever flow is running when it comes due. A flow starts
+   * with a heartbeat that stays younger than 30 s for the next
+   * {@link FLOW_WINDOW_SECONDS}: when it would not, wait until it is due,
+   * let an unmeasured request renew it, and let that request's table
+   * statistics arrive before the flow's are reset. A flow longer than
+   * that (a Stage of the larger site) still holds one; that is the flow's
+   * own time, not chance.
+   */
+  const settleHeartbeat = async (): Promise<void> => {
+    for (let i = 0; i < 4; i += 1) {
+      const r = (await pg`
+        SELECT extract(epoch FROM now() - max(heartbeat_at))::float8 AS age
+          FROM plugin_runtime`) as { age: number | null }[];
+      const age = r[0]?.age;
+      if (age === null || age === undefined) return;
+      if (age + FLOW_WINDOW_SECONDS < HEARTBEAT_REFRESH_SECONDS) return;
+      if (age < HEARTBEAT_REFRESH_SECONDS + 0.5) {
+        await Bun.sleep((HEARTBEAT_REFRESH_SECONDS + 0.5 - age) * 1000);
+      }
+      await get("/api/notifications");
+      await quiet(STATS_FLUSH_MS);
+    }
+    throw new Error("the plugin runtime heartbeat did not renew: is the plugin host running?");
+  };
+
+  /**
+   * #1843 — every draft-feed subscriber's first full pass ends before the
+   * first flow. The fixture activates the shipped plugins, and a plugin
+   * that follows the draft feed passes every module, instance, list and
+   * page of main once after activation, ten chunks per drain. Until it
+   * ends, each drain a flow's write wakes runs ten more chunks of it, and
+   * the flow measures the plugin's activation instead of its own work (run
+   * 46954845786: an edit turn of 6,041 statements, 80 chunks of the pass,
+   * where the turn itself is about 855). Each drain is woken as a journal
+   * write wakes it (NOTIFY on the journal's channel), never by the tick,
+   * so the tick flows still find their tasks due.
+   */
+  const settleDraftPasses = async (): Promise<void> => {
+    const started = Date.now();
+    for (let drains = 0; ; drains += 1) {
+      const [state] = (await pg.begin(async (tx) => {
+        // change_consumers is system-scoped (RLS, migration 0430).
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        return tx`
+          SELECT count(*)::int AS registered,
+                 count(*) FILTER (WHERE rebuild_pending OR page_target IS NOT NULL)::int AS passing
+            FROM change_consumers WHERE name LIKE 'feed:%'`;
+      })) as { registered: number; passing: number }[];
+      if (state && state.registered >= CHANGE_CONSUMER_SLUGS.length && state.passing === 0) {
+        console.log(
+          `[flow] the draft feed's first passes ended after ${drains} drains, ${Math.round((Date.now() - started) / 1000)} s (not a flow)`,
+        );
+        return;
+      }
+      if (Date.now() - started > DRAFT_PASS_TIMEOUT_MS)
+        throw new Error(
+          `the draft feed's first passes did not end within ${DRAFT_PASS_TIMEOUT_MS / 60_000} min: ${state?.registered ?? 0} of ${CHANGE_CONSUMER_SLUGS.length} subscribers registered, ${state?.passing ?? 0} still passing`,
+        );
+      await pg.unsafe(`NOTIFY ${JOURNAL_CHANNEL}`);
+      await quiet(STEP_QUIET_MS);
     }
   };
 
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
-    await quiet();
+    // Everything before the flow has sent its table statistics, so none
+    // of it is counted after the reset.
+    await quiet(STATS_FLUSH_MS);
+    await settleHeartbeat();
     await pg`SELECT pg_stat_statements_reset()`;
+    // The reset is not the admin's doing: the wait after the flow starts
+    // from the admin's own last statement.
+    seenCalls = 0;
     await pg`SELECT pg_stat_reset()`;
+    // A marker in the server log: with auto_explain on, plan-scans.ts
+    // reads which flow each logged plan belongs to from it.
+    await pg.unsafe(`SELECT '${FLOW_MARKER}${name.replace(/'/g, "")}' AS flow`);
     const t0 = performance.now();
     let note: string | undefined;
     try {
@@ -149,39 +331,90 @@ async function main(): Promise<void> {
       note = `failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500);
     }
     const wallMs = Math.round(performance.now() - t0);
-    await quiet();
-    // Table statistics reach the views about a second after the backend idles.
-    await Bun.sleep(1200);
+    // The change consumers the flow woke are done, and every backend has
+    // sent the table statistics of the flow.
+    await quiet(STATS_FLUSH_MS);
     const total = (await pg`
       SELECT COALESCE(sum(calls) FILTER (WHERE toplevel), 0)::bigint AS statements,
              COALESCE(sum(rows) FILTER (WHERE toplevel), 0)::bigint AS rows,
              COALESCE(sum(shared_blks_hit + shared_blks_read) FILTER (WHERE toplevel), 0)::bigint AS buffers,
              COALESCE(sum(temp_blks_written) FILTER (WHERE toplevel), 0)::bigint AS temp,
              COALESCE(sum(total_exec_time) FILTER (WHERE toplevel), 0)::float8 AS ms
-        FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%'`) as Record<
-      string,
-      string | number
-    >[];
+        FROM pg_stat_statements WHERE userid <> ${ownRole}`) as Record<string, string | number>[];
     const top = (await pg`
       SELECT calls::bigint AS calls, rows::bigint AS rows,
              (shared_blks_hit + shared_blks_read)::bigint AS buffers,
              temp_blks_written::bigint AS temp, total_exec_time::float8 AS ms,
              left(regexp_replace(query, '\\s+', ' ', 'g'), 400) AS query
         FROM pg_stat_statements
-       WHERE toplevel AND query NOT ILIKE '%pg_stat_statements%'
+       WHERE toplevel AND userid <> ${ownRole}
        ORDER BY shared_blks_hit + shared_blks_read DESC LIMIT 8`) as Record<
       string,
       string | number
     >[];
-    const seq = (await pg`
+    const kinds = (await pg`
+      WITH st AS (
+        SELECT toplevel, calls,
+               CASE
+                 WHEN query ~* '^\\s*(begin|commit|rollback|start transaction)' THEN 'transactions'
+                 WHEN query ~* '^\\s*select\\s+set_config' OR query ~* '^\\s*set\\s+local' THEN 'settings'
+                 WHEN query ~* 'caelo_branch_visible|FROM user_roles ur|FROM sessions s' THEN 'access'
+                 WHEN query ~* '^\\s*insert into audit_events' THEN 'audit'
+                 WHEN query ~* 'pg_current_snapshot|FROM entity_changes' THEN 'journal'
+                 ELSE 'other'
+               END AS kind
+          FROM pg_stat_statements WHERE userid <> ${ownRole})
+      SELECT COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'transactions'), 0)::bigint AS transactions,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'settings'), 0)::bigint AS settings,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'access'), 0)::bigint AS access,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'audit'), 0)::bigint AS audit,
+             COALESCE(sum(calls) FILTER (WHERE toplevel AND kind = 'journal'), 0)::bigint AS journal,
+             COALESCE(sum(calls - 1) FILTER (WHERE toplevel AND kind = 'other'), 0)::bigint AS repeats,
+             COALESCE(count(*) FILTER (WHERE toplevel AND kind = 'other'), 0)::bigint AS distinct_statements,
+             COALESCE(sum(calls) FILTER (WHERE NOT toplevel), 0)::bigint AS nested
+        FROM st`) as Record<string, string>[];
+    const byCalls = (await pg`
+      SELECT calls::bigint AS calls, left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
+        FROM pg_stat_statements
+       WHERE toplevel AND userid <> ${ownRole}
+       ORDER BY calls DESC, query LIMIT 30`) as { calls: string; query: string }[];
+    const seqAll = (await pg`
       SELECT schemaname || '.' || relname AS t, seq_tup_read::bigint AS n
-        FROM pg_stat_user_tables WHERE seq_tup_read > 0 ORDER BY seq_tup_read DESC LIMIT 5`) as {
+        FROM pg_stat_user_tables WHERE seq_tup_read > 0 ORDER BY seq_tup_read DESC`) as {
       t: string;
       n: string;
     }[];
+    const seq = seqAll.slice(0, 5);
+    const wholeReads = seqAll
+      .filter((r) => {
+        const rows = tableRows.get(r.t) ?? 0;
+        return rows >= WHOLE_READ_MIN_ROWS && Number(r.n) >= rows;
+      })
+      .map((r) => r.t.replace(/^public\./, ""))
+      .sort();
+    const wholeReadStatements: Record<
+      string,
+      { calls: number; rows: number; buffers: number; query: string }[]
+    > = {};
+    for (const table of wholeReads) {
+      const name = table.split(".").at(-1) as string;
+      const named = (await pg`
+        SELECT calls::bigint AS calls, rows::bigint AS rows,
+               (shared_blks_hit + shared_blks_read)::bigint AS buffers,
+               left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
+          FROM pg_stat_statements
+         WHERE userid <> ${ownRole} AND query ~* ${`\\m${name}\\M`}
+         ORDER BY rows DESC LIMIT 5`) as Record<string, string | number>[];
+      wholeReadStatements[table] = named.map((n) => ({
+        calls: Number(n.calls),
+        rows: Number(n.rows),
+        buffers: Number(n.buffers),
+        query: String(n.query),
+      }));
+    }
     const planned = (await pg`
       SELECT calls::bigint AS calls, query FROM pg_stat_statements
-       WHERE toplevel AND query NOT ILIKE '%pg_stat_statements%'
+       WHERE toplevel AND userid <> ${ownRole}
          AND query ~* '^\\s*(select|with|insert|update|delete)'`) as {
       calls: string;
       query: string;
@@ -200,7 +433,19 @@ async function main(): Promise<void> {
     }
     overJit.sort((a, b) => b.cost - a.cost);
     const t = total[0] ?? {};
+    const k = kinds[0] ?? {};
     flows[name] = {
+      breakdown: {
+        transactions: Number(k.transactions ?? 0),
+        settings: Number(k.settings ?? 0),
+        access: Number(k.access ?? 0),
+        audit: Number(k.audit ?? 0),
+        journal: Number(k.journal ?? 0),
+        repeats: Number(k.repeats ?? 0),
+        distinct: Number(k.distinct_statements ?? 0),
+        nested: Number(k.nested ?? 0),
+      },
+      topByCalls: byCalls.map((c) => ({ calls: Number(c.calls), query: c.query })),
       jit: {
         statements: overJit.length,
         calls: overJit.reduce((sum, o) => sum + o.calls, 0),
@@ -218,6 +463,8 @@ async function main(): Promise<void> {
       tempBytes: Number(t.temp ?? 0) * BLOCK_BYTES,
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
+      wholeReads,
+      ...(wholeReads.length > 0 ? { wholeReadStatements } : {}),
       top: top.map((s) => ({
         calls: Number(s.calls),
         rows: Number(s.rows),
@@ -253,6 +500,7 @@ async function main(): Promise<void> {
   if (!opened.ok) throw new Error(`MCP session: HTTP ${opened.status} ${await opened.text()}`);
   chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
   await tool("list_plugins", {});
+  await settleDraftPasses();
 
   await flow("editor page load (3 pages)", async () => {
     for (let i = 1; i <= 3; i += 1)
@@ -261,7 +509,7 @@ async function main(): Promise<void> {
   });
   await flow("notifications and open changes (the editor's side panels)", async () => {
     await get("/api/notifications");
-    await get("/content/changes").catch(() => undefined);
+    await get("/content/changes");
     return undefined;
   });
   await flow("preview on the draft (3 pages, first render)", async () => {
@@ -277,10 +525,25 @@ async function main(): Promise<void> {
     return undefined;
   });
   await flow("agent reads (context, page list, one page)", async () => {
-    await tool("caelo_get_context", {}).catch(() => undefined);
+    // The agent's first call: the site model, playbook and skills index
+    // (`caelo_get_context` of the MCP server is this endpoint, not a tool).
+    const context = await fetch(`${baseUrl}/api/mcp/context`, {
+      method: "POST",
+      headers: mcp,
+      body: "{}",
+    });
+    if (!context.ok) {
+      throw new Error(`context: HTTP ${context.status} ${(await context.text()).slice(0, 300)}`);
+    }
+    await context.text();
     await tool("list_pages", { limit: 50 });
     await tool("inspect_page_render", { pageId: page(4).id });
-    await tool("list_content_instances", { limit: 50 }).catch(() => undefined);
+    // Not in the flow: `list_content_instances`. The tool reads every
+    // instance of the site with its usage and ranks them in memory
+    // (#1269), and on the 3,620-page fixture (168,000 instances) that
+    // outlasts the transaction's idle timeout on a CI runner (81 s): the
+    // call fails. The rows-read gate holds its growth with a ceiling until
+    // the list is bounded; here it would be a flow that cannot pass.
     await tool("list_lists", {});
     return undefined;
   });
@@ -301,15 +564,20 @@ async function main(): Promise<void> {
         ],
       });
       edited.push(page(i).id);
+      // Each write's change consumers finish before the next write: how
+      // many drain rounds four quick writes share is a matter of timing
+      // (six to eight, 65 statements apart), and one round per write is
+      // what the flow costs at most.
+      await quiet(STEP_QUIET_MS);
     }
     await tool("update_pages_many", {
       items: [{ pageId: page(5).id, title: "Retitled by the flow profile" }],
-    }).catch((e) => console.log(`[flow] update_pages_many: ${String(e).slice(0, 200)}`));
+    });
     return undefined;
   });
   await flow("agent translation step (create_variant + content)", async () => {
     const source = fixture.untranslated[0];
-    if (!source) return "no untranslated page left";
+    if (!source) throw new Error("the fixture has no untranslated page");
     const slug = `${source.path.replace(/^\//, "")}-de`;
     const created = await tool("create_variant", {
       sourcePageId: source.id,
@@ -319,7 +587,12 @@ async function main(): Promise<void> {
     const variantId = /"(?:pageId|variantPageId|newPageId)"\s*:\s*"([0-9a-f-]{36})"/.exec(
       created,
     )?.[1];
-    if (!variantId) return `create_variant answered without a page id: ${created.slice(0, 200)}`;
+    if (!variantId) {
+      throw new Error(`create_variant answered without a page id: ${created.slice(0, 200)}`);
+    }
+    // As in the edit turn: the variant's change consumers finish before
+    // the content write, so the two writes never share drain rounds.
+    await quiet(STEP_QUIET_MS);
     await tool("set_page_module_content_many", {
       items: [
         {
@@ -332,7 +605,8 @@ async function main(): Promise<void> {
     });
     return undefined;
   });
-  await flow("scheduler tick", async () => {
+  let lastTickKeys: string[] = [];
+  const tick = async (): Promise<string> => {
     const res = await fetch(`${baseUrl}/api/internal/scheduler/tick`, {
       method: "POST",
       headers: {
@@ -342,19 +616,136 @@ async function main(): Promise<void> {
       body: "{}",
     });
     const text = await res.text();
-    if (!res.ok) return `tick answered HTTP ${res.status}: ${text.slice(0, 300)}`;
+    if (!res.ok) throw new Error(`tick answered HTTP ${res.status}: ${text.slice(0, 300)}`);
     const ran = (JSON.parse(text) as { ran?: { key: string; outcome: string }[] }).ran ?? [];
+    lastTickKeys = ran.map((r) => r.key).sort();
     const failed = ran.filter((r) => r.outcome !== "ok");
-    return `${ran.length} tasks${failed.length ? `, not ok: ${failed.map((f) => `${f.key} ${f.outcome}`).join(", ")}` : ""}`;
-  });
-  await flow("Stage (merge, staging build, finish)", async () => {
-    const answer = await tool("stage_changes", {});
-    for (let i = 0; i < 600; i += 1) {
-      const status = await tool("get_stage_status", {}).catch(() => "");
-      if (!/running|pending|queued|in progress/i.test(status)) break;
-      await Bun.sleep(1000);
+    if (failed.length > 0) {
+      throw new Error(`tick: ${failed.map((f) => `${f.key} ${f.outcome}`).join(", ")}`);
     }
-    return answer.replace(/\s+/g, " ").slice(0, 300);
+    return `${ran.length} tasks`;
+  };
+  await flow("scheduler tick", tick);
+  // The idle tick: only the tasks that run on every tick. Which those are
+  // is what three ticks in a row all ran (a cron worker's minute cannot
+  // turn three times in a few seconds). Every other task is then put an
+  // hour off in the due-table and those are made due, so the measured
+  // tick finds the same due set whatever the clock says: without that, a
+  // per-minute plugin worker coming due between the last unmeasured tick
+  // and the measured one made the flow cost 57 statements more, about
+  // once in nine runs.
+  let everyTick: string[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    await tick();
+    everyTick = i === 0 ? lastTickKeys : everyTick.filter((k) => lastTickKeys.includes(k));
+  }
+  if (everyTick.length === 0) throw new Error("no task ran on three ticks in a row");
+  await quiet();
+  const everyTickLiteral = `{${everyTick.map((k) => `"${k.replace(/(["\\])/g, "\\$1")}"`).join(",")}}`;
+  await pg`
+    UPDATE scheduled_tasks
+       SET lease_holder = NULL, lease_until = NULL,
+           next_due_at = CASE WHEN task_key = ANY(${everyTickLiteral}::text[])
+                              THEN now() - interval '1 second'
+                              ELSE now() + interval '1 hour' END`;
+  await flow("scheduler tick with nothing due", async () => {
+    const answer = await tick();
+    if (lastTickKeys.join() !== everyTick.join()) {
+      throw new Error(
+        `the idle tick ran ${lastTickKeys.join(", ")}; expected ${everyTick.join(", ")}`,
+      );
+    }
+    return answer;
+  });
+  // A Stage counts when it has finished. `stage_changes` answers "still
+  // running" after about a minute, and the build may pause the database
+  // for longer than the quiet wait: the build order and the run it built
+  // say when the Stage is done and how it ended.
+  const stage = async (): Promise<string> => {
+    const before = (await pg`SELECT clock_timestamp() AS t`) as { t: Date }[];
+    const since = before[0]?.t ?? new Date(0);
+    const answer = await tool("stage_changes", {});
+    const deadline = Date.now() + STAGE_TIMEOUT_MS;
+    for (;;) {
+      const orders = (await pg`
+        SELECT count(*)::int AS n, count(*) FILTER (WHERE state <> 'done')::int AS open
+          FROM build_orders WHERE created_at >= ${since}`) as { n: number; open: number }[];
+      const runs = (await pg`
+        SELECT status, page_count, error_message FROM deploy_runs
+         WHERE build_kind = 'site' AND started_at >= ${since}
+         ORDER BY started_at DESC LIMIT 1`) as {
+        status: string;
+        page_count: number | null;
+        error_message: string | null;
+      }[];
+      const run = runs[0];
+      if (
+        run &&
+        (orders[0]?.open ?? 0) === 0 &&
+        run.status !== "pending" &&
+        run.status !== "running"
+      ) {
+        if (run.status !== "succeeded") {
+          throw new Error(
+            `the Stage's build ${run.status}: ${run.error_message ?? "no reason recorded"}`,
+          );
+        }
+        if ((run.page_count ?? 0) < fixture.pages) {
+          throw new Error(`the Stage built ${run.page_count} pages; the site has ${fixture.pages}`);
+        }
+        return `${run.page_count} pages; ${answer.replace(/\s+/g, " ").slice(0, 200)}`;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`the Stage did not finish within ${STAGE_TIMEOUT_MS / 60_000} minutes`);
+      }
+      await Bun.sleep(500);
+    }
+  };
+  await flow("Stage (the first after seeding: merge, staging build, finish)", stage);
+  // The change is written outside the measured flow, and the plugins'
+  // change consumers settle before the Stage starts (`flow` waits).
+  await tool("set_page_module_content_many", {
+    items: [
+      {
+        pageId: page(8).id,
+        blockName: "content",
+        position: 0,
+        contentValues: { heading: "One page changed", body: "<p>Only this page changed.</p>" },
+      },
+    ],
+  });
+  await flow("Stage (one page changed)", stage);
+  const articleModule = (await pg`
+    SELECT id::text AS id FROM modules WHERE slug = 'sg-article' AND deleted_at IS NULL`) as {
+    id: string;
+  }[];
+  const moduleId = articleModule[0]?.id;
+  if (!moduleId) throw new Error("the fixture has no sg-article module");
+  await tool("update_modules_many", {
+    items: [
+      {
+        moduleId,
+        html: '<article class="changed"><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
+      },
+    ],
+  });
+  await flow("Stage (one shared module changed, used on every page)", stage);
+  // Undo: one unstaged change of this chat (written outside the measured
+  // flow), taken back. What it reads of the draft is this chat's pending
+  // work, not the branch's history.
+  await tool("set_page_module_content_many", {
+    items: [
+      {
+        pageId: page(9).id,
+        blockName: "content",
+        position: 0,
+        contentValues: { heading: "To be undone", body: "<p>This change is undone.</p>" },
+      },
+    ],
+  });
+  await flow("undo (this chat's one unstaged change)", async () => {
+    const answer = await tool("undo_this_chat", {});
+    return answer.replace(/\s+/g, " ").slice(0, 200);
   });
 
   const lines = [
@@ -380,7 +771,17 @@ async function main(): Promise<void> {
   console.log(lines.join("\n"));
   if (out) await Bun.write(out, JSON.stringify(flows, null, 2));
   await pg.end();
+  // A failed step makes its flow cheaper: the profile is written for the
+  // record and the run fails.
+  const failed = Object.entries(flows).filter(([, f]) => f.note?.startsWith("failed"));
+  if (failed.length > 0) {
+    throw new Error(
+      `${failed.length} flow(s) failed:\n${failed.map(([name, f]) => `${name}: ${f.note}`).join("\n")}`,
+    );
+  }
 }
 
-await main();
-process.exit(0);
+if (import.meta.main) {
+  await main();
+  process.exit(0);
+}

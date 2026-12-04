@@ -5,8 +5,9 @@
  * takes it.
  *
  * The generator hands every served file to the admin as a base64 JSON line
- * (static-generator cli.ts). A few of them grow with the site: the sitemap,
- * the routing manifest and the render deps were 6.4 MB together at 10k pages.
+ * (static-generator cli.ts). A few of them grow with the site: the sitemap
+ * and the routing manifest (with the render deps builds wrote until #1812,
+ * 6.4 MB together at 10k pages).
  * While its upload ran, the admin held each of them about four and a half
  * times: the line (built by appending every chunk to one string, whose rest
  * kept the line alive), the event's base64 text, the decoded bytes and the
@@ -136,6 +137,7 @@ const upload = {
     whileHeld = live();
     taken = file.body.byteLength;
   },
+  describe() {},
   async abort() {},
 };
 const outcome = await runGenerator({}, {}, ${JSON.stringify(CTX)}, {
@@ -211,6 +213,7 @@ describe("runGenerator — a streamed file in the admin (#1271)", () => {
       async put(file) {
         taken = Buffer.from(file.body);
       },
+      describe() {},
       async abort() {},
     };
     const outcome = await runGenerator(

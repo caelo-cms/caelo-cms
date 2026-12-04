@@ -8,12 +8,21 @@ export {
   type AssetReferences,
   assetSourcePath,
   BUILD_INTERNAL_FILES,
+  parseAssetReferences,
   readAssetReferences,
 } from "./asset-references.js";
+// #1877 — where a build's files go, and a bounded window of files in flight.
+export {
+  type BuildFileWrite,
+  type BuildOutput,
+  FilesInFlight,
+} from "./build-output.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
-  bodyContentDigest,
+  type BodyDigests,
+  bodyContentDigests,
   pageContentFingerprint,
+  pageContentFingerprintV1,
   pluginRegionsDigest,
 } from "./content-fingerprint.js";
 export { ContentStates, type FeedEntry } from "./content-states.js";
@@ -77,7 +86,11 @@ export {
   digestFile,
   digestProfile,
   digestStream,
+  gzipHostingBytes,
+  HOSTING_GZIP_LEVEL,
+  hostingChunks,
   hostingGzip,
+  hostingGzipOf,
   type PublishedDigest,
 } from "./published-digest.js";
 // #1454 — the CSP a build derives from its pages and plugin sources, for a
@@ -90,3 +103,6 @@ export {
   prepareSeoPass,
   readSeoSettings,
 } from "./seo-pass.js";
+// #1877 — the mirror into `current/` by hard links; the self-hosted
+// publisher's promote, rollback and plugin-data releases use it too.
+export { type SyncSummary, syncContents } from "./sync-contents.js";

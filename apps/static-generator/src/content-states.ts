@@ -8,12 +8,15 @@
  * the fingerprint of what it shows and the date that last changed. A build
  * compares every indexable page it renders with that record:
  *
- *  - same URL and fingerprint — unchanged, it keeps its date;
+ *  - same URL and fingerprint — unchanged, it keeps its date. Fingerprints
+ *    compare under the formula the live row was made with
+ *    (`FINGERPRINT_VERSION`): the same content under an older one is
+ *    `rehashed`, keeps its date and is not announced (#1900);
  *  - otherwise `changed` / `moved` / `added`, dated `publishAt` (the run's
  *    start, the same instant `first_published_at` uses, so the dates in the
  *    feed, the sitemap and the database agree);
  *  - a page live before but not among them (unpublished, deleted, noindex)
- *    is `removed` — known only to a full build;
+ *    is `removed`: a build renders every page of its target (#1812);
  *  - while the record is still empty (the first builds after the feed
  *    shipped), a page that was live already is the `baseline`: it keeps
  *    `pages.updated_at` as its date and is not announced.
@@ -24,17 +27,16 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { FEED_ENTRY_LIMIT, type PageChange } from "@caelo-cms/shared";
+import { FEED_ENTRY_LIMIT, FINGERPRINT_VERSION, type PageChange } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
 /** A page's live state: `url` null when it is no longer live. */
-interface LiveState {
+export interface LiveState {
   readonly url: string | null;
   readonly fingerprint: string | null;
+  /** The formula that made `fingerprint` (`FINGERPRINT_VERSION` when current). */
+  readonly fingerprintVersion: number;
   readonly pluginFingerprint: string | null;
-  /** What its feed entry shows, as published; null when not live. */
-  readonly title: string | null;
-  readonly summary: string | null;
   readonly changedAt: string;
 }
 
@@ -43,9 +45,16 @@ export interface RecordedPage {
   readonly pageId: string;
   /** Its public URL (the canonical). */
   readonly url: string;
+  /** Its fingerprint under the current formula (`FINGERPRINT_VERSION`). */
   readonly fingerprint: string;
+  /**
+   * Its fingerprint under each older formula a live row may still carry
+   * (`pageContentFingerprintV1` for version 1), by version.
+   */
+  readonly legacyFingerprints: Readonly<Record<number, string>>;
   /** What the plugins baked into the page show (`pluginRegionsDigest`); null: none. */
   readonly pluginFingerprint: string | null;
+  /** The `<title>` it is published with: what its feed entry shows. */
   readonly title: string;
   /** The meta description ("" when none). */
   readonly summary: string;
@@ -87,19 +96,15 @@ export class ContentStates {
     private readonly live: ReadonlyMap<string, LiveState>,
     /** The run's start: the date of every page this build changes (and first publishes). */
     readonly publishAt: string,
-    private readonly full: boolean,
   ) {}
 
   /**
    * Read the live record as it stands now (one statement over the log, its
    * newest row per page).
-   *
-   * @param full - true when the build renders every published page: only
-   *   then does a page missing from it count as removed.
    */
   static async load(
     tx: TransactionRunner,
-    args: { readonly publishAt: string; readonly full: boolean },
+    args: { readonly publishAt: string },
   ): Promise<ContentStates> {
     const head = (
       (await tx.execute(sql`SELECT max(id)::text AS head FROM live_page_versions`)) as unknown as {
@@ -111,7 +116,7 @@ export class ContentStates {
     if (base !== null) {
       const rows = (await tx.execute(sql`
         SELECT DISTINCT ON (page_id) page_id::text AS page_id, url, fingerprint,
-               plugin_fingerprint, title, summary, changed_at
+               fingerprint_version, plugin_fingerprint, changed_at
         FROM live_page_versions
         WHERE id <= ${base}
         ORDER BY page_id, id DESC
@@ -119,23 +124,21 @@ export class ContentStates {
         page_id: string;
         url: string | null;
         fingerprint: string | null;
+        fingerprint_version: number | string;
         plugin_fingerprint: string | null;
-        title: string | null;
-        summary: string | null;
         changed_at: string | Date;
       }[];
       for (const r of rows) {
         live.set(r.page_id, {
           url: r.url,
           fingerprint: r.fingerprint,
+          fingerprintVersion: Number(r.fingerprint_version),
           pluginFingerprint: r.plugin_fingerprint,
-          title: r.title,
-          summary: r.summary,
           changedAt: iso(r.changed_at),
         });
       }
     }
-    return ContentStates.fromRecord({ base, live, publishAt: args.publishAt, full: args.full });
+    return ContentStates.fromRecord({ base, live, publishAt: args.publishAt });
   }
 
   /**
@@ -144,21 +147,10 @@ export class ContentStates {
    */
   static fromRecord(args: {
     readonly base: number | null;
-    readonly live: ReadonlyMap<
-      string,
-      {
-        readonly url: string | null;
-        readonly fingerprint: string | null;
-        readonly pluginFingerprint: string | null;
-        readonly title: string | null;
-        readonly summary: string | null;
-        readonly changedAt: string;
-      }
-    >;
+    readonly live: ReadonlyMap<string, LiveState>;
     readonly publishAt: string;
-    readonly full: boolean;
   }): ContentStates {
-    return new ContentStates(args.base, args.live, iso(args.publishAt), args.full);
+    return new ContentStates(args.base, args.live, iso(args.publishAt));
   }
 
   /** Record one indexable page (page 1 of a paginated overview). */
@@ -170,7 +162,13 @@ export class ContentStates {
     let changedAt: string;
     let change: Omit<
       PageChange,
-      "pageId" | "url" | "fingerprint" | "pluginFingerprint" | "title" | "summary"
+      | "pageId"
+      | "url"
+      | "fingerprint"
+      | "fingerprintVersion"
+      | "pluginFingerprint"
+      | "title"
+      | "summary"
     > | null;
     if (live === undefined) {
       // Never recorded. Before the first record (base null), a page that
@@ -190,11 +188,16 @@ export class ContentStates {
       change = { kind: "added", prevUrl: null, changedAt };
     } else if (
       live.url === page.url &&
-      live.fingerprint === page.fingerprint &&
+      live.fingerprint === fingerprintUnder(page, live.fingerprintVersion) &&
       live.pluginFingerprint === page.pluginFingerprint
     ) {
       changedAt = live.changedAt;
-      change = null;
+      // The same content. Under an older formula the record learns the
+      // current fingerprint, so the next build compares like with like.
+      change =
+        live.fingerprintVersion === FINGERPRINT_VERSION
+          ? null
+          : { kind: "rehashed", prevUrl: live.url, changedAt };
     } else {
       changedAt = this.publishAt;
       change = {
@@ -209,12 +212,27 @@ export class ContentStates {
         pageId: page.pageId,
         url: page.url,
         fingerprint: page.fingerprint,
+        fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: page.pluginFingerprint,
         title: page.title,
         summary: page.summary,
         ...change,
       });
     }
+  }
+
+  /** The date this build gives a page it recorded; undefined for any other page. */
+  recordedAt(pageId: string): string | undefined {
+    return this.recorded.get(pageId)?.changedAt;
+  }
+
+  /**
+   * The date a page had live when the build started: what the record
+   * holds for a page it has live, null for any other.
+   */
+  liveChangedAt(pageId: string): string | null {
+    const live = this.live.get(pageId);
+    return live === undefined || live.url === null ? null : live.changedAt;
   }
 
   /** The date the sitemap shows for a recorded page. */
@@ -227,23 +245,22 @@ export class ContentStates {
   }
 
   /** After the last batch: the removed pages, and the feed. */
-  async finish(tx: TransactionRunner): Promise<ContentStatesResult> {
+  finish(): ContentStatesResult {
     const changes = [...this.changes];
-    if (this.full) {
-      for (const [pageId, live] of this.live) {
-        if (live.url === null || this.recorded.has(pageId)) continue;
-        changes.push({
-          pageId,
-          kind: "removed",
-          url: null,
-          fingerprint: null,
-          pluginFingerprint: null,
-          title: null,
-          summary: null,
-          prevUrl: live.url,
-          changedAt: this.publishAt,
-        });
-      }
+    for (const [pageId, live] of this.live) {
+      if (live.url === null || this.recorded.has(pageId)) continue;
+      changes.push({
+        pageId,
+        kind: "removed",
+        url: null,
+        fingerprint: null,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        title: null,
+        summary: null,
+        prevUrl: live.url,
+        changedAt: this.publishAt,
+      });
     }
     const feed: FeedEntry[] = [...this.recorded.values()].map(({ page, changedAt }) => ({
       pageId: page.pageId,
@@ -253,49 +270,26 @@ export class ContentStates {
       changedAt,
       publishedAt: page.firstPublishedAt === null ? this.publishAt : iso(page.firstPublishedAt),
     }));
-    // An incremental build renders only the pages a change reached; the
-    // rest stay live as recorded and keep their place in the feed.
-    if (!this.full) feed.push(...(await this.liveFeedEntriesNotRecorded(tx)));
-    feed.sort(byChangeDesc);
+    feed.sort(feedEntryOrder);
     return { base: this.base, changes, feed: feed.slice(0, FEED_ENTRY_LIMIT) };
-  }
-
-  /** The newest live pages this build did not render, as feed entries. */
-  private async liveFeedEntriesNotRecorded(tx: TransactionRunner): Promise<FeedEntry[]> {
-    const candidates = [...this.live]
-      .filter(([pageId, s]) => s.url !== null && !this.recorded.has(pageId))
-      .sort(([, a], [, b]) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : 0))
-      .slice(0, FEED_ENTRY_LIMIT);
-    if (candidates.length === 0) return [];
-    // Title and summary as the record has them — what was published, never
-    // a page row that may hold unpublished edits. The first publication is
-    // a fact Publish live stamped.
-    const rows = (await tx.execute(sql`
-      SELECT id::text AS id, first_published_at FROM pages
-      WHERE id IN (
-        SELECT jsonb_array_elements_text((${JSON.stringify(candidates.map(([id]) => id))}::text)::jsonb)::uuid
-      )
-    `)) as unknown as { id: string; first_published_at: string | Date | null }[];
-    const published = new Map(rows.map((r) => [r.id, r.first_published_at]));
-    return candidates.flatMap(([pageId, s]) => {
-      const at = published.get(pageId);
-      if (at === undefined || s.url === null || s.title === null || s.summary === null) return [];
-      return [
-        {
-          pageId,
-          url: s.url,
-          title: s.title,
-          summary: s.summary,
-          changedAt: s.changedAt,
-          publishedAt: at === null ? this.publishAt : iso(at),
-        },
-      ];
-    });
   }
 }
 
-/** Newest change first; the URL orders a tie, so the feed is deterministic. */
-function byChangeDesc(a: FeedEntry, b: FeedEntry): number {
+/** A recorded page's fingerprint under the formula `version` (a live row's). */
+function fingerprintUnder(page: RecordedPage, version: number): string | undefined {
+  return version === FINGERPRINT_VERSION ? page.fingerprint : page.legacyFingerprints[version];
+}
+
+/**
+ * The feed's order: newest change first. On the same date a page first
+ * published then (a new URL) comes before a changed one, because a run
+ * that changes more pages than the feed holds must not leave its new pages
+ * out (#1900); then the URL, so the feed is deterministic.
+ */
+export function feedEntryOrder(a: FeedEntry, b: FeedEntry): number {
   if (a.changedAt !== b.changedAt) return a.changedAt < b.changedAt ? 1 : -1;
+  const aNew = a.publishedAt === a.changedAt;
+  const bNew = b.publishedAt === b.changedAt;
+  if (aNew !== bNew) return aNew ? -1 : 1;
   return a.url < b.url ? -1 : a.url > b.url ? 1 : 0;
 }

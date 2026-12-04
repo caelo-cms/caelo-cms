@@ -52,6 +52,11 @@ import { afterFailedStage } from "../collections/stage.js";
 import { type ContentFeedCommit, commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -99,6 +104,17 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
         direction: { adminOnly: { draft: true } },
       },
     },
+    config: {
+      full_max: {
+        type: "int",
+        label: "Pages a module counts fully on",
+        description: "Above this, a module counts differently (placement step).",
+        effect: "rebuild",
+        min: 1,
+        max: 1000,
+        default: 2,
+      },
+    },
     entityConfig: {
       page: {
         flagged: {
@@ -120,6 +136,7 @@ const reviewPlugin = (): PluginDefinition<PluginContextTier1> =>
           items: "pages",
           details: ["output", "audit", "settings"],
           ownRows: [{ table: "notes", key: "page_id" }],
+          placementSteps: { thresholds: ["full_max"] },
         },
       ],
       runInputs: { ownTables: ["glossary"] },
@@ -256,15 +273,24 @@ let pluginId = "";
 async function seedStore(titles: readonly string[]): Promise<void> {
   ids = titles.map(() => crypto.randomUUID()).sort();
   await sqlSystem(async (tx) => {
-    await tx`DELETE FROM stage_page_facts`;
-    for (const [i, id] of ids.entries()) {
-      const title = titles[i] as string;
-      const f = factsOf(id, title);
-      const audit = auditOf(id, title);
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-               VALUES (${id}::uuid, ${hex(`html ${title}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
-                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb)`;
-    }
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ACTOR_ID),
+      ids.map((id, i) => {
+        const title = titles[i] as string;
+        const f = factsOf(id, title);
+        const audit = auditOf(id, title);
+        return {
+          pageId: id,
+          sourceHash: hex(`html ${title}`),
+          factsHash: f.outputHash,
+          facts: f,
+          auditHash: hex(JSON.stringify(audit)),
+          audit,
+        };
+      }),
+    );
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
@@ -295,7 +321,8 @@ async function stored(): Promise<Map<string, string[]>> {
 async function storeTitles(): Promise<Map<string, string>> {
   const rows = (await sqlSystem(
     async (tx) =>
-      tx`SELECT page_id::text AS page_id, facts->>'title' AS title FROM stage_page_facts`,
+      tx`SELECT f.page_id::text AS page_id, s.facts->>'title' AS title FROM stage_page_facts f
+         JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`,
   )) as { page_id: string; title: string }[];
   return new Map(rows.map((r) => [r.page_id, r.title] as const));
 }
@@ -418,7 +445,7 @@ async function wipe(): Promise<void> {
       "plugin_feed_rows_pending",
       "plugin_feed_run_plugins",
       "plugin_feed_states",
-      "stage_page_facts_pending",
+      "stage_page_fact_sets",
       "stage_page_facts",
       "stage_page_store_pending",
       "stage_page_store",
@@ -647,6 +674,36 @@ describe("placement counts reach the store (#1845 review, X10)", () => {
   });
 });
 
+describe("the sweep reads the store one window at a time (#1845)", () => {
+  it("compares a window per call, names what left the store at the last one", async () => {
+    await fresh(["w0", "w1", "w2", "w3", "w4"]);
+    const [w0, w1, , w3, w4] = ids as [string, string, string, string, string];
+    const [state] = (await sqlSystem(
+      async (tx) => tx`SELECT digest FROM plugin_feed_states WHERE plugin_id = ${pluginId}::uuid`,
+    )) as { digest: string }[];
+    type Sweep = { owed: string[]; stepsMoved: string[]; next: string | null; removed: string[] };
+    const sweep = (after: string | null) =>
+      op<Sweep>("content_feed.sweep", {
+        pluginId,
+        digest: state?.digest,
+        after,
+        window: 2,
+      });
+    // A page that left the store, a page a Stage changed after the walk.
+    await sqlSystem(async (tx) => {
+      await tx`DELETE FROM stage_page_facts WHERE page_id = ${w4}::uuid`;
+      await tx`UPDATE stage_page_facts SET source_hash = ${hex("html w0 changed")} WHERE page_id = ${w0}::uuid`;
+    });
+    const first = await sweep(null);
+    expect(first).toMatchObject({ owed: [w0], next: w1, removed: [] });
+    const second = await sweep(w1);
+    expect(second).toMatchObject({ owed: [], next: w3, removed: [] });
+    // The last window is short: only it names the pages that left.
+    const last = await sweep(w3);
+    expect(last).toMatchObject({ owed: [], next: null, removed: [w4] });
+  });
+});
+
 describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
   it("asks while a pass runs do not restart it: they bring one more pass, and the hold says when they repeat", async () => {
     const titles = Array.from({ length: 150 }, (_, i) => `a${String(i).padStart(3, "0")}`);
@@ -715,6 +772,37 @@ describe("full-pass asks and inputs (#1845 review, X11 and X12)", () => {
       pluginSlug: SLUG,
       items: [{ kind: "page", id: p0, values: { flagged: null } }],
     });
+  });
+
+  it("a page whose module changed step after the walk passed it comes again before the pass ends (Codex on #1845)", async () => {
+    const titles = Array.from({ length: 150 }, (_, i) => `t${String(i).padStart(3, "0")}`);
+    await fresh(titles);
+    const [p0, p1] = ids as [string, string];
+    const m = crypto.randomUUID();
+    // On one page: the first step (full_max is 2).
+    await (await openStage({}, ids, { [p0]: [{ moduleId: m, count: 1 }] })).finish();
+    await runPluginOperation({
+      pluginSlug: SLUG,
+      operationName: "ask",
+      args: {},
+      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    });
+    let n = 0;
+    await pass(1, () => (n++ === 0 ? 0 : 2));
+    expect((await statusOf()).done).toBe(100);
+    // A Stage while the plugin catches up places the module on two more
+    // pages: the next step, the walked page's HTML the same. The Stage
+    // leaves the catching-up plugin to its pass.
+    const on3 = [{ moduleId: m, count: 3 }];
+    await (await openStage({}, ids, { [p0]: on3, [p1]: on3 })).finish();
+    calls.length = 0;
+    expect((await pass()).finished).toEqual([SLUG]);
+    const called = new Set(calls.flatMap((c) => c.pages.map((p) => p.pageId)));
+    expect(called.has(p0)).toBe(true);
+    expect(called.has(p1)).toBe(true);
+    // Nothing else came again: the step check agrees with delivery on
+    // every other page, the one with settings included.
+    expect(called.size).toBe(2 + (150 - 100));
   });
 
   it("run inputs that change during a pass bring one more pass", async () => {
@@ -793,8 +881,21 @@ describe("a release waits only for a plugin that runs (#1845 review, X13)", () =
       async (tx) => tx`INSERT INTO collection_releases (run_id, plugin_id, collection, state)
                        VALUES (${runId}::uuid, ${pluginId}::uuid, 'pages', 'waiting')`,
     );
-    // Still active: it waits.
+    // Still active: it waits, and the backstop wrote nothing, so the
+    // gateway's plugin section is not marked stale (#1845's flow budget:
+    // an UPDATE of no row fired the trigger and every tick republished).
+    const marks = async () =>
+      Number(
+        (
+          (await sqlSystem(
+            async (tx) =>
+              tx`SELECT count(*)::int AS n FROM public_projection_outbox WHERE section = 'plugins'`,
+          )) as { n: number }[]
+        )[0]?.n,
+      );
+    const before = await marks();
     await op("collections.unstarted_runs", { limit: 10 });
+    expect(await marks()).toBe(before);
     const state = async () =>
       (
         (await sqlSystem(

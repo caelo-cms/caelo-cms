@@ -52,7 +52,11 @@ import { sweepChangeJournal } from "../change-journal-gc-worker.js";
 import { sweepChatImagesOnce } from "../chat-image-gc-worker.js";
 import { runCollectionsGc } from "../collections/gc.js";
 import { sweepExpiredDataUploads } from "../data-imports/uploads-gc.js";
-import { type AutoUpdateSchedulerOpts, runAutoUpdateTick } from "../platform-updates/scheduler.js";
+import {
+  AUTO_UPDATE_TICK_MS,
+  type AutoUpdateSchedulerOpts,
+  runAutoUpdateTick,
+} from "../platform-updates/scheduler.js";
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
 import { sweepStaleProposals } from "../proposal-gc-worker.js";
 import type { PublicProjectionPublisher } from "../public-projection.js";
@@ -209,7 +213,7 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
   if (deps.autoUpdate) {
     const autoUpdate = deps.autoUpdate;
     tasks.push(
-      task("update-scheduler", 15 * MINUTE, async () => {
+      task("update-scheduler", AUTO_UPDATE_TICK_MS / 1000, async () => {
         const r = await runAutoUpdateTick({ ...autoUpdate, adapter, registry });
         return r.ran ? `decided: ${r.action ?? "none"}` : undefined;
       }),

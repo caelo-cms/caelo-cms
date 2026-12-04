@@ -435,6 +435,9 @@ export const listPageModuleContentOp = withHumanisedLinks(
       ),
     }),
     handler: async (ctx, input, tx) => {
+      // The loaders key their maps by Postgres' lower-case `uuid::text`;
+      // the input accepts any case (Codex on #1845).
+      const pageId = input.pageId.toLowerCase();
       // #1045 — the caller's view of the page: the branch-overlaid layout,
       // each instance's branch state, each module's branch state. Reading
       // live `page_modules` / `content_instances` handed a chat main's
@@ -444,23 +447,18 @@ export const listPageModuleContentOp = withHumanisedLinks(
       // #1260 — the read a plugin's translation flow writes from counts as
       // the caller having seen the page's draft state. `now()` is this
       // transaction's start, before any of the reads below.
-      await observeDraftReads(tx, ctx, "page", [input.pageId]);
+      await observeDraftReads(tx, ctx, "page", [pageId]);
       // The placements as the caller's branch shows them, read the way
       // the many-pages read does (page-content-bulk.ts).
       const live =
-        (
-          await loadLivePlacements(
-            tx,
-            branchId,
-            [input.pageId],
-            "page_module_content.list_for_page",
-          )
-        ).get(input.pageId) ?? [];
+        (await loadLivePlacements(tx, branchId, [pageId], "page_module_content.list_for_page")).get(
+          pageId,
+        ) ?? [];
       if (live.length === 0) return ok({ placements: [] });
       const nested = await loadNestedContent(
         tx,
         branchId,
-        input.pageId,
+        pageId,
         live.map((l) => ({ key: l.key, contentInstanceId: l.contentInstanceId, values: l.values })),
       );
       // #1260 — the caller now holds this draft state of every instance on

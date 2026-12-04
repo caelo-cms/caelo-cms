@@ -5,9 +5,11 @@
  * scheduler tick (#1140, scheduler/core-tasks.ts), every 15 minutes.
  *
  * Each run:
- *   1. reads the newest release the release check cached;
- *   2. when it is newer, reads its manifest facts (network, outside any
- *      transaction; release-facts.ts);
+ *   1. reads the releases the release check cached and picks the ones
+ *      newer than this install (#1910: not only the newest — the newest
+ *      one whose soak period is over installs);
+ *   2. reads each one's manifest facts and shipped plugins (network,
+ *      outside any transaction, in parallel; release-facts.ts);
  *   3. runs `platform_updates.scheduler_tick`, which takes the lease (one
  *      instance decides per interval), applies the Owner's policy, soak,
  *      window and pause (shared auto-update.ts), queues an automatic request
@@ -32,13 +34,20 @@ import {
   type OperationRegistry,
   SYSTEM_ACTOR_ID,
 } from "@caelo-cms/query-api";
-import type {
-  ExecutionContext,
-  PlatformUpdateAgentStatus,
-  PlatformUpdateRoute,
+import {
+  autoUpdateCandidates,
+  type ExecutionContext,
+  type PlatformUpdateAgentStatus,
+  type PlatformUpdateRoute,
+  type ReleaseFacts,
 } from "@caelo-cms/shared";
 import { startUpgraderFor } from "../ops/platform-update-requests.js";
 import type { PlatformUpdateStatus } from "../ops/platform-updates.js";
+import {
+  type CandidatePluginEntry,
+  candidatePluginEntry,
+} from "../ops/plugins/release_preapproval.js";
+import { TASK_DUE_SLACK_SECONDS } from "../scheduler/task.js";
 import { agentUnavailable } from "../security/upgrader/agent-trigger.js";
 import type { UpgraderTrigger } from "../security/upgrader/job-trigger.js";
 import { updateNotificationHtml } from "./notification-text.js";
@@ -46,6 +55,64 @@ import { type ManifestReader, readReleaseFacts } from "./release-facts.js";
 
 /** How often a run decides (per install, not per instance: the op's lease spreads it). */
 export const AUTO_UPDATE_TICK_MS = 15 * 60 * 1000;
+
+/**
+ * #1911 — how old the previous decision must be before the op decides
+ * again. The scheduler task becomes due {@link TASK_DUE_SLACK_SECONDS}
+ * early, and the op stamps its run after the manifests are read, which
+ * takes longer on an instance that has not read them yet. A lease of the
+ * full interval refused every run that came out a few seconds short, so
+ * the scheduler decided every 30 minutes instead of 15. The due-table
+ * claim already keeps two instances from running the task for one due
+ * time; the lease only has to keep them from deciding twice within one
+ * interval.
+ */
+export const AUTO_UPDATE_LEASE_SECONDS =
+  Math.floor(AUTO_UPDATE_TICK_MS / 1000) - TASK_DUE_SLACK_SECONDS;
+
+/** One release the tick weighs, as the op takes it (#1910). */
+interface TickCandidate {
+  readonly version: string;
+  readonly facts: ReleaseFacts | { readonly unavailable: string };
+  /** The release's shipped plugins; null when its manifest names none (or could not be read). */
+  readonly plugins: CandidatePluginEntry[] | null;
+}
+
+/**
+ * Read the facts and shipped plugins of every release the tick weighs
+ * (`autoUpdateCandidates`, the same list the op decides about). Network
+ * only, outside any transaction; the reader caches manifests, which never
+ * change, so a later run reads only releases it has not seen.
+ */
+async function readCandidates(
+  status: PlatformUpdateStatus,
+  opts: Pick<AutoUpdateSchedulerOpts, "readManifest" | "provider">,
+): Promise<TickCandidate[]> {
+  const latest =
+    status.latestVersion === null
+      ? null
+      : { version: status.latestVersion, publishedAt: status.publishedAt };
+  const versions = autoUpdateCandidates(latest, status.recentReleases, status.installedVersion);
+  return Promise.all(
+    versions.map(async ({ version }): Promise<TickCandidate> => {
+      const facts = await readReleaseFacts(
+        {
+          installedVersion: status.installedVersion,
+          targetVersion: version,
+          provider: opts.provider,
+        },
+        opts.readManifest,
+      );
+      // readReleaseFacts read this manifest already; the reader answers from its cache.
+      const manifest = "unavailable" in facts ? null : await opts.readManifest(version);
+      const plugins =
+        manifest?.ok && manifest.manifest.plugins
+          ? manifest.manifest.plugins.map(candidatePluginEntry)
+          : null;
+      return { version, facts, plugins };
+    }),
+  );
+}
 
 /** The upgrader this install has right now (resolved per tick: env can be fixed without a redeploy of this code). */
 export type UpgraderResolver = () =>
@@ -97,18 +164,7 @@ export async function runAutoUpdateTick(opts: AutoUpdateSchedulerOpts): Promise<
   };
 
   const status = await call<PlatformUpdateStatus>("platform_updates.status", {});
-  const factsVersion = status.upgradeAvailable ? status.latestVersion : null;
-  const facts =
-    factsVersion === null
-      ? { unavailable: "no newer release" }
-      : await readReleaseFacts(
-          {
-            installedVersion: status.installedVersion,
-            targetVersion: factsVersion,
-            provider: opts.provider,
-          },
-          opts.readManifest,
-        );
+  const candidates = await readCandidates(status, opts);
   const upgrader = opts.upgrader();
   if (!upgrader.ok) log(`[auto-update] the upgrader is misconfigured: ${upgrader.error}`);
   let trigger = upgrader.ok ? upgrader.trigger : null;
@@ -144,9 +200,8 @@ export async function runAutoUpdateTick(opts: AutoUpdateSchedulerOpts): Promise<
     startRoute: PlatformUpdateRoute | null;
   }>("platform_updates.scheduler_tick", {
     holder: opts.holder,
-    intervalSeconds: Math.floor(AUTO_UPDATE_TICK_MS / 1000),
-    factsVersion,
-    facts,
+    intervalSeconds: AUTO_UPDATE_LEASE_SECONDS,
+    candidates,
     upgraderAvailable: trigger !== null,
     upgraderProblem,
     convergeAvailable: convergeTrigger !== null,

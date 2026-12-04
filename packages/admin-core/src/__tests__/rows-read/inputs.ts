@@ -80,6 +80,23 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     input: (r) => ({ pageIds: [r.pageId] }),
   },
   { op: "lists.get", ctx: "chat", input: (r) => ({ id: r.listId }) },
+  // #1882 — international-site's list resolve and reconcile ask about the
+  // list instances a render batch shows: their placements, never every
+  // module of the site. A plugin or system read (no chat actor may call it).
+  {
+    label: "pages.list_shared_content {listInstanceIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listInstanceIds: [r.instanceId] }),
+  },
+  {
+    label: "pages.list_shared_content {listPageIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listPageIds: [r.pageId] }),
+  },
   // #1323 — international-site reads the texts other plugins offer it.
   {
     op: "lists.plugin_source_texts",
@@ -121,11 +138,6 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   // The chats of the page being edited (the list without a page is capped, not flat).
   { op: "chat.list_sessions", ctx: "system", input: (r) => ({ pageId: r.pageId }) },
   { op: "chat.list_active_pages", ctx: "system", input: () => ({}) },
-  {
-    op: "chat.branch_edited_entities",
-    ctx: "system",
-    input: (r) => ({ chatSessionId: r.chatSessionId }),
-  },
   { op: "deploy.list_runs", ctx: "system", input: () => ({ limit: 50 }) },
   {
     op: "quality_audits.chat_status",
@@ -268,5 +280,13 @@ export const HISTORY_ONLY_INPUTS: readonly RowsReadInput[] = [
     op: "quality_audits.classify_stage",
     ctx: "system",
     input: (r) => ({ chatSessionId: r.isolatedChatSessionId }),
+  },
+  // The same step for a chat on the shared draft: the closed selection
+  // over the draft's pending headers (`pendingHeaders`, draft.ts).
+  {
+    label: "quality_audits.classify_stage {draft chat}",
+    op: "quality_audits.classify_stage",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
   },
 ];

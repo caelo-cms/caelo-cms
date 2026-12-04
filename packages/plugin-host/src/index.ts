@@ -40,6 +40,7 @@ export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
   type AuditFactsPage,
   extractPageFacts,
+  pageSitemapAlternates,
   parseSitemapAlternates,
   type SitemapAlternates,
 } from "./audit-facts/page-facts.js";
@@ -152,6 +153,8 @@ export {
   feedFindingsForAudit,
   feedStatuses,
 } from "./content-feed/audit.js";
+/** #1845 review — a page's item hash under placement steps, for the pass's sweep. */
+export { itemHashOf, stepsKeyOf } from "./content-feed/deliver.js";
 export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
 /** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
 export { applyStageRows } from "./content-feed/pending-rows.js";
@@ -190,8 +193,10 @@ export {
 export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
 export {
   costMeasurement,
+  feedCostDigest,
   measureShippedRelease,
   readShippedFeedCost,
+  releaseEntryCost,
   SHIPPED_FEED_COST_FILE,
   shippedFeedCost,
 } from "./cost-measure/shipped.js";
@@ -425,6 +430,16 @@ export {
   resetPluginHostSync,
   syncPluginHost,
 } from "./reconcile.js";
+// #1845 — an approved release that still declares a field #1843 removed runs without it.
+export {
+  noteRunsWithout,
+  type PluginRunningWithout,
+  pluginsRunningWithout,
+  type RemovedDeclaration,
+  removedDeclarationsOf,
+  runsWithoutReason,
+  withoutRemovedDeclarations,
+} from "./removed-declarations.js";
 export {
   createPluginRenderFailureSink,
   type PluginRenderFailure,

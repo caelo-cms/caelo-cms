@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { localBuildPluginServices, resetPluginHost } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import { bodyContentDigest, pageContentFingerprint } from "@caelo-cms/static-generator";
+import { bodyContentDigests, pageContentFingerprintV1 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
@@ -659,11 +659,11 @@ describe("#1752 robots, data-nosnippet and preview == build", () => {
       await tx`
         INSERT INTO live_page_versions (run_id, page_id, kind, url, fingerprint, title, summary, changed_at)
         VALUES (${run[0]?.id}::uuid, ${p}::uuid, 'added', ${`${BASE}/${PFX}article/`},
-                ${pageContentFingerprint({
+                ${pageContentFingerprintV1({
                   title: "Title article",
                   headTitle: "Title article · News",
                   metaDescription: "What happened.",
-                  bodyDigest: bodyContentDigest(body),
+                  bodyDigests: bodyContentDigests(body),
                 })},
                 'Title article', 'What happened.', ${changed}::timestamptz)`;
     });

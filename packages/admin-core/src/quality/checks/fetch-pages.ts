@@ -13,6 +13,7 @@
 
 import type { StagedPage } from "./check.js";
 import { pathKey } from "./links-analysis.js";
+import type { CheckDeadline } from "./runner.js";
 
 /** Pages fetched at once — the staged origin may be a small loopback server. */
 export const PAGE_FETCH_CONCURRENCY = 6;
@@ -110,11 +111,15 @@ async function fetchOne(
 export async function fetchStagedPages(
   pages: readonly PageToFetch[],
   fetcher: typeof fetch = fetch,
+  deadline?: CheckDeadline,
 ): Promise<FetchedPages> {
-  const results: (StagedPage | PageFetchError)[] = new Array(pages.length);
+  const now = deadline?.now ?? Date.now;
+  const results: (StagedPage | PageFetchError | undefined)[] = new Array(pages.length);
   let next = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
+      // Past the findings checks' deadline no further page is fetched.
+      if (deadline && now() >= deadline.at) return;
       const i = next++;
       const page = pages[i];
       if (page === undefined) return;
@@ -126,9 +131,24 @@ export async function fetchStagedPages(
   );
   const fetched: StagedPage[] = [];
   const errors: PageFetchError[] = [];
-  for (const r of results) {
-    if ("html" in r) fetched.push(r);
+  const unfetched: PageToFetch[] = [];
+  for (let i = 0; i < pages.length; i += 1) {
+    const r = results[i];
+    if (r === undefined) unfetched.push(pages[i] as PageToFetch);
+    else if ("html" in r) fetched.push(r);
     else errors.push(r);
+  }
+  const first = unfetched[0];
+  if (first) {
+    // One error for all of them, so a site of 50,000 pages cannot swell the
+    // audit's report; the pages not fetched are not checked, and none of
+    // their acceptances move.
+    errors.push({
+      pageId: first.pageId,
+      url: first.url,
+      code: "page-fetch-deadline",
+      message: `${unfetched.length} of ${pages.length} pages were not fetched (the first: ${first.path}): the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report.`,
+    });
   }
   return { pages: fetched, errors };
 }

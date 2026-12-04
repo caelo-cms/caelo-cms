@@ -44,6 +44,11 @@ import { runSeoPass } from "./fixtures/seo-pass.js";
 import { wipeSeoPluginRows } from "./fixtures/seo-plugin-rows.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -146,14 +151,22 @@ async function page(
  */
 async function stagePages(pages: readonly PageOutputFacts[]): Promise<void> {
   await sqlSystem(async (tx) => {
-    await tx`DELETE FROM stage_page_facts`;
-    for (const p of pages) {
-      const hash = createHash("sha256").update(JSON.stringify(p)).digest("hex");
-      const audit = emptyAuditFacts(p.pageId, p.path);
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-               VALUES (${p.pageId}::uuid, ${hash}, ${hash}, ${JSON.stringify(p)}::text::jsonb,
-                       ${hash}, ${JSON.stringify(audit)}::text::jsonb)`;
-    }
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ID),
+      pages.map((p) => {
+        const hash = createHash("sha256").update(JSON.stringify(p)).digest("hex");
+        return {
+          pageId: p.pageId,
+          sourceHash: hash,
+          factsHash: hash,
+          facts: p,
+          auditHash: hash,
+          audit: emptyAuditFacts(p.pageId, p.path),
+        };
+      }),
+    );
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${pages.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });

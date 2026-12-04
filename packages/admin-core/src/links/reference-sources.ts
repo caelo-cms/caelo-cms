@@ -30,7 +30,7 @@
  */
 
 import { collectPluginLinkLocations, MAIN_RENDER, withPluginScope } from "@caelo-cms/plugin-host";
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   type ListItem,
   type ListTypeDef,
@@ -256,6 +256,20 @@ async function overlay(
 }
 
 /**
+ * The design-scale part of a scope: what renders on many pages and whose
+ * size follows the site's design, not its pages (#1882). A check of some
+ * pages reads it once and every page chunk shares it.
+ */
+export interface SiteReferenceSources {
+  readonly modules: Map<string, SourceModule>;
+  readonly templates: Map<string, SourceTemplate>;
+  readonly layouts: ReadonlyMap<string, SourceLayout>;
+  readonly lists: ReadonlyMap<string, SourceList>;
+  readonly listTypes: ReadonlyMap<string, SourceListType>;
+  readonly plugins: readonly SourcePluginValue[];
+}
+
+/**
  * Load the link-carrying surfaces `branchId` sees (null = main line).
  * Plugin values come from every active plugin's `linkLocationsOperation`.
  */
@@ -276,15 +290,89 @@ export async function loadReferenceSources(
   } = {},
 ): Promise<ReferenceSourceModel> {
   const pageRows = opts.pageRows ?? (await loadPageRows(tx, branchId));
-  const pageTemplates = new Map(
+  const pageTemplates = pageTemplatesOf(pageRows);
+  let placements = await loadSourcePlacements(tx, branchId, null);
+  const instances = await loadSourceInstances(tx, branchId, null);
+  const site = await loadSiteDesign(tx, branchId);
+  if (branchId) {
+    placements = await overlayBranch(tx, branchId, {
+      pageTemplates,
+      placements,
+      modules: site.modules,
+      instances,
+      templates: site.templates,
+    });
+  }
+  // Lists and list types after the overlay above, as before: the overlay
+  // changes modules and templates, never them.
+  const lists = await loadSourceLists(tx, branchId);
+  return {
+    pageTemplates,
+    placements,
+    instances,
+    pageData: pageDataOf(pageRows),
+    ...site,
+    ...lists,
+    plugins: await loadPluginValues(
+      tx,
+      branchId,
+      opts.pluginScopeBranchId === undefined ? branchId : opts.pluginScopeBranchId,
+      site.modules,
+    ),
+  };
+}
+
+/**
+ * The design-scale sources of the main line ({@link SiteReferenceSources}),
+ * read once for a check that scans the pages in chunks.
+ *
+ * @param opts.pluginScopeBranchId the scope plugins name their link
+ *   locations in (see {@link loadReferenceSources}); main when absent.
+ */
+export async function loadMainSiteReferenceSources(
+  tx: TransactionRunner,
+  opts: { readonly pluginScopeBranchId?: string | null } = {},
+): Promise<SiteReferenceSources> {
+  const site = await loadSiteDesign(tx, null);
+  const lists = await loadSourceLists(tx, null);
+  return {
+    ...site,
+    ...lists,
+    plugins: await loadPluginValues(tx, null, opts.pluginScopeBranchId ?? null, site.modules),
+  };
+}
+
+/** Page id → template of the scope's live pages. */
+export function pageTemplatesOf(pageRows: PageRows): Map<string, string> {
+  return new Map(
     pageRows.rows.filter((r) => r.deleted_at === null).map((r) => [r.id, r.template_id]),
   );
+}
 
+/** Page id → properties and terms of the scope's pages. */
+export function pageDataOf(pageRows: PageRows): Map<string, SourcePageData> {
+  return new Map(
+    pagesInViewOf(pageRows).map((p) => [p.id, { properties: p.properties, terms: p.terms }]),
+  );
+}
+
+/**
+ * The placements of the scope's live pages, in render order; only those of
+ * `pageIds` when given (a chunk of the main line, #1882).
+ */
+export async function loadSourcePlacements(
+  tx: TransactionRunner,
+  branchId: string | null,
+  pageIds: readonly string[] | null,
+): Promise<SourcePlacement[]> {
+  if (pageIds !== null && pageIds.length === 0) return [];
+  const only = pageIds === null ? sql`` : sql`WHERE pm.page_id = ANY(${uuidArray(pageIds)})`;
   const placementRows = (await tx.execute(sql`
     SELECT pm.page_id::text AS page_id, pm.block_name, pm.module_id::text AS module_id,
            pm.content_instance_id::text AS content_instance_id, pm.sync_mode
     FROM page_modules pm
     JOIN pages p ON p.id = pm.page_id AND p.deleted_at IS NULL AND ${visible("p", branchId)}
+    ${only}
     ORDER BY pm.page_id, pm.block_name, pm.position
   `)) as unknown as {
     page_id: string;
@@ -293,14 +381,44 @@ export async function loadReferenceSources(
     content_instance_id: string | null;
     sync_mode: "synced" | "unsynced" | null;
   }[];
-  let placements: SourcePlacement[] = placementRows.map((r) => ({
+  return placementRows.map((r) => ({
     pageId: r.page_id,
     blockName: r.block_name,
     moduleId: r.module_id,
     contentInstanceId: r.content_instance_id,
     syncMode: r.content_instance_id === null ? null : r.sync_mode,
   }));
+}
 
+/**
+ * The scope's live content instances with their link-bearing values; only
+ * those of `ids` when given (the instances a chunk of pages renders, #1882).
+ */
+export async function loadSourceInstances(
+  tx: TransactionRunner,
+  branchId: string | null,
+  ids: readonly string[] | null,
+): Promise<Map<string, SourceInstance>> {
+  if (ids !== null && ids.length === 0) return new Map();
+  const only = ids === null ? sql`` : sql`AND ci.id = ANY(${uuidArray(ids)})`;
+  const instanceRows = (await tx.execute(sql`
+    SELECT ci.id::text AS id, ci.module_id::text AS module_id,
+           ${linkBearingValuesSql(sql`ci."values"`)} AS values
+    FROM content_instances ci WHERE ci.deleted_at IS NULL AND ${visible("ci", branchId)} ${only}
+  `)) as unknown as { id: string; module_id: string; values: unknown }[];
+  return new Map(
+    instanceRows.map((r) => [
+      r.id,
+      { id: r.id, moduleId: r.module_id, values: asRecord(r.values) },
+    ]),
+  );
+}
+
+/** Modules, templates and layouts (with their chrome) of the scope's live rows. */
+async function loadSiteDesign(
+  tx: TransactionRunner,
+  branchId: string | null,
+): Promise<Pick<SiteReferenceSources, "modules" | "templates" | "layouts">> {
   const moduleRows = (await tx.execute(sql`
     SELECT m.id::text AS id, m.slug, m.display_name, m.html, m.fields
     FROM modules m WHERE m.deleted_at IS NULL AND ${visible("m", branchId)}
@@ -321,18 +439,6 @@ export async function loadReferenceSources(
         html: r.html,
         fields: parseSourceFields(r.fields),
       },
-    ]),
-  );
-
-  const instanceRows = (await tx.execute(sql`
-    SELECT ci.id::text AS id, ci.module_id::text AS module_id,
-           ${linkBearingValuesSql(sql`ci."values"`)} AS values
-    FROM content_instances ci WHERE ci.deleted_at IS NULL AND ${visible("ci", branchId)}
-  `)) as unknown as { id: string; module_id: string; values: unknown }[];
-  const instances = new Map<string, SourceInstance>(
-    instanceRows.map((r) => [
-      r.id,
-      { id: r.id, moduleId: r.module_id, values: asRecord(r.values) },
     ]),
   );
 
@@ -375,19 +481,17 @@ export async function loadReferenceSources(
       },
     ]),
   );
+  return { modules, templates, layouts };
+}
 
-  if (branchId) {
-    placements = await overlayBranch(tx, branchId, {
-      pageTemplates,
-      placements,
-      modules,
-      instances,
-      templates,
-    });
-  }
-
-  // Lists, list types and page data through the same overlay readers the
-  // preview uses (lists/store.ts, lists/pages-view.ts).
+/**
+ * Lists and list types through the same overlay readers the preview uses
+ * (lists/store.ts).
+ */
+async function loadSourceLists(
+  tx: TransactionRunner,
+  branchId: string | null,
+): Promise<Pick<SiteReferenceSources, "lists" | "listTypes">> {
   const lists = new Map<string, SourceList>(
     (await loadListEntities(tx, "list", branchId)).map((l) => [
       l.id,
@@ -406,27 +510,7 @@ export async function loadReferenceSources(
       { id: t.id, slug: t.state.slug, def: t.state.definition },
     ]),
   );
-  const pageData = new Map<string, SourcePageData>(
-    pagesInViewOf(pageRows).map((p) => [p.id, { properties: p.properties, terms: p.terms }]),
-  );
-
-  return {
-    pageTemplates,
-    placements,
-    modules,
-    instances,
-    templates,
-    layouts,
-    lists,
-    listTypes,
-    pageData,
-    plugins: await loadPluginValues(
-      tx,
-      branchId,
-      opts.pluginScopeBranchId === undefined ? branchId : opts.pluginScopeBranchId,
-      modules,
-    ),
-  };
+  return { lists, listTypes };
 }
 
 /**

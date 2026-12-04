@@ -399,8 +399,10 @@ export function judgeStagedPages(args: ContentFeedArgs, kept: KeptTexts): Conten
     }
   }
 
+  // Pages gone come on the last calls of a Stage or a pass, the final one
+  // included (at most FEED_REMOVED_PER_CALL a call).
+  for (const pageId of args.removed) remove.push({ page_id: pageId });
   if (args.final) {
-    for (const pageId of args.removed) remove.push({ page_id: pageId });
     const mark = run.mark();
     if (run.storedMark !== mark) {
       settingsUpsert.push({ key: { key: FEED_INPUTS_KEY }, values: { value: { mark } } });

@@ -98,7 +98,8 @@ import {
 import type { HostAdminQuery } from "../host-admin-query.js";
 import { hostInstanceId } from "../runtime-health.js";
 import { storeAnswer } from "./answers.js";
-import { readRunInputs } from "./reader.js";
+import { ownRowParts } from "./own-row-parts.js";
+import { readRunInputs, runInputCallBytes } from "./reader.js";
 import {
   feedConfigReader,
   feedDigestOf,
@@ -801,7 +802,12 @@ async function itemsOf(
 export function draftCalls(
   items: ContentFeedDraftItems,
   unitOf: ReadonlyMap<string, string> = new Map(),
+  runBytes = 0,
 ): ContentFeedDraftItems[] {
+  // The run inputs travel with every call (`runInputCallBytes`): the items
+  // get what is left, as the stage feed's batches do (Codex on #1845: a
+  // sandboxed subscriber's call passed the sandbox's message limit).
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
   const out: ContentFeedDraftItems[] = [];
   type Call = { [K in DraftKind]: ContentFeedDraftItem<unknown>[] } & {
     ownRowChanges: ContentFeedOwnRowChange[];
@@ -836,8 +842,7 @@ export function draftCalls(
         end++;
       const part = list.slice(i, end);
       const size = part.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0);
-      if (n > 0 && (n + part.length > FEED_DRAFT_CALL_ITEMS || bytes + size > FEED_CALL_BYTES))
-        flush();
+      if (n > 0 && (n + part.length > FEED_DRAFT_CALL_ITEMS || bytes + size > room)) flush();
       for (const item of part) {
         // A unit larger than a call is split after all.
         if (n > 0 && n === FEED_DRAFT_CALL_ITEMS) flush();
@@ -851,7 +856,7 @@ export function draftCalls(
   // A plugin's own written rows are few (a tool's writes): with the first call.
   for (const change of items.ownRowChanges) {
     const size = Buffer.byteLength(JSON.stringify(change));
-    if (n > 0 && (n === FEED_DRAFT_CALL_ITEMS || bytes + size > FEED_CALL_BYTES)) flush();
+    if (n > 0 && (n === FEED_DRAFT_CALL_ITEMS || bytes + size > room)) flush();
     (cur as unknown as { ownRowChanges: ContentFeedOwnRowChange[] }).ownRowChanges.push(change);
     n++;
     bytes += size;
@@ -859,6 +864,37 @@ export function draftCalls(
   flush();
   return out;
 }
+
+/**
+ * The answer to a draft call's `needs`, in as many `more` calls as its
+ * bytes need beside the run inputs (`runBytes`): the own rows asked for by
+ * value first, in parts of the bytes a call has ({@link ownRowParts}), then
+ * the items split as a batch's are. Always at least one call (Codex on
+ * #1845: one `more` call with every needed item passed a sandboxed
+ * plugin's message limit, and the consumer could not get past the batch;
+ * #1845 review: so did every own row named by value in the first call).
+ */
+export function draftMoreCalls(
+  items: ContentFeedDraftItems,
+  unitOf: ReadonlyMap<string, string>,
+  ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>,
+  runBytes: number,
+): NonNullable<ContentFeedDraftArgs["more"]>[] {
+  const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
+  const calls = [
+    ...ownRowParts(ownRows, room).map((part) => ({ ...emptyDraftItems(), ownRows: part })),
+    ...draftCalls(items, unitOf, runBytes).map((part) => ({ ...part, ownRows: {} })),
+  ];
+  return calls.length > 0 ? calls : [{ ...emptyDraftItems(), ownRows: {} }];
+}
+
+const emptyDraftItems = (): ContentFeedDraftItems => ({
+  modules: [],
+  sharedContent: [],
+  lists: [],
+  pages: [],
+  ownRowChanges: [],
+});
 
 /** A checked draft answer: rows, what it needs, and whether it asks for a full pass. */
 interface DraftAnswer {
@@ -952,10 +988,15 @@ interface DraftTarget {
 async function runInputsOf(sub: DraftSubscriber, query: HostAdminQuery) {
   const declared = sub.plugin.definition.contentFeed?.runInputs;
   if (!declared) return { lists: {}, listsByRole: {}, ownTables: {} };
-  const asPage: PageSubscriber = {
-    plugin: sub.plugin,
-    subscription: [...sub.kinds.values()][0] as ContentFeedSubscription,
-  };
+  // Any of its draft subscriptions names the feed whose run inputs these
+  // are; a plugin that subscribes only to its own rows has no kind (Codex
+  // on #1845).
+  const subscription = [...sub.kinds.values()][0] ?? sub.own;
+  if (!subscription)
+    throw new Error(
+      `plugin "${sub.plugin.slug}" has no draft subscription — this is a fault in Caelo; report it with bug_report`,
+    );
+  const asPage: PageSubscriber = { plugin: sub.plugin, subscription };
   return readRunInputs(asPage, feedConfigReader(sub.plugin, null), query);
 }
 
@@ -1068,7 +1109,7 @@ export async function deliverDraft(input: {
         input.contents,
         input.branchId,
       );
-      for (const part of draftCalls(items, unitOf)) {
+      for (const part of draftCalls(items, unitOf, runInputCallBytes(t.sub, t.run))) {
         calls++;
         if (!(await settle(t, await callDraft(t.sub, argsOf(t, { items: part }), input.kind), 1)))
           break;
@@ -1096,7 +1137,7 @@ export async function deliverDraft(input: {
   for (const [pluginId, { target: t, needs }] of asked) {
     if (failed.has(pluginId)) continue;
     try {
-      const { items } = await itemsOf(t.sub, t.query, needs.items, more, input.branchId);
+      const { items, unitOf } = await itemsOf(t.sub, t.query, needs.items, more, input.branchId);
       const own: Record<string, ContentFeedRow[]> = {};
       for (const [table, want] of Object.entries(needs.ownRows)) {
         own[table] = await t.query.readByKeys<string, ContentFeedRow>(
@@ -1105,12 +1146,11 @@ export async function deliverDraft(input: {
           want.values,
         );
       }
-      calls++;
-      await settle(
-        t,
-        await callDraft(t.sub, argsOf(t, { more: { ...items, ownRows: own } }), input.kind),
-        2,
-      );
+      for (const part of draftMoreCalls(items, unitOf, own, runInputCallBytes(t.sub, t.run))) {
+        calls++;
+        if (!(await settle(t, await callDraft(t.sub, argsOf(t, { more: part }), input.kind), 2)))
+          break;
+      }
     } catch (e) {
       failWith(pluginId, e);
     }
@@ -1133,6 +1173,21 @@ interface DraftState {
   readonly passRequestedAt: string | null;
   readonly deliveryError: string | null;
 }
+
+/**
+ * #1845's flow budget — where this instance's last drain left a subscriber
+ * with nothing to do (per loaded plugin: a reload starts afresh): the
+ * journal position taken before that drain computed the digest, and the
+ * digest. While nothing has been journaled since, its settings and items
+ * are as they were and its cursor has seen the whole journal, so a drain
+ * (each scheduler tick runs one) skips it before claiming or reading
+ * anything of it. Every change a write makes is journaled, so the next
+ * write ends the skip, and so does garbage collection that reached the
+ * position (the cursor may need its rebuild); what is not journaled (a
+ * pass asked for, a recorded failure, a rebuild) is read with the states
+ * every drain reads (`content_feed.draft_states`).
+ */
+const idleSince = new WeakMap<LoadedPlugin, { readonly at: string; readonly digest: string }>();
 
 /** A subscriber as one drain serves it. */
 interface Drained {
@@ -1158,6 +1213,8 @@ interface Drained {
   delivered?: boolean;
   /** Its pass is due once its branch changes are delivered (X9). */
   passAfterBatches?: boolean;
+  /** Its last batch is committed and nothing is left to do: the next drain may skip it. */
+  finished?: boolean;
 }
 
 /** One subscriber's part of a branch in a round: its items, and what brings more. */
@@ -1376,15 +1433,33 @@ export async function drainDraftFeed(
   const claimRenewMs = limits.claimRenewMs ?? Math.max(250, Math.floor(claimMs / 3));
   const maxRebuildChunks = limits.maxRebuildChunks ?? MAX_REBUILD_CHUNKS;
   const holder = hostInstanceId();
-  const states = new Map(
-    (
-      await op<{ states: DraftState[] }>("content_feed.draft_states", {
-        pluginIds: subs.map((s) => s.plugin.pluginId),
-      })
-    ).states.map((s) => [s.pluginId, s] as const),
+  const read = await op<{ at: string; states: DraftState[]; idle: string[] }>(
+    "content_feed.draft_states",
+    {
+      pluginIds: subs.map((s) => s.plugin.pluginId),
+      idleSince: subs.flatMap((s) => {
+        const idle = idleSince.get(s.plugin);
+        return idle ? [{ pluginId: s.plugin.pluginId, ...idle }] : [];
+      }),
+    },
   );
+  const states = new Map(read.states.map((s) => [s.pluginId, s] as const));
+  const idle = new Set(read.idle);
   const drained: Drained[] = [];
+  const reports: DrainReport[] = [];
   for (const sub of subs) {
+    if (idleSince.has(sub.plugin) && idle.has(sub.plugin.pluginId)) {
+      // Nothing journaled since its position: it stays where it was.
+      reports.push({
+        slug: sub.plugin.slug,
+        changes: 0,
+        rebuilt: false,
+        skipped: false,
+        more: false,
+      });
+      continue;
+    }
+    idleSince.delete(sub.plugin);
     const reader = feedConfigReader(sub.plugin, null);
     drained.push({
       sub,
@@ -1621,6 +1696,7 @@ export async function drainDraftFeed(
             d.more = batch.more;
             d.done = true;
             d.claimed = false;
+            d.finished = !batch.more && !d.passAfterBatches && !d.passRecorded;
             // Caught up with every change before it: its pass begins now
             // and runs at the next drain (X9).
             if (d.passAfterBatches && !batch.more) {
@@ -1657,16 +1733,24 @@ export async function drainDraftFeed(
           ),
         );
   }
-  return drained.map((d) => ({
-    slug: d.sub.plugin.slug,
-    changes: d.changes,
-    rebuilt: d.rebuilt,
-    ...(d.rebuilding ? { rebuilding: true } : {}),
-    skipped: d.skipped,
-    ...(d.error !== undefined ? { error: d.error } : {}),
-    more: d.more || d.passRecorded === true,
-    ...(d.retryInMs !== undefined ? { retryInMs: d.retryInMs } : {}),
-  }));
+  // Left with nothing to do: the next drain may skip it while nothing is
+  // journaled (the digest was computed after `read.at`).
+  for (const d of drained)
+    if (d.finished && d.error === undefined)
+      idleSince.set(d.sub.plugin, { at: read.at, digest: d.digest });
+  return [
+    ...reports,
+    ...drained.map((d) => ({
+      slug: d.sub.plugin.slug,
+      changes: d.changes,
+      rebuilt: d.rebuilt,
+      ...(d.rebuilding ? { rebuilding: true } : {}),
+      skipped: d.skipped,
+      ...(d.error !== undefined ? { error: d.error } : {}),
+      more: d.more || d.passRecorded === true,
+      ...(d.retryInMs !== undefined ? { retryInMs: d.retryInMs } : {}),
+    })),
+  ];
 }
 
 /** A pass's delivery failed (its handler or its answer); `recorded`: the dispatcher recorded it. */

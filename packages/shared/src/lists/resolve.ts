@@ -12,10 +12,6 @@
  * and the editor preview and the static generator get byte-identical
  * output from the same input.
  *
- * Per page it also records what the render read ({@link ListRenderDeps}),
- * which the generator writes to `render-deps.json` so an incremental
- * build can rebuild exactly the pages a change reaches.
- *
  * Loud, never silently empty (CLAUDE.md §2): an unbound shared field, a
  * deleted list, an unknown type, a plugin source whose plugin is off and
  * a malformed entry all resolve to a failure marker the engine renders
@@ -41,6 +37,7 @@ import {
 } from "./list-type.js";
 import { type PagePropertyIndex, pagePropertyIndex, pagePropUnknownMarker } from "./page-props.js";
 import { pageRefsOfProperties, parsePageRef } from "./page-refs.js";
+import { makeDateFormatter, pageUpdatedToken } from "./page-updated.js";
 import {
   type EffectivePagination,
   effectivePagination,
@@ -69,9 +66,7 @@ import { mergeQuerySource } from "./query-merge.js";
 import { parseListRef } from "./refs.js";
 import type {
   ListPageRecord,
-  ListQueryDep,
   ListRenderData,
-  ListRenderDeps,
   ListVariantOverlay,
   LoadedList,
   PluginSourceEntry,
@@ -87,6 +82,7 @@ import {
   mediaValue,
   plainValue,
   positionValue,
+  record,
   selectFlag,
   text,
   untypedValue,
@@ -289,8 +285,6 @@ export interface ListPageContext {
   pluginSource(name: string): ListFieldResolution | null;
   /** Epic #1893 — the build's region recorder for declared source `name`, if it has regions. */
   sourceRegion(name: string): SourceRegionRecorder | null;
-  /** What this page's render read so far. */
-  deps(): ListRenderDeps;
   /** Overlay values this page's render refused (also the render-wide ones). */
   overlayIssues(): readonly ListOverlayIssue[];
   /** #1257 — the paginated list this render resolved, or null. */
@@ -670,27 +664,6 @@ interface SharedState {
   readonly pageProps: PagePropertyIndex;
 }
 
-function makeDateFormatter(language: string): (iso: string) => string {
-  let fmt: Intl.DateTimeFormat;
-  try {
-    fmt = new Intl.DateTimeFormat(language, { dateStyle: "long", timeZone: "UTC" });
-  } catch {
-    // An invalid BCP-47 tag in site_settings is caught on write; the
-    // render must not crash on stored data, so format in the root locale.
-    fmt = new Intl.DateTimeFormat("und", { dateStyle: "long", timeZone: "UTC" });
-  }
-  const cache = new Map<string, string>();
-  return (iso) => {
-    let out = cache.get(iso);
-    if (out === undefined) {
-      const t = Date.parse(iso);
-      out = Number.isNaN(t) ? iso : fmt.format(new Date(t));
-      cache.set(iso, out);
-    }
-    return out;
-  };
-}
-
 /** Where a stored tree lives — decides item attributes, overlays and markers. */
 interface TreeCtx {
   readonly type: ListTypeDef;
@@ -733,11 +706,6 @@ function createPageContext(
   const overlay = variant === null ? undefined : s.overlays.get(variant);
   const resolver = opts.linkResolver;
   const pageIssues: ListOverlayIssue[] = [];
-  const depLists = new Set<string>();
-  const depTypes = new Set<string>();
-  const depQueries = new Map<string, ListQueryDep>();
-  let depTree = false;
-  const depPages = new Set<string>();
   let trail: readonly string[] | null = null;
   // #1257 — pagination and cut lists of this render.
   const requestedPage = opts.pagination?.page ?? 1;
@@ -750,12 +718,6 @@ function createPageContext(
   // #1759 — the pages query lists showed, and the paginated slice.
   const listed: string[] = [];
   let pagedListed: readonly string[] | null = null;
-  /** Entries of a page-shaped system source: their pages become deps. */
-  const readPages = (pages: ListPageRecord[]): ListPageRecord[] => {
-    for (const pg of pages) depPages.add(pg.id);
-    return pages;
-  };
-
   const urlOf = (href: string): string | null => {
     const ref = parseLinkRef(href);
     if (ref === null) return href.startsWith("/") ? normaliseUrl(href) : null;
@@ -961,12 +923,10 @@ function createPageContext(
       const m = TERM_REF_RE.exec(ref);
       if (!m) return { kind: "failed", marker: `list-malformed:${field}[${ref}]` };
       const [, listId, itemId] = m as unknown as [string, string, string];
-      depLists.add(listId);
       const list = data.lists.get(listId);
       if (!list) return { kind: "failed", marker: `list-missing:${listId}` };
       const type = data.listTypes.get(list.typeSlug);
       if (!type) return { kind: "failed", marker: `list-type-missing:${list.typeSlug}` };
-      depTypes.add(list.typeSlug);
       const hit = s.itemsOf(list).get(itemId);
       if (!hit) return { kind: "failed", marker: `list-missing:${listId}/item/${itemId}` };
       if (overlay?.listHidden.has(`${listId}/${itemId}`)) continue;
@@ -1060,7 +1020,14 @@ function createPageContext(
             ? dateValue("", valueEnv)
             : dateValue(p.firstPublishedAt, valueEnv);
         case "updated_at":
-          return dateValue(p.updatedAt, valueEnv);
+          // #1900 — when what the page shows last changed live: a token the
+          // caller dates once the page is (lists/page-updated.ts). A page
+          // that never went live and does not go live has none.
+          return p.firstPublishedAt === null
+            ? dateValue("", valueEnv)
+            : record(pageUpdatedToken(p.id, "iso"), true, {
+                formatted: text(pageUpdatedToken(p.id, "formatted")),
+              });
         case "summary":
           return text(p.summary ?? "");
         case "image":
@@ -1172,10 +1139,6 @@ function createPageContext(
       const page = data.pages.get(id);
       if (!page) return { kind: "failed", marker: `list-missing:page/${id}` };
       const version = inVariant(page);
-      // The entry shows the page's title, image and properties: an edit
-      // of any of them must rebuild this page.
-      depPages.add(id);
-      depPages.add(version.id);
       if (!version.inBuild || seen.has(version.id)) continue;
       seen.add(version.id);
       shown.push(version);
@@ -1211,7 +1174,7 @@ function createPageContext(
     return out;
   };
 
-  /** Every page a query matches, in its order (deps recorded). */
+  /** Every page a query matches, in its order. */
   const queryHits = (q: PageQuery): ListPageRecord[] => {
     const parent = q.parent
       ? ((parseLinkRef(q.parent) as { pageId: string } | null)?.pageId ?? null)
@@ -1229,15 +1192,6 @@ function createPageContext(
             property: ref.property,
             pages: target === null ? [] : [...s.versionsOf(target)].sort(),
           };
-    const key = JSON.stringify([q.page_type ?? null, [...terms].sort(), parent, refersTo]);
-    if (!depQueries.has(key)) {
-      depQueries.set(key, {
-        pageType: q.page_type ?? null,
-        terms: [...terms].sort(),
-        parent,
-        refersTo,
-      });
-    }
     const excludeCurrent = q.exclude_current ?? true;
     const mode = q.terms_mode ?? "any";
     const candidates =
@@ -1299,15 +1253,9 @@ function createPageContext(
     return listValue(pageEntries(hits.slice(from, from + eff.perPage)));
   };
 
-  /** Hits of the term_pages source for `terms` (deps recorded). */
+  /** Hits of the term_pages source for `terms`. */
   const termPageHits = (terms: readonly string[]): ListPageRecord[] => {
-    depTree = true;
     if (terms.length === 0) return [];
-    const sorted = [...terms].sort();
-    const key = JSON.stringify([null, sorted, null, null]);
-    if (!depQueries.has(key)) {
-      depQueries.set(key, { pageType: null, terms: sorted, parent: null, refersTo: null });
-    }
     return s.pageList
       .filter(
         (p) =>
@@ -1379,7 +1327,6 @@ function createPageContext(
     vocabularyIds: readonly string[],
   ): ListPageRecord | null => {
     const vocabularies = new Set(vocabularyIds);
-    for (const id of vocabularyIds) depLists.add(id);
     for (const term of page.terms) {
       const m = TERM_REF_RE.exec(term);
       const list = m?.[1] && vocabularies.has(m[1]) ? data.lists.get(m[1]) : undefined;
@@ -1419,7 +1366,6 @@ function createPageContext(
   ): ScopeValue => {
     switch (name) {
       case "breadcrumbs": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         const via = vocabularyIds === null ? null : termOverviewPage(current, vocabularyIds);
         // #1598 — every crumb but the rendering page's own links its page,
@@ -1461,34 +1407,27 @@ function createPageContext(
         if (home?.inBuild && !seen.has(home.id)) chain.unshift(home);
         trail = chain.map((pg) => pg.id);
         const last = chain.length - 1;
-        return listValue(pageEntries(readPages(chain), (_pg, index) => index < last));
+        return listValue(pageEntries(chain, (_pg, index) => index < last));
       }
       case "children": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            readPages(
-              s.pageList.filter((p) => p.inBuild && p.parentId === current.id).sort(byTitle),
-            ),
+            s.pageList.filter((p) => p.inBuild && p.parentId === current.id).sort(byTitle),
           ),
         );
       }
       case "siblings": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            readPages(
-              s.pageList.filter((p) => p.inBuild && p.parentId === current.parentId).sort(byTitle),
-            ),
+            s.pageList.filter((p) => p.inBuild && p.parentId === current.parentId).sort(byTitle),
           ),
         );
       }
       case "page_terms": {
         if (!current) return EMPTY_LIST;
         const ids = vocabularyIds === null ? null : new Set(vocabularyIds);
-        for (const id of vocabularyIds ?? []) depLists.add(id);
         return termEntries(
           current.terms.filter((t) => ids === null || ids.has(TERM_REF_RE.exec(t)?.[1] ?? "")),
           field,
@@ -1660,7 +1599,6 @@ function createPageContext(
     }
     const typeRow = data.listTypes.get(field.listType);
     if (!typeRow) return { ok: false, marker: `list-type-missing:${field.listType}` };
-    depTypes.add(field.listType);
     const type = typeRow.def;
     if (bind === "shared") {
       const raw = field.list ?? (typeof value === "string" ? value : undefined) ?? field.default;
@@ -1669,7 +1607,6 @@ function createPageContext(
       }
       const listId = typeof raw === "string" ? parseListRef(raw) : null;
       if (listId === null) return { ok: false, marker: `list-malformed:${field.name}[list]` };
-      depLists.add(listId);
       const list = data.lists.get(listId);
       if (!list) return { ok: false, marker: `list-missing:${listId}` };
       if (list.typeSlug !== field.listType) {
@@ -1762,11 +1699,9 @@ function createPageContext(
   /** `{{site_text.<key>}}` — see {@link ListPageContext.siteTextScope}. */
   const siteTextScope = (): ScopeValue => {
     if (siteTextMemo !== undefined) return siteTextMemo;
-    depTypes.add(SITE_TEXTS_LIST_TYPE);
     const byKey = new Map<string, { list: LoadedList; item: ListItem }[]>();
     for (const list of data.lists.values()) {
       if (list.typeSlug !== SITE_TEXTS_LIST_TYPE) continue;
-      depLists.add(list.id);
       for (const item of list.items) {
         if (overlay?.listHidden.has(`${list.id}/${item.id}`)) continue;
         const key = item.values.key;
@@ -1814,12 +1749,7 @@ function createPageContext(
     pageId,
     resolveField,
     siteTextScope,
-    linkScope: (link, plugin) => {
-      // `{{f.title}}` shows the target's title: its edit must rebuild this page.
-      const ref = link.href.length > 0 ? parseLinkRef(link.href) : null;
-      if (ref?.kind === "page") depPages.add(ref.pageId);
-      return linkValue(link, data, plugin);
-    },
+    linkScope: (link, plugin) => linkValue(link, data, plugin),
     breadcrumbTrail: () => trail,
     listedPages: () => pagedListed ?? listed,
     pagePropertyType: (name) => (current === null ? null : propertyTypeOf(current, name)),
@@ -1839,13 +1769,6 @@ function createPageContext(
     },
     sourceRegion: (name) =>
       opts.pluginSources?.[name] === undefined ? null : (opts.sourceRegions?.(name) ?? null),
-    deps: () => ({
-      lists: [...depLists].sort(),
-      listTypes: [...depTypes].sort(),
-      queries: [...depQueries.values()],
-      pageTree: depTree,
-      pages: [...depPages].sort(),
-    }),
     overlayIssues: () => [...renderIssues, ...pageIssues],
     pagination: () =>
       paged === null

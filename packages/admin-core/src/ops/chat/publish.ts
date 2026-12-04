@@ -52,6 +52,7 @@ import {
   SnapshotSchemaError,
 } from "../../snapshots/index.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { referencesLeftToBuild } from "../../stage/references-checked-by-build.js";
 import {
   claimPendingDesignations,
   composeLivePathsBeforePluginMerge,
@@ -110,6 +111,14 @@ interface MergeOptions {
    * already-shipped dedup is the publish-marks mechanism).
    */
   readonly sinceLastStagedAt: boolean;
+  /**
+   * #1873 — run the reference check on the merged state (`linkWarnings`).
+   * False for the Stage flow's merge (`referencesLeftToBuild`): the build's
+   * start (`deploy.start_trigger`) checks exactly this merged state, so
+   * checking here as well read every content instance of the site a second
+   * time and was most of a Stage merge's time.
+   */
+  readonly checkReferences: boolean;
 }
 
 interface MergeResult {
@@ -127,8 +136,9 @@ interface MergeResult {
    * Epic #724 (rollout F) — reference-integrity warnings of the merged
    * state (links to deleted or draft pages, legacy literal paths); each
    * message names the page, the place and the fixing tool, the ones Publish
-   * live refuses first (#1604, `stageReferenceGate`). Empty when clean or
-   * when the branch had nothing to merge.
+   * live refuses first (#1604, `stageReferenceGate`). Empty when clean,
+   * when the branch had nothing to merge, or when the merge left the check
+   * to the build that follows it (`MergeOptions.checkReferences`).
    */
   readonly linkWarnings: string[];
 }
@@ -240,7 +250,7 @@ export async function mergeBranchSnapshotsToMain(
       // every plugin row the branch holds — the post-merge path refresh
       // and the reference gate both rely on it. Same rule as the draft
       // Stage (draft-ops.ts).
-      pluginCompletenessFilter: staging ? sql` AND ${pendingSnapshotSql()}` : filter,
+      pluginCompleteness: staging ? "pending" : filter,
       graduateLayouts: input.entities === undefined,
     },
     input.entities,
@@ -266,11 +276,13 @@ export interface MergeWindow {
   /** Extra predicate on `ss` (leading " AND"), e.g. pending or a header set. */
   readonly filter: SQL;
   /**
-   * The window the "plugin rows go live together" check compares against
-   * (leading " AND"). For a draft selection: every pending draft snapshot —
-   * the selection closes over plugin rows, so it must contain them all.
+   * The window the "plugin rows go live together" check compares against:
+   * `"pending"` for every pending snapshot of the branch (a Stage; for a
+   * draft selection too — the selection closes over plugin rows, so it
+   * must contain them all), or an extra predicate on `ss` (leading " AND")
+   * for a whole-branch publish.
    */
-  readonly pluginCompletenessFilter: SQL;
+  readonly pluginCompleteness: "pending" | SQL;
   /** Clear chat_branch_id on layouts the branch created (whole-branch merges only). */
   readonly graduateLayouts: boolean;
 }
@@ -559,17 +571,33 @@ export async function mergeWindowToMain(
   // only the post-merge state when every plugin row of the branch goes
   // live together.
   if (pluginRowRows.length > 0) {
-    const pendingRows = (await tx.execute(sql`
-      SELECT count(DISTINCT prs.row_id)::int AS n
-      FROM plugin_row_snapshots prs
-      JOIN site_snapshots ss ON ss.id = prs.site_snapshot_id
-      WHERE ss.chat_branch_id = ${window.branchId}::uuid${window.pluginCompletenessFilter}
-        AND prs.row_id::text NOT IN (
+    const notPublished = sql`NOT IN (
           SELECT entity_id::text FROM chat_branch_publish_marks
           WHERE chat_branch_id = ${window.branchId}::uuid
             AND entity_kind = 'pluginRow' AND stage_state = 'published'
-        )
-    `)) as unknown as { n: number }[];
+        )`;
+    // The branch's pending plugin rows are what the draft head holds of
+    // them (one row per pending row and owner, #1268), so a Stage counts
+    // them there. Joining the row states to the pending headers instead
+    // was planned for the 12,000 pending headers the planner expects on
+    // a shared draft that has 52: a hash join over every plugin row state
+    // ever written, once per Stage (#1853).
+    const pendingRows = (await tx.execute(
+      window.pluginCompleteness === "pending"
+        ? sql`
+      SELECT count(DISTINCT d.entity_id)::int AS n
+      FROM draft_pending_entities d
+      WHERE d.chat_branch_id = ${window.branchId}::uuid AND d.entity_kind = 'pluginRow'
+        AND d.entity_id::text ${notPublished}
+    `
+        : sql`
+      SELECT count(DISTINCT prs.row_id)::int AS n
+      FROM plugin_row_snapshots prs
+      JOIN site_snapshots ss ON ss.id = prs.site_snapshot_id
+      WHERE ss.chat_branch_id = ${window.branchId}::uuid${window.pluginCompleteness}
+        AND prs.row_id::text ${notPublished}
+    `,
+    )) as unknown as { n: number }[];
     if ((pendingRows[0]?.n ?? 0) !== pluginRowRows.length) {
       return {
         ok: false,
@@ -1098,18 +1126,22 @@ export async function mergeWindowToMain(
   // literal path; the staging build shows it and Publish live refuses it.
   // Only a check that cannot run refuses — thrown so the whole replay rolls
   // back and nothing reaches main. A merge with nothing to replay returns
-  // earlier: `deploy.start_trigger` runs the same check on every build (#1240).
-  const gate = await stageReferenceGate(tx, window.branchId, {
-    pluginRowsMerged: pluginRowRows.length > 0,
-  });
-  if (!gate.ok) {
-    throw new OperationAbortError({
-      kind: "HandlerError",
-      operation: options.opKind,
-      message: gate.message,
+  // earlier: `deploy.start_trigger` runs the same check on every build (#1240),
+  // which is why a merge the caller builds right after skips it (#1873).
+  let linkWarnings: string[] = [];
+  if (options.checkReferences) {
+    const gate = await stageReferenceGate(tx, window.branchId, {
+      pluginRowsMerged: pluginRowRows.length > 0,
     });
+    if (!gate.ok) {
+      throw new OperationAbortError({
+        kind: "HandlerError",
+        operation: options.opKind,
+        message: gate.message,
+      });
+    }
+    linkWarnings = gate.warnings;
   }
-  const linkWarnings = gate.warnings;
 
   return {
     ok: true,
@@ -1218,6 +1250,7 @@ export const publishChatSessionOp = defineOperation({
       honourStageFilter: true,
       recordPublishMarks: true,
       sinceLastStagedAt: false,
+      checkReferences: true,
     });
     if (!merged.ok) return err(merged.error);
 
@@ -1348,6 +1381,8 @@ export const mergeChatToMainOp = defineOperation({
         honourStageFilter: false,
         recordPublishMarks: false,
         sinceLastStagedAt: true,
+        // #1873 — the Stage flow's merge leaves it to the build that follows.
+        checkReferences: !referencesLeftToBuild(),
       },
       fixedHeaderIds,
     );
@@ -1383,7 +1418,7 @@ export const mergeChatToMainOp = defineOperation({
         mergedAt,
       );
       // v0.10.8 — stamp `last_staged_at` so chat.branch_change_count /
-      // branch_edited_entities / list_pending_changes can filter out
+      // list_pending_changes can filter out
       // already-merged snapshots. Without this, the toolbar's pending-
       // changes pill stays at the chat's lifetime total after Stage
       // instead of resetting to 0.

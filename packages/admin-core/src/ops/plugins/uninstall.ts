@@ -297,6 +297,9 @@ const executeUninstallPluginOpDefinition = defineOperation({
       DELETE FROM plugin_schema_migrations WHERE plugin_id = ${payload.pluginId}::uuid
     `);
     await tx.execute(sql`DELETE FROM plugins WHERE id = ${payload.pluginId}::uuid`);
+    // #1894 — approvals of its releases given ahead go with it: a plugin
+    // installed again under the slug is approved anew when it is activated.
+    await tx.execute(sql`DELETE FROM plugin_release_preapprovals WHERE slug = ${slug}`);
 
     // 4. Mark + audit.
     await tx.execute(sql`

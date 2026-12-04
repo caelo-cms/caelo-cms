@@ -34,6 +34,7 @@ import {
   extractPageHtmlFacts,
   type FeedStageFinish,
   pageHtmlHash,
+  pageSitemapAlternates,
   type SiteHosts,
   type SitemapAlternates,
   siteHostsOf,
@@ -112,7 +113,8 @@ export async function loadInstanceCounts(
   return new Map(rows.map((r) => [r.id, r.n]));
 }
 
-interface PageMeta {
+/** The page data a page's facts carry beside its HTML. */
+export interface PageMeta {
   readonly shortTitle: string | null;
   readonly pageType: string | null;
   readonly properties: Record<string, unknown>;
@@ -138,6 +140,25 @@ function stableJson(value: unknown): string {
  */
 function pageOutputHash(html: string, meta: PageMeta | undefined): string {
   return pageHtmlHash(`${html}\u0000${stableJson(meta ?? null)}`);
+}
+
+/**
+ * The staged page store's key for a page: what its facts are read from.
+ * Its HTML and page data ({@link pageOutputHash}), the site's hosts (they
+ * decide which links are the site's own) and the sitemap's alternates for
+ * the page. Codex on #1845: keyed by the HTML alone, a Stage that changed
+ * only a public domain or the sitemap setting kept every page's old facts.
+ */
+export function stagedPageHash(
+  html: string,
+  meta: PageMeta | undefined,
+  hosts: SiteHosts,
+  alternates: ReturnType<typeof pageSitemapAlternates>,
+): string {
+  const hostsKey = [...hosts].sort().join(",");
+  return pageHtmlHash(
+    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}`,
+  );
 }
 
 async function loadPageMeta(
@@ -265,8 +286,18 @@ export class PageOutputCollector {
       this.tx,
       firsts.map((p) => p.pageId),
     );
+    // Keyed by what a page's facts are read from (stagedPageHash).
+    this.sitemap ??= this.sitemapOf(this.hosts);
+    const sitemap = this.sitemap;
     const hashes = new Map(
-      firsts.map((p) => [p.pageId, pageOutputHash(p.html, meta.get(p.pageId))] as const),
+      firsts.map((p) => {
+        const url = new URL(p.path, this.siteBaseUrl).toString();
+        const alternates = pageSitemapAlternates({ path: p.path, url }, this.hosts, sitemap);
+        return [
+          p.pageId,
+          stagedPageHash(p.html, meta.get(p.pageId), this.hosts, alternates),
+        ] as const;
+      }),
     );
     // Keyed by what repeats: the content instance, or the module without one.
     const placementsOf = (p: OutputPage): [string, number][] => [
@@ -290,8 +321,6 @@ export class PageOutputCollector {
     );
     const wanted = firsts.filter((p) => needed.has(p.pageId));
     if (wanted.length === 0) return;
-    this.sitemap ??= this.sitemapOf(this.hosts);
-    const sitemap = this.sitemap;
     const delivered = wanted.map((p) => {
       const audit = extractPageFacts(
         {

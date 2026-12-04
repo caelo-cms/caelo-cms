@@ -27,7 +27,7 @@
  * run — never as a silent pass, never as an unexplained block.
  */
 
-import { defineOperation, type QueryError, uuidArray } from "@caelo-cms/query-api";
+import { defineOperation, type QueryError, textArray, uuidArray } from "@caelo-cms/query-api";
 import { err, ok, type Result } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -38,8 +38,10 @@ import {
   renderReportSchema,
 } from "../../deploy/render-failures.js";
 import { stagedBySchema } from "../../quality/chat-feedback.js";
+import { RENDERED_CHECK_IDS } from "../../quality/checks/registry.js";
 import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
+import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
@@ -72,6 +74,10 @@ const CLEAN_STATUSES = new Set(["passed", "skipped"]);
  * audit. #727: problems of the findings checks alone do not count — those
  * checks re-read every page on every Stage anyway, so they need no
  * Lighthouse re-run (Lighthouse's own rules stay exactly as before).
+ * Except a problem the audit browser measures (`browserMeasuredProblem`:
+ * the `layout` check, #1906, and the rendered text, #1886): only a
+ * browser run sees it again, so without one it would vanish from the next
+ * audit unfixed. Accepted or not, like a Lighthouse problem.
  */
 function previousNotCleanForLighthouse(previous: {
   status: string;
@@ -79,6 +85,61 @@ function previousNotCleanForLighthouse(previous: {
 }): boolean {
   if (CLEAN_STATUSES.has(previous.status)) return false;
   return !(previous.status === "problems" && !previous.lighthouse_problems);
+}
+
+/**
+ * A problem (`e`, an element of `quality_audit_pages.problems`) that only
+ * the audit browser's pass measures (page-browser.ts): a rendered check's
+ * (`layout`) or a browser-measured rule of a findings check
+ * ({@link BROWSER_MEASURED_RULE_IDS}, the rendered text).
+ */
+const browserMeasuredProblem = sql`e->>'kind' = 'check_rule' AND (
+  e->>'checkId' = ANY(${textArray(RENDERED_CHECK_IDS)})
+  OR e->>'ruleId' = ANY(${textArray(BROWSER_MEASURED_RULE_IDS)})
+)`;
+
+/**
+ * A browser-measured problem (`e`, a row of `quality_audit_pages qp`) that
+ * no live acceptance covers — the gate's rule (gate.ts `isProblemAccepted`:
+ * accepted up to a count). Only an open one earns its page a place ahead
+ * of the Stage's own pages: an accepted one keeps the next Stage under
+ * Lighthouse (`lighthouse_problems`), but a header problem accepted on
+ * every page must not take every place on every Stage (#1906 review).
+ */
+const openBrowserProblem = sql`NOT EXISTS (
+  SELECT 1 FROM quality_acceptances a
+  WHERE a.kind = 'check' AND a.revoked_at IS NULL AND a.page_id = qp.page_id
+    AND a.audit_id = e->>'ruleId' AND (e->>'count')::int <= a.accepted_count
+)`;
+
+/**
+ * Lighthouse's sample of a Stage (at most QUALITY_AUDIT_PAGE_CAP pages, the
+ * live ones only): the homepage first, then the pages with an open
+ * browser-measured problem (layout, rendered text) and the Stage's own
+ * pages taking turns, then the other pages an unclean previous audit
+ * covered. The pages the browser must measure again (only Lighthouse's
+ * pages get its pass) share the sample with the Stage's pages and
+ * never push them all out: an accepted problem is no longer carried over,
+ * so a header problem accepted on every page cannot freeze the sample
+ * (#1906 review). Pure; exported for its test.
+ */
+export function auditSample(args: {
+  readonly live: ReadonlySet<string>;
+  readonly home: string | null;
+  readonly remeasure: readonly string[];
+  readonly stagePages: readonly string[];
+  readonly carriedTargets: readonly string[];
+}): string[] {
+  const live = (ids: readonly string[]) => ids.filter((id) => args.live.has(id));
+  const remeasure = live(args.remeasure);
+  const stage = live(args.stagePages);
+  const turns: string[] = [];
+  for (let i = 0; i < Math.max(remeasure.length, stage.length); i += 1) {
+    if (i < remeasure.length) turns.push(remeasure[i] as string);
+    if (i < stage.length) turns.push(stage[i] as string);
+  }
+  const ordered = [...(args.home ? [args.home] : []), ...turns, ...live(args.carriedTargets)];
+  return [...new Set(ordered)].slice(0, QUALITY_AUDIT_PAGE_CAP);
 }
 
 /**
@@ -94,6 +155,8 @@ async function previousStagingAudit(
   status: string;
   target_page_ids: string[];
   lighthouse_problems: boolean;
+  /** Pages with a browser-measured problem (layout, rendered text) no live acceptance covers. */
+  browser_problem_page_ids: string[];
 } | null> {
   const rows = (await tx.execute(sql`
     WITH prev AS (
@@ -107,8 +170,16 @@ async function previousStagingAudit(
            q.target_page_ids::text[] AS target_page_ids,
            COALESCE(EXISTS (
              SELECT 1 FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
-             WHERE qp.audit_run_id = q.id AND e->>'kind' <> 'check_rule'
-           ), FALSE) AS lighthouse_problems
+             WHERE qp.audit_run_id = q.id
+               AND (e->>'kind' <> 'check_rule' OR (${browserMeasuredProblem}))
+           ), FALSE) AS lighthouse_problems,
+           ARRAY(
+             SELECT DISTINCT qp.page_id::text
+             FROM quality_audit_pages qp, jsonb_array_elements(qp.problems) e
+             WHERE qp.audit_run_id = q.id
+               AND ${browserMeasuredProblem}
+               AND ${openBrowserProblem}
+           ) AS browser_problem_page_ids
     FROM prev
     LEFT JOIN LATERAL (
       SELECT id, status, target_page_ids FROM quality_audit_runs
@@ -119,9 +190,16 @@ async function previousStagingAudit(
     status: string;
     target_page_ids: string[] | null;
     lighthouse_problems: boolean;
+    browser_problem_page_ids: string[] | null;
   }[];
   const row = rows[0];
-  return row ? { ...row, target_page_ids: row.target_page_ids ?? [] } : null;
+  return row
+    ? {
+        ...row,
+        target_page_ids: row.target_page_ids ?? [],
+        browser_problem_page_ids: row.browser_problem_page_ids ?? [],
+      }
+    : null;
 }
 
 /**
@@ -262,29 +340,26 @@ export async function planStagingAudit(
         : null,
   });
 
-  // Lighthouse's target pages: homepage first, then the Stage's pages,
-  // then pages an unclean previous audit covered — live (merged,
-  // published) only.
-  const candidates = new Set([
-    ...(input.branch?.touchedPageIds ?? []),
-    ...input.pageIds,
-    ...(classification.reasons.some((r) => r.rule === "previous_not_clean")
-      ? (previous?.target_page_ids ?? [])
-      : []),
-  ]);
-  const targetRows = (await tx.execute(sql`
-      WITH cand AS (
-        SELECT c.id, c.ord FROM unnest(${uuidArray([...candidates])}) WITH ORDINALITY AS c(id, ord)
-      )
-      SELECT p.id::text AS id
+  // Lighthouse's target pages, live (merged, published) only.
+  const carriedOver = classification.reasons.some((r) => r.rule === "previous_not_clean");
+  const remeasure = carriedOver ? (previous?.browser_problem_page_ids ?? []) : [];
+  const stagePages = [...(input.branch?.touchedPageIds ?? []), ...input.pageIds];
+  const carriedTargets = carriedOver ? (previous?.target_page_ids ?? []) : [];
+  const candidates = [...new Set([...remeasure, ...stagePages, ...carriedTargets])];
+  const liveRows = (await tx.execute(sql`
+      SELECT p.id::text AS id, p.current_path = '/' AS is_home
       FROM pages p
-      LEFT JOIN cand ON cand.id = p.id
       WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-        AND (p.current_path = '/' OR cand.id IS NOT NULL)
-      ORDER BY (p.current_path = '/') DESC, cand.ord NULLS LAST, p.current_path
-    `)) as unknown as { id: string }[];
+        AND (p.current_path = '/' OR p.id = ANY(${uuidArray(candidates)}))
+    `)) as unknown as { id: string; is_home: boolean }[];
   const targetPageIds = classification.auditNeeded
-    ? targetRows.map((r) => r.id).slice(0, QUALITY_AUDIT_PAGE_CAP)
+    ? auditSample({
+        live: new Set(liveRows.map((r) => r.id)),
+        home: liveRows.find((r) => r.is_home)?.id ?? null,
+        remeasure,
+        stagePages,
+        carriedTargets,
+      })
     : [];
 
   // The findings checks read every published page; with none there is

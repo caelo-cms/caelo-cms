@@ -76,6 +76,11 @@ export function extractInnerOfTopLevelContentSlot(html: string): string | null {
           if (name === SLOT_TAG && attrs.name === "content" && topLevelOpens === 1) {
             foundContentSlot = true;
             contentSlotInnerStart = parser.endIndex + 1;
+          } else {
+            // #1875 — a first top-level element that is no content slot, or a
+            // second one: the answer is null whatever follows, so the rest
+            // of the page (every module of it) is not read.
+            parser.pause();
           }
         }
         depth += 1;
@@ -87,7 +92,11 @@ export function extractInnerOfTopLevelContentSlot(html: string): string | null {
         }
       },
       ontext(text) {
-        if (depth === 0 && text.trim().length > 0) topLevelTextBetween = true;
+        if (depth === 0 && text.trim().length > 0) {
+          topLevelTextBetween = true;
+          // #1875 — text beside the slot: null whatever follows.
+          parser.pause();
+        }
       },
     },
     { lowerCaseTags: true, recognizeSelfClosing: false },

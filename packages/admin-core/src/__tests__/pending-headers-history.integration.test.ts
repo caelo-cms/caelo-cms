@@ -14,18 +14,18 @@
  *
  * The fixture is that shape in small (rows-read/history-shape.ts): a
  * draft with a few pending changes and thousands of staged ones, and a
- * main line of plugin writes. The selection of a Stage must not scan the
- * largest snapshot table, the content-instance states:
- * `pg_stat_xact_user_tables` counts the scans of the transaction that
- * asked. (A small table may still be read whole: for 120 headers that is
- * the cheaper plan, and the planner now knows it is 120.)
+ * main line of plugin writes. The selection of a Stage must read no
+ * snapshot table whole: `pg_stat_xact_user_tables` counts the scans of the
+ * transaction that asked. That holds by the statement's shape (one index
+ * lookup per pending header and table, #1853), not by the planner's
+ * arithmetic.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
-import { draftStageSelection } from "../draft.js";
+import { draftStageSelection, type PendingHeader, pendingHeaders } from "../draft.js";
 import { registerAdminOps } from "../register.js";
 import {
   type FixtureRefs,
@@ -65,11 +65,11 @@ beforeAll(async () => {
   registerAdminOps(registry);
   const deps = { adapter, registry, adminUrl: ADMIN_URL };
   await growFixture(deps, SIZE);
-  // searchVIU's closed history per page: 16,000 main-line headers (most
-  // of them plugin writes), 24,000 staged ones on the draft, 50,000
-  // content-instance states.
-  refs = await growHistory(deps, { name: "closed", factor: 1, pending: false }, SIZE);
-}, 300_000);
+  // Three times searchVIU's closed history per page: 48,000 main-line
+  // headers (most of them plugin writes), 73,000 staged ones on the
+  // draft, 150,000 content-instance states.
+  refs = await growHistory(deps, { name: "closed", factor: 3, pending: false }, SIZE);
+}, 600_000);
 
 afterAll(async () => {
   await removeFixtureDeployTarget(ADMIN_URL);
@@ -77,13 +77,13 @@ afterAll(async () => {
 });
 
 describe("#1852 — a Stage's selection reads what is pending", () => {
-  it("selects a chat's pending headers without scanning the content-instance history", async () => {
+  it("selects a chat's pending headers without reading any snapshot table whole", async () => {
     const result = await adapter.withAdminTransaction(SYSTEM, async (tx) => {
       const selection = await draftStageSelection(tx, refs.chatBranchId, [refs.chatSessionId]);
       const scans = (await tx.execute(sql`
         SELECT relname, seq_scan::int AS scans, seq_tup_read::int AS rows
           FROM pg_stat_xact_user_tables
-         WHERE relname = 'content_instance_snapshots'
+         WHERE relname ~ '_snapshots$' AND relname <> 'site_snapshots' AND seq_tup_read > 1000
       `)) as unknown as { relname: string; scans: number; rows: number }[];
       // Counted after the scans were read: the count itself scans.
       const sizes = (await tx.execute(sql`
@@ -92,8 +92,30 @@ describe("#1852 — a Stage's selection reads what is pending", () => {
       return { selection, scans, instances: sizes[0]?.instances ?? 0 };
     });
     // The fixture holds a history worth scanning, and the chat a selection.
-    expect(result.instances).toBeGreaterThan(40_000);
+    expect(result.instances).toBeGreaterThan(140_000);
     expect(result.selection.headerIds.length).toBeGreaterThanOrEqual(20);
-    expect(result.scans).toEqual([{ relname: "content_instance_snapshots", scans: 0, rows: 0 }]);
+    // By construction, not by the planner's arithmetic: each header looks
+    // its entities up in every table. (For a table of a few rows, or an
+    // empty one, that lookup is a scan of its one page: a thousand rows in
+    // all is the allowance for those.)
+    expect(result.scans).toEqual([]);
+  });
+  // The read has two forms: index lookups up to a limit of headers, the
+  // planner's choice above it. Both must return the same headers with the
+  // same entities, in the same order, and so must the two sides of the
+  // limit itself.
+  it("returns the same headers and entities from both reads, and on both sides of the limit", async () => {
+    const read = (limit?: number) =>
+      adapter.withAdminTransaction(SYSTEM, (tx) => pendingHeaders(tx, refs.chatBranchId, limit));
+    const sorted = (headers: PendingHeader[]) =>
+      headers.map((h) => ({ ...h, keys: [...h.keys].sort() }));
+    const lookups = sorted(await read());
+    expect(lookups.length).toBeGreaterThanOrEqual(100);
+    expect(lookups.some((h) => h.keys.length > 0)).toBe(true);
+    // Every header's entities by the planner's read (limit 0), then with
+    // the limit exactly at the number of headers and one below it.
+    expect(sorted(await read(0))).toEqual(lookups);
+    expect(sorted(await read(lookups.length))).toEqual(lookups);
+    expect(sorted(await read(lookups.length - 1))).toEqual(lookups);
   });
 });

@@ -15,6 +15,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,19 +32,25 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 // mock.module below (issue #305 — same pattern as the GCS test).
 import * as realGoogleAuth from "google-auth-library";
 import {
+  assetReferences,
   storedMediaReference,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
 import {
+  FakeFirebase,
+  type HeaderEntry,
+  type VersionConfig,
+} from "../../__tests__/fixtures/fake-firebase-release.js";
+import {
   type FakeStagingBucket,
   fakeStagingBucket,
 } from "../../__tests__/fixtures/fake-staging-bucket.js";
-import { FakeChannelLifetimes } from "../../__tests__/fixtures/firebase-channel-lifetime.js";
 import {
   SECURITY_HEADER_ENTRIES,
   VERSION_CONFIG_HEADERS,
   withCurrentFixedHeaders,
 } from "../firebase-version-headers.js";
+import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
 import { setStagingBucketForTests } from "../staging-slots.js";
 
 /** The build's page headers, as the generator writes them on every build (#1454). */
@@ -65,222 +72,9 @@ afterAll(() => {
   mock.module("google-auth-library", () => realGoogleAuthExports);
 });
 
-const API = "https://firebasehosting.googleapis.com/v1beta1/";
-const UPLOAD = "https://upload.test/";
 const SITE = "test-site";
 const SITE_BASE_URL = "https://www.example.com";
 const _DAY_MS = 24 * 60 * 60 * 1000;
-const LIVE_ORIGIN = `https://${SITE}.web.app/`;
-
-interface HeaderEntry {
-  glob?: string;
-  regex?: string;
-  headers: Record<string, string>;
-}
-interface VersionConfig {
-  headers?: HeaderEntry[];
-  rewrites?: unknown[];
-  redirects?: unknown[];
-}
-interface FakeVersion {
-  config: VersionConfig;
-  files: Record<string, string>;
-  status: string;
-}
-
-/** In-memory Firebase Hosting: just enough of the REST API. */
-class FakeFirebase {
-  versions = new Map<string, FakeVersion>();
-  channels = new Map<string, string[]>(); // channelId → versionNames (newest first)
-  live: string[] = []; // versionNames released on the live channel (newest first)
-  blobs = new Map<string, Buffer>(); // sha256 → gzipped body
-  deletedChannels: string[] = [];
-  /** The last version finalized or seeded: what a Stage recorded as its location (#1330). */
-  lastFinalized: string | null = null;
-  /** `populateFiles` calls (#1271: in batches as files arrive). */
-  populateCalls = 0;
-  /** When each channel expires, as the live API keeps it (#969). */
-  lifetimes = new FakeChannelLifetimes();
-  /** Live-channel paths that answer 503, as a transient Hosting failure would (#1155). */
-  failLiveReads = new Set<string>();
-  /** Channels whose DELETE answers 503, as a transient API failure would. */
-  failDelete = new Set<string>();
-  private seq = 0;
-
-  versionName(id: string): string {
-    return `sites/${SITE}/versions/${id}`;
-  }
-
-  liveVersion(): FakeVersion {
-    const name = this.live[0];
-    if (!name) throw new Error("nothing released live");
-    const v = this.versions.get(name.split("/").pop() ?? "");
-    if (!v) throw new Error(`unknown live version ${name}`);
-    return v;
-  }
-
-  fileBody(v: FakeVersion, path: string): string {
-    const hash = v.files[path];
-    const gz = hash ? this.blobs.get(hash) : undefined;
-    if (!gz) throw new Error(`no uploaded body for ${path}`);
-    return gunzipSync(gz).toString("utf8");
-  }
-
-  /** Seed a staging version the way a pre-fix publisher created it. */
-  seedVersion(channelId: string, config: VersionConfig, files: Record<string, string>): void {
-    const id = `seed${++this.seq}`;
-    this.versions.set(id, { config, files, status: "FINALIZED" });
-    this.channels.set(channelId, [this.versionName(id)]);
-    this.lastFinalized = this.versionName(id);
-    this.lifetimes.create(channelId, "604800s");
-  }
-
-  fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const method = init?.method ?? "GET";
-    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
-    const parsed = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : {};
-
-    // #1155 — the live channel serves the live version's files.
-    if (url.startsWith(LIVE_ORIGIN)) {
-      const key = `/${url.slice(LIVE_ORIGIN.length)}`;
-      if (this.failLiveReads.has(key)) return new Response("", { status: 503 });
-      const name = this.live[0];
-      const v = name ? this.versions.get(name.split("/").pop() ?? "") : undefined;
-      const hash = v?.files[key];
-      const gz = hash ? this.blobs.get(hash) : undefined;
-      return gz ? new Response(gunzipSync(gz)) : new Response("", { status: 404 });
-    }
-    if (url.startsWith(UPLOAD)) {
-      const sha = url.split("/").pop() ?? "";
-      // A media upload is streamed (#1271): read it as Hosting does.
-      this.blobs.set(sha, Buffer.from(await new Response(init?.body ?? null).arrayBuffer()));
-      return json({});
-    }
-    if (!url.startsWith(API)) throw new Error(`unexpected fetch ${url}`);
-    const path = url.slice(API.length);
-    const [route = "", query = ""] = path.split("?");
-    const params = new URLSearchParams(query);
-    const populate = route.match(/^sites\/[^/]+\/versions\/([^/:]+):populateFiles$/);
-    const files = route.match(/^sites\/[^/]+\/versions\/([^/:]+)\/files$/);
-    const version = route.match(/^sites\/[^/]+\/versions\/([^/:]+)$/);
-    const channelReleases = route.match(/^sites\/[^/]+\/channels\/([^/]+)\/releases$/);
-
-    if (method === "POST" && route === `sites/${SITE}/versions`) {
-      const id = `v${++this.seq}`;
-      this.versions.set(id, { config: parsed.config ?? {}, files: {}, status: "CREATED" });
-      return json({ name: this.versionName(id) });
-    }
-    if (populate) {
-      this.populateCalls += 1;
-      const m = populate;
-      const v = this.versions.get(m[1]!);
-      if (!v) throw new Error("populate on unknown version");
-      // Calls add up (the publisher populates in batches, as firebase-tools does).
-      v.files = { ...v.files, ...parsed.files };
-      const batch = Object.values(parsed.files as Record<string, string>);
-      const required = [...new Set(batch)].filter((h) => !this.blobs.has(h));
-      return json({ uploadRequiredHashes: required, uploadUrl: `${UPLOAD}${m[1]}` });
-    }
-    if (files) {
-      const m = files;
-      const v = this.versions.get(m[1]!);
-      if (!v) throw new Error("files of unknown version");
-      return json({
-        files: Object.entries(v.files).map(([p, hash]) => ({ path: p, hash, status: "ACTIVE" })),
-      });
-    }
-    if (version) {
-      const m = version;
-      const v = this.versions.get(m[1]!);
-      if (!v) throw new Error("unknown version");
-      if (method === "DELETE") {
-        this.versions.delete(m[1]!);
-        return json({});
-      }
-      if (method === "PATCH") {
-        // #1271 — the config is set when the version is finalized (as
-        // firebase-tools does): the redirects need every served path.
-        const mask = (params.get("updateMask") ?? "").split(",");
-        if (mask.includes("status")) v.status = parsed.status;
-        if (parsed.status === "FINALIZED") this.lastFinalized = this.versionName(m[1]!);
-        if (mask.includes("config")) v.config = parsed.config ?? {};
-        return json({});
-      }
-      return json({ name: this.versionName(m[1]!), config: v.config });
-    }
-    if (method === "GET" && route === `sites/${SITE}/channels`) {
-      // Two pages, so pruning has to follow nextPageToken.
-      const all = [...this.channels.keys(), "live"];
-      const page = params.get("pageToken") === "p2" ? all.slice(1) : all.slice(0, 1);
-      return json({
-        channels: page.map((id) => ({
-          name: `sites/${SITE}/channels/${id}`,
-          expireTime: this.lifetimes.expireTime(id),
-        })),
-        ...(params.get("pageToken") === "p2" ? {} : { nextPageToken: "p2" }),
-      });
-    }
-    const channel = route.match(/^sites\/[^/]+\/channels\/([^/]+)$/);
-    if (method === "DELETE" && channel) {
-      if (channel[1] === "live") throw new Error("must never delete the live channel");
-      if (this.failDelete.has(channel[1]!)) {
-        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
-      }
-      if (!this.channels.delete(channel[1]!)) {
-        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
-      }
-      this.deletedChannels.push(channel[1]!);
-      this.lifetimes.forget(channel[1]!);
-      return new Response("", { status: 200 });
-    }
-    if (method === "GET" && channel?.[1] === "live") {
-      return json({ name: `sites/${SITE}/channels/live`, url: LIVE_ORIGIN.slice(0, -1) });
-    }
-    if (method === "GET" && channel) {
-      if (!this.channels.has(channel[1]!)) {
-        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
-      }
-      return json({
-        name: `sites/${SITE}/channels/${channel[1]}`,
-        expireTime: this.lifetimes.expireTime(channel[1]!),
-      });
-    }
-    if (method === "PATCH" && channel) {
-      // The live API would implicitly create a missing channel; Caelo must
-      // never rely on that (staging would serve an empty channel).
-      if (!this.channels.has(channel[1]!)) throw new Error("patch on unknown channel");
-      return this.lifetimes.patch(SITE, channel[1]!, params.get("updateMask"), parsed);
-    }
-    if (method === "POST" && route === `sites/${SITE}/channels`) {
-      const channelId = params.get("channelId") ?? "";
-      this.channels.set(channelId, []);
-      this.lifetimes.create(channelId, parsed.ttl);
-      return json({
-        name: `sites/${SITE}/channels/${channelId}`,
-        url: `https://${SITE}--${channelId}.web.app`,
-      });
-    }
-    if (method === "GET" && channelReleases?.[1] === "live") {
-      return json({ releases: this.live.map((name) => ({ name: "r", version: { name } })) });
-    }
-    if (channelReleases) {
-      const m = channelReleases;
-      const releases = this.channels.get(m[1]!) ?? [];
-      if (method === "POST") {
-        releases.unshift(params.get("versionName") ?? "");
-        this.channels.set(m[1]!, releases);
-        return json({});
-      }
-      return json({ releases: releases.map((name) => ({ name: "r", version: { name } })) });
-    }
-    if (method === "POST" && route === `sites/${SITE}/releases`) {
-      this.live.unshift(params.get("versionName") ?? "");
-      return json({});
-    }
-    throw new Error(`unhandled ${method} ${url}`);
-  };
-}
 
 const STAGING: DeployTarget = {
   id: "00000000-0000-0000-0000-000000000001",
@@ -321,7 +115,10 @@ function robotsHeaders(config: VersionConfig): HeaderEntry[] {
 }
 
 beforeEach(async () => {
-  fake = new FakeFirebase();
+  // Unpaced and quick retries: the pace and the retries have tests of their own.
+  setBucketWriteRateForTests(1_000_000);
+  setWriteBackoffForTests(1);
+  fake = new FakeFirebase(SITE);
   // #1330 — a Stage mirrors its build into the private staging bucket.
   slots = fakeStagingBucket();
   setStagingBucketForTests(slots.bucket);
@@ -354,6 +151,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setBucketWriteRateForTests(null);
+  setWriteBackoffForTests(null);
   globalThis.fetch = realFetch;
   setStagingBucketForTests(null);
   for (const k of ENV_KEYS) {
@@ -393,6 +192,30 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
       ...VERSION_CONFIG_HEADERS,
       siteHeaderEntry(parseSiteHeaderSet(SITE_HEADERS_FILE)),
     ]);
+  });
+
+  it("#1877 review: refuses a destination other than production; nothing is released", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-to-dev",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    const versionsBefore = fake.versions.size;
+    await expect(
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation: fake.lastFinalized,
+        sourceRunId: "run-to-dev",
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: { ...PRODUCTION, name: "dev", env: "dev", robotsDefault: "noindex" },
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      }),
+    ).rejects.toThrow(/dev target.*Publish live from staging to production/);
+    expect(fake.live).toEqual([]);
+    expect(fake.versions.size).toBe(versionsBefore);
   });
 
   it("Publish live drops the noindex header, keeps content, and serves production robots + sitemap", async () => {
@@ -1111,20 +934,17 @@ describe("firebaseHostingPublisher — referenced media (#1271)", () => {
 });
 
 describe("firebaseHostingPublisher — a build streamed into the version (#1271)", () => {
-  async function descriptionOnly(): Promise<string> {
-    // What a streamed build leaves on disk: its description, nothing served.
-    const dir = await mkdtemp(join(tmpdir(), "caelo-fb-stream-"));
-    await writeAssetReferences(dir);
-    return dir;
-  }
-
   it("takes each file as it is written, populates in batches, and needs no file on disk", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    const dir = await descriptionOnly();
+    const { firebaseHostingPublisher, POPULATE_BATCH } = await import(
+      "../static-publisher-firebase.js"
+    );
+    // #1877 — not even the build's description is on disk: it is streamed.
+    const dir = join(tmpdir(), `caelo-fb-stream-never-written-${process.pid}`);
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-stream",
       target: STAGING,
     });
+    upload.describe(assetReferences(dir));
     await upload.put({ relPath: "_redirects", body: Buffer.from("# generated\n/old / 301\n") });
     await upload.put({
       relPath: "_static-files.json",
@@ -1140,7 +960,7 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
       body: Buffer.from(SITE_HEADERS_FILE),
     });
     await upload.put({ relPath: "robots.txt", body: Buffer.from("User-agent: *\nDisallow: /\n") });
-    for (let i = 0; i < 600; i += 1) {
+    for (let i = 0; i < 2_400; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
     }
     const summary = await firebaseHostingPublisher.publishStaging({
@@ -1152,22 +972,76 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     });
     const version = fake.versions.get(summary.location.split("/").pop() ?? "");
     expect(version?.status).toBe("FINALIZED");
-    // 600 pages, the static-files manifest, robots.txt and the page headers.
-    expect(Object.keys(version?.files ?? {})).toHaveLength(604);
+    // 2,400 pages, the static-files manifest, robots.txt and the page headers.
+    expect(Object.keys(version?.files ?? {})).toHaveLength(2_404);
     // #1461 — a static file's Content-Type rides the config too.
     expect(JSON.stringify(version?.config)).toContain("text/plain; charset=utf-8");
-    expect(fake.populateCalls).toBeGreaterThanOrEqual(3);
-    expect(fake.fileBody(version!, "/p599/index.html")).toBe("<p>page 599</p>");
+    // #1877 — batches of at most Hosting's 1,000 entries, each file told once.
+    expect(fake.populateCalls).toBe(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.populateSizes.reduce((a, b) => a + b, 0)).toBe(2_404);
+    expect(fake.fileBody(version!, "/p2399/index.html")).toBe("<p>page 2399</p>");
     // The redirects ride the config set at finalize.
     expect(version?.config.redirects).toEqual([
       expect.objectContaining({ regex: "^/old/?$", statusCode: 301 }),
     ]);
-    await rm(dir, { recursive: true, force: true });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("#1877 keeps up to 200 uploads and several populate calls in flight while files arrive", async () => {
+    const { firebaseHostingPublisher, PARALLEL_UPLOADS, PARALLEL_POPULATES, POPULATE_BATCH } =
+      await import("../static-publisher-firebase.js");
+    // Hosting answers nothing until the test lets it: what the publisher
+    // keeps in flight is counted, not timed.
+    const releasePopulates = fake.hold("populate");
+    const releaseUploads = fake.hold("upload");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-lanes",
+      target: STAGING,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    // Every `put` returns once the file is in a batch: all 6,000 pages are
+    // taken (well within the held-bytes window) while Hosting has answered
+    // no populateFiles call and taken no upload.
+    for (let i = 0; i < 6_000; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>page ${i}</p>`) });
+    }
+    expect(fake.uploadCount).toBe(0);
+    // Six full batches of 1,000 wait for their answer, never more than 10 at once.
+    while (fake.populatesInFlight < 6) await Bun.sleep(1);
+    expect(fake.populatesInFlight).toBe(6);
+    expect(fake.populateSizes.every((n) => n === POPULATE_BATCH)).toBe(true);
+    // Their answers start the uploads: exactly 200 in flight, the rest wait for a lane.
+    releasePopulates();
+    while (fake.uploadsInFlight < PARALLEL_UPLOADS) await Bun.sleep(1);
+    for (let i = 0; i < 20; i += 1) await Bun.sleep(0);
+    expect(fake.uploadsInFlight).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    releaseUploads();
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-lanes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    // One upload per page Hosting lacked, never more than 200 at once.
+    expect(fake.uploadCount).toBe(6_003);
+    expect(fake.peakUploads).toBe(PARALLEL_UPLOADS);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
   });
 
   it("hands the staging slot the bytes it was given, not a copy of them", async () => {
     // A copy held every streamed file twice while it was taken, and a few
-    // build files grow with the site (render deps: 2.7 MB at 10k pages).
+    // build files grow with the site (the routing manifest, the sitemap).
     const handed: Uint8Array[] = [];
     setStagingBucketForTests(
       fakeStagingBucket({
@@ -1182,8 +1056,8 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
       target: STAGING,
     });
     // Larger than any buffer pool, so a copy would land in memory of its own.
-    const bytes = Buffer.alloc(256 * 1024, '{"pageId":"p","deps":["caelo:list/l"]},');
-    await upload.put({ relPath: "render-deps.json", body: bytes });
+    const bytes = Buffer.alloc(256 * 1024, '{"pageId":"p","outputPath":"p/index.html"},');
+    await upload.put({ relPath: "routing-manifest.json", body: bytes });
     expect(handed).toHaveLength(1);
     // The same memory (a copy would be equal bytes elsewhere).
     expect(handed[0]?.buffer === bytes.buffer).toBe(true);
@@ -1201,5 +1075,184 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
     expect(fake.versions.size).toBe(1);
     await upload.abort();
     expect(fake.versions.size).toBe(0);
+  });
+});
+
+describe("firebaseHostingPublisher — Publish live and rollback in batches (#1884)", () => {
+  /** A staged version of `n` pages, as a Stage finalized it. */
+  function stagedVersion(channel: string, n: number, label: string): string {
+    const files: Record<string, string> = { "/robots.txt": "staging-robots" };
+    for (let i = 0; i < n; i += 1) files[`/p${i}/index.html`] = `${label}-${i}`;
+    fake.seedVersion(
+      channel,
+      { headers: [{ glob: "**", headers: { "X-Robots-Tag": "noindex" } }] },
+      files,
+    );
+    return fake.lastFinalized as string;
+  }
+
+  it("no populateFiles request carries more than 1,000 entries; several run at once", async () => {
+    const { firebaseHostingPublisher, POPULATE_BATCH, PARALLEL_POPULATES } = await import(
+      "../static-publisher-firebase.js"
+    );
+    fake.latencyMs = 10;
+    const staged = stagedVersion("runid-big", 2_500, "a");
+    await firebaseHostingPublisher.promoteToProduction({
+      sourceLocation: staged,
+      sourceRunId: "run-big",
+      sourceBuildDir: buildDir,
+      fromTarget: STAGING,
+      toTarget: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+    });
+    expect(fake.populateSizes).toHaveLength(3);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
+    expect(fake.peakPopulates).toBeGreaterThan(1);
+    expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
+    // Every page is in the live version, robots.txt replaced.
+    const live = fake.liveVersion();
+    expect(Object.keys(live.files)).toHaveLength(2_501);
+    expect(live.files["/p2499/index.html"]).toBe("a-2499");
+    expect(live.files["/robots.txt"]).not.toBe("staging-robots");
+  });
+
+  it("a rollback after a later Publish live restores the earlier live files", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const promote = (sourceLocation: string, runId: string) =>
+      firebaseHostingPublisher.promoteToProduction({
+        sourceLocation,
+        sourceRunId: runId,
+        sourceBuildDir: buildDir,
+        fromTarget: STAGING,
+        toTarget: PRODUCTION,
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+      });
+    const first = await promote(stagedVersion("runid-a", 1_200, "a"), "run-a");
+    const firstFiles = { ...fake.liveVersion().files };
+    await promote(stagedVersion("runid-b", 1_200, "b"), "run-b");
+    expect(fake.liveVersion().files["/p0/index.html"]).toBe("b-0");
+    await firebaseHostingPublisher.rollback({
+      targetBuildId: "run-a",
+      sourceBuildDir: buildDir,
+      target: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+      sourceLocation: first.location,
+    });
+    expect(fake.liveVersion().files).toEqual(firstFiles);
+    expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(1_000);
+  });
+});
+
+describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 review)", () => {
+  it("uploads a body two pages share once", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-dupes",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    for (let i = 0; i < 50; i += 1) {
+      await upload.put({ relPath: `same${i}/index.html`, body: Buffer.from("<p>one body</p>") });
+    }
+    await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-dupes",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    // Three site files and one page body.
+    expect(fake.uploadCount).toBe(4);
+  });
+
+  it("abort waits for the staging slot's writes in flight", async () => {
+    const slow = fakeStagingBucket({ latencyMs: 40 });
+    setStagingBucketForTests(slow.bucket);
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-abort-slot",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
+    }
+    // Each slot save is one request with the body's CRC32C for the server to check.
+    for (const o of slow.writeOptions) {
+      expect(o).toMatchObject({ resumable: false, validation: false });
+      expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
+        /^[A-Za-z0-9+/]{6}==$/,
+      );
+    }
+    await upload.abort();
+    expect(slow.writes.filter((w) => w.startsWith("_slots/a/p"))).toHaveLength(10);
+    expect(fake.versions.size).toBe(0);
+  });
+});
+
+describe("firebaseHostingPublisher — 429s and a given-up upload (#1877 review)", () => {
+  it("retries uploads and populateFiles calls Hosting answers with 429 or 503", async () => {
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    fake.faults.push(429, 503, 429);
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-busy",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    upload.describe(assetReferences(buildDir));
+    for (const [relPath, body] of [
+      ["_redirects", "# generated\n"],
+      ["_static-files.json", JSON.stringify({ version: 1, files: [] })],
+      [SECURITY_HEADERS_BUILD_FILE, SITE_HEADERS_FILE],
+      ["index.html", "<p>home</p>"],
+    ] as const) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    const summary = await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: "run-busy",
+      target: STAGING,
+      upload,
+      servedStagingLocation: null,
+    });
+    const version = fake.versions.get(summary.location.split("/").pop() ?? "");
+    expect(version?.status).toBe("FINALIZED");
+    expect(fake.fileBody(version!, "/index.html")).toBe("<p>home</p>");
+    expect(fake.faults).toHaveLength(0);
+  });
+
+  it("abort resolves only after every slot write, those waiting for room included", async () => {
+    const slow = fakeStagingBucket({ latencyMs: 30 });
+    setStagingBucketForTests(slow.bucket);
+    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+    const { SLOT_PARALLEL_WRITES } = await import("../staging-slots.js");
+    const upload = await firebaseHostingPublisher.openBuildUpload!({
+      runId: "run-waiting",
+      target: STAGING,
+      servedStagingLocation: null,
+    });
+    const puts = Array.from({ length: SLOT_PARALLEL_WRITES + 40 }, (_, i) =>
+      upload
+        .put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) })
+        .catch(() => "refused"),
+    );
+    await Bun.sleep(5);
+    await upload.abort();
+    const atAbort = slow.writes.length;
+    await Promise.all(puts);
+    await Bun.sleep(80);
+    expect(slow.writes.length).toBe(atAbort);
+    expect((await Promise.all(puts)).filter((r) => r === "refused").length).toBeGreaterThan(0);
   });
 });

@@ -28,7 +28,7 @@ import type {
 } from "@caelo-cms/plugin-sdk";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import { hostInfra, hostSystemActorId } from "../dispatch.js";
+import { hostInfra, hostSystemActorId, type LoadedPlugin } from "../dispatch.js";
 import { recordPluginError } from "../runtime-health.js";
 import {
   type ChunkPage,
@@ -36,6 +36,7 @@ import {
   deliverChunk,
   type FeedTarget,
   type Placements,
+  settingsHashOf,
   type TargetChunk,
 } from "./deliver.js";
 import { feedAdminQuery, readRunInputs, readSettings } from "./reader.js";
@@ -112,6 +113,23 @@ export interface PassSlice {
 }
 
 /**
+ * #1845's flow budget — what this instance's last slice found when it had
+ * nothing to do: its subscribers (the loaded plugins: a reload or an
+ * activation starts afresh), the journal position taken before it read
+ * their settings, each one's state row as it left it, and whether it
+ * waited for a Stage to fill the store. The next slice asks
+ * `content_feed.passes_idle` whether all of that still holds before it
+ * reads any settings, so an idle tick reads no plugin's settings, digest
+ * or state, and starts nothing.
+ */
+let idleSlice: {
+  readonly subs: readonly LoadedPlugin[];
+  readonly at: string;
+  readonly waitingForStage: boolean;
+  readonly plugins: readonly { readonly pluginId: string; readonly fingerprint: string }[];
+} | null = null;
+
+/**
  * Runs the due full passes until `deadline` (epoch ms) or until none is
  * left. Starts the passes whose digest moved first.
  */
@@ -126,6 +144,20 @@ export async function runContentFeedPasses(opts: {
   const indexRuns: string[] = [];
   const subs = stagePageSubscribers();
   if (subs.length === 0) return { delivered, finished, failed, waitingForStage: false, indexRuns };
+  const last =
+    idleSlice !== null &&
+    idleSlice.subs.length === subs.length &&
+    idleSlice.subs.every((p, i) => subs[i]?.plugin === p)
+      ? idleSlice
+      : null;
+  idleSlice = null;
+  const check = await op<{ at: string; idle: boolean }>("content_feed.passes_idle", {
+    since: last && { at: last.at, waitingForStage: last.waitingForStage, plugins: last.plugins },
+  });
+  if (last && check.idle) {
+    idleSlice = last;
+    return { delivered, finished, failed, waitingForStage: last.waitingForStage, indexRuns };
+  }
   const prepared = [];
   for (const sub of subs) {
     const reader = feedConfigReader(sub.plugin, null);
@@ -137,7 +169,10 @@ export async function runContentFeedPasses(opts: {
       query: feedAdminQuery(sub.plugin, null),
     });
   }
-  const ensured = await op<{ states: PassState[] }>("content_feed.ensure_passes", {
+  const ensured = await op<{
+    states: PassState[];
+    fingerprints: { pluginId: string; fingerprint: string }[];
+  }>("content_feed.ensure_passes", {
     plugins: prepared.map((p) => ({
       pluginId: p.sub.plugin.pluginId,
       digest: p.digest,
@@ -151,14 +186,23 @@ export async function runContentFeedPasses(opts: {
     const s = states.get(p.sub.plugin.pluginId);
     return s?.passDigest === p.digest;
   });
-  if (passing.length === 0)
-    return { delivered, finished, failed, waitingForStage: false, indexRuns };
+  /** Nothing to do until something changes: the next slice may skip. */
+  const idle = (waitingForStage: boolean): PassSlice => {
+    idleSlice = {
+      subs: subs.map((s) => s.plugin),
+      at: check.at,
+      waitingForStage,
+      plugins: ensured.fingerprints,
+    };
+    return { delivered, finished, failed, waitingForStage, indexRuns };
+  };
+  if (passing.length === 0) return idle(false);
   const store = await op<{
     filled: boolean;
     pageCount: number;
     moduleCounts: [string, number][];
   }>("content_feed.store", {});
-  if (!store.filled) return { delivered, finished, failed, waitingForStage: true, indexRuns };
+  if (!store.filled) return idle(true);
 
   const targets = new Map<string, FeedTarget>();
   const progress = new Map<string, ContentFeedPassProgress>();
@@ -174,8 +218,28 @@ export async function runContentFeedPasses(opts: {
     cursor.set(p.sub.plugin.pluginId, { phase: s.passPhase ?? "walk", at: s.passCursor });
   }
   const skip = new Set<string>();
-  /** Plugins whose pages with settings this tick offered again before the sweep. */
-  const settingsSwept = new Set<string>();
+  /**
+   * Plugins whose current sweep round delivered pages, so one more round
+   * follows. A round resumed from an earlier tick counts as such: what its
+   * windows before delivered is not known here.
+   */
+  const dirtyRound = new Set<string>(
+    passing
+      .map((p) => p.sub.plugin.pluginId)
+      .filter((id) => {
+        const s = states.get(id) as PassState;
+        return s.passPhase === "sweep" && s.passCursor !== null;
+      }),
+  );
+  /**
+   * Per plugin, the pages this tick offered again in its sweep: those it
+   * keeps settings for, then those the sweep found owed. Each was
+   * delivered with its item hash as the host computes it, settings
+   * included, so the sweep's step check skips them.
+   */
+  const settingsSwept = new Map<string, Set<string>>();
+  /** Per plugin, the settings hash of a page it keeps no settings for. */
+  const unconfiguredHash = new Map<string, string>();
   const failWith = async (target: FeedTarget, error: string): Promise<void> => {
     const { plugin } = target.sub;
     skip.add(plugin.pluginId);
@@ -345,23 +409,75 @@ export async function runContentFeedPasses(opts: {
     // are the same, so the hash comparison below cannot see them. Each
     // page with settings is offered again; only one whose settings moved
     // is called (Codex on #1845).
-    if (!settingsSwept.has(pluginId)) {
-      settingsSwept.add(pluginId);
-      const ok = await sweepPageSettings(target, deliver);
-      if (!ok) continue;
+    let swept = settingsSwept.get(pluginId);
+    if (swept === undefined) {
+      const configured = await sweepPageSettings(target, deliver);
+      if (configured === null) continue;
+      swept = new Set(configured);
+      settingsSwept.set(pluginId, swept);
     }
+    // A page whose modules changed step after the walk passed it (a Stage
+    // moved a placement count) is owed as well: its HTML is the same, so
+    // only its steps tell (Codex on #1845).
+    let steps: Record<string, unknown> = {};
+    if (target.steps) {
+      let settingsHash = unconfiguredHash.get(pluginId);
+      if (settingsHash === undefined) {
+        settingsHash = await unconfiguredSettingsHash(target);
+        unconfiguredHash.set(pluginId, settingsHash);
+      }
+      steps = {
+        steps: {
+          thresholds: [...target.steps.thresholds],
+          ...(target.steps.halfFrom !== undefined ? { halfFrom: target.steps.halfFrom } : {}),
+          pageCount: store.pageCount,
+          settingsHash,
+        },
+      };
+    }
+    // One window of the store per call (#1845): the sweep reads the
+    // store's pages in order, never the whole store at once.
+    const at = (cursor.get(pluginId) as { at: string | null }).at;
     const owed = await op<{
       owed: string[];
+      stepsMoved: string[];
+      next: string | null;
       removed: string[];
       placementChanges: PlacementChange[];
-    }>("content_feed.sweep", { pluginId, digest: target.digest, limit: PASS_CHUNK_PAGES });
-    if (owed.owed.length > 0) {
+    }>("content_feed.sweep", {
+      pluginId,
+      digest: target.digest,
+      after: at,
+      window: SWEEP_WINDOW_PAGES,
+      ...steps,
+    });
+    // A page with own settings, or one this tick offered again, carries
+    // the hash the host computed with its settings: not owed for its steps.
+    const due = [...owed.owed, ...owed.stepsMoved.filter((id) => !swept.has(id))];
+    let ok = true;
+    for (let i = 0; i < due.length && ok; i += PASS_CHUNK_PAGES) {
+      const ids = due.slice(i, i + PASS_CHUNK_PAGES);
       const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
-        pageIds: owed.owed,
+        pageIds: ids,
         pluginIds: [pluginId],
       });
-      const ok = await deliver([pluginId], read.pages, read.deliveries);
-      if (ok.has(pluginId)) await step([pluginId], "sweep", null, read.pages.length);
+      ok = (await deliver([pluginId], read.pages, read.deliveries)).has(pluginId);
+      if (ok) {
+        for (const id of ids) swept.add(id);
+        await step([pluginId], "sweep", at, read.pages.length);
+      }
+    }
+    if (!ok) continue;
+    if (due.length > 0) dirtyRound.add(pluginId);
+    if (owed.next !== null) {
+      await step([pluginId], "sweep", owed.next, 0);
+      continue;
+    }
+    // A round that delivered anything is followed by one more: the pass
+    // ends on a round that found every page received as it is.
+    if (dirtyRound.has(pluginId)) {
+      dirtyRound.delete(pluginId);
+      await step([pluginId], "sweep", null, 0);
       continue;
     }
     const error = await callFinal(
@@ -395,11 +511,31 @@ export async function runContentFeedPasses(opts: {
 /** Pages one store read takes by id. */
 const SETTINGS_READ_PAGES = 1000;
 
+/** Pages one sweep call compares: one window of the store, read by its primary key. */
+const SWEEP_WINDOW_PAGES = 1000;
+
+/** No page has this id: its settings are those of a page with none of its own. */
+const NO_PAGE = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * The settings hash of a page the plugin keeps no settings for (its
+ * defaults; "" when it declares no page settings), read as delivery reads
+ * every page's settings, so the sweep's step check computes the same
+ * item hash.
+ */
+async function unconfiguredSettingsHash(target: FeedTarget): Promise<string> {
+  const settings = await readSettings(target.sub.plugin, target.reader, [
+    { pageId: NO_PAGE, modules: [] },
+  ]);
+  return settingsHashOf(settings.get(NO_PAGE));
+}
+
 /**
  * Offers every staged page the plugin keeps settings for again, so a page
  * whose settings changed after the walk passed it reaches the plugin
  * before its pass ends (`deliver` calls only the pages whose received hash,
- * settings included, moved). False when its delivery failed.
+ * settings included, moved). The pages it offered; null when their
+ * delivery failed.
  */
 async function sweepPageSettings(
   target: FeedTarget,
@@ -408,9 +544,9 @@ async function sweepPageSettings(
     pages: readonly StoreRow[],
     deliveries: readonly Delivery[],
   ) => Promise<Set<string>>,
-): Promise<boolean> {
+): Promise<string[] | null> {
   const { plugin } = target.sub;
-  if (!target.reader || !plugin.definition.entityConfig?.page) return true;
+  if (!target.reader || !plugin.definition.entityConfig?.page) return [];
   const ids = [...(await target.reader.configured("page"))];
   for (let i = 0; i < ids.length; i += SETTINGS_READ_PAGES) {
     const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
@@ -419,7 +555,7 @@ async function sweepPageSettings(
     });
     if (read.pages.length === 0) continue;
     const ok = await deliver([plugin.pluginId], read.pages, read.deliveries);
-    if (!ok.has(plugin.pluginId)) return false;
+    if (!ok.has(plugin.pluginId)) return null;
   }
-  return true;
+  return ids;
 }

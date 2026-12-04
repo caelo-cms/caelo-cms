@@ -897,7 +897,17 @@ async function readPointedReleases(
 export interface ReleaseSignedApproval {
   readonly capabilities: readonly string[] | null;
   readonly manifestDigest: string | null;
+  /**
+   * #1894 — the other manifest digests the Owner approved for it
+   * (cms_admin `plugin_release_preapprovals`): a release pre-approved on
+   * Settings → Updates, and the approval such a pre-approval replaced.
+   * Newest first, at most {@link PREAPPROVED_DIGESTS_MAX}.
+   */
+  readonly preapprovedDigests: readonly string[];
 }
+
+/** The most pre-approved digests one plugin publishes (cms_public 1031 checks the same bound). */
+export const PREAPPROVED_DIGESTS_MAX = 64;
 
 /** What the main line says now, for narrowing a frozen state. */
 export interface CurrentNarrowing {
@@ -935,6 +945,20 @@ async function readNarrowing(tx: ProjectionTx): Promise<CurrentNarrowing> {
         FROM actors a JOIN plugins p ON p.id = a.plugin_id
         WHERE p.status = 'active'`,
   )) as unknown as { plugin_id: string; actor_id: string }[];
+  // #1894 — what else the Owner approved of each active shipped plugin.
+  const preapprovals = (await rows(
+    tx,
+    sql`SELECT p.id::text AS plugin_id, pr.manifest_digest
+        FROM plugin_release_preapprovals pr
+        JOIN plugins p ON p.slug = pr.slug AND p.status = 'active' AND p.tier = 1
+        ORDER BY p.id, pr.approved_at DESC, pr.manifest_digest`,
+  )) as unknown as { plugin_id: string; manifest_digest: string }[];
+  const preapproved = new Map<string, string[]>();
+  for (const r of preapprovals) {
+    const list = preapproved.get(r.plugin_id) ?? [];
+    if (list.length < PREAPPROVED_DIGESTS_MAX) list.push(r.manifest_digest);
+    preapproved.set(r.plugin_id, list);
+  }
   return {
     activePluginIds: new Set(active.map((p) => p.id)),
     liveGrantIds: new Set(grants.map((g) => g.id)),
@@ -943,7 +967,11 @@ async function readNarrowing(tx: ProjectionTx): Promise<CurrentNarrowing> {
         .filter((p) => Number(p.tier) === 1)
         .map((p) => [
           p.id,
-          { capabilities: p.approved_capabilities, manifestDigest: p.approved_manifest_digest },
+          {
+            capabilities: p.approved_capabilities,
+            manifestDigest: p.approved_manifest_digest,
+            preapprovedDigests: preapproved.get(p.id) ?? [],
+          },
         ]),
     ),
     pluginActorIds: new Map(actors.map((a) => [a.plugin_id, a.actor_id])),
@@ -962,6 +990,7 @@ function withCurrentApproval(row: Row, now: CurrentNarrowing): Row {
     ...row,
     approved_capabilities: approval?.capabilities ?? null,
     approved_manifest_digest: approval?.manifestDigest ?? null,
+    preapproved_manifest_digests: approval?.preapprovedDigests ?? [],
   };
 }
 
@@ -1339,8 +1368,8 @@ async function writeRelease(
   await replaceAll(
     tx,
     "published_plugins",
-    "id, slug, tier, version, actor_id, manifest_json, source_code, approved_capabilities, approved_manifest_digest",
-    "id uuid, slug text, tier smallint, version text, actor_id uuid, manifest_json jsonb, source_code text, approved_capabilities text[], approved_manifest_digest text",
+    "id, slug, tier, version, actor_id, manifest_json, source_code, approved_capabilities, approved_manifest_digest, preapproved_manifest_digests",
+    "id uuid, slug text, tier smallint, version text, actor_id uuid, manifest_json jsonb, source_code text, approved_capabilities text[], approved_manifest_digest text, preapproved_manifest_digests text[]",
     release.plugins,
   );
   await replaceAll(

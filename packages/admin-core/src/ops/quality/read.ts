@@ -21,7 +21,12 @@ import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type StagedBy, stagedBySchema } from "../../quality/chat-feedback.js";
 import { findingSchema } from "../../quality/checks/findings.js";
-import { type RunChecksSummary, runChecksSummarySchema } from "../../quality/checks/outcome.js";
+import {
+  type RunChecksSummary,
+  readStoredRan,
+  runChecksSummarySchema,
+} from "../../quality/checks/outcome.js";
+import { RENDERED_CHECK_IDS } from "../../quality/checks/registry.js";
 import { isProblemAccepted, SITE_WIDE_PATH } from "../../quality/gate.js";
 import { performanceMetricsSchema } from "../../quality/lighthouse-protocol.js";
 import type { QualityCategory, QualityProblem } from "../../quality/ratchet.js";
@@ -109,8 +114,15 @@ export const RUN_COLUMNS = sql`
   q.fix_round, q.retry_of::text AS retry_of, q.staged_by, q.publish_override_by::text AS publish_override_by,
   q.publish_override_reason, q.publish_override_at, q.checks, q.feed_wait`;
 
+/** `quality_audit_runs.checks` as the read surfaces show it (`readStoredRan`). */
+export function storedChecks(stored: unknown): RunChecksSummary | null {
+  if (stored === null) return null;
+  const checks = stored as RunChecksSummary;
+  return { ...checks, ran: checks.ran.map((c) => readStoredRan(c, RENDERED_CHECK_IDS)) };
+}
+
 export function toRunSummary(r: RunDbRow): RunSummary {
-  const checks = r.checks === null ? null : (r.checks as RunChecksSummary);
+  const checks = storedChecks(r.checks);
   return {
     id: r.id,
     deployRunId: r.deploy_run_id,
@@ -308,7 +320,7 @@ export const getAuditOp = defineOperation({
       runRow.id,
       pageRows.map((r) => r.page_id),
     );
-    const checks = runRow.checks === null ? null : (runRow.checks as RunChecksSummary);
+    const checks = storedChecks(runRow.checks);
     return ok({
       run: toRunSummary(runRow),
       pages: pageRows.map((r) => ({

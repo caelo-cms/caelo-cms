@@ -15,10 +15,13 @@ import {
   liveContainerEnv,
   liveDatabaseHost,
   liveDirectVpc,
+  liveLabels,
   liveMaxInstances,
+  liveMinInstances,
   liveServiceAccount,
   planContractEnv,
   planEnvUpdate,
+  planLabels,
   planMaxInstances,
   planNoVpc,
   policyGrants,
@@ -1340,5 +1343,86 @@ describe("planMaxInstances (#1463)", () => {
   it("never raises what an operator lowered", () => {
     expect(planMaxInstances(3, 10).flags).toEqual([]);
     expect(planMaxInstances(10, 10).flags).toEqual([]);
+  });
+
+  it("#1772 — says what set the ceiling", () => {
+    expect(planMaxInstances(5, 1, { why: "the most db-f1-micro holds" }).changes).toEqual([
+      "max instances: 5 → 1 (the most db-f1-micro holds)",
+    ]);
+  });
+
+  it("#1772 — brings a minimum above the ceiling down in the same update", () => {
+    // Cloud Run refuses a maximum below the minimum: the roll would fail.
+    expect(liveMinInstances(described({ "autoscaling.knative.dev/minScale": "2" }))).toBe(2);
+    expect(liveMinInstances(described({}))).toBeNull();
+    expect(planMaxInstances(5, 1, { liveMin: 2 })).toEqual({
+      ok: true,
+      flags: ["--max-instances=1", "--min-instances=1"],
+      changes: ["max instances: 5 → 1", "min instances: 2 → 1 (no more than the maximum)"],
+    });
+    // A minimum within the ceiling stays, and so does one of a service that is not lowered.
+    expect(planMaxInstances(5, 1, { liveMin: 1 }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(5, 1, { liveMin: null }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(1, 1, { liveMin: 1 }).flags).toEqual([]);
+  });
+
+  it("#1772 — leaves a service-level minimum alone", () => {
+    // The console's service scaling and `--min` write the service's own
+    // annotation. Cloud Run caps it at the revision's maximum by itself
+    // ("If service min is 10 but revision max is 5, the revision is strictly
+    // capped at 5 instances"), so the roll neither reads nor lowers it: a
+    // lowered one would stay lowered after the database grew again.
+    const service = JSON.stringify({
+      metadata: { annotations: { "run.googleapis.com/minScale": "3" } },
+      spec: { template: { metadata: { annotations: {} } } },
+    });
+    expect(liveMinInstances(service)).toBeNull();
+    const plan = planMaxInstances(5, 1, { liveMin: liveMinInstances(service) });
+    expect(plan).toEqual({
+      ok: true,
+      flags: ["--max-instances=1"],
+      changes: ["max instances: 5 → 1"],
+    });
+    expect(JSON.stringify(plan)).not.toContain("--min");
+  });
+
+  it("#1772 — sets exactly the count when the caller decided whose value it is", () => {
+    // Caelo's own value follows the database both ways.
+    expect(planMaxInstances(1, 4, { exact: true, why: "what the server holds" })).toEqual({
+      ok: true,
+      flags: ["--max-instances=4"],
+      changes: ["max instances: 1 → 4 (what the server holds)"],
+    });
+    expect(planMaxInstances(4, 4, { exact: true }).flags).toEqual([]);
+    expect(planMaxInstances(null, 4, { exact: true }).flags).toEqual(["--max-instances=4"]);
+    // Raising the maximum leaves a minimum below it alone.
+    expect(planMaxInstances(1, 4, { exact: true, liveMin: 1 }).flags).toEqual([
+      "--max-instances=4",
+    ]);
+  });
+});
+
+describe("the budget's record labels (#1772)", () => {
+  it("reads a service's own labels", () => {
+    const service = JSON.stringify({
+      metadata: { labels: { "caelo-budget-pool": "4", "cloud.googleapis.com/location": "eu" } },
+    });
+    expect(liveLabels(service).get("caelo-budget-pool")).toBe("4");
+    expect(liveLabels("{}").size).toBe(0);
+  });
+
+  it("updates only the labels that are missing or different, in one flag", () => {
+    const live = new Map([
+      ["caelo-budget-pool", "4"],
+      ["caelo-budget-max-instances", "5"],
+    ]);
+    expect(
+      planLabels(live, {
+        "caelo-budget-max-instances": "1",
+        "caelo-budget-pool": "4",
+        "caelo-budget-public-pool": "4",
+      }),
+    ).toEqual(["--update-labels=caelo-budget-max-instances=1,caelo-budget-public-pool=4"]);
+    expect(planLabels(live, { "caelo-budget-pool": "4" })).toEqual([]);
   });
 });

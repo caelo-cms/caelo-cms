@@ -35,8 +35,10 @@ export interface ContentFeedCommit {
 }
 
 /**
- * Applies a plugin's pending own rows inside the commit's transaction
- * (plugin-host `applyStageRows`); null when applied, else why not.
+ * Applies part of a plugin's pending own rows inside the commit's
+ * transaction (plugin-host `applyStageRows`); null when applied, else why
+ * not. The commit calls it part by part and undoes the earlier parts when
+ * one fails.
  */
 export type StageRowsApplier = (
   pluginId: string,
@@ -80,22 +82,8 @@ export async function commitContentFeedRun(
   const failed = new Map(input.failed.map((f) => [f.pluginId, f.error] as const));
   const voided = await voidedPlugins(tx, input.runId);
   for (const id of failed.keys()) voided.delete(id);
-  // The answers' own rows, each plugin in one savepoint, in answer order.
-  const pending = (await tx.execute(sql`
-    SELECT plugin_id::text AS plugin_id, table_name, writes FROM plugin_feed_rows_pending
-    WHERE run_id = ${input.runId}::uuid ORDER BY id
-  `)) as unknown as { plugin_id: string; table_name: string; writes: Record<string, unknown> }[];
-  const rowsOf = new Map<string, { table: string; writes: Record<string, unknown> }[]>();
-  for (const r of pending)
-    rowsOf.set(r.plugin_id, [
-      ...(rowsOf.get(r.plugin_id) ?? []),
-      { table: r.table_name, writes: r.writes },
-    ]);
-  for (const [pluginId, writes] of [...rowsOf.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    if (failed.has(pluginId) || voided.has(pluginId)) continue;
-    const error = await input.applyRows(pluginId, writes);
-    if (error !== null) failed.set(pluginId, error);
-  }
+  // The answers' own rows, plugin by plugin, in answer order.
+  await applyPendingRows(tx, input.runId, input.applyRows, failed, voided);
   await tx.execute(sql`DELETE FROM plugin_feed_rows_pending WHERE run_id = ${input.runId}::uuid`);
   if (failed.size > 0) {
     // The audit of this Stage names why the plugin's pages never reached it.
@@ -216,8 +204,15 @@ async function voidedPlugins(tx: TransactionRunner, runId: string): Promise<Set<
 
 /**
  * The Stage's end of the staged page store: the pages it no longer builds
- * leave, the facts it read and the placement counts it saw move in from
- * the run's pending rows, and its counts become the store's.
+ * leave, the pages it read get its facts sets as theirs (the facts stay
+ * where the Stage wrote them; the sets they replace go), the placement
+ * counts it saw move in, and its counts become the store's.
+ *
+ * #1845's flow budget: the commit used to copy every read page's facts
+ * from the run's rows into the store and delete the run's rows. Both
+ * values were stored out of line, so a Stage after a change to a module on
+ * every page wrote them twice and deleted them once: 29,500 of its 52,000
+ * buffers at 362 pages. Now it writes them once and updates a small row.
  */
 async function commitStore(tx: TransactionRunner, runId: string): Promise<void> {
   const [end] = (await tx.execute(sql`
@@ -229,34 +224,143 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
     leaving: string[];
   }[];
   if (!end) {
-    await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+    await discardFactSets(tx, runId);
     return;
   }
-  if (end.leaving.length > 0)
+  if (end.leaving.length > 0) {
+    await tx.execute(sql`
+      DELETE FROM stage_page_fact_sets s USING stage_page_facts f
+      WHERE f.page_id = ANY(${uuidArray(end.leaving)}) AND s.run_id = f.run_id AND s.page_id = f.page_id
+    `);
     await tx.execute(
       sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(end.leaving)})`,
     );
+  }
+  // The store rows name the Stage's sets; the sets they named before go.
+  // One statement, so the run's sets are read once, and the delete reads
+  // the store rows as they were before the insert changes them.
   await tx.execute(sql`
-    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements, updated_at)
-    SELECT page_id, run_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements, now()
-    FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+    WITH n AS (
+      SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements
+      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+    ), replaced AS (
+      DELETE FROM stage_page_fact_sets s USING n, stage_page_facts f
+      WHERE f.page_id = n.page_id AND f.run_id <> n.run_id
+        AND s.run_id = f.run_id AND s.page_id = f.page_id
+    )
+    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, audit_hash, placements, updated_at)
+    SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements, now() FROM n
     ON CONFLICT (page_id) DO UPDATE SET run_id = EXCLUDED.run_id, source_hash = EXCLUDED.source_hash,
-      facts_hash = EXCLUDED.facts_hash, facts = EXCLUDED.facts, audit_hash = EXCLUDED.audit_hash,
-      audit_facts = EXCLUDED.audit_facts, placements = EXCLUDED.placements, updated_at = now()
+      facts_hash = EXCLUDED.facts_hash, audit_hash = EXCLUDED.audit_hash,
+      placements = EXCLUDED.placements, updated_at = now()
   `);
-  // Only the counts moved: the facts the store holds are this build's.
+  // Only the counts moved: the facts the store names are this build's.
   await tx.execute(sql`
-    UPDATE stage_page_facts f SET placements = p.placements, run_id = p.run_id, updated_at = now()
-    FROM stage_page_facts_pending p
+    UPDATE stage_page_facts f SET placements = p.placements, updated_at = now()
+    FROM stage_page_fact_sets p
     WHERE p.run_id = ${runId}::uuid AND p.facts IS NULL AND f.page_id = p.page_id
       AND f.source_hash = p.source_hash
   `);
-  await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+  await tx.execute(
+    sql`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NULL`,
+  );
   await tx.execute(sql`
     INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
     VALUES (true, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
     ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
       module_counts = EXCLUDED.module_counts, updated_at = now()
+  `);
+}
+
+/** Pending row records (one answer's writes to one table each) the commit reads at a time. */
+const PENDING_ROWS_PART = 50;
+
+/**
+ * Applies the run's pending rows, plugin by plugin in answer order, each
+ * plugin's whole or not at all; a plugin whose rows fail goes into
+ * `failed` (its rows record nothing of the run).
+ *
+ * #1845 review: the commit read every row of the run into memory at once;
+ * at 50,000 pages that is every page's rows of every plugin. It reads them
+ * in parts of {@link PENDING_ROWS_PART} records, by plugin and id. A
+ * plugin's rows inside one part are applied in one call, whose savepoint
+ * takes them back on a failure; a plugin whose rows may go on into the
+ * next part (they reach a full part's end) gets a savepoint of its own
+ * around all of its calls, so a later part's failure takes the earlier
+ * parts back. A Stage whose rows fit one part sends what it sent before:
+ * one read, no savepoint.
+ */
+async function applyPendingRows(
+  tx: TransactionRunner,
+  runId: string,
+  applyRows: StageRowsApplier,
+  failed: Map<string, string>,
+  voided: ReadonlySet<string>,
+): Promise<void> {
+  /** The plugin whose rows run across parts, under the savepoint. */
+  let open: string | null = null;
+  const release = async (rollBack: boolean) => {
+    if (rollBack) await tx.execute(sql`ROLLBACK TO SAVEPOINT caelo_feed_rows`);
+    await tx.execute(sql`RELEASE SAVEPOINT caelo_feed_rows`);
+    open = null;
+  };
+  let after: { pluginId: string; recordId: string } | null = null;
+  for (;;) {
+    const part = (await tx.execute(sql`
+      SELECT id::text AS record_id, plugin_id::text AS plugin_id, table_name, writes
+      FROM plugin_feed_rows_pending
+      WHERE run_id = ${runId}::uuid
+        ${after === null ? sql`` : sql`AND (plugin_id, id) > (${after.pluginId}::uuid, ${after.recordId}::bigint)`}
+      ORDER BY plugin_id, id LIMIT ${PENDING_ROWS_PART}
+    `)) as unknown as {
+      record_id: string;
+      plugin_id: string;
+      table_name: string;
+      writes: Record<string, unknown>;
+    }[];
+    const full = part.length === PENDING_ROWS_PART;
+    // The part's rows, one run of rows per plugin.
+    const runs: {
+      pluginId: string;
+      writes: { table: string; writes: Record<string, unknown> }[];
+    }[] = [];
+    for (const r of part) {
+      const last = runs.at(-1);
+      const write = { table: r.table_name, writes: r.writes };
+      if (last?.pluginId === r.plugin_id) last.writes.push(write);
+      else runs.push({ pluginId: r.plugin_id, writes: [write] });
+    }
+    for (const [i, { pluginId, writes }] of runs.entries()) {
+      // The plugin under the savepoint ended in the part before.
+      if (open !== null && open !== pluginId) await release(false);
+      if (failed.has(pluginId) || voided.has(pluginId)) continue;
+      const mayGoOn = full && i === runs.length - 1;
+      if (open === null && mayGoOn) {
+        await tx.execute(sql`SAVEPOINT caelo_feed_rows`);
+        open = pluginId;
+      }
+      const error = await applyRows(pluginId, writes);
+      if (error !== null) {
+        failed.set(pluginId, error);
+        if (open === pluginId) await release(true);
+      } else if (open === pluginId && !mayGoOn) await release(false);
+    }
+    const last = part.at(-1);
+    if (!full || !last) break;
+    after = { pluginId: last.plugin_id, recordId: last.record_id };
+  }
+  if (open !== null) await release(false);
+}
+
+/**
+ * Drops a Stage's facts sets that no store row names: all of them for a
+ * Stage that never committed. A Stage recorded as failed after its commit
+ * (a later step of its build failed) keeps the sets the store names.
+ */
+async function discardFactSets(tx: TransactionRunner, runId: string): Promise<void> {
+  await tx.execute(sql`
+    DELETE FROM stage_page_fact_sets s WHERE s.run_id = ${runId}::uuid
+      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
   `);
 }
 
@@ -308,9 +412,88 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
   return true;
 }
 
+/** The runs a table's rows name, one probe of its key per run (a loose index scan). */
+function runsOf(table: string) {
+  const t = sql.raw(table);
+  return sql`(
+    WITH RECURSIVE runs(run_id) AS (
+      (SELECT run_id FROM ${t} ORDER BY run_id LIMIT 1)
+      UNION ALL
+      SELECT (SELECT x.run_id FROM ${t} x WHERE x.run_id > runs.run_id ORDER BY x.run_id LIMIT 1)
+      FROM runs WHERE runs.run_id IS NOT NULL
+    )
+    SELECT run_id FROM runs WHERE run_id IS NOT NULL
+  )`;
+}
+
+/**
+ * #1845 review — the backstop's statement ({@link discardOrphanedFeedState}).
+ * Exported so a test can read its plan.
+ */
+export function orphanedFeedStateStatement() {
+  return sql`
+    WITH candidates AS (
+      SELECT run_id FROM ${runsOf("stage_page_fact_sets")} s
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_findings_pending")} f
+    ), dead AS (
+      SELECT c.run_id FROM candidates c LEFT JOIN deploy_runs d ON d.id = c.run_id
+      WHERE (d.id IS NULL OR d.status = 'failed')
+        -- A Stage that committed and failed afterwards: the store names its
+        -- sets, and its commit and discard dropped the rest.
+        AND NOT EXISTS (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id)
+        -- A run whose record is gone, with it its commit's: one named set
+        -- (the first probed, as a rule) says it committed.
+        AND NOT EXISTS (
+          SELECT 1 FROM stage_page_fact_sets s JOIN stage_page_facts f
+            ON f.page_id = s.page_id AND f.run_id = s.run_id
+          WHERE s.run_id = c.run_id
+        )
+    ), rows_pending AS (
+      DELETE FROM plugin_feed_rows_pending p USING dead WHERE p.run_id = dead.run_id
+    ), deliveries AS (
+      DELETE FROM plugin_feed_delivery_pending p USING dead WHERE p.run_id = dead.run_id
+    ), findings AS (
+      DELETE FROM plugin_feed_findings_pending p USING dead WHERE p.run_id = dead.run_id
+    ), counts AS (
+      DELETE FROM plugin_module_count_pending p USING dead WHERE p.run_id = dead.run_id
+    ), run_plugins AS (
+      DELETE FROM plugin_feed_run_plugins p USING dead WHERE p.run_id = dead.run_id
+    ), store_end AS (
+      DELETE FROM stage_page_store_pending p USING dead WHERE p.run_id = dead.run_id
+    )
+    DELETE FROM stage_page_fact_sets s USING dead WHERE s.run_id = dead.run_id
+  `;
+}
+
+/**
+ * #1845 review — the backstop for feed state nothing will commit or
+ * discard any more: what a run that failed before it committed (or whose
+ * record is gone) wrote for the content feed, its facts sets above all,
+ * which have no foreign key. A failed run's state goes with its discard
+ * ({@link discardContentFeedRun}: its failure path, and the orphan sweep
+ * for a build whose process died); this catches a build that wrote on
+ * after the sweep marked it failed and then died before its commit, and a
+ * failure path that died before its discard.
+ *
+ * Never read: a running run (it is still writing), a succeeded one, and
+ * one that committed (`stage_output_commits`), whose sets the store names.
+ * Reading those again at every build would read every named set's row: a
+ * DELETE cannot use an index-only scan, about 400 MB per build start at
+ * 50,000 pages (review round 3).
+ *
+ * One statement, run at the start of each site build: the runs come from
+ * each table's own key (a loose index scan, one probe per run), never from
+ * a scan of the rows.
+ */
+export async function discardOrphanedFeedState(tx: TransactionRunner): Promise<void> {
+  await tx.execute(orphanedFeedStateStatement());
+}
+
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */
 export async function discardContentFeedRun(tx: TransactionRunner, runId: string): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_page_facts_pending WHERE run_id = ${runId}::uuid`);
+  await discardFactSets(tx, runId);
   await tx.execute(sql`DELETE FROM plugin_feed_rows_pending WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_run_plugins WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid`);

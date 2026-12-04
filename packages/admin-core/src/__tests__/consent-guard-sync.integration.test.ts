@@ -208,4 +208,59 @@ describe("#1214 — verdicts follow the write that changed the module", () => {
     expect(reports.find((r) => r.slug === "consent-manager")).toMatchObject({ rebuilt: true });
     expect(await mainGuards()).toEqual(maintained);
   });
+
+  it("a full pass hands over an instance deleted while the plugin did not follow, and judges its module again (Codex on #1845)", async () => {
+    // A module whose embed address comes from its content.
+    const m = await execute(registry, adapter, SYS, "modules.create", {
+      slug: `${PFX}field-embed`,
+      displayName: "Field embed",
+      html: '<iframe src="{{video}}"></iframe>',
+      css: "",
+      js: "",
+      fields: [{ name: "video", label: "Video", kind: "text" }],
+    });
+    if (!m.ok) throw new Error(JSON.stringify(m.error));
+    const fieldModule = (m.value as { moduleId: string }).moduleId;
+    await drain();
+    const pluginId = await sqlSystem(async (tx) => {
+      const [row] =
+        (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`) as {
+          id: string;
+        }[];
+      return row?.id as string;
+    });
+    const guardsOf = () =>
+      sqlSystem(async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+        return (await tx`
+          SELECT status FROM plugin_consent_manager.module_guards
+          WHERE module_id = ${fieldModule}::uuid
+            AND caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL
+        `) as { status: string }[];
+      });
+    expect(await guardsOf()).toEqual([]);
+    // The hosts of an instance that was deleted while the plugin did not
+    // follow the journal: its row is still stored, the instance is gone.
+    await sqlSystem(async (tx) => {
+      await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+      await tx`INSERT INTO plugin_consent_manager.value_hosts (module_id, instance_id, key, host)
+               VALUES (${fieldModule}::uuid, ${crypto.randomUUID()}::uuid, 'video', 'www.youtube.com')`;
+    });
+    await sqlSystem(
+      async (tx) =>
+        tx`UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+           WHERE plugin_id = ${pluginId}::uuid`,
+    );
+    let report = (await drainChangeConsumers({ adapter, registry })).find(
+      (r) => r.slug === "consent-manager",
+    );
+    for (let i = 0; i < 10 && report?.rebuilding; i++)
+      report = (await drainChangeConsumers({ adapter, registry })).find(
+        (r) => r.slug === "consent-manager",
+      );
+    expect(report).toMatchObject({ rebuilt: true });
+    // The module reaches nothing once the gone instance's hosts are gone:
+    // no verdict is left to hold the Stage audit.
+    expect(await guardsOf()).toEqual([]);
+  });
 });

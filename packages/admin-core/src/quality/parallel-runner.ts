@@ -38,6 +38,7 @@ import type {
   AuditJobResult,
   PageAuditError,
 } from "./lighthouse-runner.js";
+import { PAGE_BROWSER_BUDGET_MS } from "./page-browser.js";
 import type { PageMeasurement } from "./ratchet.js";
 import { confirmationRunsNeeded } from "./run-selection.js";
 
@@ -93,17 +94,42 @@ export interface ParallelRunnerOptions {
 }
 
 /**
- * Per batch: container start + browser start + CPU benchmark + one
- * Lighthouse run (Lighthouse's own page-load ceiling is ~45 s), with
- * headroom for a cold image pull; then, per further round, one more
- * Lighthouse run with its own browser and benchmark, but no container
- * start. A batch whose orders all run at once has one round, so the page
- * count does not add up; a confirmation batch gets its own budget.
- *
- * @param rounds - orders the busiest task runs one after another.
+ * A task's start before its first run: the container (with a cold image
+ * pull), the browser and the CPU benchmark. At least the 168 s the first
+ * round left for it before the page's browser pass grew (#1906).
  */
-export function parallelAuditTimeoutMs(rounds = 1): number {
-  return 5 * 60_000 + Math.max(0, rounds - 1) * 150_000;
+const TASK_START_MS = 170_000;
+/** One Lighthouse run at its page-load ceiling, with its browser and benchmark. */
+const RUN_MS = 75_000;
+/** A batch's floor: the audit job's own task timeout (provisioning, 5 minutes). */
+const MIN_BATCH_MS = 5 * 60_000;
+
+/**
+ * How long a batch's execution may run: its busiest task's start, then
+ * one Lighthouse run per order it runs (task `i` of `tasksAtOnce` runs the
+ * orders `k` with `k % tasksAtOnce === i`, audit-task.ts), and for every
+ * full run (`categories: "all"`) the browser's pass over its page
+ * (page-browser.ts, at most `PAGE_BROWSER_BUDGET_MS`). The launcher sets
+ * it per execution (gcp-audit-launcher.ts); a confirmation batch gets its
+ * own. Pure.
+ *
+ * @param orders - the batch's orders, in the order they are handed out.
+ * @param tasksAtOnce - how many tasks share them.
+ */
+export function parallelAuditTimeoutMs(
+  orders: readonly Pick<AuditTaskOrder, "categories">[],
+  tasksAtOnce: number,
+): number {
+  const tasks = Math.max(1, Math.min(orders.length, Math.floor(tasksAtOnce)));
+  let busiest = 0;
+  for (let i = 0; i < tasks; i += 1) {
+    let ms = TASK_START_MS;
+    for (let k = i; k < orders.length; k += tasks) {
+      ms += RUN_MS + (orders[k]?.categories === "all" ? PAGE_BROWSER_BUDGET_MS : 0);
+    }
+    busiest = Math.max(busiest, ms);
+  }
+  return Math.max(MIN_BATCH_MS, busiest);
 }
 
 interface PlannedTask {
@@ -221,8 +247,14 @@ export function createParallelAuditRunner(
   > {
     let slot: LighthouseSlot;
     try {
-      // The longest the batch can take is every run in its own round.
-      const lease = Math.ceil(parallelAuditTimeoutMs(tasks.length) / 1000) + 120;
+      // The longest the batch can take is every run on one task.
+      const lease =
+        Math.ceil(
+          parallelAuditTimeoutMs(
+            tasks.map((t) => t.order),
+            1,
+          ) / 1000,
+        ) + 120;
       slot = launcher.reserve
         ? await launcher.reserve(tasks.length, lease)
         : { tasks: tasks.length, release: async () => {} };
@@ -268,7 +300,12 @@ export function createParallelAuditRunner(
     }
 
     const results = new Map<number, AuditTaskResult>();
-    const timeoutMs = options.timeoutMs ?? parallelAuditTimeoutMs(Math.ceil(tasks.length / atOnce));
+    const timeoutMs =
+      options.timeoutMs ??
+      parallelAuditTimeoutMs(
+        tasks.map((t) => t.order),
+        atOnce,
+      );
     const deadline = now() + timeoutMs;
     for (;;) {
       const read = await readPending(launcher, tasks, results);
@@ -402,7 +439,22 @@ export function assemble(
       });
       return;
     }
-    const runs = own.map(({ r }) => (r as Extract<AuditTaskResult, { kind: "run" }>).run);
+    const ownRuns = own.map(({ r }) => r as Extract<AuditTaskResult, { kind: "run" }>);
+    const runs = ownRuns.map((r) => r.run);
+    // The full run made the browser's one pass (page-browser.ts); without
+    // it the `layout` check would silently skip the page and its text
+    // would read as unchecked.
+    const pageBrowser = ownRuns[0]?.pageBrowser;
+    if (!pageBrowser) {
+      pageErrors.push({
+        pageId: page.pageId,
+        url: page.url,
+        code: "PROTOCOL",
+        message:
+          "the page's full audit run reported no browser pass (layout and rendered text; the task runs the admin's own version, so this is a Caelo bug — report it with bug_report)",
+      });
+      return;
+    }
     try {
       const { measurement, performanceRuns } = combineRuns(runs as RunMeasurement[]);
       const finalUrl = runs[0]?.finalUrl;
@@ -412,6 +464,8 @@ export function assemble(
         ...(finalUrl ? { finalUrl } : {}),
         measurement: measurement as PageMeasurement,
         performanceRuns,
+        layout: pageBrowser.layout,
+        renderedText: pageBrowser.renderedText,
       });
     } catch (e) {
       pageErrors.push({

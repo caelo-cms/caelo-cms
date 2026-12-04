@@ -33,6 +33,7 @@ import {
   SANDBOX_BATCH_CALL_LIMIT,
   storedManifestOf,
   verifyDiskPlugin,
+  withoutRemovedDeclarations,
 } from "@caelo-cms/plugin-host";
 import {
   batchPlanResult,
@@ -232,7 +233,9 @@ export async function runOrderedBatch(
     if (!order.artifact) throw new Error("an installed plugin's run carries its artifact");
     // Epic #1893 — a run ordered before this release may name an artifact
     // of manifest format 1: it fails with the rebuild, not a parse error.
-    const stored = storedManifestOf(order.artifact.manifest);
+    // #1845 — the running release may still declare a field #1843 removed;
+    // it runs without it (plugin-host removed-declarations.ts).
+    const stored = storedManifestOf(withoutRemovedDeclarations(order.artifact.manifest));
     if (!stored.ok) throw new Error(stored.refusal);
     const manifest = stored.manifest;
     return runSandbox({

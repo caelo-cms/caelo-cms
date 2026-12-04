@@ -9,9 +9,10 @@ import { describe, expect, it } from "bun:test";
 import {
   type ContentFeedDraftItem,
   type ContentFeedDraftItems,
+  FEED_CALL_BYTES,
   FEED_DRAFT_CALL_ITEMS,
 } from "@caelo-cms/plugin-sdk";
-import { draftCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
+import { draftCalls, draftMoreCalls, draftReadRefusal, parseDraftAnswer } from "./draft.js";
 
 const page = (id: string): ContentFeedDraftItem<never> => ({
   id,
@@ -36,6 +37,58 @@ describe("draftCalls", () => {
     const calls = draftCalls(items([...loners, ...group]), unitOf);
     expect(calls.map((c) => c.pages.length)).toEqual([FEED_DRAFT_CALL_ITEMS - 1, 3]);
     expect(calls[1]?.pages.map((p) => p.id)).toEqual(["g1", "g2", "g3"]);
+  });
+
+  it("leaves room for the run inputs every call carries (Codex on #1845)", () => {
+    const big = (id: string): ContentFeedDraftItem<never> => ({
+      ...page(id),
+      ownRows: { notes: [{ id, text: "x".repeat(3_600) }] },
+    });
+    const all = Array.from({ length: 200 }, (_, i) => big(`p${i}`));
+    const size = (c: ContentFeedDraftItems) => Buffer.byteLength(JSON.stringify(c));
+    // Alone the 200 items fit one call; beside 320 KiB of run inputs they do not.
+    expect(draftCalls(items(all)).length).toBe(1);
+    const runBytes = 320 * 1024;
+    const calls = draftCalls(items(all), new Map(), runBytes);
+    expect(calls.length).toBeGreaterThan(1);
+    for (const c of calls) expect(size(c) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+  });
+
+  it("splits the answer to needs as a batch, own rows first (Codex on #1845)", () => {
+    const big = (id: string): ContentFeedDraftItem<never> => ({
+      ...page(id),
+      ownRows: { notes: [{ id, text: "x".repeat(6_000) }] },
+    });
+    const all = Array.from({ length: 200 }, (_, i) => big(`p${i}`));
+    const own = { links: [{ id: "l1", target: "p1" }] };
+    const runBytes = 64 * 1024;
+    const calls = draftMoreCalls(items(all), new Map(), own, runBytes);
+    expect(calls.length).toBeGreaterThan(1);
+    expect(calls.flatMap((c) => c.pages.map((p) => p.id))).toEqual(all.map((p) => p.id));
+    expect(calls[0]).toEqual({ ...items([]), ownRows: own });
+    for (const c of calls.slice(1)) expect(c.ownRows).toEqual({});
+    for (const c of calls)
+      expect(Buffer.byteLength(JSON.stringify(c)) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+    // Only own rows asked for: one call carries them.
+    expect(draftMoreCalls(items([]), new Map(), own, runBytes)).toEqual([
+      { ...items([]), ownRows: own },
+    ]);
+  });
+
+  it("splits own rows asked for by value by their bytes (#1845 review)", () => {
+    // 1,000 values of a table, each matching a row of 3 KB: 3 MB in one
+    // call passed the sandbox's 1 MB line, and the batch came again.
+    const many = Array.from({ length: 1000 }, (_, i) => ({ id: `n${i}`, text: "x".repeat(3_000) }));
+    const runBytes = 128 * 1024;
+    const calls = draftMoreCalls(items([]), new Map(), { notes: many, empty: [] }, runBytes);
+    expect(calls.length).toBeGreaterThan(3);
+    for (const c of calls)
+      expect(Buffer.byteLength(JSON.stringify(c)) + runBytes).toBeLessThanOrEqual(FEED_CALL_BYTES);
+    expect(calls.flatMap((c) => (c.ownRows.notes ?? []).map((r) => r.id))).toEqual(
+      many.map((r) => r.id),
+    );
+    // A table that matched nothing still says so, in the first call.
+    expect(calls[0]?.ownRows.empty).toEqual([]);
   });
 
   it("splits by count alone without groups", () => {

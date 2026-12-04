@@ -25,7 +25,14 @@
  * Every op is the system's: the plugin host calls them for a drain.
  */
 
-import { defineOperation, uuidArray } from "@caelo-cms/query-api";
+import {
+  defineOperation,
+  journalHeadSql,
+  journalHorizonSql,
+  journalSeenBy,
+  snapshotCoversJournal,
+  uuidArray,
+} from "@caelo-cms/query-api";
 import { ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -203,24 +210,95 @@ const draftStateRow = z.object({
   deliveryError: z.string().nullable(),
 });
 
+/** A journal position as `pg_snapshot` text (`xmin:xmax:xip,…`). */
+const journalSnapshot = z
+  .string()
+  .max(100_000)
+  .regex(/^\d{1,20}:\d{1,20}:(\d{1,20}(,\d{1,20})*)?$/);
+
 export const contentFeedDraftStatesOp = defineOperation({
   name: "content_feed.draft_states",
   readScope: "request",
   // Why system-only: the drain reads where each subscriber stands.
   actorScope: ["system"],
   database: "cms_admin",
-  input: z.object({ pluginIds: z.array(uuid).max(64) }).strict(),
-  output: z.object({ states: z.array(draftStateRow) }),
+  input: z
+    .object({
+      pluginIds: z.array(uuid).max(64),
+      /**
+       * Where this instance's last drain left a subscriber with nothing to
+       * do: the journal position taken before it computed the subscriber's
+       * digest, and that digest.
+       */
+      idleSince: z
+        .array(z.object({ pluginId: uuid, at: journalSnapshot, digest: hash }).strict())
+        .max(64)
+        .default([]),
+    })
+    .strict(),
+  output: z.object({
+    /** The journal position this read took, before the drain reads anything else. */
+    at: z.string(),
+    states: z.array(draftStateRow),
+    /**
+     * The subscribers of `idleSince` with nothing to do: nothing journaled
+     * since `at` (which had no transaction in flight), the same digest
+     * stored, no pass running or asked for, no failure recorded, and their
+     * consumer neither rebuilding nor paging a read.
+     */
+    idle: z.array(z.string()),
+  }),
   handler: async (_ctx, input, tx) => {
-    if (input.pluginIds.length === 0) return ok({ states: [] });
     const rows = (await tx.execute(sql`
-      SELECT plugin_id::text AS "pluginId", digest, version, pass_digest AS "passDigest",
-             pass_reason AS "passReason", pass_done AS "passDone", pass_total AS "passTotal",
-             pass_error AS "passError", pass_requested_at::text AS "passRequestedAt",
-             delivery_error AS "deliveryError"
-      FROM plugin_draft_feed_states WHERE plugin_id = ANY(${uuidArray(input.pluginIds)})
-    `)) as unknown as z.infer<typeof draftStateRow>[];
-    return ok({ states: rows });
+      SELECT n.at, n.head, n.horizon, st.plugin_id::text AS "pluginId", st.digest, st.version,
+             st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
+             st.pass_done AS "passDone", st.pass_total AS "passTotal", st.pass_error AS "passError",
+             st.pass_requested_at::text AS "passRequestedAt", st.delivery_error AS "deliveryError",
+             (c.name IS NOT NULL AND NOT c.rebuild_pending AND c.page_target IS NULL) AS "consumerAtRest"
+      FROM (SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
+                   ${journalHorizonSql} AS horizon) n
+      LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = ANY(${uuidArray(input.pluginIds)})
+      LEFT JOIN change_consumers c ON c.name = 'feed:' || st.plugin_id::text
+    `)) as unknown as (z.infer<typeof draftStateRow> & {
+      at: string;
+      head: string | null;
+      horizon: string | null;
+      pluginId: string | null;
+      consumerAtRest: boolean | null;
+    })[];
+    const first = rows[0];
+    if (first === undefined)
+      throw new Error("content_feed.draft_states: the snapshot read returned no row");
+    const states = rows.filter(
+      (r): r is (typeof rows)[number] & z.infer<typeof draftStateRow> => r.pluginId !== null,
+    );
+    const byId = new Map(states.map((r) => [r.pluginId, r] as const));
+    // #1845's flow budget: a subscriber a drain left with nothing to do,
+    // whose state asks for nothing now, is idle while nothing has been
+    // journaled since: its settings (read for the digest after `at`) and
+    // its items are as they were, and its cursor has seen the journal.
+    // Decided by the journal's newest row and its garbage collection's
+    // horizon, read in this statement: no statement more for a drain that
+    // has work, and a cursor collection passed is rebuilt, not skipped.
+    const idle = input.idleSince.filter((s) => {
+      const r = byId.get(s.pluginId);
+      return (
+        r?.consumerAtRest === true &&
+        r.digest === s.digest &&
+        r.passDigest === null &&
+        r.passRequestedAt === null &&
+        r.passError === null &&
+        r.deliveryError === null &&
+        snapshotCoversJournal(s.at, first)
+      );
+    });
+    return ok({
+      at: first.at,
+      states: states.map(
+        ({ at: _at, head: _head, horizon: _horizon, consumerAtRest: _rest, ...state }) => state,
+      ),
+      idle: idle.map((s) => s.pluginId),
+    });
   },
 });
 
@@ -376,26 +454,11 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
   output: z.object({ plugins: z.array(draftAuditState) }),
   handler: async (_ctx, input, tx) => {
     if (input.plugins.length === 0) return ok({ plugins: [] });
-    // The consumer has processed every journal row the mark saw (what the
-    // journal held when the audit was queued, its Stage's merge among it):
-    // no row visible in the mark is unseen by its cursor, read by key as
-    // the journal's own reads are (`unseenRows`, change-journal.ts). A
-    // transaction that journaled nothing holds nothing.
     const rows = (await tx.execute(sql`
-      WITH m AS (SELECT journal_mark AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
-      SELECT x.plugin_id::text AS "pluginId", (m.s IS NULL) AS unmarked, (c.name IS NOT NULL) AS consumer,
-             COALESCE(c.rebuild_pending, true) AS "rebuildPending",
-             (c.cursor_snapshot IS NOT NULL AND m.s IS NOT NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM entity_changes ec
-                 WHERE ec.xid >= pg_snapshot_xmax(c.cursor_snapshot) AND ec.xid < pg_snapshot_xmax(m.s)
-                   AND pg_visible_in_snapshot(ec.xid, m.s)
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM entity_changes ec
-                 WHERE ec.xid = ANY(ARRAY(SELECT pg_snapshot_xip(c.cursor_snapshot)))
-                   AND pg_visible_in_snapshot(ec.xid, m.s)
-              )) AS reached,
+      WITH m AS (SELECT journal_mark::text AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
+      SELECT x.plugin_id::text AS "pluginId", m.s AS mark, ${journalHorizonSql} AS horizon,
+             (c.name IS NOT NULL) AS consumer,
+             c.cursor_snapshot::text AS cursor, COALESCE(c.rebuild_pending, true) AS "rebuildPending",
              st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
              COALESCE(st.pass_done, 0) AS "passDone", COALESCE(st.pass_total, 0) AS "passTotal",
              st.pass_error AS "passError", st.pass_requested_at::text AS "passRequestedAt",
@@ -406,10 +469,11 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
       LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = x.plugin_id
     `)) as unknown as {
       pluginId: string;
-      unmarked: boolean;
+      mark: string | null;
+      horizon: string | null;
       consumer: boolean;
+      cursor: string | null;
       rebuildPending: boolean;
-      reached: boolean;
       digest: string | null;
       passDigest: string | null;
       passReason: "new" | "version" | "settings" | "request" | null;
@@ -420,40 +484,63 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
       deliveryError: string | null;
     }[];
     const byId = new Map(rows.map((r) => [r.pluginId, r] as const));
-    return ok({
-      plugins: input.plugins.map((p) => {
-        const r = byId.get(p.pluginId);
-        const base = { pluginId: p.pluginId, slug: p.slug, done: 0, total: 0, error: null };
-        if (!r || r.unmarked) return { ...base, state: "ready" as const, reason: null };
-        const error = r.deliveryError ?? r.passError;
-        if (error !== null) return { ...base, state: "failed" as const, reason: null, error };
-        const passing =
-          !r.consumer ||
-          r.rebuildPending ||
-          r.passDigest !== null ||
-          r.passRequestedAt !== null ||
-          r.digest !== p.digest;
-        if (passing)
-          return {
-            ...base,
-            state: "passing" as const,
-            reason:
-              r.passReason ??
-              (r.passRequestedAt !== null
-                ? ("request" as const)
-                : r.digest === null
-                  ? ("new" as const)
-                  : ("settings" as const)),
-            done: r.passDone,
-            total: r.passTotal,
-          };
-        return {
+    const states: z.infer<typeof draftAuditState>[] = [];
+    // The subscribers the journal decides (neither failed nor passing):
+    // behind until their cursor has processed every row the mark saw.
+    const asked: { readonly at: number; readonly cursor: string }[] = [];
+    let mark: string | null = null;
+    for (const p of input.plugins) {
+      const r = byId.get(p.pluginId);
+      const base = { pluginId: p.pluginId, slug: p.slug, done: 0, total: 0, error: null };
+      if (!r || r.mark === null) {
+        states.push({ ...base, state: "ready", reason: null });
+        continue;
+      }
+      const error = r.deliveryError ?? r.passError;
+      if (error !== null) {
+        states.push({ ...base, state: "failed", reason: null, error });
+        continue;
+      }
+      if (
+        !r.consumer ||
+        r.cursor === null ||
+        r.rebuildPending ||
+        r.passDigest !== null ||
+        r.passRequestedAt !== null ||
+        r.digest !== p.digest
+      ) {
+        states.push({
           ...base,
-          state: r.reached ? ("ready" as const) : ("behind" as const),
-          reason: null,
-        };
-      }),
-    });
+          state: "passing",
+          reason:
+            r.passReason ??
+            (r.passRequestedAt !== null ? "request" : r.digest === null ? "new" : "settings"),
+          done: r.passDone,
+          total: r.passTotal,
+        });
+        continue;
+      }
+      mark = r.mark;
+      asked.push({ at: states.length, cursor: r.cursor });
+      states.push({ ...base, state: "behind", reason: null });
+    }
+    // The consumer has processed every journal row the mark saw (what the
+    // journal held when the audit was queued, its Stage's merge among it),
+    // read by key with the bounds as parameters (journalSeenBy); one whose
+    // cursor garbage collection passed waits for its rebuild (Codex on #1845).
+    if (mark !== null) {
+      const reached = await journalSeenBy(
+        tx,
+        asked.map((a) => a.cursor),
+        mark,
+        rows[0]?.horizon ?? null,
+      );
+      asked.forEach((a, i) => {
+        const s = states[a.at];
+        if (reached[i] && s) states[a.at] = { ...s, state: "ready" };
+      });
+    }
+    return ok({ plugins: states });
   },
 });
 

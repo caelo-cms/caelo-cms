@@ -43,12 +43,12 @@ import {
   type AwsTaskService,
   secretsReadPolicy,
 } from "../../dist/aws-task-roles.js";
+import { rdsMemory, requireDatabaseMemory } from "../../dist/database-memory.js";
 import {
-  DEFAULT_ADMIN_MAX_INSTANCES,
-  DEFAULT_GATEWAY_MAX_INSTANCES,
+  configuredInstanceCount,
   DEFAULT_MAX_CONNECTIONS,
   DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
-  stackPoolBudget,
+  stackScaleOut,
 } from "../../dist/pool-budget-stack.js";
 import { ADMIN_MEMORY_DEFAULT, memoryQuantityMiB } from "../../dist/stack-contract.js";
 import {
@@ -81,25 +81,20 @@ const adminMemory = cfg.get("adminMemory") ?? ADMIN_MEMORY_DEFAULT;
 const _adminMemoryMiB = memoryQuantityMiB(adminMemory);
 // #1254 — the connection budget. RDS derives max_connections from instance
 // memory; the parameter group below pins it, so the pool sizes computed
-// here hold on every instance class. The task definitions (#749) set
-// `poolBudgetEnvOut` on the admin and gateway tasks and scale to the same
-// instance counts.
+// here hold on every instance class. #1772 — the budget counts the
+// class's memory too: with no `adminMaxInstances` / `gatewayMaxInstances`
+// set, the scale-out is the most the class holds (stacks/gcp has the long
+// comment). The task definitions (#749) set `poolBudgetEnvOut` on the admin
+// and gateway tasks and scale to `scaleOutOut`'s instance counts.
 const maxConnections = Number.parseInt(
   cfg.get("maxConnections") ?? String(DEFAULT_MAX_CONNECTIONS.aws),
   10,
 );
-const adminMaxInstances = Number.parseInt(
-  cfg.get("adminMaxInstances") ?? String(DEFAULT_ADMIN_MAX_INSTANCES),
-  10,
-);
-const gatewayMaxInstances = Number.parseInt(
-  cfg.get("gatewayMaxInstances") ?? String(DEFAULT_GATEWAY_MAX_INSTANCES),
-  10,
-);
-const poolBudget = stackPoolBudget("aws", {
+const poolBudget = stackScaleOut("aws", {
   maxConnections,
-  adminMaxInstances,
-  gatewayMaxInstances,
+  database: requireDatabaseMemory(rdsMemory(rdsInstanceClass)),
+  adminMaxInstances: configuredInstanceCount(cfg.get("adminMaxInstances")),
+  gatewayMaxInstances: configuredInstanceCount(cfg.get("gatewayMaxInstances")),
   // #1329 — the staging gateway joins the budget with the staging database.
   stagingGatewayMaxInstances: DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
 });
@@ -649,6 +644,12 @@ export const databasePasswordSecretsOut = Object.fromEntries(
 );
 // #1254 — the pool env the admin and gateway task definitions set.
 export const poolBudgetEnvOut = poolBudget.env;
+// #1772 — the most tasks each service may run (#749 scales to these).
+export const scaleOutOut = {
+  adminMaxInstances: poolBudget.adminMaxInstances,
+  gatewayMaxInstances: poolBudget.gatewayMaxInstances,
+  stagingGatewayMaxInstances: poolBudget.stagingGatewayMaxInstances,
+};
 
 // Note: the bootstrap token (and other secrets like postgres-password,
 // CSRF/cookie secrets, Anthropic key) are stored in Pulumi's encrypted

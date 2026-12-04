@@ -46,6 +46,8 @@
         lastError: string | null;
         lastErrorAt: string | null;
       }[];
+      /** #1845 — its running release declares fields Caelo removed; it runs without them. */
+      runsWithout: { declarations: string[]; reason: string } | null;
       callCost: {
         since: string | null;
         calls: number;
@@ -142,6 +144,11 @@
         {/each}
       </ul>
     </div>
+  {/if}
+  {#if health.runsWithout}
+    <p class="max-w-md text-xs text-red-700 dark:text-red-400" data-testid="plugin-health-runs-without-{slug}">
+      Runs without part of its release, so Publish live refuses: {health.runsWithout.reason}
+    </p>
   {/if}
   {#if health.consumerRebuild}
     <p class="max-w-md text-xs text-muted-foreground" data-testid="plugin-health-rebuild-{slug}">

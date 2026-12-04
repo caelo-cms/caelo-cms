@@ -86,9 +86,15 @@ export const COMPOSE_ADMIN_PORT = 5173;
  * gateway container on a Postgres started with exactly
  * `DEFAULT_MAX_CONNECTIONS["self-hosted"]` slots (the postgres service's
  * `command`), so the pool sizes below always match the server.
+ *
+ * #1772 — connections only (`database: null`): Postgres is one container on
+ * a machine the operator sizes, so there is no tier whose memory the
+ * budget could count. docs/dev/connection-budget.md says what each
+ * connection holds, for sizing that machine.
  */
 export const COMPOSE_POOL_BUDGET = stackPoolBudget("self-hosted", {
   maxConnections: DEFAULT_MAX_CONNECTIONS["self-hosted"],
+  database: null,
   adminMaxInstances: 1,
   gatewayMaxInstances: 1,
   // #1329 — one staging gateway container (P3b-2) next to the live one.

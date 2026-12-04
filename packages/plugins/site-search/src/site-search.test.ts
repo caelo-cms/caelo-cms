@@ -763,6 +763,17 @@ describe("the feed handler", () => {
     expect(linkTexts(coll("anchors"))).toEqual(["Kontakt", "Unser Blog"]);
   });
 
+  it("takes a page gone out of the index on a call before the final one (Codex on #1845)", async () => {
+    const { ctx, calls, coll } = fakeCtx();
+    await observeOp(ctx, args([facts()]));
+    expect(coll("pages").has("p-preise")).toBe(true);
+    calls.length = 0;
+    // More pages gone than one call takes come first, in calls of their own.
+    await observeOp(ctx, { ...args([], false), removed: ["p-preise"] });
+    expect(calls.some((c) => c.collection === "pages" && c.op === "delete")).toBe(true);
+    expect(coll("pages").has("p-preise")).toBe(false);
+  });
+
   it("writes a navigation block again when the index lost its last write with a failed Stage", async () => {
     const { ctx, calls, coll } = fakeCtx();
     await observeOp(ctx, args([facts()]));

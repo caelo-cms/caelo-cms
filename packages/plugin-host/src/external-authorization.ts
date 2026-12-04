@@ -67,6 +67,7 @@ export function storedManifestOf(
       : `The stored package manifest is not valid: ${messages.join("; ")}. Submit a corrected version for approval (submit_plugin).`,
   };
 }
+import { withoutRemovedDeclarations } from "./removed-declarations.js";
 
 export interface ExternalApproval {
   readonly artifactDigest: string;
@@ -139,7 +140,9 @@ export async function readExternalApproval(opts: {
   infra: PluginHostInfra;
   systemActorId: string;
 }): Promise<ExternalApproval> {
-  const manifest = parseApprovedManifest(opts.manifest);
+  // #1845 — an approved release that still declares a field #1843 removed
+  // runs without it (removed-declarations.ts).
+  const manifest = parseApprovedManifest(withoutRemovedDeclarations(opts.manifest));
   const state = await approvalState(opts.infra, opts.systemActorId, opts.pluginId);
   if (!state.active || state.artifactDigest === null) {
     throw new Error(

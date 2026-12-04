@@ -16,8 +16,8 @@
  * of unacknowledged files, so neither process holds the site. Here a file is
  * held once while the upload takes it: decoded as its line is read, and
  * passed on without a copy. A few files grow with the site (the sitemap, the
- * routing manifest, the render deps); each was held about four and a half
- * times its size before.
+ * routing manifest); each was held about four and a half times its size
+ * before.
  */
 
 import { spawn } from "node:child_process";
@@ -50,6 +50,7 @@ import type { DeployTarget } from "@caelo-cms/static-generator";
 import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
+import { takeBuildFile } from "./build-upload-intake.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
 import type { BuildUpload, BuildUploadFile } from "./static-publisher.js";
@@ -223,12 +224,6 @@ export interface GeneratorRunArgs {
   readonly runId: string;
   readonly target: DeployTarget;
   readonly repoRoot: string;
-  /** P13 ideas-pass — incremental deploy: only these pages are re-baked. */
-  readonly changedPageIds?: ReadonlyArray<string>;
-  /** Epic #1107 — changed shared lists / list types: the generator adds
-   *  every page whose render dependencies they reach. */
-  readonly changedListIds?: ReadonlyArray<string>;
-  readonly changedListTypeIds?: ReadonlyArray<string>;
   /** Epic #1107 — first-publication time of never-live pages (see generateSite). */
   readonly publishAt: string;
   /**
@@ -395,15 +390,6 @@ async function runGeneratorProcess(
         runId: args.runId,
         repoRoot: args.repoRoot,
         publishAt: args.publishAt,
-        ...(args.changedPageIds && args.changedPageIds.length > 0
-          ? { changedPageIds: [...args.changedPageIds] }
-          : {}),
-        ...(args.changedListIds && args.changedListIds.length > 0
-          ? { changedListIds: [...args.changedListIds] }
-          : {}),
-        ...(args.changedListTypeIds && args.changedListTypeIds.length > 0
-          ? { changedListTypeIds: [...args.changedListTypeIds] }
-          : {}),
         ...(args.syncCurrent === false ? { syncCurrent: false } : {}),
         ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
         mediaDelivery: args.mediaDelivery,
@@ -449,10 +435,12 @@ async function runGeneratorProcess(
     // #1271 — hand a streamed file to the upload and answer when it took it.
     // It arrives decoded (see the line handler): while the provider takes
     // it, the admin holds the file's bytes, not its event as well.
+    // #1877 — the upload takes it into its window and returns; the ack lets
+    // the generator compose on while the uploads run.
     const takeFile = async (id: number, file: BuildUploadFile): Promise<void> => {
       try {
         if (!args.upload) throw new Error("the generator streamed a file but no upload is open");
-        await args.upload.put(file);
+        await takeBuildFile(args.upload, file);
         ackFile(id, null);
       } catch (e) {
         ackFile(id, e);

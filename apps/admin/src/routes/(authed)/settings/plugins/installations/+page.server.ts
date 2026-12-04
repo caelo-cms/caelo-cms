@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { activateApprovedExternalPlugin, storedManifestOf } from "@caelo-cms/plugin-host";
+import {
+  activateApprovedExternalPlugin,
+  removedDeclarationsOf,
+  runsWithoutReason,
+  storedManifestOf,
+  withoutRemovedDeclarations,
+} from "@caelo-cms/plugin-host";
 import {
   adminPanelOperations,
   externalCapabilityRefusal,
@@ -46,8 +52,10 @@ export const load: PageServerLoad = async ({ locals }) => {
     installations: rows.map((row) => {
       // Epic #1893 — an artifact staged before this release may be of
       // manifest format 1: shown as refused with the rebuild, so one old
-      // package does not take the whole page down.
-      const stored = storedManifestOf(row.manifest);
+      // package does not take the whole page down. #1845 — a version
+      // approved before #1843 may still declare a field it removed: the
+      // page shows it all the same, and says so.
+      const stored = storedManifestOf(withoutRemovedDeclarations(row.manifest));
       if (!stored.ok)
         return {
           kind: "refused" as const,
@@ -59,6 +67,7 @@ export const load: PageServerLoad = async ({ locals }) => {
           refusal: stored.refusal,
         };
       const manifest = stored.manifest;
+      const removed = removedDeclarationsOf(row.manifest);
       return {
         kind: "reviewable" as const,
         ...row,
@@ -72,6 +81,12 @@ export const load: PageServerLoad = async ({ locals }) => {
           ),
           // #1737 — a declaration no runtime-installed plugin can make yet.
           ...externalDeclarationRefusals(manifest),
+          // #1845 — a running version runs without them; another is refused.
+          removed.length > 0
+            ? row.status === "active"
+              ? `Runs without part of this version: ${runsWithoutReason(removed)}`
+              : `This version declares ${removed.join(" and ")}, which Caelo removed (#1843): it cannot be approved. Submit a version on the content feed.`
+            : null,
           // A URL slot no runtime-installed plugin can claim (Q7 A).
           ...(manifest.urlContributions ?? []).map((claim) =>
             externalUrlSlotRefusal(claim.slot, manifest.urlTables !== undefined),

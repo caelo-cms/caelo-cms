@@ -33,7 +33,9 @@ import {
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { sql as drizzleSql } from "drizzle-orm";
 import { lockPluginRow } from "../locks.js";
+import { contentFeedDraftAuditWaitOp } from "../ops/content_feed_draft.js";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -284,6 +286,84 @@ describe("the audit and a failing draft feed (#1845 review, X4)", () => {
   });
 });
 
+describe("the audit's hold reads the journal by key (#1845's flow budget)", () => {
+  // In the flow budget every Stage read the whole journal (631,000 rows at
+  // 3,620 pages): the hold's statement took the cursor's and the mark's
+  // bounds from their columns, which no plan can use for the index.
+  const FLOOD = "t1845y_flood";
+  /**
+   * The journal of a seeded site: a few large transactions (an import, the
+   * site's own seeding), so the planner expects many rows per id. No
+   * ANALYZE: statistics of a journal this test empties again would mislead
+   * the journal's cost tests that run after it in the same database.
+   */
+  const flood = async () => {
+    for (let t = 0; t < 2; t++)
+      await sqlSystem(
+        (tx) => tx`INSERT INTO entity_changes (xid, table_name, row_id, kind, op)
+                   SELECT pg_current_xact_id(), 't1845y_flood', ${`${t}-`} || i, ${FLOOD}, 'update'
+                   FROM generate_series(1, 20000) i`,
+      );
+  };
+  /** The audit's hold for the audited subscriber, on a connection whose plans went generic. */
+  const measured = async (auditRunId: string) => {
+    const [st] = (await sqlSystem(
+      (tx) => tx`SELECT s.plugin_id::text AS id, s.digest FROM plugin_draft_feed_states s
+                 JOIN plugins p ON p.id = s.plugin_id WHERE p.slug = ${AUDITED}`,
+    )) as { id: string; digest: string }[];
+    return adapter.withAdminTransaction(SYS, async (tx) => {
+      await tx.execute(drizzleSql`SET LOCAL plan_cache_mode = force_generic_plan`);
+      const scans = async () =>
+        Number(
+          (
+            (await tx.execute(drizzleSql`
+              SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relid = 'entity_changes'::regclass
+            `)) as unknown as { seq_scan: string }[]
+          )[0]?.seq_scan ?? 0,
+        );
+      const before = await scans();
+      const r = await contentFeedDraftAuditWaitOp.handler(
+        SYS,
+        {
+          auditRunId,
+          plugins: [{ pluginId: st?.id as string, slug: AUDITED, digest: st?.digest as string }],
+        },
+        tx,
+      );
+      if (!r.ok) throw new Error(JSON.stringify(r.error));
+      return { state: r.value.plugins[0]?.state, seqScans: (await scans()) - before };
+    });
+  };
+
+  it("decides on a large journal without reading it whole, and waits for what the mark saw", async () => {
+    try {
+      await flood();
+      await drain();
+      // Caught up: a range of the journal past the cursor holds nothing the mark saw.
+      const ready = await queuedAudit();
+      expect(await measured(ready)).toEqual({ state: "ready", seqScans: 0 });
+      // A change the mark saw and the cursor did not: behind, read by key too.
+      await ok("modules.update", { moduleId, html: "<p>by key {{text}}</p>" });
+      const behind = await queuedAudit();
+      expect(await measured(behind)).toEqual({ state: "behind", seqScans: 0 });
+      // A change after the mark holds nothing: the first audit stays ready.
+      expect((await measured(ready)).state).toBe("ready");
+      await drain();
+      expect(await measured(behind)).toEqual({ state: "ready", seqScans: 0 });
+    } finally {
+      await sqlSystem((tx) => tx`DELETE FROM entity_changes WHERE kind = ${FLOOD}`);
+      // The flood's dead rows would weigh on the journal's later cost
+      // tests in the same database (VACUUM runs outside a transaction).
+      const vacuum = new SQL(ADMIN_URL as string);
+      try {
+        await vacuum.unsafe("VACUUM entity_changes");
+      } finally {
+        await vacuum.end();
+      }
+    }
+  });
+});
+
 describe("a pass over the draft of a subscriber that follows branches (#1845 review, X9)", () => {
   it("hands the branch changes before it on their branch, then runs the pass", async () => {
     await drain();
@@ -378,5 +458,20 @@ describe("a draft pass at a large site (Codex on #1845)", () => {
     }
     expect(asked.length).toBeGreaterThan(0);
     for (const input of asked) expect((input as { ids?: string[] }).ids).toEqual([changed]);
+  });
+});
+
+describe("the audit's hold after garbage collection (Codex on #1845)", () => {
+  it("waits for a subscriber whose cursor collection passed, until its rebuild ran", async () => {
+    await drain();
+    // A change the subscriber has not read, then collection with nothing
+    // kept: no row is left between its cursor and a later mark.
+    await ok("modules.update", { moduleId, html: "<p>collected {{text}}</p>" });
+    await ok("change_journal.collect_garbage", { retentionMs: 0, stalledConsumerMs: 0 });
+    const audit = await queuedAudit();
+    expect((await stateOf(audit))?.state).toBe("behind");
+    // Its next drains rebuild it (the pass over the draft), then it is ready.
+    for (let i = 0; i < 6 && (await stateOf(audit))?.state !== "ready"; i++) await drain();
+    expect((await stateOf(audit))?.state).toBe("ready");
   });
 });

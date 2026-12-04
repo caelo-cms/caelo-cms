@@ -341,8 +341,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "a running Stage's feed findings (#1843), committed or dropped with the run",
   stage_page_store_pending:
     "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
-  stage_page_facts_pending:
-    "a running Stage's page facts (#1843): moved into the staged page store at its commit, dropped with the run; derived from the build",
+  stage_page_fact_sets:
+    "each Stage's page facts (#1843): the staged page store names a committed Stage's sets, a failed Stage's go with the run; derived from the build",
   plugin_feed_rows_pending:
     "a running Stage's feed answer rows (#1843): applied as the plugin, through its storage operations (journaled there), at the Stage's commit, or dropped with the run",
   plugin_feed_run_plugins:
@@ -365,6 +365,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived (synchronous, #1391): the ids and media slugs each list snapshot state's items reference, maintained by triggers on the journaled list_snapshots; rebuilt by content_instances.rebuild_refs",
   module_snapshot_refs:
     "derived (synchronous, #1391): the ids and media slugs each module snapshot state's fields reference, maintained by triggers on the journaled module_snapshots; rebuilt by content_instances.rebuild_refs",
+  content_font_texts:
+    "derived (synchronous, #1882): the text of each content instance that can name a font, as the font usage scan reads it, maintained by triggers on the journaled content_instances; rebuilt by themes.rebuild_content_font_texts",
   content_value_hashes:
     "derived (synchronous, #1062/#1269): the md5 of each content instance's field values of 20+ characters, maintained by triggers on the journaled content_instances; rebuilt by content_instances.rebuild_value_hashes",
   draft_pending_content_value_hashes:
@@ -439,6 +441,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   mcp_token_pending_actions: QUEUE,
   owner_settings_pending_actions: QUEUE,
   plugin_pending_actions: QUEUE,
+  plugin_release_preapprovals:
+    "#1894: the Owner's approvals of shipped-plugin manifests given besides the current one; the plugin host applies one onto the journaled plugins row, and its projection trigger publishes them to the gateways",
   quality_pending_actions: QUEUE,
   role_pending_actions: QUEUE,
   site_defaults_pending_actions: QUEUE,

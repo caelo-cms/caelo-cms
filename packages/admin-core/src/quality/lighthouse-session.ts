@@ -2,7 +2,8 @@
 
 /**
  * One Lighthouse session: the bundled Chromium with a DevTools port, the
- * host's CPU calibration, and single runs reduced where they ran. Shared by
+ * host's CPU calibration, and single runs reduced where they ran, plus the
+ * browser's one pass over each audited page (page-browser.ts). Shared by
  * the in-process audit child (`lighthouse-child.ts`, every run of an audit
  * on one host) and the parallel audit task (`audit-task.ts`, #875, one run
  * per container).
@@ -14,6 +15,11 @@
  * (cpu-calibration.ts): the multiplier is the host's index over the
  * target device's, so every run emulates the same device whatever CPU
  * its host has.
+ *
+ * After a page's Lighthouse runs the same browser makes one pass over it
+ * (`measurePage`): its text once its scripts ran (#1886) and its layout
+ * (the `layout` check), in contexts of its own, so it never shares a CPU
+ * with a Lighthouse measurement.
  */
 
 import { createServer } from "node:net";
@@ -32,6 +38,7 @@ import {
   type RunMeasurement,
   reduceRun,
 } from "./lighthouse-extract.js";
+import { measurePageInBrowser, type PageBrowser } from "./page-browser.js";
 import type { QualityCategory } from "./ratchet.js";
 
 type LighthouseFn = (
@@ -68,6 +75,13 @@ export interface LighthouseSession {
    * @throws LighthouseRunError when the run produced no usable result.
    */
   run(url: string, categories: readonly QualityCategory[]): Promise<RunMeasurement>;
+  /**
+   * The browser's one pass over `url` (page-browser.ts): its rendered text
+   * (#1886) and its layout (the `layout` check), in browser contexts of
+   * its own. Call it after the page's Lighthouse runs: it shares the
+   * host's CPU, so it must never run while Lighthouse does.
+   */
+  measurePage(url: string): Promise<PageBrowser>;
   close(): Promise<void>;
 }
 
@@ -179,6 +193,7 @@ export async function startLighthouseSession(
           result.artifacts?.InspectorIssues?.contentSecurityPolicyIssue ?? [],
         );
       },
+      measurePage: (url) => measurePageInBrowser(launched.browser, url),
       close: () => launched.browser.close(),
     },
   };

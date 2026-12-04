@@ -57,6 +57,11 @@ import { getPluginTool } from "../ai/tools/operator-dashboard-tools.js";
 import { commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -201,7 +206,7 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM plugin_feed_delivery_pending`;
     await tx`DELETE FROM plugin_feed_deliveries`;
     await tx`DELETE FROM plugin_feed_states`;
-    await tx`DELETE FROM stage_page_facts`;
+    await clearStagedPageStore(tx);
     await tx`DELETE FROM stage_page_store`;
     for (const slug of SLUGS) {
       await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${slug}))`;
@@ -264,14 +269,23 @@ function auditOf(pageId: string, title: string): PluginAuditPageFacts {
 async function seedStore(n: number): Promise<string[]> {
   const ids = Array.from({ length: n }, () => crypto.randomUUID()).sort();
   await sqlSystem(async (tx) => {
-    await tx`DELETE FROM stage_page_facts`;
-    for (const [i, id] of ids.entries()) {
-      const f = factsOf(id, `p${i}`);
-      const audit = auditOf(id, `p${i}`);
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-               VALUES (${id}::uuid, ${hex(`source ${id}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
-                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb)`;
-    }
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ACTOR_ID),
+      ids.map((id, i) => {
+        const f = factsOf(id, `p${i}`);
+        const audit = auditOf(id, `p${i}`);
+        return {
+          pageId: id,
+          sourceHash: hex(`source ${id}`),
+          factsHash: f.outputHash,
+          facts: f,
+          auditHash: hex(JSON.stringify(audit)),
+          audit,
+        };
+      }),
+    );
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${n}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
@@ -492,8 +506,11 @@ describe("the full pass (#1843)", () => {
     const gone = ids[1] as string;
     await sqlSystem(async (tx) => {
       const f = factsOf(changed, "p0-new");
-      await tx`UPDATE stage_page_facts SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash},
-               facts = ${JSON.stringify(f)}::text::jsonb WHERE page_id = ${changed}::uuid`;
+      await tx`UPDATE stage_page_facts SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash}
+               WHERE page_id = ${changed}::uuid`;
+      await tx`UPDATE stage_page_fact_sets s SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash},
+               facts = ${JSON.stringify(f)}::text::jsonb FROM stage_page_facts f
+               WHERE f.page_id = ${changed}::uuid AND s.run_id = f.run_id AND s.page_id = f.page_id`;
       await tx`DELETE FROM stage_page_facts WHERE page_id = ${gone}::uuid`;
     });
     ownCalls.length = 0;

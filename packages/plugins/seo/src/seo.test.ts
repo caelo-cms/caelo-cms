@@ -179,7 +179,7 @@ describe("seo content-feed handler", () => {
     ...over,
   });
 
-  it("asks for every page again on a Stage whose topic pages changed, never in a pass", async () => {
+  it("asks for every page again on a Stage whose topic pages or mappings changed, never in a pass", async () => {
     const vocab = [
       {
         id: "11111111-1111-4111-8111-111111111111",
@@ -195,35 +195,89 @@ describe("seo content-feed handler", () => {
         ],
       },
     ];
-    const run = (mark: string | null) => ({
+    const article = (roles: Record<string, string>) => ({
+      id: "33333333-3333-4333-8333-333333333333",
+      page_type: "news",
+      schema_type: "Article",
+      roles,
+    });
+    const run = (
+      marks: Record<string, string>,
+      mapping: Record<string, unknown> = article({ authors: "prop:author", headline: "title" }),
+    ) => ({
       lists: {},
       listsByRole: { vocabulary: vocab },
-      ownTables: { feed_marks: mark === null ? [] : [{ key: "topics", value: mark }] },
+      ownTables: {
+        feed_marks: Object.entries(marks).map(([key, value]) => ({ key, value })),
+        type_mappings: [mapping],
+      },
     });
-    // First run: the mark is stored, no pass asked for.
-    const first = await seoFeed(ctx, args({ final: true, run: run(null) }));
+    const marksOf = (a: { rows?: { feed_marks?: { upsert?: unknown[] } } }) =>
+      Object.fromEntries(
+        (
+          (a.rows?.feed_marks?.upsert ?? []) as {
+            key: { key: string };
+            values: { value: string };
+          }[]
+        ).map((u) => [u.key.key, u.values.value]),
+      );
+    // First run: the marks are stored, no pass asked for.
+    const first = await seoFeed(ctx, args({ final: true, run: run({}) }));
     expect(first.requestFullPass).toBeUndefined();
-    const stored = first.rows?.feed_marks?.upsert?.[0]?.values as { value: string } | undefined;
-    const mark = stored?.value ?? "";
-    expect(mark).not.toBe("");
+    const marks = marksOf(first);
+    expect(Object.keys(marks).sort()).toEqual(["mappings", "topics"]);
     // Unchanged: nothing.
-    const same = await seoFeed(ctx, args({ final: true, run: run(mark) }));
+    const same = await seoFeed(ctx, args({ final: true, run: run(marks) }));
     expect(same.rows?.feed_marks).toBeUndefined();
     expect(same.requestFullPass).toBeUndefined();
-    // Changed on a Stage: a pass; in a pass: only the new mark.
-    const stage = await seoFeed(ctx, args({ final: true, run: run("0000000000000000") }));
-    expect(stage.requestFullPass).toBe(true);
+    // The topic pages changed on a Stage: a pass; in a pass: only the new mark.
+    const topics = await seoFeed(
+      ctx,
+      args({ final: true, run: run({ ...marks, topics: "0000000000000000" }) }),
+    );
+    expect(topics.requestFullPass).toBe(true);
+    expect(Object.keys(marksOf(topics))).toEqual(["topics"]);
     const inPass = await seoFeed(
       ctx,
       args({
         final: true,
         runId: null,
         pass: { id: "pass:x", reason: "request", done: 1, total: 1 },
-        run: run("0000000000000000"),
+        run: run({ ...marks, topics: "0000000000000000" }),
       }),
     );
     expect(inPass.requestFullPass).toBeUndefined();
     expect(inPass.rows?.feed_marks?.upsert).toHaveLength(1);
+    // Codex on #1845: a mapping changed on a Stage (a role mapped to another
+    // property: the JSON-LD of a page that leaves both empty is the same,
+    // its findings are not): a pass.
+    const mapping = await seoFeed(
+      ctx,
+      args({
+        final: true,
+        run: run(marks, article({ authors: "prop:writer", headline: "title" })),
+      }),
+    );
+    expect(mapping.requestFullPass).toBe(true);
+    expect(Object.keys(marksOf(mapping))).toEqual(["mappings"]);
+    // The same mapping read back with its roles in another order: no change.
+    const reordered = await seoFeed(
+      ctx,
+      args({
+        final: true,
+        run: run(marks, article({ headline: "title", authors: "prop:author" })),
+      }),
+    );
+    expect(reordered.requestFullPass).toBeUndefined();
+  });
+
+  it("removes the pages gone on every call that names them, not only the final one", async () => {
+    const gone = [pages[0]?.pageId as string, pages[1]?.pageId as string];
+    for (const final of [false, true]) {
+      const r = await seoFeed(ctx, args({ final, removed: gone }));
+      expect(r.rows?.page_index?.delete).toEqual(gone.map((page_id) => ({ page_id })));
+      expect(r.rows?.author_refs?.delete).toEqual(gone.map((page_id) => ({ page_id })));
+    }
   });
 });
 

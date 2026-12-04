@@ -56,6 +56,7 @@ export default defineConfig({
         "**/site-assistant-visitor.browser.ts",
         "**/forms-visitor.browser.ts",
         "**/comments-ratings-visitor.browser.ts",
+        "**/consent-visitor-cookie.browser.ts",
         ...WORKFLOW_CHIP_SPECS,
       ],
     },
@@ -71,9 +72,10 @@ export default defineConfig({
     },
     // Epic #1644 — both visitor sites activate the site search, publish its
     // index (published_collections, the plugin's row) and the plugin
-    // registry their gateway attaches from. A `main` spec that republishes
-    // the registry (the consent site) detached the site search mid-test, so
-    // they run after `main`, one after the other.
+    // registry their gateway attaches from. A spec that republishes the
+    // registry (the consent site) detached the site search mid-test, so
+    // they run after `main`, one after the other, and the consent site after
+    // them.
     {
       name: "site-search-visitor",
       testMatch: "**/site-search-visitor.browser.ts",
@@ -105,10 +107,20 @@ export default defineConfig({
     // just activated lost it whenever a parallel spec activated a plugin
     // with more skills in between, and the long-active case backdates every
     // plugin skill: these run alone, after every spec that activates one.
+    // #1812 — the consent site's fixture builds the whole site (a build is
+    // never partial), the pages other specs leave included; next to `main`
+    // it would build their pages mid-change. After the others, it builds a
+    // database nothing else writes. Like the forms and the comments sites
+    // above.
+    {
+      name: "consent-visitor",
+      testMatch: "**/consent-visitor-cookie.browser.ts",
+      dependencies: ["comments-ratings-visitor"],
+    },
     {
       name: "workflow-chips",
       testMatch: WORKFLOW_CHIP_SPECS,
-      dependencies: ["comments-ratings-visitor"],
+      dependencies: ["consent-visitor"],
       workers: 1,
     },
     // #1460 — takes the AI providers away from the whole install, so it

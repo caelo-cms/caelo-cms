@@ -123,6 +123,15 @@ export interface ReferenceScanInput {
   readonly env: ReferenceCheckEnv;
 }
 
+/**
+ * An issue before a gate's policy decides its severity: everything the
+ * scan finds is the same for a Stage and for Publish live (#1873). A link
+ * resolves to the same status under both (`createSiteLinkIndex`: only the
+ * editor preview treats a draft target as resolved), so one scan answers
+ * both gates ({@link referenceIssuesUnder}).
+ */
+export type ReferenceFinding = Omit<ReferenceIssue, "severity">;
+
 /** Mirrors the nested-module renderer's depth limit: nothing deeper renders. */
 const NESTED_MAX_DEPTH = 8;
 const NESTED_KINDS = new Set(["module", "module-list"]);
@@ -169,6 +178,53 @@ interface IssueAcc {
   readonly placeKey: string;
   readonly pages: Set<string>;
 }
+
+/**
+ * One place of a scan, as its findings need it: what it is, on how many of
+ * the scanned pages it renders, and how ({@link scanReferenceRecords}).
+ */
+export interface ScannedPlace {
+  readonly place: ReferencePlace;
+  /** The scanned pages it renders on. */
+  readonly pageCount: number;
+  /** Renders on every page, or on pages nobody can name (plugin data). */
+  readonly siteWide: boolean;
+  /** Content shown through a synced placement: fixed on the instance. */
+  readonly synced: boolean;
+}
+
+/** One issue of a scan, before its pages are named. */
+export interface ScannedIssue {
+  readonly problem: ReferenceProblem;
+  readonly target: string;
+  readonly targetPageId: string | null;
+  readonly variant: string | null;
+  readonly where: string;
+  readonly placeKey: string;
+  /** The scanned pages it shows on; empty for a site-wide place. */
+  readonly pages: ReadonlySet<string>;
+}
+
+/**
+ * What one scan found, before a finding is worded: the issues and the
+ * places they are at. A scan of some pages (a chunk, #1882) gives the part
+ * of the whole site's records those pages render; records of disjoint page
+ * sets merge into the records of their union (`reference-chunks.ts`).
+ */
+export interface ReferenceScanRecords {
+  /** By issue identity: place, position, problem, target and variant. */
+  readonly issues: ReadonlyMap<string, ScannedIssue>;
+  /** Every place the scan rendered, by place key. */
+  readonly places: ReadonlyMap<string, ScannedPlace>;
+  /** Chrome module id → the layout block it renders in (an operator's "header"). */
+  readonly blockOfChrome: ReadonlyMap<string, string>;
+}
+
+/** The status and path of each page a scan's findings can name. */
+export type ReferencePageInfo = ReadonlyMap<
+  string,
+  { readonly path: string; readonly status: string }
+>;
 
 /**
  * What a language's own chrome does to the source on one page (#1240).
@@ -222,7 +278,73 @@ export type ReferenceSlot =
 
 /** Run the check. Issues are sorted: blocks first, then by place. */
 export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssue[] {
-  const { model, targets, index, env } = input;
+  return referenceIssuesUnder(findReferenceIssues(input), input.env);
+}
+
+/**
+ * The findings of one scan as `env`'s gate sees them: each with its
+ * severity, blocks first, then by message.
+ */
+export function referenceIssuesUnder(
+  findings: readonly ReferenceFinding[],
+  env: ReferenceCheckEnv,
+): ReferenceIssue[] {
+  return findings
+    .map(({ problem, ...rest }) => ({
+      problem,
+      severity: severityOf(problem, env, rest.shipped),
+      ...rest,
+    }))
+    .sort(
+      (a, b) =>
+        (a.severity === b.severity ? 0 : a.severity === "block" ? -1 : 1) ||
+        a.message.localeCompare(b.message) ||
+        // A total order: findings with the same message (a long one is
+        // clipped) come out the same however the scan was split (#1882).
+        compareText(findingKey(a), findingKey(b)),
+    );
+}
+
+/** What tells two findings with the same message apart. */
+function findingKey(f: ReferenceFinding): string {
+  return [
+    f.problem,
+    f.target,
+    f.where,
+    f.variant ?? "",
+    f.targetPageId ?? "",
+    JSON.stringify(f.place),
+    f.pageIds.join(","),
+  ].join("\u0000");
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Walk every place a stored link renders from and resolve it per rendering
+ * page: the issues without their severity ({@link ReferenceFinding}), in no
+ * particular order. The index's env (staging or production) changes no
+ * finding.
+ */
+export function findReferenceIssues(input: Omit<ReferenceScanInput, "env">): ReferenceFinding[] {
+  return finishReferenceFindings(scanReferenceRecords(input), referencePageInfo(input.targets));
+}
+
+/** The status and path of every target page, as findings name them. */
+export function referencePageInfo(targets: LinkTargets): ReferencePageInfo {
+  return new Map(targets.pages.map((p) => [p.id, { path: p.path, status: p.status }]));
+}
+
+/**
+ * The scan of {@link findReferenceIssues} without the wording: the issues
+ * and their places. A page is scanned when the model renders it (it has a
+ * template in `model.pageTemplates`) and the targets know it, so a model of
+ * some pages gives exactly those pages' part of the whole site's records.
+ */
+export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): ReferenceScanRecords {
+  const { model, targets, index } = input;
   const pageInfo = new Map(targets.pages.map((p) => [p.id, p]));
   const livePage = (id: string) => pageInfo.has(id) && model.pageTemplates.has(id);
   const places = new Map<string, PlaceAcc>();
@@ -804,18 +926,42 @@ export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssu
       blockOfChrome.set(pv.moduleId, pv.replaces.blockName);
     }
   }
-  const out: ReferenceIssue[] = [];
-  for (const i of issues.values()) {
-    const acc = places.get(i.placeKey) as PlaceAcc;
+  const scanned = new Map<string, ScannedPlace>();
+  for (const [key, acc] of places) {
+    scanned.set(key, {
+      place: acc.place,
+      pageCount: acc.pages.size,
+      siteWide: acc.siteWide,
+      synced: acc.synced,
+    });
+  }
+  return { issues, places: scanned, blockOfChrome };
+}
+
+/**
+ * Word the records of a scan (or of merged scans) as findings: each issue
+ * with its pages sorted, whether it ships, its fix and its message.
+ *
+ * @param pageInfo every page the issues can name, as a target or as a
+ *   rendering page.
+ */
+export function finishReferenceFindings(
+  records: ReferenceScanRecords,
+  pageInfo: ReferencePageInfo,
+): ReferenceFinding[] {
+  const pathOf = (pageId: string) => pageInfo.get(pageId)?.path ?? pageId;
+  const isPublished = (pageId: string) => pageInfo.get(pageId)?.status === "published";
+  const out: ReferenceFinding[] = [];
+  for (const i of records.issues.values()) {
+    const acc = records.places.get(i.placeKey);
+    if (!acc) throw new Error(`reference check: issue at "${i.placeKey}" has no scanned place`);
     const pageIds = [...i.pages].sort();
     const shipped = acc.siteWide || pageIds.some(isPublished);
-    const severity = severityOf(i.problem, env, shipped);
     // Shared by several pages, or synced on one: the instance is the place to fix.
-    const instanceLevel = acc.pages.size > 1 || acc.synced;
+    const instanceLevel = acc.pageCount > 1 || acc.synced;
     const fix = fixFor(i.problem, acc.place, i.target, i.variant, i.where, instanceLevel);
     out.push({
       problem: i.problem,
-      severity,
       target: i.target,
       targetPageId: i.targetPageId,
       variant: i.variant,
@@ -823,7 +969,7 @@ export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssu
       place: acc.place,
       pageIds,
       shipped,
-      area: operatorArea(acc.place, blockOfChrome),
+      area: operatorArea(acc.place, records.blockOfChrome),
       message: issueMessage(
         i.problem,
         acc.place,
@@ -836,11 +982,7 @@ export function scanReferenceIntegrity(input: ReferenceScanInput): ReferenceIssu
       fix,
     });
   }
-  return out.sort(
-    (a, b) =>
-      (a.severity === b.severity ? 0 : a.severity === "block" ? -1 : 1) ||
-      a.message.localeCompare(b.message),
-  );
+  return out;
 }
 
 function severityOf(

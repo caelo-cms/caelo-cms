@@ -55,6 +55,8 @@ interface PluginRow {
     consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
     consumerRebuild?: { resumable: boolean; since: string } | null;
     unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
+    /** #1845 — its running release declares fields Caelo removed; it runs without them. */
+    runsWithout: { declarations: string[]; reason: string } | null;
     callCost: {
       since: string | null;
       calls: number;

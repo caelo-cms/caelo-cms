@@ -331,8 +331,10 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
         releaseUrl: null,
         releaseNotes: null,
         publishedAt: null,
+        recentReleases: [{ version: "99.9.9", publishedAt: null }],
         infraChange: null,
         ownerAction: null,
+        plugins: null,
       },
     });
     expect(r.ok).toBe(false);

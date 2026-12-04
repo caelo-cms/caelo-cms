@@ -34,9 +34,10 @@ export interface BuildFiles {
 }
 
 /**
- * Files hashed / gzipped at once. Gzip runs on the runtime's worker
- * threads, so this keeps every core busy; the bodies in flight are what
- * the step holds in memory (a few page-sized buffers each).
+ * Files hashed / gzipped at once. The one-shot gzip of a file in memory
+ * (`gzipHostingBytes`, #1875) runs on the calling thread; this bounds the
+ * bodies in flight, which are what the step holds in memory (a few
+ * page-sized buffers each), and overlaps the uploads' waiting.
  */
 export const CPU_PARALLELISM = Math.max(4, availableParallelism() * 2);
 
@@ -71,7 +72,7 @@ export function uniqueAssets(references: AssetReferences): AssetReference[] {
 /**
  * A streamed file's bytes as a Buffer over the same memory, for an upload's
  * `put`. Every file the generator streams passes through one, and a few grow
- * with the site (the sitemap, the routing manifest, the render deps): a copy
+ * with the site (the sitemap, the routing manifest): a copy
  * there held each of them twice while the provider took it.
  */
 export function bytesOfUpload(body: Uint8Array): Buffer {

@@ -46,6 +46,11 @@ import { SQL } from "bun";
 import { commitContentFeedRun } from "../ops/content_feed_commit.js";
 import { registerAdminOps } from "../register.js";
 import { emptyAuditFacts } from "./fixtures/audit-facts.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -203,16 +208,25 @@ async function seed(
     await tx`DELETE FROM plugin_feed_delivery_pending`;
     await tx`DELETE FROM plugin_feed_deliveries`;
     await tx`DELETE FROM plugin_feed_states`;
-    await tx`DELETE FROM stage_page_facts`;
-    for (const title of TITLES) {
-      const id = idOf(title);
-      // `solo` links to a page of each family.
-      const f = factsOf(id, title, title === "solo" ? [idOf("a2"), idOf("b3")] : []);
-      const audit = emptyAuditFacts(id, `/${title}`, { title });
-      await tx`INSERT INTO stage_page_facts (page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
-               VALUES (${id}::uuid, ${hex(`source ${id}`)}, ${f.outputHash}, ${JSON.stringify(f)}::text::jsonb,
-                       ${hex(JSON.stringify(audit))}, ${JSON.stringify(audit)}::text::jsonb)`;
-    }
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ACTOR_ID),
+      TITLES.map((title) => {
+        const id = idOf(title);
+        // `solo` links to a page of each family.
+        const f = factsOf(id, title, title === "solo" ? [idOf("a2"), idOf("b3")] : []);
+        const audit = emptyAuditFacts(id, `/${title}`, { title });
+        return {
+          pageId: id,
+          sourceHash: hex(`source ${id}`),
+          factsHash: f.outputHash,
+          facts: f,
+          auditHash: hex(JSON.stringify(audit)),
+          audit,
+        };
+      }),
+    );
     await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
     const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
@@ -302,7 +316,7 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM plugin_feed_delivery_pending`;
     await tx`DELETE FROM plugin_feed_deliveries`;
     await tx`DELETE FROM plugin_feed_states`;
-    await tx`DELETE FROM stage_page_facts`;
+    await clearStagedPageStore(tx);
     await tx`DELETE FROM stage_page_store`;
     await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
     await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;

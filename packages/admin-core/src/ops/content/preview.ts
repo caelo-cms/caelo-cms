@@ -75,11 +75,13 @@ import {
   injectSeoIntoHead,
   isFieldPathMarker,
   isListFailureMarker,
+  isTemplateUnparseableMarker,
   isValueBreaksMarkupMarker,
   linkMarkersOf,
   listThemeCssVarNames,
   MARKUP_LEFT_OPEN_LISTED,
   type MarkupLeftOpen,
+  makeDateFormatter,
   type NestedModuleResource,
   type NestedRenderResolver,
   ok,
@@ -124,6 +126,7 @@ import {
   resolveLinkPartition,
   resolvePageListOverlays,
 } from "../../lists/load.js";
+import { setLivePageUpdatedDates } from "../../search-feed/live-dates.js";
 import { PAGE_SEO_COLUMN_DEFAULTS } from "../../seo/page-seo.js";
 import { resolvePageShareImages } from "../../seo/share-image.js";
 import { previewStructuredData } from "../../seo/structured-data-preview.js";
@@ -349,6 +352,11 @@ async function renderPreview(
   // in the iframe navigates to the path `path` looks up. The list
   // overlays come later (#1223), once the page's modules are known.
   // #1269 — kept per branch while the plugin's declared data is unchanged.
+  // FIXME(#1269) it asks about every page of the site, so the first render
+  // reads international-site's page_variants whole: the flow budget allows
+  // that for this flow alone (scripts/scale-gate/flow-budgets.json,
+  // `wholeReadsWhy` of "preview on the draft (3 pages, first render)").
+  // Remove that entry when the preview stops resolving links for every page.
   const pageVariants = await resolveLinkPartition(
     view.pages.map((p) => p.id),
     renderScope,
@@ -655,6 +663,9 @@ async function renderPreview(
       fieldPathMarkers.push(...result.missingSlots.filter(isFieldPathMarker));
       // #1748 — a value that breaks the markup around it renders as written.
       fieldPathMarkers.push(...result.missingSlots.filter(isValueBreaksMarkupMarker));
+      // #1875 — a template Mustache cannot parse renders as nothing; the
+      // Stage reports it and Publish live refuses it, so it shows here too.
+      fieldPathMarkers.push(...result.missingSlots.filter(isTemplateUnparseableMarker));
       withheldNestedMarkers.push(...result.missingSlots.filter(isWithheldNestedMarker));
       // Every module the recursion touched gets its CSS/JS staged (the
       // composer dedupes by moduleId, issue #158) through a virtual
@@ -1061,6 +1072,14 @@ async function renderPreview(
     }
   }
 
+  // #1900 — `{{page.updated_at}}`: the dates the pages it names have live.
+  html = await reads.read((tx) =>
+    setLivePageUpdatedDates(tx, html, {
+      firstPublishedAt: (id) => listData.pages.get(id)?.firstPublishedAt ?? null,
+      formatDate: makeDateFormatter(listData.siteLanguage),
+    }),
+  );
+
   return ok({
     html,
     replacedSlots: [...composed.replacedSlots],
@@ -1099,6 +1118,8 @@ async function renderPreview(
         ...fieldPathMarkers,
         ...composed.moduleFailures.map((f) => f.reason).filter(isFieldPathMarker),
         ...composed.moduleFailures.map((f) => f.reason).filter(isValueBreaksMarkupMarker),
+        // #1875 — a layout module whose template cannot be parsed.
+        ...composed.moduleFailures.map((f) => f.reason).filter(isTemplateUnparseableMarker),
       ]),
       // #1708 — a withheld module nested in a field: left out here as in
       // the build, which reports it; Publish live refuses it.

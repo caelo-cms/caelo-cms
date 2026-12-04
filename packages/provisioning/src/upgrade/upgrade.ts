@@ -40,11 +40,13 @@ import { SERVICE_IMAGE } from "../stack-contract.js";
 import { liveContainerEnv } from "../stack-converge.js";
 import {
   type AppRollPlan,
+  BUDGET_REFUSED,
   describeLiveService,
   executeAppRoll,
   planAppRoll,
   type ReleaseImage,
   type RollSlug,
+  readBudgetServer,
   reportPlan,
 } from "./app-roll.js";
 import { backupFailureHelp, restoreCommand, type SqlBackup, takeSqlBackup } from "./backup.js";
@@ -236,6 +238,17 @@ export async function upgradeGcpInstallOutcome(
     r.error(admin.error);
     return failed;
   }
+  // #1772 — the database server, before the first write below: one whose
+  // settings cannot size the pools, or that holds not even one admin
+  // instance, stops the update with nothing set up.
+  const server = await readBudgetServer(install, run, {
+    liveEnv: liveContainerEnv(admin.json),
+  });
+  if (!server.ok) {
+    sPre.failed("Pre-flight failed. Nothing was changed.");
+    r.error(`${BUDGET_REFUSED}: ${server.error}`);
+    return failed;
+  }
   const identities = await ensureRuntimeIdentities(install, liveContainerEnv(admin.json), {
     run,
     ...(deps.sleep ? { sleep: deps.sleep } : {}),
@@ -262,7 +275,10 @@ export async function upgradeGcpInstallOutcome(
   for (const o of ensured.filter((o) => o.status === "applied")) {
     r.info(`  created: ${o.id}${o.detail ? ` (${o.detail})` : ""}`);
   }
-  const planned = await planAppRoll(install, images.images, run, { secretVolumes: true });
+  const planned = await planAppRoll(install, images.images, run, {
+    secretVolumes: true,
+    database: server.database,
+  });
   if (!planned.ok) {
     sPre.failed("Pre-flight failed");
     r.error(planned.error);

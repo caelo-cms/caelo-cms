@@ -278,8 +278,8 @@ export async function growFixture(
       )[0]?.n ?? 0;
     if (listsNow < size.lists) {
       await tx.unsafe(`
-        INSERT INTO lists (slug, name, purpose, list_type_id, items)
-        SELECT '${RR_PREFIX}l-' || i, 'List ' || i, 'Fixture list',
+        INSERT INTO lists (id, slug, name, purpose, list_type_id, items)
+        SELECT ${stableId("'list-' || i")}, '${RR_PREFIX}l-' || i, 'List ' || i, 'Fixture list',
                (SELECT id FROM list_types WHERE slug = 'menu' AND deleted_at IS NULL),
                jsonb_build_array(jsonb_build_object('id', gen_random_uuid(), 'node', 'entry',
                  'values', jsonb_build_object('label', 'Entry ' || i)))
