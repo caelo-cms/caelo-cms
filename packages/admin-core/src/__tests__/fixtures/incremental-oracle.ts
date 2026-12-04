@@ -540,7 +540,7 @@ export class OracleSite {
     return (await this.sql((tx) =>
       tx.unsafe(
         `SELECT x.page_id::text AS page_id, x.face_digest, x.link_digest, x.set_face, x.built,
-                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries
+                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries, x.observed
          FROM ${from} WHERE ${column} = $1::uuid ORDER BY x.page_id`,
         [value],
       ),

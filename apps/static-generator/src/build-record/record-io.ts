@@ -234,6 +234,8 @@ export interface RecordRow {
   readonly pageSets?: readonly PageSetPredicate[] | null;
   readonly clock?: boolean;
   readonly entries?: unknown;
+  /** #1883 — what the content feed was offered of it (its own column: read without the entries). */
+  readonly observed?: unknown;
 }
 
 /** Rows per statement: bounded so one statement's parameter stays small. */
@@ -269,6 +271,7 @@ export async function writeRecordRows(
       page_sets: r.pageSets ?? null,
       clock: r.clock ?? null,
       entries: r.entries ?? null,
+      observed: r.observed ?? null,
     }));
     // Data-modifying parts of one statement see one snapshot: the page
     // changes compare with the record before this statement changes it.
@@ -276,7 +279,8 @@ export async function writeRecordRows(
       WITH r AS (
         SELECT * FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb) AS r(
           page_id uuid, removed boolean, face_digest text, link_digest text, set_face jsonb,
-          built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb)
+          built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb,
+          observed jsonb)
       ),
       changes AS (
         INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
@@ -299,22 +303,24 @@ export async function writeRecordRows(
       records AS (
         INSERT INTO stage_page_records AS x
           (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
-           page_sets, clock, entries)
+           page_sets, clock, entries, observed)
         SELECT ${targetId}::uuid, r.page_id, ${runId}::uuid, r.face_digest, r.link_digest,
-               r.set_face, r.built, r.files, r.page_sets, r.clock, r.entries
+               r.set_face, r.built, r.files, r.page_sets, r.clock, r.entries, r.observed
         FROM r WHERE NOT r.removed
         ON CONFLICT (target_id, page_id) DO UPDATE SET
           run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest,
           link_digest = EXCLUDED.link_digest, set_face = EXCLUDED.set_face,
           built = EXCLUDED.built, files = EXCLUDED.files,
-          page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries
+          page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries,
+          observed = EXCLUDED.observed
         -- A row as it was is left alone (a new row version and its index
         -- entries for nothing); a build of every page stamps its run.
         WHERE (x.face_digest, x.link_digest, x.set_face, x.built, x.files, x.page_sets,
-               x.clock, x.entries)
+               x.clock, x.entries, x.observed)
               IS DISTINCT FROM
               (EXCLUDED.face_digest, EXCLUDED.link_digest, EXCLUDED.set_face, EXCLUDED.built,
-               EXCLUDED.files, EXCLUDED.page_sets, EXCLUDED.clock, EXCLUDED.entries)
+               EXCLUDED.files, EXCLUDED.page_sets, EXCLUDED.clock, EXCLUDED.entries,
+               EXCLUDED.observed)
            OR (${write.fullBuild} AND x.run_id IS DISTINCT FROM EXCLUDED.run_id)
       ),
       deps AS (
@@ -450,7 +456,7 @@ export async function* keptOffers(
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, entries->'observed' AS observed FROM stage_page_records
+      SELECT page_id::text AS page_id, observed FROM stage_page_records
       WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
       ORDER BY page_id LIMIT ${KEPT_CHUNK}
     `)) as unknown as { page_id: string; observed: ObservedOffer | null }[];

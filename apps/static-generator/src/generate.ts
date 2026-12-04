@@ -1885,7 +1885,6 @@ async function buildSite(
           ),
           scripts: [...new Set(files.flatMap((f) => f.scripts ?? []))].sort(),
           csp: files.map((f) => ({ path: `/${f.relPath}`, facts: cspOf.get(f) ?? emptyCsp() })),
-          ...(pageOutput?.offerOf(pageId) ? { observed: pageOutput.offerOf(pageId) } : {}),
           ...nonEmpty("failures", failuresOf.get(pageId)),
           ...nonEmpty(
             "unpublishedLinks",
@@ -1948,6 +1947,7 @@ async function buildSite(
             pageSets: reads.pageSets().length > 0 ? reads.pageSets() : null,
             clock: reads.readsClock() || entries.state?.changedAt === contentStates.publishAt,
             entries,
+            observed: pageOutput?.offerOf(pageId) ?? null,
           });
           pageReads.delete(pageId);
         }
