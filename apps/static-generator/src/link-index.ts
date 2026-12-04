@@ -49,6 +49,10 @@ export interface BuildLinkIndex extends SiteLinkIndex {
    * reference (`forPage`).
    */
   variantOf(pageId: string): string | null;
+  /** #1878 — every live page the index knows: its path and status (part of its face). */
+  readonly pageFacts: ReadonlyMap<string, { readonly path: string; readonly status: string }>;
+  /** #1878 — every live media asset's slug, by id (a media change names its slug). */
+  readonly mediaSlugs: ReadonlyMap<string, string>;
 }
 
 /**
@@ -87,5 +91,7 @@ export async function loadBuildLinkIndex(
     }),
     titleOf: (pageId) => titles.get(pageId) ?? null,
     variantOf: (pageId) => pageVariants?.get(pageId)?.variant ?? null,
+    pageFacts: new Map(pages.map((p) => [p.id, { path: p.path, status: p.status }])),
+    mediaSlugs: new Map(media.map((m) => [m.id, m.slug])),
   };
 }

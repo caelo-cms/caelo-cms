@@ -47,6 +47,7 @@ describe("coreScheduledTasks", () => {
       "core:search-notify": 0,
       "core:content-feed": 0,
       "core:plugin-data-build": 300,
+      "core:stage-build-changes": 900,
       "core:update-scheduler": 900,
       "core:release-check": 3600,
       "core:rate-limit-gc": 3600,

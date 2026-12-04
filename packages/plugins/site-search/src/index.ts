@@ -139,6 +139,13 @@ async function writeReport(
 }
 
 /** The approved popular queries per language, newest decisions first. */
+/** What the popular-queries region shows: whether it counts, and the approved queries. */
+async function popularSignature(ctx: Ctx): Promise<string> {
+  const values = (await ctx.config?.get()) ?? {};
+  const queries = values.popular_suggestions === true ? await approvedPopular(ctx) : {};
+  return JSON.stringify([values.popular_suggestions === true, queries]);
+}
+
 async function approvedPopular(ctx: Ctx): Promise<Record<string, string[]>> {
   const rows = await adminQueryOf(ctx).list<"popular_queries", { text: string; lang: string }>(
     "popular_queries",
@@ -790,10 +797,15 @@ export default definePlugin({
     const queries = counting ? await approvedPopular(c) : {};
     return `<div data-caelo-search-popular data-counting="${counting ? "on" : "off"}" data-queries="${escapeAttr(JSON.stringify(queries))}" hidden></div>`;
   },
-  metaSignature: async (ctx) => {
-    const values = (await ctx.config?.get()) ?? {};
-    const queries = values.popular_suggestions === true ? await approvedPopular(ctx as Ctx) : {};
-    return JSON.stringify([values.popular_suggestions === true, queries]);
+  metaSignature: async (ctx) => popularSignature(ctx as Ctx),
+  /**
+   * Epic #1872 — the same signature for every page in one call: the region
+   * shows the site's popular queries, whatever the page. A Stage compares
+   * it for every page that carries the region.
+   */
+  metaSignatureBatch: async (ctx, args) => {
+    const signature = await popularSignature(ctx as Ctx);
+    return new Map(args.pageIds.map((id) => [id, signature]));
   },
   tools: [
     {

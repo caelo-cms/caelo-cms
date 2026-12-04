@@ -20,6 +20,7 @@ import { type GenerateResult, generateSite } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { applyLiveChanges } from "../search-feed/live-versions.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -220,7 +221,7 @@ describe("a build with the feed and IndexNow on", () => {
     const { dir, result } = await build("2026-11-20T09:00:00.000Z");
     expect(await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8")).toContain("Footer 2027");
     expect(mine(result)).toEqual([]);
-    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(dir)) ?? "";
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${first}</lastmod>`);
   });
 
@@ -260,7 +261,7 @@ describe("a build with the feed and IndexNow on", () => {
     // The date stays the live one: in the page, in the sitemap and in the feed.
     const live = "2026-11-20T09:30:00.000Z";
     expect(html).toContain(`Updated <time datetime="${live}">November 20, 2026</time>`);
-    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(dir)) ?? "";
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${live}</lastmod>`);
     // The editor preview shows the same: the date the page has live.
     const preview = await execute(registry, adapter, SYSTEM, "pages.render_preview", { pageId });
@@ -283,7 +284,7 @@ describe("a build with the feed and IndexNow on", () => {
     ]);
     const xml = await readFile(join(dir, "feed.xml"), "utf8");
     expect(xml).toContain(`<updated>${third}</updated>`);
-    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(dir)) ?? "";
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${third}</lastmod>`);
   });
 

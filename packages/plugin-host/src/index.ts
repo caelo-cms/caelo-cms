@@ -454,6 +454,8 @@ export {
   pluginRenderFailedSlug,
   reportPluginRenderFailure,
 } from "./render-failures.js";
+// #1878 — what a build's per-page plugin calls read (the Stage's build record).
+export { PluginRenderReads } from "./render-reads.js";
 // #1361 — the plugin host's part of every admin request's start.
 export { pluginHostRequestStart } from "./request-start.js";
 export {

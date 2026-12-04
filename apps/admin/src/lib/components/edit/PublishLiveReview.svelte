@@ -177,6 +177,7 @@
             {#if preview?.staged}
               Staging from {when(preview.staged.finishedAt ?? preview.staged.startedAt)}
               {#if preview.live}replaces live from {when(preview.live.finishedAt)}{:else}goes live for the first time{/if}.
+              {#if preview.staged.built}<span class="block text-xs" data-testid="publish-review-built">{preview.staged.built}</span>{/if}
             {:else}
               What this click puts live for visitors.
             {/if}

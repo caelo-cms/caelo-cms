@@ -73,6 +73,18 @@ export interface FeedEntry {
   readonly publishedAt: string;
 }
 
+/**
+ * Epic #1872 (#1881) — one recorded page's state as the build record keeps
+ * it: a Stage that keeps the page's files hands it back with
+ * {@link ContentStates.keep}, so the feed and the changes it reports are
+ * the ones a build of every page would report.
+ */
+export interface RecordedState {
+  readonly page: RecordedPage;
+  readonly changedAt: string;
+  readonly change: PageChange | null;
+}
+
 /** What {@link ContentStates.finish} reports. */
 export interface ContentStatesResult {
   readonly base: number | null;
@@ -87,9 +99,8 @@ const iso = (v: string | Date): string => (v instanceof Date ? v : new Date(v)).
 export class ContentStates {
   private readonly recorded = new Map<
     string,
-    { readonly page: RecordedPage; readonly changedAt: string }
+    { readonly page: RecordedPage; readonly changedAt: string; readonly change: PageChange | null }
   >();
-  private readonly changes: PageChange[] = [];
 
   private constructor(
     private readonly base: number | null,
@@ -206,19 +217,46 @@ export class ContentStates {
         changedAt,
       };
     }
-    this.recorded.set(page.pageId, { page, changedAt });
-    if (change !== null) {
-      this.changes.push({
-        pageId: page.pageId,
-        url: page.url,
-        fingerprint: page.fingerprint,
-        fingerprintVersion: FINGERPRINT_VERSION,
-        pluginFingerprint: page.pluginFingerprint,
-        title: page.title,
-        summary: page.summary,
-        ...change,
-      });
+    this.recorded.set(page.pageId, {
+      page,
+      changedAt,
+      change:
+        change === null
+          ? null
+          : {
+              pageId: page.pageId,
+              url: page.url,
+              fingerprint: page.fingerprint,
+              fingerprintVersion: FINGERPRINT_VERSION,
+              pluginFingerprint: page.pluginFingerprint,
+              title: page.title,
+              summary: page.summary,
+              ...change,
+            },
+    });
+  }
+
+  /** The state this build recorded for a page (its build record keeps it); undefined when not recorded. */
+  stateOf(pageId: string): RecordedState | undefined {
+    return this.recorded.get(pageId);
+  }
+
+  /**
+   * #1881 — a page whose files the build keeps: its state as the build that
+   * rendered it recorded it. Valid as long as the live record is the same,
+   * which the page's face carries (a Publish live since changes the face,
+   * and the page is built again).
+   */
+  keep(pageId: string, state: RecordedState): void {
+    if (this.recorded.has(pageId)) {
+      throw new Error(`content-states: page ${pageId} was recorded twice in one build`);
     }
+    this.recorded.set(pageId, state);
+  }
+
+  /** What the live record holds for a page, as its face carries it (null: not live). */
+  liveState(pageId: string): LiveState | null {
+    return this.live.get(pageId) ?? null;
   }
 
   /** The date this build gives a page it recorded; undefined for any other page. */
@@ -246,7 +284,11 @@ export class ContentStates {
 
   /** After the last batch: the removed pages, and the feed. */
   finish(): ContentStatesResult {
-    const changes = [...this.changes];
+    // In page-id order: a build that keeps pages records them in another
+    // order than one that renders every page, and the report is the same.
+    const changes = [...this.recorded.values()]
+      .flatMap((r) => (r.change === null ? [] : [r.change]))
+      .sort((a, b) => (a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0));
     for (const [pageId, live] of this.live) {
       if (live.url === null || this.recorded.has(pageId)) continue;
       changes.push({

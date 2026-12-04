@@ -26,6 +26,7 @@
  */
 
 import { BASE_TECHNICAL_CSS } from "./base-css.js";
+import type { RenderReads } from "./build-record/reads.js";
 import type { ChromeRender, ChromeRenderInputs, ChromeRenders } from "./chrome-renders.js";
 import type { ModuleFieldKind } from "./content.js";
 import { findInteractionIds, interactionAssets } from "./interactions.js";
@@ -117,6 +118,12 @@ export interface ComposeModule {
    * variants, which are no stored instance.
    */
   readonly contentInstanceId?: string;
+  /**
+   * Review of #1927 — the stored instance a content variant replaced: no
+   * value of it renders, but the Stage's build record keeps it as a read
+   * (`instance:<id>`), so the variant's page follows its source.
+   */
+  readonly sourceInstanceId?: string;
   /**
    * #1752 — the page keeps this placement's content out of search snippets
    * (`pages_seo.nosnippet_content`): its root carries `data-nosnippet`
@@ -923,6 +930,12 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * Absent: every layout module renders for this page (the editor preview).
    */
   readonly chrome?: { readonly renders: ChromeRenders; readonly variant: string };
+  /**
+   * Epic #1872 (#1878) — the page's build record. The page's list view and
+   * resolvers write into it; a layout module render kept across pages
+   * (`chrome`) hands its captured reads to every page that reuses it.
+   */
+  readonly reads?: RenderReads;
 }
 
 /**
@@ -1069,7 +1082,11 @@ function composePageWithLayoutOnce(
         ? renderModuleFields(m, input, refusal)
         : chrome.renders.render(
             chromeKey(chrome.renders, blockName, m, refusal, chrome.variant),
-            { lists: input.lists, linkResolver: input.linkResolver },
+            {
+              lists: input.lists,
+              linkResolver: input.linkResolver,
+              ...(input.reads ? { reads: input.reads } : {}),
+            },
             (reads: ChromeRenderInputs) =>
               renderModuleFields(
                 m,

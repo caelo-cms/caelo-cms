@@ -64,6 +64,7 @@ import { type ReleaseCheckOpts, runReleaseCheck } from "../release-check-worker.
 import { runReportingJobBackstop, sweepFinishedReportingJobs } from "../reporting-jobs/backstop.js";
 import { startReportingJob } from "../reporting-jobs/launcher.js";
 import { sendSearchNotifications } from "../search-feed/notify.js";
+import { drainAllStageChanges } from "../stage/build-record.js";
 import { DEFAULT_TASK_LEASE_SECONDS, type ScheduledTask } from "./task.js";
 
 const MINUTE = 60;
@@ -200,6 +201,13 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       return total > 0
         ? `${r.sent} sent, ${r.retrying} waiting for a retry, ${r.failed} failed`
         : undefined;
+    }),
+    // #1878 — the Stage's change consumers read the journal between Stages
+    // too, so its clean-up never waits on a site that stages rarely. Every
+    // Stage drains its own first; this only bounds the backlog.
+    task("stage-build-changes", 15 * MINUTE, async () => {
+      const v = await drainAllStageChanges({ adapter, registry });
+      return v.rows > 0 ? `${v.rows} journal rows over ${v.targets} staging target(s)` : undefined;
     }),
     task("plugin-data-build", 5 * MINUTE, async () => {
       // The due-table spaces the runs; the op's own spacing would only

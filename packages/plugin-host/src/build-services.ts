@@ -80,6 +80,7 @@ import {
 } from "./list-source-resolution.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
+import type { PluginRenderReads } from "./render-reads.js";
 import { recordPluginError } from "./runtime-health.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
@@ -102,6 +103,12 @@ export interface StaticRenderPlugin {
   readonly id: string;
   readonly slug: string;
   readonly version: string;
+  /**
+   * Review of #1927 — the plugin bakes data the change journal does not
+   * see (visitor rows, stamped imports; `bakedData`): a page carrying its
+   * region is built at every Stage.
+   */
+  readonly bakesData: boolean;
 }
 
 /** The plugin answers a static build consumes. All main-line renders. */
@@ -220,14 +227,16 @@ function buildRender(base: RenderScope, runId: string): RenderScope {
 /**
  * The plugin host of this process as a build's services, its render
  * points under `base`: main, and for one build its pass id
- * ({@link localBuildPluginServicesFor}).
+ * ({@link localBuildPluginServicesFor}). With `reads`, the per-page render
+ * points note what they read (render-reads.ts).
  */
-function localServices(base: RenderScope): BuildPluginServices {
+function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPluginServices {
+  const main: RenderScope = reads ? { ...base, reads } : base;
   return {
     resolveListSources: (pageIds, urlContext) =>
       resolveListSources(
         pageIds,
-        { ...base, siteBaseUrl: urlContext.siteBaseUrl },
+        { ...main, siteBaseUrl: urlContext.siteBaseUrl },
         urlContext.pageUrlStyle,
       ),
     dormantListSourceNames: async () => dormantListSourceNames(),
@@ -237,24 +246,24 @@ function localServices(base: RenderScope): BuildPluginServices {
     // render with one has the preview's time budget. Build-scoped services
     // carry the build's own id; the plain ones take the caller's.
     resolveListOverlays: (variants, scope, passId) =>
-      resolveListOverlays(variants, { ...base, buildPassId: base.buildPassId ?? passId }, scope),
+      resolveListOverlays(variants, { ...main, buildPassId: base.buildPassId ?? passId }, scope),
     reportListOverlayIssues: (resolved, issues) => reportListOverlayIssues(resolved, issues),
     hasDeferralContributors: async () => hasDeferralContributors(),
     resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, base),
     hasContentVariantContributors: async () => hasContentVariantContributors(),
-    resolveContentVariants: (pages) => resolveContentVariants(pages, base),
+    resolveContentVariants: (pages) => resolveContentVariants(pages, main),
     hasLinkResolveContributors: async () => hasLinkResolveContributors(),
     resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, base),
     collectContributions: (pageIds, urlContext) =>
-      collectContributions(pageIds, { ...base, ...urlContext }),
-    resolveShareImages: (pageIds) => resolveShareImages(pageIds, base),
+      collectContributions(pageIds, { ...main, ...urlContext }),
+    resolveShareImages: (pageIds) => resolveShareImages(pageIds, main),
     hasStructuredDataContributors: async () => hasStructuredDataContributors(),
     collectStructuredData: (input, urlContext) =>
-      collectStructuredData(input, { ...base, ...urlContext }),
+      collectStructuredData(input, { ...main, ...urlContext }),
     hasSitemapEntriesContributors: async () => hasSitemapEntriesContributors(),
     collectSitemapEntries: (input, urlContext) =>
-      collectSitemapEntries(input, { ...base, ...urlContext }),
-    resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, base),
+      collectSitemapEntries(input, { ...main, ...urlContext }),
+    resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
     collectBuildAssets: () => collectBuildAssets(base),
     staticRenderPlugins: async () =>
       loadedPlugins
@@ -263,7 +272,12 @@ function localServices(base: RenderScope): BuildPluginServices {
         // keep rendering into published pages.
         .filter((lp) => !isPluginDisabled(lp.slug))
         .filter((lp) => lp.tier === 1 && typeof lp.definition.staticRender === "function")
-        .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version })),
+        .map((lp) => ({
+          id: lp.pluginId,
+          slug: lp.slug,
+          version: lp.version,
+          bakesData: lp.definition.bakedData !== undefined,
+        })),
     metaSignatureBatch: (pluginSlug, pageIds, runId) =>
       runPluginMetaSignatureBatch({
         invocation: renderInvocation(buildRender(base, runId)),
@@ -280,6 +294,13 @@ function localServices(base: RenderScope): BuildPluginServices {
       (await runPluginStaticRender({
         invocation: renderInvocation({
           ...buildRender(base, context.runId),
+          // Review of #1927 — a region of baked data follows its signature,
+          // which a Stage compares page by page (static-generator
+          // bake-keys.ts): what its render reads reaches only the pages
+          // whose signature moved, not every page the plugin answered for.
+          ...(reads && loadedPlugins.bySlug(pluginSlug)?.definition.bakedData === undefined
+            ? { reads }
+            : {}),
           siteBaseUrl: context.siteBaseUrl,
         }),
         pluginSlug,
@@ -308,12 +329,19 @@ export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_
  * each batch asked alone. The admin answers a generator subprocess with
  * these (generator-subprocess.ts), by the run's id.
  *
+ * Epic #1872 (#1878): with `reads`, every per-page render call (the answers
+ * that become part of single pages) notes what the plugin read
+ * (render-reads.ts); a Stage passes one and keeps it with its build record.
+ *
  * A function beside the services, not a method on them: services are
  * passed around as copies with single methods replaced (tests, wrappers),
  * and a method that returned fresh services would drop the replacements.
  */
-export function localBuildPluginServicesFor(passId: string): BuildPluginServices {
-  return localServices({ ...MAIN_RENDER, buildPassId: passId });
+export function localBuildPluginServicesFor(
+  passId: string,
+  reads?: PluginRenderReads,
+): BuildPluginServices {
+  return localServices({ ...MAIN_RENDER, buildPassId: passId }, reads);
 }
 
 /**

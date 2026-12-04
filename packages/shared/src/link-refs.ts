@@ -62,6 +62,7 @@
  *     {@link linkIssueSeverity} is the per-environment policy.
  */
 
+import { NO_READS, type RenderReadSink, readKey } from "./build-record/reads.js";
 import { buildMediaUrl } from "./media.js";
 import type { PageUrlStyle } from "./seo.js";
 import { trimSlashes } from "./url.js";
@@ -551,9 +552,11 @@ export interface SiteLinkIndex {
    * resolve to the target's sibling in the rendering page's variant
    * ({@link SiteLinkIndexInput.pageVariants}); null = a render outside
    * any page, which maps nothing. Each call returns a fresh
-   * {@link RecordingLinkResolver}.
+   * {@link RecordingLinkResolver}. Epic #1872 (#1878): a build passes the
+   * page's `reads`, where every resolution records the pages and media it
+   * looked at (`build-record/reads.ts`).
    */
-  forPage(renderingPageId: string | null): RecordingLinkResolver;
+  forPage(renderingPageId: string | null, reads?: RenderReadSink): RecordingLinkResolver;
   /**
    * The pages rendered in `variant`: where a stored value that belongs to
    * one variant, not to a page, shows (a language's own chrome).
@@ -619,14 +622,21 @@ export function createSiteLinkIndex(input: SiteLinkIndexInput): SiteLinkIndex {
     if (target.group === null) return null;
     return siblings.get(target.group)?.get(variant) ?? null;
   };
-  const resolve = (ref: LinkRef, variant: string | null): LinkResolution => {
+  const resolve = (ref: LinkRef, variant: string | null, reads: RenderReadSink): LinkResolution => {
     if (ref.kind === "media") {
+      reads.key(readKey.media(ref.mediaId));
       const asset = media.get(ref.mediaId);
       if (!asset) return { status: "missing" };
       return { status: "resolved", url: buildMediaUrl(asset.slug, ref.variant ?? "orig") };
     }
+    // The target's path, status, language and group (its link face); a
+    // sibling lookup reads who is in the target's group.
+    reads.key(readKey.target(ref.pageId));
     if (!pages.has(ref.pageId)) return { status: "missing" };
+    const group = variants.get(ref.pageId)?.group ?? null;
+    if (group !== null && variant !== null) reads.key(readKey.group(group));
     const pageId = pageInVariant(ref.pageId, variant);
+    if (pageId !== null && pageId !== ref.pageId) reads.key(readKey.target(pageId));
     const page = pageId === null ? undefined : pages.get(pageId);
     if (pageId === null || !page) {
       const referenced = pages.get(ref.pageId);
@@ -650,14 +660,14 @@ export function createSiteLinkIndex(input: SiteLinkIndexInput): SiteLinkIndex {
     pathOf: (pageId) => pages.get(pageId)?.path ?? null,
     pagesInVariant: (variant) =>
       [...variants].flatMap(([id, v]) => (v.variant === variant && pages.has(id) ? [id] : [])),
-    forPage: (renderingPageId) => {
+    forPage: (renderingPageId, reads = NO_READS) => {
       const observed: ObservedLinkResolution[] = [];
       const variant =
         renderingPageId === null ? null : (variants.get(renderingPageId)?.variant ?? null);
       return {
         observed,
         resolve(ref) {
-          const resolution = resolve(ref, variant);
+          const resolution = resolve(ref, variant, reads);
           observed.push({ ref, resolution });
           return resolution;
         },

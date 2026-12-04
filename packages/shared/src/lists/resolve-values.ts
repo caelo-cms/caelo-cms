@@ -131,18 +131,29 @@ export function linkValue(
   plugin?: PluginValueOrigin,
 ): ScopeValue {
   const ref = v.href.length > 0 ? parseLinkRef(v.href) : null;
-  const title =
-    ref?.kind === "page" && data !== null ? (data.pages.get(ref.pageId)?.title ?? "") : "";
-  return record(
-    v.href,
-    v.href.length > 0,
-    {
-      href: text(v.href, plugin),
-      target: text(v.target ?? "", plugin),
-      title: text(title),
+  const parts: Readonly<Record<string, ScopeValue>> = {
+    href: text(v.href, plugin),
+    target: text(v.target ?? "", plugin),
+  };
+  // Read only when a template shows it (#1878): a link that renders its
+  // address only does not read the target page's title, so the build
+  // record does not name it as a page whose title the link shows.
+  let title: ScopeValue | undefined;
+  return {
+    kind: "record",
+    text: v.href,
+    present: v.href.length > 0,
+    ...(plugin ? { plugin } : {}),
+    get: (key) => {
+      if (key === "title") {
+        title ??= text(
+          ref?.kind === "page" && data !== null ? (data.pages.get(ref.pageId)?.title ?? "") : "",
+        );
+        return title;
+      }
+      return Object.hasOwn(parts, key) ? parts[key] : undefined;
     },
-    plugin,
-  );
+  };
 }
 
 /**

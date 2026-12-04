@@ -855,6 +855,12 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import {
+  discardStageRunRecordOp,
+  drainAllStageChangesOp,
+  drainStageChangesOp,
+} from "./stage/build-record.js";
+import { laterChangesReachOp } from "./stage/later-changes.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1662,6 +1668,11 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // by the WHERE clause; doesn't grant cross-actor cancel rights.
   registry.register(cancelProposalOp);
   registry.register(collectJournalGarbageOp);
+  // #1878 — the Stage's change consumer (the build record's input).
+  registry.register(drainStageChangesOp);
+  registry.register(laterChangesReachOp);
+  registry.register(drainAllStageChangesOp);
+  registry.register(discardStageRunRecordOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.
