@@ -75,6 +75,8 @@ export interface RecordedPage {
   readonly faceDigest: string;
   readonly linkDigest: string;
   readonly built: boolean;
+  /** #1883 — the run that wrote the row (whose build has the page's files). */
+  readonly runId?: string;
 }
 
 /** Reads of the record beyond the per-page digests, each scoped to what the plan needs. */
@@ -155,9 +157,18 @@ export type StagePlan =
 /**
  * Why a page is in an incremental plan. `bakes`: a kept page whose baked
  * region's signature moved; `observers`: a kept page a page-output observer
- * needs again (both generate.ts).
+ * needs again (both generate.ts); `continued`: a page a stopped build
+ * planned and did not build (build-plan.ts, #1883).
  */
-export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "bakes" | "observers";
+export type PlanReason =
+  | "new"
+  | "face"
+  | "keys"
+  | "pageSets"
+  | "clock"
+  | "bakes"
+  | "observers"
+  | "continued";
 
 /** The site key parts a person recognises, for the full-build cause. */
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
@@ -293,6 +304,7 @@ export async function planStage(args: {
     clock: 0,
     bakes: 0,
     observers: 0,
+    continued: 0,
   };
   const add = (pageId: string, reason: PlanReason): void => {
     if (!builtNow.has(pageId) || render.has(pageId)) return;

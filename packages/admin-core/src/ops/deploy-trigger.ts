@@ -1365,6 +1365,21 @@ async function runTrigger(
           nextAction: text.nextAction,
         });
       }
+      // #1883 — stopped between two chunks (its request's limit, or a
+      // Stop): what it built is kept, and the next Stage continues it.
+      if (subprocess.stopped) {
+        await fail(subprocess.message);
+        return err({
+          kind: "HandlerError",
+          operation: "deploy.trigger",
+          message: subprocess.message,
+          nextAction: {
+            tool: "stage_changes",
+            reason:
+              "Stage again: the next Stage continues this build from the pages it built, it does not start over.",
+          },
+        });
+      }
       const tail = subprocess.stderr ? `\n${subprocess.stderr.slice(-500)}` : "";
       // v0.2.77 — the stderr tail rides in the error so the operator's
       // toast carries the real reason, not just "exited 1".

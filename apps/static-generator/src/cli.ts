@@ -59,7 +59,7 @@ import { fileEventLine, StreamOutput } from "./build-output.js";
 import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { withChunkTransactions } from "./chunk-transactions.js";
-import { type DeployTarget, generateSite } from "./generate.js";
+import { BuildStopped, type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
 import { MissingMetaDescriptionRefusal } from "./missing-meta-descriptions.js";
 import { RenderFailureError } from "./nested-modules-pass.js";
@@ -130,6 +130,9 @@ function emitFinal(line: Record<string, unknown>): Promise<void> {
   });
 }
 
+/** #1883 — set when the admin asks the build to stop (it ends after the current chunk). */
+let stopRequested = false;
+
 async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -150,7 +153,12 @@ async function main(): Promise<void> {
       resolveConfig(config);
       return;
     }
-    const msg = decodeBuildPayload(line) as PluginResult | FileAck;
+    const msg = decodeBuildPayload(line) as PluginResult | FileAck | { kind: "stop" };
+    // #1883 — the admin asks the build to stop between two chunks.
+    if (msg.kind === "stop") {
+      stopRequested = true;
+      return;
+    }
     if (msg.kind === "file-ack") {
       stream.acknowledge(msg.id, msg.ok ? null : (msg.message ?? "the admin refused the file"));
       return;
@@ -214,6 +222,11 @@ async function main(): Promise<void> {
             await chunks.next();
             await pauseForTest(chunks.count);
           },
+          // Tests stop after a given transaction (CAELO_TEST_BUILD_STOP_AFTER).
+          shouldStop: () =>
+            stopRequested ||
+            (Number(process.env.CAELO_TEST_BUILD_STOP_AFTER) > 0 &&
+              chunks.count >= Number(process.env.CAELO_TEST_BUILD_STOP_AFTER)),
           plugins,
           target: input.target,
           runId: input.runId,
@@ -283,6 +296,10 @@ main()
       ...(e instanceof RecordUnreadableError ? { recordUnreadable: { pageId: e.pageId } } : {}),
       // #1882 — the admin words the SEO refusal.
       ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
+      // #1883 — stopped between two chunks: the next Stage continues.
+      ...(e instanceof BuildStopped
+        ? { stopped: { pagesDone: e.pagesDone, pagesTotal: e.pagesTotal } }
+        : {}),
     });
     process.exit(1);
   });

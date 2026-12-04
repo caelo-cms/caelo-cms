@@ -418,6 +418,7 @@ export class OracleSite {
    */
   async expectOracleEquals(staged: OracleStage): Promise<void> {
     const runId = crypto.randomUUID();
+    await this.#forgetOracleRecord();
     await this.sql(
       (tx) => tx`
         INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
@@ -471,11 +472,13 @@ export class OracleSite {
       "x.target_id",
       this.stagingTargetId,
     );
+    // #1883 — the oracle's build wrote its record directly, under its own target.
     const oracle = await this.#record(
-      "stage_page_records_pending x",
-      "x.deps",
-      "x.run_id",
-      runId,
+      `stage_page_records x LEFT JOIN stage_page_deps d
+         ON d.target_id = x.target_id AND d.page_id = x.page_id`,
+      "coalesce(d.deps, '{}')",
+      "x.target_id",
+      ORACLE_TARGET_ID,
     );
     expect(record).toEqual(oracle);
     // Review of #1927 — the record's facts too: the site key, the facts by
@@ -507,11 +510,25 @@ export class OracleSite {
       for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
       for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
     }
+    await this.#forgetOracleRecord();
     await this.sql(async (tx) => {
-      await tx`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
     });
     await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
+  }
+
+  /** The oracle target's record and progress (each oracle build writes them anew). */
+  async #forgetOracleRecord(): Promise<void> {
+    await this.sql(async (tx) => {
+      for (const table of [
+        "stage_page_deps",
+        "stage_page_records",
+        "stage_build_progress_pages",
+        "stage_build_progress",
+      ])
+        await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [ORACLE_TARGET_ID]);
+    });
   }
 
   async #record(

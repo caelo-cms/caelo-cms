@@ -127,9 +127,10 @@ import { setFaceOf } from "./build-record/faces.js";
 import {
   keptOffers,
   keptPages,
-  type PendingRecordRow,
   placeholderPages,
-  writePendingRecords,
+  type RecordRow,
+  writeProgress,
+  writeRecordRows,
 } from "./build-record/record-io.js";
 import {
   compareSample,
@@ -209,6 +210,23 @@ const KEEP_PARALLELISM = 32;
  * pages. They are composed and written in chunks ({@link CHUNK_HTML_CHARS}).
  */
 export const PAGE_BATCH = 200;
+
+/**
+ * #1883 — a build asked to stop (its request's limit is near, or the
+ * operator's Stop) ends between two chunks: what it built is committed
+ * with its record and progress, and the next Stage continues from there.
+ */
+export class BuildStopped extends Error {
+  override readonly name = "BuildStopped";
+  constructor(
+    readonly pagesDone: number,
+    readonly pagesTotal: number,
+  ) {
+    super(
+      `${pagesDone} of ${pagesTotal} pages were built before the build stopped; the next Stage continues from there`,
+    );
+  }
+}
 
 /**
  * #1883 — the pages of one batch: {@link PAGE_BATCH}, or fewer when
@@ -374,6 +392,12 @@ export interface BuildRecordSummary {
   readonly siteFiles: Readonly<Record<string, string>>;
   /** The highest changed-key mark the plan read: the Stage clears the keys up to it. */
   readonly throughSeq: string | null;
+  /**
+   * #1883 — the runs of this build (the stopped ones it continued, and
+   * itself) and whether it builds every page: a Stage that ends leaves no
+   * other page's row in a record built for every page.
+   */
+  readonly progress: { readonly runIds: readonly string[]; readonly fullBuild: boolean };
 }
 
 /** One page linking to a page this build does not ship. */
@@ -662,6 +686,11 @@ export async function generateSite(args: {
    * build runs in `tx` alone.
    */
   chunkBoundary?: () => Promise<void>;
+  /**
+   * #1883 — asked after each chunk committed: true stops the build there
+   * ({@link BuildStopped}); the next Stage continues it from its record.
+   */
+  shouldStop?: () => boolean;
   target: DeployTarget;
   /** Stable id (deploy_runs.id) used as the build directory name. */
   runId: string;
@@ -1329,6 +1358,21 @@ async function buildSite(
       };
   }
   const plan = buildPlan?.plan ?? null;
+  // #1883 — what this build plans, before it builds a page: should it stop,
+  // the next Stage continues from it (its runs, its site key, its pages).
+  const progressRuns = [...(buildPlan?.continuing?.runIds ?? []), runId]
+    .filter((r, i, all) => all.indexOf(r) === i)
+    .slice(-100);
+  const fullProgress = plan?.kind === "full" || (buildPlan?.continuing?.fullBuild ?? false);
+  if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
+    await writeProgress(tx, recording.targetId, {
+      runIds: progressRuns,
+      siteKey: siteKey.key,
+      keysThrough: buildPlan.throughSeq,
+      fullBuild: fullProgress,
+      pages: plan.kind === "incremental" ? [...plan.render] : [],
+    });
+  }
   // #1881 — the sample check: a few pages the plan keeps are built again
   // and must come out as their record says (build-record/sample.ts).
   const sample =
@@ -1430,14 +1474,33 @@ async function buildSite(
   const siteFiles = new SiteFiles(extraSitemaps);
   /** Per page this build renders: what its render read (a Stage's record). */
   const pageReads = new Map<string, RenderReads>();
-  /** The record rows not written yet (written 500 at a time, pending under the run). */
-  const pendingRows: PendingRecordRow[] = [];
-  const recordRow = async (row: PendingRecordRow): Promise<void> => {
+  /**
+   * The record rows not written yet. #1883 — they are written in the chunk
+   * that built their pages (500 at a time, and at each chunk's end), so a
+   * build that stops keeps the record of every page it wrote.
+   */
+  const pendingRows: RecordRow[] = [];
+  const recordWrite = {
+    runId,
+    targetId: recording?.targetId ?? "",
+    // A build of every page (also one continued incrementally) stamps its
+    // run on every row it writes: when it ends, only its runs' rows stay.
+    fullBuild: fullProgress,
+  };
+  const flushRecord = async (): Promise<void> => {
+    if (recording === null || pendingRows.length === 0) return;
+    await writeRecordRows(tx, recordWrite, pendingRows.splice(0));
+  };
+  const recordRow = async (row: RecordRow): Promise<void> => {
     if (recording === null) return;
     pendingRows.push(row);
-    if (pendingRows.length >= 500) {
-      await writePendingRecords(tx, runId, recording.targetId, pendingRows.splice(0));
-    }
+    if (pendingRows.length >= 500) await flushRecord();
+  };
+  /** #1883 — end the chunk: its record rows, then its transaction; then stop if asked. */
+  const chunkEnd = async (): Promise<void> => {
+    await flushRecord();
+    await args.chunkBoundary?.();
+    if (args.shouldStop?.()) throw new BuildStopped(pagesDone, pageRows.length);
   };
 
   const parts = new Map<string, PartTiming>();
@@ -1925,9 +1988,9 @@ async function buildSite(
   // #1883 — no transaction spans more than one batch: what the build set
   // up before it is in memory.
   const pageBatch = pageBatchOf(process.env);
-  await args.chunkBoundary?.();
+  await chunkEnd();
   for (let at = 0; at < renderRows.length; at += pageBatch) {
-    if (at > 0) await args.chunkBoundary?.();
+    if (at > 0) await chunkEnd();
     batches += 1;
     const batch = renderRows.slice(at, at + pageBatch);
     const loaded = await timer.measure(parts, "load-batch", () =>
@@ -1970,7 +2033,7 @@ async function buildSite(
     }
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
-  await args.chunkBoundary?.();
+  await chunkEnd();
   timer.lapParts(parts, "batches");
   // #1881 — before a single file is kept: a sampled page that did not build
   // as its record says stops the Stage, and the admin builds every page.
@@ -1984,8 +2047,13 @@ async function buildSite(
     if (!keep)
       throw new Error("static-generator: an incremental Stage needs an output that keeps files");
     const keptOverviews: { path: string; slug: string }[] = [];
+    /** #1883 — the run whose files hold a script only an adopted page uses. */
+    const scriptFrom = new Map<string, string>();
     for await (const chunk of keptPages(tx, recording.targetId, keptIds)) {
-      await args.chunkBoundary?.();
+      await chunkEnd();
+      // #1883 — a page a stopped run of this build wrote is kept from that
+      // run's files; every other kept page from the build staging serves.
+      const adopted = new Set(buildPlan.continuing?.adopted ?? []);
       for (const k of chunk) {
         // Review of #1927 — entries a Stage takes over unread must parse;
         // one that does not is a record this Caelo cannot read: the Stage
@@ -1993,6 +2061,9 @@ async function buildSite(
         const entries = readPageEntries(k.entries);
         if (entries === null) throw new RecordUnreadableError(k.pageId);
         siteFiles.add(k.pageId, entries, true);
+        if (adopted.has(k.runId))
+          for (const script of entries.scripts)
+            if (!scriptFrom.has(script)) scriptFrom.set(script, k.runId);
         if (entries.state) contentStates.keep(k.pageId, entries.state);
         if (entries.followUps && entries.followUps.length > 0) {
           keptOverviews.push({ path: entries.path, slug: entries.slug });
@@ -2000,10 +2071,12 @@ async function buildSite(
         }
       }
       await runBatched(
-        chunk.flatMap((k) => k.files),
+        chunk.flatMap((k) =>
+          k.files.map((f) => ({ path: f.path, from: adopted.has(k.runId) ? k.runId : baseRunId })),
+        ),
         KEEP_PARALLELISM,
-        async (f: { readonly path: string }) => {
-          await keep(f.path, baseRunId);
+        async (f: { readonly path: string; readonly from: string }) => {
+          await keep(f.path, f.from);
           servedPaths.add(f.path);
           if (target.pageUrlStyle === "no-extension" && !f.path.endsWith(".html")) {
             contentTypeOverrides[f.path] = "text/html; charset=utf-8";
@@ -2036,7 +2109,7 @@ async function buildSite(
     }
     for (const script of [...siteFiles.keptScripts].sort()) {
       if (pageScripts.wrote(script)) continue;
-      await keep(script, baseRunId);
+      await keep(script, scriptFrom.get(script) ?? baseRunId);
       servedPaths.add(script);
       fileCount += 1;
     }
@@ -2047,7 +2120,9 @@ async function buildSite(
   // drafts are linked to) and pages that left it.
   if (recording !== null && buildPlan !== null) {
     const recordedIds = new Set(pageRows.map((p) => p.page_id));
-    const full = plan?.kind !== "incremental";
+    // #1883 — a build of every page, also one continued incrementally,
+    // writes every page's row: when it ends, only its runs' rows stay.
+    const full = fullProgress;
     for (const [pageId, face] of buildPlan.faces) {
       if (recordedIds.has(pageId)) continue;
       if (!full && !(plan?.kind === "incremental" && plan.changedFaces.has(pageId))) continue;
@@ -2067,9 +2142,7 @@ async function buildSite(
         if (!buildPlan.faces.has(pageId)) await recordRow({ pageId, removed: true });
       }
     }
-    if (pendingRows.length > 0) {
-      await writePendingRecords(tx, runId, recording.targetId, pendingRows.splice(0));
-    }
+    await flushRecord();
   }
   timer.lap("record");
 
@@ -2405,6 +2478,7 @@ async function buildSite(
             keyFacts,
             siteFiles: sitemapHashes,
             throughSeq: buildPlan.throughSeq,
+            progress: { runIds: progressRuns, fullBuild: fullProgress },
           }
         : null,
   };

@@ -12,8 +12,21 @@ import { sql } from "drizzle-orm";
 import type { ContentStates } from "../content-states.js";
 import type { BuildLinkIndex } from "../link-index.js";
 import { faceDigest, linkDigestOf, type PageFace, setFaceOf, stableJson } from "./faces.js";
-import { type PlanBase, type PlanNow, planStage, type StagePlan } from "./plan.js";
-import { loadChanges, loadRecordBase, recordReader } from "./record-io.js";
+import {
+  type PlanBase,
+  type PlanNow,
+  planStage,
+  type RecordedPage,
+  type StagePlan,
+} from "./plan.js";
+import {
+  type BuildProgress,
+  loadChanges,
+  loadProgress,
+  loadRecordBase,
+  progressRemainder,
+  recordReader,
+} from "./record-io.js";
 import type { SiteKey } from "./site-key.js";
 
 /** Every live main-line page's face (published or not): what other pages read of it. */
@@ -101,6 +114,11 @@ export interface BuildPlan {
     string,
     { readonly digest: string; readonly linkDigest: string; readonly face: PageFace }
   >;
+  /**
+   * #1883 — the stopped build this one continues, with the runs whose
+   * files it keeps (`adopted`); null when it continues none.
+   */
+  readonly continuing: (BuildProgress & { readonly adopted: readonly string[] }) | null;
 }
 
 /** Plan a Stage of `targetId`. */
@@ -124,7 +142,23 @@ export async function planBuild(
   },
 ): Promise<BuildPlan> {
   const loaded = await loadRecordBase(tx, args.targetId);
-  const changes = await loadChanges(tx, args.targetId, args.keysThrough);
+  // #1883 — a build of this target that stopped before it ended: under the
+  // same site key this Stage continues it, under another it builds every
+  // page (what the stopped build wrote was rendered under other settings).
+  const progress = await loadProgress(tx, args.targetId);
+  let force = args.force ?? loaded?.unusable ?? null;
+  let continuing: BuildProgress | null = null;
+  if (progress !== null && force === null) {
+    if (progress.siteKey !== args.siteKey.key)
+      force = "the last Stage stopped before it ended, under other site settings";
+    else continuing = progress;
+  }
+  const changes = await loadChanges(
+    tx,
+    args.targetId,
+    args.keysThrough,
+    continuing?.keysThrough ?? null,
+  );
   const faces = new Map(
     [...args.faces].map(
       ([id, face]) =>
@@ -158,23 +192,75 @@ export async function planBuild(
       );
     },
   };
-  let force = args.force ?? loaded?.unusable ?? null;
-  if (force === null && loaded !== null && !(await args.canKeepFrom(loaded.base.runId))) {
+  // #1883 — what the stopped runs wrote counts as built where this build
+  // can keep their files; what they did not write, or wrote where this
+  // build cannot keep it, is built again. Continuing a build of every
+  // page, only their rows are of this site key.
+  let recorded = loaded?.recorded ?? new Map<string, RecordedPage>();
+  let adopted: string[] = [];
+  if (continuing !== null) {
+    const lineage = continuing.runIds;
+    adopted = [];
+    for (const runId of lineage) if (await args.canKeepFrom(runId)) adopted.push(runId);
+    recorded = new Map(
+      [...recorded].map(([pageId, r]) => {
+        const ofLineage = r.runId !== undefined && lineage.includes(r.runId);
+        const usable = ofLineage ? adopted.includes(r.runId as string) : !continuing?.fullBuild;
+        return [pageId, usable ? r : { ...r, built: false }];
+      }),
+    );
+  }
+  const keepsBase = continuing === null || !continuing.fullBuild;
+  if (
+    force === null &&
+    keepsBase &&
+    loaded !== null &&
+    !(await args.canKeepFrom(loaded.base.runId))
+  ) {
     force = `the files of the last Stage (build ${loaded.base.runId}) are no longer where this build could keep them from`;
   }
-  const plan = await planStage({
+  // Continuing, the record is of the stopped build's site key, which is the
+  // one now; a stopped first build has no earlier one to keep pages from.
+  const base: PlanBase | null =
+    continuing === null
+      ? (loaded?.base ?? null)
+      : {
+          runId: loaded?.base.runId ?? (continuing.runIds[0] as string),
+          siteKey: now.siteKey,
+          siteKeyParts: now.siteKeyParts,
+          pluginReads: loaded?.base.pluginReads ?? {},
+          keyFacts: loaded?.base.keyFacts ?? {},
+          siteFiles: loaded?.base.siteFiles ?? {},
+        };
+  let plan = await planStage({
     force,
-    base: loaded?.base ?? null,
-    recorded: loaded?.recorded ?? new Map(),
+    base,
+    recorded,
     now,
     changes,
     reader: recordReader(tx, args.targetId),
   });
+  // An incremental build that stopped: the pages it planned and did not
+  // build are built now.
+  if (plan.kind === "incremental" && continuing !== null && !continuing.fullBuild) {
+    const incremental = plan;
+    const builtNow = new Set(now.built);
+    const rest = (await progressRemainder(tx, args.targetId, adopted)).filter(
+      (id) => builtNow.has(id) && !incremental.render.has(id),
+    );
+    if (rest.length > 0)
+      plan = {
+        ...incremental,
+        render: new Set([...incremental.render, ...rest]),
+        reasons: { ...incremental.reasons, continued: rest.length },
+      };
+  }
   return {
     plan,
-    base: loaded?.base ?? null,
+    base,
     throughSeq: changes.throughSeq,
     faces,
+    continuing: continuing === null ? null : { ...continuing, adopted },
   };
 }
 

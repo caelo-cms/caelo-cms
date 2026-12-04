@@ -14,11 +14,12 @@
  *   lost (or that is new) starts over from now and notes a `full:` key, so
  *   the next Stage builds every page. That key is cleared, like every key,
  *   only by a Stage that planned after it was noted.
- * - **The record.** The generator writes the rows of the pages it built as
- *   pending under its run; `deploy.finish_trigger` applies them in the
- *   transaction that records the Stage as succeeded ({@link applyBuildRecord}),
- *   so the record always describes the build staging serves. A failed run's
- *   pending rows are dropped ({@link dropPendingRecord}).
+ * - **The record.** #1883 — the generator writes the rows of the pages it
+ *   built chunk by chunk, under its run, with the build's progress
+ *   (`stage_build_progress`). `deploy.finish_trigger` ends the build in the
+ *   transaction that records the Stage as succeeded ({@link applyBuildRecord}):
+ *   a build of every page drops the rows of no run of it, and the progress
+ *   goes. A run that stops leaves both; the next Stage continues it.
  */
 
 import { randomUUID } from "node:crypto";
@@ -38,6 +39,7 @@ import {
   releaseConsumer,
   type TransactionRunner,
   textArray,
+  uuidArray,
 } from "@caelo-cms/query-api";
 import {
   changeKeys,
@@ -71,6 +73,10 @@ export const buildRecordSummarySchema = z
     keyFacts: z.record(z.string(), z.string()),
     siteFiles: z.record(z.string(), z.string()),
     throughSeq: z.string().regex(/^\d+$/).nullable(),
+    /** #1883 — the runs of the build and whether it built every page. */
+    progress: z
+      .object({ runIds: z.array(z.string().uuid()).min(1).max(100), fullBuild: z.boolean() })
+      .strict(),
   })
   .strict();
 
@@ -302,77 +308,23 @@ export async function applyBuildRecord(
     `)) as unknown as { plugin_reads: typeof pluginReads }[];
     pluginReads = mergePluginReads(base[0]?.plugin_reads ?? {}, args.pluginReads);
   }
-  // The run's page changes, against the record before it changes: a page
-  // new to it was added, one whose files moved was moved, one whose files
-  // are byte for byte the same came out the same.
-  await tx.execute(sql`
-    INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
-    SELECT p.run_id, p.page_id,
-           CASE WHEN p.removed THEN 'removed'
-                WHEN r.page_id IS NULL OR NOT r.built THEN 'added'
-                WHEN r.files = p.files THEN 'same'
-                WHEN (SELECT array_agg(f->>'path' ORDER BY f->>'path') FROM jsonb_array_elements(r.files) f)
-                     IS DISTINCT FROM
-                     (SELECT array_agg(f->>'path' ORDER BY f->>'path') FROM jsonb_array_elements(p.files) f)
-                  THEN 'moved'
-                ELSE 'changed' END,
-           CASE WHEN p.removed THEN NULL ELSE md5(p.files::text) END
-    FROM stage_page_records_pending p
-    LEFT JOIN stage_page_records r ON r.target_id = ${target}::uuid AND r.page_id = p.page_id
-    WHERE p.run_id = ${runId}::uuid AND (p.removed OR p.built)
-  `);
-  // A build of every page leaves no other page in the record.
-  if (full) {
-    for (const table of [sql`stage_page_records`, sql`stage_page_deps`]) {
-      await tx.execute(sql`
-        DELETE FROM ${table} r WHERE r.target_id = ${target}::uuid
-          AND NOT EXISTS (
-            SELECT 1 FROM stage_page_records_pending p
-            WHERE p.run_id = ${runId}::uuid AND p.page_id = r.page_id AND NOT p.removed)
-      `);
-    }
+  // #1883 — the generator wrote the rows and the run's page changes chunk
+  // by chunk. A build of every page leaves no other page's row: only the
+  // rows of its runs (the stopped ones it continued, and itself) stay.
+  if (summary.progress.fullBuild) {
+    const runs = uuidArray(summary.progress.runIds);
+    await tx.execute(sql`
+      DELETE FROM stage_page_deps d USING stage_page_records r
+      WHERE r.target_id = ${target}::uuid AND d.target_id = r.target_id AND d.page_id = r.page_id
+        AND NOT (r.run_id = ANY(${runs}))
+    `);
+    await tx.execute(sql`
+      DELETE FROM stage_page_records r
+      WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
+    `);
   }
-  // A row the build wrote as it was is left alone: writing it again costs
-  // a new row version and its index entries for nothing.
-  await tx.execute(sql`
-    INSERT INTO stage_page_records AS r
-      (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
-       page_sets, clock, entries)
-    SELECT target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
-           page_sets, clock, entries
-    FROM stage_page_records_pending
-    WHERE run_id = ${runId}::uuid AND NOT removed
-    ON CONFLICT (target_id, page_id) DO UPDATE SET
-      run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest,
-      link_digest = EXCLUDED.link_digest, set_face = EXCLUDED.set_face,
-      built = EXCLUDED.built, files = EXCLUDED.files,
-      page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries
-    WHERE (r.face_digest, r.link_digest, r.set_face, r.built, r.files, r.page_sets, r.clock,
-           r.entries)
-          IS DISTINCT FROM
-          (EXCLUDED.face_digest, EXCLUDED.link_digest, EXCLUDED.set_face, EXCLUDED.built,
-           EXCLUDED.files, EXCLUDED.page_sets, EXCLUDED.clock, EXCLUDED.entries)
-  `);
-  // The read keys: a row only for a built page that read any, rewritten
-  // only when they changed (the planner's GIN index).
-  await tx.execute(sql`
-    INSERT INTO stage_page_deps AS d (target_id, page_id, deps)
-    SELECT target_id, page_id, deps FROM stage_page_records_pending
-    WHERE run_id = ${runId}::uuid AND NOT removed AND built AND cardinality(deps) > 0
-    ON CONFLICT (target_id, page_id) DO UPDATE SET deps = EXCLUDED.deps
-    WHERE d.deps IS DISTINCT FROM EXCLUDED.deps
-  `);
-  await tx.execute(sql`
-    DELETE FROM stage_page_deps d USING stage_page_records_pending p
-    WHERE p.run_id = ${runId}::uuid AND d.target_id = ${target}::uuid AND d.page_id = p.page_id
-      AND (p.removed OR NOT p.built OR cardinality(p.deps) = 0)
-  `);
-  await tx.execute(sql`
-    DELETE FROM stage_page_records r USING stage_page_records_pending p
-    WHERE p.run_id = ${runId}::uuid AND p.removed
-      AND r.target_id = ${target}::uuid AND r.page_id = p.page_id
-  `);
-  await tx.execute(sql`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`);
+  // The build ended: nothing is left to continue.
+  await clearBuildProgress(tx, target);
   await tx.execute(sql`
     INSERT INTO stage_build_state
       (target_id, base_run_id, site_key, site_key_parts, plugin_reads, build_facts, updated_at)
@@ -391,7 +343,6 @@ export async function applyBuildRecord(
   if (summary.throughSeq !== null) await clearPlannedKeys(tx, target, summary.throughSeq);
 }
 
-/** A failed Stage leaves no record rows behind (its build is not what staging serves). */
 /** True when the staging target has a build record a Stage plans from. */
 export async function hasBuildRecord(tx: TransactionRunner, targetId: string): Promise<boolean> {
   const rows = (await tx.execute(sql`
@@ -400,14 +351,17 @@ export async function hasBuildRecord(tx: TransactionRunner, targetId: string): P
   return rows.length > 0;
 }
 
-export async function dropPendingRecord(tx: TransactionRunner, runId: string): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`);
+/** #1883 — a build of the target ended: there is nothing to continue. */
+async function clearBuildProgress(tx: TransactionRunner, targetId: string): Promise<void> {
+  await tx.execute(sql`DELETE FROM stage_build_progress_pages WHERE target_id = ${targetId}::uuid`);
+  await tx.execute(sql`DELETE FROM stage_build_progress WHERE target_id = ${targetId}::uuid`);
 }
 
 /**
  * `stage_build.discard_run` — #1881: a Stage whose sample check failed
  * builds every page again under the same run; what its first build wrote
- * of the record goes first.
+ * of the record goes first (#1883: its rows, its page changes and its
+ * progress, which the build of every page writes anew).
  */
 export const discardStageRunRecordOp = defineOperation({
   name: "stage_build.discard_run",
@@ -418,7 +372,23 @@ export const discardStageRunRecordOp = defineOperation({
   input: z.object({ runId: z.string().uuid() }).strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
-    await dropPendingRecord(tx, input.runId);
+    const run = (await tx.execute(sql`
+      SELECT target_id::text AS target_id FROM deploy_runs WHERE id = ${input.runId}::uuid
+    `)) as unknown as { target_id: string }[];
+    const target = run[0]?.target_id;
+    if (target !== undefined) {
+      await tx.execute(sql`
+        DELETE FROM stage_page_deps d USING stage_page_records r
+        WHERE r.target_id = ${target}::uuid AND r.run_id = ${input.runId}::uuid
+          AND d.target_id = r.target_id AND d.page_id = r.page_id
+      `);
+      await tx.execute(sql`
+        DELETE FROM stage_page_records
+        WHERE target_id = ${target}::uuid AND run_id = ${input.runId}::uuid
+      `);
+      await clearBuildProgress(tx, target);
+    }
+    await tx.execute(sql`DELETE FROM stage_run_pages WHERE run_id = ${input.runId}::uuid`);
     return ok({});
   },
 });

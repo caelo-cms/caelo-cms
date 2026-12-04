@@ -315,6 +315,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   stage_changed_keys:
     "the Stage's change consumer's output (#1878): what changed since the record, drained from the journal",
   stage_run_pages: "build state of a Stage (#1878): which pages a run built or removed",
+  stage_build_progress:
+    "build state of a Stage (#1883): the runs of a build that has not ended, which the next Stage continues",
+  stage_build_progress_pages:
+    "build state of a Stage (#1883): the pages an unfinished incremental build planned",
   collection_release_changes:
     "build state of a Stage (#1648): which changes each collection release is built from",
   collection_releases:

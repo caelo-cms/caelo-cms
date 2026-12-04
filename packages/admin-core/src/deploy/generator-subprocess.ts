@@ -132,6 +132,14 @@ const sampleMismatchSchema = z
   })
   .strict();
 
+/** #1883 — how long a build asked to stop may take to end its chunk before it is killed. */
+const STOP_GRACE_MS = 60_000;
+
+/** #1883 — a build that stopped between two chunks: how far it got. */
+const buildStoppedSchema = z
+  .object({ pagesDone: z.number().int().nonnegative(), pagesTotal: z.number().int().nonnegative() })
+  .strict();
+
 /** Review of #1927 — a kept page whose record entries this Caelo cannot read. */
 const recordUnreadableSchema = z.object({ pageId: z.string() }).strict();
 
@@ -211,6 +219,8 @@ interface SubprocessError {
   sampleMismatch?: unknown;
   /** Review of #1927 — a kept page's record entries could not be read. */
   recordUnreadable?: unknown;
+  /** #1883 — the build stopped between two chunks. */
+  stopped?: unknown;
   /** #1882 — pages the Stage builds have no meta description. */
   missingSeo?: unknown;
 }
@@ -376,6 +386,11 @@ export type GeneratorOutcome =
        * Caelo writes. The build stopped before it kept a file.
        */
       readonly recordUnreadable?: { readonly pageId: string };
+      /**
+       * #1883 — the build stopped between two chunks: what it built is
+       * committed with its record, and the next Stage continues it.
+       */
+      readonly stopped?: { readonly pagesDone: number; readonly pagesTotal: number };
       /** #1882 — pages the Stage builds have no meta description (a refusal). */
       readonly missingSeo?: MissingMetaDescriptions;
     };
@@ -445,9 +460,13 @@ async function runGeneratorProcess(
       env: generatorEnv(process.env),
     });
     let aborted: string | null = null;
+    let killLater: ReturnType<typeof setTimeout> | null = null;
     function onAbort(): void {
       aborted = abortMessage(args.signal);
-      child.kill("SIGTERM");
+      // #1883 — the build stops between two chunks, keeping what it built
+      // for the next Stage; one that does not end within the grace is killed.
+      if (!child.stdin.destroyed) child.stdin.write(`${encodeBuildPayload({ kind: "stop" })}\n`);
+      killLater = setTimeout(() => child.kill("SIGTERM"), STOP_GRACE_MS);
     }
     // Set once the generator reported it is writing `current/`: a stop
     // after that cannot undo the publication, so its `done` counts.
@@ -595,10 +614,22 @@ async function runGeneratorProcess(
       finish({ ok: false, message: e.message, stderr: Buffer.concat(stderrChunks).toString() });
     });
     child.on("close", (code) => {
+      if (killLater !== null) clearTimeout(killLater);
       if (!child.stdin.destroyed) child.stdin.end();
       const stderr = Buffer.concat(stderrChunks).toString();
+      const stopped =
+        finalEvent?.kind === "error" ? buildStoppedSchema.safeParse(finalEvent.stopped) : null;
       if (aborted !== null && !(serving && finalEvent?.kind === "done")) {
-        finish({ ok: false, message: aborted, stderr });
+        finish({
+          ok: false,
+          message: stopped?.success
+            ? `${aborted}. ${stopped.data.pagesDone} of ${stopped.data.pagesTotal} pages were built; the next Stage continues from there`
+            : aborted,
+          stderr,
+          ...(stopped?.success ? { stopped: stopped.data } : {}),
+        });
+      } else if (stopped?.success && finalEvent?.kind === "error") {
+        finish({ ok: false, message: finalEvent.message, stderr, stopped: stopped.data });
       } else if (finalEvent && finalEvent.kind === "done") {
         finish({ ok: true, result: finalEvent });
       } else if (finalEvent && finalEvent.kind === "error") {

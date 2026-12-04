@@ -416,6 +416,54 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(next);
   }, 300_000);
 
+  it("a build of every page stopped after its first batch: the next Stage continues it (#1883)", async () => {
+    await site.stage();
+    // Builds every page in batches of 4 and stops once the first committed.
+    process.env.CAELO_TEST_BUILD_STOP_AFTER = "3";
+    let stopped: unknown;
+    try {
+      await site.stage({ rebuildAll: { reason: "a build that stops" } });
+    } catch (e) {
+      stopped = e;
+    } finally {
+      delete process.env.CAELO_TEST_BUILD_STOP_AFTER;
+    }
+    // The answer names the progress and the next step, for a person and the AI.
+    const error = String(stopped);
+    expect(error).toMatch(/\d+ of \d+ pages were built/);
+    expect(error).toContain("the next Stage continues");
+    expect(error).toContain('"tool":"stage_changes"');
+    const [progress] = (await site.sql(
+      (tx) => tx`SELECT run_ids::text[] AS run_ids, full_build FROM stage_build_progress
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { run_ids: string[]; full_build: boolean }[];
+    expect(progress?.full_build).toBe(true);
+    const stoppedRun = progress?.run_ids[0] as string;
+    const written = (await site.sql(
+      (tx) => tx`SELECT count(*)::int AS n FROM stage_page_records
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND run_id = ${stoppedRun}::uuid AND built`,
+    )) as { n: number }[];
+    expect(written[0]?.n).toBe(4);
+    // The next Stage builds only what the stopped one did not, keeps the
+    // four from its files (the sample check builds some of them again and
+    // finds them as recorded), and equals one build of every page.
+    const next = await site.stage();
+    expect(next.plan.kind).toBe("incremental");
+    if (next.plan.kind === "incremental") {
+      const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
+      // Every page the stopped build did not write is new to this one; the
+      // four it wrote are kept (one showing the Stage's time is built again).
+      expect(next.plan.reasons.new).toBe(total - 4);
+      expect(next.plan.kept + next.plan.sampled).toBeGreaterThan(0);
+    }
+    await site.expectOracleEquals(next);
+    const left = await site.sql(
+      (tx) =>
+        tx`SELECT 1 FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`,
+    );
+    expect(left).toHaveLength(0);
+  }, 300_000);
+
   it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
     await site.stage();
     const drain = () =>

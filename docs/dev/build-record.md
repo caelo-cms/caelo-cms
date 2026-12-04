@@ -14,7 +14,8 @@ Per staging target (migration 1130):
 | `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
 | `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
-| `stage_page_records_pending` | the rows a running Stage writes; `deploy.finish_trigger` applies them (`applyBuildRecord`), `deploy.fail_run` drops them |
+| `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
+| `stage_build_progress`, `stage_build_progress_pages` | migration 1150 (#1883): the build that has not ended yet — its runs, its site key, the changed-key mark it planned from, whether it builds every page, and (incremental) the pages it planned |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
 
@@ -26,6 +27,35 @@ Stage's reports about it, and what the page-output observers were offered of
 it. A kept page's entries are folded into the site files unread
 (`SiteFiles`), so every site file is built from the record and equals the file
 a build of every page writes.
+
+## One transaction per chunk; a stopped build continues (#1883)
+
+The generator runs in one transaction per chunk, not one for the whole
+build (`chunk-transactions.ts`): the setup before the first page batch, each
+page batch, each chunk of kept pages and the end. A change that lands
+between two chunks is seen by the later chunks only; it was noted after the
+Stage's drain, so the next Stage builds the pages that read it.
+
+Each chunk writes the record of its pages as it commits (`writeRecordRows`:
+the run's page changes, the page's row when it differs, its read keys when
+they changed, a removed page's row deleted), under its run. Before its first
+page the build writes its progress (`writeProgress`). `deploy.finish_trigger`
+ends the build: a build of every page drops the rows of no run of it, and
+the progress goes.
+
+A build asked to stop (the carrier's request is near its limit, or the
+operator's Stop) ends between two chunks (`BuildStopped`): the admin writes
+`stop` to the generator, which commits the chunk it is in and ends with
+"N of M pages were built; the next Stage continues from there" (the AI gets
+`stage_changes` as the next step). One that does not end within a minute is
+killed; its committed chunks count all the same.
+
+The next Stage under the same site key continues the build
+(`build-plan.ts`): it plans from the keys noted again after the stopped
+build's mark, keeps the pages the stopped runs wrote from their files where
+it can keep from them (self-hosted: `builds/<run>`), and builds the rest; a
+stopped incremental build's planned pages it did not write are built too
+(reason `continued`). Under another site key it builds every page.
 
 ## What a page's build read
 
