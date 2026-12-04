@@ -334,7 +334,9 @@ describe("#1894 — the gateway runs a release the Owner approved before the upd
     );
     expect((approved as unknown as { d: string }[])[0]?.d).toBe(digestOf(UPDATED));
     await drainProjectionOnce(adminAdapter, STAGING_ADAPTER);
-    await syncDispatchPlugins({ force: true });
+    // The admin's load took this process's host infra: the gateway that runs
+    // the update attaches again on its own identity, where visitor rows live.
+    await gatewayRuns(UPDATED);
     await expectServed();
     // A gateway the update has not rolled yet still runs the release before.
     expect(await publishedDigests()).toContain(digestOf(INSTALLED));
