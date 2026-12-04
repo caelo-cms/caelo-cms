@@ -1161,8 +1161,8 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       },
     } as const;
     const F1_MICRO_GATEWAY = {
-      maxScale: 8,
-      labels: { "caelo-budget-max-instances": "8" },
+      maxScale: 6,
+      labels: { "caelo-budget-max-instances": "6" },
     } as const;
 
     it("an install from before #1254 on a db-f1-micro: one instance, pools of 4 and 4", async () => {
@@ -1190,14 +1190,14 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(lines).toContain("info: admin env CAELO_DB_PUBLIC_POOL_MAX: (unset) → 4");
       // … and as the note Settings → Updates shows.
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (5 before); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 8 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (5 before); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 6 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
       );
-      // … and eight of the gateways' ten instances next to that one.
+      // … and six of the gateways' ten instances next to that one.
       const gateway = rollOf(events, GATEWAY);
-      expect(gateway).toContain("--max-instances=8");
-      expect(gateway).toContain("--update-labels=caelo-budget-max-instances=8");
+      expect(gateway).toContain("--max-instances=6");
+      expect(gateway).toContain("--update-labels=caelo-budget-max-instances=6");
       expect(lines).toContain(
-        "info: gateway resources: max instances: (default 100) → 8 (what db-f1-micro with max_connections 100 holds next to the admin)",
+        "info: gateway resources: max instances: (default 100) → 6 (what db-f1-micro with max_connections 100 holds next to the admin)",
       );
       expect(rollOf(events, STAGING)).toContain("--max-instances=1");
       expect(rollOf(events, STAGING)).not.toContain("--update-labels");
@@ -1260,7 +1260,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(admin).toContain("--update-labels=caelo-budget-max-instances=4,caelo-budget-pool=5");
       expect(rollOf(events, GATEWAY)).toContain("--max-instances=10");
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's maximum: 4 instances (1 before); the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (8 before).",
+        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's maximum: 4 instances (1 before); the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (6 before).",
       );
     });
 
@@ -1284,11 +1284,12 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
       const admin = rollOf(events, ADMIN);
       expect(admin).not.toContain("--max-instances");
-      // 41 connections would fit the one instance. It gets 5.
+      // 38 connections would fit the one instance (41 by the connections
+      // alone). It gets 5.
       expect(admin).toMatch(/CAELO_DB_POOL_MAX=5\b/);
       expect(admin).not.toContain("CAELO_DB_POOL_MAX=41");
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (8 before). A value set outside Caelo that the server holds stays as it is.",
+        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (6 before). A value set outside Caelo that the server holds stays as it is.",
       );
     });
 
@@ -1302,9 +1303,37 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
         ],
       });
       expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
-      expect(rollOf(events, GATEWAY)).toContain("--max-instances=8");
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=6");
       expect(lines).toContain(
-        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 8 instances (10 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 6 instances (10 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+      );
+    });
+
+    it("brings the eight gateway instances an earlier release left on a db-f1-micro down to six", async () => {
+      // Maintainer decision 2026-12-04: what a pooled cms_admin connection is
+      // counted at rose from 32 to 36 MB, so the tier holds two gateway
+      // instances fewer. The eight an earlier update set are recorded as
+      // Caelo's, so they follow the server at the next update.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [
+            describeGateway,
+            serviceWith(GATEWAY_JSON, {
+              maxScale: 8,
+              labels: { "caelo-budget-max-instances": "8" },
+            }),
+          ],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const gateway = rollOf(events, GATEWAY);
+      expect(gateway).toContain("--max-instances=6");
+      expect(gateway).toContain("--update-labels=caelo-budget-max-instances=6");
+      expect(rollOf(events, ADMIN)).not.toContain("--max-instances");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 6 instances (8 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
       );
     });
 
@@ -1498,7 +1527,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       // the flag is named, not a larger tier.
       const buffers = await refusalFor({ max_connections: "100", shared_buffers: "256MB" });
       expect(buffers).toContain(
-        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro, 614 MB) sets its shared_buffers flag to 256 MB. After shared_buffers (256 MB) and the headroom for the server itself (154 MB), 204 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 260 MB (32 MB for each of the admin's 4 pooled connections). With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag. Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
+        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro, 614 MB) sets its shared_buffers flag to 256 MB. After shared_buffers (256 MB) and the headroom for the server itself (154 MB), 204 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 276 MB (36 MB for each of the admin's 4 pooled connections). With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag. Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
       );
       expect(buffers).not.toContain("machine type with at least");
     });
