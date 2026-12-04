@@ -587,8 +587,8 @@ export interface RenderScope {
   readonly siteBaseUrl?: string;
   /**
    * Which imported rows the render shows (`PluginInvocation.importView`,
-   * docs/data-imports.md): a build's own run, or `live` for a plugin-data
-   * build. Unset outside a build.
+   * docs/data-imports.md): the build's own run. Unset outside a build; the
+   * plugin-data build calls no plugin.
    */
   readonly importView?: RenderImportView;
 }

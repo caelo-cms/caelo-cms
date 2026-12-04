@@ -2667,11 +2667,12 @@ export interface PluginInvocation {
   readonly siteBaseUrl?: string;
   /**
    * Set for origin `render` by a build: which imported rows the render may
-   * show (docs/data-imports.md). `build`: what that run's build carries (a
-   * Stage, an Owner's production build), bound to the run so a later
-   * Stage's imports never reach an earlier build; `live`: what the live
-   * release shows (a plugin-data build). Core operations the plugin calls
-   * read it from the call; a plugin never chooses it.
+   * show (docs/data-imports.md): what that run's build carries (a Stage, an
+   * Owner's production build), bound to the run so a later Stage's imports
+   * never reach an earlier build. The plugin-data build calls no plugin: it
+   * renders the live release's rows with core's page-data reader. Core
+   * operations the plugin calls read it from the call; a plugin never
+   * chooses it.
    */
   readonly importView?: RenderImportView;
   /**

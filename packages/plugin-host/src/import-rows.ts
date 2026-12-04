@@ -87,10 +87,9 @@ export function importViewOfTableRead(invocation: PluginInvocation): ImportView 
   return "draft";
 }
 
-/** The view a render's import view names. */
+/** The view a render's import view names: a build's run, else (a preview) the draft. */
 export function importViewOfRender(view: RenderImportView | undefined): ImportView {
-  if (view === undefined) return "draft";
-  return view.kind === "live" ? "live" : { buildRunId: view.runId };
+  return view === undefined ? "draft" : { buildRunId: view.runId };
 }
 
 /**

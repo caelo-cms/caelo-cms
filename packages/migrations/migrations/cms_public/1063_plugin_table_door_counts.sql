@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1063 — epic #1893 part B (package A): the door limit of a plugin's
+-- 1063 — epic #1893 part B: the door limit of a plugin's
 -- collect and both tables (docs/plugin-tables.md, `dailyCap`).
 --
 --   plugin_table_door_counts  per plugin table and UTC day, how many
