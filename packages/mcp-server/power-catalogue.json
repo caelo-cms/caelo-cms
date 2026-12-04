@@ -1,5 +1,5 @@
 {
-  "version": "0.0.0",
+  "version": "0.12.27",
   "tools": [
     {
       "name": "read_content",
@@ -2266,7 +2266,7 @@
     },
     {
       "name": "get_caelo_update",
-      "description": "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Use to explain what happened or why it stopped.",
+      "description": "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Also lists what the newest offered release changes of the site's shipped plugins (new permissions, declarations) and whether the Owner approved that ahead. Use to explain what happened, why it stopped, or what installing the next update will ask.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2575,7 +2575,7 @@
     },
     {
       "name": "add_plugin_to_page",
-      "description": "Place an active plugin's output (contact form, ratings, newsletter signup …) on ONE page at a block + position, e.g. 'add the contact form to /about'. Active slugs: `list_plugins`. Comments: follow the comments skill instead (this places only the list, without a form). Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin=\"<slug>\" data-page-id=\"{{page.id}}\"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.",
+      "description": "Place an active plugin's baked output (e.g. a language switcher) on ONE page at a block + position. Active slugs: `list_plugins`. Only for plugins that render into the placeholder; any other (forms: visitors see a module you write) refuses and names its skill — follow that instead. Comments: follow the comments skill instead (this places only the list, without a form). Many pages (every page of a template, the whole site): write ONE module whose placeholder is <div data-caelo-plugin=\"<slug>\" data-page-id=\"{{page.id}}\"></div> and place it with add_module (target template: its existing pages; target layout: every page of that layout, later ones too) — not one call per page.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -4756,9 +4756,10 @@
                   "type": "string",
                   "enum": [
                     "404",
-                    "redirect"
+                    "redirect",
+                    "410"
                   ],
-                  "description": "`redirect` = 301 to `redirectTo`."
+                  "description": "`redirect` = 301 to `redirectTo` (content moved) | `410` = removed on purpose, no successor (search engines drop it sooner; a redirect already at the address is kept) | `404`."
                 },
                 "redirectTo": {
                   "type": "string",
@@ -5260,7 +5261,7 @@
     },
     {
       "name": "submit_plugin",
-      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai. Any other is refused.\n- Not available yet, refused: hasStaticRender (#1737), imports (#0); render a widget in the browser from its `component`.\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` gives `ctx.email.queue` of the plugin's `mailTemplates` (from a worker, the Owner panel or an approved tool call) and `unsubscribeLink`; no `send`.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
+      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Extra access must be requested + explained: `cms_admin_schema` for private author storage (declare `adminSchema`), `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does. Private-storage writes from a chat stay in the chat until it is published.\n- Requestable capabilities: cms_admin, cms_admin_schema, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: hasStaticRender (#1737), imports (#1810); render a widget in the browser from its `component`.\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` gives `ctx.email.queue` of the plugin's `mailTemplates` (from a worker, the Owner panel or an approved tool call) and `unsubscribeLink`; no `send`.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5634,7 +5635,9 @@
               "page_output",
               "collections",
               "batch_jobs",
-              "visitor_ai"
+              "visitor_ai",
+              "structured_data",
+              "sitemap_entries"
             ]
           },
           "target": {
@@ -5998,7 +6001,7 @@
     },
     {
       "name": "propose_set_email_config",
-      "description": "Propose changing the site's email transport. NEVER put credentials in `config` (secret-shaped fields are rejected); the Owner pastes the SMTP password / Resend key / SES keys at approval. Verify afterwards with `send_test_email`.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
+      "description": "Propose changing the site's email transport. smtp `config`: { host, port, secure, auth?: { user } }, port 465 with secure true or 587 with secure false (STARTTLS); resend `config`: {}. NEVER put credentials in `config` (secret-shaped fields are rejected): the Owner enters the SMTP password / Resend key on the approval form at /settings/email/pending, which an in-chat Approve cannot do. Verify afterwards with `send_test_email`.\nAPPROVAL-GATED: pauses for the operator's in-chat Approve/Reject before anything changes; do not claim it is live until approved.\n\nOver MCP: call this tool yourself — it works here. The call queues an approval card in the operator's Caelo admin (their Live Edit chat and the pending-approvals page), waits for their Approve/Reject and returns the outcome (if the wait times out, continue with caelo_await_approval). Tell the operator you requested it and that they approve the card in Caelo; never ask them to paste a prompt into the Caelo chat to run it.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -6013,8 +6016,7 @@
             "enum": [
               "none",
               "smtp",
-              "resend",
-              "ses"
+              "resend"
             ]
           },
           "fromAddress": {
@@ -6360,7 +6362,23 @@
                     "type": "string",
                     "maxLength": 64
                   },
-                  "description": "`*`, or crawler product tokens (`Googlebot`, `GPTBot`, `CCBot`)."
+                  "description": "`*`, or crawler product tokens (`Googlebot`, `GPTBot`, `CCBot`), or alone `__usage_ai-training` (training preference: `disallow: [\"/\"]` = do not train; no crawler, no contentSignal)."
+                },
+                "contentSignal": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "`Content-Signal` line: may these crawlers use the site for search results, AI answers (aiInput), AI training (aiTrain). A preference, blocks nothing; keep `allow`/`disallow` (a group needs a path, e.g. `allow: [\"/\"]`).",
+                  "properties": {
+                    "search": {
+                      "type": "boolean"
+                    },
+                    "aiInput": {
+                      "type": "boolean"
+                    },
+                    "aiTrain": {
+                      "type": "boolean"
+                    }
+                  }
                 },
                 "allow": {
                   "type": "array",
@@ -6932,7 +6950,7 @@
     },
     {
       "name": "list_data_imports",
-      "description": "List data imports, newest first: kind, source, how many rows, where each stands (draft | waiting-for-build | staged | live | undo-pending | undone | written). Then get_data_import for one report.",
+      "description": "List data imports, newest first: kind, source, how many rows, where each stands (draft | waiting-for-build | staged | live | undo-pending | removal-pending | undone | written). Then get_data_import for one report.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6941,9 +6959,22 @@
             "minLength": 1,
             "maxLength": 40
           },
-          "before": {
-            "type": "string",
-            "format": "date-time"
+          "cursor": {
+            "type": "object",
+            "properties": {
+              "createdAt": {
+                "type": "string"
+              },
+              "importId": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "required": [
+              "createdAt",
+              "importId"
+            ],
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
