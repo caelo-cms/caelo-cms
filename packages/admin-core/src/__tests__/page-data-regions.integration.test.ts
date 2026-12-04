@@ -245,6 +245,26 @@ beforeAll(async () => {
   });
   if (!built.ok) throw new Error(`build_page: ${JSON.stringify(built.error)}`);
   pageId = (built.value as { pageId: string }).pageId;
+  // #1812 — a staging build renders every page and needs one at the root.
+  const home = await execute(registry, adapter, SYSTEM, "pages.build_page", {
+    page: { slug: `${PFX}-home`, title: `${PFX} Home`, templateId, status: "published" },
+    modules: [
+      {
+        blockName: "content",
+        displayName: `${PFX} Welcome`,
+        description: "The welcome text of the home page.",
+        kind: "content",
+        html: "<p>{{welcome}}</p>",
+        fields: [{ name: "welcome", kind: "text", label: "Welcome" }],
+        content: { source: "inline", values: { welcome: "Welcome" } },
+      },
+    ],
+  });
+  if (!home.ok) throw new Error(`build_page (home): ${JSON.stringify(home.error)}`);
+  const designated = await execute(registry, adapter, SYSTEM, "pages.set_home_page", {
+    pageId: (home.value as { pageId: string }).pageId,
+  });
+  if (!designated.ok) throw new Error(`set_home_page: ${JSON.stringify(designated.error)}`);
   await addComment("Ann", "2026-01-01T10:00:00Z");
   await addComment("Ben", "2026-01-02T10:00:00Z");
   await addComment("Cy", "2026-01-03T10:00:00Z");
@@ -276,7 +296,6 @@ describe("page data in a build", () => {
         target: target(),
         runId,
         repoRoot: root,
-        changedPageIds: [pageId],
       }),
     );
     const html = await pageHtml();

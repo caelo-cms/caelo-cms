@@ -324,7 +324,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
           },
           runId: build.runId,
           repoRoot: root,
-          changedPageIds: [pageId],
           syncCurrent: false,
         }),
       { holder: "static-generator.build" },
