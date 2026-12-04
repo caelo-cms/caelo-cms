@@ -14,7 +14,8 @@ with every tool it shells out to:
 
 | Tool | Pinned by | Verified by |
 |---|---|---|
-| Bun | base image `oven/bun:<BUN_VERSION>-slim` | image tag |
+| Bun | runtime base `oven/bun:<version>-slim@sha256:…` (its tag equals `BUN_VERSION`, the builder's tag) | image digest |
+| Debian packages | `DEBIAN_SNAPSHOT` (a snapshot.debian.org timestamp, the same as the admin image's) | apt's archive signature |
 | Node | `node:<version>-bookworm-slim` (same pin as the admin image) | image tag |
 | Pulumi CLI | `PULUMI_VERSION` | `sha256sum -c` against `PULUMI_SHA256_<ARCH>` |
 | cosign | `COSIGN_VERSION` | `sha256sum -c` against `COSIGN_SHA256_<ARCH>` |
