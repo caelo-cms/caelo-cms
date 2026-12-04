@@ -2,7 +2,8 @@
 
 /**
  * Contract for `.trivyignore.yaml`, the exceptions to the Trivy gate of the
- * minimal service images (docs/dev/service-images.md, release-images.yml).
+ * minimal service images (docs/dev/service-images.md, release-images.yml,
+ * bug-intake-image.yml).
  *
  * The gate blocks every fixable high or critical finding. An exception exists
  * only for the gap between a fix upstream and a rebuilt digest-pinned base, so
@@ -12,8 +13,8 @@
  *   - a statement that says why the finding cannot be reached in our images;
  *   - an `expired_at` at most 14 days ahead. Trivy blocks again after that
  *     date, and this test fails on an expired entry, so it gets deleted.
- * The workflow must pass the file to both Trivy scans, or the entries would
- * silently stop applying to one of them.
+ * Each gating workflow must pass the file to both Trivy scans, or the entries
+ * would silently stop applying to one of them.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -89,13 +90,17 @@ describe(".trivyignore.yaml", () => {
     expect(problems).toEqual([]);
   });
 
-  it("both Trivy scans of the service images read it", () => {
-    const workflow = readFileSync(join(ROOT, ".github/workflows/release-images.yml"), "utf8");
-    expect(workflow).toContain('-v "${GITHUB_WORKSPACE}/.trivyignore.yaml:/trivyignore.yaml:ro"');
-    const scans = workflow.split("\n").filter((line) => /^\s*trivy (image|sbom) /.test(line));
-    expect(scans.length).toBe(2);
-    for (const scan of scans) expect(scan).toContain("--ignorefile /trivyignore.yaml");
-  });
+  // release-images.yml gates the gateway and the MCP-Auth-Proxy;
+  // bug-intake-image.yml gates the bug intake on the same distroless base.
+  for (const file of ["release-images.yml", "bug-intake-image.yml"]) {
+    it(`both Trivy scans of ${file} read it`, () => {
+      const workflow = readFileSync(join(ROOT, ".github/workflows", file), "utf8");
+      expect(workflow).toContain('-v "${GITHUB_WORKSPACE}/.trivyignore.yaml:/trivyignore.yaml:ro"');
+      const scans = workflow.split("\n").filter((line) => /^\s*trivy (image|sbom) /.test(line));
+      expect(scans.length).toBe(2);
+      for (const scan of scans) expect(scan).toContain("--ignorefile /trivyignore.yaml");
+    });
+  }
 });
 
 describe("entryProblems", () => {
