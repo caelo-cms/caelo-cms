@@ -13,7 +13,7 @@
 
 FROM denoland/deno:bin-2.9.8 AS deno
 
-FROM node:26.13.1-bookworm-slim AS node
+FROM node:26.14.0-bookworm-slim AS node
 
 # #1650 — the core catalog's embedding models (packages/shared/src/
 # embedding-models.ts), fetched from their pinned revisions and verified by
