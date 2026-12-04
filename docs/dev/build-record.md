@@ -108,7 +108,10 @@ Beyond the journal:
 - **The site key** carries Caelo's release and a digest of the code that
   renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
   and of every package it renders with): an update builds every page once,
-  whether or not someone raised `RENDER_EPOCH`.
+  whether or not someone raised `RENDER_EPOCH`. Its settings part also
+  carries the hosts the content feed hashes every page with (#1845): a kept
+  page's recorded offer was hashed with them, so a public domain change
+  builds every page.
 - **The drain mark**: a Stage plans from every changed key first noted up to
   its own drain and clears only those last noted up to it; a key the tick
   notes again later stays for the next Stage, because the build may have
