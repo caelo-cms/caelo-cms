@@ -46,6 +46,7 @@
  * Exit: 0 on done, 1 on error.
  */
 
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   type BuildPluginMethod,
@@ -57,6 +58,7 @@ import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
 import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
+import { withChunkTransactions } from "./chunk-transactions.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
 import { MissingMetaDescriptionRefusal } from "./missing-meta-descriptions.js";
@@ -193,11 +195,25 @@ async function main(): Promise<void> {
     publicDatabaseUrl: input.publicDatabaseUrl,
   });
   try {
-    const result = await adapter.withAdminTransaction(
-      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: `gen-${input.runId}` },
-      (tx) =>
-        generateSite({
-          tx,
+    const ctx = {
+      actorId: SYSTEM_ACTOR_ID,
+      actorKind: "system" as const,
+      requestId: `gen-${input.runId}`,
+    };
+    // #1883 — one transaction per chunk of the build (chunk-transactions.ts).
+    // Each is named for the long-transaction allowlist (query-api
+    // pool-guard.ts): a chunk renders between its statements, so the 0392
+    // idle timeouts are lifted, and it allows no nested checkout.
+    let transactions = 0;
+    const result = await withChunkTransactions(
+      (fn) => adapter.withAdminTransaction(ctx, fn, { holder: "static-generator.build" }),
+      async (chunks) => {
+        const built = await generateSite({
+          tx: chunks.tx,
+          chunkBoundary: async () => {
+            await chunks.next();
+            await pauseForTest(chunks.count);
+          },
           plugins,
           target: input.target,
           runId: input.runId,
@@ -221,18 +237,31 @@ async function main(): Promise<void> {
             servingGuard.markServing();
             emit({ kind: "serving" });
           },
-        }),
-      // The whole build runs in this one transaction, so it lasts as long
-      // as the build: the name puts it on the
-      // long-transaction allowlist (query-api pool-guard.ts), which lifts
-      // the 0392 timeouts and allows no nested checkout.
-      { holder: "static-generator.build" },
+        });
+        transactions = chunks.count;
+        return built;
+      },
     );
-    await emitFinal({ kind: "done", ...result });
+    await emitFinal({ kind: "done", ...result, transactions });
   } finally {
     lines.close();
     await adapter.close();
   }
+}
+
+/**
+ * #1883 — tests only: with `CAELO_TEST_BUILD_PAUSE=<dir>`, the build stops
+ * once, after its first page batch committed (its third transaction
+ * opened), writes `<dir>/paused` and goes on when `<dir>/resume` exists, so
+ * a test can write to the site in the middle of a build.
+ */
+let pausedForTest = false;
+async function pauseForTest(transactions: number): Promise<void> {
+  const dir = process.env.CAELO_TEST_BUILD_PAUSE;
+  if (!dir || pausedForTest || transactions < 3) return;
+  pausedForTest = true;
+  await Bun.write(join(dir, "paused"), "");
+  while (!(await Bun.file(join(dir, "resume")).exists())) await Bun.sleep(25);
 }
 
 main()

@@ -22,8 +22,8 @@
  *
  * The bake cache is read and written over the build's own transaction
  * (#1220): one bulk read of every row the pass can hit before it renders,
- * and the fresh bakes upserted in one sorted statement at the end of the
- * build (`BakeStore`, #1271: the pass runs per page batch). It used to open two
+ * and the fresh bakes upserted sorted in the chunk's transaction
+ * (`BakeStore`, #1271, #1883: the pass runs per page batch). It used to open two
  * transactions per page and plugin from inside the build's transaction —
  * tens of thousands of nested checkouts of the same pool on a large site,
  * the deadlock class the pool guard refuses (query-api pool-guard.ts).
@@ -139,54 +139,39 @@ async function loadBakes(
 }
 
 /**
- * The fresh bakes of one build. #1271 — the build renders page batch by
- * page batch, but the `static_bakes` rows it upserts stay locked until it
- * commits, so they must still be written in ONE build-wide order: two
- * builds at once (a Stage and an Owner's production build) then wait for
- * each other instead of deadlocking. Each batch's bakes go to a temporary
- * table of the build's transaction (no lock on `static_bakes`, nothing held
- * in memory); {@link BakeStore.flush} upserts them all at the end, sorted.
+ * The fresh bakes of one build. #1271 — two builds at once (a Stage and an
+ * Owner's production build) must upsert `static_bakes` rows in one order,
+ * or they wait for each other's locks in opposite orders and deadlock.
+ * #1883 — a build commits once per chunk, so each chunk's bakes are
+ * upserted in that chunk's transaction, sorted: the locks last as long as
+ * the chunk, and every build takes them in the same order.
  */
 export class BakeStore {
-  #created = false;
-
-  /** Park one batch's fresh bakes in the build's temporary table. */
+  /** Upsert one chunk's fresh bakes into `static_bakes`, in one fixed order. */
   async add(tx: TransactionRunner, bakes: readonly FreshBake[]): Promise<void> {
-    if (bakes.length === 0) return;
-    if (!this.#created) {
+    const sorted = [...bakes].sort((a, b) =>
+      a.plugin_id === b.plugin_id
+        ? a.page_id < b.page_id
+          ? -1
+          : a.page_id > b.page_id
+            ? 1
+            : 0
+        : a.plugin_id < b.plugin_id
+          ? -1
+          : 1,
+    );
+    for (const batch of chunks(sorted, BAKE_BATCH)) {
       await tx.execute(sql`
-        CREATE TEMPORARY TABLE caelo_fresh_bakes (
-          plugin_id uuid NOT NULL, page_id uuid NOT NULL, baked_at timestamptz NOT NULL,
-          cache_key text NOT NULL, rendered_html text NOT NULL
-        ) ON COMMIT DROP
-      `);
-      this.#created = true;
-    }
-    for (const batch of chunks(bakes, BAKE_BATCH)) {
-      await tx.execute(sql`
-        INSERT INTO caelo_fresh_bakes (plugin_id, page_id, baked_at, cache_key, rendered_html)
+        INSERT INTO static_bakes (plugin_id, page_id, baked_at, cache_key, rendered_html)
         SELECT b.plugin_id, b.page_id, b.baked_at, b.cache_key, b.rendered_html
         FROM jsonb_to_recordset(${jsonb(batch)})
           AS b(plugin_id uuid, page_id uuid, baked_at timestamptz, cache_key text, rendered_html text)
+        ON CONFLICT (plugin_id, page_id) DO UPDATE SET
+          baked_at = EXCLUDED.baked_at,
+          cache_key = EXCLUDED.cache_key,
+          rendered_html = EXCLUDED.rendered_html
       `);
     }
-  }
-
-  /** Upsert every parked bake into `static_bakes`, in one fixed order. */
-  async flush(tx: TransactionRunner): Promise<void> {
-    if (!this.#created) return;
-    await tx.execute(sql`
-      INSERT INTO static_bakes (plugin_id, page_id, baked_at, cache_key, rendered_html)
-      SELECT plugin_id, page_id, baked_at, cache_key, rendered_html
-      FROM caelo_fresh_bakes
-      ORDER BY plugin_id, page_id
-      ON CONFLICT (plugin_id, page_id) DO UPDATE SET
-        baked_at = EXCLUDED.baked_at,
-        cache_key = EXCLUDED.cache_key,
-        rendered_html = EXCLUDED.rendered_html
-    `);
-    await tx.execute(sql`DROP TABLE caelo_fresh_bakes`);
-    this.#created = false;
   }
 }
 

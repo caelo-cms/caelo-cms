@@ -211,6 +211,15 @@ const KEEP_PARALLELISM = 32;
 export const PAGE_BATCH = 200;
 
 /**
+ * #1883 — the pages of one batch: {@link PAGE_BATCH}, or fewer when
+ * `CAELO_PAGE_BATCH` asks (the tests build a small site in several chunks).
+ */
+export function pageBatchOf(env: Readonly<Record<string, string | undefined>>): number {
+  const asked = Number(env.CAELO_PAGE_BATCH);
+  return Number.isInteger(asked) && asked > 0 && asked < PAGE_BATCH ? asked : PAGE_BATCH;
+}
+
+/**
  * Composed HTML (in string length) a chunk of a batch reaches before its
  * pages go through the per-page passes and are written. What bounds the
  * build's memory is not the page count but the bytes composed between two
@@ -271,6 +280,8 @@ export interface DeployTarget {
 
 export interface GenerateResult {
   readonly pageCount: number;
+  /** #1883 — the page batches it rendered, each in a transaction of its own. */
+  readonly batches: number;
   readonly fileCount: number;
   readonly durationMs: number;
   /**
@@ -644,6 +655,13 @@ export function assertNoPluginMarkers(
 
 export async function generateSite(args: {
   tx: TransactionRunner;
+  /**
+   * #1883 — ends the current chunk's transaction and opens the next
+   * (chunk-transactions.ts): the build calls it before its first page batch,
+   * after each batch and after each chunk of kept pages. Without it the
+   * build runs in `tx` alone.
+   */
+  chunkBoundary?: () => Promise<void>;
   target: DeployTarget;
   /** Stable id (deploy_runs.id) used as the build directory name. */
   runId: string;
@@ -1424,6 +1442,8 @@ async function buildSite(
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
+  /** #1883 — the page batches the build rendered (one transaction each). */
+  let batches = 0;
   /**
    * #1875 — the variant a page's layout modules render for: the language its
    * list view (site texts, list overlays) and its link resolver read. Two
@@ -1902,8 +1922,14 @@ async function buildSite(
       ];
     });
 
-  for (let at = 0; at < renderRows.length; at += PAGE_BATCH) {
-    const batch = renderRows.slice(at, at + PAGE_BATCH);
+  // #1883 — no transaction spans more than one batch: what the build set
+  // up before it is in memory.
+  const pageBatch = pageBatchOf(process.env);
+  await args.chunkBoundary?.();
+  for (let at = 0; at < renderRows.length; at += pageBatch) {
+    if (at > 0) await args.chunkBoundary?.();
+    batches += 1;
+    const batch = renderRows.slice(at, at + pageBatch);
     const loaded = await timer.measure(parts, "load-batch", () =>
       loadBatch({
         tx,
@@ -1944,12 +1970,11 @@ async function buildSite(
     }
     if (chunk.pageCount > 0) await finishChunk(chunk);
   }
+  await args.chunkBoundary?.();
   timer.lapParts(parts, "batches");
   // #1881 — before a single file is kept: a sampled page that did not build
   // as its record says stops the Stage, and the admin builds every page.
   if (sampleMismatches.length > 0) throw new SampleMismatchError(sampleMismatches);
-  // P13 — every fresh plugin bake of the build, upserted in one order.
-  await bakes.flush(tx);
 
   // #1881 — the pages this Stage keeps: their files are taken over from the
   // last Stage's build, unread, and their entries from the record.
@@ -1960,6 +1985,7 @@ async function buildSite(
       throw new Error("static-generator: an incremental Stage needs an output that keeps files");
     const keptOverviews: { path: string; slug: string }[] = [];
     for await (const chunk of keptPages(tx, recording.targetId, keptIds)) {
+      await args.chunkBoundary?.();
       for (const k of chunk) {
         // Review of #1927 — entries a Stage takes over unread must parse;
         // one that does not is a record this Caelo cannot read: the Stage
@@ -2338,6 +2364,7 @@ async function buildSite(
 
   return {
     pageCount: pageRows.length,
+    batches,
     fileCount,
     durationMs: Date.now() - start,
     phases: timer.phases(),

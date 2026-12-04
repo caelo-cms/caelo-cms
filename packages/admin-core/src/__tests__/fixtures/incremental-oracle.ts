@@ -94,6 +94,9 @@ export class OracleSite {
     site.#restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
     for (const [name, value] of [
       ["CAELO_SKIP_STAGING_SERVE_CHECK", "1"],
+      // #1883 — the small site builds in several page batches, each in a
+      // transaction of its own, as a large site does.
+      ["CAELO_PAGE_BATCH", "4"],
       ["MEDIA_ROOT_DIR", join(site.root, "media")],
       // A page-output observer records what it received only when its
       // collection store works, as on an install; otherwise every Stage
@@ -448,6 +451,10 @@ export class OracleSite {
       },
     });
     if (!built.ok) throw new Error(`the oracle build failed: ${built.message} ${built.stderr}`);
+    // #1883 — no transaction of the build spans more than one page batch:
+    // one to prepare, one per batch, one (or more) to finish.
+    expect(built.result.batches).toBeGreaterThan(1);
+    expect(built.result.transactions).toBeGreaterThanOrEqual(built.result.batches + 2);
     const oracleDir = join(this.root, "output/oracle/builds", runId);
     const stageFiles = await filesOf(staged.buildDir);
     expect(stageFiles).toEqual(await filesOf(oracleDir));

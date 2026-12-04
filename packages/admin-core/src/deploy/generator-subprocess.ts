@@ -158,6 +158,9 @@ export type SampleMismatch = z.infer<typeof sampleMismatchSchema>;
 const subprocessDoneSchema = z.object({
   kind: z.literal("done"),
   pageCount: z.number().int(),
+  /** #1883 — the page batches the build rendered, and the transactions it opened (one per chunk). */
+  batches: z.number().int(),
+  transactions: z.number().int(),
   fileCount: z.number().int(),
   durationMs: z.number(),
   phases: z.array(phaseTimingSchema),

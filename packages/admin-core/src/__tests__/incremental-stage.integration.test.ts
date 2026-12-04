@@ -19,7 +19,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { PRECISE_KINDS } from "@caelo-cms/shared";
@@ -361,6 +363,57 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     const { reached } = await ask();
     expect(reached).toContain(site.ids.team);
     await site.expectOracleEquals(await site.stage());
+  }, 300_000);
+
+  it("a write in the middle of a build: the later chunks see it, the next Stage builds the rest (#1883)", async () => {
+    await site.stage();
+    // The site's published pages that show a body of their own.
+    const live = new Set(
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT id::text AS id FROM pages WHERE status = 'published' AND deleted_at IS NULL`,
+        )) as { id: string }[]
+      ).map((r) => r.id),
+    );
+    const named = Object.entries(site.ids).filter(
+      (e): e is [string, string] => typeof e[1] === "string" && live.has(e[1]),
+    );
+    const pause = await mkdtemp(join(tmpdir(), "t1883-pause-"));
+    process.env.CAELO_TEST_BUILD_PAUSE = pause;
+    // Builds every page, in batches of 4; it waits after the first batch.
+    const staging = site.stage({ rebuildAll: { reason: "a build to write into" } });
+    try {
+      while (!existsSync(join(pause, "paused"))) await Bun.sleep(25);
+      // Every page's own content changes after the first batch committed
+      // (a batch reads its pages' content when it starts).
+      for (const [name, id] of named) await site.body(id, `Mid-build ${name}`, null);
+    } finally {
+      // Whatever happened above, the build goes on (it holds the Stage's lease).
+      writeFileSync(join(pause, "resume"), "");
+      delete process.env.CAELO_TEST_BUILD_PAUSE;
+    }
+    const midway = await staging;
+    await rm(pause, { recursive: true, force: true });
+    // Each page is built whole in one batch: the first batch's pages show
+    // their old content, the later batches' the new.
+    const routing = JSON.parse(
+      readFileSync(join(midway.buildDir, "routing-manifest.json"), "utf8"),
+    ) as { pages: { pageId: string; outputPath: string }[] };
+    const fileOf = new Map(routing.pages.map((p) => [p.pageId, p.outputPath]));
+    const seen = named.flatMap(([name, id]) => {
+      const file = fileOf.get(id);
+      if (file === undefined) return [];
+      const html = readFileSync(join(midway.buildDir, file), "utf8");
+      return [html.includes(`Mid-build ${name}<`) ? "new" : "old"];
+    });
+    expect(new Set(seen)).toEqual(new Set(["old", "new"]));
+    // The changes were noted after the build's drain: the next Stage builds
+    // the pages the first batch built before them, and equals a build of
+    // every page.
+    const next = await site.stage();
+    expect(next.plan).toMatchObject({ kind: "incremental" });
+    await site.expectOracleEquals(next);
   }, 300_000);
 
   it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
