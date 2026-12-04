@@ -56,13 +56,17 @@ import formsPlugin from "@caelo-cms/plugin-forms";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
+import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
 import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
-  publicGrantTargets,
-  schemaFromSpec,
-} from "@caelo-cms/plugin-sandbox";
-import type { PluginSchemaMap, PluginTableKinds } from "@caelo-cms/plugin-sdk";
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
+import {
+  declaredListSources,
+  type PluginListSourceEntry,
+  type PluginTables,
+  tableHasOutsideTwin,
+} from "@caelo-cms/plugin-sdk";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
@@ -91,15 +95,10 @@ const superuserUrl = (db: string) => {
   return u.toString();
 };
 
-/** The part of a shipped plugin's definition that declares tables. */
+/** The part of a shipped plugin's definition that declares tables (manifest format 2). */
 interface Shipped {
-  readonly schema: PluginSchemaMap;
-  readonly tableKinds?: PluginTableKinds;
-  readonly adminSchema?: PluginSchemaMap;
-  readonly indexes?: {
-    readonly schema?: Parameters<typeof schemaFromSpec>[0]["indexes"];
-    readonly adminSchema?: Parameters<typeof adminSchemaFromSpec>[0]["indexes"];
-  };
+  readonly tables: PluginTables;
+  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
 }
 
 /** Every plugin a release ships (packages/plugins/*). */
@@ -281,7 +280,11 @@ async function dropPluginSchemas(): Promise<void> {
   }
 }
 
-/** Provision every shipped plugin's public and private tables from its own definition. */
+/**
+ * Provision every shipped plugin's tables from its own definition, as the
+ * loader does (`provisionPluginStorage`): the admin twins with their
+ * declared sources' indexes, and the outside twins on cms_public.
+ */
 async function provisionShippedPlugins(): Promise<void> {
   const adapter = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,
@@ -290,26 +293,22 @@ async function provisionShippedPlugins(): Promise<void> {
   try {
     for (const [i, plugin] of SHIPPED.entries()) {
       const pluginId = idOf(i);
-      if (Object.keys(plugin.schema).length > 0) {
-        const emitted = schemaFromSpec({
+      const admin = adminTablesFromSpec({
+        pluginId,
+        slug: slugOf(i),
+        tables: plugin.tables,
+        sources: declaredListSources(plugin.listSources),
+        target: adminGrantTarget(names.roles),
+      });
+      await adapter.provisionPluginAdminSchema({ pluginId, sql: admin.sql });
+      if (Object.values(plugin.tables).some(tableHasOutsideTwin)) {
+        const outside = outsideTablesFromSpec({
+          pluginId,
+          slug: slugOf(i),
+          tables: plugin.tables,
           target: publicGrantTargets(names.roles).live,
-          tableKinds: plugin.tableKinds,
-          pluginId,
-          slug: slugOf(i),
-          schema: plugin.schema,
-          indexes: plugin.indexes?.schema,
         });
-        await adapter.provisionPluginPublicSchema({ pluginId, sql: emitted.sql });
-      }
-      if (plugin.adminSchema) {
-        const emitted = adminSchemaFromSpec({
-          target: adminGrantTarget(names.roles),
-          pluginId,
-          slug: slugOf(i),
-          adminSchema: plugin.adminSchema,
-          indexes: plugin.indexes?.adminSchema,
-        });
-        await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
+        await adapter.provisionPluginPublicSchema({ pluginId, sql: outside.sql });
       }
     }
   } finally {

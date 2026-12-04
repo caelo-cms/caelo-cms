@@ -574,16 +574,21 @@ describe("#1845 — an update keeps running an installed plugin whose release de
     slug: SLUG,
     version,
     tier: 2,
-    schema: {},
-    adminSchema: { notes: { body: "text" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { body: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: [
       "add",
       "count",
       ...(feed ? ["feed"] : ["onChanges", "rebuild", "findings", "observe"]),
     ],
-    requestedCapabilities: ["cms_admin_schema", "change_journal", "cms_admin", "page_output"],
+    requestedCapabilities: ["change_journal", "cms_admin", "page_output"],
     capabilityReasons: {
-      cms_admin_schema: "Keep notes",
       change_journal: "Follow its notes",
       cms_admin: "The draft feed reads through it",
       page_output: "Read the staged pages",

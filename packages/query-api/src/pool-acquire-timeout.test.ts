@@ -73,12 +73,12 @@ describe("#1772 — an exhausted pool's error says what the pool looked like", (
   it("a full pool's error names the admin as the limit", () => {
     const error = new PoolAcquireTimeoutError(
       "public",
-      "mail_outbox.claim",
+      "plugin_tables.claim",
       1_000,
       pressureOf(2, ["plugin_public_storage.list", "raw.begin"], 1),
     );
     expect(error.message).toBe(
-      "the public database pool had no free connection for mail_outbox.claim within 1000 ms: " +
+      "the public database pool had no free connection for plugin_tables.claim within 1000 ms: " +
         "all 2 of its connections are in use (longest: plugin_public_storage.list for 12.0 s, raw.begin for 11.0 s). " +
         "Nothing was changed. Retry in a few seconds (wait about 5 s, then send the same call again unchanged); " +
         "if it keeps happening the admin is overloaded or a request holds its connections — the server log names it.",

@@ -243,10 +243,16 @@ describe("#1843 — the measurement before activation", () => {
         slug,
         version: "0.1.0",
         tier: 1,
-        schema: {},
-        adminSchema: { verdicts: { module_id: "uuid", hosts: "int" } },
-        indexes: { adminSchema: { verdicts: [["module_id"]] } },
-        requestedCapabilities: ["cms_admin_schema", "cms_admin", "change_journal"],
+        manifestFormat: 2,
+        tables: {
+          verdicts: {
+            description: "verdicts.",
+            columns: { module_id: "uuid", hosts: "int" },
+            direction: { adminOnly: { draft: true } },
+            indexes: [["module_id"]],
+          },
+        },
+        requestedCapabilities: ["cms_admin", "change_journal"],
         contentFeed: {
           operation: "feed",
           subscriptions: [

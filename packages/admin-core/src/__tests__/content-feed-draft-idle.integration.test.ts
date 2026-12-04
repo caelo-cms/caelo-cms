@@ -56,7 +56,8 @@ function subscriber(slug: string) {
     slug,
     version: "0.1.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: ["cms_admin", "change_journal", "page_output"],
     contentFeed: {
       operation: "feed",

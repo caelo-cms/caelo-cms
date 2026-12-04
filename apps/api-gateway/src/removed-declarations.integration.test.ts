@@ -65,8 +65,17 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: { pings: { id: "uuid", pinged_at: "timestamp" } },
-  tableKinds: { pings: "visitor-state" },
+  manifestFormat: 2,
+  tables: {
+    pings: {
+      description: "One row per ping.",
+      columns: { pinged_at: "timestamp" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["pinged_at"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+  },
   requestedCapabilities: ["change_journal"],
   capabilityReasons: { change_journal: "Follow page changes" },
   publicOperations: [
@@ -75,7 +84,7 @@ const manifest = {
       kind: "write",
       captcha: "none",
       inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
-      reads: ["pings"],
+      reads: [],
       writes: ["pings"],
       run: {
         action: "insert",
