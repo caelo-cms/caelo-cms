@@ -157,6 +157,7 @@ async function main(): Promise<void> {
     // #1883 — the admin asks the build to stop between two chunks.
     if (msg.kind === "stop") {
       stopRequested = true;
+      emit({ kind: "stopping" });
       return;
     }
     if (msg.kind === "file-ack") {

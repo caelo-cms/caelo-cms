@@ -134,6 +134,8 @@ const sampleMismatchSchema = z
 
 /** #1883 — how long a build asked to stop may take to end its chunk before it is killed. */
 const STOP_GRACE_MS = 60_000;
+/** #1883 — how long a build asked to stop has to say it is stopping. */
+const STOP_ACK_MS = 3_000;
 
 /** #1883 — a build that stopped between two chunks: how far it got. */
 const buildStoppedSchema = z
@@ -279,8 +281,13 @@ interface SubprocessPluginCall {
 interface SubprocessServing {
   kind: "serving";
 }
+/** #1883 — the generator took the admin's stop: it ends after its chunk. */
+interface SubprocessStopping {
+  kind: "stopping";
+}
 type SubprocessEvent =
   | SubprocessCheckpoint
+  | SubprocessStopping
   | SubprocessProgress
   | SubprocessServing
   | GeneratorDone
@@ -473,8 +480,16 @@ async function runGeneratorProcess(
     function onAbort(): void {
       aborted = abortMessage(args.signal);
       // #1883 — the build stops between two chunks, keeping what it built
-      // for the next Stage; one that does not end within the grace is killed.
+      // for the next Stage: it says it is stopping at once, and one that
+      // does not (an older or hung generator) or does not end within the
+      // grace is killed.
       if (!child.stdin.destroyed) child.stdin.write(`${encodeBuildPayload({ kind: "stop" })}\n`);
+      killLater = setTimeout(() => child.kill("SIGTERM"), STOP_ACK_MS);
+    }
+    /** #1883 — the generator took the stop: it gets the grace to end its chunk. */
+    function onStopping(): void {
+      if (aborted === null || killLater === null) return;
+      clearTimeout(killLater);
       killLater = setTimeout(() => child.kill("SIGTERM"), STOP_GRACE_MS);
     }
     // Set once the generator reported it is writing `current/`: a stop
@@ -611,6 +626,8 @@ async function runGeneratorProcess(
             ackFile(ev.id, e);
           }
         })();
+      } else if (ev.kind === "stopping") {
+        onStopping();
       } else if (ev.kind === "serving") {
         serving = true;
       } else if (ev.kind === "progress") {

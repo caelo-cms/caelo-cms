@@ -80,7 +80,7 @@ for await (const line of console) {
     console.log(JSON.stringify({ kind: "error", message: "stub generator gave up" }));
     process.exit(1);
   }
-  console.log(JSON.stringify({ kind: "done", pageCount: 1, fileCount: 1, durationMs: 1,
+  console.log(JSON.stringify({ kind: "done", pageCount: 1, batches: 1, transactions: 3, fileCount: 1, durationMs: 1,
     phases: [], buildDir, peakRssMb: 1, unpublishedLinkTargets: [], crossVariantLinks: [],
     truncatedLists: [], renderFailures: [], renderFailureCount: 0, securityHeaders: ${JSON.stringify(SITE_HEADERS)},
     searchFeed: { base: null, changes: [], feedUrl: null, indexNowKey: null }, pageOutput: null,
