@@ -188,6 +188,24 @@ beforeAll(async () => {
       ],
     });
   }
+  // Review of #1927 — a privacy page listing the consent categories with
+  // their descriptions (consent-manager's list source, whose rows the host
+  // reads for it in bulk, #1845).
+  site.ids.privacy = await site.page("privacy");
+  await site.run("pages.build_page", {
+    page: { pageId: site.ids.privacy },
+    modules: [
+      {
+        blockName: "content",
+        displayName: `${PFX} consent categories`,
+        description: "The consent categories with what each one allows.",
+        kind: "content",
+        html: "<dl>{{#consent_categories}}<dt>{{label}}</dt><dd>{{description}}</dd>{{/consent_categories}}</dl>",
+        fields: [],
+        content: { source: "inline", values: {} },
+      },
+    ],
+  });
   const proposed = await site.run<{ proposalId: string }>(
     "plugin_config.propose_update",
     {
@@ -201,7 +219,7 @@ beforeAll(async () => {
   site.ids.popular = await site.sql(async (tx) => {
     // Live before the record began, like every page of the site.
     await tx`UPDATE pages SET first_published_at = now() - interval '2 days'
-             WHERE id IN (${site.ids.talk1}::uuid, ${site.ids.talk2}::uuid)`;
+             WHERE id IN (${site.ids.talk1}::uuid, ${site.ids.talk2}::uuid, ${site.ids.privacy}::uuid)`;
     const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'site-search'`) as {
       id: string;
     }[];
@@ -349,6 +367,29 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     });
     expect(plan).toMatchObject({ kind: "incremental", rendered: 2 });
     for (const name of ["talk1", "talk2"] as const) expect(talk(name)).toContain("opening hours");
+  }, 300_000);
+
+  it("a consent category reworded: the page listing the categories shows the new words", async () => {
+    // Its render reads the plugin's categories through a bulk read
+    // (render own-rows): the read is noted, so the change reaches the page.
+    const plan = await unsampled(async () => {
+      const r = await runPluginOperation({
+        invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
+        pluginSlug: "consent-manager",
+        operationName: "describe_categories",
+        args: {
+          categories: [{ key: "necessary", description: "Reworded: what the site needs to run." }],
+        },
+      });
+      if (!r.ok) throw new Error(`describe_categories: ${r.error.message}`);
+    });
+    expect(plan.kind === "full" && plan.cause).toContain("consent-manager plugin changed data");
+    expect(
+      readFileSync(
+        join(site.root, "output/staging/current", `${PFX}-privacy`, "index.html"),
+        "utf8",
+      ),
+    ).toContain("Reworded: what the site needs to run.");
   }, 300_000);
 
   it("one page's content", async () => {

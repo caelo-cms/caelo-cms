@@ -80,7 +80,7 @@ each named test checks that its mutation wrote the kind.
 | `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `media`, `media_variant`, `media_crop`, `site_defaults` | every page, the kind named | — (not yet proven) |
 | `theme`, `font` | every page (the site key moves) | site key unit test |
 | `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
-| `plugin_row`, `plugin_storage`, `plugin_file` | the pages carrying the plugin's region (`placeholder:<plugin>`); every page when a per-page render point read the table | plugin oracle |
+| `plugin_row`, `plugin_storage`, `plugin_file` | the pages carrying the plugin's region (`placeholder:<plugin>`); every page when a per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (a reworded consent category on a privacy page) |
 | `redirect`, `pending_redirect`, `static_file`, `site_settings` | none: site files every Stage writes | oracle (files compared) |
 
 Beyond the journal:
