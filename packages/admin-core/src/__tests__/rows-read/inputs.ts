@@ -10,7 +10,7 @@
  * draft, with its pending history); `"system"` on main.
  */
 
-import { type FixtureRefs, RR_PREFIX } from "./fixture.js";
+import type { FixtureRefs } from "./fixture.js";
 
 /** One measured call. */
 export interface RowsReadInput {
@@ -41,17 +41,6 @@ export function inputKey(entry: RowsReadInput): string {
 }
 
 export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
-  // #1721 — a plugin's Stage-audit batch call reads the pages it names by
-  // the audit run: by id and by path, the same request on every size.
-  {
-    op: "quality_audits.staged_pages",
-    ctx: "system",
-    input: (r) => ({
-      auditRunId: r.auditRunId,
-      pageIds: [r.pageId],
-      paths: [`/${RR_PREFIX}search-target`],
-    }),
-  },
   // Single-entity reads: the editor and the AI read these on every turn.
   { op: "pages.get", ctx: "chat", input: (r) => ({ pageId: r.pageId }) },
   { op: "pages.get_with_modules", ctx: "chat", input: (r) => ({ pageId: r.pageId }) },
@@ -65,12 +54,7 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     input: (r) => ({ pageId: r.pageId }),
   },
   { op: "modules.get", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
-  {
-    op: "content_instances.get",
-    ctx: "chat",
-    plugins: ["international-site"],
-    input: (r) => ({ id: r.instanceId }),
-  },
+  { op: "content_instances.get", ctx: "chat", input: (r) => ({ id: r.instanceId }) },
   // #1453 — international-site asks where the content it is about to write renders.
   {
     op: "content_instances.rendered_on_many",
@@ -85,6 +69,15 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     ctx: "chat",
     plugins: ["international-site"],
     input: (r) => ({ pageId: r.pageId }),
+  },
+  // #1843 — the same read for many pages at once, with their SEO texts:
+  // international-site's staleness reads the changed pages through it, one
+  // call per 200 (the plugin's and the system's read, so measured on main).
+  {
+    op: "page_module_content.list_for_pages",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ pageIds: [r.pageId] }),
   },
   { op: "lists.get", ctx: "chat", input: (r) => ({ id: r.listId }) },
   // #1882 — international-site's list resolve and reconcile ask about the
@@ -181,15 +174,15 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   { op: "modules.list_usage", ctx: "chat", input: (r) => ({ moduleIds: [r.moduleId] }) },
   { op: "snapshots.module_impact", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
   { op: "content_instances.list", ctx: "chat", input: () => ({}) },
-  // The shapes plugins call in the background, after every write: the
-  // consent-manager's change consumer re-reads the instances of what a
-  // write touched (2026-11-03: these read the draft's whole pending
-  // history and passed the statement timeout on production).
+  // The shapes read in the background after every write: the content
+  // feed's draft feed reads the changed instances and modules once per
+  // batch for every subscriber (#1843; before, the consent-manager's change
+  // consumer read them itself — 2026-11-03 these read the draft's whole
+  // pending history and passed the statement timeout on production).
   {
     label: "content_instances.list {ids}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ ids: [r.instanceId] }),
   },
   {
@@ -203,7 +196,6 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     label: "content_instances.list {moduleIds}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ moduleIds: [r.write.moduleId] }),
   },
   { op: "lists.list", ctx: "chat", input: () => ({}) },

@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Page output for build observers, the generator's side (epic #1644, R1,
- * issue #1647).
+ * Page output for the content feed, the generator's side (epic #1644, R1,
+ * issue #1647; the feed, #1843).
  *
- * Only a full staging build (a Stage) delivers page output, and only while
- * some active plugin observes it. Per chunk the generator hashes each
- * page's final HTML (cheap), asks the plugin host which pages an observer
- * has not seen in that form, and extracts the facts of those pages only
- * (htmlparser2, a few milliseconds a page). It adds what the HTML does not
- * say: short title, page type, properties, terms, breadcrumb, the 404 flag,
- * and for every module its kind and on how many published pages it sits.
+ * Only a full staging build (a Stage) reads page output, and only while
+ * some active plugin subscribes to the staged pages. Per chunk the
+ * generator hashes each page's final HTML (cheap), asks the plugin host
+ * which pages it must read (the staged page store lacks them in that form,
+ * or a caught-up plugin has not received them), and extracts the facts of
+ * those pages only (htmlparser2, a few milliseconds a page). It adds what
+ * the HTML does not say: short title, page type, properties, terms,
+ * breadcrumb, the 404 flag, and for every module its kind and on how many
+ * published pages it sits.
+ *
+ * #1843 (wave 2) — beside the output facts, each page read gets its audit
+ * facts (`PluginAuditPageFacts`, the feed's `audit` detail): the same
+ * extractor the Stage audit's checks use, over the HTML as it ships, with
+ * the site's hosts and the sitemap's alternates for the page. The store
+ * keeps both, so a full pass and a plugin activated later read them too.
  *
  * Placement counts are counted once, before the first page: top-level
  * placements and layout chrome over the published pages the build ships.
@@ -22,12 +30,18 @@ import {
   type BuildPluginServices,
   type ComposedModuleRef,
   canonicalSitePath,
+  extractPageFacts,
   extractPageHtmlFacts,
-  type PageOutputFinish,
+  type FeedStageFinish,
   pageHtmlHash,
+  pageSitemapAlternates,
+  type SiteHosts,
+  type SitemapAlternates,
+  siteHostsOf,
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
+import { stripContentInstances } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 
 /** One page of a chunk, as the collector reads it. */
@@ -42,6 +56,9 @@ export interface OutputPage {
   /** Page 2+ of a paginated overview: not offered (page 1 holds the page). */
   readonly followUp: boolean;
 }
+
+/** The build's filter of the pages it ships outside dev: the published ones. */
+export const PUBLISHED_PAGES_FILTER: SQL = sql.raw(" AND p.status = 'published'");
 
 interface ModuleInfo {
   readonly name: string;
@@ -96,7 +113,8 @@ export async function loadInstanceCounts(
   return new Map(rows.map((r) => [r.id, r.n]));
 }
 
-interface PageMeta {
+/** The page data a page's facts carry beside its HTML. */
+export interface PageMeta {
   readonly shortTitle: string | null;
   readonly pageType: string | null;
   readonly properties: Record<string, unknown>;
@@ -115,13 +133,32 @@ function stableJson(value: unknown): string {
 }
 
 /**
- * What an observer receives of a page, hashed: its HTML and the page data
+ * What a subscriber receives of a page, hashed: its HTML and the page data
  * the facts carry beside it (type, short title, properties, terms). A term
  * or type change that leaves the HTML alone still changes what the page
  * means to an index, so it must deliver the page again.
  */
 function pageOutputHash(html: string, meta: PageMeta | undefined): string {
   return pageHtmlHash(`${html}\u0000${stableJson(meta ?? null)}`);
+}
+
+/**
+ * The staged page store's key for a page: what its facts are read from.
+ * Its HTML and page data ({@link pageOutputHash}), the site's hosts (they
+ * decide which links are the site's own) and the sitemap's alternates for
+ * the page. Codex on #1845: keyed by the HTML alone, a Stage that changed
+ * only a public domain or the sitemap setting kept every page's old facts.
+ */
+export function stagedPageHash(
+  html: string,
+  meta: PageMeta | undefined,
+  hosts: SiteHosts,
+  alternates: ReturnType<typeof pageSitemapAlternates>,
+): string {
+  const hostsKey = [...hosts].sort().join(",");
+  return pageHtmlHash(
+    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}`,
+  );
 }
 
 async function loadPageMeta(
@@ -171,9 +208,11 @@ async function loadPageMeta(
   );
 }
 
-/** Collects one Stage's page output for the observers. */
+/** Collects one Stage's page output for the content feed. */
 export class PageOutputCollector {
   private readonly built: string[] = [];
+  /** The sitemap's alternates, read once on the first page that needs them. */
+  private sitemap: SitemapAlternates | null = null;
 
   private constructor(
     private readonly plugins: BuildPluginServices,
@@ -186,9 +225,11 @@ export class PageOutputCollector {
     private readonly instances: Map<string, number>,
     private readonly publishedPageCount: number,
     private readonly pageIdByPath: ReadonlyMap<string, string>,
+    private readonly hosts: SiteHosts,
+    private readonly sitemapOf: (hosts: SiteHosts) => SitemapAlternates,
   ) {}
 
-  /** A collector when some plugin observes page output, else null. */
+  /** A collector when some plugin subscribes to the staged pages, else null. */
   static async open(args: {
     readonly plugins: BuildPluginServices;
     readonly tx: TransactionRunner;
@@ -199,8 +240,24 @@ export class PageOutputCollector {
     readonly statusFilter: SQL;
     /** Every page the build ships, by id and public path. */
     readonly pages: readonly { readonly pageId: string; readonly path: string }[];
+    /**
+     * The sitemap's alternates per page (the seo pass's): called once, on
+     * the first page read, after the seo pass exists.
+     */
+    readonly sitemapAlternates: (hosts: SiteHosts) => SitemapAlternates;
   }): Promise<PageOutputCollector | null> {
-    if (!(await args.plugins.hasPageOutputObservers())) return null;
+    if (!(await args.plugins.hasFeedSubscribers())) return null;
+    // The site's own hosts, as the audit's checks count them: its origins
+    // and every public domain (a link to the bare domain is a page link).
+    const domains = (await args.tx.execute(sql`SELECT hostname, kind FROM domains`)) as unknown as {
+      hostname: string;
+      kind: string;
+    }[];
+    const hosts = siteHostsOf([
+      ...args.siteOrigins,
+      args.siteBaseUrl,
+      ...domains.filter((d) => d.kind === "public").map((d) => d.hostname),
+    ]);
     const modules = await loadModuleIndex(args.tx, args.statusFilter);
     const instances = await loadInstanceCounts(args.tx, args.statusFilter);
     const byPath = new Map(args.pages.map((p) => [canonicalSitePath(p.path), p.pageId] as const));
@@ -215,10 +272,12 @@ export class PageOutputCollector {
       instances,
       args.pages.length,
       byPath,
+      hosts,
+      args.sitemapAlternates,
     );
   }
 
-  /** Offers one chunk's pages and delivers the facts the observers need. */
+  /** Offers one chunk's pages and hands over the facts the feed needs. */
   async chunk(pages: readonly OutputPage[]): Promise<void> {
     const firsts = pages.filter((p) => !p.followUp);
     for (const p of firsts) this.built.push(p.pageId);
@@ -227,38 +286,63 @@ export class PageOutputCollector {
       this.tx,
       firsts.map((p) => p.pageId),
     );
+    // Keyed by what a page's facts are read from (stagedPageHash).
+    this.sitemap ??= this.sitemapOf(this.hosts);
+    const sitemap = this.sitemap;
     const hashes = new Map(
-      firsts.map((p) => [p.pageId, pageOutputHash(p.html, meta.get(p.pageId))] as const),
+      firsts.map((p) => {
+        const url = new URL(p.path, this.siteBaseUrl).toString();
+        const alternates = pageSitemapAlternates({ path: p.path, url }, this.hosts, sitemap);
+        return [
+          p.pageId,
+          stagedPageHash(p.html, meta.get(p.pageId), this.hosts, alternates),
+        ] as const;
+      }),
     );
+    // Keyed by what repeats: the content instance, or the module without one.
+    const placementsOf = (p: OutputPage): [string, number][] => [
+      ...new Map(
+        p.composed.map((m) => {
+          const key = m.contentInstanceId ? `${m.moduleId}/${m.contentInstanceId}` : m.moduleId;
+          return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
+        }),
+      ),
+    ];
     const needed = new Set(
-      await this.plugins.pageOutputNeeds(
+      await this.plugins.feedStageNeeds(
         this.runId,
         firsts.map((p) => ({
           pageId: p.pageId,
           htmlHash: hashes.get(p.pageId) as string,
-          // Keyed by what repeats: the content instance, or the module without one.
-          modules: [
-            ...new Map(
-              p.composed.map((m) => {
-                const key = m.contentInstanceId
-                  ? `${m.moduleId}/${m.contentInstanceId}`
-                  : m.moduleId;
-                return [key, this.contentCount(m.moduleId, m.contentInstanceId)] as const;
-              }),
-            ),
-          ],
+          modules: placementsOf(p),
         })),
         this.publishedPageCount,
       ),
     );
     const wanted = firsts.filter((p) => needed.has(p.pageId));
     if (wanted.length === 0) return;
-    const delivered = wanted.map((p) => ({
-      htmlHash: hashes.get(p.pageId) as string,
-      facts: this.factsOf(p, meta.get(p.pageId)),
-    }));
+    const delivered = wanted.map((p) => {
+      const audit = extractPageFacts(
+        {
+          pageId: p.pageId,
+          path: p.path,
+          url: new URL(p.path, this.siteBaseUrl).toString(),
+          // As the page ships: the feed's placement stamps never reach a file.
+          html: stripContentInstances(p.html),
+        },
+        this.hosts,
+        sitemap,
+      );
+      return {
+        htmlHash: hashes.get(p.pageId) as string,
+        facts: this.factsOf(p, meta.get(p.pageId)),
+        audit,
+        auditHash: pageHtmlHash(JSON.stringify(audit)),
+        placements: placementsOf(p),
+      };
+    });
     for (let i = 0; i < delivered.length; i += 200)
-      await this.plugins.observePageOutputs(this.runId, delivered.slice(i, i + 200));
+      await this.plugins.feedStageDeliver(this.runId, delivered.slice(i, i + 200));
   }
 
   /** On how many pages a placement shows the same content (its instance's, else its module's). */
@@ -289,7 +373,7 @@ export class PageOutputCollector {
         contentPlacementCount: this.contentCount(m.moduleId, m.contentInstanceId),
       };
     });
-    // The digest covers everything an observer reads, so a changed short
+    // The digest covers everything a subscriber reads, so a changed short
     // title or placement count re-delivers the page.
     const body = {
       pageId: page.pageId,
@@ -317,11 +401,11 @@ export class PageOutputCollector {
     return { ...body, outputHash: pageHtmlHash(JSON.stringify(body)) };
   }
 
-  /** The end of the build: what the observers learn about the whole site. */
-  async finish(): Promise<PageOutputFinish> {
+  /** The end of the build: what the subscribers learn about the whole site. */
+  async finish(): Promise<FeedStageFinish> {
     const counts = [...this.modules.entries()]
       .filter(([, m]) => m.count > 0)
       .map(([id, m]) => [id, m.count] as [string, number]);
-    return this.plugins.finishPageOutput(this.runId, this.built, counts);
+    return this.plugins.feedStageFinish(this.runId, this.built, counts);
   }
 }

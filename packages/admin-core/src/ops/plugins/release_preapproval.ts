@@ -29,6 +29,7 @@
  * match its own digest is shown as broken and cannot be approved.
  */
 
+import { releaseEntryCost } from "@caelo-cms/plugin-host";
 import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
 import { defineOperation, textArray } from "@caelo-cms/query-api";
 import {
@@ -239,6 +240,9 @@ async function readOffered(tx: Tx): Promise<Offered> {
         manifestDigest: digest,
         approvedCapabilities: row.approved_capabilities,
         approvedManifest: row.approved_manifest_json,
+        // The measurement the signed release names for it (#1845): the
+        // release is not on this install yet, nothing of it runs to tell.
+        costPerPage: releaseEntryCost(entry),
       }),
       state: broken
         ? "broken"

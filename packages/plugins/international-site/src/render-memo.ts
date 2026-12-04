@@ -11,12 +11,19 @@
  * them once per point made a preview cost a dozen reads more than it needs.
  *
  * Scope is the pass, never longer: core hands every call of one pass the
- * same `invocation.renderId` and the next pass a new one. Nothing tells
- * this plugin when its rows or the page statuses change between passes, so
- * a cache that outlived the pass would serve a stale switcher. Outside a
- * pass (tools, workers, builds without a render id) every call reads
- * fresh. The store keeps a handful of recent passes and drops them after a
- * minute; a pass that is still running past that simply reads again.
+ * same `invocation.renderId` (an editor preview) or `invocation.buildPassId`
+ * (one build, across its page batches, #1843) and the next pass a new one.
+ * Nothing tells this plugin when its rows or the page statuses change
+ * between passes, so a cache that outlived the pass would serve a stale
+ * switcher. Outside a pass (tools, workers) every call reads fresh. The
+ * store keeps a handful of recent passes and drops them after a minute; a
+ * pass that is still running past that (a long build) simply reads again.
+ *
+ * A build asks about every page of the site, a batch at a time, and each
+ * render point about the same batch. So a per-key memo keeps its most
+ * recent keys only ({@link BATCH_MEMO_KEYS}): the points of one batch
+ * share their reads, and what the plugin holds for a build does not grow
+ * with the site.
  */
 
 /** Concurrent passes kept (two editors, a screenshot, a live-edit refresh…). */
@@ -25,9 +32,17 @@ const MAX_PASSES = 16;
 const PASS_TTL_MS = 60_000;
 
 /**
+ * Keys one per-key memo keeps: several page batches of a build (200 pages
+ * each, and the pages their links lead to), far more than a preview asks.
+ */
+export const BATCH_MEMO_KEYS = 4_000;
+
+/**
  * Per-key memo of a batched read: keys asked together load together,
  * keys already loaded (or loading) are not read again. A failed load is
  * forgotten, so the next call reads again instead of replaying the error.
+ * Past {@link BATCH_MEMO_KEYS} the keys loaded first are forgotten, and
+ * read again if they are asked once more.
  */
 export class BatchMemo<V> {
   private readonly entries = new Map<string, Promise<V>>();
@@ -60,6 +75,13 @@ export class BatchMemo<V> {
     // keys while an earlier await is pending, and a lookup after that would
     // read `undefined` — a failed read silently turned into "absent".
     const pending = unique.map((key) => [key, this.entries.get(key) as Promise<V>] as const);
+    // Map iteration is insertion order: the first keys are the oldest. The
+    // promises of this call are taken already, so forgetting one of them
+    // here costs a later call a read and nothing else.
+    for (const key of this.entries.keys()) {
+      if (this.entries.size <= BATCH_MEMO_KEYS) break;
+      this.entries.delete(key);
+    }
     const out = new Map<string, V>();
     for (const [key, entry] of pending) out.set(key, await entry);
     return out;
@@ -100,9 +122,15 @@ function throwaway(): RenderMemo {
  * the call is not part of a pass (then nothing is shared).
  */
 export function renderMemoOf(ctx: unknown): RenderMemo {
-  const invocation = (ctx as { invocation?: { origin?: string; renderId?: unknown } } | undefined)
-    ?.invocation;
-  const renderId = invocation?.origin === "render" ? invocation.renderId : undefined;
+  const invocation = (
+    ctx as
+      | { invocation?: { origin?: string; renderId?: unknown; buildPassId?: unknown } }
+      | undefined
+  )?.invocation;
+  // An editor preview's pass, or one build's (#1843): a build hands every
+  // render point and page batch the same `buildPassId`.
+  const renderId =
+    invocation?.origin === "render" ? (invocation.renderId ?? invocation.buildPassId) : undefined;
   if (typeof renderId !== "string" || renderId.length === 0) return throwaway();
   const now = Date.now();
   for (const [id, memo] of passes) {

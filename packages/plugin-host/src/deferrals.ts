@@ -51,6 +51,7 @@ import {
 } from "./dispatch.js";
 import { escapePluginText } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { renderOwnRowsFor } from "./render-own-rows.js";
 import { assertAnswerSize, type RenderPointCall } from "./render-points.js";
 
 /**
@@ -120,11 +121,25 @@ export async function resolveModuleDeferrals(
     const label = `deferrals: ${lp.slug}.${operationName}`;
     let skipped = false;
     for (const chunk of chunks) {
+      const invocation = renderInvocation(scope);
+      const moduleIds = chunk.map((m) => m.moduleId);
+      // #1843 — the plugin's own rows for these modules, read once per chunk.
+      let own: Awaited<ReturnType<typeof renderOwnRowsFor>> = null;
+      try {
+        own = await renderOwnRowsFor(lp, "deferrals", moduleIds, invocation);
+      } catch (e) {
+        const reason = `${label}: its own rows could not be read: ${e instanceof Error ? e.message : String(e)}`;
+        if (reportPluginRenderFailure(scope, { slug: lp.slug, point: "deferrals", reason })) {
+          skipped = true;
+          break;
+        }
+        throw new Error(reason);
+      }
       const r = await runPluginOperation({
-        invocation: renderInvocation(scope),
+        invocation,
         pluginSlug: lp.slug,
         operationName,
-        args: { moduleIds: chunk.map((m) => m.moduleId), modules: chunk },
+        args: { moduleIds, modules: chunk, ...(own ?? {}) },
         maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
       });
       if (!r.ok) {

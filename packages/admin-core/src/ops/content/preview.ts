@@ -352,6 +352,11 @@ async function renderPreview(
   // in the iframe navigates to the path `path` looks up. The list
   // overlays come later (#1223), once the page's modules are known.
   // #1269 — kept per branch while the plugin's declared data is unchanged.
+  // FIXME(#1269) it asks about every page of the site, so the first render
+  // reads international-site's page_variants whole: the flow budget allows
+  // that for this flow alone (scripts/scale-gate/flow-budgets.json,
+  // `wholeReadsWhy` of "preview on the draft (3 pages, first render)").
+  // Remove that entry when the preview stops resolving links for every page.
   const pageVariants = await resolveLinkPartition(
     view.pages.map((p) => p.id),
     renderScope,

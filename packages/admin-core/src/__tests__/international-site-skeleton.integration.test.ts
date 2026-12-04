@@ -94,6 +94,7 @@ describe("#394 — international-site skeleton on the foundation", () => {
         "list_value_translations",
         "locales",
         "neutral_terms",
+        "page_audit",
         "page_prop_translations",
         "page_variants",
         "settings",

@@ -25,7 +25,9 @@
 
 import { SQL } from "bun";
 import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts";
+import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
+import { CHANGE_CONSUMER_SLUGS } from "./plugins.ts";
 
 /** One statement of a flow, by its normalised text. */
 export interface FlowStatement {
@@ -84,6 +86,14 @@ export interface FlowCost {
    * more. The budget names the ones each flow may read whole.
    */
   readonly wholeReads: readonly string[];
+  /**
+   * Per table read whole, the statements that name it, the most rows
+   * first (five): which one read it is in their plans (`plan-scans.ts`),
+   * but a cheap scan of a small table is never among {@link top}.
+   */
+  readonly wholeReadStatements?: Readonly<
+    Record<string, readonly { calls: number; rows: number; buffers: number; query: string }[]>
+  >;
   readonly top: readonly FlowStatement[];
   /** What the statements are, by kind ({@link FlowBreakdown}). */
   readonly breakdown: FlowBreakdown;
@@ -142,6 +152,8 @@ const WHOLE_READ_MIN_ROWS = 1000;
 const STEP_QUIET_MS = 1500;
 /** A Stage that has not finished after this long fails the profile. */
 const STAGE_TIMEOUT_MS = 20 * 60 * 1000;
+/** The draft feed's first full passes that have not ended after this long fail the profile. */
+const DRAFT_PASS_TIMEOUT_MS = 20 * 60 * 1000;
 /** Postgres's default `jit_above_cost`. */
 const JIT_ABOVE_COST = 100_000;
 
@@ -259,6 +271,44 @@ async function main(): Promise<void> {
     throw new Error("the plugin runtime heartbeat did not renew: is the plugin host running?");
   };
 
+  /**
+   * #1843 — every draft-feed subscriber's first full pass ends before the
+   * first flow. The fixture activates the shipped plugins, and a plugin
+   * that follows the draft feed passes every module, instance, list and
+   * page of main once after activation, ten chunks per drain. Until it
+   * ends, each drain a flow's write wakes runs ten more chunks of it, and
+   * the flow measures the plugin's activation instead of its own work (run
+   * 46954845786: an edit turn of 6,041 statements, 80 chunks of the pass,
+   * where the turn itself is about 855). Each drain is woken as a journal
+   * write wakes it (NOTIFY on the journal's channel), never by the tick,
+   * so the tick flows still find their tasks due.
+   */
+  const settleDraftPasses = async (): Promise<void> => {
+    const started = Date.now();
+    for (let drains = 0; ; drains += 1) {
+      const [state] = (await pg.begin(async (tx) => {
+        // change_consumers is system-scoped (RLS, migration 0430).
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        return tx`
+          SELECT count(*)::int AS registered,
+                 count(*) FILTER (WHERE rebuild_pending OR page_target IS NOT NULL)::int AS passing
+            FROM change_consumers WHERE name LIKE 'feed:%'`;
+      })) as { registered: number; passing: number }[];
+      if (state && state.registered >= CHANGE_CONSUMER_SLUGS.length && state.passing === 0) {
+        console.log(
+          `[flow] the draft feed's first passes ended after ${drains} drains, ${Math.round((Date.now() - started) / 1000)} s (not a flow)`,
+        );
+        return;
+      }
+      if (Date.now() - started > DRAFT_PASS_TIMEOUT_MS)
+        throw new Error(
+          `the draft feed's first passes did not end within ${DRAFT_PASS_TIMEOUT_MS / 60_000} min: ${state?.registered ?? 0} of ${CHANGE_CONSUMER_SLUGS.length} subscribers registered, ${state?.passing ?? 0} still passing`,
+        );
+      await pg.unsafe(`NOTIFY ${JOURNAL_CHANNEL}`);
+      await quiet(STEP_QUIET_MS);
+    }
+  };
+
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
     // Everything before the flow has sent its table statistics, so none
@@ -342,6 +392,26 @@ async function main(): Promise<void> {
       })
       .map((r) => r.t.replace(/^public\./, ""))
       .sort();
+    const wholeReadStatements: Record<
+      string,
+      { calls: number; rows: number; buffers: number; query: string }[]
+    > = {};
+    for (const table of wholeReads) {
+      const name = table.split(".").at(-1) as string;
+      const named = (await pg`
+        SELECT calls::bigint AS calls, rows::bigint AS rows,
+               (shared_blks_hit + shared_blks_read)::bigint AS buffers,
+               left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
+          FROM pg_stat_statements
+         WHERE userid <> ${ownRole} AND query ~* ${`\\m${name}\\M`}
+         ORDER BY rows DESC LIMIT 5`) as Record<string, string | number>[];
+      wholeReadStatements[table] = named.map((n) => ({
+        calls: Number(n.calls),
+        rows: Number(n.rows),
+        buffers: Number(n.buffers),
+        query: String(n.query),
+      }));
+    }
     const planned = (await pg`
       SELECT calls::bigint AS calls, query FROM pg_stat_statements
        WHERE toplevel AND userid <> ${ownRole}
@@ -394,6 +464,7 @@ async function main(): Promise<void> {
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
       wholeReads,
+      ...(wholeReads.length > 0 ? { wholeReadStatements } : {}),
       top: top.map((s) => ({
         calls: Number(s.calls),
         rows: Number(s.rows),
@@ -429,6 +500,7 @@ async function main(): Promise<void> {
   if (!opened.ok) throw new Error(`MCP session: HTTP ${opened.status} ${await opened.text()}`);
   chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
   await tool("list_plugins", {});
+  await settleDraftPasses();
 
   await flow("editor page load (3 pages)", async () => {
     for (let i = 1; i <= 3; i += 1)

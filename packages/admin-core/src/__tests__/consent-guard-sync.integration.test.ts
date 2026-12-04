@@ -5,11 +5,13 @@
  * writer's branch, so its render hooks can read them instead of
  * rescanning the site.
  *
- * The plugin is a change consumer (#1267): the host reads the change
- * journal past its cursor and hands it the module changes, per branch, in
- * that branch's scope. This suite drives the real engine — journal
- * triggers, cursor, dispatch — with an explicit drain where an instance
- * would be woken by the journal's NOTIFY: a live edit rewrites the
+ * The plugin subscribes to the content feed's draft feed (#1843, built on
+ * the change journal, #1267): the host reads the journal past its cursor,
+ * reads the changed modules once for every subscriber and hands them with
+ * the plugin's rows, per branch, and stores the answer on that branch.
+ * This suite drives the real engine — journal triggers, cursor, the feed's
+ * reads and stores — with an explicit drain where an instance would be
+ * woken by the journal's NOTIFY: a live edit rewrites the
  * main-line verdict, a chat-branch edit rewrites it on that branch only
  * (the draft's banner offers the new category, the live one does not), and
  * the merge carries it to main.
@@ -22,7 +24,7 @@ import {
   drainChangeConsumers,
   type PluginHostInfra,
   resetPluginHost,
-  runPluginOperation,
+  resolveListSources,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -93,22 +95,15 @@ async function mainGuards(): Promise<{ status: string; category_key: string }[]>
   });
 }
 
-/** The banner's category keys as a render in `chatBranchId` (null = main) sees them. */
+/**
+ * The banner's category keys as a render in `chatBranchId` (null = main)
+ * sees them: through the host, which hands the plugin its rows for the
+ * chunk on that branch (renderOwnRows).
+ */
 async function offered(chatBranchId: string | null): Promise<string[]> {
-  const r = await runPluginOperation({
-    invocation: {
-      origin: "render",
-      actorId: SYSTEM_ACTOR_ID,
-      ...(chatBranchId ? { chatBranchId } : {}),
-    },
-    pluginSlug: "consent-manager",
-    operationName: "consent_data_lists",
-    args: { pageIds: ["p"] },
-  });
-  if (!r.ok) throw new Error(JSON.stringify(r.error));
-  const sources = (r.value as { sources: Record<string, { consent_categories: { id: string }[] }> })
-    .sources;
-  return (sources.p?.consent_categories ?? []).map((c) => c.id);
+  const page = "00000000-0000-4000-8000-000000001214";
+  const sources = await resolveListSources([page], { chatBranchId }, "directory");
+  return (sources.get(page)?.consent_categories ?? []).map((c) => c.id);
 }
 
 /** What an instance woken by the journal does: run the consumers to the end. */
@@ -192,18 +187,80 @@ describe("#1214 — verdicts follow the write that changed the module", () => {
     expect(await offered(null)).toEqual(["necessary", "functional"]);
   });
 
-  it("maintained == rebuilt: the consumer's verdicts are what a full rescan derives (#1267)", async () => {
+  it("maintained == rebuilt: the feed's verdicts are what a full pass derives (#1267, #1843)", async () => {
     const maintained = await mainGuards();
-    // The consumer's rebuild-from-source (scan_modules) changes nothing.
-    const rebuilt = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "consent-manager",
-      operationName: "scan_modules",
-      args: {},
+    // The plugin asks for its full pass (every module and instance of main
+    // again); it changes nothing.
+    const pluginId = await sqlSystem(async (tx) => {
+      const [row] =
+        (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`) as {
+          id: string;
+        }[];
+      return row?.id as string;
     });
-    if (!rebuilt.ok) throw new Error(JSON.stringify(rebuilt.error));
-    // #1269 — and the stored value hosts are exactly what the instances hold.
-    expect(rebuilt.value).toEqual({ flagged: 0, cleared: 0, valueRows: 0 });
+    const asked = await sqlSystem(
+      async (tx) =>
+        (await tx`UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+                  WHERE plugin_id = ${pluginId}::uuid RETURNING 1`) as unknown[],
+    );
+    expect(asked).toHaveLength(1);
+    const reports = await drainChangeConsumers({ adapter, registry });
+    expect(reports.find((r) => r.slug === "consent-manager")).toMatchObject({ rebuilt: true });
     expect(await mainGuards()).toEqual(maintained);
+  });
+
+  it("a full pass hands over an instance deleted while the plugin did not follow, and judges its module again (Codex on #1845)", async () => {
+    // A module whose embed address comes from its content.
+    const m = await execute(registry, adapter, SYS, "modules.create", {
+      slug: `${PFX}field-embed`,
+      displayName: "Field embed",
+      html: '<iframe src="{{video}}"></iframe>',
+      css: "",
+      js: "",
+      fields: [{ name: "video", label: "Video", kind: "text" }],
+    });
+    if (!m.ok) throw new Error(JSON.stringify(m.error));
+    const fieldModule = (m.value as { moduleId: string }).moduleId;
+    await drain();
+    const pluginId = await sqlSystem(async (tx) => {
+      const [row] =
+        (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`) as {
+          id: string;
+        }[];
+      return row?.id as string;
+    });
+    const guardsOf = () =>
+      sqlSystem(async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+        return (await tx`
+          SELECT status FROM plugin_consent_manager.module_guards
+          WHERE module_id = ${fieldModule}::uuid
+            AND caelo_chat_branch_id IS NULL AND caelo_deleted_at IS NULL
+        `) as { status: string }[];
+      });
+    expect(await guardsOf()).toEqual([]);
+    // The hosts of an instance that was deleted while the plugin did not
+    // follow the journal: its row is still stored, the instance is gone.
+    await sqlSystem(async (tx) => {
+      await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+      await tx`INSERT INTO plugin_consent_manager.value_hosts (module_id, instance_id, key, host)
+               VALUES (${fieldModule}::uuid, ${crypto.randomUUID()}::uuid, 'video', 'www.youtube.com')`;
+    });
+    await sqlSystem(
+      async (tx) =>
+        tx`UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+           WHERE plugin_id = ${pluginId}::uuid`,
+    );
+    let report = (await drainChangeConsumers({ adapter, registry })).find(
+      (r) => r.slug === "consent-manager",
+    );
+    for (let i = 0; i < 10 && report?.rebuilding; i++)
+      report = (await drainChangeConsumers({ adapter, registry })).find(
+        (r) => r.slug === "consent-manager",
+      );
+    expect(report).toMatchObject({ rebuilt: true });
+    // The module reaches nothing once the gone instance's hosts are gone:
+    // no verdict is left to hold the Stage audit.
+    expect(await guardsOf()).toEqual([]);
   });
 });

@@ -34,12 +34,26 @@ export {
   settleAiSpend,
 } from "./ai-ledger.js";
 export { failureProvedUnbilled } from "./ai-unbilled.js";
+// #1843 — the page facts the Stage audit reads, extracted during the build
+// for the content feed's `audit` detail and by the audit's own checks.
+export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
-  auditFindingContributors,
-  auditFindingsRelease,
-  type PluginAuditFindings,
-  pluginAuditFindingsCall,
-} from "./audit-findings.js";
+  type AuditFactsPage,
+  extractPageFacts,
+  pageSitemapAlternates,
+  parseSitemapAlternates,
+  type SitemapAlternates,
+} from "./audit-facts/page-facts.js";
+export {
+  GATEWAY_PATH_PREFIX,
+  isRuntimePath,
+  pathKey,
+  resolveLink,
+  type SameSiteUrl,
+  type SiteHosts,
+  type SkipReason,
+  siteHostsOf,
+} from "./audit-facts/site-urls.js";
 export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
 export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
@@ -56,6 +70,7 @@ export {
   encodeBuildPayload,
   isBuildPluginMethod,
   localBuildPluginServices,
+  localBuildPluginServicesFor,
   remoteBuildPluginServices,
   renderPluginOnLiveBuild,
   type StaticRenderContext,
@@ -63,18 +78,20 @@ export {
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
-// #1267 — plugins react to the change journal (replaces #1214's module push).
+// #1267 — plugins follow the change journal (since #1843 through the content feed's draft subscriptions).
 export {
   type ChangeConsumersHandle,
-  changeConsumerName,
-  type DrainLimits,
-  type DrainReport,
   drainChangeConsumers,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
-  pluginChangeFilter,
   resumeDueChangeConsumers,
   startChangeConsumers,
+} from "./change-consumer-loop.js";
+export {
+  changeConsumerName,
+  type DrainLimits,
+  type DrainReport,
+  draftConsumerName,
 } from "./change-consumers.js";
 export {
   collectBuildAssets,
@@ -128,6 +145,38 @@ export {
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
 export {
+  type DraftAuditState,
+  draftAuditRefusal,
+  draftAuditStates,
+  draftAuditWait,
+  type FeedAuditContributor,
+  type FeedAuditFindings,
+  type FeedAuditWait,
+  type FeedStatus,
+  feedAuditContributors,
+  feedAuditWait,
+  feedFindingsForAudit,
+  feedStatuses,
+} from "./content-feed/audit.js";
+/** #1845 review — a page's item hash under placement steps, for the pass's sweep. */
+export { itemHashOf, stepsKeyOf } from "./content-feed/deliver.js";
+export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
+/** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
+export { applyStageRows } from "./content-feed/pending-rows.js";
+export {
+  type DeliveredPage,
+  type FeedStageFinish,
+  feedStageRunsInFlight,
+  forgetFeedStageRun,
+  type OfferedPage,
+  resetFeedStageRuns,
+} from "./content-feed/stage.js";
+export {
+  feedDigestOf,
+  hasGrantedCapability,
+  stagePageSubscribers,
+} from "./content-feed/subscribers.js";
+export {
   type ContentVariantField,
   checkContentVariantValues,
   contentVariantProblemMarker,
@@ -136,6 +185,27 @@ export {
   type ResolvedContentVariants,
   resolveContentVariants,
 } from "./content-variants.js";
+// #1843 — measurement before activation (decision 5).
+export {
+  type CostMeasurement,
+  type CostSample,
+  describeCost,
+  type HandlerCost,
+  MEASURE_SIZES,
+  measureFeedCost,
+  type OperationRunner,
+} from "./cost-measure/measure.js";
+export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
+export {
+  costMeasurement,
+  feedCostDigest,
+  measureShippedRelease,
+  readShippedFeedCost,
+  releaseEntryCost,
+  SHIPPED_FEED_COST_FILE,
+  shippedFeedCost,
+} from "./cost-measure/shipped.js";
+export { waitingReleaseCost } from "./cost-measure/waiting-release.js";
 export {
   hasDeferralContributors,
   type ResolvedDeferral,
@@ -301,17 +371,6 @@ export {
   sitePathOf,
 } from "./page-output-facts.js";
 export {
-  type DeliveredPage,
-  finishPageOutput,
-  hasGrantedCapability,
-  type OfferedPage,
-  observePageOutputs,
-  type PageOutputFinish,
-  pageOutputNeeds,
-  pageOutputObservers,
-  resetPageOutputRuns,
-} from "./page-output-host.js";
-export {
   applyApprovedConfig,
   CONFIG_OPS,
   type ConfigChange,
@@ -378,6 +437,16 @@ export {
   resetPluginHostSync,
   syncPluginHost,
 } from "./reconcile.js";
+// #1845 — an approved release that still declares a field #1843 removed runs without it.
+export {
+  noteRunsWithout,
+  type PluginRunningWithout,
+  pluginsRunningWithout,
+  type RemovedDeclaration,
+  removedDeclarationsOf,
+  runsWithoutReason,
+  withoutRemovedDeclarations,
+} from "./removed-declarations.js";
 export {
   createPluginRenderFailureSink,
   type PluginRenderFailure,
@@ -424,6 +493,11 @@ export {
   resolveShareImages,
   SHARE_IMAGES_PAGES_PER_CALL,
 } from "./share-images.js";
+export {
+  type PluginSiteAuditFindings,
+  pluginSiteAuditCall,
+  siteAuditRelease,
+} from "./site-audit.js";
 export {
   type CollectedSitemapEntries,
   collectSitemapEntries,

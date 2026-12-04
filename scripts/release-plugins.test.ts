@@ -13,6 +13,7 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import { releaseEntryCost } from "../packages/plugin-host/src/cost-measure/shipped.ts";
 import { releaseManifestDigest } from "../packages/plugin-sandbox/src/artifact.ts";
 import {
   manifestFromDefinition,
@@ -56,6 +57,38 @@ describe("#1894 — the shipped plugins in the release manifest", async () => {
       expect(releaseManifestDigest(entry?.manifest)).toBe(hostDigest);
     });
   }
+
+  it("#1845: carries each content-feed plugin's measurement of exactly this release, and stops the cut without one", () => {
+    const fed = entries.filter((e) => (e.manifest as { contentFeed?: unknown }).contentFeed);
+    expect(fed.length).toBeGreaterThanOrEqual(4);
+    for (const e of fed) {
+      expect(releaseEntryCost(e)[0]).toContain("Measured before activation");
+    }
+    for (const e of entries.filter((x) => !fed.includes(x))) expect(e.feedCost).toBeUndefined();
+    const definition = {
+      slug: "fed",
+      version: "1.0.0",
+      tier: 1,
+      schema: {},
+      adminSchema: { rows: { page_id: "text" } },
+      requestedCapabilities: ["cms_admin_schema", "page_output"],
+      contentFeed: {
+        operation: "feed",
+        subscriptions: [{ name: "pages", feed: "stage", items: "pages" }],
+      },
+      operations: { feed: async () => undefined },
+    } as unknown as PluginDefinition<never>;
+    expect(() => releasePluginEntry(definition)).toThrow(/feed-cost.json is missing/);
+    expect(() =>
+      releasePluginEntry(definition, {
+        slug: "fed",
+        version: "0.9.0",
+        declarationsDigest: "0".repeat(64),
+        handlers: [],
+        refusal: null,
+      }),
+    ).toThrow(/measured another release/);
+  });
 
   it("refuses a plugin whose manifest the host would read differently", () => {
     const definition = {

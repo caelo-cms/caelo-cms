@@ -24,10 +24,18 @@
  *   also when the database answers its question for it slowly;
  * - the job of an audit a newer Stage superseded stops at its next plugin
  *   call instead of running the rest of the audit.
+ *
+ * Since #1843 a plugin's only audit call is its whole-site call (label
+ * `site`); its page checks are stored feed findings, read without a call.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { auditFindingsRelease, bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
+import {
+  bootstrap,
+  pluginSiteAuditCall,
+  resetPluginHost,
+  siteAuditRelease,
+} from "@caelo-cms/plugin-host";
 import { definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -36,7 +44,7 @@ import { sql as drizzleSql } from "drizzle-orm";
 import { inProcessBudget } from "../job-capacity/budget.js";
 import { buildReferenceGate } from "../ops/content/link-integrity.js";
 import { sampleMetrics } from "../quality/__tests__/fixtures/sample-metrics.js";
-import { reportedPluginAudit, runQualityAuditJob } from "../quality/audit-job.js";
+import { reportedFeedAudit, runQualityAuditJob } from "../quality/audit-job.js";
 import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import { auditPluginCallSchema, pluginCallDigest } from "../quality/audit-job-wire.js";
 import { testCheckRegistry } from "../quality/checks/__tests__/fixtures/test-checks.js";
@@ -76,8 +84,6 @@ const plugin = {
   maxActive: 0,
   delayMs: 0,
   failNext: false,
-  /** Ask for the facts of these pages in one batch (the first call only). */
-  factBatch: null as string[] | null,
   /** Run by the first call while it runs (a newer Stage lands meanwhile). */
   during: null as (() => Promise<void>) | null,
 };
@@ -89,9 +95,9 @@ const slowPluginAt = (version: string) =>
     version,
     tier: 1,
     schema: {},
-    auditFindingsOperation: "audit_findings",
+    siteAuditOperation: "site_audit",
     operations: {
-      audit_findings: async (_ctx: unknown, args: unknown) => {
+      site_audit: async () => {
         plugin.ran += 1;
         plugin.active += 1;
         plugin.maxActive = Math.max(plugin.maxActive, plugin.active);
@@ -104,10 +110,6 @@ const slowPluginAt = (version: string) =>
             plugin.failNext = false;
             throw new Error("the plugin's read failed");
           }
-          const a = args as { facts?: unknown[]; pages: unknown[] };
-          if (!a.facts && plugin.factBatch) {
-            return { findings: [], factBatches: [plugin.factBatch], batchPages: "own" };
-          }
           return { findings: [] };
         } finally {
           plugin.active -= 1;
@@ -115,6 +117,30 @@ const slowPluginAt = (version: string) =>
       },
     },
   });
+
+/**
+ * #1843 — a plugin whose whole-site call reads its own table: the test holds
+ * the table locked, so the read waits as a long read on a busy database does.
+ */
+const READER = "t1839-reader";
+const readerPlugin = definePlugin({
+  slug: READER,
+  version: "0.1.0",
+  tier: 1,
+  schema: {},
+  adminSchema: { notes: { body: "text" } },
+  requestedCapabilities: ["cms_admin_schema"],
+  siteAuditOperation: "site_audit",
+  operations: {
+    site_audit: async (ctx: unknown) => {
+      const q = (ctx as { adminQuery?: { list(t: string, o: unknown): Promise<unknown[]> } })
+        .adminQuery;
+      if (!q) throw new Error("adminQuery missing");
+      await q.list("notes", { limit: 1 });
+      return { findings: [] };
+    },
+  },
+});
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -275,10 +301,16 @@ function liveLauncher(
         outcomes.push(
           await runInProcessAttempt(admin, order, (reporter) =>
             runQualityAuditJob(reporter, {
-              checks: (_reporter, lane) =>
+              checks: (reporter, lane) =>
                 withPluginAuditChecks(
                   testCheckRegistry(allGood),
-                  reportedPluginAudit(lane, [SLUG], async () => [], { callTimeoutMs }),
+                  reportedFeedAudit(
+                    reporter,
+                    lane,
+                    [{ slug: SLUG, feed: false, siteAudit: true }],
+                    "directory",
+                    { callTimeoutMs },
+                  ),
                 ),
               env: { provider: "", stagingBaseUrl: `http://127.0.0.1:${server.port}` },
               runJob: allGood,
@@ -311,6 +343,7 @@ async function auditStatus(auditRunId: string): Promise<string | undefined> {
 async function cleanupPlugins(): Promise<void> {
   resetPluginHost();
   await withSql(async (tx) => {
+    await tx.unsafe('DROP SCHEMA IF EXISTS "plugin_t1839_reader" CASCADE');
     await tx.unsafe(`DELETE FROM audit_events WHERE actor_id IN (
       SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug LIKE '${PFX}%')
     )`);
@@ -342,7 +375,7 @@ beforeAll(async () => {
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ID,
-    testPlugins: [{ definition: slowPluginAt("0.1.0") }],
+    testPlugins: [{ definition: slowPluginAt("0.1.0") }, { definition: readerPlugin }],
   });
   expect(report.failed).toEqual([]);
   templateId = (
@@ -376,7 +409,6 @@ beforeEach(() => {
     maxActive: 0,
     delayMs: 0,
     failNext: false,
-    factBatch: null,
     during: null,
   });
   lighthouse.runs = 0;
@@ -391,9 +423,17 @@ afterAll(async () => {
 describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
   const handler = qualityAuditJobKind.actions["plugin-findings"];
   if (!handler) throw new Error("the quality audit answers no plugin-findings report");
-  const ARGS = { pages: [{ pageId: "00000000-0000-4000-8000-0000000c1839", path: "/c" }] };
-  const report = (auditRunId: string, label: string) => {
-    const input = auditPluginCallSchema.parse({ slug: SLUG, label, args: ARGS });
+  const ARGS = {
+    pages: [{ pageId: "00000000-0000-4000-8000-0000000c1839", path: "/c" }],
+    pageUrlStyle: "directory" as const,
+  };
+  // Another call: the same label with other arguments (the ledger keys on both).
+  const OTHER = {
+    ...ARGS,
+    pages: [{ pageId: "00000000-0000-4000-8000-0000000d1839", path: "/d" }],
+  };
+  const report = (auditRunId: string, args: typeof ARGS = ARGS) => {
+    const input = auditPluginCallSchema.parse({ slug: SLUG, label: "site", args });
     return handler.handle(ADMIN(), auditRunId, input, { helperId: null, attempt: 1 });
   };
 
@@ -401,15 +441,12 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}join`);
     try {
       plugin.delayMs = 200;
-      const [a, b] = await Promise.all([
-        report(run.auditRunId, "pages"),
-        report(run.auditRunId, "pages"),
-      ]);
+      const [a, b] = await Promise.all([report(run.auditRunId), report(run.auditRunId)]);
       expect(plugin.ran).toBe(1);
       expect(a.value).toEqual(b.value);
       expect(runningPluginCalls()).toBe(0);
       expect((await storedCalls(run.auditRunId)).map((c) => c.state)).toEqual(["answered"]);
-      const again = await report(run.auditRunId, "pages");
+      const again = await report(run.auditRunId);
       expect(again.value).toEqual(a.value);
       expect(plugin.ran).toBe(1);
       expect(plugin.maxActive).toBe(1);
@@ -417,15 +454,15 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
       const recorded = qualityAuditJobKind.actions["plugin-findings-recorded"];
       if (!recorded)
         throw new Error("the quality audit answers no plugin-findings-recorded report");
-      const ask = (label: string) =>
+      const ask = (args: typeof ARGS) =>
         recorded.handle(
           ADMIN(),
           run.auditRunId,
-          { slug: SLUG, label, digest: pluginCallDigest(ARGS) },
+          { slug: SLUG, label: "site", digest: pluginCallDigest(args) },
           { helperId: null, attempt: 2 },
         );
-      expect((await ask("pages")).value).toEqual({ state: "answered", answer: a.value });
-      expect((await ask("facts batch 1")).value).toEqual({ state: "unknown" });
+      expect((await ask(ARGS)).value).toEqual({ state: "answered", answer: a.value });
+      expect((await ask(OTHER)).value).toEqual({ state: "unknown" });
       expect(plugin.ran).toBe(1);
     } finally {
       await run.remove();
@@ -435,7 +472,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
   it("another instance's running call is answered as such, without its arguments again; a claim that ran out is taken over; a failed call leaves nothing", async () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}claims`);
     try {
-      const callKey = pluginCallKey("facts batch 1", auditFindingsRelease(SLUG), ARGS);
+      const callKey = pluginCallKey("site", siteAuditRelease(SLUG), ARGS);
       const claimed = await op<{ state: string }>("quality_audits.claim_plugin_call", {
         auditRunId: run.auditRunId,
         pluginSlug: SLUG,
@@ -446,7 +483,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
       expect(claimed.state).toBe("claimed");
       // F3: an answer that says where it runs (the job then waits on the
       // record), not a 429 its reporter would re-send with the arguments.
-      const elsewhere = (await report(run.auditRunId, "facts batch 1")).value as {
+      const elsewhere = (await report(run.auditRunId)).value as {
         runningElsewhere: { retryAfterSeconds: number };
       };
       expect(elsewhere.runningElsewhere.retryAfterSeconds).toBeGreaterThan(0);
@@ -457,7 +494,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
       const probe = await recorded.handle(
         ADMIN(),
         run.auditRunId,
-        { slug: SLUG, label: "facts batch 1", digest: pluginCallDigest(ARGS) },
+        { slug: SLUG, label: "site", digest: pluginCallDigest(ARGS) },
         { helperId: null, attempt: 2 },
       );
       expect(probe.value).toMatchObject({ state: "running" });
@@ -467,16 +504,14 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
         await tx`UPDATE quality_audit_plugin_calls SET lease_until = now() - interval '1 second'
                  WHERE audit_run_id = ${run.auditRunId}::uuid`;
       });
-      await report(run.auditRunId, "facts batch 1");
+      await report(run.auditRunId);
       expect(plugin.ran).toBe(1);
       expect((await storedCalls(run.auditRunId))[0]).toMatchObject({ state: "answered" });
       // A call that fails is not recorded: asked again, it runs again.
       plugin.failNext = true;
-      await expect(report(run.auditRunId, "facts batch 2")).rejects.toBeInstanceOf(ActionRefusal);
-      expect((await storedCalls(run.auditRunId)).map((c) => c.call_key.split("@")[0])).toEqual([
-        "facts batch 1",
-      ]);
-      await report(run.auditRunId, "facts batch 2");
+      await expect(report(run.auditRunId, OTHER)).rejects.toBeInstanceOf(ActionRefusal);
+      expect((await storedCalls(run.auditRunId)).map((c) => c.call_key)).toEqual([callKey]);
+      await report(run.auditRunId, OTHER);
       expect(plugin.ran).toBe(3);
     } finally {
       await run.remove();
@@ -486,7 +521,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
   it("the audit's end deletes its calls; a call after it stops the job", async () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}end`);
     try {
-      await report(run.auditRunId, "pages");
+      await report(run.auditRunId);
       expect(await storedCalls(run.auditRunId)).toHaveLength(1);
       await op("quality_audits.record_result", {
         auditRunId: run.auditRunId,
@@ -494,7 +529,7 @@ describe("the admin's ledger of an audit's plugin calls (#1839)", () => {
         outcome: { kind: "failed", code: "test", message: "ended by the test" },
       });
       expect(await storedCalls(run.auditRunId)).toEqual([]);
-      await expect(report(run.auditRunId, "pages")).rejects.toBeInstanceOf(ActionStop);
+      await expect(report(run.auditRunId)).rejects.toBeInstanceOf(ActionStop);
       expect(plugin.ran).toBe(1);
     } finally {
       await run.remove();
@@ -527,7 +562,7 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
       expect(lighthouse.runs).toBe(0);
       const deferred = await jobRow(auditRunId);
       expect(deferred?.last_error).toContain(
-        `a check stopped waiting for the admin's answer to plugin-findings (${SLUG}: pages)`,
+        `a check stopped waiting for the admin's answer to plugin-findings (${SLUG}: site)`,
       );
       // The admin kept the late answer for the audit.
       expect((await storedCalls(auditRunId)).map((c) => c.state)).toEqual(["answered"]);
@@ -547,12 +582,11 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
     }
   });
 
-  it("the job of an audit a newer Stage superseded stops at its next plugin call", async () => {
+  it("the job of an audit a newer Stage superseded stops instead of running the rest", async () => {
     const { deployRunId, auditRunId } = await queuedAudit(200);
     const server = stagedServer(deployRunId);
     try {
-      plugin.factBatch = [pageIds[0] as string];
-      // While the first call runs, a newer Stage succeeds and the tick's
+      // While the plugin's call runs, a newer Stage succeeds and the tick's
       // sweep supersedes this audit.
       plugin.during = async () => {
         await deployRun(210);
@@ -562,7 +596,7 @@ describe("the audit's job and a plugin call past its budget (#1839)", () => {
       await startReportingJob(ADMIN(), "quality_audit", auditRunId, live);
       expect(await auditStatus(auditRunId)).toBe("superseded");
       expect(live.outcomes).toEqual(["stopped"]);
-      // The batch call was refused before the plugin ran, and no Lighthouse ran.
+      // The plugin ran once, and no Lighthouse ran.
       expect(plugin.ran).toBe(1);
       expect(lighthouse.runs).toBe(0);
       expect((await jobRow(auditRunId))?.state).toBe("done");
@@ -600,9 +634,9 @@ describe("a running call's claim and the plugin's release (#1839)", () => {
         {
           auditRunId: run.auditRunId,
           slug: SLUG,
-          label: "pages",
+          label: "site",
           release: "r1",
-          args: { pages: [] },
+          args: { pages: [], pageUrlStyle: "directory" },
         },
         async () => {
           firstLease = await leaseOf(run.auditRunId);
@@ -637,26 +671,102 @@ describe("a running call's claim and the plugin's release (#1839)", () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}release`);
     try {
       // The release identity of a shipped plugin carries its version.
-      expect(auditFindingsRelease(SLUG)).toStartWith("0.1.0+");
+      expect(siteAuditRelease(SLUG)).toStartWith("0.1.0+");
       let ran = 0;
       const ask = (release: string) =>
         pluginCallOnce(
           ADMIN(),
-          { auditRunId: run.auditRunId, slug: SLUG, label: "pages", release, args: { pages: [] } },
+          {
+            auditRunId: run.auditRunId,
+            slug: SLUG,
+            label: "site",
+            release,
+            args: { pages: [], pageUrlStyle: "directory" },
+          },
           async () => {
             ran += 1;
-            return { findings: [], factBatches: [[`batch of ${release}`]] };
+            return { findings: [{ rule: "r", severity: "info", message: `from ${release}` }] };
           },
         );
-      expect(await ask("0.1.0+a")).toEqual({ findings: [], factBatches: [["batch of 0.1.0+a"]] });
+      const from = (release: string) => ({
+        findings: [{ rule: "r", severity: "info", message: `from ${release}` }],
+      });
+      expect(await ask("0.1.0+a")).toEqual(from("0.1.0+a"));
       await ask("0.1.0+a");
       expect(ran).toBe(1);
-      // The next release's first call plans its own batches.
-      expect(await ask("0.2.0+b")).toEqual({ findings: [], factBatches: [["batch of 0.2.0+b"]] });
+      // The next release answers for itself.
+      expect(await ask("0.2.0+b")).toEqual(from("0.2.0+b"));
       expect(ran).toBe(2);
       expect(await storedCalls(run.auditRunId)).toHaveLength(2);
     } finally {
       await run.remove();
     }
   });
+});
+
+describe("#1843 — a superseded audit stops the plugin's running SQL", () => {
+  it("cancels the statement of a whole-site call whose audit ends while the plugin reads", async () => {
+    const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}cancel`);
+    const lock = new SQL(ADMIN_URL as string);
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let taken: () => void = () => {};
+    const isTaken = new Promise<void>((resolve) => {
+      taken = resolve;
+    });
+    const locked = lock.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx.unsafe('LOCK TABLE "plugin_t1839_reader"."notes" IN ACCESS EXCLUSIVE MODE');
+      taken();
+      await held;
+    });
+    await isTaken;
+    const readers = async () =>
+      (await withSql(
+        (tx) => tx`
+          SELECT pid, wait_event_type AS wait FROM pg_stat_activity
+           WHERE application_name LIKE 'caelo/plugin_storage.list#%' AND state = 'active'`,
+      )) as unknown as { pid: number; wait: string | null }[];
+    try {
+      const args = { pages: [], pageUrlStyle: "directory" as const };
+      const call = pluginCallOnce(
+        ADMIN(),
+        {
+          auditRunId: run.auditRunId,
+          slug: READER,
+          label: "site",
+          release: siteAuditRelease(READER),
+          args,
+        },
+        (signal) => pluginSiteAuditCall(READER, { ...args, runId: run.deployRunId }, signal),
+        { renewMs: 100 },
+      );
+      const outcome = call.then(
+        () => "answered",
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      );
+      // The plugin's read waits on the lock.
+      const deadline = Date.now() + 10_000;
+      while (!(await readers()).some((r) => r.wait === "Lock")) {
+        if (Date.now() > deadline) throw new Error("the plugin's read never waited on the lock");
+        await Bun.sleep(25);
+      }
+      // A newer Stage's audit takes over: this one ends, its calls go.
+      await op("quality_audits.record_result", {
+        auditRunId: run.auditRunId,
+        baseUrl: null,
+        outcome: { kind: "failed", code: "test", message: "superseded by the test" },
+      });
+      // The ledger's next renewal finds the claim gone: the statement ends.
+      expect(await outcome).toContain("cancelled");
+      expect(await readers()).toEqual([]);
+    } finally {
+      release();
+      await locked.catch(() => {});
+      await lock.end();
+      await run.remove();
+    }
+  }, 30_000);
 });

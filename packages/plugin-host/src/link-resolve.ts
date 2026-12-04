@@ -52,6 +52,7 @@ import {
   isPluginDisabled,
   type LoadedPlugin,
   loadedPlugins,
+  ownPass,
   type RenderScope,
   renderInvocation,
   runPluginOperation,
@@ -268,10 +269,11 @@ async function answersOf(
     kept = { mark, answers };
     toAsk = pageIds.filter((id) => !kept?.answers.has(id));
   }
-  // A refill that is kept must be read after its mark: the render pass's
-  // memo (renderId) may hold the plugin's rows from an earlier hook of
-  // this pass, read before the mark — so a kept read gets a pass of its own.
-  const askScope = kept ? { ...scope, renderId: crypto.randomUUID() } : scope;
+  // A refill that is kept must be read after its mark: the pass's memo
+  // (an editor preview's `renderId`, a build's `buildPassId`) may hold the
+  // plugin's rows from an earlier hook of this pass, read before the mark
+  // — so a kept read gets a pass of its own, of the same kind.
+  const askScope = kept ? ownPass(scope) : scope;
   const flightKey = `${lp.pluginId}:${scopeKey}`;
   const running = kept && toAsk.length > 0 ? asksInFlight.get(flightKey) : undefined;
   if (running && !waited) {

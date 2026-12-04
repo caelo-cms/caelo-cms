@@ -109,6 +109,8 @@ export function formatOfferedPluginChanges(offered: OfferedPluginChanges): strin
         : p.changes.length > 0
           ? `changes: ${p.changes.map(formatChange).join("; ")}`
           : p.unchangedSummary,
+      // #1845 — the verdict of CI's measurement of this release, as the card shows it.
+      p.costPerPage[0] ?? null,
       p.problem,
     ].filter((d): d is string => d !== null);
     lines.push(`- ${p.slug} ${p.version}: ${PLUGIN_STATE_WORDS[p.state]}. ${details.join(". ")}`);

@@ -7,14 +7,16 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  type ContentFeedArgs,
   indexCheckedQuery,
   manifestFromDefinition,
+  type PageOutputFacts,
   type PluginAuditHeading,
   type PluginAuditImage,
   type PluginAuditPageFacts,
   type PluginContextTier1,
 } from "@caelo-cms/plugin-sdk";
-import { seoAudit } from "../checks/index.js";
+import { seoFeed } from "../feed.js";
 import seo from "../index.js";
 import { AUDIT_RULES } from "../rule-sets.js";
 import {
@@ -27,7 +29,7 @@ import {
   placeholderFindings,
   shareImageFindings,
 } from "./page-rules.js";
-import { PAGE_AUDIT_RULE, servedPathStyle } from "./pages-check.js";
+import { pagesAuditRule } from "./pages-check.js";
 import { groupAllows } from "./robots-match.js";
 
 const PAGE = "00000000-0000-4000-8000-000000000001";
@@ -217,47 +219,45 @@ describe("share image", () => {
 describe("noindex pages robots.txt hides", () => {
   const ctxWith = (robotsRules: unknown) =>
     ({ cms: { call: async () => ({ robotsRules }) } }) as unknown as PluginContextTier1;
+  const siteInput = (pageUrlStyle: "directory" | "no-extension") => ({
+    pages: [],
+    runId: "00000000-0000-4000-8000-0000000000aa",
+    pageUrlStyle,
+  });
+  const rule = (path: string) => pagesAuditRule(async () => [{ pageId: PAGE, path }]);
 
   it("flags a noindex page whose path search engines may not fetch", async () => {
-    const page = facts({ path: "/de/suche", robots: "noindex" });
-    const blocked = await PAGE_AUDIT_RULE.facts?.(
+    const blocked = await rule("/de/suche").site?.(
       ctxWith([{ userAgents: ["*"], allow: [], disallow: ["/de/suche"] }]),
-      { facts: [page], auditRunId: undefined },
+      siteInput("no-extension"),
     );
     expect(rules(blocked ?? [])).toContain("noindex-blocked");
-    const open = await PAGE_AUDIT_RULE.facts?.(ctxWith([]), {
-      facts: [page],
-      auditRunId: undefined,
-    });
+    const open = await rule("/de/suche").site?.(ctxWith([]), siteInput("no-extension"));
     expect(rules(open ?? [])).not.toContain("noindex-blocked");
   });
 
+  it("reads no robots.txt without a noindex page", async () => {
+    const ctx = {
+      cms: {
+        call: async () => {
+          throw new Error("no read expected");
+        },
+      },
+    } as unknown as PluginContextTier1;
+    expect(await pagesAuditRule(async () => []).site?.(ctx, siteInput("directory"))).toEqual([]);
+  });
+
   it("matches the path a page is served at, in the site's URL style", async () => {
-    const run = async (rules: unknown, served: string) => {
-      const page = facts({
-        path: "/private",
-        robots: "noindex",
-        canonical: { href: `https://example.com${served}`, path: "/private" },
-      });
-      return (
-        (await PAGE_AUDIT_RULE.facts?.(ctxWith(rules), { facts: [page], auditRunId: undefined })) ??
-        []
-      );
-    };
+    const run = async (robots: unknown, style: "directory" | "no-extension") =>
+      (await rule("/private").site?.(ctxWith(robots), siteInput(style))) ?? [];
     const dirOnly = [{ userAgents: ["*"], allow: [], disallow: ["/private/"] }];
     const exact = [{ userAgents: ["*"], allow: [], disallow: ["/private$"] }];
     // Served at /private/: a directory rule hides it, an exact /private$ does not.
-    expect(rules(await run(dirOnly, "/private/"))).toContain("noindex-blocked");
-    expect(rules(await run(exact, "/private/"))).not.toContain("noindex-blocked");
+    expect(rules(await run(dirOnly, "directory"))).toContain("noindex-blocked");
+    expect(rules(await run(exact, "directory"))).not.toContain("noindex-blocked");
     // Served at /private: the other way round.
-    expect(rules(await run(dirOnly, "/private"))).not.toContain("noindex-blocked");
-    expect(rules(await run(exact, "/private"))).toContain("noindex-blocked");
-    expect(
-      servedPathStyle([
-        facts({ path: "/a", canonical: { href: "https://x.example/a/", path: "/a" } }),
-      ]),
-    ).toBe("directory");
-    expect(servedPathStyle([facts({ path: "/a", canonical: null })])).toBeNull();
+    expect(rules(await run(dirOnly, "no-extension"))).not.toContain("noindex-blocked");
+    expect(rules(await run(exact, "no-extension"))).toContain("noindex-blocked");
   });
 
   it("reads groups as RFC 9309 does", () => {
@@ -272,37 +272,51 @@ describe("noindex pages robots.txt hides", () => {
   });
 });
 
-describe("through the audit operation", () => {
-  it("asks for facts and files the page findings of a batch", async () => {
-    // Every family of the audit runs: the topic and structured-data rules
-    // read the plugin's own tables (empty here) and the site's vocabularies.
+describe("through the content feed", () => {
+  it("answers each delivered page's findings, naming the page, without a core read", async () => {
+    // Every family of the audit runs its page part; none reads core content.
     const ctx = {
       cms: {
         call: async (op: string) => {
-          if (op === "pages_seo.overview") return { pages: [], nextCursor: null };
-          if (op === "site_defaults.get_seo") return { robotsRules: [] };
-          if (op === "lists.list") return { lists: [] };
           throw new Error(`unexpected core call ${op}`);
         },
       },
       adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "adminSchema", {
-        list: async () => [],
+        readByKeys: async () => [],
       }),
     } as unknown as PluginContextTier1;
-    const first = await seoAudit(ctx, { pages: [{ pageId: PAGE, path: "/guide" }] }, AUDIT_RULES);
-    expect(first.factBatches).toEqual([[PAGE]]);
-    expect(first.batchPages).toBe("own");
-    const batch = await seoAudit(
-      ctx,
-      {
-        pages: [{ pageId: PAGE, path: "/guide" }],
-        facts: [facts({ headings: [] })],
-        batchPages: "own",
-        auditRunId: "00000000-0000-4000-8000-0000000000aa",
-      },
-      AUDIT_RULES,
-    );
-    expect(rules(batch.findings)).toEqual(["h1-count"]);
-    for (const f of batch.findings) expect(f.fix?.tool).toBeTruthy();
+    const answer = await seoFeed(ctx, {
+      feed: "stage",
+      subscription: "pages",
+      runId: "00000000-0000-4000-8000-0000000000aa",
+      pass: null,
+      pages: [
+        {
+          pageId: PAGE,
+          audit: facts({ headings: [] }),
+          output: {
+            pageId: PAGE,
+            path: "/guide",
+            terms: {},
+            links: [],
+            pageType: null,
+            noindex: false,
+          } as unknown as PageOutputFacts,
+          ownRows: {},
+        },
+      ],
+      removed: [],
+      placementChanges: [],
+      final: false,
+      publishedPageCount: 1,
+      run: { lists: {}, listsByRole: {}, ownTables: {} },
+      more: null,
+    } satisfies ContentFeedArgs);
+    expect(rules(answer.findings ?? [])).toEqual(["h1-count"]);
+    for (const f of answer.findings ?? []) {
+      expect(f.pageId).toBe(PAGE);
+      expect(f.fix?.tool).toBeTruthy();
+    }
+    expect(Object.keys(AUDIT_RULES).length).toBeGreaterThan(0);
   });
 });

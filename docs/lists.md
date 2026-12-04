@@ -833,8 +833,9 @@ provides five neutral hooks:
    shared lists and the pages a query or system source generates are asked
    once per variant and kept for the build, the batch's instances and own
    pages per batch, and every call of one build carries one pass id
-   (`renderId`) so a plugin reads its scope-independent rows once per
-   build. A build never asks without a scope; only a list's source preview
+   (`invocation.buildPassId`, #1843: never a `renderId`, which marks an
+   editor preview and its time budget) so a plugin reads its
+   scope-independent rows once per build. A build never asks without a scope; only a list's source preview
    (`lists.preview_source`) still does (the whole site). A scoped answer must hold the
    whole-site answer's values for every address in the scope (it may
    hold more). Both pass the merged overlays as `ListRenderData.overlays`
@@ -897,8 +898,9 @@ provides five neutral hooks:
    journal row with its chat branch; a snapshot row names the snapshot it
    replaced, so a consumer diffs the two states — `diffListItems` gives the
    per-entry `added | updated {fields, before} | moved | removed`. A plugin
-   reacts through a `changeConsumer` (the `change_journal` grant, and
-   `cms_admin` for core kinds). Plugins read list data through the
+   follows them through the content feed's draft subscriptions (#1843,
+   docs/content-feed.md: lists come with their entries and ids; the
+   `change_journal` and `cms_admin` grants). Plugins read list data through the
    named ops of the `lists` read domain (`lists.list` with
    `includeItems`, `lists.get`, `list_types.list` / `get`,
    `page_types.list` / `get`) and `pages.list_shared_content`
@@ -910,16 +912,16 @@ provides five neutral hooks:
    those pages, so a Stage-audit batch asks about its own pages, #1632).
    A plugin reads rows of its own tables that a change names by
    `anyOf: { id: [...] }`.
-5. **Audit contributions**: a plugin names one of its operations as
-   `auditFindingsOperation` (manifest field; shipped and runtime-installed
-   plugins alike, no capability). Each Stage audit calls it once through
-   the broker as a render (read-only) invocation on the main line — what
-   the staged build was rendered from:
+5. **Audit contributions** (#1843): a plugin's page findings are answers
+   of its content-feed handler (`findings`, each naming one of the call's
+   pages), stored per page; its checks across pages are one call per
+   Stage audit (`siteAuditOperation`, a render invocation on the main
+   line — what the staged build was rendered from):
 
    ```ts
-   // args (PluginAuditFindingsArgs): the published pages of the staged build
-   { pages: { pageId: string; path: string }[] }
-   // returns (pluginAuditFindings, at most 499)
+   // args (PluginSiteAuditArgs): the published pages of the staged build
+   { pages: { pageId: string; path: string }[]; runId: string; pageUrlStyle: "directory" | "no-extension" }
+   // returns (pluginSiteAuditAnswer, at most 499)
    { findings: {
        rule: string;                         // ^[a-z][a-z0-9-]{0,59}$, e.g. "translation-missing"
        severity: "error" | "warning" | "info";
@@ -942,7 +944,7 @@ and garbage-collected after the removal is live, link target without a
 variant → entry hidden + finding, query nodes scoped by variant), its AI
 tools (`translate_chrome`, `apply_translations` with `kind: "addresses"`,
 `set_list_item_visibility`, `list_translation_status`), its
-`audit_findings` contribution and the "Languages" tab in the list editor
+`site_audit` contribution and the "Languages" tab in the list editor
 (`/content/lists/[slug]/languages`). See
 `packages/plugins/international-site/README.md`.
 

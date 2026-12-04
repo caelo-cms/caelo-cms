@@ -3,7 +3,7 @@
 /**
  * The staged site of the scale-gate fixture, rendered the way a build
  * renders it: the fixture builds no Stage, so the audit harnesses
- * (`audit-check.ts`, `audit-attempts.ts`) render its published pages here,
+ * (`audit-feed.ts`) render its published pages here,
  * each with a header menu, the hreflang of its language group, 40
  * paragraphs with five links and a footer.
  */

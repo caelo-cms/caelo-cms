@@ -3,12 +3,14 @@
 import { describe, expect, it } from "bun:test";
 import {
   type CollectionDocInput,
+  type ContentFeedAnswer,
+  type ContentFeedArgs,
   configDefaults,
   indexCheckedQuery,
   manifestFromDefinition,
   type PageOutputFacts,
   type PageOutputModule,
-  type PageOutputObserverArgs,
+  type PlacementChange,
   parseConfigSchema,
   pluginManifest,
 } from "@caelo-cms/plugin-sdk";
@@ -18,8 +20,75 @@ import plugin from "./index.js";
 import { aggregate, isPopularCandidate } from "./learn.js";
 import { type ModuleReportRow, verdictsOf } from "./observe.js";
 
-const observeOp = (ctx: unknown, a: PageOutputObserverArgs) =>
-  (plugin.operations.observe as (c: unknown, x: unknown) => Promise<{ indexed: number }>)(ctx, a);
+/** A Stage's call as the tests write it: the pages' facts, the run, the final call's lists. */
+interface StageCall {
+  readonly runId: string;
+  readonly pages: readonly PageOutputFacts[];
+  readonly removed: readonly string[];
+  readonly placementChanges: readonly PlacementChange[];
+  readonly final: boolean;
+  readonly publishedPageCount: number;
+}
+
+/** The collection handles of a fake context, as core applies an answer to them. */
+interface FakeCollections {
+  readonly collections: Record<
+    string,
+    {
+      replace(
+        field: string,
+        values: readonly string[],
+        docs: readonly CollectionDocInput[],
+      ): Promise<void>;
+      delete(ids: readonly string[]): Promise<void>;
+      upsert(docs: readonly CollectionDocInput[]): Promise<void>;
+      setProfile(profile: unknown): Promise<void>;
+    }
+  >;
+}
+
+/**
+ * The feed handler called as core calls it (each page with its output and
+ * the plugin's settings, which the fake keeps empty), and its answer
+ * stored as core stores it: per collection the replacements, the deletes,
+ * the upserts, the profile.
+ */
+async function observeOp(ctx: unknown, a: StageCall): Promise<ContentFeedAnswer> {
+  const args: ContentFeedArgs = {
+    feed: "stage",
+    subscription: "pages",
+    runId: a.runId,
+    pass: null,
+    pages: a.pages.map((output) => ({
+      pageId: output.pageId,
+      output,
+      settings: { page: {}, modules: {}, contentInstances: {} },
+      ownRows: {},
+    })),
+    removed: a.removed,
+    placementChanges: a.placementChanges,
+    final: a.final,
+    publishedPageCount: a.publishedPageCount,
+    run: { lists: {}, ownTables: {} },
+    more: null,
+  };
+  const answer = (await (plugin.operations.observe as (c: unknown, x: unknown) => Promise<unknown>)(
+    ctx,
+    args,
+  )) as ContentFeedAnswer;
+  const handles = (ctx as FakeCollections).collections;
+  for (const [name, write] of Object.entries(answer.collections ?? {})) {
+    const h = handles[name];
+    if (!h) throw new Error(`answered entries of an undeclared collection ${name}`);
+    for (const r of write.replace ?? [])
+      await h.replace(r.field, r.values, r.docs as unknown as CollectionDocInput[]);
+    if ((write.delete ?? []).length > 0) await h.delete(write.delete ?? []);
+    if ((write.upsert ?? []).length > 0)
+      await h.upsert((write.upsert ?? []) as unknown as CollectionDocInput[]);
+    if (write.profile) await h.setProfile(write.profile);
+  }
+  return answer;
+}
 
 import { buildProfile, linkedPageId } from "./profile.js";
 import { moduleReportWrites, type StoredModuleRow } from "./report.js";
@@ -472,7 +541,7 @@ function fakeCtx() {
     },
     collections: { pages: handle("pages"), anchors: handle("anchors") },
     adminQuery,
-    invocation: { origin: "observer", actorId: "system", stageRunId: "r" },
+    invocation: { origin: "feed", feed: "stage", actorId: "system", stageRunId: "r" },
   };
   return { ctx, collections, calls, coll, tables, writes };
 }
@@ -484,7 +553,7 @@ const linkTexts = (docs: ReadonlyMap<string, CollectionDocInput>): string[] =>
     .map((d) => String(d.values.text))
     .sort();
 
-const args = (pages: PageOutputFacts[], final = false): PageOutputObserverArgs => ({
+const args = (pages: PageOutputFacts[], final = false): StageCall => ({
   runId: "r",
   pages,
   removed: [],
@@ -493,7 +562,7 @@ const args = (pages: PageOutputFacts[], final = false): PageOutputObserverArgs =
   publishedPageCount: 1000,
 });
 
-describe("the observer", () => {
+describe("the feed handler", () => {
   it("writes a page once, and nothing when it comes again unchanged — a footer edit included", async () => {
     const { ctx, calls, coll } = fakeCtx();
     await observeOp(ctx, args([facts()]));
@@ -507,7 +576,7 @@ describe("the observer", () => {
       ),
     });
     const r = await observeOp(ctx, args([footerEdited]));
-    expect(r.indexed).toBe(0);
+    expect(r.collections?.pages?.upsert ?? []).toEqual([]);
     expect(calls.filter((c) => c.op !== "replace" || c.n > 0)).toEqual([]);
   });
 
@@ -534,6 +603,17 @@ describe("the observer", () => {
     // They come back, and the unchanged page is delivered again.
     await observeOp(ctx, args([facts()]));
     expect(linkTexts(coll("anchors"))).toEqual(["Kontakt", "Unser Blog"]);
+  });
+
+  it("takes a page gone out of the index on a call before the final one (Codex on #1845)", async () => {
+    const { ctx, calls, coll } = fakeCtx();
+    await observeOp(ctx, args([facts()]));
+    expect(coll("pages").has("p-preise")).toBe(true);
+    calls.length = 0;
+    // More pages gone than one call takes come first, in calls of their own.
+    await observeOp(ctx, { ...args([], false), removed: ["p-preise"] });
+    expect(calls.some((c) => c.collection === "pages" && c.op === "delete")).toBe(true);
+    expect(coll("pages").has("p-preise")).toBe(false);
   });
 
   it("writes a navigation block again when the index lost its last write with a failed Stage", async () => {
@@ -659,7 +739,7 @@ describe("the module counting report (searchVIU, 2026-11-26)", () => {
       }),
     );
 
-  /** One Stage delivering `pages` in observer calls of `per` pages, as the host batches them. */
+  /** One Stage delivering `pages` in feed calls of `per` pages, as the host batches them. */
   async function stage(
     ctx: unknown,
     runId: string,
@@ -695,7 +775,7 @@ describe("the module counting report (searchVIU, 2026-11-26)", () => {
     const { ctx, writes } = fakeCtx();
     await stage(ctx, "r1", site(60));
     writes.length = 0;
-    // A configuration change re-delivers every page (the observer digest).
+    // A configuration change re-delivers every page (the feed digest's full pass).
     await stage(ctx, "r2", site(60));
     expect(reportWrites(writes)).toEqual([]);
   });

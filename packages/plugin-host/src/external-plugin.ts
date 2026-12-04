@@ -19,6 +19,7 @@ import { z } from "zod";
 import type { PluginHostInfra } from "./dispatch.js";
 import { assertExternalApproval, type ExternalApproval } from "./external-authorization.js";
 import { publicOperationFromManifest } from "./manifest-definition.js";
+import { withoutRemovedDeclarations } from "./removed-declarations.js";
 import { renderPointDefinition } from "./render-points.js";
 import { ExternalDeclarationUnavailableError } from "./runtime-health.js";
 import {
@@ -39,7 +40,10 @@ export function externalPluginDefinition(opts: {
   readonly systemActorId: string;
 }): PluginDefinition<PluginContext> {
   const validation = validatePlugin({
-    manifest: opts.manifest,
+    // #1845 — an approved release that still declares a field #1843
+    // removed runs without it (removed-declarations.ts); the digest below
+    // is taken of the manifest as approved.
+    manifest: withoutRemovedDeclarations(opts.manifest),
     source: opts.source,
     allowExternalCapabilities: true,
     // #1720 — an approved artifact loads; a worker cron croner refuses is
@@ -118,7 +122,8 @@ export function externalPluginDefinition(opts: {
  * What a call is for (#1729 Q10): the caller's explicit kind (a journal
  * batch, a rebuild chunk), else the invocation's origin. A render with a
  * `renderId` is one editor preview pass; any other render (a build, a Stage
- * audit, a link migration) has the build budget.
+ * audit, a link migration) has the build budget, whether or not it names
+ * its pass (`buildPassId`).
  */
 export function sandboxKindOf(context: PluginContext): SandboxKind {
   const explicit = (context as PluginContext & SandboxKindCarrier)[SANDBOX_KIND];
@@ -130,6 +135,9 @@ export function sandboxKindOf(context: PluginContext): SandboxKind {
       return "batch";
     case "render":
       return context.invocation.renderId ? "preview" : "build";
+    // #1843 — a Stage's build delivers inline; a full pass is background work.
+    case "feed":
+      return context.invocation.stageRunId ? "build" : "worker";
     default:
       return "interactive";
   }
@@ -214,20 +222,17 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.editorToolbar ? { editorToolbar: manifest.editorToolbar } : {}),
     requiresPlugins: manifest.requiresPlugins,
     consentPurposes: manifest.consentPurposes,
-    // Epic #1107 — the Stage-audit hook is a manifest field, so a
+    // The Stage audit's whole-site call is a manifest field, so a
     // runtime-installed plugin contributes findings like a shipped one.
-    ...(manifest.auditFindingsOperation
-      ? { auditFindingsOperation: manifest.auditFindingsOperation }
-      : {}),
+    ...(manifest.siteAuditOperation ? { siteAuditOperation: manifest.siteAuditOperation } : {}),
     // #1155 — reviewed manifest data, carried like the panels.
     ...(manifest.bakedData ? { bakedData: manifest.bakedData } : {}),
     ...(manifest.writeHintsOperation ? { writeHintsOperation: manifest.writeHintsOperation } : {}),
     ...(manifest.writeHintsKinds ? { writeHintsKinds: manifest.writeHintsKinds } : {}),
     ...(manifest.agentFilesOperation ? { agentFilesOperation: manifest.agentFilesOperation } : {}),
-    ...(manifest.changeConsumer ? { changeConsumer: manifest.changeConsumer } : {}),
     // Epic #1644 — reviewed manifest data: an installed plugin keeps
-    // configuration, collections, page output and batch jobs like a shipped
-    // one (one plugin model); its observer and batch code run in the sandbox.
+    // configuration, collections, the content feed and batch jobs like a
+    // shipped one (one plugin model); its feed and batch code run in the sandbox.
     ...(manifest.config ? { config: manifest.config } : {}),
     ...(manifest.entityConfig ? { entityConfig: manifest.entityConfig } : {}),
     ...(manifest.configPreviewOperation
@@ -239,7 +244,8 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
       : {}),
     // #1654 — a declaration the gateway runs with core code, like collections.
     ...(manifest.aiChatOperations ? { aiChatOperations: manifest.aiChatOperations } : {}),
-    ...(manifest.pageOutputObserver ? { pageOutputObserver: manifest.pageOutputObserver } : {}),
+    ...(manifest.contentFeed ? { contentFeed: manifest.contentFeed } : {}),
+    ...(manifest.renderOwnRows ? { renderOwnRows: manifest.renderOwnRows } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
     // extension core validates, the private columns published to visitors

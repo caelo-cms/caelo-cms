@@ -130,7 +130,7 @@ async function fixtureManifest(): Promise<PluginManifest> {
     mailUnsubscribe: newsletter.mailUnsubscribe,
     collections: search.collections,
     collectionOperations: search.collectionOperations,
-    pageOutputObserver: search.pageOutputObserver,
+    contentFeed: search.contentFeed,
     batchOperations: search.batchOperations,
     tools: search.tools,
     skills: search.skills,
@@ -148,7 +148,8 @@ async function fixtureManifest(): Promise<PluginManifest> {
     deferralPlaceholders: consent.deferralPlaceholders,
     linkResolveReads: international.linkResolveReads,
     aiChatOperations: assistant.aiChatOperations,
-    changeConsumer: consent.changeConsumer,
+    // #1843 — the render hooks' own rows: consent-manager's.
+    renderOwnRows: consent.renderOwnRows,
     contributes: international.contributes,
     hasShareImages: international.hasShareImages,
     hasStructuredData: seo.hasStructuredData,
@@ -216,24 +217,19 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     });
     expect(calls).toEqual([["pages.list", { limit: 1 }]]);
   },
-  // #1729 — batches and rebuild chunks are host-initiated runs of the
-  // declared operations; the plugin asks about its consumer through ctx.changes.
+  // #1843 — the journal is followed through the content feed's draft
+  // subscriptions: host-initiated calls of the declared handler, carried
+  // like a shipped plugin's.
   change_journal: async () => {
-    const changeConsumer = {
-      operationName: "run",
-      rebuildOperationName: "run",
-      kinds: [],
-      ownTables: ["notes"],
-      lines: "all" as const,
+    const contentFeed = {
+      operation: "run",
+      subscriptions: [
+        { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
+      ],
     };
-    expect(externalDeclarations({ ...probe, changeConsumer }).changeConsumer).toEqual(
-      changeConsumer,
+    expect(externalDeclarations({ ...probe, contentFeed } as never).contentFeed).toEqual(
+      contentFeed,
     );
-    const fake = fakeHandle(["cursorState"], { continuous: true });
-    expect(await sandboxed(`return ctx.changes.cursorState()`, { changes: fake.handle })).toEqual({
-      continuous: true,
-    });
-    expect(fake.calls).toEqual(["cursorState"]);
   },
   cms_admin_schema: async () => {
     const fake = fakeHandle(["list"], [{ id: ID }]);
@@ -313,9 +309,9 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       await sandboxed(
         `return ctx.invocation.origin`,
         {},
-        { origin: "observer", actorId: ID, stageRunId: ID },
+        { origin: "feed", feed: "stage", actorId: ID, stageRunId: ID },
       ),
-    ).toBe("observer");
+    ).toBe("feed");
   },
   background_workers: async () => {
     const workers = (await fixtureManifest()).workers;

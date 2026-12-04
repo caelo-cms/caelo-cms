@@ -50,14 +50,11 @@ const INTL_1255 =
 /** Every (plugin, core op) pair a shipped plugin names, classified. */
 const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classification>>>> = {
   "consent-manager": {
-    "content_instances.list": {
-      measured: ["content_instances.list {ids}", "content_instances.list {moduleIds}"],
-      pending:
-        "FIXME(#1391) the module_changes consumer re-reads the instances of each change through the whole-site reach; the 5-minute scan reads every instance",
-    },
+    // #1843 — its draft-feed handler reads no instance: the feed hands them.
     "modules.list": {
       measured: ["modules.list {moduleIds}"],
-      pending: "FIXME(#1391) the 5-minute scan reads every module",
+      pending:
+        "FIXME(#1391) the list_external_embeds and consent_status tools read every module (the Stage audit's site_audit reads only the pending verdicts' modules)",
     },
     "pages.list": {
       notBackground:
@@ -94,18 +91,19 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
   },
   "international-site": {
-    "content_instances.get": { measured: ["content_instances.get"] },
     "content_instances.list": { pending: LIST_RESOLVE_1270 },
     "content_instances.rendered_on_many": {
       measured: ["content_instances.rendered_on_many"],
     },
-    "deploy.list_runs": { notBackground: "list translation tools report the last Stage" },
     "links.canonicalise_values": { pending: INTL_1255 },
     "list_types.list": { measured: ["list_types.list"] },
     "lists.list": { pending: LIST_RESOLVE_1270 },
     "lists.plugin_source_texts": { measured: ["lists.plugin_source_texts"] },
     "modules.list": { pending: LIST_RESOLVE_1270 },
     "page_module_content.list_for_page": { measured: ["page_module_content.list_for_page"] },
+    "page_module_content.list_for_pages": {
+      measured: ["page_module_content.list_for_pages"],
+    },
     "page_module_content.set": { notBackground: "translate tools write one page's content" },
     "page_types.list": { measured: ["page_types.list"] },
     "pages.duplicate": { notBackground: "the create_variant tool duplicates one page" },
@@ -117,16 +115,13 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
       ],
       pending: LIST_RESOLVE_1270,
     },
-    "quality_audits.staged_pages": {
-      notBackground:
-        "the Stage audit's batch calls read the pages each batch names, by the audit run (#1721)",
-    },
     "pages.list_statuses": { pending: INTL_1255 },
     "pages.refresh_current_path": { measured: ["pages.refresh_current_path"] },
     "pages.resolve_public_urls": { pending: LIST_RESOLVE_1270 },
     "pages.update": { notBackground: "variant tools update the pages they name" },
     "pages_seo.apply_translation": { notBackground: "translate tools write one page's SEO" },
-    // The staleness consumer reads each changed source's meta description.
+    // A translation reads the pages' SEO texts; the draft feed hands its
+    // handler a version's own meta description with the page (#1843).
     "pages_seo.get": { measured: ["pages_seo.get"] },
     "pages_seo.check_share_image": {
       notBackground: "set_locale_share_image checks the image it is given",
@@ -144,7 +139,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
   seo: {
     "lists.list": {
       notBackground:
-        "the topic tools, the write hint after an AI write and the Stage audit read the site's vocabularies (role vocabulary), never in a consumer or cron",
+        "the topic tools and the write hint after an AI write read the site's vocabularies (role vocabulary), never in a consumer or cron; the content feed hands them to its handler as a run input",
     },
     "lists.merge_terms": { notBackground: "the merge_terms tool merges the terms it names" },
     "page_types.list": {
@@ -167,21 +162,17 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
     },
     "pages_seo.overview": {
       notBackground:
-        "the Stage audit reads the staged pages' heads and page types by id (duplicates, structured data), the Owner's overview panel one page of 50",
+        "the Stage audit's one whole-site call reads the staged pages' heads by id (duplicates), the Owner's overview panel one page of 50",
     },
     "pages_seo.share_images": {
       notBackground: "the editor toolbar place reads the shown page's share image",
-    },
-    "quality_audits.staged_pages": {
-      notBackground:
-        "the Stage audit's batch calls read the pages each batch names, by the audit run",
     },
     "site_defaults.get": {
       notBackground: "suggest_internal_links reads the home page the click depth starts at",
     },
     "site_defaults.get_seo": {
       notBackground:
-        "plan_crawler_policy (an AI tool) and the Stage audit read the robots rules, one row; the editor toolbar place reads the base URL for a site-relative canonical",
+        "plan_crawler_policy (an AI tool) and the Stage audit's whole-site call read the robots rules, one row; the editor toolbar place reads the base URL for a site-relative canonical",
     },
   },
   "site-assistant": {
@@ -198,7 +189,7 @@ const PLUGIN_CORE_CALLS: Readonly<Record<string, Readonly<Record<string, Classif
   "site-search": {
     "lists.get": {
       notBackground:
-        "the page-output observer and the Stage audit read the lists the settings name, by id, once per Stage",
+        "the Stage audit reads the lists the settings name, by id, once per Stage (the content feed hands them to the feed handler as run inputs)",
     },
   },
 };

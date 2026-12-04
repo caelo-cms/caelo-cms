@@ -2,7 +2,7 @@
 
 /**
  * Epic #1644 (R1 #1647, R2 #1648) — what a Stage does for page output and
- * collections once its build is recorded: commit the observers' deliveries,
+ * collections once its build is recorded: commit the content feed's deliveries,
  * plan the run's collection releases and start the index job; and what it
  * undoes when the build fails.
  *
@@ -13,6 +13,7 @@
  * that serves an index it did not build.
  */
 
+import { forgetFeedStageRun } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { EMBEDDING_MODEL_IDS, type ExecutionContext, embeddingModel } from "@caelo-cms/shared";
 import { describeError } from "../ai/tools/_describe-error.js";
@@ -98,6 +99,8 @@ export async function afterStageBuild(
   sys: ExecutionContext,
   runId: string,
   failed: readonly FailedObserver[],
+  /** #1843 — plugins the build skipped because they were catching up. */
+  waiting: readonly string[] = [],
 ): Promise<string | null> {
   const vectors = await configuredVectorModels(deps, sys);
   const failures = [
@@ -106,12 +109,13 @@ export async function afterStageBuild(
   ];
   // One transaction, one Stage at a time in build order: the plan (a failed
   // plugin's writes discarded, so it records nothing of the run) and the
-  // commit of what the observers were delivered. A Stage a newer one
+  // commit of what the feed delivered. A Stage a newer one
   // finished before is superseded and records nothing.
   const finished = await execute(deps.registry, deps.adapter, sys, "collections.finish_stage", {
     runId,
     failed: failures.map((f) => ({ pluginId: f.pluginId, error: f.error.slice(0, 2000) })),
     vectorModels: vectors.models,
+    waiting: waiting.filter((id) => !failures.some((f) => f.pluginId === id)),
   });
   if (!finished.ok) {
     // Nothing of the run counts: its writes never reach an index and its
@@ -122,6 +126,9 @@ export async function afterStageBuild(
   const { pending, superseded } = finished.value as { pending: number; superseded: boolean };
   if (superseded)
     return "a newer Stage finished first and indexes these pages; this Stage's search index is superseded";
+  // #1843 — a release waits for a plugin's full pass: the pass's end
+  // starts the run's index job (releaseWaitingCollections), not this Stage.
+  if ((finished.value as { waiting: number }).waiting > 0) return null;
   if (pending === 0) return null;
   // Never fails the Stage: the releases are planned, and a start that went
   // wrong is retried by the scheduler tick's backstop (collections.unstarted_runs).
@@ -138,13 +145,15 @@ export async function afterStageBuild(
   return null;
 }
 
-/** After a failed Stage: its page output never happened, nor what observers wrote from it. */
+/** After a failed Stage: its page output never happened, nor what feed handlers wrote from it. */
 export async function afterFailedStage(
   deps: AdminJobDeps,
   sys: ExecutionContext,
   runId: string,
 ): Promise<void> {
-  for (const op of ["page_output.discard_run", "collections.discard_run_changes"] as const) {
+  // #1843 review (X8) — its content-feed state in the host goes with it.
+  forgetFeedStageRun(runId);
+  for (const op of ["content_feed.discard_run", "collections.discard_run_changes"] as const) {
     const r = await execute(deps.registry, deps.adapter, sys, op, { runId });
     if (!r.ok)
       console.error(`[deploy] could not discard the failed Stage's page output (${op})`, {
