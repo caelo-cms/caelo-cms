@@ -343,4 +343,16 @@ describe("a Stage whose process died (#1845 review)", () => {
     await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
     expect(await leftOf(zombie)).toEqual(none);
   });
+
+  it("drops a failed run that holds only its pending store end (Copilot on #1935)", async () => {
+    // A zero-page build, or one that died after its last delivery: nothing
+    // in the sets, rows, deliveries or findings, only the store's end.
+    const ended = await seedRun("failed", null);
+    await sqlSystem(
+      (tx) =>
+        tx`INSERT INTO stage_page_store_pending (run_id, page_count) VALUES (${ended}::uuid, 0)`,
+    );
+    await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
+    expect(await leftOf(ended)).toEqual(none);
+  });
 });

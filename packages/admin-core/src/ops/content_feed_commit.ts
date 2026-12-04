@@ -429,7 +429,9 @@ function runsOf(table: string) {
 /**
  * #1845 review — the backstop's read ({@link discardOrphanedFeedState}): the
  * runs that failed before their commit, or whose record is gone, and still
- * have feed state. Exported so a test can read its plan.
+ * have feed state in any table {@link discardContentFeedRun} empties (a
+ * build that dies after its last delivery may hold only its pending store
+ * end). Exported so a test can read its plan.
  *
  * Its cost must not depend on the planner's mood. Every check of a
  * candidate is a correlated scalar subquery with `LIMIT 1`, which Postgres
@@ -450,6 +452,9 @@ export function orphanedRunsStatement() {
       UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
       UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
       UNION SELECT run_id FROM ${runsOf("plugin_feed_findings_pending")} f
+      UNION SELECT run_id FROM ${runsOf("plugin_module_count_pending")} m
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_run_plugins")} p
+      UNION SELECT run_id FROM ${runsOf("stage_page_store_pending")} e
     )
     SELECT c.run_id::text AS run_id FROM candidates c
     WHERE coalesce((SELECT d.status FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1), 'gone')
