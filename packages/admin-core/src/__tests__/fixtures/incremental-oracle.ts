@@ -70,6 +70,8 @@ export class OracleSite {
   layoutId = "";
   root = "";
   stagingTargetId = "";
+  /** The staging target's address, which the oracle's own target takes. */
+  oracleBaseUrl = "";
   readonly #restore: (() => Promise<void>)[] = [];
 
   private constructor(
@@ -108,16 +110,20 @@ export class OracleSite {
     }
     resetCollectionStores();
     site.#restore.push(async () => resetCollectionStores());
-    site.stagingTargetId = (
-      (await site.sql((tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE name = 'staging'`)) as {
-        id: string;
-      }[]
-    )[0]?.id as string;
+    const [staging] = (await site.sql(
+      (tx) =>
+        tx`SELECT id::text AS id, base_url FROM deploy_targets WHERE name = 'staging'`,
+    )) as { id: string; base_url: string }[];
+    site.stagingTargetId = staging?.id as string;
+    // The oracle builds for the staging target's address: the content feed
+    // hashes every page with the hosts the build serves (#1845).
+    site.oracleBaseUrl = staging?.base_url as string;
     await site.sql(
       (tx) => tx`
         INSERT INTO deploy_targets (id, name, env, out_dir, base_url, robots_default)
-        VALUES (${ORACLE_TARGET_ID}::uuid, ${`${prefix}-oracle`}, 'staging', 'output/oracle', ${BASE}, 'noindex')
-        ON CONFLICT (id) DO NOTHING`,
+        VALUES (${ORACLE_TARGET_ID}::uuid, ${`${prefix}-oracle`}, 'staging', 'output/oracle',
+                ${site.oracleBaseUrl}, 'noindex')
+        ON CONFLICT (id) DO UPDATE SET base_url = EXCLUDED.base_url`,
     );
     return site;
   }
@@ -419,7 +425,7 @@ export class OracleSite {
       name: "oracle",
       env: "staging",
       outDir: "output/oracle",
-      baseUrl: BASE,
+      baseUrl: this.oracleBaseUrl,
       robotsDefault: "noindex",
     };
     // As a Stage runs it: the generator in its own process, its plugin calls

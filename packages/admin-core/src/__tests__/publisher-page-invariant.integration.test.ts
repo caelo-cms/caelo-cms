@@ -238,8 +238,9 @@ async function stageAndPublish(
   if (incremental) {
     await asSystem(
       (tx) => tx`
-        INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
-        VALUES (${runId}::uuid, ${incremental.targetId}::uuid, ${SYSTEM.actorId}::uuid, 'running', now())`,
+        INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, plugin_problems)
+        VALUES (${runId}::uuid, ${incremental.targetId}::uuid, ${SYSTEM.actorId}::uuid, 'running', now(),
+                '[]'::jsonb)`,
     );
     // As deploy.trigger does with the staging publication held.
     await ok("stage_build.drain_changes", { targetId: incremental.targetId });
