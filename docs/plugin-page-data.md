@@ -98,9 +98,9 @@ plugin_id, source, source_digest, site_language, template)`,
 `deploy_source_regions(run_id, plugin_id, source, page_id, tpl_hash,
 key_value)` and `deploy_runs.source_template_run_id` (migration 1050).
 `tplHash` is the first 16 hex digits of sha256 over source, declaration
-digest, site language and template. An incremental build stores the
-regions it rendered and carries the others forward from the target's last
-template run. Publish live copies the staged run's
+digest, site language and template. A build renders every page of its
+target (#1812), so its run stores every region its files carry. Publish
+live copies the staged run's
 `source_template_run_id` onto the production run (`deploy-promote.ts`).
 
 **Fingerprint.** A region counts in the page's plugin fingerprint, never in

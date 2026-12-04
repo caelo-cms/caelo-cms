@@ -26,7 +26,7 @@ import {
   regionEntryKeys,
   sourceTemplateHash,
 } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
+import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
   neutraliseSourceMarkers,
   type PluginSourceEntry,
@@ -148,17 +148,13 @@ export class PageDataRegions {
 
   /**
    * Store the build's regions with run `runId`, and name the run as its
-   * own template run. An incremental build renders only some pages: the
-   * regions of the others are the previous build's of the target, carried
-   * forward, since their files are that build's.
+   * own template run. A build renders every page of its target (#1812), so
+   * the run holds every region its files carry.
    */
   async store(
     tx: TransactionRunner,
     args: {
       readonly runId: string;
-      readonly targetId: string;
-      /** The pages this build rendered; null = every page (a full build). */
-      readonly renderedPageIds: readonly string[] | null;
     },
   ): Promise<void> {
     const templates = [...this.#templates];
@@ -199,48 +195,8 @@ export class PageDataRegions {
         ON CONFLICT DO NOTHING
       `);
     }
-    if (args.renderedPageIds !== null) {
-      await this.#carryForward(tx, args.runId, args.targetId, args.renderedPageIds);
-    }
     await tx.execute(sql`
       UPDATE deploy_runs SET source_template_run_id = id WHERE id = ${args.runId}::uuid
-    `);
-  }
-
-  /** An incremental build: the regions of the pages it left alone, from the target's last build. */
-  async #carryForward(
-    tx: TransactionRunner,
-    runId: string,
-    targetId: string,
-    rendered: readonly string[],
-  ): Promise<void> {
-    const prev = (await tx.execute(sql`
-      SELECT source_template_run_id::text AS run
-      FROM deploy_runs
-      WHERE target_id = ${targetId}::uuid AND status = 'succeeded' AND build_id IS NOT NULL
-        AND source_template_run_id IS NOT NULL AND id <> ${runId}::uuid
-      ORDER BY finished_at DESC NULLS LAST, started_at DESC
-      LIMIT 1
-    `)) as unknown as { run: string }[];
-    const from = prev[0]?.run;
-    if (from === undefined) return;
-    await tx.execute(sql`
-      INSERT INTO deploy_source_templates
-        (run_id, tpl_hash, plugin_id, source, source_digest, site_language, template)
-      SELECT ${runId}::uuid, t.tpl_hash, t.plugin_id, t.source, t.source_digest, t.site_language, t.template
-      FROM deploy_source_templates t
-      WHERE t.run_id = ${from}::uuid
-        AND EXISTS (SELECT 1 FROM deploy_source_regions r
-                    WHERE r.run_id = t.run_id AND r.tpl_hash = t.tpl_hash
-                      AND NOT (r.page_id = ANY(${uuidArray(rendered)})))
-      ON CONFLICT DO NOTHING
-    `);
-    await tx.execute(sql`
-      INSERT INTO deploy_source_regions (run_id, plugin_id, source, page_id, tpl_hash, key_value)
-      SELECT ${runId}::uuid, r.plugin_id, r.source, r.page_id, r.tpl_hash, r.key_value
-      FROM deploy_source_regions r
-      WHERE r.run_id = ${from}::uuid AND NOT (r.page_id = ANY(${uuidArray(rendered)}))
-      ON CONFLICT DO NOTHING
     `);
   }
 }

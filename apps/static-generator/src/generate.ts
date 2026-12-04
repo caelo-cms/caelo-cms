@@ -1693,7 +1693,7 @@ async function buildSite(
 
   // Epic #1893 — the regions' templates stay with the run (page-data-regions.ts).
   if (regions?.active) {
-    await regions.store(tx, { runId, targetId: target.id, renderedPageIds: pagesToBuild });
+    await regions.store(tx, { runId });
   }
 
   const manifest = {
