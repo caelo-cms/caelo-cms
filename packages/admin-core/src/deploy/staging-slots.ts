@@ -351,10 +351,13 @@ export class GcsSlotSync {
         metadata: { cacheControl: "no-store" },
       }),
     );
-    // #1883 — the slot is complete: a stopped sync's checkpoint goes.
-    await bucketWrite(this.#bucket.name, () =>
-      this.#bucket.file(partialSlotKey(this.#location)).delete({ ignoreNotFound: true }),
-    );
+    // #1883 — the slot is complete: a checkpoint of it (a stopped sync's,
+    // or this one's) goes.
+    if (this.#partial !== null || this.#runId !== null) {
+      await bucketWrite(this.#bucket.name, () =>
+        this.#bucket.file(partialSlotKey(this.#location)).delete({ ignoreNotFound: true }),
+      );
+    }
     return {
       location: this.#location,
       written: this.#written,
