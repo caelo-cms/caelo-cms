@@ -8,9 +8,10 @@
  * run record), so only a discard drops them; the failure path of a dead
  * process never runs. The orphan sweep that fails such a run now drops what
  * its build wrote for the feed in the same transaction, and the start of
- * every site build drops the sets of failed runs that no store row names
- * (the backstop), keeping what the store names and what running or
- * succeeded runs wrote.
+ * every site build drops what a run that failed before its commit left
+ * (the backstop), keeping what the store names and what running,
+ * succeeded or committed runs wrote. A committed run is not even read: its
+ * named sets would cost every build's start a read of each set's row.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -19,6 +20,8 @@ import { definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { sql } from "drizzle-orm";
+import { orphanedFeedStateStatement } from "../ops/content_feed_commit.js";
 import { beginRunInTx, failRunIfOrphanedInTx } from "../ops/deploy-run-lifecycle.js";
 import { registerAdminOps } from "../register.js";
 import {
@@ -194,10 +197,12 @@ describe("a Stage whose process died (#1845 review)", () => {
     );
   });
 
-  it("the next site build's start drops the sets of failed runs that no store row names", async () => {
+  it("the next site build's start drops the sets of runs that failed before their commit", async () => {
     const failed = await seedRun("failed", null);
     await seedSets(failed);
-    // A failed run whose commit ran: the store names its set, which stays.
+    // A failed run whose commit ran (its record lost its commit row here,
+    // as a deleted run's would): one set the store names says it committed,
+    // and it is left alone.
     const committedThenFailed = await seedRun("failed", null);
     const named = crypto.randomUUID();
     await sqlSystem((tx) =>
@@ -205,7 +210,6 @@ describe("a Stage whose process died (#1845 review)", () => {
         { pageId: named, sourceHash: HASH, factsHash: HASH, facts: {}, auditHash: HASH, audit: {} },
       ]),
     );
-    await seedSets(committedThenFailed);
     // A succeeded Stage's sets, and those of a Stage still running.
     const succeeded = await sqlSystem((tx) => seedStageRun(tx, SYSTEM_ACTOR_ID));
     await sqlSystem((tx) =>
@@ -260,5 +264,44 @@ describe("a Stage whose process died (#1845 review)", () => {
         }[],
     );
     expect(store.map((r) => r.page_id)).toEqual([named]);
+  });
+
+  it("a run that committed and then failed is not read by the backstop (review round 3)", async () => {
+    // Its commit named 2,000 sets; a DELETE over them read every set's row
+    // at every build's start.
+    const committed = await seedRun("failed", null);
+    await sqlSystem(async (tx) => {
+      await seedStoredPages(
+        tx,
+        committed,
+        Array.from({ length: 2000 }, () => ({
+          pageId: crypto.randomUUID(),
+          sourceHash: HASH,
+          factsHash: HASH,
+          facts: { texts: ["x".repeat(400)] },
+          auditHash: HASH,
+          audit: {},
+        })),
+      );
+      await tx`INSERT INTO stage_output_commits (run_id, started_at) VALUES (${committed}::uuid, now())`;
+    });
+    const [plan] = (await adapter.withAdminTransaction(SYS, (tx) =>
+      tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${orphanedFeedStateStatement()}`),
+    )) as unknown as { "QUERY PLAN": { Plan: Record<string, number> }[] }[];
+    const top = plan?.["QUERY PLAN"][0]?.Plan ?? {};
+    const buffers = (top["Shared Hit Blocks"] ?? 0) + (top["Shared Read Blocks"] ?? 0);
+    // A probe of each table's key per run, not the 2,000 named sets.
+    expect(buffers).toBeLessThan(300);
+    expect((await leftOf(committed)).stage_page_fact_sets).toBe(2000);
+  });
+
+  it("drops the pending rows of a run that failed before its commit (a zombie build)", async () => {
+    // The sweep marked it failed while its process lived on; it wrote on,
+    // then died before its commit: no sets, but rows, deliveries, findings.
+    const zombie = await seedRun("failed", null);
+    await seedPending(zombie);
+    await sqlSystem((tx) => tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${zombie}::uuid`);
+    await adapter.withAdminTransaction(SYS, (tx) => tx.execute(orphanedFeedStateStatement()));
+    expect(await leftOf(zombie)).toEqual(none);
   });
 });

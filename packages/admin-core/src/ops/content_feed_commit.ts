@@ -412,37 +412,83 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
   return true;
 }
 
+/** The runs a table's rows name, one probe of its key per run (a loose index scan). */
+function runsOf(table: string) {
+  const t = sql.raw(table);
+  return sql`(
+    WITH RECURSIVE runs(run_id) AS (
+      (SELECT run_id FROM ${t} ORDER BY run_id LIMIT 1)
+      UNION ALL
+      SELECT (SELECT x.run_id FROM ${t} x WHERE x.run_id > runs.run_id ORDER BY x.run_id LIMIT 1)
+      FROM runs WHERE runs.run_id IS NOT NULL
+    )
+    SELECT run_id FROM runs WHERE run_id IS NOT NULL
+  )`;
+}
+
 /**
- * #1845 review — the backstop for facts sets nothing will commit or
- * discard any more: those of a run that failed (or whose record is gone)
- * that no store row names. A failed run's sets go with its discard
- * ({@link discardContentFeedRun}: its failure path, and the orphan sweep for
- * a build whose process died); this catches a build that wrote on after it
- * was marked failed, and a failure path that died before its discard. A
- * succeeded run's commit names every set it wrote (`commitStore`), and a
- * running run is still writing: neither is touched.
+ * #1845 review — the backstop's statement ({@link discardOrphanedFeedState}).
+ * Exported so a test can read its plan.
+ */
+export function orphanedFeedStateStatement() {
+  return sql`
+    WITH candidates AS (
+      SELECT run_id FROM ${runsOf("stage_page_fact_sets")} s
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
+      UNION SELECT run_id FROM ${runsOf("plugin_feed_findings_pending")} f
+    ), dead AS (
+      SELECT c.run_id FROM candidates c LEFT JOIN deploy_runs d ON d.id = c.run_id
+      WHERE (d.id IS NULL OR d.status = 'failed')
+        -- A Stage that committed and failed afterwards: the store names its
+        -- sets, and its commit and discard dropped the rest.
+        AND NOT EXISTS (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id)
+        -- A run whose record is gone, with it its commit's: one named set
+        -- (the first probed, as a rule) says it committed.
+        AND NOT EXISTS (
+          SELECT 1 FROM stage_page_fact_sets s JOIN stage_page_facts f
+            ON f.page_id = s.page_id AND f.run_id = s.run_id
+          WHERE s.run_id = c.run_id
+        )
+    ), rows_pending AS (
+      DELETE FROM plugin_feed_rows_pending p USING dead WHERE p.run_id = dead.run_id
+    ), deliveries AS (
+      DELETE FROM plugin_feed_delivery_pending p USING dead WHERE p.run_id = dead.run_id
+    ), findings AS (
+      DELETE FROM plugin_feed_findings_pending p USING dead WHERE p.run_id = dead.run_id
+    ), counts AS (
+      DELETE FROM plugin_module_count_pending p USING dead WHERE p.run_id = dead.run_id
+    ), run_plugins AS (
+      DELETE FROM plugin_feed_run_plugins p USING dead WHERE p.run_id = dead.run_id
+    ), store_end AS (
+      DELETE FROM stage_page_store_pending p USING dead WHERE p.run_id = dead.run_id
+    )
+    DELETE FROM stage_page_fact_sets s USING dead WHERE s.run_id = dead.run_id
+  `;
+}
+
+/**
+ * #1845 review — the backstop for feed state nothing will commit or
+ * discard any more: what a run that failed before it committed (or whose
+ * record is gone) wrote for the content feed, its facts sets above all,
+ * which have no foreign key. A failed run's state goes with its discard
+ * ({@link discardContentFeedRun}: its failure path, and the orphan sweep
+ * for a build whose process died); this catches a build that wrote on
+ * after the sweep marked it failed and then died before its commit, and a
+ * failure path that died before its discard.
+ *
+ * Never read: a running run (it is still writing), a succeeded one, and
+ * one that committed (`stage_output_commits`), whose sets the store names.
+ * Reading those again at every build would read every named set's row: a
+ * DELETE cannot use an index-only scan, about 400 MB per build start at
+ * 50,000 pages (review round 3).
  *
  * One statement, run at the start of each site build: the runs come from
- * the sets' own key (a loose index scan, one probe per run that has sets),
- * never from a scan of the sets. A run that failed after its commit keeps
- * the sets the store names, and its named sets are probed again each time.
+ * each table's own key (a loose index scan, one probe per run), never from
+ * a scan of the rows.
  */
-export async function discardOrphanedFactSets(tx: TransactionRunner): Promise<void> {
-  await tx.execute(sql`
-    WITH RECURSIVE runs(run_id) AS (
-      (SELECT run_id FROM stage_page_fact_sets ORDER BY run_id LIMIT 1)
-      UNION ALL
-      SELECT (SELECT s.run_id FROM stage_page_fact_sets s WHERE s.run_id > runs.run_id
-              ORDER BY s.run_id LIMIT 1)
-      FROM runs WHERE runs.run_id IS NOT NULL
-    ), dead AS (
-      SELECT runs.run_id FROM runs LEFT JOIN deploy_runs d ON d.id = runs.run_id
-      WHERE runs.run_id IS NOT NULL AND (d.id IS NULL OR d.status = 'failed')
-    )
-    DELETE FROM stage_page_fact_sets s USING dead
-    WHERE s.run_id = dead.run_id
-      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
-  `);
+export async function discardOrphanedFeedState(tx: TransactionRunner): Promise<void> {
+  await tx.execute(orphanedFeedStateStatement());
 }
 
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */

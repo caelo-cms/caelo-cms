@@ -48,7 +48,7 @@ import {
   renewStagingSlotPin,
 } from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
-import { discardContentFeedRun, discardOrphanedFactSets } from "./content_feed_commit.js";
+import { discardContentFeedRun, discardOrphanedFeedState } from "./content_feed_commit.js";
 
 /** What a run that died mid-build says, and what to do about it. */
 export const ORPHANED_RUN_MESSAGE =
@@ -244,9 +244,9 @@ export async function beginRunInTx(
   for (const { id } of running) {
     if ((await failRunIfOrphanedInTx(tx, id)) !== null) orphanedRunIds.push(id);
   }
-  // #1845 review — and facts sets a failed run left behind (a site build's
-  // start; the scheduler tick's plugin-data builds write none).
-  if (input.buildKind === "site") await discardOrphanedFactSets(tx);
+  // #1845 review — and the feed state a run that failed before its commit
+  // left behind (a site build's start; the tick's plugin-data builds write none).
+  if (input.buildKind === "site") await discardOrphanedFeedState(tx);
   await tx.execute(sql`
     INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, render_fingerprint,
                              caelo_version, plugin_problems, build_kind, base_run_id,
