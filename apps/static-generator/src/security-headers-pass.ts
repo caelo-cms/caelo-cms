@@ -52,7 +52,33 @@ interface BlockerPages {
 
 const URL_IN_CSS_RE = /url\(\s*['"]?((?:https?:)?\/\/[^'")\s]+)/gi;
 const IMPORT_IN_CSS_RE = /@import\s+(?:url\(\s*)?['"]?((?:https?:)?\/\/[^'")\s;]+)/gi;
-const FONT_FACE_RE = /@font-face\s*\{[^}]*\}/gi;
+const FONT_FACE_OPEN_RE = /@font-face\s*\{/gi;
+
+/**
+ * The `@font-face { … }` blocks of `css` and the CSS around them. A block
+ * ends at its first `}`: a font face nests nothing.
+ *
+ * The `}` is found by index, not by a pattern over the whole block: such a
+ * pattern reads on to the end of the sheet from every `@font-face {` that
+ * is never closed, which is quadratic in the sheet's size.
+ */
+function splitFontFaces(css: string): { readonly faces: readonly string[]; readonly rest: string } {
+  const faces: string[] = [];
+  const around: string[] = [];
+  let cursor = 0;
+  FONT_FACE_OPEN_RE.lastIndex = 0;
+  for (let open = FONT_FACE_OPEN_RE.exec(css); open !== null; open = FONT_FACE_OPEN_RE.exec(css)) {
+    const close = css.indexOf("}", FONT_FACE_OPEN_RE.lastIndex);
+    // No `}` after this block's `{` means none after a later block's either.
+    if (close === -1) break;
+    faces.push(css.slice(open.index, close + 1));
+    around.push(css.slice(cursor, open.index));
+    cursor = close + 1;
+    FONT_FACE_OPEN_RE.lastIndex = cursor;
+  }
+  around.push(css.slice(cursor));
+  return { faces, rest: around.join("") };
+}
 
 const EXECUTABLE_SCRIPT_TYPES: ReadonlySet<string> = new Set([
   "",
@@ -117,11 +143,13 @@ export class CspScanner {
   #css(css: string): void {
     if (!css.includes("url(") && !css.includes("@import")) return;
     for (const m of css.matchAll(IMPORT_IN_CSS_RE)) this.#source("style", m[1]);
-    for (const face of css.matchAll(FONT_FACE_RE)) {
-      for (const m of face[0].matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
+    const { faces, rest } = splitFontFaces(css);
+    for (const face of faces) {
+      for (const m of face.matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
     }
-    const rest = css.replace(FONT_FACE_RE, "").replace(IMPORT_IN_CSS_RE, "");
-    for (const m of rest.matchAll(URL_IN_CSS_RE)) this.#source("img", m[1]);
+    for (const m of rest.replace(IMPORT_IN_CSS_RE, "").matchAll(URL_IN_CSS_RE)) {
+      this.#source("img", m[1]);
+    }
   }
 
   #blocker(kind: CspBlocker["kind"], detail: string, page: string): void {
