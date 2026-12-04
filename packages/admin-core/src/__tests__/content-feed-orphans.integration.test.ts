@@ -290,10 +290,10 @@ describe("a Stage whose process died (#1845 review)", () => {
   it("a run that committed and then failed is not read by the backstop (review round 3)", async () => {
     // Its commit named its sets; a DELETE over them read every set's row
     // at every build's start. What the backstop reads must not grow with
-    // them, whatever plan the planner picks: measured with and without
-    // sequential scans (main's query index gate runs every test with them
-    // off, and picked a join over every named set there), after ANALYZE,
-    // at 2,000 and at 20,000 named sets.
+    // them, whatever plan the planner picks: measured after ANALYZE, at
+    // 2,000 and at 20,000 named sets, in the plan mode the suite runs in
+    // (the test shards with sequential scans, the query index gate without
+    // them; the first version picked a join over every named set there).
     const committed = await seedRun("failed", null);
     await sqlSystem(
       (tx) =>
@@ -316,23 +316,20 @@ describe("a Stage whose process died (#1845 review)", () => {
       );
       await analyze();
     };
-    const read = async (seqscan: "on" | "off") => {
-      const [plan] = (await adapter.withAdminTransaction(SYS, async (tx) => {
-        await tx.execute(sql.raw(`SET LOCAL enable_seqscan = ${seqscan}`));
-        return tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${orphanedRunsStatement()}`);
-      })) as unknown as { "QUERY PLAN": { Plan: Record<string, number> }[] }[];
+    const read = async () => {
+      const [plan] = (await adapter.withAdminTransaction(SYS, (tx) =>
+        tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${orphanedRunsStatement()}`),
+      )) as unknown as { "QUERY PLAN": { Plan: Record<string, number> }[] }[];
       const top = plan?.["QUERY PLAN"][0]?.Plan ?? {};
       return (top["Shared Hit Blocks"] ?? 0) + (top["Shared Read Blocks"] ?? 0);
     };
     await name(2000);
-    const at2k = { on: await read("on"), off: await read("off") };
+    const at2k = await read();
     await name(18000);
-    const at20k = { on: await read("on"), off: await read("off") };
-    for (const mode of ["on", "off"] as const) {
-      // A key lookup or two per run: the same at ten times the sets.
-      expect(at20k[mode]).toBeLessThanOrEqual(at2k[mode] + 10);
-      expect(at20k[mode]).toBeLessThan(200);
-    }
+    const at20k = await read();
+    // A key lookup or two per run: the same at ten times the sets.
+    expect(at20k).toBeLessThanOrEqual(at2k + 10);
+    expect(at20k).toBeLessThan(200);
     await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
     expect((await leftOf(committed)).stage_page_fact_sets).toBe(20000);
   }, 120_000);
