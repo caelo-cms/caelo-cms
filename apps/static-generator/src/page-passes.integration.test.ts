@@ -73,13 +73,20 @@ const SYSTEM: ExecutionContext = {
  * in-process memo answered it; a Stage's own generator process has no such
  * memo and parsed it, six passes more (79).
  *
- * 72 since the third #1929 review: the plugin scripts and data go where the
- * layout's own body ends only when every part of the page ends in content
- * there, so each part's end is read on a page that gets them; on a Stage
- * after another that is the stored verdict's lookup, one hash of the
- * module's render.
+ * 72 with the third #1929 review: the plugin scripts and data go at the
+ * composer's mark of the layout's own body end, and only where every part
+ * of the page ends in content there. Inserting the mark is one pass (this
+ * page has no module script to share the insertion with), reading each
+ * part's end is one stored-verdict lookup (a hash of the module's render),
+ * and the search for the page's last `</body>` (two regex scans) became one
+ * search for the mark.
+ *
+ * 59 with #1845 (merged into #1929 at fc59474c9): a Stage no plugin
+ * subscribes to has no content feed, so the page-output pass (three
+ * hashes, two serialisations, a parse) and the placement stamps it needed
+ * (put on in compose, stripped in compose and before the write) are gone.
  */
-const PAGE_PASS_BUDGET = 72;
+const PAGE_PASS_BUDGET = 59;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**
