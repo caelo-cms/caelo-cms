@@ -90,13 +90,24 @@ export function judge(result: StageTimeResult, budget: StageTimeBudget): string[
   return out;
 }
 
+/** How many runs `--record` needs at least (see the file header). */
+export const MIN_RECORD_RUNS = 5;
+
 /** The budget from several jobs' results (the highest median, a tolerance from the spread). */
 export function record(
   results: readonly StageTimeResult[],
   names: readonly string[],
 ): StageTimeBudget {
+  // The budget is the highest median of several runners; from fewer than
+  // five, one noisy run would set it (and the spread, which sets the
+  // tolerance, would be too narrow to mean anything).
+  if (results.length < MIN_RECORD_RUNS) {
+    throw new Error(
+      `--record needs at least five runs (${MIN_RECORD_RUNS}), each from its own runner; got ${results.length}`,
+    );
+  }
   const pages = results[0]?.pages ?? 0;
-  if (results.length === 0 || results.some((r) => r.pages !== pages)) {
+  if (results.some((r) => r.pages !== pages)) {
     throw new Error("--record needs results of one page count");
   }
   const perPage = {} as Record<keyof StageTimes, number>;

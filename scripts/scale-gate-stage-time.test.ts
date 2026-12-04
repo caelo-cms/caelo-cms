@@ -51,13 +51,34 @@ describe("the timed full Stage", () => {
 
   it("records the highest median and a tolerance from the spread, at least 15 %", () => {
     const b = record(
-      [result(20, 15, 4), result(22, 16, 4.4), result(21, 15.5, 4.2)],
-      ["a", "b", "c"],
+      [
+        result(20, 15, 4),
+        result(22, 16, 4.4),
+        result(21, 15.5, 4.2),
+        result(20.5, 15.2, 4.1),
+        result(21.5, 15.8, 4.3),
+      ],
+      ["a", "b", "c", "d", "e"],
     );
     expect(b.perPage).toEqual({ stage: 22, generator: 16, compose: 4.4 });
     expect(b.tolerance).toBe(0.15);
-    const wide = record([result(20, 15, 4), result(30, 15, 4)], ["a", "b"]);
+    const wide = record(
+      [
+        result(20, 15, 4),
+        result(30, 15, 4),
+        result(25, 15, 4),
+        result(22, 15, 4),
+        result(28, 15, 4),
+      ],
+      ["a", "b", "c", "d", "e"],
+    );
     expect(wide.tolerance).toBe(0.5);
+  });
+
+  it("refuses to record from fewer than five runs, so one noisy run cannot set the budget", () => {
+    const four = [result(20, 15, 4), result(21, 15, 4), result(22, 15, 4), result(23, 15, 4)];
+    expect(() => record(four, ["a", "b", "c", "d"])).toThrow("five");
+    expect(() => record([result(20, 15, 4)], ["a"])).toThrow("five");
   });
 
   it("has a recorded budget for the fixture's 3,620 pages", () => {
