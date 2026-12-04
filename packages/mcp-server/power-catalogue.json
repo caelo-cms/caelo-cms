@@ -2266,7 +2266,7 @@
     },
     {
       "name": "get_caelo_update",
-      "description": "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Use to explain what happened or why it stopped.",
+      "description": "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Also lists what the newest offered release changes of the site's shipped plugins (new permissions, declarations) and whether the Owner approved that ahead. Use to explain what happened, why it stopped, or what installing the next update will ask.",
       "inputSchema": {
         "type": "object",
         "properties": {
