@@ -18,6 +18,7 @@ import {
   collectBuildAssets,
   loadedPlugins,
   MAIN_RENDER,
+  type PluginClientAsset,
   resetPluginHost,
   resolveListSources,
   resolveVisitorConsentRule,
@@ -27,6 +28,16 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import { type ExecutionContext, pluginValueOf } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
+
+/**
+ * The build's consent data block as plain JSON text: the block escapes
+ * `<`, `/`, quotes and more so it stays inert in the page (#1929 review);
+ * parsed and written again, it reads as the value it carries.
+ */
+function plainData(assets: ReadonlyArray<PluginClientAsset>): string {
+  const data = assets.find((a) => a.kind === "data")?.content;
+  return data === undefined ? "" : JSON.stringify(JSON.parse(data));
+}
 
 /** Entries with their plugin values unwrapped (#1729: checked values stay the plugin's until they land). */
 function plainEntries<T extends { id: string; values: Readonly<Record<string, unknown>> }>(
@@ -390,7 +401,7 @@ describe("#451 — consent-manager", () => {
     expect(js?.content).not.toContain('"key":"functional"');
     expect(js?.content).not.toContain('"key":"analytics"');
     expect(js?.content).toContain('"policyVersion":1');
-    expect(js?.content).toContain("/api/plugin/consent-manager/record_consent");
+    expect(plainData(assets)).toContain("/api/plugin/consent-manager/record_consent");
     // Hidden before first paint, revealed by the runtime — the other
     // way round flashes the banner for everyone who already answered.
     expect(css?.content).toContain("[data-consent-banner]{display:none}");
@@ -500,7 +511,7 @@ describe("#451 — consent-manager", () => {
     expect(v.policyVersion).toBe(versionBefore + 1);
 
     const assets = await collectBuildAssets(MAIN_RENDER);
-    const js = assets.find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(assets);
     expect(js).toContain("googletagmanager.com/gtag/js?id=G-T451ABC");
     // Its cookies ride along so a withdrawal can delete them (#1136).
     expect(js).toContain('{"name":"_ga_","prefix":true}');
@@ -554,8 +565,7 @@ describe("#451 — consent-manager", () => {
     });
     if (!scoped.ok) throw new Error(JSON.stringify(scoped.error));
     expect(await policyVersion()).toBe(v0 + 1);
-    const js =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(await collectBuildAssets(MAIN_RENDER));
     // The page id is resolved to its path at build time (#1138).
     expect(js).toContain('"include":["/t451-page"]');
     expect(js).toContain('"locales":["de"]');
@@ -566,8 +576,7 @@ describe("#451 — consent-manager", () => {
       tags: [{ name: "GA4", scope: { templateIds: [templateId] } }],
     });
     if (!byTemplate.ok) throw new Error(JSON.stringify(byTemplate.error));
-    const js2 =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js2 = plainData(await collectBuildAssets(MAIN_RENDER));
     expect(js2).toContain('"include":["/t451-page"]');
 
     // An unknown page is refused at the call, not silently ignored.
@@ -646,8 +655,7 @@ describe("#451 — consent-manager", () => {
       if (!tag) throw new Error(`${NAME} is not listed`);
       return tag;
     };
-    const runtimeJs = async () =>
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const runtimeJs = async () => plainData(await collectBuildAssets(MAIN_RENDER));
 
     // The listing says what runs: the old code, shown, with the next step.
     const before = await listed();
@@ -745,8 +753,7 @@ describe("#451 — consent-manager", () => {
     if (!removed.ok) throw new Error(JSON.stringify(removed.error));
     // Removing only narrows what runs: nobody is asked again.
     expect(await policyVersion()).toBe(versionBefore);
-    const js =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(await collectBuildAssets(MAIN_RENDER));
     expect(js).not.toContain("googletagmanager.com");
   });
 
