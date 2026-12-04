@@ -76,7 +76,7 @@ each named test checks that its mutation wrote the kind.
 | `page_seo` | page by page | a page's meta description |
 | `page_layout`, `content_instance` | page by page | one page's content |
 | `module` | page by page | one page's content, the header module's markup |
-| `list` | page by page | the shared menu |
+| `list` | page by page | the shared menu; a term's name only the JSON-LD shows (seo); a vocabulary's slug only the page-output observers are told |
 | `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `media`, `media_variant`, `media_crop`, `site_defaults` | every page, the kind named | — (not yet proven) |
 | `theme`, `font` | every page (the site key moves) | site key unit test |
 | `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
@@ -86,19 +86,39 @@ each named test checks that its mutation wrote the kind.
 Beyond the journal:
 
 - **Plugin regions of data the journal does not see** (`bakedData`:
-  comments, site search; visitor rows, stamped imports) are built at every
-  Stage, so each bake carries the Stage's start, as Publish live's rewind of
-  the plugin-data build assumes.
+  comments, site search; visitor rows, stamped imports) follow the plugin's
+  signature (`metaSignature`), as the bake cache does in every build. A
+  page's entries keep the digest of each such signature (`bakes`); a Stage
+  asks the plugins for the signatures now, at its start (after the run
+  stamped its imports), and builds the kept pages whose signature moved
+  (`bake-keys.ts`, reason `bakes`). A kept region so shows the data of the
+  Stage's start, as Publish live's rewind of the plugin-data build assumes.
+  What such a region's render reads is not noted as a read of every page.
+  Proof: the plugin oracle's approved comment, imported comment and
+  approved popular query.
+- **A plugin's public tables** (`ctx.query`), which visitors write and the
+  journal does not see: while a per-page render point read one, every Stage
+  builds every page and names it. A render point gets no private-files
+  handle.
+- **A Stage built while an active plugin did not run** (`deploy_runs.plugin_problems`,
+  #1008), or whose run is gone, is never kept from: the next Stage builds
+  every page.
 - **A news sitemap entry** depends on the clock (the news window): its page
   is built at every Stage while it has one.
 - **The site key** carries Caelo's release and a digest of the code that
-  renders (`code-identity.ts`): an update builds every page once, whether
-  or not someone raised `RENDER_EPOCH`.
-- **The drain mark**: a Stage plans only from changed keys up to its own
-  drain; a key the tick notes later waits for the next Stage, because the
-  build may have read the data before it.
+  renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
+  and of every package it renders with): an update builds every page once,
+  whether or not someone raised `RENDER_EPOCH`.
+- **The drain mark**: a Stage plans from every changed key first noted up to
+  its own drain and clears only those last noted up to it; a key the tick
+  notes again later stays for the next Stage, because the build may have
+  read the data before it.
 - **Kept entries** are read through a schema (`pageEntriesSchema`); one this
-  Caelo cannot read, or a record without its facts, builds every page.
+  Caelo cannot read builds every page in the same Stage and files a bug of
+  its own; a record without its facts builds every page.
+- **The sample check's bug** is filed only for the sampled pages none of
+  whose own reads changed since the Stage's drain (`stage_build.later_changes_reach`):
+  a chat that merged while the Stage built explains the others.
 
 ## The change consumer
 
@@ -110,6 +130,12 @@ publication lease before it plans; the tick drains every target every 15
 minutes so the journal's clean-up never waits on a site that stages rarely
 (`core:stage-build-changes`). A consumer behind the horizon starts over and
 notes a `full:` key, so the next Stage builds every page.
+
+Each key keeps when it was first and last noted since a Stage cleared it. A
+Stage plans from every key first noted up to its drain's mark and clears only
+the keys last noted up to it: a key noted again between the Stage's drain and
+its end (the tick drained a later change) stays, so the next Stage plans from
+it again, and the earlier change is not lost to the later one.
 
 - **Rebuild from source:** "Build everything again" writes the whole record
   from a build of every page.

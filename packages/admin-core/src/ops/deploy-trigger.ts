@@ -991,22 +991,28 @@ async function reportRenderFault(
 }
 
 /**
- * Review of #1927 — whether the main line changed since the Stage's own
- * drain: drained again now, any row says yes (its keys stay for the next
- * Stage). Busy or failed counts as yes: the Stage cannot tell, so it files
- * no bug it cannot stand behind.
+ * Review of #1927 — the sampled pages a change since the Stage's drain may
+ * explain (`stage_build.later_changes_reach`): the build read that change,
+ * the plan did not know it. Unknown (the drain was busy or failed, or the
+ * Stage had no mark) counts as every page: the Stage files no bug it cannot
+ * stand behind.
  */
-async function changedSinceDrain(
+async function explainedByLaterChanges(
   steps: OperationSteps,
   sys: ExecutionContext,
   targetId: string,
-): Promise<boolean> {
-  const r = await execute(steps.registry, steps.adapter, sys, "stage_build.drain_changes", {
+  mark: string | null,
+  pageIds: readonly string[],
+): Promise<ReadonlySet<string>> {
+  if (mark === null) return new Set(pageIds);
+  const r = await execute(steps.registry, steps.adapter, sys, "stage_build.later_changes_reach", {
     targetId,
+    mark,
+    pageIds: [...new Set(pageIds)],
   });
-  if (!r.ok) return true;
-  const v = r.value as { status: "drained" | "busy" | "more"; rows: number };
-  return v.status !== "drained" || v.rows > 0;
+  if (!r.ok) return new Set(pageIds);
+  const v = r.value as { known: boolean; reached: string[] };
+  return v.known ? new Set(v.reached) : new Set(pageIds);
 }
 
 /** How often a Stage tries to drain its change consumer while another instance holds it. */
@@ -1264,25 +1270,61 @@ async function runTrigger(
     // #1881 — the sample check found kept pages that do not build as their
     // record says: the planner missed a read. Filed as a Caelo bug, and the
     // same Stage builds every page (the build stopped before it kept a file).
-    if (!subprocess.ok && subprocess.sampleMismatch) {
-      const mismatch = subprocess.sampleMismatch;
+    // Review of #1927 — a record this Caelo cannot read takes the same path
+    // under a cause of its own.
+    if (!subprocess.ok && (subprocess.sampleMismatch || subprocess.recordUnreadable)) {
+      const mismatch = subprocess.sampleMismatch ?? [];
+      const unreadable = subprocess.recordUnreadable ?? null;
       timer.lap("generator");
-      // Review of #1927 — a change that landed while the Stage built (a
-      // chat merged in the meantime) also makes a kept page differ: the
-      // build read it, the record did not. Then it is no planner miss, and
-      // no bug is filed; the Stage builds every page all the same.
-      const concurrent = await changedSinceDrain(steps, sys, plan.target.id);
-      if (!concurrent)
+      let cause: string;
+      if (unreadable !== null) {
+        cause = `the build record of page ${unreadable.pageId} could not be read; a Caelo bug, filed`;
         await reportRenderFault(
           steps,
           sys,
           {
-            title: "A Stage's sample check found kept pages that differ from the build record",
+            title: "A Stage could not read the build record it planned from",
             expected:
-              "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
+              "A kept page's record entries are what this Caelo writes: the site key names the release and its render code, so a record another Caelo wrote is never kept from.",
           },
-          `${subprocess.message}\n${mismatch.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}`,
+          subprocess.message,
         );
+      } else {
+        // Review of #1927 — a change that landed while the Stage built (a
+        // chat merged in the meantime) also makes a kept page differ: the
+        // build read it, the record did not. A bug is filed only for the
+        // pages none of whose own reads changed since the Stage's drain.
+        const explained = await explainedByLaterChanges(
+          steps,
+          sys,
+          plan.target.id,
+          keysThrough,
+          mismatch.map((m) => m.pageId),
+        );
+        const missed = mismatch.filter((m) => !explained.has(m.pageId));
+        if (missed.length > 0)
+          await reportRenderFault(
+            steps,
+            sys,
+            {
+              title: "A Stage's sample check found kept pages that differ from the build record",
+              expected:
+                "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
+            },
+            `${subprocess.message}\n${missed.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}${
+              missed.length < mismatch.length
+                ? `\n(${mismatch.length - missed.length} more differed after a change since the Stage's drain reached them)`
+                : ""
+            }`,
+          );
+        cause =
+          missed.length === 0
+            ? `a change landed while the Stage built, and ${mismatch.length} kept page(s) built differently from the build record`
+            : `the sample check built ${missed.length} kept page(s) differently from the build record (${missed
+                .slice(0, 3)
+                .map((m) => m.path || m.pageId)
+                .join(", ")}); a Caelo bug, filed`;
+      }
       await upload?.abort();
       upload = null;
       await afterFailedStage({ adapter, registry }, sys, runId);
@@ -1299,14 +1341,7 @@ async function runTrigger(
         return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       pluginReads = new PluginRenderReads();
-      subprocess = await generate(
-        concurrent
-          ? `a change landed while the Stage built, and ${mismatch.length} kept page(s) built differently from the build record`
-          : `the sample check built ${mismatch.length} kept page(s) differently from the build record (${mismatch
-              .slice(0, 3)
-              .map((m) => m.path || m.pageId)
-              .join(", ")}); a Caelo bug, filed`,
-      );
+      subprocess = await generate(cause);
     }
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);
     timer.lap("generator");

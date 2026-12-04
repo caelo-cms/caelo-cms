@@ -45,7 +45,12 @@ describe("the Stage's journal classification (#1878)", () => {
   });
 
   it("names, for every precise kind, oracle mutation tests that exist (decision A)", () => {
-    const oracle = ["incremental-stage", "incremental-stage-plugins", "incremental-stage-seo"]
+    const oracle = [
+      "incremental-stage",
+      "incremental-stage-plugins",
+      "incremental-stage-seo",
+      "incremental-stage-observers",
+    ]
       .map((f) =>
         readFileSync(
           join(import.meta.dir, `../../../admin-core/src/__tests__/${f}.integration.test.ts`),

@@ -30,6 +30,24 @@ export function stageConsumerName(targetId: string): string {
   return `core:stage-build/${targetId.toLowerCase()}`;
 }
 
+/**
+ * Review of #1927 — why the record's build cannot be kept from because an
+ * active plugin may not have run in it (#1008: such a build lacks what the
+ * plugin renders, and a page kept from it would too), or null when every
+ * active plugin ran. Unknown counts as not run.
+ */
+function withoutPlugins(runId: string, found: boolean, problems: unknown): string | null {
+  if (!found)
+    return `the run of the last Stage (build ${runId}) is gone, so whether every active plugin ran in it is unknown`;
+  if (!Array.isArray(problems))
+    return `the last Stage (build ${runId}) did not record whether every active plugin ran`;
+  if (problems.length === 0) return null;
+  const slugs = problems.map((p) =>
+    typeof (p as { slug?: unknown }).slug === "string" ? (p as { slug: string }).slug : "a plugin",
+  );
+  return `the last Stage (build ${runId}) was built while ${slugs.join(", ")} did not run, so its pages lack what ${slugs.length === 1 ? "that plugin renders" : "those plugins render"} (#1008)`;
+}
+
 /** The record's state and per-page digests, or null when the target has none. */
 export async function loadRecordBase(
   tx: TransactionRunner,
@@ -41,14 +59,18 @@ export async function loadRecordBase(
   unusable: string | null;
 } | null> {
   const state = (await tx.execute(sql`
-    SELECT base_run_id::text AS base_run_id, site_key, site_key_parts, plugin_reads, build_facts
-    FROM stage_build_state WHERE target_id = ${targetId}::uuid
+    SELECT s.base_run_id::text AS base_run_id, s.site_key, s.site_key_parts, s.plugin_reads,
+           s.build_facts, r.id IS NOT NULL AS run_found, r.plugin_problems
+    FROM stage_build_state s LEFT JOIN deploy_runs r ON r.id = s.base_run_id
+    WHERE s.target_id = ${targetId}::uuid
   `)) as unknown as {
     base_run_id: string;
     site_key: string;
     site_key_parts: Record<string, string>;
     plugin_reads: PlanBase["pluginReads"];
     build_facts: { keyFacts?: Record<string, string>; siteFiles?: Record<string, string> };
+    run_found: boolean;
+    plugin_problems: unknown;
   }[];
   const s = state[0];
   if (!s) return null;
@@ -70,7 +92,7 @@ export async function loadRecordBase(
     unusable:
       s.build_facts.keyFacts === undefined || s.build_facts.siteFiles === undefined
         ? "the build record lacks the facts of its build (key facts, site files)"
-        : null,
+        : withoutPlugins(s.base_run_id, s.run_found, s.plugin_problems),
     recorded: new Map(
       rows.map((r) => [
         r.page_id,
@@ -87,16 +109,22 @@ export async function loadChanges(
   keysThrough: string | null,
 ): Promise<PlanChanges & { readonly throughSeq: string | null }> {
   const consumer = await consumerRebuildState(tx, stageConsumerName(targetId));
+  // Review of #1927 — every key first noted up to the mark: one noted again
+  // since still names a change made before the Stage's drain.
   const rows = (await tx.execute(sql`
-    SELECT key, seq::text AS seq FROM stage_changed_keys WHERE target_id = ${targetId}::uuid
-      ${keysThrough === null ? sql`` : sql`AND seq <= ${keysThrough}::bigint`}
-  `)) as unknown as { key: string; seq: string }[];
-  let through: bigint | null = null;
+    SELECT key, last_seq::text AS last FROM stage_changed_keys WHERE target_id = ${targetId}::uuid
+      ${keysThrough === null ? sql`` : sql`AND first_seq <= ${keysThrough}::bigint`}
+  `)) as unknown as { key: string; last: string }[];
+  // What the Stage clears once it is staged: every key last noted up to the
+  // mark (all of them read here), or, without a mark, up to the last read.
+  let through: bigint | null = keysThrough === null ? null : BigInt(keysThrough);
   const keys: string[] = [];
   const full: string[] = [];
   for (const r of rows) {
-    const seq = BigInt(r.seq);
-    if (through === null || seq > through) through = seq;
+    if (keysThrough === null) {
+      const last = BigInt(r.last);
+      if (through === null || last > through) through = last;
+    }
     if (r.key.startsWith("full:")) full.push(r.key.slice("full:".length));
     else keys.push(r.key);
   }

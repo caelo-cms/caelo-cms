@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { PRECISE_KINDS } from "@caelo-cms/shared";
 import { isSitemapPart, loadChanges, sitemapPartIn } from "@caelo-cms/static-generator";
+import { clearPlannedKeys } from "../stage/build-record.js";
 import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881-${Date.now().toString(36)}`;
@@ -58,6 +59,14 @@ async function mutateAndCompare(
  * A catalogue test that PRECISE_KINDS names as the proof of a kind
  * (decision A): its mutation must have written every kind it proves.
  */
+/** The staging target's changed keys, with when each was first and last noted. */
+async function changedKeys(): Promise<{ key: string; first: string; last: string }[]> {
+  return (await site.sql(
+    (tx) => tx`SELECT key, first_seq::text AS first, last_seq::text AS last
+               FROM stage_changed_keys WHERE target_id = ${site.stagingTargetId}::uuid`,
+  )) as { key: string; first: string; last: string }[];
+}
+
 function precise(name: string, fn: () => Promise<void>, timeout = 180_000): void {
   it(
     name,
@@ -295,6 +304,65 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     }
   }, 300_000);
 
+  it("a Stage built while an active plugin did not run is not kept from (review of #1927, #1008)", async () => {
+    await site.stage();
+    await site.sql(
+      (
+        tx,
+      ) => tx`UPDATE deploy_runs SET plugin_problems = '[{"slug":"comments","reason":"it did not start"}]'::jsonb
+                 WHERE id = (SELECT base_run_id FROM stage_build_state
+                             WHERE target_id = ${site.stagingTargetId}::uuid)`,
+    );
+    const staged = await site.stage();
+    expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+      "was built while comments did not run",
+    );
+    await site.expectOracleEquals(staged);
+  }, 300_000);
+
+  it("an unreadable record: a cause and a bug of its own, and the same Stage builds every page (review of #1927)", async () => {
+    await site.stage();
+    await site.sql(
+      (tx) => tx`UPDATE stage_page_records SET entries = '{"written":"by another Caelo"}'::jsonb
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.team}::uuid`,
+    );
+    const count = async (): Promise<number> =>
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%could not read the build record%'`,
+        )) as { n: number }[]
+      )[0]?.n ?? 0;
+    const before = await count();
+    const staged = await site.stage();
+    expect(staged.plan).toMatchObject({
+      kind: "full",
+      cause: `the build record of page ${site.ids.team} could not be read; a Caelo bug, filed`,
+    });
+    await site.expectOracleEquals(staged);
+    expect(await count()).toBe(before + 1);
+  }, 300_000);
+
+  it("a change since the Stage's drain explains the pages it reaches, and only those (review of #1927)", async () => {
+    await site.stage();
+    const { mark } = await site.run<{ mark: string | null }>("stage_build.drain_changes", {
+      targetId: site.stagingTargetId,
+    });
+    const ask = () =>
+      site.run<{ known: boolean; reached: string[] }>("stage_build.later_changes_reach", {
+        targetId: site.stagingTargetId,
+        mark: mark ?? "0",
+        pageIds: [site.ids.team, site.ids.about],
+      });
+    expect(await ask()).toEqual({ known: true, reached: [] });
+    // The team page changes after the drain: its own page, and every page
+    // that shows it, may have read it.
+    await site.body(site.ids.team as string, "The team, changed after the drain", null);
+    const { reached } = await ask();
+    expect(reached).toContain(site.ids.team);
+    await site.expectOracleEquals(await site.stage());
+  }, 300_000);
+
   it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
     await site.stage();
     const drain = () =>
@@ -311,14 +379,11 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
       site.ids.team ?? null,
     );
     await drain();
-    const keys = (await site.sql(
-      (tx) => tx`SELECT key, seq::text AS seq FROM stage_changed_keys
-                 WHERE target_id = ${site.stagingTargetId}::uuid`,
-    )) as { key: string; seq: string }[];
+    const keys = await changedKeys();
     const planned = await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
       loadChanges(tx, site.stagingTargetId, mark),
     );
-    const upTo = (k: { seq: string }) => BigInt(k.seq) <= BigInt(mark ?? "0");
+    const upTo = (k: { first: string }) => BigInt(k.first) <= BigInt(mark ?? "0");
     expect(keys.some((k) => !upTo(k))).toBe(true);
     expect([...planned.keys].sort()).toEqual(
       keys
@@ -330,6 +395,44 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect(BigInt(planned.throughSeq ?? "0") <= BigInt(mark ?? "0")).toBe(true);
     // The next Stage drains both and builds both pages.
     await site.expectOracleEquals(await site.stage());
+  }, 180_000);
+
+  it("a key noted again after the mark keeps its earlier change: this Stage and the next plan from it (review of #1927)", async () => {
+    await site.stage();
+    const drain = () =>
+      site.run<{ mark: string | null }>("stage_build.drain_changes", {
+        targetId: site.stagingTargetId,
+      });
+    await site.body(site.ids.team as string, "The team, before the Stage's drain", null);
+    const { mark } = await drain();
+    const before = await changedKeys();
+    expect(before.length).toBeGreaterThan(0);
+    // The same page changes again and the tick drains it: its keys are
+    // noted again, after the mark.
+    await site.body(site.ids.team as string, "The team, after the Stage's drain", null);
+    await drain();
+    const after = await changedKeys();
+    const pageKey = `page:${site.ids.team}`;
+    const noted = after.find((k) => k.key === pageKey);
+    expect(noted).toBeDefined();
+    expect(BigInt(noted?.first ?? "0") <= BigInt(mark ?? "0")).toBe(true);
+    expect(BigInt(noted?.last ?? "0") > BigInt(mark ?? "0")).toBe(true);
+    // The Stage that drained first plans from the page's earlier change …
+    const planned = await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
+      loadChanges(tx, site.stagingTargetId, mark),
+    );
+    expect(planned.keys).toContain(pageKey);
+    expect(planned.throughSeq).toBe(mark);
+    // … and clears only what was last noted up to its mark: the later
+    // change waits for the next Stage.
+    await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
+      clearPlannedKeys(tx, site.stagingTargetId, mark ?? "0"),
+    );
+    expect((await changedKeys()).map((k) => k.key)).toContain(pageKey);
+    const next = await site.stage();
+    expect(next.plan).toMatchObject({ kind: "incremental" });
+    await site.expectOracleEquals(next);
+    expect((await changedKeys()).map((k) => k.key)).not.toContain(pageKey);
   }, 180_000);
 
   it(`a seeded random sequence of ${STEPS} mutations (seed ${SEED})`, async () => {

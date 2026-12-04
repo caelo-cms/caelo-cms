@@ -249,10 +249,9 @@ main()
       ...(e instanceof BuildRefusal ? { refusal: true } : {}),
       // #1881 — the admin files it and builds every page in the same Stage.
       ...(e instanceof SampleMismatchError ? { sampleMismatch: e.mismatches } : {}),
-      // Review of #1927 — the same path: every page in the same Stage.
-      ...(e instanceof RecordUnreadableError
-        ? { sampleMismatch: [{ pageId: e.pageId, path: "", differs: ["entries"] }] }
-        : {}),
+      // Review of #1927 — a cause of its own: the admin files it and builds
+      // every page in the same Stage.
+      ...(e instanceof RecordUnreadableError ? { recordUnreadable: { pageId: e.pageId } } : {}),
       // #1882 — the admin words the SEO refusal.
       ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
     });

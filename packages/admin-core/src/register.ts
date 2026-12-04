@@ -856,6 +856,7 @@ import {
   drainAllStageChangesOp,
   drainStageChangesOp,
 } from "./stage/build-record.js";
+import { laterChangesReachOp } from "./stage/later-changes.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1661,6 +1662,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(collectJournalGarbageOp);
   // #1878 — the Stage's change consumer (the build record's input).
   registry.register(drainStageChangesOp);
+  registry.register(laterChangesReachOp);
   registry.register(drainAllStageChangesOp);
   registry.register(discardStageRunRecordOp);
   registry.register(listBranchEditedModulesOp);

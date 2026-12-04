@@ -83,6 +83,7 @@ function plan(args: {
     listTypeSlugs: new Map([["lt1", "navigation"]]),
     pageTypeSlugs: new Map([["pt1", "news"]]),
     mediaSlugs: new Map([["m1", "hero.jpg"]]),
+    bakingPlugins: new Set(["baker"]),
     sortsBefore: () => false,
     ...args.nowOver,
   };
@@ -302,6 +303,23 @@ describe("the Stage planner (#1878, #1881)", () => {
       keys: ["pluginTable:plug/caelo_config"],
     });
     expect(settings.kind).toBe("full");
+  });
+
+  it("builds everything while a render point reads a plugin's public table, which the journal does not see (review of #1927)", async () => {
+    const s = site(3);
+    const reads = { plug: { slug: "ratings", tables: ["public:totals"], coreOps: [] } };
+    const p = await plan({ ...s, base: { pluginReads: reads } });
+    expect(p.kind === "full" && p.cause).toContain(
+      "ratings plugin's page output reads its public table totals",
+    );
+  });
+
+  it("follows a baking plugin's region by its signature, not by its data's placeholder key (review of #1927)", async () => {
+    const s = site(3);
+    (s.recorded.p1 as { deps: string[] }).deps = ["page:p1", "placeholder:baker"];
+    (s.recorded.p2 as { deps: string[] }).deps = ["page:p2", "placeholder:other"];
+    const p = await plan({ ...s, keys: ["placeholder:baker", "placeholder:other"] });
+    expect(rendered(p)).toEqual(["p2"]);
   });
 
   it("builds everything when a plugin's page output read core data that changed, and only then", async () => {

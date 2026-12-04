@@ -6,7 +6,8 @@
  * other pages is a read of the page. An article names its author's page in
  * its JSON-LD (the author's name is that page's short title) without its
  * HTML showing it; renaming the author builds the article again, and the
- * Stage still equals a build of every page.
+ * Stage still equals a build of every page. So does an expert's subject (a
+ * vocabulary term, `knowsAbout`).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -77,9 +78,71 @@ beforeAll(async () => {
   await site.run("pages_seo.autofill_many", {
     items: [{ pageId: site.ids.story, metaDescription: "About the story." }],
   });
+  // Review of #1927 — an expert whose subjects are terms: seo names them in
+  // the page's JSON-LD (`knowsAbout`), the HTML does not show them.
+  await site.run("lists.upsert_many", {
+    lists: [
+      {
+        slug: `${PFX}-skills`,
+        name: "Skills",
+        purpose: "Subjects an expert knows about",
+        type: "tags",
+        items: [{ node: "tag", values: { name: "Crawling", slug: "crawling" } }],
+      },
+    ],
+  });
+  const { list: skills } = await site.run<{ list: { id: string; items: { id: string }[] } }>(
+    "lists.get",
+    { slug: `${PFX}-skills` },
+  );
+  site.ids.skills = skills.id;
+  site.ids.skillsItem = skills.items[0]?.id ?? "";
+  const expertTpl = await site.run<{ templateId: string }>("templates.create", {
+    newPageType: {
+      slug: `${PFX}-expert`,
+      name: "expert",
+      purpose: "Expert pages of the test site",
+      collection: true,
+      properties: [
+        {
+          name: "expertise",
+          label: "Expertise",
+          type: "term",
+          list: `${PFX}-skills`,
+          multiple: true,
+        },
+      ],
+      vocabularies: [],
+    },
+    slug: `${PFX}-expert-tpl`,
+    displayName: `${PFX} expert`,
+    html: '<!doctype html><html><head><title>T</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>',
+    css: "",
+    layoutId: site.layoutId,
+  });
+  await site.run("template_blocks.set", {
+    templateId: expertTpl.templateId,
+    blocks: [{ name: "content", displayName: "Content", position: 0 }],
+  });
+  site.ids.expert = (
+    await site.run<{ pageId: string }>("pages.create", {
+      slug: `${PFX}-expert`,
+      title: "Page expert",
+      shortTitle: "expert",
+      pageType: `${PFX}-expert`,
+      status: "published",
+      properties: { expertise: [`caelo:term/${site.ids.skills}/${site.ids.skillsItem}`] },
+    })
+  ).pageId;
+  await site.run("pages_seo.autofill_many", {
+    items: [{ pageId: site.ids.expert, metaDescription: "About the expert." }],
+  });
   await site.sql(
     (tx) =>
-      tx`UPDATE pages SET first_published_at = now() - interval '2 days' WHERE id = ${site.ids.story}::uuid`,
+      // A page never published shows the Stage's start as its first
+      // publication, so it would be built at every Stage anyway.
+      tx`UPDATE pages SET first_published_at = now() - interval '2 days'
+          WHERE id IN (${site.ids.story}::uuid, ${site.ids.expert}::uuid)`,
   );
   const mapped = await runPluginOperation({
     invocation: { origin: "system", actorId: ORACLE_SYS.actorId },
@@ -88,6 +151,11 @@ beforeAll(async () => {
     args: {
       mappings: [
         { pageType: `${PFX}-story`, schemaType: "Article", roles: { authors: "prop:by" } },
+        {
+          pageType: `${PFX}-expert`,
+          schemaType: "ProfilePage",
+          roles: { knows_about: "prop:expertise" },
+        },
       ],
     },
   });
@@ -100,13 +168,28 @@ afterAll(async () => {
   await dropSeoSchemas();
 });
 
-/** The story's JSON-LD as the last Stage serves it. */
-function storyGraph(): string {
+/** A page's JSON-LD as the last Stage serves it. */
+function graphOf(name: "story" | "expert"): string {
   const html = readFileSync(
-    join(site.root, "output/staging/current", `${PFX}-story`, "index.html"),
+    join(site.root, "output/staging/current", `${PFX}-${name}`, "index.html"),
     "utf8",
   );
   return /<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
+}
+const storyGraph = () => graphOf("story");
+
+/** A Stage without the sample check: what it builds is what its plan says. */
+async function stageUnsampled(): Promise<Awaited<ReturnType<OracleSite["stage"]>>> {
+  process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+  try {
+    const staged = await site.stage();
+    console.log(`[t1927s] plan: ${JSON.stringify(staged.plan)}`);
+    expect(staged.plan).toMatchObject({ kind: "incremental", sampled: 0 });
+    await site.expectOracleEquals(staged);
+    return staged;
+  } finally {
+    delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+  }
 }
 
 /** A test PRECISE_KINDS names as a proof (see incremental-stage.integration.test.ts). */
@@ -131,6 +214,7 @@ describe("review of #1927 — structured data's reads of other pages", () => {
     expect(first.plan.kind).toBe("full");
     await site.expectOracleEquals(first);
     expect(storyGraph()).toContain('"name":"team"');
+    expect(graphOf("expert")).toContain('"knowsAbout":"Crawling"');
   }, 300_000);
 
   precise(
@@ -138,16 +222,31 @@ describe("review of #1927 — structured data's reads of other pages", () => {
     async () => {
       await site.run("pages.update", { pageId: site.ids.team, shortTitle: "the team" });
       // No sample: the story is built again because the plan says so.
-      process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
-      try {
-        const staged = await site.stage();
-        console.log(`[t1927s] plan: ${JSON.stringify(staged.plan)}`);
-        expect(staged.plan).toMatchObject({ kind: "incremental", sampled: 0 });
-        await site.expectOracleEquals(staged);
-      } finally {
-        delete process.env.CAELO_STAGE_SAMPLE_PAGES;
-      }
+      await stageUnsampled();
       expect(storyGraph()).toContain('"name":"the team"');
+    },
+    300_000,
+  );
+
+  precise(
+    "a vocabulary term's name, which only the page's JSON-LD shows: that page is built again",
+    async () => {
+      await site.run("lists.patch_items_many", {
+        lists: [
+          {
+            slug: `${PFX}-skills`,
+            patches: [
+              {
+                op: "update",
+                itemId: site.ids.skillsItem,
+                values: { name: "Web crawling", slug: "crawling" },
+              },
+            ],
+          },
+        ],
+      });
+      await stageUnsampled();
+      expect(graphOf("expert")).toContain('"knowsAbout":"Web crawling"');
     },
     300_000,
   );

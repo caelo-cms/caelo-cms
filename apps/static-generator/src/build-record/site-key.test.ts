@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { renderCodeFiles, renderCodeIdentity } from "./code-identity.js";
 import { RENDER_EPOCH, siteKeyOf } from "./site-key.js";
 
 const inputs = (active: unknown[]) => ({
@@ -52,5 +53,12 @@ describe("the site key (#1881)", () => {
         part,
       ]);
     }
+  });
+
+  it("digests every package the render runs, each with its files (review of #1927)", () => {
+    const files = renderCodeFiles();
+    for (const [name, count] of Object.entries(files))
+      expect({ name, covered: count > 0 }).toEqual({ name, covered: true });
+    expect(renderCodeIdentity()).toMatch(/^[A-Za-z0-9_-]{24}$/);
   });
 });

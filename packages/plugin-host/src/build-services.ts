@@ -292,7 +292,13 @@ export function localBuildPluginServicesFor(reads?: PluginRenderReads): BuildPlu
       (await runPluginStaticRender({
         invocation: renderInvocation({
           ...buildRender(context.runId),
-          ...(reads ? { reads } : {}),
+          // Review of #1927 — a region of baked data follows its signature,
+          // which a Stage compares page by page (static-generator
+          // bake-keys.ts): what its render reads reaches only the pages
+          // whose signature moved, not every page the plugin answered for.
+          ...(reads && loadedPlugins.bySlug(pluginSlug)?.definition.bakedData === undefined
+            ? { reads }
+            : {}),
           siteBaseUrl: context.siteBaseUrl,
         }),
         pluginSlug,

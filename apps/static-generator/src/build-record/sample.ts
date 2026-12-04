@@ -16,6 +16,7 @@
 import { randomInt } from "node:crypto";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
+import { readPageEntries } from "./entries.js";
 import { stableJson } from "./faces.js";
 
 /** How many kept pages a Stage builds again to check them. */
@@ -116,6 +117,10 @@ export async function recordedOutputs(
     WHERE target_id = ${targetId}::uuid
       AND page_id = ANY(${uuidArray(pageIds)})
   `)) as unknown as { page_id: string; files: RecordedOutput["files"]; entries: unknown }[];
+  // Review of #1927 — entries this Caelo cannot read are their own cause,
+  // not a page that built differently.
+  for (const r of rows)
+    if (readPageEntries(r.entries) === null) throw new RecordUnreadableError(r.page_id);
   return new Map(rows.map((r) => [r.page_id, { files: r.files, entries: r.entries }]));
 }
 

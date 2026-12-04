@@ -35,7 +35,8 @@ export const ORACLE_SYS: ExecutionContext = {
   actorKind: "system",
   requestId: "t1881-incremental",
 };
-const HUMAN: ExecutionContext = { ...ORACLE_SYS, actorKind: "human" };
+export const ORACLE_HUMAN: ExecutionContext = { ...ORACLE_SYS, actorKind: "human" };
+const HUMAN = ORACLE_HUMAN;
 const BASE = "https://www.example.com";
 const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
 
@@ -48,6 +49,8 @@ export type OracleStagePlan =
       readonly sampled: number;
       readonly kept: number;
       readonly removed: number;
+      /** Why the built pages are built, per reason. */
+      readonly reasons: Readonly<Record<string, number>>;
     };
 
 /** One Stage through deploy.trigger. */

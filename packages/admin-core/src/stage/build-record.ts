@@ -178,13 +178,18 @@ export async function drainStageChanges(
  */
 async function keysMark(tx: TransactionRunner, targetId: string): Promise<string> {
   const rows = (await tx.execute(sql`
-    SELECT coalesce(max(seq), 0)::text AS mark FROM stage_changed_keys
+    SELECT coalesce(max(last_seq), 0)::text AS mark FROM stage_changed_keys
     WHERE target_id = ${targetId}::uuid
   `)) as unknown as { mark: string }[];
   return rows[0]?.mark ?? "0";
 }
 
-/** Note changed keys for the next Stage (a key noted again moves to the end). */
+/**
+ * Note changed keys for the next Stage. A key noted again keeps when it was
+ * first noted and moves when it was last (review of #1927): a Stage whose
+ * mark lies between the two plans from its earlier change and leaves the
+ * key for the next Stage, which plans from the later one.
+ */
 async function noteKeys(
   tx: TransactionRunner,
   targetId: string,
@@ -192,9 +197,27 @@ async function noteKeys(
 ): Promise<void> {
   if (keys.length === 0) return;
   await tx.execute(sql`
-    INSERT INTO stage_changed_keys (target_id, key)
-    SELECT ${targetId}::uuid, k FROM unnest(${textArray(keys)}) AS k
-    ON CONFLICT (target_id, key) DO UPDATE SET seq = nextval('stage_changed_keys_seq')
+    INSERT INTO stage_changed_keys (target_id, key, first_seq, last_seq)
+    SELECT ${targetId}::uuid, n.k, n.s, n.s
+      FROM (SELECT k, nextval('stage_changed_keys_seq') AS s
+              FROM unnest(${textArray(keys)}) AS k) n
+    ON CONFLICT (target_id, key) DO UPDATE SET last_seq = EXCLUDED.last_seq
+  `);
+}
+
+/**
+ * Clear the changed keys a Stage planned from (`throughSeq`: its drain's
+ * mark): every key last noted up to it. A key noted again after the mark
+ * stays, so the next Stage plans from its later change.
+ */
+export async function clearPlannedKeys(
+  tx: TransactionRunner,
+  targetId: string,
+  throughSeq: string,
+): Promise<void> {
+  await tx.execute(sql`
+    DELETE FROM stage_changed_keys
+    WHERE target_id = ${targetId}::uuid AND last_seq <= ${throughSeq}::bigint
   `);
 }
 
@@ -365,12 +388,7 @@ export async function applyBuildRecord(
   await tx.execute(sql`
     UPDATE deploy_runs SET build_plan = ${jsonbParam(summary.plan)} WHERE id = ${runId}::uuid
   `);
-  if (summary.throughSeq !== null) {
-    await tx.execute(sql`
-      DELETE FROM stage_changed_keys
-      WHERE target_id = ${target}::uuid AND seq <= ${summary.throughSeq}::bigint
-    `);
-  }
+  if (summary.throughSeq !== null) await clearPlannedKeys(tx, target, summary.throughSeq);
 }
 
 /** A failed Stage leaves no record rows behind (its build is not what staging serves). */

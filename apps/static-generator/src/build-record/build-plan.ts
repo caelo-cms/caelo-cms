@@ -117,6 +117,8 @@ export async function planBuild(
     readonly keyFacts: Readonly<Record<string, string>>;
     readonly listData: ListRenderData;
     readonly mediaSlugs: ReadonlyMap<string, string>;
+    /** Plugins whose region bakes data ({@link PlanNow.bakingPlugins}). */
+    readonly bakingPlugins: ReadonlySet<string>;
     /** Whether the output can take files over from the base build. */
     readonly canKeepFrom: (runId: string) => Promise<boolean>;
   },
@@ -147,6 +149,7 @@ export async function planBuild(
     listTypeSlugs: new Map([...args.listData.listTypes.values()].map((t) => [t.id, t.def.slug])),
     pageTypeSlugs: new Map([...args.listData.pageTypes.values()].map((t) => [t.id, t.def.slug])),
     mediaSlugs: args.mediaSlugs,
+    bakingPlugins: args.bakingPlugins,
     sortsBefore: (window, pageId) => {
       const page = args.listData.pages.get(pageId);
       return (

@@ -121,12 +121,18 @@ CREATE TABLE IF NOT EXISTS stage_changed_keys (
   -- A read key (`page:<id>`, `module:<id>`, …), or `full:<cause>` for a
   -- change the record cannot follow.
   key           text NOT NULL CHECK (char_length(key) BETWEEN 1 AND 600),
-  -- When the key was last noted: a Stage clears the keys it planned with
-  -- (seq at most what it read), never one noted again since.
-  seq           bigint NOT NULL DEFAULT nextval('stage_changed_keys_seq'),
-  PRIMARY KEY (target_id, key)
+  -- When the key was first noted since a Stage cleared it, and when last.
+  -- A Stage plans from every key first noted up to its drain mark, and
+  -- clears only the keys last noted up to it: a key noted again after the
+  -- mark keeps its earlier change planned now and its later one for the
+  -- next Stage (review of #1927).
+  first_seq     bigint NOT NULL,
+  last_seq      bigint NOT NULL,
+  PRIMARY KEY (target_id, key),
+  CHECK (first_seq <= last_seq)
 );
-CREATE INDEX IF NOT EXISTS stage_changed_keys_seq_idx ON stage_changed_keys (target_id, seq);
+CREATE INDEX IF NOT EXISTS stage_changed_keys_first_idx ON stage_changed_keys (target_id, first_seq);
+CREATE INDEX IF NOT EXISTS stage_changed_keys_last_idx ON stage_changed_keys (target_id, last_seq);
 
 CREATE TABLE IF NOT EXISTS stage_run_pages (
   run_id        uuid NOT NULL REFERENCES deploy_runs(id) ON DELETE CASCADE,

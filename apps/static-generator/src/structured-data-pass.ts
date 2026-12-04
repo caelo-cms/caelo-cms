@@ -129,6 +129,12 @@ interface ListItemRow {
 interface PageTerms {
   readonly tags: Map<string, StructuredDataTerm[]>;
   readonly props: Map<string, StructuredDataTerm[]>;
+  /**
+   * The lists each page's terms are read from, found or not (review of
+   * #1927: a renamed term changes the JSON-LD — seo's `knowsAbout` — though
+   * the page's HTML may not show it, so the page reads the list).
+   */
+  readonly lists: Map<string, Set<string>>;
 }
 
 /**
@@ -138,7 +144,7 @@ interface PageTerms {
  * both.
  */
 async function termsOf(tx: TransactionRunner, rows: readonly RecordRow[]): Promise<PageTerms> {
-  const out: PageTerms = { tags: new Map(), props: new Map() };
+  const out: PageTerms = { tags: new Map(), props: new Map(), lists: new Map() };
   if (rows.length === 0) return out;
   const tagRows = (await tx.execute(sql`
     SELECT t.page_id::text AS page_id, t.list_id::text AS list_id, t.item_id::text AS item_id
@@ -152,6 +158,11 @@ async function termsOf(tx: TransactionRunner, rows: readonly RecordRow[]): Promi
       item_id: t.itemId,
     })),
   );
+  for (const r of [...tagRows, ...propRows]) {
+    const lists = out.lists.get(r.page_id) ?? new Set<string>();
+    lists.add(r.list_id);
+    out.lists.set(r.page_id, lists);
+  }
   const listIds = [...new Set([...tagRows, ...propRows].map((r) => r.list_id))];
   if (listIds.length === 0) return out;
   const lists = (await tx.execute(sql`
@@ -305,19 +316,23 @@ export async function prepareStructuredDataPass(args: {
       ].filter((id) => !byId.has(id));
       const relatedRows = await recordRows(args.tx, relatedIds, true);
       const typeOf = new Map([...rows, ...relatedRows].map((r) => [r.id, r.page_type_id]));
+      const relatedTerms = await termsOf(args.tx, relatedRows);
+      const listsOf = (id: string) => terms.lists.get(id) ?? relatedTerms.lists.get(id) ?? [];
       const readsOf = new Map<string, string[]>();
       for (const p of pages) {
         if (!byId.has(p.pageId)) continue;
         const named = namedPageIds(p.properties, p.terms);
+        // The page's terms and those of the pages it names are in its graph.
+        const lists = new Set([p.pageId, ...named].flatMap((id) => [...listsOf(id)]));
         readsOf.set(p.pageId, [
           ...named.map((id) => readKey.entry(id)),
           ...[p.pageId, ...named].flatMap((id) => {
             const type = typeOf.get(id);
             return type === undefined ? [] : [readKey.pageType(type)];
           }),
+          ...[...lists].map((id) => readKey.list(id)),
         ]);
       }
-      const relatedTerms = await termsOf(args.tx, relatedRows);
       const related = relatedRows.map((r) => toRecord(r, undefined, relatedTerms));
       const input: StructuredDataArgs = {
         pages,

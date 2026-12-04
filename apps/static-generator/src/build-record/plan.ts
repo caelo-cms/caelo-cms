@@ -109,6 +109,13 @@ export interface PlanNow {
   /** Media assets by id, with their slugs as they are now. */
   readonly mediaSlugs: ReadonlyMap<string, string>;
   /**
+   * Review of #1927 — plugins whose region bakes data (`bakedData`): their
+   * region follows its signature, which the Stage compares page by page
+   * (bake-keys.ts), so a change to their data reaches no page by its
+   * `placeholder:` key.
+   */
+  readonly bakingPlugins: ReadonlySet<string>;
+  /**
    * Whether page `pageId`, as it is now, sorts before the last page a cut
    * list showed (`window`): a page that does may move into it.
    */
@@ -146,10 +153,11 @@ export type StagePlan =
     };
 
 /**
- * Why a page is in an incremental plan. `observers`: a kept page a
- * page-output observer needs again (generate.ts).
+ * Why a page is in an incremental plan. `bakes`: a kept page whose baked
+ * region's signature moved; `observers`: a kept page a page-output observer
+ * needs again (both generate.ts).
  */
-export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "observers";
+export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "bakes" | "observers";
 
 /** The site key parts a person recognises, for the full-build cause. */
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
@@ -199,12 +207,16 @@ export async function planStage(args: {
   }
   if (changes.fullBuild.length > 0)
     return { kind: "full", cause: [...new Set(changes.fullBuild)].sort().join("; ") };
+  const unseen = publicTableReads(base);
+  if (unseen !== null) return { kind: "full", cause: unseen };
 
   const keys = new Set<ReadKey>();
   for (const key of changes.keys) {
     const pluginHit = pluginTableHit(key, base);
     if (pluginHit !== null) return { kind: "full", cause: pluginHit };
     if (key.startsWith("pluginTable:")) continue;
+    if (key.startsWith("placeholder:") && now.bakingPlugins.has(key.slice("placeholder:".length)))
+      continue;
     keys.add(key);
     expandKey(key, now, keys);
   }
@@ -279,6 +291,7 @@ export async function planStage(args: {
     keys: 0,
     pageSets: 0,
     clock: 0,
+    bakes: 0,
     observers: 0,
   };
   const add = (pageId: string, reason: PlanReason): void => {
@@ -366,6 +379,30 @@ const CATCH_ALL_OF: Readonly<Record<string, string>> = {
 function splitKey(key: ReadKey): [string, string] {
   const at = key.indexOf(":");
   return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)];
+}
+
+/**
+ * Review of #1927 — the full-build cause when the last build's per-page
+ * render points read a plugin's public tables (`public:<table>`, noted by
+ * the storage broker), else null. Visitors write those tables in
+ * `cms_public` and the change journal does not see them, so no key tells
+ * the planner the answer changed. (A render point gets no private-files
+ * handle at all, `capabilities.ts`; a baked region's visitor data is
+ * compared by its bake key, generate.ts.)
+ */
+function publicTableReads(base: PlanBase): string | null {
+  const hits = Object.values(base.pluginReads)
+    .flatMap((r) =>
+      r.tables
+        .filter((t) => t.startsWith("public:"))
+        .map(
+          (t) =>
+            `the ${r.slug} plugin's page output reads its public table ${t.slice("public:".length)}`,
+        ),
+    )
+    .sort();
+  if (hits.length === 0) return null;
+  return `${hits.join("; ")}, which visitors write and the change journal does not see, so a Stage cannot tell which pages it changed (#1880)`;
 }
 
 /** Tables a plugin's settings live in: every render point reads them (`ctx.config`). */

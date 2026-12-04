@@ -118,6 +118,7 @@ import { sql } from "drizzle-orm";
 import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-references.js";
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
+import { type DataBaker, movedBakes } from "./build-record/bake-keys.js";
 import {
   type BuildPlan,
   frameKeys,
@@ -1209,6 +1210,8 @@ async function buildSite(
   let buildPlan: BuildPlan | null = null;
   let siteKey: SiteKey | null = null;
   let keyFacts: Record<string, string> = {};
+  // Review of #1927 — the plugins whose region bakes data (bake-keys.ts).
+  let bakers: DataBaker[] = [];
   if (recording !== null) {
     siteKey = siteKeyOf({
       target: {
@@ -1234,6 +1237,9 @@ async function buildSite(
       media: mediaSettings,
     });
     keyFacts = keyFactsOf(deferredModules, pageOutput?.counts() ?? null);
+    bakers = (await args.plugins.staticRenderPlugins())
+      .filter((b) => b.bakesData)
+      .map((b) => ({ id: b.id, slug: b.slug }));
     buildPlan = await planBuild(tx, {
       targetId: recording.targetId,
       force: recording.force,
@@ -1244,11 +1250,47 @@ async function buildSite(
       keyFacts,
       listData,
       mediaSlugs: linkIndex.mediaSlugs,
+      bakingPlugins: new Set(bakers.map((b) => b.id)),
       canKeepFrom: async (runId) =>
         output.keep !== undefined && output.canKeepFrom !== undefined
           ? output.canKeepFrom(runId)
           : false,
     });
+  }
+  // Review of #1927 — a kept page whose baked region's data moved (an
+  // approved comment, an imported one, a popular query) is built: its
+  // signature now differs from the one its record keeps (bake-keys.ts).
+  if (recording !== null && buildPlan?.plan.kind === "incremental") {
+    const p = buildPlan.plan;
+    const kept = new Set(pageRows.map((r) => r.page_id).filter((id) => !p.render.has(id)));
+    const moved =
+      bakers.length === 0 || kept.size === 0
+        ? []
+        : await movedBakes({
+            tx,
+            targetId: recording.targetId,
+            kept,
+            bakers,
+            // As the bake pass asks: the batch, else page by page.
+            signatures: async (slug, ids) => {
+              const now = new Map(
+                await args.plugins.metaSignatureBatch(slug, [...ids], args.runId),
+              );
+              for (const id of ids)
+                if (!now.has(id))
+                  now.set(id, await args.plugins.metaSignature(slug, id, args.runId));
+              return now;
+            },
+          });
+    if (moved.length > 0)
+      buildPlan = {
+        ...buildPlan,
+        plan: {
+          ...p,
+          render: new Set([...p.render, ...moved]),
+          reasons: { ...p.reasons, bakes: moved.length },
+        },
+      };
   }
   // #1881 — a kept page an observer needs (its rules or settings changed,
   // it failed, it never received the page) is built, so it gets the facts.
@@ -1734,6 +1776,9 @@ async function buildSite(
           ...(seoEntry?.llms ? { llms: seoEntry.llms } : {}),
           ...(seoEntry?.ogImage ? { ogImage: seoEntry.ogImage } : {}),
           ...(seoEntry?.assets ? { assets: seoEntry.assets } : {}),
+          ...(Object.keys(pluginRender.placed.get(pageId)?.bakes ?? {}).length > 0
+            ? { bakes: pluginRender.placed.get(pageId)?.bakes }
+            : {}),
           // #1879 — the media each file names, as its HTML wrote it (the
           // media pass noted them): a Stage that keeps the page publishes
           // them again without reading the page.
@@ -1776,14 +1821,16 @@ async function buildSite(
           // (repairing one builds the page), its page type's SEO defaults,
           // and the pages and page types its structured data was handed.
           for (const key of seoEntry?.readKeys ?? []) reads.key(key);
+          // Review of #1927 — what the page-output observers were told of
+          // it beyond its row: the lists its terms come from.
+          for (const key of pageOutput?.readsOf(pageId) ?? []) reads.key(key);
           // Review of #1927 — a plugin region's output follows that
-          // plugin's data whatever its render notes said; a region of data
-          // the journal does not see (visitor rows, stamped imports) is
-          // built at every Stage, so its bake always carries the Stage's
-          // start (what Publish live rewinds the plugin-data build to).
+          // plugin's data whatever its render notes said. A region of data
+          // the journal does not see (visitor rows, stamped imports) keeps
+          // the digest of its bake signature in the entries; the next Stage
+          // builds the page when the signature moved (bake-keys.ts).
           const placed = pluginRender.placed.get(pageId);
           for (const id of placed?.pluginIds ?? []) reads.key(readKey.placeholder(id));
-          if (placed?.bakesData) reads.clock();
           // Review of #1927 — a news sitemap entry holds while the article
           // is in the news window, which the plugin reads off the clock: the
           // page is built at every Stage until its entry leaves the window.

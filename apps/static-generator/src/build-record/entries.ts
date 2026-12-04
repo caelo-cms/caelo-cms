@@ -68,6 +68,12 @@ export interface PageEntries {
   readonly csp: readonly { readonly path: string; readonly facts: CspPageFacts }[];
   /** What the page-output observers were offered of it (a Stage with observers). */
   readonly observed?: ObservedOffer;
+  /**
+   * Review of #1927 — the digest of each baked-data region's signature it
+   * carries, by plugin id: a Stage compares it with the plugin's signature
+   * now and builds the page when it moved (generate.ts, bake-keys.ts).
+   */
+  readonly bakes?: Readonly<Record<string, string>>;
   /** The Stage's reports about it. */
   readonly failures?: readonly RenderFailure[];
   readonly unpublishedLinks?: readonly UnpublishedLinkTarget[];
@@ -115,6 +121,7 @@ export const pageEntriesSchema = z
       })
       .strict()
       .optional(),
+    bakes: z.record(z.string(), z.string()).optional(),
     failures: objects.optional(),
     unpublishedLinks: objects.optional(),
     crossVariantLinks: objects.optional(),

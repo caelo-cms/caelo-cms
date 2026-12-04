@@ -28,6 +28,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
+import { readKey } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 
 /** One page of a chunk, as the collector reads it. */
@@ -124,11 +125,16 @@ function pageOutputHash(html: string, meta: PageMeta | undefined): string {
   return pageHtmlHash(`${html}\u0000${stableJson(meta ?? null)}`);
 }
 
+/**
+ * The meta the observers are told of these pages, and the lists each page's
+ * terms come from: the meta names a term's vocabulary by its slug, so a page
+ * reads those lists (review of #1927) — renaming one offers the page again.
+ */
 async function loadPageMeta(
   tx: TransactionRunner,
   pageIds: readonly string[],
-): Promise<Map<string, PageMeta>> {
-  if (pageIds.length === 0) return new Map();
+): Promise<{ meta: Map<string, PageMeta>; lists: Map<string, Set<string>> }> {
+  if (pageIds.length === 0) return { meta: new Map(), lists: new Map() };
   const pages = (await tx.execute(sql`
     SELECT p.id::text AS id, p.short_title, p.properties, pt.slug AS page_type
     FROM pages p LEFT JOIN page_types pt ON pt.id = p.page_type_id
@@ -140,11 +146,18 @@ async function loadPageMeta(
     page_type: string | null;
   }[];
   const terms = (await tx.execute(sql`
-    SELECT t.page_id::text AS page_id, l.slug AS list_slug, t.item_id::text AS item_id
+    SELECT t.page_id::text AS page_id, t.list_id::text AS list_id, l.slug AS list_slug,
+           t.item_id::text AS item_id
     FROM page_terms t JOIN lists l ON l.id = t.list_id
     WHERE t.page_id IN ${jsonIds(pageIds)}
-  `)) as unknown as { page_id: string; list_slug: string; item_id: string }[];
+  `)) as unknown as { page_id: string; list_id: string; list_slug: string; item_id: string }[];
   const termsByPage = new Map<string, Record<string, string[]>>();
+  const listsByPage = new Map<string, Set<string>>();
+  for (const t of terms) {
+    const lists = listsByPage.get(t.page_id) ?? new Set<string>();
+    lists.add(t.list_id);
+    listsByPage.set(t.page_id, lists);
+  }
   for (const t of terms) {
     const m = termsByPage.get(t.page_id) ?? termsByPage.set(t.page_id, {}).get(t.page_id);
     if (!m) continue;
@@ -158,7 +171,7 @@ async function loadPageMeta(
     typeof v === "string"
       ? (JSON.parse(v) as Record<string, unknown>)
       : ((v ?? {}) as Record<string, unknown>);
-  return new Map(
+  const meta = new Map(
     pages.map((p) => [
       p.id,
       {
@@ -169,6 +182,7 @@ async function loadPageMeta(
       },
     ]),
   );
+  return { meta, lists: listsByPage };
 }
 
 /**
@@ -185,6 +199,7 @@ export interface ObservedOffer {
 export class PageOutputCollector {
   private readonly built: string[] = [];
   private readonly offers = new Map<string, ObservedOffer>();
+  private readonly termLists = new Map<string, ReadonlySet<string>>();
 
   private constructor(
     private readonly plugins: BuildPluginServices,
@@ -249,6 +264,14 @@ export class PageOutputCollector {
     this.built.push(...pageIds);
   }
 
+  /**
+   * The read keys of what the observers were told of a page beyond its own
+   * row: the lists its terms come from (the meta names them by slug).
+   */
+  readsOf(pageId: string): string[] {
+    return [...(this.termLists.get(pageId) ?? [])].map((id) => readKey.list(id));
+  }
+
   /** #1881 — what the observers were offered of a page this build built. */
   offerOf(pageId: string): ObservedOffer | undefined {
     return this.offers.get(pageId);
@@ -276,10 +299,11 @@ export class PageOutputCollector {
     const firsts = pages.filter((p) => !p.followUp);
     for (const p of firsts) this.built.push(p.pageId);
     if (firsts.length === 0) return;
-    const meta = await loadPageMeta(
+    const { meta, lists } = await loadPageMeta(
       this.tx,
       firsts.map((p) => p.pageId),
     );
+    for (const [pageId, ids] of lists) this.termLists.set(pageId, ids);
     const hashes = new Map(
       firsts.map((p) => [p.pageId, pageOutputHash(p.html, meta.get(p.pageId))] as const),
     );

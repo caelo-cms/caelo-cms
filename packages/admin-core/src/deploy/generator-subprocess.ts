@@ -132,6 +132,9 @@ const sampleMismatchSchema = z
   })
   .strict();
 
+/** Review of #1927 — a kept page whose record entries this Caelo cannot read. */
+const recordUnreadableSchema = z.object({ pageId: z.string() }).strict();
+
 /** #1882 — the pages a Stage would build without a meta description. */
 const missingSeoSchema = z
   .object({
@@ -201,6 +204,8 @@ interface SubprocessError {
   refusal?: true;
   /** #1881 — the sample check found kept pages that differ from their record. */
   sampleMismatch?: unknown;
+  /** Review of #1927 — a kept page's record entries could not be read. */
+  recordUnreadable?: unknown;
   /** #1882 — pages the Stage builds have no meta description. */
   missingSeo?: unknown;
 }
@@ -361,6 +366,11 @@ export type GeneratorOutcome =
        * their record says. The build stopped before it kept a file.
        */
       readonly sampleMismatch?: readonly SampleMismatch[];
+      /**
+       * Review of #1927 — a kept page's record entries are not what this
+       * Caelo writes. The build stopped before it kept a file.
+       */
+      readonly recordUnreadable?: { readonly pageId: string };
       /** #1882 — pages the Stage builds have no meta description (a refusal). */
       readonly missingSeo?: MissingMetaDescriptions;
     };
@@ -588,6 +598,7 @@ async function runGeneratorProcess(
         const failures = z.array(renderFailureSchema).safeParse(finalEvent.renderFailures);
         const sample = z.array(sampleMismatchSchema).min(1).safeParse(finalEvent.sampleMismatch);
         const seo = missingSeoSchema.safeParse(finalEvent.missingSeo);
+        const unreadable = recordUnreadableSchema.safeParse(finalEvent.recordUnreadable);
         finish({
           ok: false,
           message: finalEvent.message,
@@ -595,6 +606,7 @@ async function runGeneratorProcess(
           ...(failures.success ? { renderFailures: failures.data } : {}),
           ...(finalEvent.refusal === true ? { refusal: true as const } : {}),
           ...(sample.success ? { sampleMismatch: sample.data } : {}),
+          ...(unreadable.success ? { recordUnreadable: unreadable.data } : {}),
           ...(seo.success ? { missingSeo: seo.data } : {}),
         });
       } else {

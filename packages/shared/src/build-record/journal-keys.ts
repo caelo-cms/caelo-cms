@@ -125,7 +125,11 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
   page_layout: ["one page's content: that page only"],
   module: ["one page's content: that page only", "the header module's markup: every page"],
   content_instance: ["one page's content: that page only"],
-  list: ["the shared menu: every page with the header"],
+  list: [
+    "the shared menu: every page with the header",
+    "a vocabulary term's name, which only the page's JSON-LD shows: that page is built again",
+    "a vocabulary's slug, which only the page-output observers are told: the tagged page is built again",
+  ],
 };
 
 /** What the cause names for a kind the Stage does not follow page by page. */

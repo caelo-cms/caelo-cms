@@ -27,8 +27,15 @@ import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
 import { SQL } from "bun";
+import { runDataImport } from "../data-imports/run.js";
+import { getMediaStorage } from "../media/storage.js";
 import { stagingPublicAdapter } from "../public-projection.js";
-import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
+import {
+  ORACLE_HUMAN,
+  ORACLE_SYS,
+  OracleSite,
+  type OracleStagePlan,
+} from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881p-${Date.now().toString(36)}`;
 const PLUGINS = [
@@ -161,6 +168,52 @@ beforeAll(async () => {
     },
   });
   if (!mapped.ok) throw new Error(`set_schema_mappings_many: ${mapped.error.message}`);
+  // Review of #1927 — two pages carrying the regions of the plugins that
+  // bake data the journal does not see: a comment thread and the popular
+  // search queries.
+  for (const name of ["talk1", "talk2"] as const) {
+    site.ids[name] = await site.page(name);
+    await site.run("pages.build_page", {
+      page: { pageId: site.ids[name] },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} talk ${name}`,
+          description: "A page with its comment thread and the popular search queries.",
+          kind: "content",
+          html: '<h1>Talk</h1><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div><div data-caelo-plugin="site-search" data-page-id="{{page.id}}"></div>',
+          fields: [],
+          content: { source: "inline", values: {} },
+        },
+      ],
+    });
+  }
+  const proposed = await site.run<{ proposalId: string }>(
+    "plugin_config.propose_update",
+    {
+      pluginSlug: "site-search",
+      patch: { popular_suggestions: true },
+      reason: "Offer what visitors ask often.",
+    },
+    ORACLE_HUMAN,
+  );
+  await site.run("plugin_config.execute_proposal", { proposalId: proposed.proposalId });
+  site.ids.popular = await site.sql(async (tx) => {
+    // Live before the record began, like every page of the site.
+    await tx`UPDATE pages SET first_published_at = now() - interval '2 days'
+             WHERE id IN (${site.ids.talk1}::uuid, ${site.ids.talk2}::uuid)`;
+    const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'site-search'`) as {
+      id: string;
+    }[];
+    await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${plugin?.id}', true)`);
+    // A query the learner proposed; a person approves it below.
+    const [row] = (await tx`
+      INSERT INTO plugin_site_search.popular_queries
+        (text, lang, key, status, searches, days, reason, decided_by)
+      VALUES ('opening hours', 'en', 'en:opening hours', 'pending', 40, 9, '', '')
+      RETURNING id::text AS id`) as { id: string }[];
+    return row?.id as string;
+  });
 }, 300_000);
 
 afterAll(async () => {
@@ -168,6 +221,24 @@ afterAll(async () => {
   await site.close();
   await dropPluginSchemas();
 });
+
+/** A talk page as the last Stage serves it. */
+function talk(name: "talk1" | "talk2"): string {
+  return readFileSync(
+    join(site.root, "output/staging/current", `${PFX}-${name}`, "index.html"),
+    "utf8",
+  );
+}
+
+/** {@link mutateAndCompare} without the sample check: what is built is what the plan says. */
+async function unsampled(mutate: () => Promise<unknown>): Promise<OracleStagePlan> {
+  process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+  try {
+    return await mutateAndCompare(mutate);
+  } finally {
+    delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+  }
+}
 
 /** Stage after `mutate` and compare the Stage with the oracle; returns the plan. */
 async function mutateAndCompare(mutate: () => Promise<unknown>): Promise<OracleStagePlan> {
@@ -214,6 +285,70 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     // The kept story's image is part of the build (the oracle also
     // compared the file lists).
     expect(existsSync(join(site.root, "output/staging/current", image as string))).toBe(true);
+  }, 300_000);
+
+  // Review of #1927 — a baked region is kept while its data's signature
+  // holds, and built when it moved; the pages the change does not reach
+  // keep their files.
+  it("a comment approved between Stages: only its page is built again", async () => {
+    const plan = await unsampled(() =>
+      site.sql(
+        (tx) => tx`
+          INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
+          VALUES (gen_random_uuid(), ${site.ids.talk1}::uuid, 'Approved Ada', 'Hello', 'approved', now())`,
+      ),
+    );
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { bakes: 1 } });
+    expect(talk("talk1")).toContain("Approved Ada");
+  }, 300_000);
+
+  it("an imported comment: the Stage that stamps it builds its page, and only it", async () => {
+    const plan = await unsampled(async () => {
+      const bytes = new TextEncoder().encode(
+        [
+          "sourceKey,parentKey,page,authorName,content,submittedAt",
+          `old:1,,/${PFX}-talk2,Imported Ivo,From the old site,2019-05-04T10:00:00Z`,
+        ].join("\n"),
+      );
+      const key = `data-uploads/${PFX}/${crypto.randomUUID()}`;
+      await getMediaStorage().put(key, bytes, "application/octet-stream");
+      const { uploadId } = await site.run<{ uploadId: string }>(
+        "data_uploads.record",
+        {
+          filename: "comments.csv",
+          format: "csv",
+          byteSize: bytes.byteLength,
+          sha256: "0".repeat(64),
+          storageKey: key,
+        },
+        ORACLE_HUMAN,
+      );
+      const r = await runDataImport(
+        { registry: site.registry, adapter: site.adapter, storage: getMediaStorage },
+        {
+          ctx: ORACLE_HUMAN,
+          invocation: { origin: "owner-panel", actorId: ORACLE_HUMAN.actorId },
+        },
+        { kind: "comments", uploadIds: [uploadId], sourceLabel: "WordPress old.example.com" },
+      );
+      if (!r.ok) throw new Error(r.message);
+    });
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { bakes: 1 } });
+    expect(talk("talk2")).toContain("Imported Ivo");
+  }, 300_000);
+
+  it("a popular query approved: the pages that show the popular queries are built again", async () => {
+    const plan = await unsampled(async () => {
+      const r = await runPluginOperation({
+        invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
+        pluginSlug: "site-search",
+        operationName: "decide_popular",
+        args: { id: site.ids.popular, decision: "approved" },
+      });
+      if (!r.ok) throw new Error(`decide_popular: ${r.error.message}`);
+    });
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 2 });
+    for (const name of ["talk1", "talk2"] as const) expect(talk(name)).toContain("opening hours");
   }, 300_000);
 
   it("one page's content", async () => {
