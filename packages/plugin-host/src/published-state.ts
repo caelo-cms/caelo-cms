@@ -112,6 +112,13 @@ export interface PublishedPluginRow {
   readonly approved_capabilities: readonly string[] | null;
   /** #1332 — the manifest digest the Owner approved (`plugins.approved_manifest_digest`). */
   readonly approved_manifest_digest: string | null;
+  /**
+   * #1894 — the other manifest digests the Owner approved for a
+   * release-signed plugin (`plugin_release_preapprovals`): a release
+   * pre-approved on Settings → Updates before it was installed, and the
+   * approval such a pre-approval replaced. Empty for runtime-authored plugins.
+   */
+  readonly preapproved_manifest_digests: readonly string[];
 }
 
 const approvedDigestSchema = z
@@ -120,6 +127,11 @@ const approvedDigestSchema = z
   .nullable();
 
 const approvedCapabilitiesSchema = z.array(z.string().min(1).max(64)).max(64).nullable();
+
+const preapprovedDigestsSchema = z
+  .array(z.string().regex(/^[0-9a-f]{64}$/))
+  .max(64)
+  .nullable();
 
 /** The active-plugin registry the admin published. */
 export async function readPublishedRegistry(
@@ -132,22 +144,31 @@ export async function readPublishedRegistry(
       await assertPublished(tx, "plugins");
       const rows = (await tx.execute(sql`
         SELECT id::text AS id, slug, tier, version, actor_id::text AS actor_id,
-               approved_capabilities, approved_manifest_digest
+               approved_capabilities, approved_manifest_digest, preapproved_manifest_digests
         FROM published_plugins
       `)) as unknown as (Omit<
         PublishedPluginRow,
-        "status" | "approved_capabilities" | "approved_manifest_digest"
+        | "status"
+        | "approved_capabilities"
+        | "approved_manifest_digest"
+        | "preapproved_manifest_digests"
       > & {
         approved_capabilities: unknown;
         approved_manifest_digest: unknown;
+        preapproved_manifest_digests: unknown;
       })[];
       // cms_public is attacker-writable (#635): validate what the gate reads.
+      // A forged digest gains nothing an attacker who can write this table
+      // lacks already (they could set `approved_manifest_digest` too): the
+      // gateway only ever runs the signed manifest in its own image.
       return rows.map((r) => ({
         ...r,
         tier: Number(r.tier),
         status: "active" as const,
         approved_capabilities: approvedCapabilitiesSchema.parse(r.approved_capabilities ?? null),
         approved_manifest_digest: approvedDigestSchema.parse(r.approved_manifest_digest ?? null),
+        preapproved_manifest_digests:
+          preapprovedDigestsSchema.parse(r.preapproved_manifest_digests ?? null) ?? [],
       }));
     },
   );
@@ -228,6 +249,11 @@ export function makeProjectedAdminQuery(
       `${label}.${method}: the public side cannot write private storage — write from a chat tool, the Owner panel, a worker or onActivate`,
     );
   };
+  const readOnlyList = (method: string) => async (): Promise<never> => {
+    throw new Error(
+      `${label}.${method}: the public side reads the visitor projection with list (filtered, at most 1000 rows)`,
+    );
+  };
   function columnsOf(table: string): Set<string> {
     const cols = projection[table];
     if (!cols) {
@@ -295,6 +321,14 @@ export function makeProjectedAdminQuery(
     delete: refuse("delete"),
     compareAndSwap: refuse("compareAndSwap"),
     upsert: refuse("upsert"),
+    // #1843 — the visitor projection is read with `list`, filtered here;
+    // the bulk reads page private storage, which the public side lacks.
+    readAll: readOnlyList("readAll"),
+    readByKeys: readOnlyList("readByKeys"),
+    distinct: readOnlyList("distinct"),
+    insertMany: refuse("insertMany"),
+    upsertMany: refuse("upsertMany"),
+    deleteMany: refuse("deleteMany"),
   };
 }
 

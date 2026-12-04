@@ -71,3 +71,12 @@ export const SITE_DATA_TAG = "site-data";
 export function siteData(text: string): string {
   return `<${SITE_DATA_TAG}>${text.replace(/<\/(site-data)/gi, "<\\/$1")}</${SITE_DATA_TAG}>`;
 }
+
+/**
+ * `text` without the {@link siteData} markers, for a person reading it: the
+ * markers tell the AI that the text inside came from a web page; an editor
+ * reading a finding in the admin needs only the text.
+ */
+export function withoutSiteDataMarkers(text: string): string {
+  return text.replace(/<\/?site-data>/g, "").replace(/<\\\/site-data/gi, "</site-data");
+}

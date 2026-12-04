@@ -309,17 +309,41 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   collection_releases:
     "build state of a Stage like deploy_runs (#1648): which collection release each run produced; the projection publishes the pointed run's",
   plugin_page_observations:
-    "derived from Stage output (#1647): the hashes an observer last received; losing it only re-sends pages at the next Stage",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_page_observation_pending:
-    "a running Stage's observer deliveries (#1647), committed or dropped with the run",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_module_counts:
-    "derived from Stage output (#1647): the placement counts an observer last received",
+    "derived from Stage output (#1647, #1843): the placement counts a feed subscriber last received",
   plugin_module_count_pending:
-    "a running Stage's placement counts (#1647), committed or dropped with the run",
+    "a running Stage's placement counts (#1647, #1843), committed or dropped with the run",
   plugin_page_observers:
-    "derived from Stage output (#1647): the digest an observer last saw every page under; losing it only re-sends every page at the next Stage",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_page_observer_pending:
-    "a running Stage's observer digests (#1647), committed or dropped with the run",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
+  plugin_feed_states:
+    "derived (#1843): the digest a feed subscriber received every page under and its full pass's cursor; losing it only runs the pass again",
+  plugin_feed_deliveries:
+    "derived from Stage output (#1843): the hashes a feed subscriber last received; losing it only re-sends pages",
+  plugin_feed_delivery_pending:
+    "a running Stage's feed deliveries (#1843), committed or dropped with the run",
+  stage_page_facts:
+    "derived from Stage output (#1843): each page's facts as the last Stage read them; a Stage refills what is missing",
+  stage_page_store:
+    "derived from Stage output (#1843): whether a Stage filled the staged page store, its page and placement counts",
+  plugin_feed_findings:
+    "derived from Stage output (#1843): each feed subscriber's audit findings per staged page, replaced when the page comes again; losing it only makes the audit wait for a full pass",
+  plugin_feed_findings_pending:
+    "a running Stage's feed findings (#1843), committed or dropped with the run",
+  stage_page_store_pending:
+    "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
+  stage_page_fact_sets:
+    "each Stage's page facts (#1843): the staged page store names a committed Stage's sets, a failed Stage's go with the run; derived from the build",
+  plugin_feed_rows_pending:
+    "a running Stage's feed answer rows (#1843): applied as the plugin, through its storage operations (journaled there), at the Stage's commit, or dropped with the run",
+  plugin_feed_run_plugins:
+    "a running Stage's view of its feed plugins at its start (#1843): what its commit checks before it counts their deliveries; dropped with the run",
+  plugin_draft_feed_states:
+    "derived (#1843): the digest a draft-feed subscriber received every draft item under and its full pass's progress; losing it only runs the pass again",
   plugin_batch_runs:
     "the run log of plugin batch operations (#1646): queued, running and how each ended; read by its list op, nothing is derived from it",
   content_instance_refs:
@@ -336,6 +360,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived (synchronous, #1391): the ids and media slugs each list snapshot state's items reference, maintained by triggers on the journaled list_snapshots; rebuilt by content_instances.rebuild_refs",
   module_snapshot_refs:
     "derived (synchronous, #1391): the ids and media slugs each module snapshot state's fields reference, maintained by triggers on the journaled module_snapshots; rebuilt by content_instances.rebuild_refs",
+  content_font_texts:
+    "derived (synchronous, #1882): the text of each content instance that can name a font, as the font usage scan reads it, maintained by triggers on the journaled content_instances; rebuilt by themes.rebuild_content_font_texts",
   content_value_hashes:
     "derived (synchronous, #1062/#1269): the md5 of each content instance's field values of 20+ characters, maintained by triggers on the journaled content_instances; rebuilt by content_instances.rebuild_value_hashes",
   draft_pending_content_value_hashes:
@@ -388,6 +414,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   import_run_links: "links found by a site import",
   quality_audit_runs: "quality audits; reach editors as the op-classified `quality` topic",
   quality_audit_pages: "quality audit results per page",
+  quality_audit_plugin_calls:
+    "#1839: a running audit's plugin calls and their answers, read only by the same audit's later reports; deleted when the audit ends",
   quality_baselines: "quality baselines per page, written by the audit worker",
   quality_acceptances: "accepted quality findings; reach editors as the `quality` topic",
   site_memory_proposals: QUEUE,
@@ -404,6 +432,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   mcp_token_pending_actions: QUEUE,
   owner_settings_pending_actions: QUEUE,
   plugin_pending_actions: QUEUE,
+  plugin_release_preapprovals:
+    "#1894: the Owner's approvals of shipped-plugin manifests given besides the current one; the plugin host applies one onto the journaled plugins row, and its projection trigger publishes them to the gateways",
   quality_pending_actions: QUEUE,
   role_pending_actions: QUEUE,
   site_defaults_pending_actions: QUEUE,

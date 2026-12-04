@@ -6,7 +6,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { groupAgentChats } from "#lib/agent-chat-groups.js";
-import type { ChatMessage, ChatSession } from "#lib/components/chat/types.js";
+import type { ChatMessage, ChatSession, ChatSuggestion } from "#lib/components/chat/types.js";
 import {
   DEFAULT_LAYOUT,
   type OverlayLayout,
@@ -30,8 +30,7 @@ import {
 } from "#lib/server/link-notice.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { loadEditorToolbar } from "#lib/server/plugin-toolbar.js";
-import { pluginWorkflowSuggestions } from "#lib/server/plugin-workflows.js";
-import { publishChangedPages } from "#lib/server/publish-changed-pages.js";
+import { offeredPluginWorkflows } from "#lib/server/plugin-workflows.js";
 import { publishLiveFailure } from "#lib/server/publish-live-failure.js";
 import { getQueryContext } from "#lib/server/query.js";
 import { ServerTiming } from "#lib/server/server-timing.js";
@@ -61,16 +60,19 @@ const FIRST_RUN_WELCOME = [
  * first user turn. Clicking SENDS the message — the entry-point
  * choice costs one click, not a typed paragraph (CLAUDE.md §1A).
  */
-const FIRST_RUN_SUGGESTIONS = [
+const FIRST_RUN_SUGGESTIONS: ChatSuggestion[] = [
   {
+    kind: "start",
     label: "I already have a website",
     message: "I have an existing website that I'd like to migrate to Caelo.",
   },
   {
+    kind: "start",
     label: "Start from scratch",
     message: "I'm starting from scratch — let's design a brand-new site.",
   },
   {
+    kind: "start",
     label: "I already have a design",
     message: "I already have a design (mockup or HTML) that the site should be built on.",
   },
@@ -401,8 +403,8 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
   // survives reloads, and lands in the AI's own transcript context.
   // The `messages.length === 0` guard makes the seed idempotent per
   // chat; once identity or pages exist the branch never fires again.
-  let firstRunSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
-  let pluginSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
+  let firstRunSuggestions: ChatSuggestion[] = [];
+  let pluginSuggestions: ChatSuggestion[] = [];
   // #1460 — no AI key, no chat: a welcome that asks the operator to type
   // into it would be a dead end, and its chips would have nowhere to go.
   const modeResult = await execute(registry, adapter, locals.ctx, "ai_providers.get_mode", {});
@@ -417,13 +419,32 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
           skills: { slug: string; displayName: string; activatedAt: string | null }[];
         }
       ).skills;
-      const slugs = new Set(
+      const pluginOf = new Map(
         loadedPlugins
           .all()
-          .flatMap((plugin) => (plugin.definition.skills ?? []).map((skill) => skill.slug)),
+          .flatMap((plugin) =>
+            (plugin.definition.skills ?? []).map((skill) => [skill.slug, plugin.slug] as const),
+          ),
       );
-      pluginSuggestions = pluginWorkflowSuggestions(skills, slugs);
-      firstRunSuggestions = pluginSuggestions;
+      // Only a new plugin's workflows are offered, and only until a chat
+      // used the plugin (plugin-workflows.ts).
+      try {
+        pluginSuggestions = await timing.time("suggestions-used", () =>
+          offeredPluginWorkflows(skills, pluginOf, new Date(), async (asked, since) => {
+            const r = await execute(registry, adapter, locals.ctx, "skills.loaded_in_chats", {
+              slugs: asked,
+              since,
+            });
+            if (!r.ok) throw new Error(opErrorMessage(r.error, "skills.loaded_in_chats failed"));
+            return (r.value as { loaded: string[] }).loaded;
+          }),
+        );
+        firstRunSuggestions = pluginSuggestions;
+      } catch (e) {
+        // Without the answer every new workflow would read as unused; the
+        // chat opens without chips instead, and the log says why.
+        console.error("[edit] workflow usage read failed", { error: (e as Error).message });
+      }
     }
   }
   // No page in the chat's view at all: neither the lookup, the root nor
@@ -550,12 +571,10 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
 };
 
 /**
- * /edit form actions. v0.7.1 dropped the legacy per-page `?/stage`
- * + `?/confirmPublish` chain in favor of the chat-branch-aware
- * `?/stageAndDeployStaging` + `?/publishToProduction` pair below —
- * the toolbar Stage / Confirm-publish buttons were retired alongside
- * those actions since the overlay's StageDeployButton is now the
- * single Stage/Publish surface.
+ * /edit form actions. Stage (`?/stageAndDeployStaging`) builds the whole
+ * site for staging; Publish live (`?/promoteToProduction`) ships that
+ * staged build. Neither tells the build which pages changed (#1812): a
+ * build always renders every page.
  */
 export const actions: Actions = {
   /**
@@ -770,14 +789,8 @@ export const actions: Actions = {
    *      #262 — lifetime replay bumped updated_at on every entity the
    *      chat ever touched).
    *   2. deploy.trigger(staging) — full-site rebuild against the now-
-   *      merged main state. Filtering staging deploys to changedPageIds
-   *      would defeat the "1:1 preview" promise: chrome (header/footer)
-   *      lives in layouts, and a module-only re-bake misses pages whose
-   *      template references the changed module indirectly. The Stage
-   *      gesture says "make staging match main"; full rebuild does that
-   *      with the fewest gotchas. Selective filtering is the production
-   *      Publish path (?/publishToProduction) where minutes matter more
-   *      than precision.
+   *      merged main state: the Stage gesture says "make staging match
+   *      main".
    *   3. chat.finalize_stage — ONLY when the build succeeded: stamp
    *      last_staged_at (to the merge timestamp) + release locks, which
    *      is what resets the pending counter and swaps Stage for the
@@ -849,152 +862,8 @@ export const actions: Actions = {
     };
   },
   /**
-   * v0.7.0 — production publish from the split-button dropdown. The
-   * operator picks which entity kinds graduate to production via
-   * checkboxes; we resolve those kinds to a precise page-id set and
-   * pass it to deploy.trigger so the static-generator re-bakes only
-   * the affected routes. Unchecked-kind pages keep their existing
-   * production HTML.
-   *
-   * Kind options surfaced in the picker:
-   *   - "pages"     — page metadata (slug, title, status) + per-page
-   *                   layout + per-placement and content-instance edits
-   *                   (the pages each instance renders on, #627)
-   *   - "modules"   — module HTML/CSS/JS/fields edits
-   *   - "templates" — template body / block layout changes
-   *   - "lists"     — shared lists, list types and page types
-   *
-   * The "lists" kind fans out to a full-site rebuild: a list renders
-   * wherever a module binds it or a page query reaches it (per the
-   * snapshots.publish_impact_pages fast-path).
-   *
-   * Resolution path:
-   *   chat.branch_edited_entities (entity ids the chat touched)
-   *   → filter to ids whose kind is in the operator's checked set
-   *   → snapshots.publish_impact_pages (module/template/layout → pages)
-   *   → union with direct page edits (page + pageLayout snapshot rows)
-   *   → pass to deploy.trigger as changedPageIds.
-   *
-   * If every kind is checked OR no kinds are checked, the deploy runs
-   * unfiltered (full rebuild) so the operator can't accidentally ship
-   * an empty diff.
-   */
-  publishToProduction: async ({ request, locals }) => {
-    requirePermission(locals, "deploy.trigger");
-    const { adapter, registry } = getQueryContext();
-    const form = await request.formData();
-    await assertCsrfToken(form, locals);
-    const chatSessionId = String(form.get("chatSessionId") ?? "") || null;
-    const rawKinds = form.getAll("kind").map((k) => String(k));
-    type KindGroup = "pages" | "modules" | "templates" | "lists" | "layoutChrome";
-    const allowed: ReadonlyArray<KindGroup> = [
-      "pages",
-      "modules",
-      "templates",
-      "lists",
-      "layoutChrome",
-    ];
-    const checked = new Set<KindGroup>(
-      rawKinds.filter((k): k is KindGroup => (allowed as ReadonlyArray<string>).includes(k)),
-    );
-
-    let changedPageIds: string[] | undefined;
-    // v0.8.0 — layoutChrome edits affect every page using the layout
-    // (header/footer/nav cascade through templates), so checking it
-    // forces a full-site rebuild the same as the existing lists path.
-    const fullRebuild =
-      checked.size === 0 ||
-      checked.size === allowed.length ||
-      checked.has("lists") ||
-      checked.has("layoutChrome");
-
-    if (!fullRebuild && chatSessionId) {
-      const entitiesR = await execute(
-        registry,
-        adapter,
-        locals.ctx,
-        "chat.branch_edited_entities",
-        { chatSessionId },
-      );
-      if (entitiesR.ok) {
-        const entities = entitiesR.value as {
-          moduleIds: string[];
-          pageIds: string[];
-          templateIds: string[];
-          pageLayoutPageIds: string[];
-          contentInstanceIds: string[];
-        };
-        const impactR = await execute(
-          registry,
-          adapter,
-          locals.ctx,
-          "snapshots.publish_impact_pages",
-          {
-            moduleIds: checked.has("modules") ? entities.moduleIds : [],
-            templateIds: checked.has("templates") ? entities.templateIds : [],
-            layoutIds: [],
-            // #627 — "pages" covers per-placement content edits: a content
-            // instance re-bakes every page it renders on, through its
-            // parents too (a nested-only child has no placement of its own).
-            contentInstanceIds: checked.has("pages") ? entities.contentInstanceIds : [],
-          },
-        );
-        changedPageIds = publishChangedPages({
-          impact: impactR.ok ? (impactR.value as { pageIds: string[]; fullSite: boolean }) : null,
-          pagesChecked: checked.has("pages"),
-          editedPageIds: entities.pageIds,
-          editedPageLayoutPageIds: entities.pageLayoutPageIds,
-        });
-      }
-    }
-
-    // #1574 — inside the request a carrier job holds open (a closed tab does not stop it).
-    const productionDeploy = await executeBuild(
-      { adapter, registry },
-      locals.ctx,
-      "deploy.trigger",
-      {
-        targetName: "production",
-        ...(changedPageIds && changedPageIds.length > 0 ? { changedPageIds } : {}),
-      },
-    );
-    if (!productionDeploy.ok) {
-      // run #10 D6 — stderr breadcrumb on the publish path (same
-      // rationale as stageAndDeployStaging/#267): the inline alert and
-      // toast show describeError()'s stripped text; the full structured
-      // error only survives here.
-      console.error("[publishToProduction] deploy.trigger failed", {
-        chatSessionId,
-        changedPageIds: changedPageIds ?? null,
-        error: productionDeploy.error,
-      });
-      return fail(500, {
-        error: `Production build failed: ${describeError(productionDeploy.error)}`,
-      });
-    }
-
-    const summary = productionDeploy.value as {
-      pageCount: number;
-      fileCount: number;
-      buildId: string;
-      runId: string;
-    };
-    return {
-      published: {
-        targetName: "production",
-        pageCount: summary.pageCount,
-        fileCount: summary.fileCount,
-        buildId: summary.buildId,
-        kinds: [...checked],
-        ...(changedPageIds ? { changedPageCount: changedPageIds.length } : {}),
-      },
-      ...(productionDeploy.warning ? { carrierWarning: productionDeploy.warning } : {}),
-    };
-  },
-  /**
-   * v0.9.0 — atomic staging → production promote. Replaces the v0.8
-   * `?/publishToProduction` re-bake-with-kind-filter path: a Promote is
-   * a sync, not a build. `deploy.promote(staging, production)` swaps
+   * v0.9.0 — atomic staging → production promote: a Promote is a sync,
+   * not a build. `deploy.promote(staging, production)` swaps
    * the production target's symlink (self-hosted) or copies the staging
    * tree (cloud) to point at the last-staged build. Atomic; production
    * gets byte-identical HTML to what the operator reviewed on staging.

@@ -30,6 +30,7 @@ import {
   verifyAdvisoriesPublished,
 } from "./release-checks.ts";
 import { buildReleaseManifest, parseDigestFlags } from "./release-manifest.ts";
+import { checkWithdrawn, readWithdrawn } from "./release-withdrawn.ts";
 
 const META: ReleaseMeta = {
   version: "0.11.0",
@@ -325,6 +326,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: true,
       migrationHead: "0262_x",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.channel).toBe("rc");
     expect(m.security).toBe(true);
@@ -346,6 +349,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "0332_x",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.ownerAction).toBe("Re-enter the SMTP password in Settings → Email.");
   });
@@ -358,6 +363,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/channel/);
     expect(() =>
@@ -367,6 +374,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow();
   });
@@ -380,6 +389,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/no digest for: mcp-auth-proxy/);
     const { "mcp-auth-proxy": _p, ...platformWithoutProxy } = platformDigests;
@@ -390,6 +401,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests: platformWithoutProxy as typeof platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/no platform digest for: mcp-auth-proxy/);
     const m = buildReleaseManifest({
@@ -398,8 +411,33 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.digests["mcp-auth-proxy"]).toBe(d("d"));
+  });
+
+  it("#1894: signs the shipped plugins into the manifest", () => {
+    const plugins = [
+      {
+        slug: "forms",
+        version: "2.0.0",
+        manifestDigest: "e".repeat(64),
+        manifest: { slug: "forms", version: "2.0.0", tier: 1 },
+      },
+    ];
+    const m = buildReleaseManifest({
+      meta: META,
+      digests,
+      platformDigests,
+      contractMigrations: false,
+      migrationHead: "h",
+      plugins,
+      withdrawn: [],
+    });
+    expect(m.plugins).toEqual(plugins);
+    // Still version 1: a reader without the field installs as before.
+    expect(m.manifestVersion).toBe(1);
   });
 
   it("parses --digest flags and rejects unknown images", () => {
@@ -417,6 +455,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.platformDigests).toEqual(platformDigests);
     const argv = ["--digest", `admin=${d("a")}`, "--platform-digest", `admin=${d("1")}`];
@@ -425,6 +465,61 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
     expect(() => parseDigestFlags(["--platform-digest", "admin"], "--platform-digest")).toThrow(
       /bad --platform-digest/,
     );
+  });
+});
+
+describe("#1910 — releases withdrawn from automatic installs", () => {
+  const reason = "Broke the site search on Cloud Run; v0.12.24 fixes it.";
+
+  it("signs the whole list into the manifest", () => {
+    const m = buildReleaseManifest({
+      meta: { ...META, version: "0.12.24" },
+      digests: { admin: d("a"), gateway: d("b"), ops: d("c"), "mcp-auth-proxy": d("d") },
+      platformDigests: { admin: d("1"), gateway: d("2"), ops: d("3"), "mcp-auth-proxy": d("4") },
+      contractMigrations: false,
+      migrationHead: "h",
+      plugins: [],
+      withdrawn: [{ version: "0.12.22", reason }],
+    });
+    expect(m.withdrawn).toEqual([{ version: "0.12.22", reason }]);
+  });
+
+  it("accepts earlier stable releases, once each", () => {
+    expect(checkWithdrawn([{ version: "0.12.22", reason }], "0.12.24")).toEqual([]);
+    expect(checkWithdrawn([], "0.12.24")).toEqual([]);
+  });
+
+  it("refuses the release itself, a later one, a pre-release and a repeat", () => {
+    const errors = checkWithdrawn(
+      [
+        { version: "0.12.24", reason },
+        { version: "0.13.0", reason },
+        { version: "0.12.23-rc.1", reason },
+        { version: "0.12.22", reason },
+        { version: "0.12.22", reason },
+      ],
+      "0.12.24",
+    );
+    expect(errors).toHaveLength(4);
+    expect(errors.join("\n")).toContain("v0.12.24, which is not older");
+    expect(errors.join("\n")).toContain("v0.13.0, which is not older");
+    expect(errors.join("\n")).toContain("pre-release v0.12.23-rc.1");
+    expect(errors.join("\n")).toContain("names v0.12.22 twice");
+  });
+
+  it("refuses dropping a release the previous release withdrew", () => {
+    const before = [{ version: "0.12.22", reason }];
+    expect(checkWithdrawn([], "0.12.25", before)).toEqual([
+      "release-withdrawn.json no longer names v0.12.22, which the previous release withdrew; the list only grows (a removed entry would make that release install automatically again).",
+    ]);
+    expect(checkWithdrawn([...before, { version: "0.12.23", reason }], "0.12.25", before)).toEqual(
+      [],
+    );
+  });
+
+  it("the repo's list parses and passes for the next release", () => {
+    const list = readWithdrawn(resolve(import.meta.dir, ".."));
+    expect(checkWithdrawn(list, "999.0.0")).toEqual([]);
   });
 });
 

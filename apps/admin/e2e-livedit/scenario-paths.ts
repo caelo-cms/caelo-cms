@@ -120,6 +120,8 @@ const MODULES = [
   `${SHARED}/html-tokens.ts`,
   `${SHARED}/nested-module-render.ts`,
   `${SHARED}/preview-compose.ts`,
+  // #1875 — a layout module's render kept for the pages that render it alike.
+  `${SHARED}/chrome-renders.ts`,
   // #1729 — where the page puts each module, for its plugins' values.
   `${SHARED}/page-reading.ts`,
   // #1822 — a module's rendered HTML read as a browser reads it, for the verification.
@@ -180,6 +182,12 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       `${A}/ops/links*.ts`,
       `${A}/stage/**`,
       `${A}/quality/**`,
+      // #1843 — what the Stage's check and Publish live say while it waits
+      // for a plugin re-checking every page.
+      `${SHARED}/feed-wait.ts`,
+      // The layout check's measurement: the Stage's audit and every
+      // screenshot_page result run it (the scenario that found the clipped pill).
+      `${SHARED}/clipped-text.ts`,
       // #1359 — the Stage's audit runs as a reporting job (in-process on the
       // CI install; the GCP job shares the protocol, dispatch and lease).
       `${A}/reporting-jobs/**`,
@@ -192,12 +200,13 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // the request a build carrier holds open (in-process on the CI install).
       `${A}/build-carrier/**`,
       `${A}/ops/build_orders.ts`,
-      // Epic #1644 — every Stage plans the plugins' search indexes and page
-      // output, starts their Stage batches, and Publish live promotes the
-      // releases; each step runs on every Stage, a plugin using it or not.
+      // Epic #1644 — every Stage plans the plugins' search indexes and their
+      // content feed (#1843), starts their Stage batches, and Publish live
+      // promotes the releases; each step runs on every Stage, a plugin using
+      // it or not.
       `${A}/collections/stage.ts`,
       `${A}/collections/promote.ts`,
-      `${A}/ops/page_output.ts`,
+      `${A}/ops/content_feed*.ts`,
       `${A}/plugin-batches/triggers.ts`,
       // #1654 — the pricing every AI call is reserved and settled with.
       `${SHARED}/ai-cost.ts`,
@@ -521,8 +530,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/password.ts`,
   `${A}/csrf.ts`,
   `${A}/healthcheck.ts`,
-  // Install-time connection budget, read by provisioning (#1254).
-  `${SHARED}/pool-budget.ts`,
+  // Install-time connection budget, read by provisioning (#1254), with its
+  // memory half and the scale-out fit (#1772).
+  `${SHARED}/pool-budget*.ts`,
   // The gateway's measured memory, read by provisioning and the gateway's
   // index cache (#1745): no AI path.
   `${SHARED}/gateway-memory.ts`,

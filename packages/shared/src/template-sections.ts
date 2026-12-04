@@ -199,13 +199,8 @@ interface RenderState {
  * section rendered and every tag inside list entries resolved.
  */
 export function renderSections(html: string, env: SectionEnv): string {
-  const tokens = tokenize(html);
+  const { tokens, pairs, corePass } = compiledSections(html);
   if (tokens.length === 0) return html;
-  const pairs = matchSections(tokens);
-  // Without a section or a dotted name (`{{&…}}` tags aside, which only a
-  // plugin's value makes this pass's) the template is Mustache's, as it
-  // always was: a plugin's value is then the only thing placed here.
-  const corePass = pairs.size > 0 || tokens.some((t) => t.sigil !== "&" && t.name.includes("."));
   const pluginOwned = Object.values(env.values).some((v) => pluginValueOf(v) !== null);
   const r = new SectionRenderer(html, tokens, pairs, env, !corePass);
   // #1748 — without a section every tag renders, and Mustache substitutes
@@ -215,6 +210,66 @@ export function renderSections(html: string, env: SectionEnv): string {
   }
   if (!corePass && !pluginOwned) return html;
   return r.range(0, tokens.length, 0, html.length, { chain: [], dot: null });
+}
+
+/** A template's tags and section pairs, as the section pass reads them ({@link compiledSections}). */
+interface CompiledSections {
+  readonly tokens: readonly Token[];
+  readonly pairs: ReadonlyMap<number, number>;
+  /**
+   * The template has a section or a dotted name (`{{&…}}` tags aside, which
+   * only a plugin's value makes this pass's). Without one the template is
+   * Mustache's, as it always was: a plugin's value is then the only thing
+   * placed here.
+   */
+  readonly corePass: boolean;
+}
+
+/** How many characters of template text the compiled-sections cache holds, at most. */
+export const SECTION_CACHE_CHARS = 1024 * 1024;
+/** Compiled templates, least recently used first. */
+const compiled = new Map<string, CompiledSections>();
+let compiledChars = 0;
+/** How many templates were compiled (not taken from the cache), for tests. */
+let compilations = 0;
+
+/**
+ * #1875 — a template's tags and section pairs, worked out once per
+ * distinct template text (bounded, least recently used out): every
+ * placement of a module renders from the same reading instead of
+ * tokenizing its text again. Pure in the text, so a cached reading is the
+ * reading.
+ */
+function compiledSections(html: string): CompiledSections {
+  const hit = compiled.get(html);
+  if (hit !== undefined) {
+    compiled.delete(html);
+    compiled.set(html, hit);
+    return hit;
+  }
+  compilations += 1;
+  const tokens = tokenize(html);
+  const pairs = tokens.length === 0 ? new Map<number, number>() : matchSections(tokens);
+  const out: CompiledSections = {
+    tokens,
+    pairs,
+    corePass: pairs.size > 0 || tokens.some((t) => t.sigil !== "&" && t.name.includes(".")),
+  };
+  if (html.length <= SECTION_CACHE_CHARS / 8) {
+    compiled.set(html, out);
+    compiledChars += html.length;
+    for (const [oldest] of compiled) {
+      if (compiledChars <= SECTION_CACHE_CHARS) break;
+      compiled.delete(oldest);
+      compiledChars -= oldest.length;
+    }
+  }
+  return out;
+}
+
+/** Test hook: how many templates the section pass compiled, and how many it holds. */
+export function sectionCompileStats(): { readonly compilations: number; readonly held: number } {
+  return { compilations, held: compiled.size };
 }
 
 class SectionRenderer {

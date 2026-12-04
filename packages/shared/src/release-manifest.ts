@@ -49,6 +49,58 @@ const digest = z.string().regex(IMAGE_DIGEST, "expected sha256:<64 hex>");
 /** The longest `ownerAction` a release may declare: one sentence. */
 export const OWNER_ACTION_MAX_CHARS = 300;
 
+/** A shipped plugin's manifest digest (plugin-sandbox `releaseManifestDigest`): 64 hex, no prefix. */
+export const PLUGIN_MANIFEST_DIGEST = /^[0-9a-f]{64}$/;
+
+/** At most this many shipped plugins in one release manifest (ten ship today). */
+export const RELEASE_PLUGINS_MAX = 100;
+
+/**
+ * #1894 — one shipped plugin as the release carries it: its whole manifest
+ * (the declarations the Owner approves, as the loader parses them from the
+ * image) and the digest the plugin registry binds an approval to.
+ *
+ * `manifest` stays an open record here: an admin reads the manifests of a
+ * NEWER release, whose plugins may declare fields this admin's plugin SDK
+ * does not know. The digest is computed over the JSON as it stands
+ * (key-order independent), never over a re-parse, so a reader recomputes it
+ * without knowing every field — and must recompute it: the admin reads the
+ * manifest without checking its signature (admin-core release-plugins.ts).
+ */
+export const ReleasePluginSchema = z.object({
+  slug: z
+    .string()
+    .min(1)
+    .max(55)
+    .regex(/^[a-z][a-z0-9-]*$/),
+  version: z.string().min(1).max(40),
+  manifestDigest: z.string().regex(PLUGIN_MANIFEST_DIGEST, "expected 64 hex"),
+  manifest: z.record(z.string(), z.unknown()),
+  /**
+   * #1843 (decision 5), #1845 — for a plugin with a content feed: what its
+   * handlers read per page, as CI measured this release (the plugin's
+   * `feed-cost.json`, plugin-host cost-measure/shipped.ts). An open
+   * record: the admin checks it against the manifest when it shows it on
+   * the approval card. Optional, so a reader without it and a release
+   * without it read as before.
+   */
+  feedCost: z.record(z.string(), z.unknown()).optional(),
+});
+export type ReleasePlugin = z.infer<typeof ReleasePluginSchema>;
+
+/** The longest reason a withdrawal may give: one or two sentences. */
+export const WITHDRAWAL_REASON_MAX_CHARS = 300;
+
+/** At most this many withdrawn releases in one manifest. */
+export const RELEASE_WITHDRAWN_MAX = 200;
+
+/** #1910 — one release withdrawn from automatic installs, and why. */
+export const ReleaseWithdrawalSchema = z.object({
+  version: z.string().regex(SEMVER, "expected a SemVer version without a leading v"),
+  reason: z.string().min(1).max(WITHDRAWAL_REASON_MAX_CHARS),
+});
+export type ReleaseWithdrawal = z.infer<typeof ReleaseWithdrawalSchema>;
+
 /** Zod schema of `release-manifest.json` (manifestVersion 1). */
 export const ReleaseManifestSchema = z.object({
   manifestVersion: z.literal(1),
@@ -109,6 +161,27 @@ export const ReleaseManifestSchema = z.object({
    * manifestVersion stays 1 and older readers ignore it.
    */
   ownerAction: z.string().min(1).max(OWNER_ACTION_MAX_CHARS).optional(),
+  /**
+   * #1894 — every plugin the release ships, so the Owner can approve a
+   * changed plugin manifest in Settings → Updates BEFORE installing and the
+   * plugin runs right after the update. Optional, so manifestVersion stays
+   * 1: releases before the field carry none, and a reader older than it
+   * strips the key and installs as before (the changed plugin then waits
+   * for the Owner's approval after the update, #1332). Bumping the version
+   * would leave every older install unable to read the release that brings
+   * pre-approval at all (docs/dev/release-manifest.md).
+   */
+  plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).optional(),
+  /**
+   * #1910 — earlier releases that must not install automatically any more
+   * (one turned out broken and a later release fixes it). Cumulative: every
+   * release carries the whole list from `release-withdrawn.json`, and the
+   * auto-update scheduler reads it from the newest release, so a withdrawal
+   * reaches every install with the next release. Installing one by hand
+   * stays possible. Optional, so manifestVersion stays 1 and older readers
+   * strip the key.
+   */
+  withdrawn: z.array(ReleaseWithdrawalSchema).max(RELEASE_WITHDRAWN_MAX).optional(),
 });
 export type ReleaseManifest = z.infer<typeof ReleaseManifestSchema>;
 

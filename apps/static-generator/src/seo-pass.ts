@@ -46,7 +46,13 @@
  * HTML for this pass; the sitemap is written from the records at the end.
  */
 
-import { type BuildPluginServices, composeHeadBlock } from "@caelo-cms/plugin-host";
+import {
+  type BuildPluginServices,
+  composeHeadBlock,
+  resolveLink,
+  type SiteHosts,
+  type SitemapAlternates,
+} from "@caelo-cms/plugin-host";
 import { SITEMAP_KIND_FILES } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
@@ -79,12 +85,18 @@ import {
   seoOriginsSchema,
   seoTitleVariableMarker,
   setArticleModifiedTime,
+  setPageUpdatedDates,
   type TitleTemplateVariable,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { BuildRefusal } from "./build-refusal.js";
-import { pageContentFingerprint, pluginRegionsDigest } from "./content-fingerprint.js";
+import {
+  type BodyDigests,
+  pageContentFingerprint,
+  pageContentFingerprintV1,
+  pluginRegionsDigest,
+} from "./content-fingerprint.js";
 import type { ContentStates } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
@@ -122,11 +134,11 @@ export interface SeoPagesContext {
   pageTitle: string;
   html: string;
   /**
-   * The digest of what the page's own body shows (`bodyContentDigest` of
+   * The digests of what the page's own body shows (`bodyContentDigests` of
    * the composed `contentHtml`); null on a follow-up page, which shares
    * page 1's state.
    */
-  bodyDigest: string | null;
+  bodyDigests: BodyDigests | null;
   /** #1142 — the trail the page's breadcrumbs rendered (`ListPageContext.breadcrumbTrail`). */
   breadcrumbTrail?: readonly string[] | null;
   /** #1759 — the pages its page queries showed (`ListPageContext.listedPages`). */
@@ -168,6 +180,13 @@ export interface SeoPass {
   writeSitemap(write: (relPath: string, content: string) => Promise<void>): Promise<boolean>;
   /** The public URL this build gave a page: what its canonical carries. */
   publicUrl(pageId: string): string;
+  /**
+   * #1843 — the `<xhtml:link>` alternates sitemap.xml gives each page, keyed
+   * by the path key of its `<loc>` as the audit's sitemap parse keys them
+   * (`parseSitemapAlternates`), or "no-sitemap" when the build ships none:
+   * the content feed's audit facts read them before the sitemap is written.
+   */
+  sitemapAlternates(hosts: SiteHosts): SitemapAlternates;
   /**
    * #1763 — the pages of the build's indexing state: indexable (the sitemap's
    * pages) and canonical to themselves, in build order, with the URL, title
@@ -295,6 +314,15 @@ export async function prepareSeoPass(args: {
   siteShareImageAssetId: string | null;
   /** The live record every indexable page is compared with (docs/dev/search-engine-feed.md). */
   contentStates: ContentStates;
+  /**
+   * #1900 — what `{{page.updated_at}}` needs besides the record: a page's
+   * first publication as the build's list data has it (this build's date
+   * for a page it ships first), and the render's date format.
+   */
+  pageDates: {
+    readonly firstPublishedAt: (pageId: string) => string | null;
+    readonly formatDate: (iso: string) => string;
+  };
   /** The feed every page links, or null when the site has none. */
   feed: { readonly url: string; readonly title: string } | null;
 }): Promise<SeoPass> {
@@ -494,12 +522,11 @@ export async function prepareSeoPass(args: {
     if (url === undefined) throw new Error(`seo-pass: no public URL resolved for page ${b.pageId}`);
     return pagedUrl(url, n, pageUrlStyle);
   };
-  // #1142 — breadcrumb pages: every built page, plus trail pages this pass
-  // has no bundle for (an incremental build), loaded as batches name them.
-  const crumbById = new Map<string, CrumbPage>(seoBundles.map((b) => [b.pageId, b]));
-  const crumbTried = new Set<string>();
+  // #1142 — breadcrumb pages: every built page. A build renders every page
+  // (#1812), and the `breadcrumbs` source leaves a page outside the build
+  // out of the trail (#1598), so every crumb has its bundle.
   const crumbOf = (pageId: string): BreadcrumbJsonLdItem | null => {
-    const c = crumbById.get(pageId);
+    const c = bundleById.get(pageId);
     const url = c ? publicUrls.get(pageId) : undefined;
     return c && url !== undefined ? { name: c.shortTitle, url } : null;
   };
@@ -523,6 +550,29 @@ export async function prepareSeoPass(args: {
   const languageOf = (pageId: string): string =>
     contributions.lang.get(pageId) ?? settings.siteLanguage;
 
+  /**
+   * #1900 — the date `{{page.updated_at}}` shows for `pageId` on the page
+   * `rendering` (lists/page-updated.ts): the rendering page's own date as
+   * this build records it; any other page's as the record held it when the
+   * build started — never as another page of the same build dated it, which
+   * would depend on the order pages render in; a page outside the record
+   * (noindex, the not-found page, one that goes live with this build) its
+   * first publication.
+   */
+  const updatedDateOf = (rendering: string, pageId: string): string => {
+    const own = pageId === rendering ? contentStates.recordedAt(pageId) : undefined;
+    if (own !== undefined) return own;
+    const live = contentStates.liveChangedAt(pageId);
+    if (live !== null) return live;
+    const first = args.pageDates.firstPublishedAt(pageId);
+    if (first === null) {
+      throw new Error(
+        `seo-pass: page ${rendering} shows the updated date of page ${pageId}, which has never been live and is not in this build`,
+      );
+    }
+    return first;
+  };
+
   return {
     renderFailures,
 
@@ -537,26 +587,30 @@ export async function prepareSeoPass(args: {
           }
           continue;
         }
-        if (p.bodyDigest === null) {
+        if (p.bodyDigests === null) {
           throw new Error(`seo-pass: page ${bundle.pageId} was composed without a body digest`);
         }
+        // #1752 — the `<title>` search results show; #1900 — it, not the
+        // page title, is what the page shows of its title: the feed entry
+        // carries it and the fingerprint takes it.
+        const headTitle = headOf(bundle, false).title.value;
+        const shown = {
+          headTitle,
+          metaDescription: bundle.metaDescription,
+          bodyDigests: p.bodyDigests,
+        };
         contentStates.record({
           pageId: bundle.pageId,
           // The feed and IndexNow need an absolute address; a canonical
           // override may be written relative to the site.
           url: new URL(publicUrlOf(bundle), settings.siteBaseUrl).href,
-          // #1752 — the `<title>` search results show is part of what the
-          // page shows, next to its title (the feed and JSON-LD name).
-          fingerprint: pageContentFingerprint({
-            title: bundle.title,
-            headTitle: headOf(bundle, false).title.value,
-            metaDescription: bundle.metaDescription,
-            bodyDigest: p.bodyDigest,
-          }),
+          fingerprint: pageContentFingerprint(shown),
+          // A live row of the older formula is compared under it (#1900).
+          legacyFingerprints: { 1: pageContentFingerprintV1({ ...shown, title: bundle.title }) },
           // What the plugins baked into it (comments): the same digest the
           // plugin-data build takes from the live file it re-bakes.
           pluginFingerprint: pluginRegionsDigest(p.html),
-          title: bundle.title,
+          title: headTitle,
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,
           updatedAt: bundle.updatedAt,
@@ -572,6 +626,15 @@ export async function prepareSeoPass(args: {
             `seo-pass: page ${bundle.pageId} still carries an undated modified date after dating it`,
           );
         }
+      }
+      // #1900 — `{{page.updated_at}}`, now that the chunk's pages are dated
+      // (a follow-up page shares its page 1's date, recorded above).
+      for (const p of pages) {
+        p.html = setPageUpdatedDates(
+          p.html,
+          (pageId) => updatedDateOf(p.pageId, pageId),
+          args.pageDates.formatDate,
+        );
       }
     },
 
@@ -611,27 +674,6 @@ export async function prepareSeoPass(args: {
     },
 
     async apply(pages) {
-      const wantCrumbs = new Set<string>();
-      for (const p of pages) {
-        for (const id of p.breadcrumbTrail ?? []) {
-          if (!crumbById.has(id) && !crumbTried.has(id)) wantCrumbs.add(id);
-        }
-      }
-      if (wantCrumbs.size > 0) {
-        for (const id of wantCrumbs) crumbTried.add(id);
-        const crumbs = await loadCrumbPages(tx, [...wantCrumbs]);
-        for (const c of crumbs) crumbById.set(c.pageId, c);
-        const urls = await plugins.resolvePublicPageUrls(
-          crumbs.map((c) => ({
-            id: c.pageId,
-            slug: c.slug,
-            currentPath: c.currentPath,
-            canonicalOverride: c.canonicalOverride,
-          })),
-          urlArgs,
-        );
-        for (const [id, url] of urls) publicUrls.set(id, url);
-      }
       const paged = [
         ...new Set(pages.filter((p) => p.followUp && !ownUrls.has(p.pageId)).map((p) => p.pageId)),
       ]
@@ -792,6 +834,32 @@ export async function prepareSeoPass(args: {
       // Gated with sitemap.xml: robots.txt lists them next to it.
       if (!settings.sitemapEnabled || settings.siteBaseUrl.length === 0) return [];
       return extraSitemaps.write(write);
+    },
+
+    sitemapAlternates(hosts) {
+      const sitemapEnabled =
+        seoBundles.length > 0 && settings.sitemapEnabled && settings.siteBaseUrl.length > 0;
+      if (!sitemapEnabled) return "no-sitemap";
+      const out = new Map<string, { hreflang: string; href: string; path: string | null }[]>();
+      for (const b of seoBundles.filter(isIndexable)) {
+        const loc = publicUrlOf(b);
+        const at = resolveLink(loc, loc, hosts);
+        if (at.kind !== "same-site") continue;
+        out.set(
+          at.key,
+          [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
+            .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
+            .map((a) => {
+              const r = resolveLink(a.href, a.href, hosts);
+              return {
+                hreflang: a.hreflang,
+                href: a.href,
+                path: r.kind === "same-site" ? r.key : null,
+              };
+            }),
+        );
+      }
+      return out;
     },
 
     async writeSitemap(write) {
@@ -1125,43 +1193,4 @@ export async function readRobotsRules(tx: TransactionRunner): Promise<RobotsRule
     );
   }
   return parsed.data;
-}
-
-/** What a crumb needs: its label and the inputs of the public URL builder. */
-type CrumbPage = Pick<
-  PageSeoBundle,
-  "pageId" | "slug" | "currentPath" | "shortTitle" | "canonicalOverride"
->;
-
-/**
- * The trail pages (#1142) this pass has no bundle for — an incremental
- * build re-renders a page without its unchanged ancestors. Only pages
- * published on the main line count: a draft has no public URL. The
- * `breadcrumbs` source already leaves pages outside the build out of the
- * trail (#1598), so this filter only keeps the JSON-LD honest.
- */
-async function loadCrumbPages(tx: TransactionRunner, ids: readonly string[]): Promise<CrumbPage[]> {
-  if (ids.length === 0) return [];
-  const rows = (await tx.execute(sql`
-    SELECT p.id::text AS page_id, p.slug, p.current_path, p.short_title,
-           s.canonical_url AS canonical_override
-    FROM pages p
-    LEFT JOIN pages_seo s ON s.page_id = p.id
-    WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-      AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-      AND p.status = 'published'
-  `)) as unknown as {
-    page_id: string;
-    slug: string;
-    current_path: string;
-    short_title: string;
-    canonical_override: string | null;
-  }[];
-  return rows.map((r) => ({
-    pageId: r.page_id,
-    slug: r.slug,
-    currentPath: r.current_path,
-    shortTitle: r.short_title,
-    canonicalOverride: r.canonical_override,
-  }));
 }

@@ -31,7 +31,7 @@ import {
   type PlatformUpdateAgentStatus,
 } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { runAutoUpdateTick } from "../platform-updates/scheduler.js";
+import { AUTO_UPDATE_LEASE_SECONDS, runAutoUpdateTick } from "../platform-updates/scheduler.js";
 import { registerAdminOps } from "../register.js";
 import { sessionHashOf } from "../security/step-up/gate.js";
 import { agentUpgraderTrigger } from "../security/upgrader/agent-trigger.js";
@@ -60,7 +60,13 @@ const SYSTEM: ExecutionContext = {
   requestId: `${P}-sys`,
 };
 
-const FACTS = { security: false, advisories: [], contractMigrations: false, infraChange: false };
+const FACTS = {
+  security: false,
+  advisories: [],
+  contractMigrations: false,
+  infraChange: false,
+  withdrawn: [] as string[],
+};
 const SECURITY = { ...FACTS, security: true, advisories: ["GHSA-abcd-efgh-jkmp"] };
 
 let adapter: DatabaseAdapter;
@@ -156,8 +162,11 @@ async function setPolicy(over: Record<string, unknown> = {}): Promise<void> {
 
 async function setLatest(version: string | null, publishedHoursAgo = 48): Promise<void> {
   await admin(
+    // #1894 — the release check also read its plugins: it changes none here.
+    // #1910 — no list: the newest release is the only one weighed.
     (tx) => tx`UPDATE release_check_cache SET latest_version = ${version},
-      published_at = now() - make_interval(hours => ${publishedHoursAgo}) WHERE id = 1`,
+      published_at = now() - make_interval(hours => ${publishedHoursAgo}),
+      latest_plugins = '[]'::jsonb, recent_releases = NULL WHERE id = 1`,
   );
 }
 
@@ -165,13 +174,24 @@ async function setLatest(version: string | null, publishedHoursAgo = 48): Promis
 const expireLease = () =>
   admin((tx) => tx`UPDATE platform_update_scheduler SET last_run_at = NULL WHERE id = 1`);
 
+/**
+ * One tick as the scheduler runs it: `factsVersion` names the release the
+ * scheduler read (default: the cached newest one; null: none), and it
+ * changes no shipped plugin. `candidates` replaces the whole list (#1910).
+ */
 async function tick(
   facts: unknown = FACTS,
-  opts: { factsVersion?: string | null; convergeAvailable?: boolean } = {},
+  opts: {
+    factsVersion?: string | null;
+    convergeAvailable?: boolean;
+    candidates?: unknown[];
+    intervalSeconds?: number;
+  } = {},
 ) {
   const latest = (
     await admin((tx) => tx`SELECT latest_version FROM release_check_cache WHERE id = 1`)
   )[0] as { latest_version: string | null };
+  const version = opts.factsVersion === undefined ? latest.latest_version : opts.factsVersion;
   return okValue<{
     ran: boolean;
     action: string | null;
@@ -182,9 +202,8 @@ async function tick(
     notificationsQueued: number;
   }>(SYSTEM, "platform_updates.scheduler_tick", {
     holder: "test-instance",
-    intervalSeconds: 900,
-    factsVersion: opts.factsVersion === undefined ? latest.latest_version : opts.factsVersion,
-    facts,
+    intervalSeconds: opts.intervalSeconds ?? 900,
+    candidates: opts.candidates ?? (version === null ? [] : [{ version, facts, plugins: [] }]),
     upgraderAvailable: true,
     upgraderProblem: null,
     convergeAvailable: opts.convergeAvailable ?? true,
@@ -379,8 +398,7 @@ describe("platform_updates.scheduler_tick", () => {
       const r = await run(ctx, "platform_updates.scheduler_tick", {
         holder: "x",
         intervalSeconds: 900,
-        factsVersion: null,
-        facts: FACTS,
+        candidates: [],
         upgraderAvailable: true,
         upgraderProblem: null,
         convergeAvailable: true,
@@ -530,6 +548,96 @@ describe("platform_updates.scheduler_tick", () => {
     await expireLease();
     expect((await tick(FACTS, { factsVersion: null })).action).toBe("none");
     expect(await notifications()).toHaveLength(1);
+  });
+
+  it("installs the older release whose soak is over when a newer one is still soaking (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    const both = [
+      { version: NEWER, facts: FACTS, plugins: [] },
+      { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+    ];
+    const r = await tick(FACTS, { candidates: both });
+    expect(r.action).toBe("install");
+    expect((await requests()).map((q) => q.target_version)).toEqual([NEXT_PATCH]);
+  });
+
+  it("leaves a release the newest one withdraws to the Owner (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    const r = await tick(FACTS, {
+      candidates: [
+        { version: NEWER, facts: { ...FACTS, withdrawn: [NEXT_PATCH] }, plugins: [] },
+        { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+      ],
+    });
+    expect(r.action).toBe("wait");
+    expect(await requests()).toHaveLength(0);
+  });
+
+  it("refuses a queued automatic install of a release a later one withdraws (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    // Queued earlier; its start was lost, so the upgrader never claimed it.
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, route, requested_at)
+                 VALUES (${NEXT_PATCH}, ${CAELO_VERSION}, 'auto', 'patch', 'app_roll',
+                         now() - interval '1 hour')`,
+    );
+    const r = await tick(FACTS, {
+      candidates: [
+        { version: NEWER, facts: { ...FACTS, withdrawn: [NEXT_PATCH] }, plugins: [] },
+        { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+      ],
+    });
+    // Not restarted, and the decision moves on to the newer release.
+    expect(r.restartRequestId).toBeNull();
+    expect(r.action).toBe("wait");
+    const [request] = (await admin(
+      (tx) => tx`SELECT status, refusal_codes, status_reason FROM platform_update_requests`,
+    )) as unknown as { status: string; refusal_codes: string[]; status_reason: string }[];
+    expect(request?.status).toBe("refused");
+    expect(request?.refusal_codes).toEqual(["withdrawn"]);
+    expect(request?.status_reason).toContain(`withdrew v${NEXT_PATCH}`);
+  });
+
+  it("decides again when the due-table lets the task run a few seconds early (#1911)", async () => {
+    await setPolicy();
+    await setLatest(NEXT_PATCH, 1);
+    // caelo-cms.com: decided at 07:50:12, the next run reached the op at 08:05:01.
+    const lastRunSecondsAgo = 15 * 60 - 11;
+    await admin(
+      (tx) => tx`UPDATE platform_update_scheduler
+                   SET last_run_at = now() - make_interval(secs => ${lastRunSecondsAgo}) WHERE id = 1`,
+    );
+    expect((await tick(FACTS, { intervalSeconds: AUTO_UPDATE_LEASE_SECONDS })).ran).toBe(true);
+    // A second run in the same interval still decides nothing.
+    expect((await tick(FACTS, { intervalSeconds: AUTO_UPDATE_LEASE_SECONDS })).ran).toBe(false);
   });
 
   it("decides nothing when the release moved on mid-tick", async () => {
@@ -828,6 +936,8 @@ describe("runAutoUpdateTick (the loop's body)", () => {
       },
       security: false,
       advisories: [],
+      // #1894 — a release newer than this code names its plugins; none here.
+      plugins: [],
     },
   });
 
@@ -979,6 +1089,8 @@ describe("runAutoUpdateTick on self-hosted: through the update agent", () => {
       },
       security: false,
       advisories: [],
+      // #1894 — a release newer than this code names its plugins; none here.
+      plugins: [],
     },
   });
   const readAgent = async (): Promise<PlatformUpdateAgentStatus | null> =>

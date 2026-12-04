@@ -16,8 +16,7 @@
  *
  *   stdin, first line — the config:
  *     { adminDatabaseUrl, publicDatabaseUrl, target, runId, repoRoot, publishAt,
- *       changedPageIds?, syncCurrent?, retainBuilds?,
- *       mediaDelivery? }
+ *       syncCurrent?, retainBuilds?, mediaDelivery? }
  *   stdout — progress and the outcome:
  *     {kind:"progress", pagesDone, pagesTotal}
  *     {kind:"serving"}  the build is being mirrored into current/: a
@@ -28,10 +27,13 @@
  *     {kind:"plugin-call", id, method, args}
  *     ← {kind:"plugin-result", id, ok:true, value} | {…, ok:false, message}
  *   stdout → stdin — #1271 with `outputMode: "stream"`, every served file
- *   goes to the admin's publisher instead of the build directory:
+ *   goes to the admin's publisher instead of the build directory, and so
+ *   does the build's description (`_caelo-asset-references.json`, #1877):
  *     {kind:"file", id, relPath, body (base64), contentType?}
  *     ← {kind:"file-ack", id, ok:true} | {…, ok:false, message}
- *   At most StreamOutput.WINDOW files are unacknowledged at once.
+ *   At most StreamOutput.WINDOW files are unacknowledged at once; the admin
+ *   acknowledges a file once its upload holds it, so the build goes on
+ *   while the uploads run (#1877).
  *
  * The plugin host runs in the admin, not here: every plugin answer the
  * build needs (data lists, head contributions, public URLs, content
@@ -50,7 +52,7 @@ import {
   remoteBuildPluginServices,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
-import { StreamOutput } from "./build-output.js";
+import { fileEventLine, StreamOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
@@ -63,14 +65,8 @@ interface CliInput {
   target: DeployTarget;
   runId: string;
   repoRoot: string;
-  /** P13 ideas-pass — incremental rebuild whitelist (page ids).
-   *  Empty/missing = full-site rebuild. */
-  changedPageIds?: string[];
   /** Epic #1107 — first-publication time of never-live pages (see generateSite). */
   publishAt: string;
-  /** Epic #1107 — shared lists / list types changed since the last build. */
-  changedListIds?: string[];
-  changedListTypeIds?: string[];
   /** #650 — see generateSite's `syncCurrent`. */
   syncCurrent?: boolean;
   /** #1211 — see generateSite's `retainBuilds`. */
@@ -121,7 +117,7 @@ async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let config: CliInput | null = null;
-  const stream = new StreamOutput((event) => emit({ ...event }));
+  const stream = new StreamOutput((event) => process.stdout.write(fileEventLine(event)));
   let resolveConfig: (c: CliInput) => void = () => undefined;
   const configReady = new Promise<CliInput>((r) => {
     resolveConfig = r;
@@ -186,9 +182,6 @@ async function main(): Promise<void> {
           runId: input.runId,
           repoRoot: input.repoRoot,
           publishAt: input.publishAt,
-          changedPageIds: input.changedPageIds,
-          changedListIds: input.changedListIds,
-          changedListTypeIds: input.changedListTypeIds,
           syncCurrent: input.syncCurrent,
           retainBuilds: input.retainBuilds,
           mediaDelivery: input.mediaDelivery,

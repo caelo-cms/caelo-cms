@@ -61,6 +61,7 @@ import { runActivationSerialized } from "./activation-lock.js";
 import { makePluginContext } from "./capabilities.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { ensureConfigOps } from "./config-handle.js";
+import { rememberWaitingRelease } from "./cost-measure/waiting-release.js";
 import {
   hostSystemActorId,
   type LoadedPlugin,
@@ -88,6 +89,14 @@ import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
 import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
 import { provisionPluginPublicSchemas } from "./public-schemas.js";
+import { applyReleasePreapproval } from "./release-preapproval.js";
+import {
+  noteRunsWithout,
+  RemovedDeclarationsError,
+  removedDeclarationsOf,
+  resetRunsWithout,
+  withoutRemovedDeclarations,
+} from "./removed-declarations.js";
 import {
   configureRuntimeHeartbeat,
   inPhase,
@@ -101,6 +110,12 @@ import { pluginWorkerScheduler } from "./scheduler.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
 import { declaredUrlContributions } from "./url-tables.js";
+
+/** The tables of an approved release's manifest (see the update check in activation). */
+const previousTables = z.object({
+  schema: pluginManifest.shape.schema,
+  adminSchema: pluginManifest.shape.adminSchema,
+});
 
 export interface BootstrapOpts {
   readonly infra: PluginHostInfra;
@@ -670,6 +685,21 @@ async function loadTier2Row(
   // configuration's defaults and `$onActivate` register as for a shipped one.
   await registerPluginSurfaces(lp, opts);
   notifyPluginRegistered(lp);
+  // #1845 — a release approved before #1843 may still declare a field it
+  // removed: the plugin runs without it, and every load records that, with
+  // the next step, for the Owner and the Publish live gate.
+  const removed = removedDeclarationsOf(row.manifest_json);
+  noteRunsWithout(row.slug, removed);
+  if (removed.length > 0) {
+    await recordPluginError({
+      infra: opts.infra,
+      systemActorId: opts.systemActorId,
+      slug: row.slug,
+      pluginId: row.id,
+      phase: "register",
+      error: new RemovedDeclarationsError(removed),
+    });
+  }
 }
 
 interface LoadOpts {
@@ -893,7 +923,14 @@ export async function activateApprovedExternalPlugin(
       previousManifest: unknown;
       grantIds: string[];
     };
-    const manifest = pluginManifest.parse(artifact.manifest);
+    // #1845 — a running artifact may still declare a field #1843 removed:
+    // it runs without it (removed-declarations.ts). One not running yet was
+    // staged under the SDK that refuses them.
+    const manifest = pluginManifest.parse(
+      artifact.status === "active"
+        ? withoutRemovedDeclarations(artifact.manifest)
+        : artifact.manifest,
+    );
     // #1729 — only capabilities the status record marks brokered; the
     // installation policy refused the rest at staging and approval already.
     for (const capability of manifest.requestedCapabilities ?? []) {
@@ -907,7 +944,11 @@ export async function activateApprovedExternalPlugin(
       if (live.loaded) setPluginDisabled(manifest.slug, false);
       return live;
     }
-    const previous = pluginManifest.parse(artifact.previousManifest);
+    // Only the approved release's tables: what the update must keep
+    // compatible. An older manifest may name a field a newer SDK refuses
+    // (#1843 removed `changeConsumer` and `auditFindingsOperation`), and
+    // refusing it here would make the plugin impossible to update.
+    const previous = previousTables.parse(artifact.previousManifest);
     // Do not silently change existing column types or remove author data on an update.
     for (const key of ["schema", "adminSchema"] as const) {
       for (const [table, columns] of Object.entries(previous[key] ?? {})) {
@@ -965,6 +1006,10 @@ export async function activateApprovedExternalPlugin(
       authorize: async () => {},
       denySdkCalls: true,
     });
+    // #1843 (decision 5) — the measurement before activation ran when the
+    // package was submitted (cost-measure/sandboxed.ts), and approval
+    // refuses a package whose cost per page grows or that was not measured
+    // (plugins.approve_installation): activation runs none of it again.
     await provisionPluginPublicSchemas(opts.infra, {
       pluginId: artifact.pluginId,
       slug: manifest.slug,
@@ -1211,12 +1256,25 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
           )[0];
           const row = current?.unchanged === true ? current : await upsertPluginRow();
           if (!row) throw new Error("plugins upsert returned no id");
-          const {
-            id,
-            status: persistedStatus,
-            approved_capabilities: approvedCapabilities,
-            approved_manifest_digest: approvedDigest,
-          } = row;
+          const { id, status: persistedStatus } = row;
+          let approvedCapabilities = row.approved_capabilities;
+          let approvedDigest = row.approved_manifest_digest;
+          // #1894 — the Owner may have approved this exact manifest on
+          // Settings → Updates before the update installed it: it becomes
+          // the plugin's approval now.
+          if (def.tier === 1 && approvedDigest !== manifestDigest) {
+            const applied = await applyReleasePreapproval(tx, {
+              slug: def.slug,
+              manifestDigest,
+              manifestJson,
+              requestedCapabilities: requestedCaps,
+              systemActorId: opts.systemActorId,
+            });
+            if (applied) {
+              approvedCapabilities = applied.approvedCapabilities;
+              approvedDigest = applied.approvedDigest;
+            }
+          }
 
           const actorId = await ensurePluginActor(tx, id, def.slug);
           return {
@@ -1255,6 +1313,7 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} waits for the Owner to approve new capabilities (${unapproved.join(", ")}) at /settings/plugins`,
       );
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
     // #1332 — the same gate for the whole manifest: a release that changes
@@ -1264,6 +1323,9 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} ${def.version} changes what it declares; it waits for the Owner to approve this release at /settings/plugins`,
       );
+      // #1843 — its approval card shows what the release costs per page,
+      // as CI measured it (the package's feed-cost.json): nothing of it runs.
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
   }
@@ -1462,35 +1524,6 @@ function preflightRegistration(
       `plugin "${def.slug}" declares workers without the background_workers capability — registration refused`,
     );
   }
-  // #1267 — the change journal is gated per kind: the consumer needs the
-  // journal capability, and every core kind the read grant of core data.
-  const consumer = def.changeConsumer;
-  if (consumer) {
-    if (!grantedCaps.has("change_journal")) {
-      throw new Error(
-        `plugin "${def.slug}" declares a changeConsumer without the change_journal capability — registration refused`,
-      );
-    }
-    if (consumer.kinds.length > 0 && !grantedCaps.has("cms_admin")) {
-      throw new Error(
-        `plugin "${def.slug}" consumes core changes (${consumer.kinds.join(", ")}) without the cms_admin read grant — registration refused`,
-      );
-    }
-    for (const name of [consumer.operationName, consumer.rebuildOperationName]) {
-      if (!def.operations[name]) {
-        throw new Error(
-          `plugin "${def.slug}" names "${name}" in changeConsumer, which is not one of its operations`,
-        );
-      }
-    }
-    for (const t of consumer.ownTables ?? []) {
-      if (!def.adminSchema || !(t in def.adminSchema)) {
-        throw new Error(
-          `plugin "${def.slug}" consumes changes of "${t}", which is not a table of its adminSchema`,
-        );
-      }
-    }
-  }
   // #1340 — a public operation runs its declaration, never plugin code: an
   // entry that is also a code operation would read as "this code answers
   // visitors" while the code never runs. The manifest lint refuses it; the
@@ -1538,15 +1571,32 @@ function preflightRegistration(
   // Epic #1107 — list sources, list types and list-resolve overlays each
   // change what pages render, so each needs its own grant; refused here,
   // before any side effect, like tools and workers above.
-  // Epic #1644 — collections, page output and batch jobs each need their grant.
+  // Epic #1644 — collections, the content feed and batch jobs each need their grant.
   if (Object.keys(def.collections ?? {}).length > 0 && !grantedCaps.has("collections")) {
     throw new Error(
       `plugin "${def.slug}" declares collections without the collections capability — registration refused`,
     );
   }
-  if (def.pageOutputObserver !== undefined && !grantedCaps.has("page_output")) {
+  if (def.contentFeed !== undefined && !grantedCaps.has("page_output")) {
     throw new Error(
-      `plugin "${def.slug}" declares a page-output observer without the page_output capability — registration refused`,
+      `plugin "${def.slug}" declares a content feed without the page_output capability — registration refused`,
+    );
+  }
+  // #1843 — the draft feed hands core content from the change journal: the
+  // grants a change consumer of those kinds needs.
+  if ((def.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft")) {
+    if (!grantedCaps.has("change_journal"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the change_journal capability — registration refused`,
+      );
+    if (!grantedCaps.has("cms_admin"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the cms_admin read grant — registration refused`,
+      );
+  }
+  if (def.renderOwnRows !== undefined && !grantedCaps.has("cms_admin_schema")) {
+    throw new Error(
+      `plugin "${def.slug}" declares renderOwnRows without the cms_admin_schema capability — registration refused`,
     );
   }
   // #1654 — a visitor conversation spends the Owner's visitor-AI budget.
@@ -1919,6 +1969,7 @@ export function resetPluginHost(): void {
   // disable() doesn't leak into the next fixture.
   resetDisabledSet();
   resetLocalLoadOutcomes();
+  resetRunsWithout();
   stopRuntimeHeartbeat();
   resetPluginRuntimeStats();
 }

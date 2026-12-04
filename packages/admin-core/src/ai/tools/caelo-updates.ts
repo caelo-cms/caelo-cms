@@ -17,6 +17,11 @@ import type {
 } from "../../ops/platform-update-requests.js";
 import type { SchedulerStatus } from "../../ops/platform-update-scheduler.js";
 import { UPDATES_PATH } from "../../ops/platform-updates.js";
+import type { ManifestChange } from "../../ops/plugins/manifest-changes.js";
+import type {
+  OfferedPluginChange,
+  OfferedPluginChanges,
+} from "../../ops/plugins/release_preapproval.js";
 import { makeReadTool } from "./_make-read-tool.js";
 
 const OWNER_ONLY = `Only the Owner can install updates or change this, at ${UPDATES_PATH} (Settings → Updates), confirmed with the Owner's password. You cannot: tell the operator and link the page.`;
@@ -58,24 +63,88 @@ export const listCaeloUpdatesTool = makeReadTool<{ limit?: number }>({
   },
 });
 
+const PLUGIN_STATE_WORDS: Record<OfferedPluginChange["state"], string> = {
+  needs_approval: "not approved yet",
+  approved: "approved ahead by the Owner",
+  broken: "cannot be approved ahead",
+};
+
+function formatChange(c: ManifestChange): string {
+  const parts = [
+    ...c.added.map((n) => `+${n}`),
+    ...c.removed.map((n) => `-${n}`),
+    ...c.changed.filter((n) => n !== c.area).map((n) => `~${n}`),
+  ];
+  return parts.length > 0 ? `${c.area} (${parts.join(", ")})` : c.area;
+}
+
+/**
+ * #1894 — what the offered release changes of the site's shipped plugins,
+ * for the AI to pass on before the Owner installs it. Empty when no newer
+ * release is offered.
+ */
+export function formatOfferedPluginChanges(offered: OfferedPluginChanges): string[] {
+  if (offered.release === null) return [];
+  const v = `v${offered.release}`;
+  if (!offered.listed) {
+    return [
+      `Caelo has not read yet which shipped plugins ${v} changes (the release check reads it from the release manifest; "Check now" on ${UPDATES_PATH}). Automatic installs wait until it is read.`,
+    ];
+  }
+  if (offered.plugins.length === 0) {
+    return [
+      `${v} changes none of the shipped plugins this site runs: nothing to approve before installing it.`,
+    ];
+  }
+  const lines = [
+    `${v} changes shipped plugins this site runs. The Owner approves each change on ${UPDATES_PATH} BEFORE installing; one installed unapproved stops on the live site until approved, and an automatic install waits for the approval. You cannot approve: tell the operator what they will be asked.`,
+  ];
+  for (const p of offered.plugins) {
+    const details = [
+      p.capabilities.length > 0
+        ? `new permissions: ${p.capabilities.map((c) => `${c.label} (${c.allows})`).join("; ")}`
+        : null,
+      p.changes === null
+        ? "what it changes is unknown (the approved manifest was never recorded)"
+        : p.changes.length > 0
+          ? `changes: ${p.changes.map(formatChange).join("; ")}`
+          : p.unchangedSummary,
+      // #1845 — the verdict of CI's measurement of this release, as the card shows it.
+      p.costPerPage[0] ?? null,
+      p.problem,
+    ].filter((d): d is string => d !== null);
+    lines.push(`- ${p.slug} ${p.version}: ${PLUGIN_STATE_WORDS[p.state]}. ${details.join(". ")}`);
+  }
+  return lines;
+}
+
+/** What `platform_updates.get` returns. */
+interface CaeloUpdateValue {
+  readonly request: PlatformUpdateRequest | null;
+  readonly events: PlatformUpdateEvent[];
+  readonly offered: OfferedPluginChanges;
+}
+
+/** `get_caelo_update`'s answer: the install's timeline, then the offered release's plugin changes. */
+export function formatCaeloUpdate({ request, events, offered }: CaeloUpdateValue): string {
+  const plugins = formatOfferedPluginChanges(offered);
+  if (!request) {
+    return ["No update has been installed from the admin yet.", ...plugins, OWNER_ONLY].join("\n");
+  }
+  const lines = events.map(
+    (e) =>
+      `${e.at.slice(11, 19)} [${e.phase}] ${e.level === "info" ? "" : `${e.level}: `}${e.message}`,
+  );
+  return [formatUpdateRequest(request), ...lines, ...plugins, OWNER_ONLY].join("\n");
+}
+
 export const getCaeloUpdateTool = makeReadTool<{ requestId?: string }>({
   name: "get_caelo_update",
   description:
-    "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Use to explain what happened or why it stopped.",
+    "Step-by-step timeline of one Caelo update install (signature check, backup, migrations, roll, health check, rollback); omit requestId = most recent (ids: `list_caelo_updates`). Also lists what the newest offered release changes of the site's shipped plugins (new permissions, declarations) and whether the Owner approved that ahead. Use to explain what happened, why it stopped, or what installing the next update will ask.",
   opName: "platform_updates.get",
   input: z.object({ requestId: z.string().uuid().optional() }).strict(),
-  format: (value) => {
-    const { request, events } = value as {
-      request: PlatformUpdateRequest | null;
-      events: PlatformUpdateEvent[];
-    };
-    if (!request) return `No update has been installed from the admin yet. ${OWNER_ONLY}`;
-    const lines = events.map(
-      (e) =>
-        `${e.at.slice(11, 19)} [${e.phase}] ${e.level === "info" ? "" : `${e.level}: `}${e.message}`,
-    );
-    return [formatUpdateRequest(request), ...lines, OWNER_ONLY].join("\n");
-  },
+  format: (value) => formatCaeloUpdate(value as CaeloUpdateValue),
   includeValue: false,
 });
 

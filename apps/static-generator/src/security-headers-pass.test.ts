@@ -116,17 +116,13 @@ describe("CspScanner", () => {
     expect(scan('<my-widget onready="x"></my-widget><div once="1"></div>').blockers).toEqual([]);
   });
 
-  it("takes in plugins, and a previous build's facts on an incremental build", () => {
-    const first = new CspScanner("https://www.example.com");
-    first.scanPage('<iframe src="https://old.vendor.com/x"></iframe>', "/old");
-    const second = new CspScanner("https://www.example.com");
-    second.addPrevious({ facts: first.facts(), blockers: first.blockerPages() });
-    second.addPlugin("consent-manager", {
+  it("takes in what plugins say their client code reaches", () => {
+    const scanner = new CspScanner("https://www.example.com");
+    scanner.addPlugin("consent-manager", {
       origins: { script: ["https://*.googletagmanager.com"] },
       inlineScripts: ["gtag()"],
     });
-    const facts = second.facts();
-    expect(facts.origins.frame).toEqual(["https://old.vendor.com"]);
+    const facts = scanner.facts();
     expect(facts.origins.script).toEqual(["https://*.googletagmanager.com"]);
     expect(facts.inlineScriptHashes).toEqual([inlineScriptHash("gtag()")]);
     expect(facts.plugins).toEqual([
@@ -141,18 +137,6 @@ describe("CspScanner", () => {
       <script type="importmap" src="https://map.vendor.com/m.json"></script>`);
     expect(facts.objectOrigins).toEqual(["'self'"]);
     expect(facts.origins.script).toBeUndefined();
-  });
-
-  it("an incremental build drops the blocker a rebuilt page no longer has", () => {
-    const first = new CspScanner("https://www.example.com");
-    first.scanPage('<button onclick="go()">x</button>', "/a");
-    first.scanPage('<button onclick="go()">x</button>', "/b");
-    const second = new CspScanner("https://www.example.com");
-    second.addPrevious({ facts: first.facts(), blockers: first.blockerPages() });
-    second.scanPage("<button>x</button>", "/a");
-    expect(second.facts().blockers.find((b) => b.detail === "onclick")?.pages).toEqual(["/b"]);
-    second.scanPage("<button>x</button>", "/b");
-    expect(second.facts().blockers).toEqual([]);
   });
 
   it("the policy of a 50,000-page-style site stays in budget: no per-page hash", async () => {

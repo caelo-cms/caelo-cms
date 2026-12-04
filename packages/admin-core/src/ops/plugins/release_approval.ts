@@ -15,6 +15,7 @@
  * applies it through `plugins.execute_proposal`.
  */
 
+import { unapprovedCapabilities, waitingReleaseCost } from "@caelo-cms/plugin-host";
 import {
   PLUGIN_CAPABILITY_INFO,
   type PluginManifest,
@@ -62,7 +63,8 @@ const manifestChange = z.object({
   changed: z.array(z.string()),
 });
 
-const releaseApproval = z.object({
+/** What the approval dialog shows of one release (#1420); also the Updates page's pre-approval (#1894). */
+export const releaseApproval = z.object({
   slug: z.string(),
   version: z.string(),
   /** The digest the approval is bound to: a newer release is refused, not approved unseen. */
@@ -75,8 +77,14 @@ const releaseApproval = z.object({
    * lists no change, in the Owner's words; null otherwise.
    */
   unchangedSummary: z.string().nullable(),
+  /**
+   * #1843 (decision 5), #1845 — what the release's content-feed handlers
+   * read per page, in the Owner's words, as CI measured exactly this
+   * release (nothing of it runs to tell); empty without a content feed.
+   */
+  costPerPage: z.array(z.string()),
 });
-type ReleaseApproval = z.infer<typeof releaseApproval>;
+export type ReleaseApproval = z.infer<typeof releaseApproval>;
 
 const installationReview = z.object({
   slug: z.string(),
@@ -108,41 +116,70 @@ const WAITING_COLUMNS = sql`slug, version, tier, status, manifest_json, approved
   approved_manifest_digest, approved_manifest_json`;
 
 /**
- * What a waiting release with no new permission and no listed change
- * differs in: its version, or, at the same version, only the format Caelo
- * records the declaration in (#1729: `hasBuildAssets` became
- * `hasBuildData`), which gives the plugin nothing new to do. Null when
- * there is a permission or a change to list, or the approved manifest was
- * never recorded.
+ * A release of a shipped plugin as the Owner decides on it: the manifest
+ * it brings and what they approved before. Built from the plugin row for a
+ * release that waits (#1420), and from the signed release manifest for a
+ * release offered on Settings → Updates (#1894).
+ */
+export interface ReleaseUnderReview {
+  readonly slug: string;
+  /** The version the release's manifest names. */
+  readonly version: string;
+  /** The release's whole manifest, as the plugin host digests it. */
+  readonly manifest: unknown;
+  /** `releaseManifestDigest(manifest)`: what the approval is bound to. */
+  readonly manifestDigest: string;
+  /** The capabilities approved now; null: none. */
+  readonly approvedCapabilities: readonly string[] | null;
+  /** The manifest approved now; null: never recorded, so the change is unknown. */
+  readonly approvedManifest: unknown;
+  /** What it reads per page as CI measured this release (plugin-host cost-measure); empty without a content feed. */
+  readonly costPerPage: readonly string[];
+}
+
+/**
+ * What a release with no new permission and no listed change differs in:
+ * its version, or, at the same version, only the format Caelo records the
+ * declaration in (#1729: `hasBuildAssets` became `hasBuildData`), which
+ * gives the plugin nothing new to do. Null when there is a permission or a
+ * change to list, or the approved manifest was never recorded.
  */
 function unchangedSummary(
-  row: WaitingRow,
+  release: ReleaseUnderReview,
   newPermissions: number,
   changes: ManifestChange[] | null,
 ): string | null {
   if (newPermissions > 0 || changes === null || changes.length > 0) return null;
-  const approvedVersion = (row.approved_manifest_json as { version?: unknown } | null)?.version;
-  return approvedVersion === row.version
+  const approvedVersion = (release.approvedManifest as { version?: unknown } | null)?.version;
+  return approvedVersion === release.version
     ? "Nothing it may do changed: Caelo now records its declaration in another format."
     : "Only the version number changed.";
 }
 
-/** `row` as a waiting release, or null when it has nothing to approve. */
-function toReleaseApproval(row: WaitingRow): ReleaseApproval | null {
-  const unapproved = unapprovedOf(row);
-  const changed = releaseUnapprovedOf(row);
-  if (unapproved.length === 0 && !changed) return null;
-  const manifestDigest = approvedDigestOf(row);
-  if (manifestDigest === null) return null;
-  const reasons = (row.manifest_json as PluginManifest).capabilityReasons;
+function requestedOf(manifest: unknown): string[] {
+  const caps = (manifest as { requestedCapabilities?: unknown } | null)?.requestedCapabilities;
+  return Array.isArray(caps) ? caps.filter((c): c is string => typeof c === "string") : [];
+}
+
+/**
+ * The approval dialog's content for a release: the permissions it asks
+ * for beyond the approved ones and what it declares differently, all read
+ * from `release.manifest`.
+ */
+export function describeReleaseForApproval(release: ReleaseUnderReview): ReleaseApproval {
+  const unapproved = unapprovedCapabilities(
+    requestedOf(release.manifest),
+    release.approvedCapabilities,
+  );
+  const reasons = (release.manifest as Partial<PluginManifest> | null)?.capabilityReasons;
   const changes =
-    row.approved_manifest_json === null
+    release.approvedManifest === null
       ? null
-      : describeManifestChanges(row.approved_manifest_json, row.manifest_json);
+      : describeManifestChanges(release.approvedManifest, release.manifest);
   return {
-    slug: row.slug,
-    version: row.version,
-    manifestDigest,
+    slug: release.slug,
+    version: release.version,
+    manifestDigest: release.manifestDigest,
     capabilities: unapproved.map((id) => {
       const known = pluginCapability.safeParse(id);
       // A manifest passed the same enum when it was verified, so this names
@@ -155,15 +192,36 @@ function toReleaseApproval(row: WaitingRow): ReleaseApproval | null {
           authorReason: null,
         };
       }
+      const reason = (reasons as Record<string, unknown> | undefined)?.[known.data];
       return {
         id,
         ...PLUGIN_CAPABILITY_INFO[known.data],
-        authorReason: reasons?.[known.data] ?? null,
+        authorReason: typeof reason === "string" ? reason : null,
       };
     }),
     changes,
-    unchangedSummary: unchangedSummary(row, unapproved.length, changes),
+    unchangedSummary: unchangedSummary(release, unapproved.length, changes),
+    costPerPage: [...release.costPerPage],
   };
+}
+
+/** `row` as a waiting release, or null when it has nothing to approve. */
+function toReleaseApproval(row: WaitingRow): ReleaseApproval | null {
+  const unapproved = unapprovedOf(row);
+  const changed = releaseUnapprovedOf(row);
+  if (unapproved.length === 0 && !changed) return null;
+  const manifestDigest = approvedDigestOf(row);
+  if (manifestDigest === null) return null;
+  return describeReleaseForApproval({
+    slug: row.slug,
+    version: row.version,
+    manifest: row.manifest_json,
+    manifestDigest,
+    approvedCapabilities: row.approved_capabilities,
+    approvedManifest: row.approved_manifest_json,
+    // The image's feed-cost.json, read when the loader held the release back.
+    costPerPage: waitingReleaseCost(row.slug, row.version, manifestDigest) ?? [],
+  });
 }
 
 /**
@@ -354,6 +412,7 @@ function describeRelease(release: ReleaseApproval): string {
     }
   }
   if (release.unchangedSummary !== null) lines.push("", release.unchangedSummary);
+  if (release.costPerPage.length > 0) lines.push("", ...release.costPerPage);
   return lines.join("\n");
 }
 
@@ -393,6 +452,7 @@ export const proposeApproveReleaseOp = defineOperation({
           ? "unknown: the approved version was not recorded"
           : release.changes.map((c) => c.area),
       effect: `"${input.slug}" runs again, with these permissions.`,
+      costPerPage: release.costPerPage,
     };
     const chatSessionId = await resolveChatSessionId(tx, ctx.chatBranchId, ctx.chatTaskId);
     let inserted: { id: string }[];

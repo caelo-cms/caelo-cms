@@ -58,6 +58,7 @@ export {
   type ScreenshotViewportSource,
 } from "./ai/screenshot-orchestrator.js";
 export * from "./ai/system-prompt.js";
+export type { ClippedTextResult } from "./ai/tools/_clipped-text-report.js";
 // v0.2.77 — describeError reused by SvelteKit form actions to surface
 // the underlying QueryError reason (e.g. "Staging build failed: ...").
 export { describeError } from "./ai/tools/_describe-error.js";
@@ -88,12 +89,8 @@ export {
   describeStagedPluginProblems,
 } from "./deploy/plugin-problems.js";
 export type { RenderReport } from "./deploy/render-failures.js";
-// #842 — reading a staged GCS run (admin staging preview).
-export {
-  readStagedBuildFiles,
-  readStagedObject,
-  StagedRunError,
-} from "./deploy/staged-build-files.js";
+// #842 — a staged run that cannot be read as the build it claims to be.
+export { StagedRunError } from "./deploy/staged-build-files.js";
 // #650 — which installs serve staging at a protected staging.<domain>.
 export { stagingServedByGateway } from "./deploy/staging-domain.js";
 // #1330 — the staging host's DNS records, for Settings → Updates.
@@ -308,7 +305,6 @@ export {
 } from "./preview-document.js";
 export * from "./public-projection.js";
 // #1359 — a queued quality audit's job (the audit runs in it, not in the admin).
-export { collectPluginFindings } from "./quality/checks/plugin-findings.js";
 export { startQualityAuditJob } from "./quality/start-audit-job.js";
 export * from "./rate-limit.js";
 // #1157 — the live redirects on the hosting: the boot refresh of a stale live release.

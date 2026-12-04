@@ -150,6 +150,9 @@ describe("#1659 — one stored translation per key", () => {
           const row = rows.find((r) => r.id === id);
           if (row) Object.assign(row, patch);
         },
+        updateMany: async (_t: string, ids: string[], patch: Record<string, unknown>) => {
+          for (const row of rows) if (ids.includes(row.id)) Object.assign(row, patch);
+        },
       }),
       cms: {
         call: async (op: string) => {

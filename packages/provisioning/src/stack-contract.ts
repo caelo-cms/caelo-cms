@@ -1503,8 +1503,23 @@ export function sameRemoteMcpIdentity(
  * property to another writer. (The env itself needs no such option: the
  * provider holds `containers.env` as a set, so gcloud's reordering is no
  * diff — only a missing or different var is.)
+ *
+ * #1772 — `template.labels` is such a property too. A roll records the
+ * connection budget on the service with `gcloud … --update-labels`, and
+ * gcloud copies a service's labels onto the revision template ("adds the
+ * labels to both `metadata.labels` and `spec.template.metadata.labels`",
+ * Cloud Run's labels page). The stacks set the service's labels and none
+ * on the template, so without this a refresh would see the copies and the
+ * next `up` would plan to drop them: a new revision of the admin and the
+ * gateway for nothing. The service's own `labels` are not ignored: the
+ * provider manages only the keys a stack declares there, and those are the
+ * budget's records, which a stack must be able to rewrite.
  */
-export const CLOUD_RUN_IGNORE_CHANGES: readonly string[] = ["client", "clientVersion"];
+export const CLOUD_RUN_IGNORE_CHANGES: readonly string[] = [
+  "client",
+  "clientVersion",
+  "template.labels",
+];
 
 /**
  * The env of the admin service.

@@ -11,6 +11,7 @@ import type { ScheduledWorker } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { BugIntakeClient } from "../bug-forwarding/client.js";
 import { SCHEDULED_TASK_KEY } from "../ops/scheduled_tasks.js";
+import { pluginBatchTaskKey } from "../plugin-batches/triggers.js";
 import { callTick, clockConfigFromEnv, mintTickToken } from "./clock.js";
 import { coreScheduledTasks } from "./core-tasks.js";
 import { pluginWorkerTaskKey, pluginWorkerTasks } from "./plugin-workers.js";
@@ -44,6 +45,7 @@ describe("coreScheduledTasks", () => {
       "core:mail-outbox": 0,
       "core:reporting-jobs": 0,
       "core:search-notify": 0,
+      "core:content-feed": 0,
       "core:plugin-data-build": 300,
       "core:update-scheduler": 900,
       "core:release-check": 3600,
@@ -121,6 +123,15 @@ describe("pluginWorkerTasks (#1140 category C)", () => {
         pluginWorkerTaskKey({ pluginSlug: "consent-manager", workerName: "consent-embed-scan" }),
       ),
     ).toBe(true);
+  });
+
+  // Before migration 1020 every scheduled batch key failed this, so the
+  // tick skipped site-search `learn` and site-assistant `gaps` silently.
+  it("scheduled batch keys match the due-table's shape", () => {
+    expect(SCHEDULED_TASK_KEY.test(pluginBatchTaskKey("site-search", "learn"))).toBe(true);
+    expect(SCHEDULED_TASK_KEY.test(pluginBatchTaskKey("site-assistant", "gaps"))).toBe(true);
+    expect(SCHEDULED_TASK_KEY.test(pluginBatchTaskKey("site-search", "a/b"))).toBe(false);
+    expect(SCHEDULED_TASK_KEY.test("plugin-batches:site-search/learn")).toBe(false);
   });
 });
 

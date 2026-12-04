@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { fontReader } from "@caelo-cms/font-service";
-import {
-  type ComposedModuleRef,
-  type PageOutputFinish,
-  placementKey,
-} from "@caelo-cms/plugin-host";
-import { PageOutputCollector } from "./page-output.js";
+import { type ComposedModuleRef, type FeedStageFinish, placementKey } from "@caelo-cms/plugin-host";
+import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
 
 /**
  * Static generator entry point. Takes a transaction handle on `cms_admin`
@@ -38,10 +34,16 @@ import { PageOutputCollector } from "./page-output.js";
  * fonts are never read: the build references them by their stored digests
  * (asset-references.ts) and the publisher delivers them — self-hosted
  * hard-links them into the build (`mediaDelivery: "link"`).
+ *
+ * #1812 — a build is never partial: it renders every page of its target,
+ * and nobody tells it which pages changed. Every publisher makes the
+ * served site equal to the build's file list (a page the build does not
+ * list is deleted), so a build of some pages would take every other page
+ * offline. The build's page record is its `routing-manifest.json`.
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   type BuildPluginServices,
@@ -52,6 +54,7 @@ import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import {
   type BuildSearchFeed,
   buildMediaUrl,
+  ChromeRenders,
   ComposeError,
   type ComposeFonts,
   type ComposeTheme,
@@ -65,13 +68,13 @@ import {
   FEED_FILE,
   fontUnresolvableMarker,
   formatStaticFilesManifest,
+  hasPageUpdatedToken,
   indexNowKeyFile,
   isRasterImageMime,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
-  type ListRenderDeps,
   linkMarkersOf,
-  mergeListRenderDeps,
+  makeDateFormatter,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -81,13 +84,13 @@ import {
   pluginCspSourcesSchema,
   type RobotsRules,
   renderEveryPage,
-  runBatched,
   SECURITY_HEADERS_BUILD_FILE,
   type SiteHeaderSet,
   type SiteSecurityPolicy,
   STATIC_FILES_MANIFEST_FILE,
   type StaticFileContentType,
   servableRedirectTargetIssue,
+  setPageUpdatedDates,
   siteFeedLink,
   siteSecurityPolicySchema,
   staticFileCollisions,
@@ -103,23 +106,14 @@ import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "./asset-referen
 import { renderAtomFeed } from "./atom-feed.js";
 import { type BuildOutput, DiskOutput } from "./build-output.js";
 import { BuildRefusal } from "./build-refusal.js";
-import { bodyContentDigest } from "./content-fingerprint.js";
+import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
 import { publishFontFiles } from "./font-assets.js";
 import { loadSiteFontUsage } from "./font-usage-sources.js";
 import { defaultFontsCacheDir, resolveThemeFonts } from "./fonts-resolver.js";
 import { loadBuildLinkIndex } from "./link-index.js";
-import {
-  type BuildChange,
-  incrementalPageIds,
-  isIncremental,
-  loadBuildListRenderData,
-  readTargetRenderDeps,
-  renderVariants,
-  withListOverlays,
-  writeRenderDeps,
-} from "./list-data.js";
+import { loadBuildListRenderData, renderVariants, withListOverlays } from "./list-data.js";
 import { BuildListOverlays, type OverlayBatchPage } from "./list-overlay-batches.js";
 import { buildLlmsTxt, LLMS_TXT_CONTENT_TYPE, LLMS_TXT_FILE } from "./llms-txt.js";
 import {
@@ -157,7 +151,7 @@ import {
 import { BakeStore, type BakeTarget, runPluginRenderPass } from "./plugin-pass.js";
 import { rewritePreviewFontUrls } from "./preview-font-urls.js";
 import { redirectFiles } from "./redirects-pass.js";
-import { CspScanner, readPreviousCspScan, writeCspScan } from "./security-headers-pass.js";
+import { CspScanner } from "./security-headers-pass.js";
 import {
   buildRobotsTxtWithSitemap,
   prepareSeoPass,
@@ -166,9 +160,6 @@ import {
   requireSiteLanguage,
 } from "./seo-pass.js";
 import { syncContents } from "./sync-contents.js";
-
-/** Page files written at once: bounded so a large site cannot exhaust file descriptors. */
-const WRITE_PARALLELISM = 32;
 
 /**
  * #1271 — pages loaded together (placements, variants, nested modules,
@@ -288,10 +279,10 @@ export interface GenerateResult {
   /** How many render failures the build had in all (`renderFailures` lists the first). */
   readonly renderFailureCount: number;
   /**
-   * #1647 — page output delivered to plugin observers: null when no plugin
-   * observes it or the build is no Stage; else whose observer failed.
+   * #1843 — the content feed of this Stage: null when no plugin subscribes
+   * to the staged pages or the build is no Stage; else whose handler failed.
    */
-  readonly pageOutput: PageOutputFinish | null;
+  readonly pageOutput: FeedStageFinish | null;
   /**
    * What the build changes live per page, its feed and its IndexNow key
    * (docs/dev/search-engine-feed.md). A Stage records it with the run; the
@@ -322,6 +313,12 @@ export interface CrossVariantLink {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * An id list as a SQL array literal. v0.2.80 — drizzle's bound-array
+ * interpolation through bun-sql produced invalid SQL inside transactions
+ * (`ANY(($1)::uuid[])` with a scalar parameter), so the ids are inlined;
+ * each is checked to be a UUID first, so nothing else reaches the SQL.
+ */
 function uuidArrayLiteral(ids: ReadonlyArray<string>): string {
   for (const id of ids) {
     if (!UUID_RE.test(id)) throw new Error(`uuidArrayLiteral: not a UUID: ${id}`);
@@ -378,10 +375,7 @@ export function builtPageOutputPath(
  * empty site. Per CLAUDE.md §2 (no fallbacks pre-1.0) this must fail
  * loudly with the next step, not ship an empty build.
  *
- * Scope: full builds on non-dev targets only. `dev` is an unfiltered
- * debugging surface, and an *incremental* build (`changedPageIds`)
- * matching zero published pages is a routine no-op — e.g. a rebuild of
- * pages that are all still drafts — not an unservable site.
+ * Scope: non-dev targets only. `dev` is an unfiltered debugging surface.
  *
  * @returns the error message to throw, or null when the build may
  *   proceed. Pure so the guard is unit-testable without a DB.
@@ -389,9 +383,8 @@ export function builtPageOutputPath(
 export function zeroPageBuildError(args: {
   pageCount: number;
   env: DeployTarget["env"];
-  incremental: boolean;
 }): string | null {
-  if (args.pageCount > 0 || args.env === "dev" || args.incremental) return null;
+  if (args.pageCount > 0 || args.env === "dev") return null;
   return (
     `static-generator: 0 published pages for env='${args.env}' — nothing to serve. ` +
     "Pages with status='draft' are live-edit-only and never ship to staging or production. " +
@@ -408,7 +401,7 @@ export function zeroPageBuildError(args: {
  * Per CLAUDE.md §2 (no fallbacks pre-1.0) this fails loudly with the fix
  * spelled out instead of shipping an unservable root.
  *
- * Scope mirrors `zeroPageBuildError`: full builds on non-dev targets.
+ * Scope mirrors `zeroPageBuildError`: non-dev targets.
  *
  * @returns the error message to throw, or null when the build may proceed.
  *   Pure so the guard is unit-testable without a DB.
@@ -419,9 +412,8 @@ export function missingRootPageError(args: {
   /** Every built page's slug — any of them could claim the root. */
   rootEligibleSlugs: readonly string[];
   env: DeployTarget["env"];
-  incremental: boolean;
 }): string | null {
-  if (args.env === "dev" || args.incremental) return null;
+  if (args.env === "dev") return null;
   if (args.outputPaths.includes("index.html")) return null;
   if (args.rootEligibleSlugs.length === 0) return null;
   const sample = args.rootEligibleSlugs.slice(0, 10).join(", ");
@@ -605,15 +597,6 @@ export async function generateSite(args: {
    * build without the plugin host ships pages missing plugin output.
    */
   plugins: BuildPluginServices;
-  /** P13 ideas-pass — incremental rebuild whitelist. When non-empty,
-   *  only re-bake the listed page ids — plus every page whose render
-   *  dependencies (`render-deps.json`, epic #1107) the change reaches;
-   *  the rest are left alone in the build dir. Omitted = full rebuild. */
-  changedPageIds?: ReadonlyArray<string>;
-  /** Epic #1107 — shared lists changed since the last build (incremental). */
-  changedListIds?: ReadonlyArray<string>;
-  /** Epic #1107 — list types changed since the last build (incremental). */
-  changedListTypeIds?: ReadonlyArray<string>;
   /**
    * Mirror the finished build into `<outDir>/current/` (the directory the
    * self-hosted serving layer serves). Default true. #1003 — cloud
@@ -642,8 +625,9 @@ export async function generateSite(args: {
    * #1271 — where the served files go. Default: the build directory
    * ({@link DiskOutput}). An uploading publisher passes the stream to the
    * admin (`StreamOutput`, cli.ts): every file goes to the provider as it is
-   * written and only the build's description (`BUILD_INTERNAL_FILES`) stays
-   * in the build directory — on Cloud Run that directory is memory.
+   * written, and since #1877 so does the build's description
+   * (`BUILD_INTERNAL_FILES`): nothing is written locally, where on Cloud Run
+   * the disk is memory.
    */
   output?: BuildOutput;
 }): Promise<GenerateResult> {
@@ -681,61 +665,18 @@ async function buildSite(
   // The feed every page links (docs/dev/search-engine-feed.md).
   const feed = siteFeedLink(seoSettings.feedEnabled, seoSettings.siteBaseUrl);
 
-  await mkdir(buildDir, { recursive: true });
-
   // Epic #1107 — lists of the whole build, loaded once: menus, page
-  // queries and system sources resolve per page from this, and the
-  // incremental selection below reads the page index from it.
+  // queries and system sources resolve per page from this.
   const listData = await loadBuildListRenderData(tx, {
     env: target.env,
     plugins: args.plugins,
     publishAt: args.publishAt,
   });
-  const change: BuildChange = {
-    pageIds: args.changedPageIds ?? [],
-    listIds: args.changedListIds ?? [],
-    listTypeIds: args.changedListTypeIds ?? [],
-  };
-  const incremental = isIncremental(change);
-  const previousDeps = incremental ? await readTargetRenderDeps(outDir) : null;
-  // #1454 — a page left alone keeps what it ships, so an incremental build
-  // adds to the last scan. When an earlier build is there but left no scan
-  // (it predates the headers), the CSP would name only the changed pages:
-  // every page is rendered instead. With no earlier build at all, the
-  // changed pages are the whole output, so their scan is complete.
-  const previousCsp = incremental ? await readPreviousCspScan(outDir) : null;
-  const unscannedPreviousBuild = previousDeps !== null && previousCsp === null;
-  // null = every page (full build, or no deps recorded yet for this target).
-  const pagesToBuild =
-    incremental && !unscannedPreviousBuild
-      ? incrementalPageIds(change, previousDeps, listData)
-      : null;
-  // #1604 — a Stage never stops on the site's content: a full staging build
+  // #1604 — a Stage never stops on the site's content: a staging build
   // writes every page, with a spot it could not render as the editor
   // preview shows it, and reports the failures for the run to record
-  // (Publish live refuses such a build). Every other build stops on one,
-  // and so does an incremental staging build: its report could not speak
-  // for the pages it leaves alone.
-  const reportsRenderFailures = target.env === "staging" && pagesToBuild === null;
-
-  // P13 ideas-pass — incremental whitelist filter when caller supplied
-  // changedPageIds. Empty list / undefined = full-site build.
-  // v0.2.80 — drizzle's bound-array interpolation through bun-sql
-  // produces invalid SQL (`ANY(($1)::uuid[])` with a scalar param)
-  // inside transactions, so the v0.2.79 cascade-driven Stage was
-  // failing immediately when the form action passed a non-empty
-  // changedPageIds (pre-v0.2.79 the form never did, so this code
-  // path was never exercised in production). Inline the UUID list
-  // as a literal — Zod validates each as a UUID upstream; the
-  // regex below is defense-in-depth in case a future schema
-  // relaxation removes that guard. Same workaround as
-  // packages/admin-core/src/ops/snapshots/publish_impact_pages.ts.
-  const incrementalFilter =
-    pagesToBuild !== null
-      ? pagesToBuild.length > 0
-        ? sql.raw(` AND p.id = ANY(${uuidArrayLiteral(pagesToBuild)}::uuid[])`)
-        : sql.raw(" AND false")
-      : sql.raw("");
+  // (Publish live refuses such a build). Every other build stops on one.
+  const reportsRenderFailures = target.env === "staging";
   // v0.9.9 — Stage ≡ Production: both filter to status='published'.
   // Drafts are a live-edit-only concept (visible in /edit's iframe +
   // picker so the editor sees their WIP) and MUST NOT reach either
@@ -749,7 +690,7 @@ async function buildSite(
   //
   // `dev` keeps the no-filter shape because dev is a debugging
   // surface; it's never reachable from the editor's promote flow.
-  const statusFilter = target.env === "dev" ? sql.raw("") : sql.raw(" AND p.status = 'published'");
+  const statusFilter = target.env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   // #1271 — one lean row per page; each template's and layout's HTML is
   // loaded once (below), not repeated in every page's row.
   const pageRows = (await tx.execute(sql`
@@ -772,15 +713,10 @@ async function buildSite(
       AND p.chat_branch_id IS NULL
       AND t.chat_branch_id IS NULL
       AND l.chat_branch_id IS NULL
-      ${incrementalFilter}
     ORDER BY p.slug ASC
   `)) as unknown as PageRow[];
 
-  const zeroPageError = zeroPageBuildError({
-    pageCount: pageRows.length,
-    env: target.env,
-    incremental: pagesToBuild !== null,
-  });
+  const zeroPageError = zeroPageBuildError({ pageCount: pageRows.length, env: target.env });
   if (zeroPageError !== null) throw new BuildRefusal(zeroPageError);
 
   // #802 — the designated 404 page ships as /404.html, not at its path.
@@ -789,7 +725,6 @@ async function buildSite(
     notFoundPageId,
     builtPageIds: pageRows.map((p) => p.page_id),
     env: target.env,
-    incremental: pagesToBuild !== null,
   });
   if (notFoundError !== null) throw new BuildRefusal(notFoundError);
   // #1604 — the page a staging build's plugin-list failure names, by path.
@@ -808,6 +743,8 @@ async function buildSite(
         notFoundPageId,
         statusFilter,
         pages: pageRows.map((p) => ({ pageId: p.page_id, path: p.current_path })),
+        // Read on the first page the feed reads, after the seo pass below.
+        sitemapAlternates: (hosts) => seo.sitemapAlternates(hosts),
       })
     : null;
   const outputPathOf = (p: PageRow): string =>
@@ -832,7 +769,6 @@ async function buildSite(
     outputPaths: plannedPaths,
     rootEligibleSlugs,
     env: target.env,
-    incremental: pagesToBuild !== null,
   });
   if (rootError !== null) throw new BuildRefusal(rootError);
   const templates = new Map<string, { html: string; css: string }>();
@@ -1029,9 +965,8 @@ async function buildSite(
   // #1271 — the build holds no page beyond the chunk it is on, and no
   // media or font byte at all. Pages are loaded PAGE_BATCH at a time and
   // composed, rewritten and written a chunk at a time; what a later pass
-  // needs from every page (the
-  // sitemap's entries, output paths, render deps, link warnings) is kept
-  // as a small record per page. Media and fonts are referenced by their
+  // needs from every page (the sitemap's entries, output paths, link
+  // warnings) is kept as a small record per page. Media and fonts are referenced by their
   // stored digests (asset-references.ts): the publisher delivers them.
   const delivery: MediaDelivery = args.mediaDelivery ?? "link";
   const output = args.output ?? new DiskOutput(buildDir);
@@ -1040,6 +975,10 @@ async function buildSite(
       'static-generator: a streamed build has no build directory to link media into or to mirror into current/ — pass mediaDelivery "reference" and syncCurrent false',
     );
   }
+  // #1877 — a streamed build writes nothing here: not a page, not its
+  // description (that goes over the stream too). On Cloud Run the disk is
+  // memory.
+  if (output.local) await mkdir(buildDir, { recursive: true });
   const mediaSettings = await readMediaSettings(tx);
   const mediaRoot = resolve(root, process.env.MEDIA_ROOT_DIR ?? "data/media");
   const media = new MediaPass({
@@ -1094,6 +1033,28 @@ async function buildSite(
   const linkIndex = await loadBuildLinkIndex(tx, target.env, pageUrlStyle, args.plugins);
   const listRenderOpts = { dormantPluginSources: dormantSources };
   const baseListContext = createListRenderContext(listData, listRenderOpts);
+  const formatDate = makeDateFormatter(listData.siteLanguage);
+  // #1900 — a body's digests. Fingerprint version 1 saw `{{page.updated_at}}`
+  // as the page row's date, so a body that shows one is read that way once
+  // more for it: a page whose live row is of version 1 stays unchanged.
+  const bodyDigestsOf = (body: string): BodyDigests =>
+    bodyContentDigests(
+      body,
+      hasPageUpdatedToken(body)
+        ? setPageUpdatedDates(
+            body,
+            (id) => {
+              const row = listData.pages.get(id);
+              if (!row)
+                throw new Error(
+                  `a body shows the updated date of page ${id}, which the build does not know`,
+                );
+              return row.updatedAt;
+            },
+            formatDate,
+          )
+        : body,
+    );
   // #1307 — the list-resolve overlays, asked per batch for what its pages
   // can show (never the whole site at once); none asked without variants
   // or without a contributing plugin.
@@ -1102,7 +1063,6 @@ async function buildSite(
     (await args.plugins.hasListResolveContributors())
       ? new BuildListOverlays(args.plugins, listData, randomUUID())
       : null;
-  const renderDeps = new Map<string, ListRenderDeps>();
   const unpublishedLinkTargets: UnpublishedLinkTarget[] = [];
   const crossVariantLinks: CrossVariantLink[] = [];
   // #1257 — paginated overviews: their follow-up files, and lists cut at the cap.
@@ -1116,12 +1076,8 @@ async function buildSite(
   const contentTypeOverrides: Record<string, string> = {};
 
   // What production serves per page, to tell what this build changes
-  // (docs/dev/search-engine-feed.md). Only a full build knows which pages
-  // it no longer ships.
-  const contentStates = await ContentStates.load(tx, {
-    publishAt: args.publishAt,
-    full: pagesToBuild === null,
-  });
+  // (docs/dev/search-engine-feed.md), the pages it no longer ships included.
+  const contentStates = await ContentStates.load(tx, { publishAt: args.publishAt });
   const seo = await prepareSeoPass({
     tx,
     plugins: args.plugins,
@@ -1132,6 +1088,10 @@ async function buildSite(
     notFoundPageId,
     siteShareImageAssetId: tr?.social_share_media_id ?? null,
     contentStates,
+    pageDates: {
+      firstPublishedAt: (pageId) => listData.pages.get(pageId)?.firstPublishedAt ?? null,
+      formatDate,
+    },
     feed,
   });
   // #1719 — on a Stage, the pages whose share image could not be published.
@@ -1157,7 +1117,6 @@ async function buildSite(
   for (const asset of builtAssets) {
     if (asset.kind === "csp") csp.addPlugin(asset.pluginSlug, parsePluginCspSources(asset));
   }
-  if (pagesToBuild !== null && previousCsp !== null) csp.addPrevious(previousCsp);
   const pageScripts = new PageScripts(writeBuildFile);
   for (const asset of clientAssets) {
     if (asset.kind === "data") continue;
@@ -1176,6 +1135,16 @@ async function buildSite(
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
+  /**
+   * #1875 — the variant a page's layout modules render for: the language its
+   * list view (site texts, list overlays) and its link resolver read. Two
+   * pages of one variant see the same of both.
+   */
+  const chromeVariant = (pageId: string): string =>
+    JSON.stringify([
+      listData.pageVariants?.get(pageId)?.variant ?? null,
+      linkIndex.variantOf(pageId),
+    ]);
 
   /** Compose one page (a paginated overview: every page of it) into `chunk`. */
   const composePage = (
@@ -1183,6 +1152,7 @@ async function buildSite(
     loaded: LoadedBatch,
     listContext: ListRenderContext,
     chunk: PageChunk,
+    chromeRenders: ChromeRenders,
   ): void => {
     const { pages, bakeTargets, paginatedOverviews } = chunk;
     const composeInput = loaded.composeInputs.get(page.page_id);
@@ -1222,9 +1192,12 @@ async function buildSite(
           deferredModules,
           nestedModules: loaded.nestedModules,
           linkResolver,
-          // Epic #1644 — observers tell two placements of one design apart by
+          // Epic #1644 — the feed tells two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
+          // #1875 — the layout's header, footer and menus render once per
+          // batch and variant where they read nothing of the page.
+          chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
         });
         return { composed, lists, linkResolver };
       } catch (e) {
@@ -1241,7 +1214,6 @@ async function buildSite(
     assertPaginationRenderable(page, pagination, notFoundPageId);
     if (renders.length > 1) paginatedOverviews.push({ path: page.current_path, slug: page.slug });
 
-    renderDeps.set(page.page_id, mergeListRenderDeps(renders.map((r) => r.lists.deps())));
     const seenTargets = new Set<string>();
     const seenCrossVariant = new Set<string>();
     renders.forEach(({ composed, lists, linkResolver }, index) => {
@@ -1255,7 +1227,7 @@ async function buildSite(
         ...(pageOutput && n === 1 ? { composed: composedRefs(blocks, layoutBlocks) } : {}),
         // What the page itself shows, without the layout's chrome: page 1
         // stands for the page in the live record (docs/dev/search-engine-feed.md).
-        bodyDigest: n === 1 ? bodyContentDigest(stripContentInstances(composed.contentHtml)) : null,
+        bodyDigests: n === 1 ? bodyDigestsOf(stripContentInstances(composed.contentHtml)) : null,
         relPath:
           n === 1
             ? outputPathOf(page)
@@ -1344,7 +1316,7 @@ async function buildSite(
     pagesDone += chunk.pageCount;
     // A render failure anywhere fails the build: the remaining pages are
     // still composed, so the error names every failure, but nothing more
-    // is written. A full staging build writes on and reports them (#1604).
+    // is written. A staging build writes on and reports them (#1604).
     if (renderFailures.length > 0 && !reportsRenderFailures) {
       args.onProgress?.({ pagesDone, pagesTotal: pageRows.length });
       return;
@@ -1398,7 +1370,7 @@ async function buildSite(
       for (const p of pages) p.html = injectPluginAssets(p.html, clientAssets, "linked");
       // #605 — a plugin list-source section that survived composition means
       // the page would ship raw `{{#source}}` markers to visitors. #1604 — a
-      // full staging build ships them as the preview shows them and reports
+      // staging build ships them as the preview shows them and reports
       // them with its render failures (Publish live refuses the build).
       if (reportsRenderFailures) {
         for (const hit of pluginMarkerHits(pages, pluginListNames)) {
@@ -1437,18 +1409,18 @@ async function buildSite(
           contentTypeOverrides[p.relPath] = "text/html; charset=utf-8";
         }
       }
-      // #1003 — the files in parallel batches: written one at a time this
-      // was seconds on a few thousand pages.
       // #1271 — on an uploading publisher each file goes to the provider
-      // as it is written (the stream output); WRITE_PARALLELISM files at once.
-      await runBatched(pages, WRITE_PARALLELISM, (p) =>
-        // The observers' placement stamps never reach a published file.
-        writeBuildFile(
+      // as it is written (the stream output). #1877 — a write waits only
+      // for room in the output's window of files in flight, never for the
+      // destination: the next chunk composes while these upload.
+      for (const p of pages) {
+        // The feed's placement stamps never reach a published file.
+        await writeBuildFile(
           p.relPath,
           pageOutput ? stripContentInstances(p.html) : p.html,
           contentTypeOverrides[p.relPath],
-        ),
-      );
+        );
+      }
     });
     fileCount += pages.length;
     if (pageOutput) {
@@ -1534,9 +1506,14 @@ async function buildSite(
     // The batch's pages go through the passes CHUNK_HTML_CHARS of HTML at
     // a time (see there): a batch of large pages is several chunks.
     let chunk = newPageChunk();
+    // #1875 — the layout modules' renders, kept for the batch: its list
+    // context, nested modules and plugin answers are the batch's.
+    const chromeRenders = new ChromeRenders();
     for (const page of batch) {
       chunk.pageCount += 1;
-      await timer.measure(parts, "compose", () => composePage(page, loaded, listContext, chunk));
+      await timer.measure(parts, "compose", () =>
+        composePage(page, loaded, listContext, chunk, chromeRenders),
+      );
       if (chunk.htmlChars >= CHUNK_HTML_CHARS) {
         await finishChunk(chunk);
         chunk = newPageChunk();
@@ -1575,7 +1552,7 @@ async function buildSite(
   // docs/dev/search-engine-feed.md — what this build changes live, the feed
   // of the latest changes, and the IndexNow key file. The run that ships the
   // build to production records the changes and announces them.
-  const states = await contentStates.finish(tx);
+  const states = contentStates.finish();
   /** A search file the build writes at the root; refused when a page already ships there. */
   const writeSearchFile = async (relPath: string, body: string, contentType: string) => {
     if (servedPaths.has(relPath)) {
@@ -1701,16 +1678,6 @@ async function buildSite(
   };
   await writeBuildFile("routing-manifest.json", JSON.stringify(manifest, null, 2));
   fileCount += 1;
-  // Epic #1107 — what every page's render read, for the next incremental build.
-  await writeRenderDeps({
-    outDir,
-    write: writeBuildFile,
-    previous: previousDeps,
-    rebuilt: renderDeps,
-    data: listData,
-    full: pagesToBuild === null,
-  });
-  fileCount += 1;
 
   // #587 — the redirects table, served at the edge on every provider
   // (redirects-pass.ts writes the files once the build is complete).
@@ -1748,7 +1715,6 @@ async function buildSite(
   await writeBuildFile(SECURITY_HEADERS_BUILD_FILE, securityHeadersJson, undefined, {
     alwaysUpload: true,
   });
-  await writeCspScan(outDir, securityHeadersJson, csp);
   fileCount += 1;
 
   const assets = [...media.assets(), ...fontAssets];
@@ -1768,14 +1734,19 @@ async function buildSite(
     fileCount += 1;
   }
 
-  // #1271 — the build's description, kept in the build directory on every
-  // provider: what the publisher delivers from the stores.
-  await writeFile(
-    join(buildDir, ASSET_REFERENCES_FILE),
-    serializeAssetReferences({ version: 1, mediaRoot, fontsCacheDir, assets }),
-    "utf8",
-  );
+  // #1271 — the build's description: what the publisher delivers from the
+  // stores. Through the output like every file (never served: it is one of
+  // BUILD_INTERNAL_FILES), so a streamed build writes nothing locally.
+  await output.write({
+    relPath: ASSET_REFERENCES_FILE,
+    content: serializeAssetReferences({ version: 1, mediaRoot, fontsCacheDir, assets }),
+  });
   timer.lap("manifests");
+  // #1877 — every file at its destination: on disk, or taken by the
+  // publisher's upload. Its time is how far the destination trailed the
+  // last page composed.
+  await output.flush();
+  timer.lap("flush");
   // Atomic-ish swap. `current/` is a regular directory (not a symlink)
   // because Docker Desktop / VirtioFS bind mounts on macOS don't follow
   // symlinks reliably across the host/container boundary. We sync the
@@ -1788,7 +1759,8 @@ async function buildSite(
     // longer stop it (cli.ts serving-guard.ts).
     args.onServing?.();
     await mkdir(currentLink, { recursive: true });
-    await syncContents(buildDir, currentLink);
+    // #1877 — by the files the build wrote and linked, without walking it.
+    await syncContents(buildDir, currentLink, [...servedPaths, ...assets.map((a) => a.path)]);
     timer.lap("sync-current");
   }
 
@@ -1933,8 +1905,8 @@ interface BuiltPage {
   pageSlug: string;
   pageTitle: string;
   relPath: string;
-  /** The digest of what the page's own body shows (page 1 only; see SeoPagesContext). */
-  bodyDigest: string | null;
+  /** The digests of what the page's own body shows (page 1 only; see SeoPagesContext). */
+  bodyDigests: BodyDigests | null;
   /** #1142 — the trail the page's breadcrumbs showed, for the BreadcrumbList JSON-LD. */
   breadcrumbTrail: readonly string[] | null;
   /** #1759 — the pages its page queries showed, for an overview's ItemList. */
@@ -2010,7 +1982,7 @@ function composedRefs(
   }[],
 ): ComposedModuleRef[] {
   // One entry per placement (module and content instance): one design
-  // placed with two instances is two blocks to an observer.
+  // placed with two instances is two blocks to a feed subscriber.
   const out = new Map<string, ComposedModuleRef>();
   const add = (
     m: { readonly moduleId: string; readonly contentInstanceId?: string },

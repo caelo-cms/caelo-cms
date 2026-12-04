@@ -21,6 +21,7 @@
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { seedHistoryShape } from "./history-shape.js";
 
 /** One fixture size. */
 export interface FixtureSize {
@@ -70,8 +71,11 @@ export interface FixtureRefs {
   readonly chatSessionId: string;
   readonly chatBranchId: string;
   readonly chat: ExecutionContext;
-  /** #1721 — a running Stage audit (a plugin's batch calls read pages by it). */
-  readonly auditRunId: string;
+  /**
+   * #1852 — the chat of the isolated branch that holds a change consumer's
+   * pending plugin rows; only the history phases have one.
+   */
+  readonly isolatedChatSessionId?: string;
 }
 
 const ACTOR = "00000000-0000-0000-0000-00000000ffff";
@@ -160,6 +164,8 @@ async function count(url: string, query: string): Promise<number> {
 export async function growFixture(
   deps: { adapter: DatabaseAdapter; registry: OperationRegistry; adminUrl: string },
   size: FixtureSize,
+  /** Names the write targets: a later measurement of the same size gets fresh ones. */
+  writeTag = `w-${size.pages}`,
 ): Promise<FixtureRefs> {
   const url = deps.adminUrl;
   const op = async <T>(ctx: ExecutionContext, name: string, input: unknown): Promise<T> => {
@@ -272,8 +278,8 @@ export async function growFixture(
       )[0]?.n ?? 0;
     if (listsNow < size.lists) {
       await tx.unsafe(`
-        INSERT INTO lists (slug, name, purpose, list_type_id, items)
-        SELECT '${RR_PREFIX}l-' || i, 'List ' || i, 'Fixture list',
+        INSERT INTO lists (id, slug, name, purpose, list_type_id, items)
+        SELECT ${stableId("'list-' || i")}, '${RR_PREFIX}l-' || i, 'List ' || i, 'Fixture list',
                (SELECT id FROM list_types WHERE slug = 'menu' AND deleted_at IS NULL),
                jsonb_build_array(jsonb_build_object('id', gen_random_uuid(), 'node', 'entry',
                  'values', jsonb_build_object('label', 'Entry ' || i)))
@@ -416,7 +422,7 @@ export async function growFixture(
   });
 
   // Write targets, fresh per size.
-  const tag = `w-${size.pages}`;
+  const tag = writeTag;
   const writeModule = await op<{ moduleId: string }>(SYS, "modules.create", {
     slug: `${RR_PREFIX}${tag}`,
     displayName: "Write target",
@@ -490,35 +496,7 @@ export async function growFixture(
         FROM child
        WHERE ci.id = '${r.instance_id}'`),
   );
-  // #1721 — one running audit of a staging build, added once: both sizes
-  // ask the same run about the same pages.
-  const audit = await asSystem(
-    url,
-    (tx) =>
-      tx.unsafe(`
-        WITH target AS (
-          INSERT INTO deploy_targets (name, env, out_dir)
-          SELECT '${RR_PREFIX}audit-staging', 'staging', '/tmp/rr-audit'
-           WHERE NOT EXISTS (SELECT 1 FROM deploy_targets WHERE name = '${RR_PREFIX}audit-staging')
-          RETURNING id),
-        run AS (
-          INSERT INTO deploy_runs (target_id, actor_id, status)
-          SELECT id, '${ACTOR}', 'succeeded' FROM target RETURNING id),
-        audit AS (
-          INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification, started_at)
-          SELECT id, '${ACTOR}', 'running', '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now()
-            FROM run RETURNING id)
-        SELECT id::text AS id FROM audit
-        UNION ALL
-        SELECT q.id::text FROM quality_audit_runs q
-          JOIN deploy_runs d ON d.id = q.deploy_run_id
-          JOIN deploy_targets t ON t.id = d.target_id
-         WHERE t.name = '${RR_PREFIX}audit-staging'`) as Promise<{ id: string }[]>,
-  );
-  const auditRunId = audit[0]?.id;
-  if (!auditRunId) throw new Error("rows-read fixture: audit run missing");
   return {
-    auditRunId,
     moduleId,
     pageId: r.page_id,
     instanceId: r.instance_id,
@@ -535,4 +513,165 @@ export async function growFixture(
       chatTaskId: first.id,
     },
   };
+}
+
+/** A history phase: how much closed history the site holds, relative to a real install's per page. */
+export interface HistoryPhase {
+  readonly name: string;
+  /** History per page, as a share of searchVIU's (history-shape.ts). */
+  readonly factor: number;
+  /** The first phase also writes what is pending; a later one adds closed history only. */
+  readonly pending: boolean;
+}
+
+/**
+ * The history phases, on top of {@link LARGE}: the same site and the same
+ * pending changes, with a real install's closed history (main-line plugin
+ * writes, Stage merges recording a hundred states under one header,
+ * content-instance edits a Stage has merged; history-shape.ts) once and
+ * then ten times over. 14,000 and 143,000 snapshot headers: small next to
+ * a real site's, enough for a read of the whole history to show.
+ */
+export const HISTORY_PHASES: readonly [HistoryPhase, HistoryPhase] = [
+  { name: "h1", factor: 0.01, pending: true },
+  { name: "h10", factor: 0.09, pending: false },
+];
+
+/** The snapshot tables a history phase bulk-loads (journal trigger off while it does). */
+const SHAPE_TABLES = [...HISTORY_TABLES, "module_snapshots", "list_snapshots"] as const;
+
+/** The plugin (not installed) whose row states the history phases write. */
+const HISTORY_PLUGIN_ID = "00000000-0000-4000-8000-000000001267";
+
+/**
+ * Add one history phase to the {@link LARGE} fixture and return the rows
+ * the inputs name, with fresh write targets.
+ */
+export async function growHistory(
+  deps: { adapter: DatabaseAdapter; registry: OperationRegistry; adminUrl: string },
+  phase: HistoryPhase,
+  /** The size the fixture was grown to (the history is scaled by its pages). */
+  size: FixtureSize = LARGE,
+): Promise<FixtureRefs> {
+  const url = deps.adminUrl;
+  const chats = await asSystem(
+    url,
+    (tx) =>
+      tx`SELECT id::text AS id, chat_branch_id::text AS branch, branch_kind FROM chat_sessions
+          WHERE title LIKE ${`${RR_PREFIX}%`} AND archived_at IS NULL ORDER BY created_at` as Promise<
+        { id: string; branch: string; branch_kind: string }[]
+      >,
+  );
+  const draftChats = chats.filter((c) => c.branch_kind === "draft");
+  const draftBranch = draftChats[0]?.branch;
+  if (!draftBranch) throw new Error("rows-read history: grow the fixture first");
+  let isolated = chats.find((c) => c.branch_kind === "experiment")?.branch;
+  if (!isolated) {
+    const r = await execute(deps.registry, deps.adapter, SYS, "chat.create_session", {
+      title: `${RR_PREFIX}experiment`,
+      isolation: "experiment",
+    });
+    if (!r.ok) throw new Error(`chat.create_session: ${JSON.stringify(r.error)}`);
+    isolated = (r.value as { chatBranchId: string }).chatBranchId;
+  }
+  const isolatedBranch = isolated;
+  await asSystem(url, async (tx) => {
+    await tx.unsafe("SET LOCAL statement_timeout = 0");
+    await tx.unsafe("SET CONSTRAINTS ALL IMMEDIATE");
+    for (const t of SHAPE_TABLES) {
+      await tx.unsafe(`ALTER TABLE ${t} DISABLE TRIGGER caelo_journal_insert`);
+    }
+    await seedHistoryShape({
+      tx,
+      pages: size.pages,
+      factor: phase.factor,
+      generation: `${RR_PREFIX}${phase.name}`,
+      pending: phase.pending,
+      actorId: ACTOR,
+      // The first chat writes, the second is the one the per-chat reads
+      // measure: neither gets history of its own here.
+      chats: draftChats.slice(2).map((c) => c.id),
+      draftBranchId: draftBranch,
+      isolatedBranchId: isolatedBranch,
+      pluginTables: [
+        // Many rows with a few states each, and a report of few rows
+        // rewritten at every Stage (searchVIU's mix).
+        {
+          pluginId: HISTORY_PLUGIN_ID,
+          schema: "plugin_rr",
+          table: "rr_hosts",
+          rows: 20_000,
+          share: 35,
+        },
+        {
+          pluginId: HISTORY_PLUGIN_ID,
+          schema: "plugin_rr",
+          table: "rr_report",
+          rows: 200,
+          share: 65,
+        },
+      ],
+    });
+    for (const t of SHAPE_TABLES) {
+      await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
+    }
+    // The builds of those Stages: site builds on the staging target
+    // (searchVIU: 486 runs for 418 merges), one in seven failed. What asks
+    // for "the newest runs", "the last build" or "a failed target" must
+    // not read them all.
+    // A later phase's runs are older than the ones there: history grows
+    // behind the newest runs, which stay the same rows.
+    const runs = Math.round(size.pages * phase.factor * 20);
+    await tx.unsafe(`
+      WITH have AS (SELECT count(*) AS n FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
+                     WHERE t.name = 'staging')
+      INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, finished_at, page_count,
+                               build_id, build_kind)
+      SELECT ${stableId(`'${RR_PREFIX}run-${phase.name}-' || i`)}, t.id, '${ACTOR}',
+             CASE WHEN i % 7 = 0 THEN 'failed' ELSE 'succeeded' END,
+             now() - ((have.n + i) || ' minutes')::interval - interval '1 day',
+             now() - ((have.n + i) || ' minutes')::interval - interval '1 day', ${size.pages},
+             '${RR_PREFIX}build-${phase.name}-' || i, 'site'
+        FROM deploy_targets t, have, generate_series(1, ${runs}) i
+       WHERE t.name = 'staging'
+      ON CONFLICT (id) DO NOTHING`);
+  });
+  await asSystem(url, async (tx) => {
+    for (const t of [
+      ...SHAPE_TABLES,
+      "draft_pending_entities",
+      "content_instance_snapshot_refs",
+      "deploy_runs",
+    ]) {
+      await tx.unsafe(`ANALYZE ${t}`);
+    }
+  });
+  const refs = await growFixture(deps, size, `history-${phase.name}`);
+  const isolatedChat = await asSystem(
+    url,
+    (tx) =>
+      tx`SELECT id::text AS id FROM chat_sessions
+          WHERE chat_branch_id = ${isolatedBranch}::uuid ORDER BY created_at LIMIT 1` as Promise<
+        { id: string }[]
+      >,
+  );
+  return { ...refs, isolatedChatSessionId: isolatedChat[0]?.id };
+}
+
+/**
+ * Remove the fixture's staging target with its runs and audits. A test
+ * reset keeps `deploy_targets` (seed data), so a test file of the main
+ * integration tier that grew the fixture must take its target away again:
+ * a second staging target changes what later files see ("several staging
+ * targets exist").
+ */
+export async function removeFixtureDeployTarget(adminUrl: string): Promise<void> {
+  await asSystem(adminUrl, async (tx) => {
+    const target = `(SELECT id FROM deploy_targets WHERE name = '${RR_PREFIX}audit-staging')`;
+    await tx.unsafe(`
+      DELETE FROM quality_audit_runs
+       WHERE deploy_run_id IN (SELECT id FROM deploy_runs WHERE target_id IN ${target})`);
+    await tx.unsafe(`DELETE FROM deploy_runs WHERE target_id IN ${target}`);
+    await tx.unsafe(`DELETE FROM deploy_targets WHERE name = '${RR_PREFIX}audit-staging'`);
+  });
 }

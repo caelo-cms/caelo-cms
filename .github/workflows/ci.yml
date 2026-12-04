@@ -386,6 +386,160 @@ jobs:
           CAELO_ROWS_READ: "1"
         run: bun run test ./packages/admin-core/src/__tests__/rows-read.integration.test.ts --timeout 1500000
 
+  flow-budget:
+    name: Database work per flow (two site sizes)
+    needs: lockfile
+    # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Issue #1853 (docs/dev/scale-gate.md, "The per-flow budget") — the
+    # database work of each flow (an editor's page load, a preview, an
+    # agent's edit turn, a translation step, the scheduler tick, three
+    # Stages) is measured against the admin's production build on a site
+    # with a real install's history shape, at 362 and at 3,620 pages. It
+    # fails when a flow costs more than its recorded budget, or grows with
+    # the site where it must not (scripts/scale-gate/flow-budgets.json).
+    # Its own database, like rows-read: pg_stat_statements preloaded,
+    # nothing else running against it, autovacuum off.
+    env:
+      POSTGRES_USER: caelo
+      POSTGRES_PASSWORD: caelo_ci
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: 5432
+      PGHOST: localhost
+      PGPORT: 5432
+      PGPASSWORD: caelo_ci
+      ADMIN_ROLE_PASSWORD: caelo_admin_ci
+      PUBLIC_ROLE_PASSWORD: caelo_public_ci
+      PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+      ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_admin
+      PUBLIC_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public
+      PUBLIC_DATABASE_URL: postgres://public_role:caelo_public_ci@localhost:5432/cms_public
+      PUBLIC_STAGING_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public_staging
+      PUBLIC_STAGING_DATABASE_URL: postgres://public_staging_role:caelo_public_staging_ci@localhost:5432/cms_public_staging
+      PG_SUPERUSER_URL: postgres://caelo:caelo_ci@localhost:5432/cms_admin
+      # Test-only key material for the throwaway database of this job.
+      CAELO_SECRET_KEK: "0000000000000000000000000000000000000000000000000000000000000001"
+      CAELO_INTERNAL_SECRET: flow-budget-internal-secret-000000000000001
+      ORIGIN: http://localhost:4391
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Start Postgres with pg_stat_statements
+        run: |
+          docker run -d --name flow-budget-pg --network host \
+            -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
+            postgres:17-alpine \
+            -c shared_preload_libraries=pg_stat_statements \
+            -c pg_stat_statements.track=all \
+            -c pg_stat_statements.max=10000 \
+            -c autovacuum=off
+          # Over TCP: the image's init phase answers on its socket only, then
+          # restarts; a socket check would pass before the server is up.
+          for i in $(seq 1 90); do
+            docker exec flow-budget-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          docker exec flow-budget-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"
+
+      - name: Build the admin
+        run: |
+          bun run --filter '@caelo-cms/shared' build
+          bun run --filter '@caelo-cms/mcp-server' build
+          cd apps/admin
+          bun run plugins:build
+          bun run build
+
+      # One size after the other on a fresh set of databases: seed the
+      # site, start the admin, run every flow alone, stop the admin.
+      - name: Profile the flows at 362 and at 3,620 pages
+        env:
+          CAELO_SCALE_GATE_THROWAWAY_DB: "1"
+        run: |
+          chmod +x packages/migrations/src/bootstrap.sh
+          mkdir -p flow-budget/site
+          # Both sizes hold the same pending changes (--pending-pages): the
+          # larger site has ten times the pages and the closed history, not
+          # ten times the open work.
+          for pages in 362 3620; do
+            for db in cms_admin cms_public cms_public_staging; do
+              docker exec flow-budget-pg psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+                -c "DROP DATABASE IF EXISTS $db WITH (FORCE)"
+            done
+            packages/migrations/src/bootstrap.sh
+            bun run db:migrate
+            SCALE_GATE_PAGES=$pages bun scripts/scale-gate/fixture.ts \
+              --out flow-budget/fixture-$pages.json --history searchviu --history-factor 1 \
+              --pending-pages 362
+            # The admin in the background, with its own PID on file: a
+            # simple command, so `$!` is the server and not a shell around
+            # it (a killed shell would leave the server running, and the
+            # next size would be measured against the first size's admin).
+            (
+              cd apps/admin
+              PORT=4391 NODE_ENV=development \
+                CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+                CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
+                CAELO_SEARCH_NOTIFY=off \
+                bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
+              echo $! > "$GITHUB_WORKSPACE/flow-budget/admin.pid"
+            )
+            for i in $(seq 1 120); do
+              curl -sf -o /dev/null "$ORIGIN/login" && break
+              sleep 1
+            done
+            curl -sf -o /dev/null "$ORIGIN/login"
+            # The process that answers is the one just started.
+            kill -0 "$(cat flow-budget/admin.pid)"
+            bun scripts/scale-gate/profile-flows.ts --fixture flow-budget/fixture-$pages.json \
+              --base-url "$ORIGIN" --out flow-budget/flows-$pages.json
+            kill "$(cat flow-budget/admin.pid)"
+            for i in $(seq 1 60); do
+              kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null; then
+              echo "::error::the admin did not stop within 60 s of SIGTERM"
+              exit 1
+            fi
+          done
+
+      - name: Hold every flow to its budget
+        run: |
+          set -o pipefail
+          status=0
+          bun scripts/scale-gate/flow-budget.ts \
+            --small flow-budget/flows-362.json --large flow-budget/flows-3620.json \
+            2>&1 | tee flow-budget/verdict.txt || status=$?
+          {
+            echo '### Database work per flow'
+            echo '```'
+            cat flow-budget/verdict.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the profiles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flow-budget-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            flow-budget/flows-*.json
+            flow-budget/verdict.txt
+            flow-budget/admin-*.log
+          retention-days: 14
+
   query-index-gate:
     name: Query index gate (unindexed filters)
     needs: lockfile
@@ -482,6 +636,11 @@ jobs:
 
       - name: Fetch the embedding models (semantic search tests, #1650)
         uses: ./.github/actions/embedding-models
+
+      - name: Install Playwright chromium
+        # The layout check's integration test renders the staged homepage in
+        # the bundled Chromium (#1906); the gate checks the audit's reads.
+        uses: ./.github/actions/playwright-chromium
 
       - name: Integration tier under the plan log
         # Bounded so a stalled run still reaches the steps below, which print

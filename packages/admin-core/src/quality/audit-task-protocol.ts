@@ -11,6 +11,7 @@
 import { z } from "zod";
 import { PERFORMANCE_METRICS } from "./lighthouse-metrics.js";
 import { failingAuditSchema, flaggedElementSchema } from "./lighthouse-protocol.js";
+import { pageBrowserSchema } from "./page-browser.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
 import { stagedBuildSourceSchema } from "./staged-build-source.js";
 
@@ -110,7 +111,20 @@ export const runMeasurementSchema = z
   .strict();
 
 export const auditTaskResultSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("run"), taskId: z.string(), run: runMeasurementSchema }).strict(),
+  z
+    .object({
+      kind: z.literal("run"),
+      taskId: z.string(),
+      run: runMeasurementSchema,
+      /**
+       * The browser's one pass over the page (page-browser.ts: its layout
+       * and its text once its scripts ran): taken by the page's full run
+       * (`categories: "all"`) after Lighthouse, absent on its Performance
+       * runs.
+       */
+      pageBrowser: pageBrowserSchema.optional(),
+    })
+    .strict(),
   /** Lighthouse could not measure the page (unreachable, 404, …). */
   z
     .object({

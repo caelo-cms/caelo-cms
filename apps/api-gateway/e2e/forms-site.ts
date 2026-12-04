@@ -11,7 +11,8 @@
  *      hand-off (`testPlugins`), write the form module the way the
  *      forms-setup skill teaches, register its fields with `save_forms`,
  *      put it on one published page and run the real static generator —
- *      the plugin's runtime is linked exactly as on a live build. Release
+ *      the plugin's runtime is linked exactly as on a live build. The build
+ *      renders every page of the site (#1812); see consent-site.ts. Release
  *      the main line as a Stage plus Publish live does, so the gateway
  *      knows the form's fields.
  *   2. Gateway side (public_role only, no cms_admin login, #635): the
@@ -131,10 +132,14 @@ const before = await asSystem(ADMIN_URL, async (tx) => {
   if (!site?.site_base_url) {
     await tx`UPDATE site_defaults SET site_base_url = 'http://localhost' WHERE id = 1`;
   }
+  const [settings] = (await tx`SELECT captcha_pow_target_prefix AS p FROM site_settings`) as {
+    p: string;
+  }[];
   return {
     plugin: plugin ?? null,
     siteLanguage: site?.site_language ?? null,
     siteBaseUrl: site?.site_base_url ?? null,
+    powPrefix: settings?.p ?? "000fff",
   };
 });
 
@@ -169,6 +174,7 @@ async function restore(): Promise<void> {
       approved_manifest_digest = ${before.plugin?.approved_manifest_digest ?? null}
       WHERE slug = ${SLUG}`;
     await tx`UPDATE site_defaults SET site_language = ${before.siteLanguage}, site_base_url = ${before.siteBaseUrl} WHERE id = 1`;
+    await tx`UPDATE site_settings SET captcha_pow_target_prefix = ${before.powPrefix}`;
   });
 }
 
@@ -245,7 +251,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     modules: [{ blockName: "content", moduleId }],
   });
   if (!page.ok) throw new Error(`page: ${JSON.stringify(page.error)}`);
-  const pageId = (page.value as { pageId: string }).pageId;
 
   // The build on a pool of its own, as in production (consent-site.ts).
   const buildAdapter = new DatabaseAdapter({
@@ -270,12 +275,15 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
           },
           runId: `${PFX}-run`,
           repoRoot: root,
-          changedPageIds: [pageId],
           syncCurrent: false,
         }),
       { holder: "static-generator.build" },
     )
     .finally(() => buildAdapter.close());
+  // What the whole-site build cost, for the Playwright job's log (#1812).
+  console.error(
+    `[forms-site] built ${built.pageCount} page(s), ${built.fileCount} file(s) in ${built.durationMs} ms`,
+  );
   // A Stage plus Publish live: the plugin registry and the form's fields
   // reach the gateway. `as-loaded`, as a Stage freezes.
   await releaseProjectionForTests(adminAdapter, STAGING_ADAPTER, undefined, "as-loaded");
@@ -366,6 +374,10 @@ const server = Bun.serve({
 try {
   await asSystem(ADMIN_URL, async (tx) => {
     await tx`UPDATE site_defaults SET site_base_url = ${`http://127.0.0.1:${server.port}`} WHERE id = 1`;
+    // A cheap proof of work, as the other browser fixtures use: at the
+    // production difficulty (24 bits) a CI browser took 3 to over 30 s to
+    // solve it, and the test's 30 s wait for the thanks timed out.
+    await tx`UPDATE site_settings SET captcha_pow_target_prefix = '00'`;
   });
   const publisher = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,

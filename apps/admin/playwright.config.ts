@@ -19,6 +19,12 @@ const STAGING_RUN_SPECS = [
   "**/quality-page-checks.browser.ts",
 ];
 
+/** Specs that assert which plugin workflow chips a new chat shows (the `workflow-chips` project). */
+const WORKFLOW_CHIP_SPECS = [
+  "**/live-edit-workflow-chips.browser.ts",
+  "**/plugin-author-preview.browser.ts",
+];
+
 export default defineConfig({
   testDir: "./e2e",
   // Custom glob — file ends with `.browser.ts` so Bun's default test runner
@@ -47,6 +53,8 @@ export default defineConfig({
         "**/site-search-visitor.browser.ts",
         "**/site-assistant-visitor.browser.ts",
         "**/forms-visitor.browser.ts",
+        "**/consent-visitor-cookie.browser.ts",
+        ...WORKFLOW_CHIP_SPECS,
       ],
     },
     // #1729 — these specs each write a staging build (a `deploy_runs` row)
@@ -61,9 +69,10 @@ export default defineConfig({
     },
     // Epic #1644 — both visitor sites activate the site search, publish its
     // index (published_collections, the plugin's row) and the plugin
-    // registry their gateway attaches from. A `main` spec that republishes
-    // the registry (the consent site) detached the site search mid-test, so
-    // they run after `main`, one after the other.
+    // registry their gateway attaches from. A spec that republishes the
+    // registry (the consent site) detached the site search mid-test, so
+    // they run after `main`, one after the other, and the consent site after
+    // them.
     {
       name: "site-search-visitor",
       testMatch: "**/site-search-visitor.browser.ts",
@@ -83,12 +92,32 @@ export default defineConfig({
       testMatch: "**/forms-visitor.browser.ts",
       dependencies: ["site-assistant-visitor"],
     },
+    // A new chat offers the workflow chips of the plugins activated most
+    // recently, three at most. A spec that asserts a chip of the plugin it
+    // just activated lost it whenever a parallel spec activated a plugin
+    // with more skills in between, and the long-active case backdates every
+    // plugin skill: these run alone, after every spec that activates one.
+    // #1812 — the consent site's fixture builds the whole site (a build is
+    // never partial), the pages other specs leave included; next to `main`
+    // it would build their pages mid-change. After the others, it builds a
+    // database nothing else writes. Like the forms site above.
+    {
+      name: "consent-visitor",
+      testMatch: "**/consent-visitor-cookie.browser.ts",
+      dependencies: ["forms-visitor"],
+    },
+    {
+      name: "workflow-chips",
+      testMatch: WORKFLOW_CHIP_SPECS,
+      dependencies: ["consent-visitor"],
+      workers: 1,
+    },
     // #1460 — takes the AI providers away from the whole install, so it
     // runs alone, after everything else.
     {
       name: "no-ai-key",
       testMatch: "**/no-ai-key.browser.ts",
-      dependencies: ["forms-visitor"],
+      dependencies: ["workflow-chips"],
       fullyParallel: false,
     },
   ],

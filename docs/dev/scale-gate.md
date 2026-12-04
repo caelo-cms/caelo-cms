@@ -55,6 +55,8 @@ For N pages:
 | Staged snapshots of history on the draft branch | 4·N |
 | Pending snapshots on the shared draft, spread over 20 chats | 0.4·N |
 
+`--history searchviu` seeds a real install's content and history instead of the last two rows (below, "A real install's history").
+
 It writes a JSON file with the editors' session tokens and chats, the MCP tokens, the draft branch, the English pages still without a German variant (the agents' work queue) and the pages editors open. Placement content is in `content_instances` (the legacy `page_module_content` table is not written by any operation any more, so the fixture leaves it empty).
 
 ## Load
@@ -150,28 +152,128 @@ bun scripts/scale-gate/run.ts --fixture /tmp/sg/fixture.json --base-url http://l
 
 A laptop run cannot pin the admin to one vCPU, so its numbers are better than the gate's; compare runs on the same machine only. A run leaves the variants it created, so re-seeding needs a fresh database (`docker rm -f sg-pg`, then from the top).
 
-## The audit's plugin check at 50,000 pages (#1721)
+## A real install's history (#1852)
 
-A Stage audit's plugin check (`docs/quality-checks.md`, "Plugin contributions") makes one call plus one per fact batch, each a report from the audit's job to the admin, under the check's 5-minute ceiling. `scripts/scale-gate/audit-check.ts` measures it on the seeded fixture without the admin server: it starts a real job attempt for an audit of its own, sends every call through the reporting-job path (the token, the schemas, upload parts over 1 MB) to the admin's handler in the same process, and can add a round trip per report (`--rtt-ms`, the job → IAP → admin leg on Google Cloud). It renders the staged pages itself (header menu, hreflang of the page's language group, 40 paragraphs with 5 links, footer), since the fixture builds no Stage. Per run it prints the check's time, the calls and reports, the payload per call and, at concurrency 1, the statements per call.
+The fixture's own history is page snapshots on the shared draft. A real site's history is made of other things, and on 2026-12-01 they stalled searchVIU's db-f1-micro twice at 362 pages: every query slowed until the 60 s statement timeout hit previews and sign-in. `fixture.ts --history searchviu` seeds that site's shape instead (`packages/admin-core/src/__tests__/rows-read/history-shape.ts`), scaled by the page count and by `--history-factor` (1 = searchVIU's history per page):
+
+| Per page | searchVIU, 362 pages |
+|---|---|
+| Content instances (four sections of eight cards besides the article) | 37 |
+| Snapshot headers | 143 (51,927) |
+| of them main-line plugin writes, which no Stage ever closes | 51 (18,377) |
+| of them main-line Stage merges, each recording about 125 content-instance states | 1.2 (418) |
+| of them the shared draft's staged history, mostly content-instance edits | 82 (29,517) |
+| of them pending on the shared draft | 0.15 (52) |
+| of them pending plugin rows on an isolated branch, written outside any chat | 6.5 (2,362) |
+| Content-instance states | 167 (60,569) |
+| Plugin row states (two thirds one report of 204 rows, rewritten at every Stage) | 93 (33,809) |
 
 ```sh
-CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
-  bun scripts/scale-gate/audit-check.ts --concurrency 1,2,4,8 --rtt-ms 0,100 --out /tmp/sg/audit.json
+CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=362 \
+  bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json --history searchviu --history-factor 1
 ```
 
-`--legacy-call` runs a tree from before #1721 (the before half of a comparison; copy the script into it). Measured on 2026-11-25 (M3 Pro, Bun 1.4.4, local Postgres 17 without the CPU cap, the job and the admin in one process), international-site, 50,000 pages in 15,000 language groups, 500 batches of 100:
+Two scripts measure the database work on it, per call and per flow, from `pg_stat_statements` (reset right before): statements, rows returned, buffers touched, temp bytes written and execution time. Neither needs the CPU cap: on a laptop they compare counts, not time.
 
-| | before (main ad4754b5c) | after, 1 at a time | after, 4 at a time |
-|---|---|---|---|
-| check, no added round trip | 302.6 s | 129.6 s | 123.5 s |
-| check, 100 ms per report | 450.8 s | 224.5 s | 127.4 s |
-| calls / reports (upload parts) | 501 / 3,010 (2,509) | 501 / 1,507 (1,006) | 502–505 / 1,513 |
-| first call payload | 3.65 MB | 3.65 MB | 3.65 MB |
-| batch call payload, mean | 4.96 MB | 1.31 MB | 1.31 MB |
-| sent in all | 2.77 GB | 0.75 GB | 0.75 GB |
-| statements per batch call (reports included) | 233 | 193 | — |
+- `scripts/scale-gate/profile-ops.ts` runs the call shapes of the rows-read test's registry in this process. Seed the same site with a short and a long history (`--history-factor 0.1` and `1`), keep the first run's `--out` and pass it to the second as `--baseline`: an operation whose numbers follow the factor reads the history.
+- `scripts/scale-gate/profile-flows.ts` drives a running admin one flow at a time: an editor's page load, a preview, an agent's reads, an edit turn, a translation step (`create_variant`), the scheduler tick and a Stage (merge, staging build, finish). Per flow it also lists the statements with the most buffers, the tables read sequentially and the statements planned above `jit_above_cost` (from `EXPLAIN (GENERIC_PLAN)`). Start the admin as in "Run it locally", with `CAELO_OUTPUT_ROOT` on a scratch directory and `CAELO_SKIP_STAGING_SERVE_CHECK=1` so the Stage builds locally.
 
-The findings were the same in every run (15,004 before filing, one hash). A batch call's payload is now its facts (about 13 KB per page) and its own pages; the page list goes once, with the first call. With 2 at a time the check took 142 s (100 ms) and 173 s (no round trip), with 8 172 s and 179 s: past 4 the admin answered some reports busy and the job sent them again, which is why the check runs at most 4 at once (`PLUGIN_AUDIT_BATCH_CONCURRENCY`). Without a round trip one process does both sides, so concurrency gains little here; on Google Cloud the job and the admin are separate machines. Not measured: the db-f1-micro CPU share and a Cloud Run admin with one vCPU.
+```sh
+bun scripts/scale-gate/profile-flows.ts --fixture /tmp/sg/fixture.json \
+  --base-url http://localhost:4391 --out /tmp/sg/flows.json [--baseline /tmp/sg/flows-before.json]
+```
+
+Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17 with shared_buffers 128 MB, work_mem 4 MB, random_page_cost 4, no CPU cap, the admin's production build). Each flow ran alone; "database ms" is execution time on a shared laptop and only says which flow is heavy. Counts repeat within about 10 % between runs: a write wakes the plugins' change consumers, and their statements are counted in the flow they fall into. The Stage is the first one after seeding, so every observer writes a row per page.
+
+362 pages, 51,900 snapshot headers (searchVIU's shape), before → after #1852:
+
+| Flow | statements | rows | buffers | database ms |
+|---|---|---|---|---|
+| editor page load (3 pages) | 1,086 → 1,080 | 2,950 → 2,659 | 10,472 → 7,716 | 244 → 125 |
+| notifications and open changes (the editor's side panels) | 43 → 43 | 50 → 50 | 106 → 106 | 4 → 4 |
+| preview on the draft (3 pages, first render) | 1,377 → 1,377 | 1,874 → 1,874 | 3,334 → 3,465 | 66 → 40 |
+| preview on the draft (the same 3 pages again) | 1,323 → 1,323 | 871 → 871 | 1,786 → 1,796 | 28 → 17 |
+| agent reads (context, page list, one page) | 719 → 704 | 17,719 → 17,629 | 16,588 → 3,623 | 210 → 180 |
+| agent edit turn (3 content writes, 1 page write) | 811 → 809 | 611 → 598 | 5,327 → 4,782 | 114 → 119 |
+| agent translation step (create_variant + content) | 4,500 → 4,020 | 5,768 → 5,466 | 48,100 → 46,642 | 574 → 531 |
+| scheduler tick | 782 → 782 | 526 → 526 | 1,529 → 1,537 | 49 → 33 |
+| Stage (merge, staging build, finish) | 7,165 → 7,195 | 64,373 → 64,743 | 124,587 → 108,377 | 1,351 → 1,243 |
+
+3,620 pages, 519,000 snapshot headers (the same history per page), before → after #1852:
+
+| Flow | statements | rows | buffers | database ms |
+|---|---|---|---|---|
+| editor page load (3 pages) | 1,086 → 1,080 | 2,932 → 2,659 | 13,367 → 10,055 | 92 → 44 |
+| notifications and open changes (the editor's side panels) | 43 → 43 | 50 → 50 | 108 → 105 | 4 → 7 |
+| preview on the draft (3 pages, first render) | 1,397 → 1,397 | 10,447 → 10,447 | 19,000 → 18,772 | 68 → 54 |
+| preview on the draft (the same 3 pages again) | 1,323 → 1,323 | 871 → 871 | 4,075 → 3,689 | 14 → 15 |
+| agent reads (context, page list, one page) | 727 → 727 | 168,503 → 168,567 | 164,548 → 35,980 | 2,517 → 2,428 |
+| agent edit turn (3 content writes, 1 page write) | 874 → 874 | 1,211 → 1,211 | 8,198 → 7,886 | 244 → 234 |
+| agent translation step (create_variant + content) | 5,037 → 4,013 | 6,443 → 5,641 | 74,119 → 68,389 | 934 → 564 |
+| scheduler tick | 1,694 → 1,694 | 1,666 → 1,666 | 2,547 → 2,517 | 102 → 50 |
+| Stage (merge, staging build, finish) | 47,241 → 47,173 | 611,848 → 613,149 | 1,177,983 → 1,002,117 | 10,524 → 7,404 |
+
+After #1852 by size, and a straight line through the two sizes to 50,000 pages (an extrapolation, not a measurement):
+
+| Flow | statements at 362 / 3,620 / 50,000 | buffers at 362 / 3,620 / 50,000 |
+|---|---|---|
+| editor page load (3 pages) | 1,080 / 1,080 / 1,080 | 7,716 / 10,055 / 43,352 |
+| notifications and open changes (the editor's side panels) | 43 / 43 / 43 | 106 / 105 / 91 |
+| preview on the draft (3 pages, first render) | 1,377 / 1,397 / 1,682 | 3,465 / 18,772 / 236,678 |
+| preview on the draft (the same 3 pages again) | 1,323 / 1,323 / 1,323 | 1,796 / 3,689 / 30,637 |
+| agent reads (context, page list, one page) | 704 / 727 / 1,054 | 3,623 / 35,980 / 496,605 |
+| agent edit turn (3 content writes, 1 page write) | 809 / 874 / 1,799 | 4,782 / 7,886 / 52,074 |
+| agent translation step (create_variant + content) | 4,020 / 4,013 / 3,913 | 46,642 / 68,389 / 377,973 |
+| scheduler tick | 782 / 1,694 / 14,677 | 1,537 / 2,517 / 16,468 |
+| Stage (merge, staging build, finish) | 7,195 / 47,173 / 616,289 | 108,377 / 1,002,117 / 13,725,156 |
+
+What the tables say:
+
+- **The history is not the largest cost.** With a tenth of the history (`--history-factor 0.1`) the same 362 pages cost 82 to 96 % of the buffers per flow, and the same statements. What a fifth of a core cannot carry is the work per flow: a Stage is 7,200 statements at 362 pages, one `create_variant` with one content write 4,000 to 5,000.
+- **A Stage grows with the site**, by design (a full rebuild): 12 statements and 270 buffers per page here. The pending changes grow with the site in this fixture too (0.15 pending headers per page, 6.5 pending plugin rows per page on the isolated branch), which is what the request flows' buffers follow.
+- **Rows returned by "agent reads"** are `content_instances.list` without a limit (the AI tool `list_content_instances`): every instance of the site in one answer (#1269, #1853).
+- 50,000 pages with this history per page are 7 million snapshot headers and about 26 GB; the largest size measured is 3,620 pages (1.5 GB).
+
+Since #1852 Caelo's own connections run with `jit = off` and `max_parallel_workers_per_gather = 0` whatever the server's defaults are (`CONNECTION_SETTINGS`, the Query API's adapter), so a plan above `jit_above_cost` (100,000) is no longer compiled. What the count in the flow profile says is which statements a server default of `jit = on` compiled before: at 362 pages no statement of these flows is planned above the threshold after #1852; at 3,620 pages the Stage's site-wide content read is (583,000, two calls). Before #1852 the Stage's read of the pending headers was too: 304,000 as a generic plan at 3,620 pages locally, 506,001 on production at 362 pages with the draft's id, where the planner takes the shared draft for 12,087 pending headers (52 were pending).
+
+## The per-flow budget (#1853)
+
+PR CI job `flow-budget` ("Database work per flow"). It builds the admin, seeds the site above at 362 and at 3,620 pages (`--history searchviu --history-factor 1`), runs `profile-flows.ts` against each, and compares the two profiles with the recorded budgets (`scripts/scale-gate/flow-budget.ts`, `scripts/scale-gate/flow-budgets.json`). It fails when
+
+1. a flow sends more statements or touches more buffers at 362 pages than its budget, beyond the noise measured for that flow (`noise`, `bufferNoise`). There is no other allowance;
+2. a flow reads a table whole that its budget does not name (`wholeReads`, per size: at least a table's worth of rows through sequential scans, for tables of 1,000 rows or more). The failure names the table. A table listed by decision rather than by the first recording carries its reason and what ends it in `wholeReadsWhy` (kept by `--record`); a reason for a table no longer listed fails;
+3. a flow that must not follow the site (`growth: "flat"`: an editor's page load, a preview, an agent's edit turn, the idle tick, an undo) sends more statements at 3,620 pages than at 362, or touches more than a quarter more buffers (the same lookups walk deeper indexes; measured up to 19 %); or a flow that rebuilds pages (`growth: "pages"`: the first Stage, a Stage after a shared module changed, the first tick's backfills) costs more than at 362 pages plus its recorded growth per added page, or far less (a Stage that did a fraction of its work is not a pass);
+4. a flow listed as not flat yet (`notFlat: "FIXME(#n) …"`) adds more per page than recorded or is clearly flat now, or a flow is well below its budget: both must be recorded, so the list and the budgets only shrink. "Clearly flat" is flat with half the allowance to spare, so the same numbers can never ask for an entry's removal in one run and fail as growing in the next.
+
+**What it does not hold.** Growth with the pending work: both sizes are seeded with the same open changes (`--pending-pages 362`), so a read that follows the number of pending changes is flat here; the rows-read gate's history phases and `pending-headers-history.integration.test.ts` hold that. The search index: the job configures no store for plugin collections, so a Stage in it builds none (the plugin's step fails loudly in the admin's log and the Stage goes on). Wall time and CPU: it counts statements and buffers.
+
+**Determinism.** A flow's count must not depend on the clock or on what happened to run before it:
+
+- The draft feed's first full passes end before the first flow (#1843). The fixture activates the shipped plugins, and a draft-feed subscriber (consent-manager, international-site) passes every module, instance, list and page of main once after activation, ten chunks per drain. The profiler wakes the drains itself (NOTIFY on the journal's channel, as a write does; never the tick, so the tick flows keep their due tasks) until every `feed:` consumer has ended its pass. Without that the edit turn measured 80 chunks of consent-manager's pass (6,041 statements, its own work about 855).
+- Each flow runs alone. Before and after it the profiler waits until the admin has sent no statement for 11 seconds, so the change consumers a write wakes are counted in that write's flow, and every table read is counted in the flow that made it. Postgres counts statements (`pg_stat_statements`) at each statement's end, but a backend sends its table counters (`pg_stat_user_tables`, where the whole reads come from) at most once a second, and what it counted after its last send only once it has been idle for 10 s. With a shorter wait a Stage's last whole reads were counted in the undo after it. Changes a later Stage ships are written outside the measured flow. Only the admin's statements count; the profiler's own (another role) do not.
+- The plugin host confirms its runtime rows at a request's start once they are 30 s old (7 statements). Before each flow the profiler makes sure that heartbeat stays younger than 30 s for the next 10 s (else it waits until it is due, lets an unmeasured request renew it and lets that request's table counters arrive), so a flow shorter than 10 s holds none. A Stage of the large site runs longer and holds one or two: its own time, inside its noise.
+- The scheduler clock is off and the tick is a flow of its own. For the idle tick the profiler fixes the due set in the due-table: the tasks that ran on three ticks in a row are due, every other task is an hour off. Without that a per-minute plugin worker coming due between the last unmeasured tick and the measured one cost 57 statements more, about once in nine runs.
+- The edit turn waits for the admin to be quiet between its four writes: how many drain rounds the consumers share across quick writes is timing (six to eight rounds, 65 statements apart). The translation step waits between `create_variant` and its content write too, but not inside `create_variant` (its 72 plugin row writes are one tool call), which is why its noise is the largest.
+- Every run of a size seeds the same site: which pages embed the video, each page's category and ratings, and which pages, content instances, modules and lists carry history and pending edits follow their slugs and content, not their random ids. Before that, the three previewed pages had a module more in one run than in another, and a "read flow" differed by 15 statements between runs of the same code.
+- What still varies between runs, and is each flow's measured `noise`: the translation step's statements (one more drain round of the change consumers inside `create_variant`'s 72 transactions is 336 statements; 4,199 to 4,919 over seven runs), a Stage's by up to 1 %, and buffers. Buffers depend on the state of the pages a statement reads, not only on the statement: which pooled connection serves a call and what it has cached (the first `caelo_branch_visible` of a connection read 192 buffers in one run and 521 in another), and how many dead row versions a table's pages still hold (the plugin host's reads of `plugins` at a request's start: 79 or 120 buffers for the same ten rows). For a flow of a hundred buffers that is a third or more; buffers are the weak measure, statements and whole reads the strong ones.
+- A Stage counts when its build order is done and its run succeeded with every page; a Stage that fails, builds fewer pages or does not finish in 20 minutes fails the profile. A step that fails fails its flow and the profile: nothing is skipped quietly.
+
+**After a deliberate change** record the new numbers from the job's own profiles (the artifact below; a laptop's buffers differ), from five runs or more of the same commit (re-run the job), and review the diff like code. Per flow it records the highest counts and the whole reads of every run, and measures the flow's `noise` and `bufferNoise` as the spread between the runs (at least 1 % and 2 %), so a flow that repeats exactly is held exactly and the bar is the highest count seen plus the whole spread seen:
+
+```sh
+bun scripts/scale-gate/flow-budget.ts --pages 362,3620 --record \
+  --small run1/flows-362.json,run2/flows-362.json,… --large run1/flows-3620.json,run2/flows-3620.json,…
+```
+
+The job uploads both profiles as an artifact (`flow-budget-<run>`); each holds, per flow, the breakdown of its statements (transactions, per-transaction settings, access checks, audit, journal checks, repeats of a statement text, distinct texts, and the statements nested in triggers and functions), the thirty statement texts sent most often and the eight with the most buffers, and per table the flow read whole, the five statements naming it with the most rows (`wholeReadStatements`: a cheap scan of a small table is never among the eight). That is where to look when a flow is over budget.
+
+**Which statements read a table whole.** `pg_stat_user_tables` counts whole scans but cannot say who made them. Run Postgres with `auto_explain` logging every plan (`auto_explain.log_min_duration = 0`, `log_nested_statements = on`, text format, `log_line_prefix = '@@%a@@ '`), run `profile-flows.ts`, then
+
+```sh
+bun scripts/scale-gate/plan-scans.ts --log postgres.log --tables content_instance_snapshots,plugin_row_snapshots,content_instances
+```
+
+lists each statement whose plan scans one of the tables sequentially: per flow, how often, under which operation tags, and whether a nested loop or a subplan repeats the scan per row. Another install's planner may choose differently for the same statement; take the statement text there and ask for `EXPLAIN`.
 
 ## Collections: the search engine at 50,000 pages (#1652)
 
@@ -209,3 +311,53 @@ The binary codes alone are coarse: a fixed 200 candidates lost two fifths of the
 **The whole search operation** has its own PR CI guard, `packages/plugin-host/src/collection-scale-guard.test.ts` (#1779): a cold search with link texts and vectors on 4,000 pages, 12,000 link texts and 12,000 passages reads 2 files in 1 round when each collection is one pack, and 32 files (1.16 MB) in 5 rounds with segments cut into files; before #1777 it read 92 files (1.30 MB) in 6 rounds. The engine's guard `packages/collection-index/src/scale-guard.test.ts` measures `searchText` alone: on 4,000 pages 9 files and 0.48 MB at p95, against bounds of 20 files and 1 MB. A change that reads more must say why here.
 
 On a Cloud Run gateway with one vCPU (searchviu.com, 322 pages with link texts and semantic search, 2026-11-26, before #1745's warm-up): the first search of a cold instance took 11 s (the query model's load and about 130 files read one by one from the store), each later new query 0.6–0.7 s (11–27 files it had not read yet), one fully cached 29 ms on an M3. With #1777 that index is one pack per collection, the model's load is a third of what it was, and the popular queries' vectors come with the release. The first search there is to be measured once a release ships it, and so is whether Firebase Hosting's CDN keeps the cacheable answers and release keys (`docs/dev/firebase-hosting-behaviour.md`).
+
+## The audit on the content feed (#1843)
+
+`scripts/scale-gate/audit-feed.ts` measures a Stage audit with the plugins' page checks on the content feed, on the same seeded fixture, in three steps: `catch-up` (the first Stage fills the staged page store through the generator's own collector, then the subscribers' full passes deliver every page: what activation costs, once), `stage` (a Stage that changed `--changed` pages: what each later Stage's delivery costs) and `audit` (one full audit through its job, as `audit-attempts.ts` runs it). Per step it prints the operations, the audit's reports by plugin and label, the core operations each plugin called through the broker, and the statements with their execution time.
+
+```sh
+CAELO_SCALE_GATE_THROWAWAY_DB=1 SCALE_GATE_PAGES=331 bun scripts/scale-gate/fixture.ts --out /tmp/sg/fixture.json
+CAELO_SCALE_GATE_THROWAWAY_DB=1 PG_SUPERUSER_URL=postgres://caelo:pg@localhost:5563/cms_admin \
+  CAELO_COLLECTIONS_STAGING_STORE=file:///tmp/sg/coll/staging CAELO_COLLECTIONS_LIVE_STORE=file:///tmp/sg/coll/live \
+  bun scripts/scale-gate/audit-feed.ts --changed 5 --out /tmp/sg/audit-feed.json
+```
+
+Measured on 2026-12-01 (M3 Pro, Bun 1.4.4, local Postgres 17, no added load), 331 pages in two languages, every shipped plugin active, the seo plugin mapping a page type; before = `audit-attempts.ts --lighthouse-ms 0` on main aa2e1eab4, each tree on a freshly created and seeded database:
+
+| The audit | before (main) | after (wave 2) |
+|---|---|---|
+| operations, statements, statement time | 251, 1,722, 277 ms | 237, 1,644, 301 ms |
+| seo: audit calls, its broker calls | 3 (`pages` + 2 fact batches), 10 | 1 (`site`) + 1 stored-findings read, 4 |
+| site-search, site-assistant, forms: audit calls | 1 each (`pages`) | 1 each (`site`) |
+| international-site, consent-manager (not moved yet) | 5 and 1 calls, 103 and 43 broker calls | the same |
+
+| The feed (after only) | operations | statements, time | seo, site-search broker calls |
+|---|---|---|---|
+| catch-up: first Stage + full passes, 331 pages | 158 | 1,435, 874 ms | 28, 18 |
+| a Stage with 5 changed pages | 35 | 238, 31 ms | 4, 5 |
+
+The seo plugin's page checks no longer run in the audit: they run where its pages are delivered, once per changed page, and the audit reads what they found; its checks across pages are one call per audit, whatever the number of attempts (the call ledger). What still dominates the audit's plugin cost is the two plugins on the older path; waves 3 and 4 move them.
+
+### Wave 5: a busy database, fewer plugins, and main side by side
+
+`audit-feed.ts --db-ms N --budget-ms M` gives the audit a database of fixed capacity (every operation of the audit waits for one slot and holds it N ms), as `audit-attempts.ts` did before #1843 (removed with the plugins' page calls): a plugin call can then outlast its budget and the audit takes another attempt, each attempt reported. `--plugins a,b` activates only those shipped plugins.
+
+Measured on 2026-12-02 (M3 Pro, Bun 1.4.4, local Postgres 17), 331 pages in two languages, the seo plugin mapping a page type, each run on a freshly created and seeded database; before = `audit-attempts.ts --lighthouse-ms 0` on origin/main 404a9564e, after = this branch:
+
+| One full audit | before (main) | after (#1843) |
+|---|---|---|
+| no added load: operations, statements | 251, 1,722 | 110, 954 |
+| plugins' broker calls in the audit | 158 (international-site 103, consent-manager 43, seo 10, forms 2) | 53 (international-site 38, consent-manager 9, seo 4, forms 2): one whole-site call each |
+| plugin page calls in the audit | 7 (seo 3, international-site 4 fact batches) | 0: page findings are read, 1 read per feed plugin |
+| busy (25 ms per operation, 1.5 s call budget): attempts | 2 (the first deferred on 4 international-site batches and seo's call) | 2 (the first deferred on a whole-site call) |
+| busy: operations, statements, all attempts | 302, 1,974 | 158, 1,203 |
+| busy: the second attempt's plugin calls | international-site 3, seo 8 broker calls (the batches again) | none: the ledger answers, the stored findings are read again (3 reads) |
+
+| The feed (after only) | all 10 shipped plugins (3 stage-feed subscribers) | seo and site-search only |
+|---|---|---|
+| catch-up (first Stage + full passes): operations, statements | 200, 2,212 | 158, 1,440 |
+| a Stage with 5 changed pages: operations, statements | 44, 307 | 35, 243 |
+| the audit: operations, statements | 110, 954 | 44, 582 |
+
+The core's reads per chunk do not depend on how many plugins subscribe (one read of the staged pages, one of every subscriber's delivery state, one write of the deliveries, one progress step: wave 1's 4.67 statements per chunk with 1, 2 and 4 subscribers). What the third subscriber adds is its own: international-site's rows keyed to the chunk's pages and groups, and its whole-site call. A retry adds no plugin work.

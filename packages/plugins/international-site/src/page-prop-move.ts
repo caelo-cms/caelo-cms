@@ -17,7 +17,7 @@
  * Where it runs: `translate_all_stale` (every page) and `translate_variant`
  * (its page) move first, then translate — no tool of its own (the tool
  * rulebook), and the Stage audit and intl_status name translate_all_stale
- * while rows wait. Not the change consumer or the plugin's upgrade: those
+ * while rows wait. Not the draft feed's handler or the plugin's upgrade: those
  * run as the system on the main line with no chat, and a plugin never
  * writes core pages live (CLAUDE.md §2).
  *

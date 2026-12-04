@@ -85,7 +85,7 @@
           </select>
         </label>
         <label class="grid gap-1 text-sm">
-          <span>PoW target prefix (hex; longer = harder)</span>
+          <span>PoW target (hex; each leading 0 makes it 16× harder)</span>
           <Input name="captchaPowTargetPrefix" bind:value={captchaPowTargetPrefix} required />
           <span class="text-xs text-muted-foreground">000fff ≈ 50ms on a laptop. 0000ff ≈ 800ms.</span>
         </label>

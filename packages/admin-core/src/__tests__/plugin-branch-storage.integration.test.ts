@@ -75,7 +75,8 @@ const plugin = definePlugin({
   version: "0.1.0",
   tier: 1,
   schema: {},
-  adminSchema: { notes: { label: "string" } },
+  // `created_at` for the since/before reads (#1843).
+  adminSchema: { notes: { label: "string", created_at: "timestamp" } },
   // #1292 — the reads below order and filter by label.
   indexes: { adminSchema: { notes: [["label"]] } },
   requestedCapabilities: ["cms_admin_schema", "cms_admin", "list_sources"],
@@ -123,6 +124,16 @@ const plugin = definePlugin({
       const rows = await q(ctx).list("notes", { orderBy: "label", orderDir: "asc" });
       for (const row of rows) row.label = "changed-in-memory";
       return q(ctx).list("notes", { orderBy: "label", orderDir: "asc" });
+    },
+    // #1843 — the distinct labels among `labels`, in a created_at window.
+    distinct_labels: async (ctx, args) => {
+      const a = args as { labels: string[]; since?: string; before?: string };
+      const values = await q(ctx).distinct("notes", "label", {
+        anyOf: { label: a.labels },
+        ...(a.since ? { since: a.since } : {}),
+        ...(a.before ? { before: a.before } : {}),
+      });
+      return values.map(String).sort();
     },
     // #1213 — keyset paging by id (+ an optional anyOf), `pageSize` rows a read.
     page_by_id: async (ctx, args) => {
@@ -635,6 +646,31 @@ describe("branch-aware plugin storage", () => {
     expect(mainSome.rows.map((r) => r.label).sort()).toEqual(["p-2", "p-4", "p-5"]);
   });
 
+  it("distinct applies since and before to a chat's overlay rows as to main's (Codex on #1845)", async () => {
+    for (const label of ["w-1", "w-2"]) {
+      expect((await call(MAIN, "add", { label })).ok).toBe(true);
+    }
+    const w2 = (await liveRows()).find((r) => r.label === "w-2")?.id ?? "";
+    await Bun.sleep(20);
+    const cut = new Date().toISOString();
+    await Bun.sleep(20);
+    const h = await newChat("w");
+    // An overlay row created before the cut (a renamed main row) and one after it.
+    expect((await call(h.invocation, "rename", { id: w2, label: "w-2h" })).ok).toBe(true);
+    expect((await call(h.invocation, "add", { label: "w-3" })).ok).toBe(true);
+    const distinct = async (window: { since?: string; before?: string }) => {
+      const r = await call(h.invocation, "distinct_labels", {
+        labels: ["w-1", "w-2", "w-2h", "w-3"],
+        ...window,
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value as string[];
+    };
+    expect(await distinct({ since: cut })).toEqual(["w-3"]);
+    expect(await distinct({ before: cut })).toEqual(["w-1", "w-2h"]);
+    expect(await distinct({})).toEqual(["w-1", "w-2h", "w-3"]);
+  });
+
   it("refuses anyOf with more than 1000 values instead of cutting the list (#1213)", async () => {
     const r = await call(MAIN, "page_by_id", {
       pageSize: 2,
@@ -803,5 +839,56 @@ describe("#1669 — a branch's pending rows, carried by the journal between read
     expect(await labels(z.invocation)).not.toContain("z-phantom");
     expect(await labels(z.invocation)).toContain("z-kept");
     await expectOverlayExact(z.chatBranchId);
+  });
+});
+
+describe("#1853 — a Stage takes a branch's plugin rows together", () => {
+  // The merge counts the branch's pending plugin rows in the draft head
+  // (it joined every plugin row state to the pending headers before).
+  // Same verdicts as before: a part of them is refused, all of them merge,
+  // and a row written twice or taken back counts as what is pending.
+  it("refuses a part of the pending plugin rows and merges all of them", async () => {
+    const c = await newChat("together");
+    const one = await call(c.invocation, "add", { label: "t-one" });
+    const two = await call(c.invocation, "add", { label: "t-two" });
+    if (!one.ok || !two.ok) throw new Error("add");
+    // A second pending state of the same row is still one row.
+    expect((await call(c.invocation, "rename", { id: idOf(one.value), label: "t-one-b" })).ok).toBe(
+      true,
+    );
+    const stage = (entityIds: readonly string[]) =>
+      execute(registry, adapter, humanCtx, "chat.merge_to_main", {
+        chatSessionId: c.chatSessionId,
+        entities: entityIds.map((entityId) => ({ kind: "pluginRow", entityId })),
+      });
+
+    const part = await stage([idOf(one.value)]);
+    expect(part.ok).toBe(false);
+    if (!part.ok) {
+      expect(JSON.stringify(part.error)).toContain(
+        "plugin changes in this chat must be published together",
+      );
+    }
+    expect(await labels(MAIN)).not.toContain("t-one-b");
+
+    // The draft head holds exactly the rows the pending headers hold.
+    const counted = await withSystemSql(async (tx) => {
+      const head = await tx`
+        SELECT count(DISTINCT entity_id)::int AS n FROM draft_pending_entities
+         WHERE chat_branch_id = ${c.chatBranchId}::uuid AND entity_kind = 'pluginRow'`;
+      const headers = await tx`
+        SELECT count(DISTINCT prs.row_id)::int AS n
+          FROM plugin_row_snapshots prs JOIN site_snapshots ss ON ss.id = prs.site_snapshot_id
+         WHERE ss.chat_branch_id = ${c.chatBranchId}::uuid
+           AND ss.staged_at IS NULL AND ss.undone_at IS NULL`;
+      return { head: head[0]?.n as number, headers: headers[0]?.n as number };
+    });
+    expect(counted).toEqual({ head: 2, headers: 2 });
+
+    const all = await stage([idOf(one.value), idOf(two.value)]);
+    if (!all.ok) throw new Error(JSON.stringify(all.error));
+    const live = await labels(MAIN);
+    expect(live).toContain("t-one-b");
+    expect(live).toContain("t-two");
   });
 });

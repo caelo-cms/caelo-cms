@@ -11,7 +11,12 @@
 import { describe, expect, it } from "bun:test";
 import { powerToolCatalogue } from "../../ops/security/mcp_power.js";
 import { createDefaultToolRegistry } from "./index.js";
-import { checkStageAuditTool, getQualityAuditTool } from "./quality-audit-tools.js";
+import {
+  checkStageAuditTool,
+  getQualityAuditTool,
+  stageFeedWaitLines,
+  statusLine,
+} from "./quality-audit-tools.js";
 import { acceptQualityFindingsTool, publishDespiteFailedAuditTool } from "./quality-gate-tools.js";
 
 describe("accept_quality_findings description", () => {
@@ -80,5 +85,30 @@ describe("Lighthouse metrics on the quality read tools", () => {
       expect(entry?.description).toContain("Never run Lighthouse yourself");
       expect(entry?.gated).toBeUndefined();
     }
+  });
+});
+
+describe("an audit waiting for a plugin re-checking every page (#1843)", () => {
+  const wait = [{ slug: "seo", reason: "settings" as const, done: 120, total: 331 }];
+
+  it("says whom the queued audit waits for, with the progress, and that it starts on its own", () => {
+    const line = statusLine({
+      status: "queued",
+      feedWait: [{ pluginId: "00000000-0000-4000-8000-000000000001", ...wait[0] }],
+    } as Parameters<typeof statusLine>[0]);
+    expect(line).toContain(
+      "Audit queued — it waits for seo is re-checking 331 pages for its new settings, 120 done",
+    );
+    expect(line).toContain("starts on its own");
+    expect(
+      statusLine({ status: "queued", feedWait: null } as Parameters<typeof statusLine>[0]),
+    ).toContain("it takes 2–4 minutes");
+  });
+
+  it("check_stage_audit names it before a Stage is suggested", () => {
+    expect(stageFeedWaitLines([])).toEqual([]);
+    expect(stageFeedWaitLines(wait).join("\n")).toContain(
+      "Plugin page checks: seo is re-checking 331 pages for its new settings, 120 done. The quality check after the next Stage waits for it",
+    );
   });
 });

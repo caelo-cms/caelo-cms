@@ -25,6 +25,8 @@ interface PoolOptions {
   readonly idleTimeout?: number /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */;
   readonly onclose?: (cause: Error | null) => void;
   readonly tls?: DatabaseTlsOptions;
+  /** Run-time parameters Bun sends in the connection's startup message ({@link CONNECTION_SETTINGS}). */
+  readonly connection?: Readonly<Record<string, string | number>>;
 }
 const SQL = (globalThis as { Bun?: { SQL: new (url: string, options?: PoolOptions) => SQLType } })
   .Bun?.SQL as unknown as new (
@@ -41,6 +43,7 @@ import {
   namedBranches,
   rememberedFirstInvisible,
 } from "./branch-access.js";
+import { currentCancellation, OperationCancelledError, QUERY_CANCELED } from "./cancellation.js";
 import { classifyDatabaseTrouble, type DatabaseTroubleListener } from "./database-trouble.js";
 import { extractPgFields, isRlsDenial, OperationAbortError, type QueryError } from "./errors.js";
 import {
@@ -75,7 +78,7 @@ import {
   type PostCommitFailure,
   runPostCommitEffects,
 } from "./post-commit.js";
-import { transactionTag } from "./statement-tag.js";
+import { cancellableTransactionTag, transactionTag } from "./statement-tag.js";
 
 /**
  * Two connection pools per process — one per PostgreSQL role. Application code
@@ -229,8 +232,56 @@ export interface TransactionOptions {
  * silence on a checked-out connection too and killed a transaction that
  * waited on an advisory lock while another one published the site
  * (live-release-lock.ts, deploy.promote). {@link MIN_BUN_VERSION} guards it.
+ *
+ * #1772 — why not shorter, to hand an idle connection's memory back to the
+ * database sooner (a warm cms_admin connection holds 26–59 MB of it). A
+ * pool does not shrink to what its load needs: every transaction reserves
+ * the NEXT connection of the pool, opening one until the pool is at its cap
+ * (pool-guard.integration.test.ts pins it), so a pool is at its cap
+ * whenever its process does anything and any trickle of work touches every
+ * connection again. The idle time only decides what happens after a pause
+ * longer than itself, and then each of the next transactions, one per
+ * connection, opens a new one and rebuilds its caches: 5–35 ms to connect,
+ * 3.5 ms for each table's first read, 0.14 ms per statement parsed again
+ * (measured locally; several times that on a db-f1-micro's fifth of a
+ * core). A shorter idle time would charge that at every short pause and
+ * save memory only while nothing runs — when a request-billed instance has
+ * no CPU to run the timer anyway. What bounds the memory is the pool's
+ * size, which the connection budget sets (shared pool-budget.ts,
+ * docs/dev/connection-budget.md).
  */
 export const POOL_IDLE_TIMEOUT_SECONDS = 300;
+
+/**
+ * Issue #1852 — planner settings every pooled connection of an adapter
+ * starts with, whatever the server's own defaults are. Bun sends them as
+ * run-time parameters in the connection's startup message (`connection`
+ * of `SQL`'s options), so they need no privilege (both are user-settable),
+ * leave no state in the database, and hold for every statement of the
+ * connection: an operation's transaction and a raw-pool query alike.
+ *
+ * - `jit = off`: Caelo's statements are short. Postgres compiles a plan
+ *   whose estimated cost passes `jit_above_cost` (100,000), and what
+ *   passes it here is a misestimate or a site-wide read of a Stage: on
+ *   searchVIU (2026-12-01) the planner took the shared draft for 12,087
+ *   pending snapshot headers where 52 were pending, priced the read at
+ *   506,001 and compiled it with inlining at every Stage, on a fifth of a
+ *   core.
+ * - `max_parallel_workers_per_gather = 0`: the smallest database tier has
+ *   a fifth of one core. A parallel worker is a second process with its
+ *   own memory and no CPU to gain; production planned the unbounded
+ *   content-instance list with one.
+ *
+ * A connection through a pooler that refuses startup parameters it does
+ * not know (PgBouncer without `ignore_startup_parameters`) fails loudly
+ * with that parameter's name. Caelo connects to Postgres directly on
+ * every provider it provisions, and needs to for LISTEN
+ * (docs/dev/state-and-changes.md, section 5).
+ */
+export const CONNECTION_SETTINGS: Readonly<Record<string, string | number>> = Object.freeze({
+  jit: "off",
+  max_parallel_workers_per_gather: 0,
+});
 
 /** Bun.SQL's error code when Postgres answered COMMIT on an aborted transaction with a rollback. */
 const COMMIT_ROLLED_BACK = "ERR_POSTGRES_COMMIT_ROLLED_BACK";
@@ -405,6 +456,43 @@ export interface PluginSchemaProvisionOutcome {
   readonly droppedColumns: readonly string[];
 }
 
+/** How a reserved connection goes back to its pool or is dropped. */
+const ENDS_A_RESERVATION: ReadonlySet<string | symbol> = new Set([
+  "release",
+  "close",
+  // `using reserved = await sql.reserve()` releases through these.
+  Symbol.dispose,
+  Symbol.asyncDispose,
+]);
+
+/**
+ * #1772 — a connection reserved from the raw pool, with `endHold` called
+ * once when it goes back (`release()`, or leaving a `using` block) or is
+ * dropped (`close()`), so the pool's in-use count covers it for exactly as
+ * long as it is held.
+ */
+function countedReservation<T extends object>(reserved: T, endHold: () => void): T {
+  let held = true;
+  const end = () => {
+    if (!held) return;
+    held = false;
+    endHold();
+  };
+  return new Proxy(reserved, {
+    get(target, property) {
+      // Read on the connection itself, never on the proxy: an accessor of
+      // the driver's object must see its own state.
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (!ENDS_A_RESERVATION.has(property)) return value.bind(target);
+      return (...args: unknown[]) => {
+        end();
+        return value.apply(target, args);
+      };
+    },
+  });
+}
+
 export class DatabaseAdapter {
   readonly #admin: BunSQLDatabase | null;
   readonly #public: BunSQLDatabase;
@@ -451,8 +539,14 @@ export class DatabaseAdapter {
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
+    const connection = { ...CONNECTION_SETTINGS };
     const open = (url: string, max: number | undefined): SQL =>
-      new SQL(url, max === undefined ? { idleTimeout, ...tls } : { max, idleTimeout, ...tls });
+      new SQL(
+        url,
+        max === undefined
+          ? { idleTimeout, connection, ...tls }
+          : { max, idleTimeout, connection, ...tls },
+      );
     this.#adminRaw =
       config.adminDatabaseUrl === null ? null : open(config.adminDatabaseUrl, poolMax);
     this.#publicRaw = open(config.publicDatabaseUrl, publicPoolMax);
@@ -555,8 +649,22 @@ export class DatabaseAdapter {
     marker: HeldTransaction,
     fn: (tx: TransactionRunner, joined: boolean) => Promise<T>,
   ): Promise<T> {
+    // #1843 — work of a caller that stopped waiting takes no connection.
+    const cancel = currentCancellation();
+    if (cancel?.aborted) throw new OperationCancelledError(holder, cancel.reason);
     const reserved = await this.#reserve(pool, raw, holder);
+    // The caller may have stopped waiting while the checkout waited: an
+    // abort before the listener below exists would not reach it.
+    if (cancel?.aborted) {
+      reserved.release();
+      throw new OperationCancelledError(holder, cancel.reason);
+    }
     const endHold = this.#demand[pool].beginHold(holder);
+    // A cancellable transaction names itself, so an abort cancels exactly
+    // its backend's statement (cancellation.ts).
+    let onAbort: (() => void) | null = null;
+    const tag = cancel ? cancellableTransactionTag(holder) : null;
+    if (tag !== null) marker.cancelTag = tag;
     try {
       // drizzle's transaction() is `client.begin()`, which on a reserved
       // connection runs on exactly that connection.
@@ -565,16 +673,67 @@ export class DatabaseAdapter {
       const out = await db.transaction((tx) =>
         this.#guard.run(pool, marker, async () => {
           marker.tx = tx;
+          if (cancel && tag !== null) {
+            // #1843 review (X15) — the tag reaches the backend BEFORE the
+            // abort listener exists: an abort from then on finds the
+            // backend by it (an earlier one would have matched nothing and
+            // let the whole transaction run), and one that came first is
+            // seen here.
+            await tx.execute(sql`SELECT set_config('application_name', ${tag}, true)`);
+            onAbort = () => void this.#cancelBackend(pool, tag);
+            cancel.addEventListener("abort", onAbort, { once: true });
+            if (cancel.aborted) throw new OperationCancelledError(holder, cancel.reason);
+          }
           if (exemptFromSessionTimeouts(holder)) await liftSessionTimeouts(tx);
           return fn(tx, false);
         }),
       );
       this.#onStatement?.("COMMIT");
       return out;
+    } catch (thrown) {
+      if (cancel?.aborted && extractPgFields(thrown)?.code === QUERY_CANCELED) {
+        throw new OperationCancelledError(holder, cancel.reason);
+      }
+      throw thrown;
     } finally {
+      // Before the connection goes back: a late abort must not reach the
+      // next transaction on it.
+      if (onAbort) cancel?.removeEventListener("abort", onAbort);
+      marker.cancelTag = null;
       reserved.release();
       endHold();
       await this.#runAfterEnd(marker);
+    }
+  }
+
+  /** #1843 — one connection per pool for cancels only, opened on the first cancel. */
+  readonly #cancellers: Partial<Record<PoolName, SQL>> = {};
+
+  /**
+   * #1843 — cancel the statement of the transaction tagged `tag`, from a
+   * connection of its own outside the work pool (the same role may cancel
+   * its own backends): a saturated pool, its connections held by the very
+   * statements to cancel, must not make the cancel wait for one of them.
+   * Matches nothing once the transaction ended: its tag was LOCAL. A
+   * failure is logged; the caller has stopped waiting already.
+   */
+  async #cancelBackend(pool: PoolName, tag: string): Promise<void> {
+    try {
+      const url = pool === "admin" ? this.#adminUrl : this.#publicUrl;
+      if (url === null) return;
+      this.#cancellers[pool] ??= new SQL(url, {
+        max: 1,
+        idleTimeout: POOL_IDLE_TIMEOUT_SECONDS,
+        ...(this.#tls ? { tls: this.#tls } : {}),
+      });
+      const canceller = this.#cancellers[pool] as SQL;
+      await canceller`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                       WHERE application_name = ${tag} AND pid <> pg_backend_pid()`;
+    } catch (thrown) {
+      console.error("[query-api] could not cancel an abandoned statement", {
+        tag,
+        error: thrown instanceof Error ? thrown.message : String(thrown),
+      });
     }
   }
 
@@ -668,7 +827,14 @@ export class DatabaseAdapter {
       return await raw.reserve({ signal: deadline.signal });
     } catch (e) {
       if (deadline.signal.aborted) {
-        throw new PoolAcquireTimeoutError(pool, requester, this.#acquireTimeoutMs);
+        // #1772 — taken while this caller still counts as waiting: what the
+        // pool looked like when its wait ran out.
+        throw new PoolAcquireTimeoutError(
+          pool,
+          requester,
+          this.#acquireTimeoutMs,
+          this.#demand[pool].snapshot(),
+        );
       }
       throw e;
     } finally {
@@ -760,9 +926,24 @@ export class DatabaseAdapter {
   }
 
   async #verifyRolesOnce(): Promise<void> {
-    if (this.#adminRaw !== null)
-      this.#assertIdentity("admin", await this.#identity(this.#adminRaw));
-    this.#assertIdentity("public", await this.#identity(this.#publicRaw));
+    if (this.#adminRaw !== null) {
+      this.#assertIdentity("admin", await this.#countedProbe("admin", this.#adminRaw));
+    }
+    this.#assertIdentity("public", await this.#countedProbe("public", this.#publicRaw));
+  }
+
+  /**
+   * #1772 — the identity probe on a connection of `pool`, counted in
+   * {@link poolPressure} like every other checkout the adapter makes, so an
+   * exhausted pool's error can say how many connections were really in use.
+   */
+  async #countedProbe(pool: PoolName, raw: SQL): Promise<ConnectionIdentity> {
+    const endHold = this.#demand[pool].beginHold("verifyRoles");
+    try {
+      return await this.#identity(raw);
+    } finally {
+      endHold();
+    }
   }
 
   #assertIdentity(pool: "admin" | "public", id: ConnectionIdentity): void {
@@ -809,19 +990,28 @@ export class DatabaseAdapter {
     await Promise.all(
       pools.map(async ([name, pool]) => {
         const unresponsive = () => new DatabaseUnresponsiveError(name, deadlineMs);
+        // #1772 — a probe is a checkout like any other: counted, so the
+        // pool's in-use number is the whole truth during an outage, when
+        // health probes are the calls that keep coming.
+        const endWait = this.#demand[name].beginWait();
         let reserved: Awaited<ReturnType<SQL["reserve"]>>;
         try {
           reserved = await pool.reserve({ signal: deadline });
         } catch (e) {
           if (deadline.aborted) throw unresponsive();
           throw e;
+        } finally {
+          endWait();
         }
+        const endHold = this.#demand[name].beginHold("ping");
         let identity: ConnectionIdentity;
         try {
           identity = await withDeadline(this.#identity(reserved), deadline, unresponsive);
         } catch (e) {
           await reserved.close().catch(() => undefined);
           throw e;
+        } finally {
+          endHold();
         }
         reserved.release();
         this.#assertIdentity(name, identity);
@@ -918,6 +1108,9 @@ export class DatabaseAdapter {
       if (pgDetail?.code === COMMIT_ROLLED_BACK && handlerError !== null) {
         return handlerError;
       }
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
     // #585 — the commit happened, so both follow-ups run whatever the
@@ -982,6 +1175,9 @@ export class DatabaseAdapter {
     } catch (thrown) {
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
   }
@@ -1032,7 +1228,11 @@ export class DatabaseAdapter {
   #tagOf(tx: TransactionRunner): string {
     for (const pool of ["admin", "public"] as const) {
       const marker = this.#guard.held(pool);
-      if (marker !== null && marker.tx === tx) return transactionTag(marker.holder);
+      if (marker !== null && marker.tx === tx) {
+        // #1843 — a cancellable transaction keeps its own tag, also while a
+        // joined savepoint runs on its connection.
+        return (marker.root ?? marker).cancelTag ?? transactionTag(marker.holder);
+      }
     }
     return transactionTag("adapter");
   }
@@ -1080,6 +1280,8 @@ export class DatabaseAdapter {
     const lostSet = lost;
     let conn = this.#listeners.get(pool);
     if (!conn) {
+      // No CONNECTION_SETTINGS here: this connection only LISTENs, it
+      // plans no query.
       conn = new SQL(url, {
         max: LISTEN_CONNECTIONS_PER_INSTANCE,
         ...(this.#tls ? { tls: this.#tls } : {}),
@@ -1144,6 +1346,9 @@ export class DatabaseAdapter {
       // #1210 — a nested checkout is a bug in the code, not an outcome.
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "read"));
     }
   }
@@ -1230,6 +1435,8 @@ export class DatabaseAdapter {
     await Promise.all([
       this.#adminRaw?.end(),
       this.#publicRaw.end(),
+      this.#cancellers.admin?.end(),
+      this.#cancellers.public?.end(),
       ...listeners.map((l) => l.close()),
     ]);
   }
@@ -1319,38 +1526,55 @@ export class DatabaseAdapter {
   }
 
   /**
-   * #1375 — the raw pool with its `begin()` counted in {@link poolPressure}
-   * (a waiter until the transaction starts, then a holder named
-   * `raw.begin` until it ends), so workers that open their own transaction
-   * on the raw pool (rate limiter, provider resolver, GC workers) show up
-   * in the back-pressure decision and its log. Everything else passes
-   * through unchanged.
+   * #1375 — the raw pool with its checkouts counted in {@link poolPressure}:
+   * `begin()` (a waiter until the transaction starts, then a holder named
+   * `raw.begin` until it ends) and, #1772, `reserve()` (`raw.reserve` until
+   * the connection is released or closed). Workers that open their own
+   * transaction on the raw pool (rate limiter, provider resolver, GC
+   * workers) therefore show up in the back-pressure decision, its log and
+   * an exhausted pool's error. A query sent straight to the handle holds a
+   * connection for that one statement and is not counted: it is for
+   * fixtures and one-off probes, and `scripts/raw-pool-counted.test.ts`
+   * fails on a production caller that does it.
    */
   #trackedRaw(pool: PoolName, raw: SQL): SQL {
     const demand = this.#demand[pool];
     return new Proxy(raw, {
       get(target, property, receiver) {
         const value = Reflect.get(target, property, receiver);
-        if (property !== "begin" || typeof value !== "function") {
-          return typeof value === "function" ? value.bind(target) : value;
-        }
-        return (...args: unknown[]) => {
-          const last = args.length - 1;
-          const fn = args[last];
-          if (typeof fn !== "function") return value.apply(target, args);
-          const endWait = demand.beginWait();
-          const counted = async (tx: unknown) => {
-            endWait();
-            const endHold = demand.beginHold("raw.begin");
-            try {
-              return await (fn as (tx: unknown) => unknown)(tx);
-            } finally {
-              endHold();
-            }
+        if (typeof value !== "function") return value;
+        if (property === "begin") {
+          return (...args: unknown[]) => {
+            const last = args.length - 1;
+            const fn = args[last];
+            if (typeof fn !== "function") return value.apply(target, args);
+            const endWait = demand.beginWait();
+            const counted = async (tx: unknown) => {
+              endWait();
+              const endHold = demand.beginHold("raw.begin");
+              try {
+                return await (fn as (tx: unknown) => unknown)(tx);
+              } finally {
+                endHold();
+              }
+            };
+            const out = value.apply(target, [...args.slice(0, last), counted]) as Promise<unknown>;
+            return out.finally(endWait);
           };
-          const out = value.apply(target, [...args.slice(0, last), counted]) as Promise<unknown>;
-          return out.finally(endWait);
-        };
+        }
+        if (property === "reserve") {
+          return async (...args: unknown[]) => {
+            const endWait = demand.beginWait();
+            let reserved: object;
+            try {
+              reserved = (await value.apply(target, args)) as object;
+            } finally {
+              endWait();
+            }
+            return countedReservation(reserved, demand.beginHold("raw.reserve"));
+          };
+        }
+        return value.bind(target);
       },
     });
   }
@@ -1543,7 +1767,7 @@ export function thrownToQueryError(
       kind: "HandlerError",
       operation,
       message: raw,
-      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS },
+      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS, pressure: thrown.pressure },
     };
   }
   if (isRlsDenial(thrown)) {

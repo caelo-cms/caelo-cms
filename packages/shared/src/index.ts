@@ -12,7 +12,9 @@ export * from "./bug-intake.js";
 export * from "./build-page.js";
 export * from "./cap-failures.js";
 export * from "./change-journal.js";
+export * from "./chrome-renders.js";
 export * from "./client-address.js";
+export * from "./clipped-text.js";
 export * from "./cloud-shell-install.js";
 export * from "./content.js";
 export * from "./context.js";
@@ -31,6 +33,7 @@ export * from "./document-language.js";
 export * from "./edit-markers.js";
 export * from "./embedding-models.js";
 export * from "./escaped-line-breaks.js";
+export * from "./feed-wait.js";
 export * from "./font-assets.js";
 export * from "./font-axis-policy.js";
 export * from "./font-usage.js";
@@ -70,6 +73,7 @@ export * from "./mcp-access.js";
 export * from "./media.js";
 export {
   CONTENT_INSTANCE_ATTRIBUTE,
+  MODULE_ID_ATTRIBUTE,
   markNosnippet,
   stripContentInstances,
   tagContentInstance,
@@ -82,6 +86,8 @@ export * from "./phase-timer.js";
 export * from "./platform-updates.js";
 export * from "./plugin-preview.js";
 export * from "./pool-budget.js";
+export * from "./pool-budget-fit.js";
+export * from "./pool-budget-memory.js";
 export * from "./preview-compose.js";
 export * from "./preview-scanner.js";
 export * from "./proposal-status.js";

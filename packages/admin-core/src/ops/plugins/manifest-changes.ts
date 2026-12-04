@@ -50,10 +50,12 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   hasStructuredData: "Structured data of your pages",
   hasSitemapEntries: "Entries of the news and video sitemaps",
   auditFindingsOperation: "Stage audit findings",
+  siteAuditOperation: "Stage audit, whole-site checks",
   writeHintsOperation: "Hints to the AI",
   writeHintsKinds: "Writes it gives hints on",
   agentFilesOperation: "Files for AI agents (llms.txt)",
   changeConsumer: "Followed site changes",
+  pageOutputObserver: "What it read of the staged pages",
   requestedCapabilities: "Permissions it asks for",
   capabilityReasons: "Its reasons for its permissions",
   capabilityConstraints: "Limits on its permissions",
@@ -79,7 +81,8 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   collections: "Search indexes it keeps",
   collectionOperations: "What visitors can search and read",
   aiChatOperations: "What visitors can ask its AI, and which searches it may use to answer",
-  pageOutputObserver: "What it reads from your pages at each Stage",
+  contentFeed: "What it reads from your pages at each Stage and from your edits as you make them",
+  renderOwnRows: "Which of its own data comes with each page it helps render",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
 };
@@ -153,8 +156,22 @@ function compare(area: string, before: unknown, after: unknown): ManifestChange 
   return { area, added: added.sort(), removed: removed.sort(), changed: changed.sort() };
 }
 
+const DESCRIBED = new Set<string>([...Object.keys(AREAS), "slug", "version", "tier"]);
+
 /**
- * The areas in which `next` differs from `previous`, in a stable order.
+ * #1894 — the area of a manifest field this Caelo version has no words
+ * for. A release offered on Settings → Updates is newer than the admin
+ * that shows it, so its plugins may declare fields this admin's plugin SDK
+ * does not know; the digest the Owner approves covers them too, so they
+ * are listed by name instead of left out.
+ */
+export function undescribedArea(field: string): string {
+  return `Not described by this Caelo version: ${field}`;
+}
+
+/**
+ * The areas in which `next` differs from `previous`, in a stable order:
+ * the known areas, then any field this version cannot describe.
  *
  * @param previous the approved manifest, as stored.
  * @param next the manifest of the release waiting for approval.
@@ -162,8 +179,16 @@ function compare(area: string, before: unknown, after: unknown): ManifestChange 
 export function describeManifestChanges(previous: unknown, next: unknown): ManifestChange[] {
   const before = (previous ?? {}) as Record<string, unknown>;
   const after = (next ?? {}) as Record<string, unknown>;
-  return Object.entries(AREAS).flatMap(([field, area]) => {
+  const known = Object.entries(AREAS).flatMap(([field, area]) => {
     const change = compare(area, before[field], after[field]);
     return change ? [change] : [];
   });
+  const unknownFields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((field) => !DESCRIBED.has(field))
+    .sort();
+  const unknown = unknownFields.flatMap((field) => {
+    const change = compare(undescribedArea(field), before[field], after[field]);
+    return change ? [change] : [];
+  });
+  return [...known, ...unknown];
 }

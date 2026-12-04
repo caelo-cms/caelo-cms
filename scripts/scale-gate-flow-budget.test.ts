@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Issue #1853 — the per-flow budget check (scripts/scale-gate/flow-budget.ts):
+ * what fails the gate and what does not. Every rule has a case that passes
+ * and one that fails.
+ */
+
+import { describe, expect, it } from "bun:test";
+import {
+  checkFlowBudgets,
+  type FlowBudgets,
+  type MeasuredFlow,
+  recordFlowBudgets,
+} from "./scale-gate/flow-budget.ts";
+
+const budgets: FlowBudgets = {
+  pages: [100, 1000],
+  flows: {
+    "editor load": {
+      statements: 300,
+      buffers: 2000,
+      growth: "flat",
+      noise: 0.01,
+      wholeReads: { small: [], large: ["page_types"] },
+    },
+    stage: {
+      statements: 2000,
+      buffers: 30_000,
+      growth: "pages",
+      perPage: { statements: 2, buffers: 100 },
+      noise: 0.05,
+    },
+    "agent reads": {
+      statements: 700,
+      buffers: 4000,
+      growth: "flat",
+      noise: 0.02,
+      notFlat: "FIXME(#1853) the unbounded instance list",
+      // (720 - 700) / 900 pages and (36,000 - 4,000) / 900 pages, rounded up.
+      perPage: { statements: 0.03, buffers: 35.6 },
+    },
+  },
+};
+const small: Record<string, MeasuredFlow> = {
+  "editor load": { statements: 300, buffers: 2000, wholeReads: [] },
+  stage: { statements: 2000, buffers: 30_000 },
+  "agent reads": { statements: 700, buffers: 4000 },
+};
+const large: Record<string, MeasuredFlow> = {
+  "editor load": { statements: 300, buffers: 2200, wholeReads: ["page_types"] },
+  stage: { statements: 3800, buffers: 120_000 },
+  "agent reads": { statements: 720, buffers: 36_000 },
+};
+const check = (s: Record<string, MeasuredFlow> = {}, l: Record<string, MeasuredFlow> = {}) =>
+  checkFlowBudgets(budgets, { ...small, ...s }, { ...large, ...l }).failures;
+
+describe("flow budget (#1853)", () => {
+  it("passes when every flow is within its budget and its growth bar", () => {
+    expect(check()).toEqual([]);
+  });
+
+  it("holds the small size to the budget within the flow's own noise, and no further", () => {
+    // 1 % of 300 statements, 2 % of 2,000 buffers.
+    const within = { statements: 303, buffers: 2040, wholeReads: [] };
+    expect(
+      check({ "editor load": within }, { "editor load": { ...within, buffers: 2200 } }),
+    ).toEqual([]);
+    // A heartbeat's seven statements are not noise: there is no flat allowance.
+    expect(
+      check(
+        { "editor load": { statements: 307, buffers: 2000, wholeReads: [] } },
+        { "editor load": { statements: 307, buffers: 2200, wholeReads: [] } },
+      ),
+    ).toEqual(["editor load: 307 statements at 100 pages, budget 300"]);
+    expect(
+      check(
+        { "editor load": { statements: 300, buffers: 2100, wholeReads: [] } },
+        { "editor load": { statements: 300, buffers: 2200, wholeReads: [] } },
+      ),
+    ).toEqual(["editor load: 2100 buffers at 100 pages, budget 2000"]);
+  });
+
+  it("fails a flat flow that grows with the site, by statements or by buffers", () => {
+    expect(check({}, { "editor load": { statements: 304, buffers: 2000 } })[0]).toContain(
+      "editor load: grows with the site: statements 300 → 304",
+    );
+    // A quarter more buffers at ten times the pages is deeper indexes
+    // (2,500, and 2 % noise on top); more than that follows the site.
+    expect(check({}, { "editor load": { statements: 300, buffers: 2540 } })).toEqual([]);
+    expect(check({}, { "editor load": { statements: 300, buffers: 2600 } })[0]).toContain(
+      "buffers 2000 → 2600",
+    );
+  });
+
+  it("fails a whole-table read the budget does not name, by table", () => {
+    expect(
+      check({ "editor load": { statements: 300, buffers: 2000, wholeReads: ["pages"] } }),
+    ).toEqual(["editor load: reads pages whole at 100 pages, which it did not before"]);
+    expect(
+      check(
+        {},
+        {
+          "editor load": { statements: 300, buffers: 2200, wholeReads: ["page_types", "modules"] },
+        },
+      ),
+    ).toEqual(["editor load: reads modules whole at 1000 pages, which it did not before"]);
+    // A listed table that is no longer read whole is not a failure.
+    expect(
+      check({}, { "editor load": { statements: 300, buffers: 2200, wholeReads: [] } }),
+    ).toEqual([]);
+  });
+
+  it("keeps a whole read's reason only while its table is listed", () => {
+    const why = (wholeReadsWhy: Record<string, string>): FlowBudgets => ({
+      ...budgets,
+      flows: {
+        ...budgets.flows,
+        "editor load": {
+          ...(budgets.flows["editor load"] as FlowBudgets["flows"][string]),
+          wholeReadsWhy,
+        },
+      },
+    });
+    const withReason = why({ page_types: "FIXME(#1) the whole-site ask" });
+    expect(checkFlowBudgets(withReason, small, large).failures).toEqual([]);
+    expect(
+      recordFlowBudgets(withReason, [100, 1000], [{ small, large }]).flows["editor load"]
+        ?.wholeReadsWhy,
+    ).toEqual({
+      page_types: "FIXME(#1) the whole-site ask",
+    });
+    expect(checkFlowBudgets(why({ modules: "gone" }), small, large).failures).toEqual([
+      "editor load: wholeReadsWhy names modules, which its wholeReads no longer list: remove the reason",
+    ]);
+  });
+
+  it("holds a page-rebuilding flow to its growth per added page, from above and from below", () => {
+    expect(check({}, { stage: { statements: 11_000, buffers: 120_000 } })).toEqual([
+      "stage: 11000 statements at 1000 pages, budget 2000 + 2 per added page",
+    ]);
+    expect(check({}, { stage: { statements: 3800, buffers: 150_000 } })).toEqual([
+      "stage: 150000 buffers at 1000 pages, budget 30000 + 100 per added page",
+    ]);
+    // A Stage that did a tenth of its work is not a pass.
+    expect(check({}, { stage: { statements: 2200, buffers: 40_000 } })[0]).toContain(
+      "stage: 2200 statements at 1000 pages is well below 2000 + 2 per added page",
+    );
+    // Within the noise of what it adds per page.
+    expect(check({}, { stage: { statements: 3700, buffers: 118_000 } })).toEqual([]);
+  });
+
+  it("holds a notFlat flow to what it adds per page today", () => {
+    expect(check({}, { "agent reads": { statements: 720, buffers: 90_000 } })).toEqual([
+      "agent reads: 90000 buffers at 1000 pages, budget 4000 + 35.6 per added page",
+    ]);
+    const { perPage: _none, ...unrecorded } = budgets.flows["agent reads"] ?? budgets.flows.stage;
+    expect(
+      checkFlowBudgets(
+        { ...budgets, flows: { ...budgets.flows, "agent reads": unrecorded as never } },
+        small,
+        large,
+      ).failures,
+    ).toEqual(["agent reads: a notFlat flow needs perPage in its budget (--record)"]);
+  });
+
+  it("takes a flow off the notFlat list only when it is flat with room to spare", () => {
+    // Flat with half the allowance (1 % statements, an eighth more buffers
+    // and 2 % noise on them): the entry must go.
+    expect(check({}, { "agent reads": { statements: 705, buffers: 4400 } })[0]).toContain(
+      "agent reads: costs the same at 1000 pages now: remove its notFlat entry",
+    );
+    // Between "clearly flat" and "grows": neither message. The same
+    // numbers can never ask for removal in one run and fail as growing in
+    // the next, because the two bars are half the allowance apart.
+    expect(check({}, { "agent reads": { statements: 710, buffers: 4900 } })).toEqual([]);
+    const withoutEntry: FlowBudgets = {
+      ...budgets,
+      flows: {
+        ...budgets.flows,
+        "agent reads": { statements: 700, buffers: 4000, growth: "flat", noise: 0.02 },
+      },
+    };
+    for (const l of [
+      { statements: 705, buffers: 4400 },
+      { statements: 710, buffers: 4900 },
+    ]) {
+      expect(
+        checkFlowBudgets(withoutEntry, small, { ...large, "agent reads": l }).failures,
+      ).toEqual([]);
+    }
+  });
+
+  it("only shrinks: a flow well below its budget must be recorded", () => {
+    const lower = { statements: 280, buffers: 1500, wholeReads: [] };
+    expect(check({ "editor load": lower }, { "editor load": lower })[0]).toContain(
+      "editor load: 280 statements at 100 pages is well below the budget of 300",
+    );
+  });
+
+  it("fails a flow that was not measured, has no budget, or failed", () => {
+    const { "editor load": _gone, ...withoutEditor } = small;
+    expect(checkFlowBudgets(budgets, withoutEditor, large).failures[0]).toContain(
+      "editor load: not measured at 100 pages",
+    );
+    expect(check({ "new flow": { statements: 1, buffers: 1 } })[0]).toContain(
+      "new flow: measured but has no budget",
+    );
+    // A failed flow fails once, with its reason; its numbers are not judged.
+    expect(check({ stage: { statements: 20, buffers: 30, note: "failed: build" } })).toEqual([
+      "stage: failed at 100 pages: failed: build",
+    ]);
+  });
+
+  it("records the small size's numbers, whole reads and growth per page, keeping the decisions", () => {
+    const recorded = recordFlowBudgets(budgets, [100, 1000], [{ small, large }]);
+    expect(recorded.flows.stage).toEqual({
+      statements: 2000,
+      buffers: 30_000,
+      growth: "pages",
+      perPage: { statements: 2, buffers: 100 },
+      noise: 0.05,
+    });
+    expect(recorded.flows["agent reads"]?.notFlat).toContain("FIXME(#1853)");
+    expect(recorded.flows["agent reads"]?.perPage).toEqual({ statements: 0.03, buffers: 35.6 });
+    expect(recorded.flows["editor load"]?.wholeReads).toEqual({ small: [], large: ["page_types"] });
+    expect(recordFlowBudgets(null, [100, 1000], [{ small, large }]).flows.stage).toEqual({
+      statements: 2000,
+      buffers: 30_000,
+      growth: "flat",
+      noise: 0.01,
+    });
+    // What it records passes its own check.
+    expect(checkFlowBudgets(recorded, small, large).failures).toEqual([]);
+  });
+
+  it("records several runs: the highest counts, every whole read, and each flow's noise measured", () => {
+    const again = {
+      small: {
+        ...small,
+        "editor load": { statements: 300, buffers: 2300, wholeReads: ["modules"] },
+        stage: { statements: 2050, buffers: 30_300 },
+      },
+      large: {
+        ...large,
+        stage: { statements: 3900, buffers: 121_000 },
+      },
+    };
+    const recorded = recordFlowBudgets(budgets, [100, 1000], [{ small, large }, again]);
+    // Statements repeat exactly: held exactly. Buffers spread 15 %.
+    expect(recorded.flows["editor load"]).toEqual({
+      statements: 300,
+      buffers: 2300,
+      growth: "flat",
+      noise: 0.01,
+      bufferNoise: 0.15,
+      wholeReads: { small: ["modules"], large: ["page_types"] },
+    });
+    // 2,000 and 2,050 statements: 2.5 %, rounded up; growth per page the
+    // larger of (3,800 - 2,000) / 900 and (3,900 - 2,050) / 900.
+    expect(recorded.flows.stage).toEqual({
+      statements: 2050,
+      buffers: 30_300,
+      growth: "pages",
+      perPage: { statements: 2.06, buffers: 100.8 },
+      noise: 0.03,
+      bufferNoise: 0.02,
+    });
+    // Each run passes what the runs recorded.
+    expect(checkFlowBudgets(recorded, small, large).failures).toEqual([]);
+    expect(checkFlowBudgets(recorded, again.small, again.large).failures).toEqual([]);
+    // A failed run is no measurement.
+    const failedRun = {
+      small: { ...small, stage: { statements: 10, buffers: 10, note: "failed: build" } },
+      large,
+    };
+    expect(
+      recordFlowBudgets(budgets, [100, 1000], [failedRun, { small, large }]).flows.stage,
+    ).toMatchObject({ statements: 2000, noise: 0.05 });
+  });
+});

@@ -13,6 +13,7 @@
  * | public mail outboxes (#1337) | every tick  |
  * | reporting jobs (#1359)       | every tick  |
  * | search engine notify retry   | every tick  |
+ * | content-feed full passes     | every tick  |
  * | plugin-data build (#1155)    | 5 minutes   |
  * | update scheduler             | 15 minutes  |
  * | release check                | hourly      |
@@ -32,7 +33,11 @@
  * regions only (#1155).
  */
 
-import { pluginHostBootstrapped } from "@caelo-cms/plugin-host";
+import {
+  type PassSlice,
+  pluginHostBootstrapped,
+  runContentFeedPasses,
+} from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import type { BugIntakeClient } from "../bug-forwarding/client.js";
 import {
@@ -45,7 +50,11 @@ import { sweepChatImagesOnce } from "../chat-image-gc-worker.js";
 import { runCollectionsGc } from "../collections/gc.js";
 import { sweepExpiredDataUploads } from "../data-imports/uploads-gc.js";
 import { describeDrain, drainPublicOutboxes } from "../email/outbox.js";
-import { type AutoUpdateSchedulerOpts, runAutoUpdateTick } from "../platform-updates/scheduler.js";
+import {
+  AUTO_UPDATE_TICK_MS,
+  type AutoUpdateSchedulerOpts,
+  runAutoUpdateTick,
+} from "../platform-updates/scheduler.js";
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
 import { sweepStaleProposals } from "../proposal-gc-worker.js";
 import type { PublicProjectionPublisher } from "../public-projection.js";
@@ -53,6 +62,7 @@ import { sweepExpiredRateLimitBuckets } from "../rate-limit-gc-worker.js";
 import { retryRedirectSync } from "../redirect-sync-worker.js";
 import { type ReleaseCheckOpts, runReleaseCheck } from "../release-check-worker.js";
 import { runReportingJobBackstop, sweepFinishedReportingJobs } from "../reporting-jobs/backstop.js";
+import { startReportingJob } from "../reporting-jobs/launcher.js";
 import { sendSearchNotifications } from "../search-feed/notify.js";
 import { DEFAULT_TASK_LEASE_SECONDS, type ScheduledTask } from "./task.js";
 
@@ -82,6 +92,24 @@ export interface CoreTaskDeps {
    * has one); a test passes its own.
    */
   readonly stagingAdapter?: () => DatabaseAdapter | null;
+}
+
+/** #1843 — how long one tick works on the content feed's full passes. */
+export const CONTENT_FEED_SLICE_MS = 90_000;
+
+/** One line for the tick's answer; throws when a handler failed (the task row says so). */
+function describePassSlice(r: PassSlice): string | undefined {
+  const parts = [
+    ...Object.entries(r.delivered).map(([slug, n]) => `${slug}: ${n} page(s)`),
+    ...r.finished.map((slug) => `${slug}: caught up`),
+  ];
+  if (r.waitingForStage) parts.push("waiting for the next Stage to read the pages");
+  const failed = Object.entries(r.failed);
+  if (failed.length > 0)
+    throw new Error(
+      `${failed.map(([slug, e]) => `${slug}: ${e}`).join("; ")}${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`,
+    );
+  return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 /** Build a task, defaulting its lease. */
@@ -143,6 +171,23 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
       });
       return describeDrain(reports);
     }),
+    // #1843 — the content feed's full passes ("all pages again"), a slice
+    // per tick; a pass interrupted goes on from its cursor next tick. Before
+    // the backstop below: an audit that waited for a pass this slice ended
+    // starts in the same tick.
+    task("content-feed", 0, async () => {
+      if (!pluginHostBootstrapped()) return undefined;
+      const r = await runContentFeedPasses({ deadline: Date.now() + CONTENT_FEED_SLICE_MS });
+      // A Stage's search index that waited for a pass this slice ended
+      // starts now (#1843); a start that fails is the backstop's
+      // (collections.unstarted_runs).
+      for (const runId of r.indexRuns) {
+        const started = await startReportingJob({ adapter, registry }, "collection_index", runId);
+        if (started.outcome === "launch-failed" || started.outcome === "given-up")
+          console.error(`[content-feed] run ${runId}: ${started.outcome}: ${started.message}`);
+      }
+      return describePassSlice(r);
+    }),
     // #1359 — restart a reporting job (the quality audit's) whose lease ran
     // out, start one for work that has none. Every tick: an audit waits.
     task("reporting-jobs", 0, () => runReportingJobBackstop({ adapter, registry })),
@@ -167,7 +212,7 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
   if (deps.autoUpdate) {
     const autoUpdate = deps.autoUpdate;
     tasks.push(
-      task("update-scheduler", 15 * MINUTE, async () => {
+      task("update-scheduler", AUTO_UPDATE_TICK_MS / 1000, async () => {
         const r = await runAutoUpdateTick({ ...autoUpdate, adapter, registry });
         return r.ran ? `decided: ${r.action ?? "none"}` : undefined;
       }),

@@ -97,6 +97,12 @@ beforeAll(async () => {
     templateId,
     blocks: [{ name: "content", displayName: "Content", position: 0 }],
   });
+  // issue #302 — a staging build needs a page at the root.
+  const home = await buildPage(`${PFX}-home`);
+  const designated = await execute(registry, adapter, SYSTEM, "pages.set_home_page", {
+    pageId: home,
+  });
+  if (!designated.ok) throw new Error(`set_home_page: ${JSON.stringify(designated.error)}`);
 });
 
 afterAll(async () => {
@@ -182,7 +188,8 @@ async function previewHtml(pageId: string): Promise<string> {
 
 const unstamp = (html: string) => html.replace(/ data-caelo-list-item="[^"]*"/g, "");
 
-async function buildHtml(pageId: string, pagePath: string, runId: string): Promise<string> {
+/** Build the site for staging as run `runId`; the built HTML of the page at `pagePath`. */
+async function buildHtml(pagePath: string, runId: string): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "caelo-link-refs-moves-"));
   buildRoots.push(root);
   const target: DeployTarget = {
@@ -202,7 +209,6 @@ async function buildHtml(pageId: string, pagePath: string, runId: string): Promi
       target,
       runId,
       repoRoot: root,
-      changedPageIds: [pageId],
     }),
   );
   return unstamp(
@@ -252,7 +258,7 @@ describe("links follow a rename by reference", () => {
 
     for (const html of [
       await previewHtml(linker),
-      await buildHtml(linker, `/${PFX}-linker`, `${PFX}-run-rename`),
+      await buildHtml(`/${PFX}-linker`, `${PFX}-run-rename`),
     ]) {
       expect(html).toContain(`href="${newPath}/#team"`);
       expect(html).toContain(`<a href="${newPath}/">CTA</a>`);
@@ -299,7 +305,7 @@ describe("links follow a nested subtree move by reference (#690)", () => {
 
     for (const html of [
       await previewHtml(linker),
-      await buildHtml(linker, `/${PFX}-index`, `${PFX}-run-move`),
+      await buildHtml(`/${PFX}-index`, `${PFX}-run-move`),
     ]) {
       expect(html).toContain(`<a href="${newStep}/">Step</a></p>`);
       expect(html).toContain(`<a href="${newGuide}/">CTA</a>`);

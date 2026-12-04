@@ -23,6 +23,7 @@ import {
   pendingSnapshotSql,
 } from "../../draft.js";
 import { classifyStageChanges, type StageChange } from "../../quality/classify.js";
+import { catchingUpPlugins } from "../content_feed_shared.js";
 import { stageClassificationSchema } from "./_shared.js";
 import { lastPageMetrics, lastPageMetricsSchema } from "./page-metrics.js";
 
@@ -280,6 +281,21 @@ export const classifyStageOp = defineOperation({
     /** With `includeLastMetrics`: per page the newest measured metrics
      *  (homepage first); absent otherwise. */
     lastMetrics: z.array(lastPageMetricsSchema).optional(),
+
+    /**
+     * #1843 — with `includeLastMetrics`: the content-feed plugins re-checking
+     * every page now; the next Stage's quality check waits for them.
+     */
+    feedWait: z
+      .array(
+        z.object({
+          slug: z.string(),
+          reason: z.enum(["new", "version", "settings", "request", "stage"]).nullable(),
+          done: z.number().int(),
+          total: z.number().int(),
+        }),
+      )
+      .optional(),
   }),
   handler: async (_ctx, input, tx) => {
     const ids = input.chatSessionIds ?? (input.chatSessionId ? [input.chatSessionId] : []);
@@ -342,7 +358,12 @@ export const classifyStageOp = defineOperation({
       classification: classifyStageChanges(changes),
       touchedPageIds: touched,
       headerIds,
-      ...(input.includeLastMetrics ? { lastMetrics: await lastPageMetrics(tx, touched) } : {}),
+      ...(input.includeLastMetrics
+        ? {
+            lastMetrics: await lastPageMetrics(tx, touched),
+            feedWait: await catchingUpPlugins(tx),
+          }
+        : {}),
     });
   },
 });

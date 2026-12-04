@@ -77,9 +77,9 @@ export function jobScreenshotter(
   const hosts = [...allowedHosts];
   return {
     async capture(url, opts) {
-      if (!opts?.external || opts.sameOriginHeaders || opts.serve) {
+      if (!opts?.external || opts.sameOriginHeaders || opts.serve || opts.measure) {
         throw new Error(
-          "the capture job renders external URLs only; a Caelo preview is captured through capturePreviewScreenshot",
+          "the capture job renders external URLs only, without page measurements; a Caelo preview is captured through capturePreviewScreenshot",
         );
       }
       const r = unwrap(
@@ -170,5 +170,6 @@ export function screenshotOf(r: Extract<CaptureResult, { kind: "capture" }>): Sc
     ...(r.renderedHtml !== undefined ? { renderedHtml: r.renderedHtml } : {}),
     ...(r.visibleHtml !== undefined ? { visibleHtml: r.visibleHtml } : {}),
     ...(r.hiddenRemoved !== undefined ? { hiddenRemoved: r.hiddenRemoved } : {}),
+    ...(r.clippedText !== undefined ? { measured: r.clippedText } : {}),
   };
 }

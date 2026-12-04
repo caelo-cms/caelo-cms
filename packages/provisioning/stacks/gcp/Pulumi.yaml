@@ -36,7 +36,7 @@ config:
   caelo-gcp:cloudSqlTier:
     type: string
     default: db-f1-micro
-    description: Cloud SQL machine tier. Default = ~$10/mo (ENTERPRISE edition). Bump for production traffic. ENTERPRISE_PLUS edition requires `db-perf-optimized-N-*` tiers.
+    description: Cloud SQL machine tier. Default = ~$10/mo (ENTERPRISE edition). Bump for production traffic. ENTERPRISE_PLUS edition requires `db-perf-optimized-N-*` tiers. Its memory sizes the connection pools and the admin's max instances (docs/dev/connection-budget.md), so use a tier whose memory Caelo knows — db-f1-micro, db-g1-small, db-custom-<vCPU>-<memory MB>, db-perf-optimized-N-<vCPU>.
   caelo-gcp:cloudSqlEdition:
     type: string
     default: ENTERPRISE
@@ -55,13 +55,16 @@ config:
     description: Admin Cloud Run memory. 2Gi leaves room for the Lighthouse quality audit next to editor requests; billed only while an instance runs.
   caelo-gcp:adminMaxInstances:
     type: string
-    default: "4"
+    default: ""
     description: |
-      Admin Cloud Run max instances. Each instance gets an equal share of
-      the connection budget (docs/dev/connection-budget.md): at the
-      defaults, a cms_admin pool of 7. Bump alongside maxConnections +
-      cloudSqlTier when sizing for heavy editorial traffic; a scale-out the
-      server cannot afford fails at preview with the max_connections it needs.
+      Admin Cloud Run max instances. Empty (the default) on purpose: unset, the
+      stack deploys the most the database tier holds, up to 4
+      (docs/dev/connection-budget.md). Every instance keeps its connection
+      pools open, and the tier's memory is what limits them: db-f1-micro
+      holds 1 instance (a cms_admin pool of 4), db-g1-small 3,
+      db-custom-1-3840 and larger 4 (a pool of 5). Set it only together
+      with cloudSqlTier and maxConnections; a count the server cannot hold
+      fails at preview with the connections or the memory it needs.
   caelo-gcp:maxConnections:
     type: string
     default: "100"
@@ -76,11 +79,14 @@ config:
     description: Gateway Cloud Run min instances. 0 = scale to zero. 1 = no cold start (+~$15/mo).
   caelo-gcp:gatewayMaxInstances:
     type: string
-    default: "10"
+    default: ""
     description: |
       Gateway Cloud Run max instances. Part of the connection budget (2
-      connections each); 10 serve ~800 concurrent visitor requests. Raise
-      together with maxConnections.
+      connections each); 10 serve ~800 concurrent visitor requests, and the
+      database lets the gateway's login hold no more. No default here on
+      purpose: unset, the stack deploys up to 10, fewer only when the
+      database tier could not hold one admin instance next to them
+      (db-f1-micro: 8).
   caelo-gcp:iapAllowlist:
     type: string
     default: ""

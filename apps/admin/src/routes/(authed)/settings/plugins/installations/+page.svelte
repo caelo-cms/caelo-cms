@@ -101,6 +101,17 @@
               </ul>
             </section>
           {/if}
+          {#if item.feedCost !== null && item.feedCost.length > 0}
+            <section class="space-y-2" data-testid="installation-feed-cost-{item.slug}">
+              <h3 class="font-semibold">What it reads per page</h3>
+              {#each item.feedCost as line (line)}<p class="text-sm">{line}</p>{/each}
+            </section>
+          {:else if item.feedCost === null && item.manifest.contentFeed && item.status === 'pending'}
+            <section class="space-y-2" data-testid="installation-feed-cost-{item.slug}">
+              <h3 class="font-semibold">What it reads per page</h3>
+              <p class="text-sm">Not measured yet, so it cannot be approved: upload the same package again, which measures it.</p>
+            </section>
+          {/if}
           {#if item.aiDailyCapUsd !== null}
             <section class="space-y-2" data-testid="installation-ai-cap-{item.slug}">
               <h3 class="font-semibold">AI spending</h3>

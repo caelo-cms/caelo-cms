@@ -28,15 +28,11 @@
  *     tool (chat and Power-MCP).
  *   - `links.publish_notice`: what a publish click tells the operator.
  *
- * Each check reads its scope once (`loadReferences`) and scans that read
+ * Each check reads its scope once (`referencesOf`) and scans that read
  * per environment.
  */
 
-import {
-  hasLinkResolveContributors,
-  type ResolvedLinkVariants,
-  resolveLinkVariants,
-} from "@caelo-cms/plugin-host";
+import { hasLinkResolveContributors, resolveLinkVariants } from "@caelo-cms/plugin-host";
 import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { createSiteLinkIndex, err, normaliseLinkPath, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -49,13 +45,16 @@ import {
   linkNoticeSchema,
   type NoticePage,
 } from "../../links/link-notice.js";
+import { scanMainReferences } from "../../links/reference-chunks.js";
 import { REFERENCE_PROBLEMS } from "../../links/reference-fix.js";
 import {
+  findReferenceIssues,
   type ReferenceCheckEnv,
+  type ReferenceFinding,
   type ReferenceIssue,
-  scanReferenceIntegrity,
+  referenceIssuesUnder,
 } from "../../links/reference-integrity.js";
-import { loadReferenceSources, type ReferenceSourceModel } from "../../links/reference-sources.js";
+import { loadReferenceSources } from "../../links/reference-sources.js";
 import { loadPageRows } from "../../lists/pages-view.js";
 import { loadPublishPageUrlStyle } from "./public-urls.js";
 
@@ -63,31 +62,39 @@ import { loadPublishPageUrlStyle } from "./public-urls.js";
 export class ReferenceCheckUnavailable extends Error {}
 
 /**
- * One scope's link sources and link targets, read once. Every scan of the
- * scope (a gate's environment, the audit's Publish policy, the op's page
- * paths) runs over it, so a check that answers two questions does not read
- * the site twice (#1594).
+ * One scope's findings and its link targets, read once. Every policy the
+ * caller weighs them by (a gate's environment, the audit's Publish policy,
+ * the op's page paths) runs over them, so a check that answers two
+ * questions does not read the site twice (#1594). A link resolves to the
+ * same status under both gates (`createSiteLinkIndex`: only the editor
+ * preview treats a draft target as resolved), so the findings are the same
+ * for a Stage and for Publish live (`referenceIssuesUnder`, #1873).
  */
-interface LoadedReferences {
-  readonly model: ReferenceSourceModel;
+interface ScopeReferences {
+  readonly findings: ReferenceFinding[];
   readonly lookup: Awaited<ReturnType<typeof loadLinkTargetLookup>>;
-  readonly pageUrlStyle: NonNullable<Awaited<ReturnType<typeof loadPublishPageUrlStyle>>>;
-  readonly pageVariants: ResolvedLinkVariants | undefined;
 }
 
 /**
- * Read every stored link of one scope and every page and file it can
- * point at. The pages are read once, for the targets and the sources.
+ * Read and scan every stored link of one scope and every page and file it
+ * can point at.
+ *
+ * The main line is scanned a chunk of pages at a time (#1882,
+ * `scanMainReferences`): the check before every build must fit the
+ * smallest admin at any site size. A chat branch is the draft as that
+ * chat's preview shows it, read whole with its pending overlay.
  *
  * @param opts.branchId the scope (null = main line).
  * @param opts.pluginScopeBranchId the scope plugins answer in, when it
  *   differs (the Stage merge: main read in-transaction, plugins asked as
  *   the merged branch — see loadReferenceSources).
+ * @param env the index's environment; it changes no finding.
  */
-async function loadReferences(
+async function referencesOf(
   tx: TransactionRunner,
   opts: { readonly branchId: string | null; readonly pluginScopeBranchId?: string | null },
-): Promise<LoadedReferences> {
+  env: ReferenceCheckEnv,
+): Promise<ScopeReferences> {
   const pageUrlStyle = await loadPublishPageUrlStyle(tx);
   if (pageUrlStyle === null) {
     throw new ReferenceCheckUnavailable(
@@ -97,14 +104,17 @@ async function loadReferences(
   }
   const pluginScope =
     opts.pluginScopeBranchId === undefined ? opts.branchId : opts.pluginScopeBranchId;
+  const importTargets = await activeImportTargets(tx, pluginScope);
+  if (opts.branchId === null) {
+    return scanMainReferences(tx, {
+      env,
+      pageUrlStyle,
+      importTargets,
+      pluginScopeBranchId: pluginScope,
+    });
+  }
   const pageRows = await loadPageRows(tx, opts.branchId);
-  const lookup = await loadLinkTargetLookup(
-    tx,
-    opts.branchId,
-    [],
-    await activeImportTargets(tx, pluginScope),
-    { pageRows },
-  );
+  const lookup = await loadLinkTargetLookup(tx, opts.branchId, [], importTargets, { pageRows });
   const model = await loadReferenceSources(tx, opts.branchId, {
     pluginScopeBranchId: pluginScope,
     pageRows,
@@ -116,12 +126,6 @@ async function loadReferences(
           { chatBranchId: pluginScope },
         )
       : undefined;
-  return { model, lookup, pageUrlStyle, pageVariants };
-}
-
-/** The issues of a loaded scope under one environment's policy. */
-function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): ReferenceIssue[] {
-  const { model, lookup, pageUrlStyle, pageVariants } = loaded;
   const index = createSiteLinkIndex({
     pages: lookup.targets.pages,
     media: lookup.targets.media,
@@ -129,7 +133,10 @@ function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): Refer
     pageUrlStyle,
     ...(pageVariants ? { pageVariants } : {}),
   });
-  return scanReferenceIntegrity({ model, lookup, targets: lookup.targets, index, env });
+  return {
+    findings: findReferenceIssues({ model, lookup, targets: lookup.targets, index }),
+    lookup,
+  };
 }
 
 /**
@@ -148,7 +155,7 @@ export async function checkReferences(
     readonly pluginScopeBranchId?: string | null;
   },
 ): Promise<ReferenceIssue[]> {
-  return scanReferences(await loadReferences(tx, opts), opts.env);
+  return referenceIssuesUnder((await referencesOf(tx, opts, opts.env)).findings, opts.env);
 }
 
 /**
@@ -342,14 +349,16 @@ export async function buildReferenceGate(
   tx: TransactionRunner,
   env: ReferenceCheckEnv,
 ): Promise<BuildReferenceGate> {
-  let loaded: LoadedReferences;
+  let loaded: ScopeReferences;
   try {
-    loaded = await loadReferences(tx, { branchId: null });
+    loaded = await referencesOf(tx, { branchId: null }, env);
   } catch (e) {
     if (e instanceof ReferenceCheckUnavailable) return { ok: false, message: e.message };
     throw e;
   }
-  const issues = scanReferences(loaded, env);
+  // One scan for both policies: the Stage's and, for its audit, Publish live's.
+  const { findings } = loaded;
+  const issues = referenceIssuesUnder(findings, env);
   const blocking = issues.filter(
     (i) => i.severity === "block" && i.problem !== "unpublished-target",
   );
@@ -371,7 +380,7 @@ export async function buildReferenceGate(
     notice: buildLinkNotice(language, await noticePages(tx, language)),
     audit:
       env === "staging"
-        ? recordForAudit(scanReferences(loaded, "production"), pathsOf(loaded))
+        ? recordForAudit(referenceIssuesUnder(findings, "production"), pathsOf(loaded))
         : null,
   };
 }
@@ -402,7 +411,7 @@ const issueSchema = z.object({
 type IssueView = z.infer<typeof issueSchema>;
 
 /** Page id → path in the loaded scope. */
-function pathsOf(loaded: LoadedReferences): ReadonlyMap<string, string> {
+function pathsOf(loaded: ScopeReferences): ReadonlyMap<string, string> {
   return new Map(loaded.lookup.targets.pages.map((p) => [p.id, p.path]));
 }
 
@@ -504,9 +513,9 @@ export const checkReferencesOp = defineOperation({
   handler: async (ctx, input, tx) => {
     const branchId = ctx.chatBranchId ?? null;
     const env: ReferenceCheckEnv = input.for === "stage" ? "staging" : "production";
-    let loaded: LoadedReferences;
+    let loaded: ScopeReferences;
     try {
-      loaded = await loadReferences(tx, { branchId });
+      loaded = await referencesOf(tx, { branchId }, env);
     } catch (e) {
       if (e instanceof ReferenceCheckUnavailable) {
         return err({
@@ -517,7 +526,7 @@ export const checkReferencesOp = defineOperation({
       }
       throw e;
     }
-    const issues = scanReferences(loaded, env);
+    const issues = referenceIssuesUnder(loaded.findings, env);
     const { lookup } = loaded;
     const paths = pathsOf(loaded);
     let pageFilter: string | null = input.pageId ?? null;

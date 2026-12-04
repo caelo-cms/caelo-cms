@@ -23,6 +23,7 @@ export {
 export {
   type AdapterConfig,
   AdminDatabaseUnavailableError,
+  CONNECTION_SETTINGS,
   DatabaseAdapter,
   type DatabaseTlsOptions,
   DatabaseUnresponsiveError,
@@ -39,6 +40,11 @@ export { recordAudit, recordAuditFromCtx, SYSTEM_ACTOR_ID } from "./audit.js";
 /** #1392 — one branch-visibility memory per HTTP request (the admin opens it). */
 export { withBranchVisibilityScope } from "./branch-access.js";
 export {
+  currentCancellation,
+  OperationCancelledError,
+  withCancellation,
+} from "./cancellation.js";
+export {
   beginConsumerRebuild,
   type ChangeBatch,
   checkJournalMark,
@@ -52,6 +58,7 @@ export {
   consumerRebuildPending,
   currentJournalCursor,
   dropConsumers,
+  executeWithCustomPlan,
   finishConsumerRebuild,
   finishConsumerRebuildIfHeld,
   JOURNAL_RETENTION_MS,
@@ -60,11 +67,15 @@ export {
   type JournalCheck,
   type JournalFilter,
   type JournalMark,
+  journalHeadSql,
+  journalHorizonSql,
+  journalSeenBy,
   pollChanges,
   readChanges,
   registerConsumer,
   releaseConsumer,
   saveConsumerRebuildCursor,
+  snapshotCoversJournal,
   snapshotFollows,
   textArray,
   uuidArray,

@@ -17,6 +17,7 @@
     DialogHeader,
     DialogTitle,
   } from "#lib/components/ui/dialog/index.js";
+  import PluginReleaseDetails from "#lib/components/PluginReleaseDetails.svelte";
   import { pluginApprovals, type ReleaseApproval } from "#lib/plugin-approvals.svelte.js";
 
   let { csrfToken }: { csrfToken: string } = $props();
@@ -59,50 +60,7 @@
         <section class="space-y-2" data-testid="plugin-approval-{release.slug}">
           <h3 class="font-medium">{release.slug} <span class="text-muted-foreground">{release.version}</span></h3>
 
-          {#if release.capabilities.length > 0}
-            <div>
-              <p class="text-xs font-medium text-muted-foreground">New permissions</p>
-              <ul class="mt-1 space-y-1">
-                {#each release.capabilities as capability (capability.id)}
-                  <li>
-                    <span class="font-medium">{capability.label}:</span>
-                    {capability.allows}
-                    {#if capability.authorReason}
-                      <span class="block text-xs text-muted-foreground">
-                        The plugin's author says: {capability.authorReason}
-                      </span>
-                    {/if}
-                  </li>
-                {/each}
-              </ul>
-            </div>
-          {/if}
-
-          {#if release.changes === null}
-            <p class="text-xs text-muted-foreground" data-testid="plugin-approval-unknown-{release.slug}">
-              What else changed is unknown: Caelo did not record the version you approved before.
-            </p>
-          {:else if release.changes.length > 0}
-            <div data-testid="plugin-approval-changes-{release.slug}">
-              <p class="text-xs font-medium text-muted-foreground">What changed</p>
-              <ul class="mt-1 space-y-1">
-                {#each release.changes as change (change.area)}
-                  <li>
-                    <span class="font-medium">{change.area}:</span>
-                    {[
-                      change.added.length > 0 ? `added ${change.added.join(", ")}` : null,
-                      change.removed.length > 0 ? `removed ${change.removed.join(", ")}` : null,
-                      change.changed.length > 0 ? `changed ${change.changed.join(", ")}` : null,
-                    ]
-                      .filter((part) => part !== null)
-                      .join("; ")}
-                  </li>
-                {/each}
-              </ul>
-            </div>
-          {:else if release.unchangedSummary !== null}
-            <p class="text-xs text-muted-foreground">{release.unchangedSummary}</p>
-          {/if}
+          <PluginReleaseDetails {release} />
 
           {#if pluginApprovals.canApprove}
             <Button

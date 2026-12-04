@@ -34,14 +34,35 @@
  *   7. the kind is not switched on (security / patch / minor) → notify;
  *   8. no upgrader on this install → blocked;
  *   9. paused by the Owner or after a failure → wait;
- *  10. soak period not over (security releases: their own, shorter one) → wait;
- *  11. outside the maintenance window → wait until it opens;
- *  12. otherwise → install.
+ *  10. the release's shipped-plugin changes (#1894): not read yet → wait
+ *      for the release check; one that cannot be approved ahead → notify
+ *      (the Owner installs and approves afterwards); one not approved yet →
+ *      wait for the Owner's approval on Settings → Updates. Installed
+ *      unapproved, the plugin would stop on the live site;
+ *  11. soak period not over (security releases: their own, shorter one) → wait;
+ *  12. outside the maintenance window → wait until it opens;
+ *  13. otherwise → install.
  *
- * On top of the rules: a release the Owner skipped ("Skip this time" in
- * Settings → Updates, #868) that the rules would install or schedule is
- * offered instead (notify). Only that version: a newer release installs
- * automatically again, and the skipped one stays installable by hand.
+ * The rules decide about one release. Which release (#1910): every stable
+ * release newer than the installed one is a candidate (newest first, at
+ * most {@link AUTO_UPDATE_MAX_CANDIDATES}), so a new release does not push
+ * back an update whose soak period is over:
+ *   - the releases the newest one's manifest withdraws are left out, and
+ *     so are the release the Owner skipped ("Skip this time" in Settings →
+ *     Updates, #868) and every older one: a newer release installs
+ *     automatically again, the skipped one stays installable by hand;
+ *   - an automatic install of a candidate under way wins;
+ *   - then the newest candidate the rules install now;
+ *   - then the wait that ends first (a tie goes to the newer release);
+ *   - then the newest wait without an end (paused, plugin approval);
+ *   - otherwise the newest release's decision, as before #1910.
+ * When the newest release's manifest cannot be read, nothing older is
+ * chosen either: its withdrawals are unknown.
+ * A candidate other than the newest one whose shipped-plugin changes wait
+ * for the Owner's approval is not chosen: Settings → Updates offers the
+ * approvals of the newest release only (#1894).
+ * An earlier automatic attempt at a release is not repeated: one under
+ * way is waited for, one that ended leaves the release to the Owner.
  */
 
 import {
@@ -105,16 +126,78 @@ export interface ReleaseFacts {
    * the install's own state before it changes anything.
    */
   readonly infraChange: boolean | null;
+  /**
+   * #1910 — the earlier releases this release withdraws from automatic
+   * installs (its manifest's `withdrawn`). Only the newest release's list
+   * counts; it is cumulative.
+   */
+  readonly withdrawn: readonly string[];
+}
+
+/** #1910 — at most this many releases newer than the installed one are weighed, newest first. */
+export const AUTO_UPDATE_MAX_CANDIDATES = 10;
+
+/** A release as the release check lists it: its version and when it was published. */
+export interface PublishedRelease {
+  readonly version: string;
+  readonly publishedAt: string | null;
+}
+
+/**
+ * #1910 — the releases {@link decideAutoUpdate} weighs: the stable releases
+ * newer than `installedVersion` and not newer than `latest`, newest first,
+ * `latest` always first while it is newer, at most
+ * {@link AUTO_UPDATE_MAX_CANDIDATES}. `recent` null (a release check from
+ * before #1910) leaves `latest` alone. The scheduler reads the manifests of
+ * exactly these, and the tick op decides about exactly these; both call
+ * this, so they cannot disagree about the list.
+ */
+export function autoUpdateCandidates(
+  latest: PublishedRelease | null,
+  recent: readonly PublishedRelease[] | null,
+  installedVersion: string,
+): PublishedRelease[] {
+  if (latest === null || updateKind(installedVersion, latest.version) === null) return [];
+  const older = (recent ?? []).filter(
+    (r) =>
+      isStable(r.version) &&
+      updateKind(installedVersion, r.version) !== null &&
+      updateKind(r.version, latest.version) !== null,
+  );
+  const unique = new Map(older.map((r) => [r.version, r]));
+  const sorted = [...unique.values()].sort((a, b) =>
+    updateKind(a.version, b.version) !== null ? 1 : -1,
+  );
+  return [latest, ...sorted].slice(0, AUTO_UPDATE_MAX_CANDIDATES);
+}
+
+/** #1910 — one release the scheduler may install. */
+export interface AutoUpdateCandidate {
+  readonly version: string;
+  /** When it was published (its soak period counts from here); null: not known. */
+  readonly publishedAt: string | null;
+  /** The release's facts from its manifest, or why they could not be read. */
+  readonly facts: ReleaseFacts | { readonly unavailable: string };
+  /** #1894 — what the release changes of the shipped plugins this install runs. */
+  readonly pluginChanges: AutoUpdatePluginChanges;
+  /**
+   * The status of an earlier automatic install of this release
+   * (`platform_update_requests.status`), or null when there was none.
+   */
+  readonly priorAttempt: string | null;
 }
 
 /** Everything {@link decideAutoUpdate} looks at. */
 export interface AutoUpdateInput {
   readonly policy: StoredUpdatePolicy;
   readonly installedVersion: string;
-  /** The newest release the release check found, or null. */
-  readonly release: { readonly version: string; readonly publishedAt: string | null } | null;
-  /** The release's facts, or why they could not be read. */
-  readonly facts: ReleaseFacts | { readonly unavailable: string };
+  /** The newest release the release check found, or null (none found, or its last attempt failed). */
+  readonly latestVersion: string | null;
+  /**
+   * The stable releases newer than the installed one, newest first, the
+   * first being `latestVersion` (admin-core `autoUpdateCandidateVersions`).
+   */
+  readonly candidates: readonly AutoUpdateCandidate[];
   /** This install has an upgrader the admin can hand a request to. */
   readonly upgraderAvailable: boolean;
   /**
@@ -130,6 +213,23 @@ export interface AutoUpdateInput {
    */
   readonly skippedVersion: string | null;
   readonly now: Date;
+}
+
+/**
+ * #1894 — a release's changes to the shipped plugins this install runs, as
+ * the scheduler weighs them (admin-core `pluginChangesForCandidate`).
+ */
+export interface AutoUpdatePluginChanges {
+  /**
+   * The release check has read them from the release's manifest. A release
+   * newer than one that runs this code always names its plugins, so false
+   * means "not read yet" (or unreadable), never "changes none".
+   */
+  readonly known: boolean;
+  /** Changed plugins the Owner has not approved ahead yet. */
+  readonly awaitingApproval: readonly string[];
+  /** Changed plugins whose release entry cannot be approved ahead (it does not match its digest). */
+  readonly unapprovable: readonly string[];
 }
 
 /** What the scheduler does with the newest release now. */
@@ -153,6 +253,8 @@ export type AutoUpdateDecision =
       readonly until: Date | null;
       /** Waiting because automatic installs are paused (not soak/window). */
       readonly paused: boolean;
+      /** #1894 — waiting for the Owner to approve the release's plugin changes. */
+      readonly pluginApproval: boolean;
     }
   | {
       readonly action: "install";
@@ -219,28 +321,128 @@ export function skippedInstallReason(version: string): string {
 
 /** Decide what the scheduler does now. See the file comment for the rules. */
 export function decideAutoUpdate(input: AutoUpdateInput): AutoUpdateDecision {
-  const decision = decideByRules(input);
-  if (
-    (decision.action === "install" || decision.action === "wait") &&
-    input.skippedVersion !== null &&
-    decision.version === input.skippedVersion
-  ) {
-    return {
-      action: "notify",
-      version: decision.version,
-      kind: decision.kind,
-      reason: skippedInstallReason(decision.version),
-    };
-  }
-  return decision;
-}
-
-/** The numbered rules of the file comment, without the Owner's skip. */
-function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
-  const { policy, release, now } = input;
-  if (!release) {
+  if (input.latestVersion === null) {
     return { action: "none", reason: "The release check has not found a Caelo release yet." };
   }
+  const latestKind = updateKind(input.installedVersion, input.latestVersion);
+  if (latestKind === null) {
+    return { action: "none", reason: `v${input.installedVersion} is the newest release.` };
+  }
+  const newest = input.candidates[0];
+  if (newest === undefined || newest.version !== input.latestVersion) {
+    // The scheduler always passes the newest release first; anything else
+    // is a bug in gathering the inputs, never a reason to pick another one.
+    return {
+      action: "blocked",
+      version: input.latestVersion,
+      kind: latestKind,
+      reason: `The release information of v${input.latestVersion} has not been read for this decision, so nothing installs automatically now. The next check tries again; the Owner can install it from Settings → Updates.`,
+    };
+  }
+  // The newest manifest names the withdrawn releases: unread, no older
+  // release may be chosen, so the decision is the newest one's alone.
+  if ("unavailable" in newest.facts) return withPriorAttempt(decideByRules(input, newest), newest);
+
+  const withdrawn = new Set(newest.facts.withdrawn.filter((v) => v !== newest.version));
+  const skipped = input.skippedVersion;
+  const eligible = input.candidates.filter(
+    (c) =>
+      !withdrawn.has(c.version) &&
+      updateKind(input.installedVersion, c.version) !== null &&
+      (skipped === null || updateKind(skipped, c.version) !== null),
+  );
+  // Everything left is the skipped release or older: it is offered, not
+  // installed or scheduled (#868).
+  if (eligible[0]?.version !== newest.version) {
+    const decision = decideByRules(input, newest);
+    if (decision.action === "install" || decision.action === "wait") {
+      return {
+        action: "notify",
+        version: decision.version,
+        kind: decision.kind,
+        reason: skippedInstallReason(decision.version),
+      };
+    }
+    return decision;
+  }
+
+  const decided = eligible.map((c, i) => {
+    const d = withPriorAttempt(decideByRules(input, c), c);
+    return { c, d: i === 0 ? d : olderCandidate(d) };
+  });
+  const underWay = decided.find((x) => isUnderWay(x.c.priorAttempt));
+  if (underWay) return underWay.d;
+  const install = decided.find((x) => x.d.action === "install");
+  if (install) return install.d;
+  const waits = decided.flatMap((x) => (x.d.action === "wait" ? [x.d] : []));
+  const timed = waits
+    .filter((d) => d.until !== null)
+    .reduce<(typeof waits)[number] | null>(
+      (best, d) =>
+        best === null || (d.until as Date).getTime() < (best.until as Date).getTime() ? d : best,
+      null,
+    );
+  if (timed) return timed;
+  const open = waits[0];
+  if (open) return open;
+  return (decided[0] as (typeof decided)[number]).d;
+}
+
+/** An automatic install of the release is pending or running. */
+function isUnderWay(status: string | null): boolean {
+  return status === "pending" || status === "running";
+}
+
+/**
+ * One automatic attempt per release: a running one is not doubled, and a
+ * failed, refused or cancelled one is not repeated on its own.
+ */
+function withPriorAttempt(
+  decision: AutoUpdateDecision,
+  candidate: AutoUpdateCandidate,
+): AutoUpdateDecision {
+  const status = candidate.priorAttempt;
+  if (status === null || (decision.action !== "install" && decision.action !== "wait")) {
+    return decision;
+  }
+  if (isUnderWay(status)) {
+    return {
+      ...decision,
+      action: "wait",
+      basis: decision.basis,
+      route: decision.route,
+      until: null,
+      paused: false,
+      pluginApproval: false,
+      reason: `The automatic install of v${decision.version} is under way.`,
+    };
+  }
+  return {
+    action: "notify",
+    version: decision.version,
+    kind: decision.kind,
+    reason: `The automatic install of v${decision.version} was already tried (${status.replace("_", " ")}); it is not retried automatically. Install it from Settings → Updates.`,
+  };
+}
+
+/**
+ * A release older than the newest one waiting for plugin approvals waits
+ * for something the Owner cannot give: Settings → Updates offers the
+ * newest release's approvals only (#1894).
+ */
+function olderCandidate(decision: AutoUpdateDecision): AutoUpdateDecision {
+  if (decision.action !== "wait" || !decision.pluginApproval) return decision;
+  return {
+    action: "notify",
+    version: decision.version,
+    kind: decision.kind,
+    reason: `v${decision.version} changes shipped plugins whose changes can only be approved for the newest release, so it does not install automatically.`,
+  };
+}
+
+/** The numbered rules of the file comment, for one release. */
+function decideByRules(input: AutoUpdateInput, release: AutoUpdateCandidate): AutoUpdateDecision {
+  const { policy, now } = input;
   const kind = updateKind(input.installedVersion, release.version);
   if (kind === null) {
     return { action: "none", reason: `v${input.installedVersion} is the newest release.` };
@@ -268,14 +470,14 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       reason: `v${v} is a major release; major releases never install automatically before Caelo 1.0.`,
     };
   }
-  if ("unavailable" in input.facts) {
+  if ("unavailable" in release.facts) {
     return {
       action: "blocked",
       ...base,
-      reason: `The release information of v${v} could not be read (${input.facts.unavailable}), so it is not installed automatically. The next check tries again; the Owner can install it from Settings → Updates.`,
+      reason: `The release information of v${v} could not be read (${release.facts.unavailable}), so it is not installed automatically. The next check tries again; the Owner can install it from Settings → Updates.`,
     };
   }
-  const facts = input.facts;
+  const facts = release.facts;
   const converge = facts.infraChange === true;
   if (converge && !input.convergeAvailable) {
     return {
@@ -334,7 +536,38 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until,
       paused: true,
+      pluginApproval: false,
       reason: `Automatic installs are paused ${who}${until ? ` until ${until.toISOString()}` : " until the Owner resumes them"}${policy.pausedReason ? ` (${policy.pausedReason})` : ""}.`,
+    };
+  }
+  const plugins = release.pluginChanges;
+  if (!plugins.known) {
+    return {
+      action: "wait",
+      ...auto,
+      until: null,
+      paused: false,
+      pluginApproval: false,
+      reason: `v${v} installs automatically once Caelo has read which of the site's plugins it changes from its release manifest; the scheduler reads it again on its next run.`,
+    };
+  }
+  if (plugins.unapprovable.length > 0) {
+    const one = plugins.unapprovable.length === 1;
+    return {
+      action: "notify",
+      ...base,
+      reason: `v${v} changes the plugin${one ? "" : "s"} ${plugins.unapprovable.join(", ")}, and its description of ${one ? "it" : "them"} cannot be approved ahead, so it does not install automatically. The Owner installs it from Settings → Updates and approves ${one ? "the plugin" : "the plugins"} afterwards.`,
+    };
+  }
+  if (plugins.awaitingApproval.length > 0) {
+    const one = plugins.awaitingApproval.length === 1;
+    return {
+      action: "wait",
+      ...auto,
+      until: null,
+      paused: false,
+      pluginApproval: true,
+      reason: `v${v} changes what the plugin${one ? "" : "s"} ${plugins.awaitingApproval.join(", ")} may do. It installs automatically once the Owner has approved those changes on Settings → Updates; installed without that approval, ${one ? "the plugin" : "these plugins"} would stop on the live site until approved.`,
     };
   }
   if (release.publishedAt === null) {
@@ -353,6 +586,7 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until: opening,
       paused: false,
+      pluginApproval: false,
       reason: `v${v} (${BASIS_WORDS[basis]}) installs automatically once it has been out for ${hours(soak)}${opening && opening.getTime() !== ready.getTime() ? " and the maintenance window is open" : ""}.`,
     };
   }
@@ -362,6 +596,7 @@ function decideByRules(input: AutoUpdateInput): AutoUpdateDecision {
       ...auto,
       until: nextWindowOpening(policy, now),
       paused: false,
+      pluginApproval: false,
       reason: `v${v} (${BASIS_WORDS[basis]}) installs automatically when the maintenance window opens (${policy.windowStart}–${policy.windowEnd} ${policy.windowTimezone}).`,
     };
   }

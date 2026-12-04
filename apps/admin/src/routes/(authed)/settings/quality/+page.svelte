@@ -1,5 +1,6 @@
 <script lang="ts">
   // SPDX-License-Identifier: MPL-2.0
+  import { describeFeedWait, withoutSiteDataMarkers } from "@caelo-cms/shared";
   import { Gauge } from "lucide-svelte";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { acceptedValue, groupLiveAcceptances } from "#lib/quality-acceptance-groups.js";
@@ -130,6 +131,12 @@
               .pagesChecked} page(s).
           {/if}
           {#if run.errorMessage}<br />Failed: {run.errorMessage}{/if}
+          {#if run.feedWait && run.feedWait.length > 0}
+            <!-- #1843 — a plugin re-checking every page holds the audit. -->
+            <br /><span data-testid="quality-audit-feed-wait"
+              >Waits for {describeFeedWait(run.feedWait)}; it starts on its own when that is done.</span
+            >
+          {/if}
         </CardDescription>
       </CardHeader>
       <CardContent class="space-y-4 text-sm">
@@ -144,11 +151,11 @@
               {#each checks.siteProblems as pr, i (pr.ruleId)}
                 <li>
                   {#if data.detail.siteProblemAccepted[i]}<Badge variant="outline">accepted</Badge>{/if}
-                  <code>{pr.ruleId}</code> — {pr.findings[0]?.message ?? ""} ({pr.count}×)
+                  <code>{pr.ruleId}</code> — {withoutSiteDataMarkers(pr.findings[0]?.message ?? "")} ({pr.count}×)
                 </li>
               {/each}
               {#each checks.siteFindings.filter((f) => f.severity !== "error") as f, i (i)}
-                <li class="text-muted-foreground">{f.severity}: <code>{f.ruleId}</code> — {f.message}</li>
+                <li class="text-muted-foreground">{f.severity}: <code>{f.ruleId}</code> — {withoutSiteDataMarkers(f.message)}</li>
               {/each}
             </ul>
           </div>
@@ -212,7 +219,7 @@
                     {#if pr.kind === "failing_audit"}
                       <code>{pr.auditId}</code> — {pr.title}{pr.displayValue ? ` (${pr.displayValue})` : ""}
                     {:else if pr.kind === "check_rule"}
-                      <code>{pr.ruleId}</code> — {pr.findings[0]?.message ?? ""}
+                      <code>{pr.ruleId}</code> — {withoutSiteDataMarkers(pr.findings[0]?.message ?? "")}
                       ({pr.count}×{pr.allowed > 0 ? `, ${pr.allowed} accepted` : ""})
                     {:else}
                       {CATEGORY_LABEL[pr.category] ?? pr.category} {pr.score} is below 100
@@ -224,7 +231,7 @@
             {#if p.checkFindings.some((f) => f.severity !== "error")}
               <ul class="mt-2 list-disc pl-5 text-muted-foreground" data-testid="quality-check-notes">
                 {#each p.checkFindings.filter((f) => f.severity !== "error") as f, i (i)}
-                  <li>{f.severity}: <code>{f.ruleId}</code> — {f.message}</li>
+                  <li>{f.severity}: <code>{f.ruleId}</code> — {withoutSiteDataMarkers(f.message)}</li>
                 {/each}
               </ul>
             {/if}
@@ -270,6 +277,9 @@
                 </TableCell>
                 <TableCell class="max-w-96 truncate text-xs" title={r.errorMessage ?? ""}>
                   {r.errorMessage ??
+                    (r.feedWait && r.feedWait.length > 0
+                      ? `Waits for ${describeFeedWait(r.feedWait)}`
+                      : null) ??
                     (r.classification.auditNeeded
                       ? r.classification.reasons.map((x) => x.rule).join(", ")
                       : "page checks only")}

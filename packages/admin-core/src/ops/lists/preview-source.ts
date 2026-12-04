@@ -32,6 +32,7 @@ import {
   createListRenderContext,
   type ListFieldSpec,
   type ListTypeDef,
+  makeDateFormatter,
   ok,
   type PluginSourceEntry,
   pageQueryPartialSchema,
@@ -51,6 +52,7 @@ import {
   parseListRef,
 } from "../../lists/local.js";
 import { loadListEntities, loadListEntity, loadListEntityBySlug } from "../../lists/store.js";
+import { setLivePageUpdatedDates } from "../../search-feed/live-dates.js";
 import { loadPublishPageUrlStyle } from "../content/public-urls.js";
 import { branchOf, handlerError, sourceEntriesOf } from "./_shared.js";
 
@@ -465,7 +467,13 @@ export const previewListSourceOp = withHumanisedLinks(
               },
             }
           : {}),
-        items: entries.map(entryJson),
+        // #1900 — `updated_at` is the date each page has live.
+        items: JSON.parse(
+          await setLivePageUpdatedDates(tx, JSON.stringify(entries.map(entryJson)), {
+            firstPublishedAt: (id) => data.pages.get(id)?.firstPublishedAt ?? null,
+            formatDate: makeDateFormatter(data.siteLanguage),
+          }),
+        ) as z.infer<typeof entrySchema>[],
       });
     },
   }),

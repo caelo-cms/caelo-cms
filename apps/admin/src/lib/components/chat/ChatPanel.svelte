@@ -16,9 +16,10 @@
     CHAT_MAX_ATTACHMENTS,
     CHAT_MAX_ATTACHMENT_BYTES,
     isLiveTopic,
+    measureClippedTextWhenFontsReady,
     screenshotTargetNotRendered,
   } from "@caelo-cms/shared";
-  import { ArrowDown, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
+  import { ArrowDown, Brain, Bug, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
   import { onMount, tick } from "svelte";
   import { page } from "$app/state";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
@@ -31,8 +32,8 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
-  import { Label } from "#lib/components/ui/label/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { Toggle } from "#lib/components/ui/toggle/index.js";
   import { cn } from "#lib/utils.js";
   import RunningAgentsBar from "#lib/components/agents/RunningAgentsBar.svelte";
   import { coalescedRefresh } from "#lib/components/edit/coalesced-refresh.js";
@@ -84,7 +85,7 @@
   } from "./status-notes.js";
   import StreamingMarkdown from "./StreamingMarkdown.svelte";
   import ToolCardRouter from "./tool-cards/ToolCardRouter.svelte";
-  import type { ChatMessage, ChatModule, ChatSession } from "./types.js";
+  import type { ChatMessage, ChatModule, ChatSession, ChatSuggestion } from "./types.js";
 
   import { readPluginPreviewReference, type PluginPreviewSelection } from "@caelo-cms/shared";
 
@@ -150,7 +151,7 @@
      * carries three entry points; clicking one SENDS the prefilled
      * answer (zero typing for the choice itself, per CLAUDE.md §1A).
      */
-    firstRunSuggestions?: { label: string; message: string }[];
+    firstRunSuggestions?: ChatSuggestion[];
     /** P6.7.3 — when set, the runner gets a Current-page system block. */
     activePageId?: string | null;
     onToolResult?: (payload: ToolResultPayload) => void;
@@ -1237,6 +1238,16 @@
         await uploadFailure(notRendered);
         return;
       }
+      // Text cut off in its box, measured on the render the pixels come
+      // from, once its web fonts are in (a wider web font can cut a line
+      // its fallback fits): the tool result names each clipped element,
+      // so the AI fixes it before a Stage's layout check blocks it.
+      let clipped: { clippedText: unknown } | { clippedTextError: string };
+      try {
+        clipped = { clippedText: await measureClippedTextWhenFontsReady(doc) };
+      } catch (e) {
+        clipped = { clippedTextError: (e as Error).message ?? "unknown measurement error" };
+      }
       // html2canvas-pro: maintained fork with modern CSS color support
       // (color-mix(), oklch, color()) — the original html2canvas parser
       // threw "unsupported color function" on AI-authored module CSS and
@@ -1317,7 +1328,7 @@
       const res = await fetch(`/content/chat/${session.id}/screenshot/${req.requestId}`, {
         method: "POST",
         headers: { "x-csrf-token": csrfToken, "content-type": "application/json" },
-        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta }),
+        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta, ...clipped }),
       });
       if (!res.ok) {
         // Best-effort: log + continue. The server-side awaitScreenshot
@@ -1335,18 +1346,22 @@
 
   /**
    * v0.2.54 — flip extended thinking on/off via the page-server action.
-   * Optimistic UI: toggle the local mirror first, fire the POST, revert
+   * Optimistic UI: set the local mirror first, fire the POST, revert
    * if the server rejects. SvelteKit form actions accept JSON-style
    * application/x-www-form-urlencoded bodies on the action URL.
+   *
+   * The action lives on the chat's own page, `/content/chat/<id>`, and
+   * is addressed there from every surface: a relative `?/…` from Live
+   * Edit reached `/edit`, which has no such action, so the switch
+   * flipped back with an error every time.
    */
-  async function toggleExtendedThinking(): Promise<void> {
-    const next = !extendedThinkingEnabled;
+  async function setExtendedThinking(next: boolean): Promise<void> {
     extendedThinkingEnabled = next;
     try {
       const fd = new FormData();
       fd.set("_csrf", csrfToken);
       fd.set("enabled", next ? "1" : "0");
-      const res = await fetch("?/set_extended_thinking", {
+      const res = await fetch(`/content/chat/${session.id}?/set_extended_thinking`, {
         method: "POST",
         body: fd,
         headers: { accept: "application/json" },
@@ -1361,7 +1376,8 @@
     }
   }
   // Pinned chips (from session.pinnedElements) ride every send; transient
-  // chips (dropdown picks, iframe element-clicks) are sent once and cleared.
+  // chips (an element the operator right-clicked on the page) are sent once
+  // and cleared.
   let chips = $state<Chip[]>(
     (session.pinnedElements ?? []).map((p) => ({
       moduleId: p.moduleId,
@@ -1371,7 +1387,6 @@
     })),
   );
   let proposedDiffs = $state<ProposedDiff[]>([]);
-  let pickedModuleId = $state("");
 
   /** v0.2.46 — `tool-start` events carry the tool name + arguments;
    *  `tool-result` only carries the toolCallId + content. Bridge them
@@ -1639,17 +1654,6 @@
   const moduleStateBefore: Record<string, string> = {};
   for (const m of modules) {
     if (typeof m.html === "string") moduleStateBefore[m.id] = m.html;
-  }
-
-  function addChipFromDropdown(): void {
-    if (!pickedModuleId) return;
-    const m = modules.find((x) => x.id === pickedModuleId);
-    if (!m) return;
-    chips = [
-      ...chips,
-      { moduleId: m.id, selector: "", label: `${m.slug} — ${m.displayName}` },
-    ];
-    pickedModuleId = "";
   }
 
   function removeChip(idx: number): void {
@@ -3098,6 +3102,7 @@
               {#each firstRunSuggestions as sug (sug.label)}
                 <button
                   type="button"
+                  data-kind={sug.kind}
                   class="rounded-full border border-primary/30 bg-primary/5 px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-primary/10"
                   onclick={() => void sendAutoMessage(sug.message, "operator")}
                 >
@@ -3239,62 +3244,46 @@
           <!-- Wraps: in a narrow chat (a phone, a 420 px column with Debug on)
                the Thinking / Send buttons moved past the panel's clipped edge. -->
           <div class="flex flex-wrap items-center gap-2" data-testid="chat-composer-actions">
-            <Label for="picker" class="whitespace-nowrap text-xs text-muted-foreground"
-              >+ Reference module</Label
-            >
-            <select
-              id="picker"
-              bind:value={pickedModuleId}
-              onchange={addChipFromDropdown}
-              class="flex h-8 min-w-0 max-w-full rounded-md border border-input bg-transparent px-2 text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <option value="">…</option>
-              {#each modules as m (m.id)}
-                <option value={m.id}>{m.slug} — {m.displayName}</option>
-              {/each}
-            </select>
-            <!-- v0.2.54 — extended thinking toggle. Per-chat-session
-                 preference; the chat-runner reads it on each turn and
-                 passes the thinking budget to Anthropic. Posts to the
-                 page server's `set_extended_thinking` action via
-                 fetch (HTML doesn't allow nesting <form> elements,
-                 so we can't use a separate <form> inside the chat
-                 composer's form). The local mirror gets flipped
-                 optimistically; on failure we revert. -->
-            <Button
-              type="button"
+            <!-- v0.2.54 — extended thinking. Per-chat-session preference;
+                 the chat-runner reads it on each turn and passes the
+                 thinking budget to the provider. A switch, not an action:
+                 a Toggle (aria-pressed) whose on state is a tint, so the
+                 only filled button in the row is Send. Saves through the
+                 chat page's `set_extended_thinking` action via fetch (HTML
+                 doesn't allow nesting <form> elements); the local mirror
+                 flips optimistically and reverts on failure. -->
+            <Toggle
+              variant="outline"
               size="sm"
-              class="ml-auto"
-              variant={extendedThinkingEnabled ? "default" : "outline"}
-              title={extendedThinkingEnabled
-                ? "Extended thinking is ON — click to disable"
-                : "Click to enable extended thinking (the model reasons before replying)"}
+              pressed={extendedThinkingEnabled}
+              onPressedChange={(on) => void setExtendedThinking(on)}
+              title="Extended thinking: the AI reasons before it replies"
               data-testid="chat-extended-thinking-toggle"
-              onclick={toggleExtendedThinking}
             >
-              {extendedThinkingEnabled ? "✦ Thinking" : "Thinking"}
-            </Button>
+              <Brain />
+              Thinking
+            </Toggle>
             {#if canDebug}
               <!-- v0.2.55 — Debug toggle. Shows the panel + console-
                    logs every SSE event when on. Visible only to
                    operators with settings.read permission. -->
-              <Button
-                type="button"
+              <Toggle
+                variant="outline"
                 size="sm"
-                variant={debug ? "default" : "outline"}
-                title={debug
-                  ? "Debug is ON — click to hide the panel + stop logging events"
-                  : "Click to enable debug (panel + console event log)"}
+                pressed={debug}
+                onPressedChange={() => onToggleDebug?.()}
+                title="Debug: the debug panel and a console log of every chat event"
                 data-testid="chat-debug-toggle"
-                onclick={() => onToggleDebug?.()}
               >
-                {debug ? "🐞 Debug ON" : "🐞 Debug"}
-              </Button>
+                <Bug />
+                Debug
+              </Toggle>
             {/if}
             {#if streaming}
               <Button
                 type="button"
                 size="sm"
+                class="ml-auto"
                 variant="destructive"
                 onclick={() => void stopStreaming()}
                 data-testid="chat-stop"
@@ -3306,6 +3295,7 @@
               <Button
                 type="submit"
                 size="sm"
+                class="ml-auto"
                 disabled={!hydrated || uploadingImages || (composer.trim().length === 0 && pendingAttachments.length === 0)}
                 data-testid="chat-send"
               >

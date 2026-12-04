@@ -12,8 +12,11 @@
  *      also the ratings plugin, which declares the `visitor_id` purpose
  *      (`functional`) and so is what makes the gateway store a visitor
  *      id at all — seed one published page whose
- *      module is a consent banner, and run the real static generator on it
- *      — the plugin's runtime is injected exactly as on a live build.
+ *      module is a consent banner, and run the real static generator — the
+ *      plugin's runtime is injected exactly as on a live build. A build
+ *      renders every page of the site (#1812), so it builds the pages other
+ *      specs left too; the browser spec runs in its own Playwright project
+ *      after the others, and `MEDIA_ROOT_DIR` names the admin's media store.
  *   2. Gateway side (public_role only, no cms_admin login, #635): the
  *      dispatch-only plugin host and `handleRequest`.
  *   3. Serve both on one port and print `READY <port> <pagePath>`. With
@@ -239,7 +242,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     ],
   });
   if (!page.ok) throw new Error(`page: ${JSON.stringify(page.error)}`);
-  const pageId = (page.value as { pageId: string }).pageId;
 
   const runId = `${PFX}-run`;
   // The build gets an adapter (a pool) of its own, as in production: there
@@ -269,7 +271,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
           },
           runId,
           repoRoot: root,
-          changedPageIds: [pageId],
           syncCurrent: false,
         }),
       // Same holder as the generator CLI (pool-guard.ts long-transaction
@@ -277,6 +278,10 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
       { holder: "static-generator.build" },
     )
     .finally(() => buildAdapter.close());
+  // What the whole-site build cost, for the Playwright job's log (#1812).
+  console.error(
+    `[consent-site] built ${built.pageCount} page(s), ${built.fileCount} file(s) in ${built.durationMs} ms`,
+  );
   // The admin publishes what the gateway serves from (#635). The plugin
   // registry is a release section (#1329): the live gateway attaches the
   // plugins of the state the live pointer names, which the admin's boot

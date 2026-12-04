@@ -35,7 +35,13 @@ export interface VariantComposeModule {
   html: string;
   css: string;
   js: string;
-  fields?: { name: string; kind?: ModuleFieldKind; default?: unknown }[];
+  fields?: {
+    name: string;
+    kind?: ModuleFieldKind;
+    default?: unknown;
+    listType?: string;
+    bind?: "local" | "shared" | "source";
+  }[];
   contentValues?: Record<string, unknown>;
 }
 
@@ -61,8 +67,14 @@ function defaultsOf(m: VariantComposeModule): Record<string, unknown> {
   return out;
 }
 
-function fieldsOf(m: VariantComposeModule): { name: string; kind: string }[] {
-  return (m.fields ?? []).map((f) => ({ name: f.name, kind: f.kind ?? "text" }));
+/** The module's fields as the point hands them over; a list field with its type and binding. */
+function fieldsOf(m: VariantComposeModule): ContentVariantPlacement["fields"] {
+  return (m.fields ?? []).map((f) => ({
+    name: f.name,
+    kind: f.kind ?? "text",
+    ...(f.listType !== undefined ? { listType: f.listType } : {}),
+    ...(f.bind !== undefined ? { bind: f.bind } : {}),
+  }));
 }
 
 /** The placement payload for one page — same keys the preview builds. */
@@ -166,9 +178,7 @@ export async function resolveBuildContentVariants(
         html: r.html,
         css: r.css,
         js: r.js,
-        fields: Array.isArray(parsed)
-          ? (parsed as { name: string; kind?: ModuleFieldKind; default?: unknown }[])
-          : [],
+        fields: Array.isArray(parsed) ? (parsed as VariantComposeModule["fields"] & object) : [],
       });
     }
     const missing = [...overrideIds].filter((id) => !overrideModules.has(id));

@@ -16,7 +16,7 @@
  * the cost stays flat however long the history grows: "recent" means
  * recent, and a page last touched before that window is found by searching
  * for it. They are read newest first, {@link SNAPSHOT_BATCH} at a time,
- * main's and the branch's each from its own range of an index (0760), and
+ * main's and the branch's each from its own range of an index (0995), and
  * each one's pages through the snapshot tables' `site_snapshot_id` index,
  * until `limit` pages are found (#1676). One statement over the whole
  * window joined the snapshot tables by hash, which read every page
@@ -36,6 +36,19 @@ const SNAPSHOT_WINDOW = 500;
 
 /** How many snapshots one statement reads: most calls need only the first batch. */
 const SNAPSHOT_BATCH = 100;
+/**
+ * Headers that record no page: a plugin's writes of its own rows. On a
+ * real site they are most of the main line (searchVIU, 2026-12-01: 18,377
+ * of 19,283 headers), so most of the window held no page: a call read
+ * five batches where one should do, and on the main line alone the whole
+ * window can pass without one. They are left out through the partial
+ * indexes of migration 0995, whose predicate this is, letter for letter
+ * (the planner matches it literally; pages-recently-edited.test.ts fails
+ * when the two drift apart).
+ */
+export const NOT_A_PLUGIN_WRITE_PREDICATE =
+  "op_kind <> ALL (ARRAY['plugin_storage.insert', 'plugin_storage.update', 'plugin_storage.delete'])";
+const NOT_A_PLUGIN_WRITE = sql.raw(`ss.${NOT_A_PLUGIN_WRITE_PREDICATE}`);
 
 export const listRecentlyEditedPagesOp = defineOperation({
   name: "pages.list_recently_edited",
@@ -50,8 +63,8 @@ export const listRecentlyEditedPagesOp = defineOperation({
     pages: z.array(z.object({ pageId: z.string().uuid(), editedAt: z.string() })),
   }),
   handler: async (ctx, input, tx) => {
-    // Main and the caller's branch, each one ordered range of
-    // `site_snapshots_branch_created_idx` (0760), merged newest first.
+    // Main and the caller's branch, each one ordered range of its index
+    // (0995: the main line's own, and the branches'), merged newest first.
     const lines = ctx.chatBranchId
       ? [sql`ss.chat_branch_id IS NULL`, sql`ss.chat_branch_id = ${ctx.chatBranchId}::uuid`]
       : [sql`ss.chat_branch_id IS NULL`];
@@ -69,7 +82,7 @@ export const listRecentlyEditedPagesOp = defineOperation({
           SELECT u.id, u.created_at FROM (${sql.join(
             lines.map(
               (line) => sql`(SELECT ss.id, ss.created_at FROM site_snapshots ss
-                 WHERE ${line}
+                 WHERE ${line} AND ${NOT_A_PLUGIN_WRITE}
                    ${after ? sql`AND (ss.created_at, ss.id) < (${after.createdAt}::timestamptz, ${after.id}::uuid)` : sql``}
                  ORDER BY ss.created_at DESC, ss.id DESC
                  LIMIT ${take})`,

@@ -23,7 +23,7 @@
  * again.
  */
 
-import { resumeDueChangeConsumers } from "./change-consumers.js";
+import { resumeDueChangeConsumers } from "./change-consumer-loop.js";
 import { syncPluginHost } from "./reconcile.js";
 import { refreshRuntimeHeartbeat } from "./runtime-health.js";
 
