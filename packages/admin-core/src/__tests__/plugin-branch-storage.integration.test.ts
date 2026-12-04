@@ -75,7 +75,8 @@ const plugin = definePlugin({
   version: "0.1.0",
   tier: 1,
   schema: {},
-  adminSchema: { notes: { label: "string" } },
+  // `created_at` for the since/before reads (#1843).
+  adminSchema: { notes: { label: "string", created_at: "timestamp" } },
   // #1292 — the reads below order and filter by label.
   indexes: { adminSchema: { notes: [["label"]] } },
   requestedCapabilities: ["cms_admin_schema", "cms_admin", "list_sources"],
@@ -123,6 +124,16 @@ const plugin = definePlugin({
       const rows = await q(ctx).list("notes", { orderBy: "label", orderDir: "asc" });
       for (const row of rows) row.label = "changed-in-memory";
       return q(ctx).list("notes", { orderBy: "label", orderDir: "asc" });
+    },
+    // #1843 — the distinct labels among `labels`, in a created_at window.
+    distinct_labels: async (ctx, args) => {
+      const a = args as { labels: string[]; since?: string; before?: string };
+      const values = await q(ctx).distinct("notes", "label", {
+        anyOf: { label: a.labels },
+        ...(a.since ? { since: a.since } : {}),
+        ...(a.before ? { before: a.before } : {}),
+      });
+      return values.map(String).sort();
     },
     // #1213 — keyset paging by id (+ an optional anyOf), `pageSize` rows a read.
     page_by_id: async (ctx, args) => {
@@ -633,6 +644,31 @@ describe("branch-aware plugin storage", () => {
     // Main still sees its own rows only.
     const mainSome = await paged(MAIN, { pageSize: 1000, labels: wanted });
     expect(mainSome.rows.map((r) => r.label).sort()).toEqual(["p-2", "p-4", "p-5"]);
+  });
+
+  it("distinct applies since and before to a chat's overlay rows as to main's (Codex on #1845)", async () => {
+    for (const label of ["w-1", "w-2"]) {
+      expect((await call(MAIN, "add", { label })).ok).toBe(true);
+    }
+    const w2 = (await liveRows()).find((r) => r.label === "w-2")?.id ?? "";
+    await Bun.sleep(20);
+    const cut = new Date().toISOString();
+    await Bun.sleep(20);
+    const h = await newChat("w");
+    // An overlay row created before the cut (a renamed main row) and one after it.
+    expect((await call(h.invocation, "rename", { id: w2, label: "w-2h" })).ok).toBe(true);
+    expect((await call(h.invocation, "add", { label: "w-3" })).ok).toBe(true);
+    const distinct = async (window: { since?: string; before?: string }) => {
+      const r = await call(h.invocation, "distinct_labels", {
+        labels: ["w-1", "w-2", "w-2h", "w-3"],
+        ...window,
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value as string[];
+    };
+    expect(await distinct({ since: cut })).toEqual(["w-3"]);
+    expect(await distinct({ before: cut })).toEqual(["w-1", "w-2h"]);
+    expect(await distinct({})).toEqual(["w-1", "w-2h", "w-3"]);
   });
 
   it("refuses anyOf with more than 1000 values instead of cutting the list (#1213)", async () => {

@@ -14,9 +14,11 @@
  */
 
 import {
-  auditFindingContributors,
-  auditFindingsRelease,
-  pluginAuditFindingsCall,
+  draftAuditRefusal,
+  feedAuditContributors,
+  feedFindingsForAudit,
+  pluginSiteAuditCall,
+  siteAuditRelease,
 } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { z } from "zod";
@@ -33,6 +35,7 @@ import {
 import {
   type AuditSourceRequest,
   type AuditStart,
+  auditFeedFindingsSchema,
   auditPluginCallSchema,
   auditPluginRecordedSchema,
   auditSourceRequestSchema,
@@ -44,7 +47,9 @@ import {
   recordedLinkCheckFromOps,
   referenceSourcesOf,
 } from "./checks/links-sources.js";
+import { MAX_FINDINGS_PER_CALL } from "./checks/runner.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
+import { holdForFeed } from "./feed-hold.js";
 import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
@@ -101,9 +106,14 @@ async function readSource(
   }
 }
 
-/** The quality audit's kind of reporting job. */
-/** The deploy run an audit run audits, remembered per audit (a plugin check calls many times). */
+/** Whether plugin `slug` is active and declares a whole-site audit call. */
+function siteAuditContributor(slug: string): boolean {
+  return feedAuditContributors().some((c) => c.slug === slug && c.siteAudit);
+}
+
+/** The deploy run an audit run audits, remembered per audit (several plugins ask for it). */
 const auditedRuns = new Map<string, string>();
+
 async function auditedDeployRun(deps: AdminJobDeps, auditRunId: string): Promise<string> {
   const known = auditedRuns.get(auditRunId);
   if (known) return known;
@@ -177,7 +187,7 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             run: claimed.run,
             // Read per audit: activating or archiving a plugin changes what
             // the next Stage's audit runs without a restart (CLAUDE.md §2).
-            pluginContributors: auditFindingContributors(),
+            feedContributors: feedAuditContributors(),
           };
           return { value };
         }
@@ -192,14 +202,21 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         return { value: await readSource(deps, subjectId, input) };
       },
     },
+    // #1843 — a plugin's one whole-site call (`siteAuditOperation`). Its
+    // page checks are never called: they come from its feed findings.
     "plugin-findings": {
       input: auditPluginCallSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditPluginCallSchema>) {
-        if (!auditFindingContributors().includes(input.slug)) {
+        if (!siteAuditContributor(input.slug)) {
           throw new ActionRefusal(
-            `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
+            `plugin "${input.slug}" no longer declares a whole-site audit call (it was deactivated or replaced while the audit ran)`,
           );
         }
+        // #1843 review (X4) — the call reads state the plugin's draft feed
+        // derives: it runs only once that feed took in this Stage's
+        // changes, and fails the check when the feed failed.
+        const draft = await draftAuditRefusal(input.slug, subjectId);
+        if (draft !== null) throw new ActionRefusal(draft);
         // #1839 — at most once at a time per audit, and its answer for
         // every later report of the same call (the next attempt's after the
         // job stopped waiting for this one): quality/plugin-call-ledger.ts.
@@ -209,25 +226,18 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             auditRunId: subjectId,
             slug: input.slug,
             label: input.label,
-            release: auditFindingsRelease(input.slug),
+            release: siteAuditRelease(input.slug),
             args: input.args,
           },
-          async () => {
+          async (signal) => {
             try {
               // #1651 — the plugin learns which Stage it audits (a search
               // plugin runs its test queries against that Stage's index).
               const runId = await auditedDeployRun(deps, subjectId);
-              const args = input.args as Parameters<typeof pluginAuditFindingsCall>[1];
-              return await pluginAuditFindingsCall(
-                input.slug,
-                // #1721 — the handle of a batch call that carries only its
-                // own pages: this report's audit run, as its token proved it.
-                { ...args, runId, ...(args.batchPages === "own" ? { auditRunId: subjectId } : {}) },
-                input.label,
-              );
+              return await pluginSiteAuditCall(input.slug, { ...input.args, runId }, signal);
             } catch (e) {
-              // The plugin's own failure or a malformed answer: asking again
-              // changes nothing, so the job's plugin check fails with it.
+              // The plugin's own failure or a malformed answer: asking
+              // again changes nothing, so its check fails with it.
               throw new ActionRefusal(e instanceof Error ? e.message : String(e));
             }
           },
@@ -235,23 +245,27 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         return { value };
       },
     },
+    // #1843 — a content-feed plugin's page findings: read, never called.
+    "feed-findings": {
+      input: auditFeedFindingsSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFeedFindingsSchema>) {
+        const runId = await auditedDeployRun(deps, subjectId);
+        return { value: await feedFindingsForAudit(input.slug, runId, MAX_FINDINGS_PER_CALL) };
+      },
+    },
     // #1839 — a later attempt asks for a call's recorded answer before it
-    // sends the call with its arguments (a batch's facts, in upload parts).
+    // sends the call with its arguments again.
     "plugin-findings-recorded": {
       input: auditPluginRecordedSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditPluginRecordedSchema>) {
-        if (!auditFindingContributors().includes(input.slug)) {
+        if (!siteAuditContributor(input.slug)) {
           throw new ActionRefusal(
             `plugin "${input.slug}" no longer contributes audit findings (it was deactivated while the audit ran)`,
           );
         }
         // The job sends the digest of the arguments; the admin adds the
         // release that answers now (pluginCallKey).
-        const callKey = pluginCallKeyOf(
-          input.label,
-          auditFindingsRelease(input.slug),
-          input.digest,
-        );
+        const callKey = pluginCallKeyOf(input.label, siteAuditRelease(input.slug), input.digest);
         return {
           value: await recordedPluginCall(deps, {
             auditRunId: subjectId,
@@ -300,7 +314,12 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
     const r = await op<{ auditRunIds: string[] }>(deps, "quality_audits.sweep_unstarted", {
       limit,
     });
-    return r.auditRunIds;
+    // #1843 — an audit waits while a content-feed plugin re-checks every
+    // page; its progress is recorded for the editor, and the audit starts on
+    // the first tick after the last pass ends.
+    // Each audit against its own Stage (the draft feed's journal mark).
+    const held = await holdForFeed(deps, r.auditRunIds);
+    return r.auditRunIds.filter((id) => !held.has(id));
   },
 
   async giveUp(deps, subjectId, message) {

@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import {
-  indexCheckedQuery,
-  manifestFromDefinition,
-  type PluginAuditPageFacts,
-  type PluginContextTier1,
+import type {
+  PageOutputFacts,
+  PluginAuditPageFacts,
+  PluginContextTier1,
 } from "@caelo-cms/plugin-sdk";
-import seo from "../index.js";
 import {
+  authorPathsOf,
   graphNodes,
   mainNode,
   pageDataFindings,
-  STRUCTURED_DATA_AUDIT_RULE,
+  structuredDataAuditRule,
 } from "./data-rules.js";
-import type { SchemaMapping } from "./mapping.js";
+import { mappingOfRow, type SchemaMapping } from "./mapping.js";
 import { SCHEMA_TYPES } from "./types.js";
 
 const URL_ = "https://example.com";
@@ -275,47 +274,30 @@ describe("person and overview rules", () => {
 describe("the structured data rule family", () => {
   const ARTICLE = "00000000-0000-4000-8000-000000000001";
   const ANA = "00000000-0000-4000-8000-0000000000a1";
-  const RUN = "00000000-0000-4000-8000-0000000000ff";
-  const ctxOf = (noindexAuthor: boolean, mapped = true) => {
-    const calls: string[] = [];
-    const ctx = {
-      // The host's read rule applies: a read no index drives fails here (#1536).
-      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "adminSchema", {
-        list: async () =>
-          mapped
-            ? [
-                {
-                  id: "m1",
-                  page_type: "post",
-                  schema_type: "BlogPosting",
-                  roles: { authors: "prop:author" },
-                },
-              ]
-            : [],
-      }),
-      cms: {
-        call: async (op: string, input: { pageIds?: string[]; paths?: string[] }) => {
-          calls.push(op);
-          if (op === "pages_seo.overview") {
-            return {
-              pages: (input.pageIds ?? []).map((pageId) => ({
-                pageId,
-                path: pageId === ANA ? "/team/ana" : "/blog/x",
-                pageType: pageId === ANA ? "author" : "post",
-                noindex: pageId === ANA && noindexAuthor,
-              })),
-              nextCursor: null,
-            };
-          }
-          if (op === "quality_audits.staged_pages") {
-            return { pages: (input.paths ?? []).map(() => ({ pageId: ANA, path: "/team/ana" })) };
-          }
-          throw new Error(op);
-        },
-      },
-    } as unknown as PluginContextTier1;
-    return { ctx, calls };
+  const SITE = {
+    pages: [],
+    runId: "00000000-0000-4000-8000-0000000000ff",
+    pageUrlStyle: "directory" as const,
   };
+  const POST_MAPPING = mappingOfRow({
+    id: "m1",
+    page_type: "post",
+    schema_type: "BlogPosting",
+    roles: { authors: "prop:author" },
+  } as never);
+  /** The family with readers over a fixed page index: the author page, noindex or not. */
+  const familyWith = (noindexAuthor: boolean) => {
+    const asked: string[][] = [];
+    const rule = structuredDataAuditRule({
+      authorPaths: async () => ["/team/ana"],
+      pagesAt: async (_ctx, paths) => {
+        asked.push([...paths]);
+        return [{ pageId: ANA, path: "/team/ana", indexable: !noindexAuthor }];
+      },
+    });
+    return { rule, asked };
+  };
+  const ctx = {} as PluginContextTier1;
   const article = facts(
     "/blog/x",
     [
@@ -329,17 +311,20 @@ describe("the structured data rule family", () => {
     { pageId: ARTICLE, headings: [heading("Why we test")] as never },
   );
 
-  it("names a noindex author page once, on that page", async () => {
-    const found = await STRUCTURED_DATA_AUDIT_RULE.facts?.(ctxOf(true).ctx, {
-      facts: [article],
-      auditRunId: RUN,
-    });
+  it("names a noindex author page once, on that page (the whole-site part)", async () => {
+    // The feed keeps the authors each article names; the site part reads them.
+    expect(
+      authorPathsOf(
+        article,
+        { pageType: "post", noindex: false },
+        new Map([["post", POST_MAPPING]]),
+      ),
+    ).toEqual(["/team/ana"]);
+    const noindex = familyWith(true);
+    const found = await noindex.rule.site?.(ctx, SITE);
     expect(found?.map((f) => [f.rule, f.pageId])).toEqual([["author-page-noindex", ANA]]);
-    const open = await STRUCTURED_DATA_AUDIT_RULE.facts?.(ctxOf(false).ctx, {
-      facts: [article],
-      auditRunId: RUN,
-    });
-    expect(open).toEqual([]);
+    expect(noindex.asked).toEqual([["/team/ana"]]);
+    expect(await familyWith(false).rule.site?.(ctx, SITE)).toEqual([]);
   });
 
   // Pages of the other mapped types, through the family (it decides which
@@ -347,26 +332,14 @@ describe("the structured data rule family", () => {
   const familyCtx = (
     rows: { page_type: string; schema_type: string }[],
     info: Record<string, { pageType: string; noindex?: boolean }>,
-  ) =>
-    ({
-      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "adminSchema", {
-        list: async () => rows.map((r, i) => ({ id: `m${i}`, roles: {}, ...r })),
-      }),
-      cms: {
-        call: async (op: string, input: { pageIds?: string[] }) => {
-          if (op !== "pages_seo.overview") throw new Error(op);
-          return {
-            pages: (input.pageIds ?? []).flatMap((pageId) => {
-              const i = info[pageId];
-              return i
-                ? [{ pageId, path: "/p", pageType: i.pageType, noindex: i.noindex ?? false }]
-                : [];
-            }),
-            nextCursor: null,
-          };
-        },
-      },
-    }) as unknown as PluginContextTier1;
+  ) => ({
+    mappings: new Map(
+      rows.map(
+        (r, i) => [r.page_type, mappingOfRow({ id: `m${i}`, roles: {}, ...r } as never)] as const,
+      ),
+    ),
+    info,
+  });
   const TOPIC = "00000000-0000-4000-8000-0000000000c1";
   const emptyTopic = (over: Partial<PluginAuditPageFacts> = {}) =>
     facts("/topics/tea", [{ "@type": "CollectionPage", "@id": `${URL_}/topics/tea#webpage` }], {
@@ -377,10 +350,22 @@ describe("the structured data rule family", () => {
     familyCtx([{ page_type: "topic", schema_type: "CollectionPage" }], {
       [TOPIC]: { pageType: "topic", noindex },
     });
-  const run = async (ctx: PluginContextTier1, f: PluginAuditPageFacts) =>
-    ((await STRUCTURED_DATA_AUDIT_RULE.facts?.(ctx, { facts: [f], auditRunId: RUN })) ?? []).map(
-      (x) => x.rule,
-    );
+  const page = familyWith(false).rule.page;
+  const run = async (fam: ReturnType<typeof familyCtx>, f: PluginAuditPageFacts) =>
+    (
+      page?.(
+        {
+          audit: f,
+          output: {
+            pageId: f.pageId,
+            path: f.path,
+            pageType: fam.info[f.pageId]?.pageType ?? null,
+            noindex: fam.info[f.pageId]?.noindex ?? false,
+          } as unknown as PageOutputFacts,
+        },
+        { mappings: fam.mappings, topics: new Map() },
+      ) ?? []
+    ).map((x) => x.rule);
 
   it("judges an indexable empty overview, and none kept out of search (review #1)", async () => {
     expect(await run(topicCtx(), emptyTopic())).toEqual(["overview-empty"]);
@@ -453,10 +438,7 @@ describe("the structured data rule family", () => {
   });
 
   it("judges nothing on a site without a mapping", async () => {
-    const { ctx, calls } = ctxOf(true, false);
-    expect(
-      await STRUCTURED_DATA_AUDIT_RULE.facts?.(ctx, { facts: [article], auditRunId: RUN }),
-    ).toEqual([]);
-    expect(calls).toEqual([]);
+    expect(await run(familyCtx([], { [ARTICLE]: { pageType: "post" } }), article)).toEqual([]);
+    expect(authorPathsOf(article, { pageType: "post", noindex: false }, new Map())).toEqual([]);
   });
 });

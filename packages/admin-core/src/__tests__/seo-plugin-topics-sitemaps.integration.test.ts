@@ -4,8 +4,8 @@
  * #1759, #1761 — the shipped `seo` plugin's topic tools and its news and
  * video sitemaps against a real Postgres:
  *
- * - the page index the page-output observer keeps (fed here with the facts
- *   a Stage delivers) makes `list_topic_terms` suggest a topic page for a
+ * - the page index the content feed keeps (fed here by seo's full pass over
+ *   the staged page store, #1843) makes `list_topic_terms` suggest a topic page for a
  *   term on 5 published articles, and name a near-duplicate term with the
  *   term to keep;
  * - `merge_terms` re-tags the pages and redirects the merged term's topic
@@ -26,6 +26,7 @@ import {
   bootstrap,
   localBuildPluginServices,
   resetPluginHost,
+  runContentFeedPasses,
   runPluginOperation,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
@@ -37,11 +38,17 @@ import { buildRobotsTxtWithSitemap } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
+import { emptyAuditFacts } from "./fixtures/audit-facts.js";
 import { TEST_MEDIA_DIGEST } from "./fixtures/media-digest.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { wipeSeoPluginRows } from "./fixtures/seo-plugin-rows.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import {
+  clearStagedPageStore,
+  seedStageRun,
+  seedStoredPages,
+} from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -88,19 +95,12 @@ async function run<T>(name: string, input: unknown): Promise<T> {
   return r.value as T;
 }
 
-async function seo<T>(
-  operation: string,
-  args: unknown,
-  origin: "owner-panel" | "observer" = "owner-panel",
-): Promise<T> {
+async function seo<T>(operation: string, args: unknown): Promise<T> {
   const r = await runPluginOperation({
     pluginSlug: "seo",
     operationName: operation,
     args,
-    invocation:
-      origin === "observer"
-        ? { origin, actorId: SYSTEM_ID, stageRunId: crypto.randomUUID() }
-        : { origin, actorId: SYSTEM_ID },
+    invocation: { origin: "owner-panel", actorId: SYSTEM_ID },
   });
   if (!r.ok) throw new Error(`${operation}: ${r.error.kind}: ${r.error.message}`);
   return r.value as T;
@@ -144,6 +144,34 @@ async function page(
   ).pageId;
 }
 
+/**
+ * Puts pages into the staged page store as a Stage would read them
+ * (#1843): the facts, the hashes, and the store filled. Fixture SQL: no
+ * Stage builds these pages here.
+ */
+async function stagePages(pages: readonly PageOutputFacts[]): Promise<void> {
+  await sqlSystem(async (tx) => {
+    await clearStagedPageStore(tx);
+    await seedStoredPages(
+      tx,
+      await seedStageRun(tx, SYSTEM_ID),
+      pages.map((p) => {
+        const hash = createHash("sha256").update(JSON.stringify(p)).digest("hex");
+        return {
+          pageId: p.pageId,
+          sourceHash: hash,
+          factsHash: hash,
+          facts: p,
+          auditHash: hash,
+          audit: emptyAuditFacts(p.pageId, p.path),
+        };
+      }),
+    );
+    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${pages.length}, '{}'::jsonb)
+             ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
+  });
+}
+
 /** The facts a Stage would deliver of a published page. */
 function facts(
   pageId: string,
@@ -179,7 +207,7 @@ function facts(
       zone: "page",
       pluginSlug: null,
     })),
-    outputHash: pageId,
+    outputHash: createHash("sha256").update(pageId).digest("hex"),
   };
 }
 
@@ -346,28 +374,22 @@ beforeAll(async () => {
       },
     ],
   });
-  // What a Stage's page output delivers to the observer: the published articles.
-  await seo(
-    "observe_pages",
-    {
-      runId: "t1759",
-      pages: [
-        facts(ids.home, `/${PFX}-home`, [], [articles[0] as string]),
-        ...articles
-          .slice(0, 5)
-          .map((id, i) =>
-            facts(id, `/${PFX}-a${i}`, [vocab.seo], i === 0 ? [articles[1] as string] : []),
-          ),
-        facts(articles[5] as string, `/${PFX}-a5`, [vocab.seoTool]),
-        facts(articles[6] as string, `/${PFX}-a6`, [vocab.seoTools]),
-      ],
-      removed: [],
-      placementChanges: [],
-      final: true,
-      publishedPageCount: 8,
-    },
-    "observer",
-  );
+  // What a Stage reads of the published articles, kept in the staged page
+  // store; seo's full pass (#1843) delivers it, and core stores its rows.
+  const staged: PageOutputFacts[] = [
+    facts(ids.home, `/${PFX}-home`, [], [articles[0] as string]),
+    ...articles
+      .slice(0, 5)
+      .map((id, i) =>
+        facts(id, `/${PFX}-a${i}`, [vocab.seo], i === 0 ? [articles[1] as string] : []),
+      ),
+    facts(articles[5] as string, `/${PFX}-a5`, [vocab.seoTool]),
+    facts(articles[6] as string, `/${PFX}-a6`, [vocab.seoTools]),
+  ];
+  await stagePages(staged);
+  const pass = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(pass.failed).toEqual({});
+  expect(pass.finished).toContain("seo");
   await sqlSystem(async (tx) => {
     await tx`UPDATE site_defaults SET home_page_id = ${ids.home}::uuid WHERE id = 1`;
   });

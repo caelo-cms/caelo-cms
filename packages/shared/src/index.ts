@@ -33,6 +33,7 @@ export * from "./document-language.js";
 export * from "./edit-markers.js";
 export * from "./embedding-models.js";
 export * from "./escaped-line-breaks.js";
+export * from "./feed-wait.js";
 export * from "./font-assets.js";
 export * from "./font-axis-policy.js";
 export * from "./font-usage.js";

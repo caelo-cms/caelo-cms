@@ -34,3 +34,14 @@ export function transactionTag(holder: string): string {
   const printable = holder.replace(/[^\x20-\x7e]/g, "?");
   return `${STATEMENT_TAG_PREFIX}${printable}`.slice(0, MAX_APPLICATION_NAME);
 }
+
+/**
+ * #1843 — the `application_name` of a transaction its caller may cancel:
+ * the holder's tag and an id of its own (`caelo/plugin_storage.list#k3f9a2c1`),
+ * so a cancel names exactly this transaction's backend. The query index
+ * gate reads the holder before the `#`.
+ */
+export function cancellableTransactionTag(holder: string): string {
+  const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+  return `${transactionTag(holder).slice(0, MAX_APPLICATION_NAME - id.length - 1)}#${id}`;
+}

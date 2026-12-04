@@ -77,7 +77,7 @@ international-site 0.12.2 shipped a read by `address` alone on a table indexed `
 
 - `scripts/plugin-test-stores-index-checked.test.ts` parses every test in `packages/plugins/*`. It fails on an object literal that defines `list` (as a property, a method or a shorthand) and is not handed to `indexCheckedQuery`, and on an assignment to `<handle>.list`, which would replace a checked `list` later.
 - `packages/admin-core/src/__tests__/plugin-indexes-shipped.integration.test.ts` provisions every shipped plugin and checks that `declaredIndexLeads` matches what the catalog holds for each table, so the unit-tier check refuses exactly what the host refuses. It also plans each listed read shape with sequential scans off.
-- The integration tests that run two plugins together (for example `consent-category-translation.integration.test.ts`, which calls `audit_findings` with a plugin text in the store) reach the reads only another plugin's data triggers.
+- The integration tests that run two plugins together (for example `consent-category-translation.integration.test.ts`, which calls international-site's `site_audit` with a plugin text in the store) reach the reads only another plugin's data triggers.
 
 A read that no test reaches is still unchecked. Each new read gets a unit test through a checked fake.
 

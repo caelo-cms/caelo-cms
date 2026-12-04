@@ -33,7 +33,12 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
+import {
+  bootstrap,
+  drainChangeConsumers,
+  resetPluginHost,
+  runPluginOperation,
+} from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -251,6 +256,24 @@ async function intl<T>(operationName: string, args: unknown = {}): Promise<T> {
   });
   if (!r.ok) throw new Error(`${operationName}: ${r.error.kind}: ${r.error.message}`);
   return r.value as T;
+}
+
+/**
+ * The plugin's derived state judged again over every page: the draft
+ * feed's full pass (#1843), asked for and run to its end.
+ */
+async function fullPass(): Promise<void> {
+  await sqlSystem(
+    (tx) => tx`
+      UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+       WHERE plugin_id = (SELECT id FROM plugins WHERE slug = 'international-site')`,
+  );
+  for (let round = 0; round < 40; round++) {
+    const reports = await drainChangeConsumers({ adapter, registry });
+    for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    if (reports.every((r) => !r.more && !r.rebuilding)) return;
+  }
+  throw new Error("the draft feed did not settle in 40 drains");
 }
 
 async function intlError(operationName: string, args: unknown): Promise<string> {
@@ -913,7 +936,7 @@ describe("#1819 — a variant translated before properties joined the page's fin
     });
     await sysOp("pages.update", { pageId: deFaq, properties: { note: "Hinweis" } });
     await sysOp("pages.update", { pageId: enFaq, properties: { note: "Note" } });
-    await intl("rebuild_translation_staleness");
+    await fullPass();
     const adopted = await variantRow(enFaq);
     expect(adopted?.translation_status).toBe("up_to_date");
     expect(adopted?.source_hash).not.toBe(before?.source_hash);
@@ -925,7 +948,7 @@ describe("#1819 — a variant translated before properties joined the page's fin
         tx`UPDATE plugin_international_site.page_variants SET source_hash = ${before?.source_hash ?? ""}
            WHERE id = ${adopted?.id ?? ""}::uuid`,
     );
-    await intl("rebuild_translation_staleness");
+    await fullPass();
     expect((await variantRow(enFaq))?.translation_status).toBe("needs_update");
   }, 120_000);
 });

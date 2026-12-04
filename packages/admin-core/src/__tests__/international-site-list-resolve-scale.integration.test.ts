@@ -43,6 +43,7 @@ import { type DeployTarget, generateSite, pageOutputPath } from "@caelo-cms/stat
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { adoptTemplateIntoHomePageType } from "./_template-page-type.js";
+import { withBuildRun } from "./fixtures/build-run.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
@@ -209,7 +210,6 @@ const buildRoots: string[] = [];
 async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
   const root = mkdtempSync(join(tmpdir(), "caelo-t1307-"));
   buildRoots.push(root);
-  const runId = crypto.randomUUID();
   const target: DeployTarget = {
     id: "00000000-0000-0000-0000-0000000013d7",
     name: "staging",
@@ -220,17 +220,20 @@ async function build(): Promise<{ dir: string; calls: ListResolveCall[] }> {
     pageUrlStyle: "directory",
   };
   calls.length = 0;
-  await adapter.withAdminTransaction(SYS, (tx) =>
-    generateSite({
-      publishAt: new Date().toISOString(),
-      tx,
-      plugins: localBuildPluginServices,
-      target,
-      runId,
-      repoRoot: root,
-    }),
-  );
-  return { dir: join(root, "out", "builds", runId), calls: [...calls] };
+  // In a run of the staging target, as the admin builds (fixtures/build-run.ts).
+  return withBuildRun(ADMIN_URL as string, SYSTEM_ACTOR_ID, "staging", async (runId) => {
+    await adapter.withAdminTransaction(SYS, (tx) =>
+      generateSite({
+        publishAt: new Date().toISOString(),
+        tx,
+        plugins: localBuildPluginServices,
+        target,
+        runId,
+        repoRoot: root,
+      }),
+    );
+    return { dir: join(root, "out", "builds", runId), calls: [...calls] };
+  });
 }
 
 /** Site-wide reads a batch call must not repeat (FIXME(#1269) in the rows-read gate). */

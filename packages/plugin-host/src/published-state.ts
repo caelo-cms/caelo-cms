@@ -249,6 +249,11 @@ export function makeProjectedAdminQuery(
       `${label}.${method}: the public side cannot write private storage — write from a chat tool, the Owner panel, a worker or onActivate`,
     );
   };
+  const readOnlyList = (method: string) => async (): Promise<never> => {
+    throw new Error(
+      `${label}.${method}: the public side reads the visitor projection with list (filtered, at most 1000 rows)`,
+    );
+  };
   function columnsOf(table: string): Set<string> {
     const cols = projection[table];
     if (!cols) {
@@ -316,6 +321,14 @@ export function makeProjectedAdminQuery(
     delete: refuse("delete"),
     compareAndSwap: refuse("compareAndSwap"),
     upsert: refuse("upsert"),
+    // #1843 — the visitor projection is read with `list`, filtered here;
+    // the bulk reads page private storage, which the public side lacks.
+    readAll: readOnlyList("readAll"),
+    readByKeys: readOnlyList("readByKeys"),
+    distinct: readOnlyList("distinct"),
+    insertMany: refuse("insertMany"),
+    upsertMany: refuse("upsertMany"),
+    deleteMany: refuse("deleteMany"),
   };
 }
 

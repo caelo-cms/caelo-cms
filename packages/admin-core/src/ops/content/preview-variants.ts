@@ -58,13 +58,47 @@ export interface PreviewContentVariants {
   readonly markers: readonly string[];
 }
 
-function fieldList(raw: unknown): { name: string; kind: string; default?: unknown }[] {
+interface PlacedField {
+  name: string;
+  kind: string;
+  default?: unknown;
+  listType?: string;
+  bind?: "local" | "shared" | "source";
+}
+
+function fieldList(raw: unknown): PlacedField[] {
   if (!Array.isArray(raw)) return [];
   return raw
-    .filter((f): f is { name: string; kind?: string; default?: unknown } => {
-      return !!f && typeof f === "object" && typeof (f as { name?: unknown }).name === "string";
-    })
-    .map((f) => ({ name: f.name, kind: f.kind ?? "text", default: f.default }));
+    .filter(
+      (
+        f,
+      ): f is {
+        name: string;
+        kind?: string;
+        default?: unknown;
+        listType?: unknown;
+        bind?: unknown;
+      } => {
+        return !!f && typeof f === "object" && typeof (f as { name?: unknown }).name === "string";
+      },
+    )
+    .map((f) => ({
+      name: f.name,
+      kind: f.kind ?? "text",
+      default: f.default,
+      ...(typeof f.listType === "string" ? { listType: f.listType } : {}),
+      ...(f.bind === "local" || f.bind === "shared" || f.bind === "source" ? { bind: f.bind } : {}),
+    }));
+}
+
+/** A field as the content-variants point hands it over: a list field with its type and binding. */
+function pointField(f: PlacedField): ContentVariantPlacement["fields"][number] {
+  return {
+    name: f.name,
+    kind: f.kind,
+    ...(f.listType !== undefined ? { listType: f.listType } : {}),
+    ...(f.bind !== undefined ? { bind: f.bind } : {}),
+  };
 }
 
 function defaults(raw: unknown): Record<string, unknown> {
@@ -153,7 +187,7 @@ export async function askContentVariants(
       moduleName: r.display_name,
       contentInstanceId: null,
       shared: true,
-      fields: fieldList(r.fields).map((f) => ({ name: f.name, kind: f.kind })),
+      fields: fieldList(r.fields).map(pointField),
       values: defaults(r.fields),
     });
   }
@@ -175,7 +209,7 @@ export async function askContentVariants(
       moduleName: m.display_name,
       contentInstanceId: binding.contentInstanceId,
       shared: binding.synced,
-      fields: fieldList(m.fields).map((f) => ({ name: f.name, kind: f.kind })),
+      fields: fieldList(m.fields).map(pointField),
       values: {
         ...defaults(m.fields),
         ...(input.valuesByInstance.get(binding.contentInstanceId) ?? {}),

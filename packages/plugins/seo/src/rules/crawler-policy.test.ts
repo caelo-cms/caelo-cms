@@ -210,7 +210,11 @@ describe("describeCrawlerPolicy and contradictions", () => {
         }),
       },
     } as unknown as PluginContextTier1;
-    const findings = await CRAWLER_POLICY_AUDIT_RULE.site?.(ctx, { pages: [], runId: undefined });
+    const findings = await CRAWLER_POLICY_AUDIT_RULE.site?.(ctx, {
+      pages: [],
+      runId: "00000000-0000-4000-8000-0000000000aa",
+      pageUrlStyle: "directory",
+    });
     expect(findings).toHaveLength(1);
     expect(findings?.[0]).toMatchObject({
       rule: "crawler-policy-contradiction",

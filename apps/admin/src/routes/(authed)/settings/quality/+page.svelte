@@ -1,6 +1,6 @@
 <script lang="ts">
   // SPDX-License-Identifier: MPL-2.0
-  import { withoutSiteDataMarkers } from "@caelo-cms/shared";
+  import { describeFeedWait, withoutSiteDataMarkers } from "@caelo-cms/shared";
   import { Gauge } from "lucide-svelte";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { acceptedValue, groupLiveAcceptances } from "#lib/quality-acceptance-groups.js";
@@ -131,6 +131,12 @@
               .pagesChecked} page(s).
           {/if}
           {#if run.errorMessage}<br />Failed: {run.errorMessage}{/if}
+          {#if run.feedWait && run.feedWait.length > 0}
+            <!-- #1843 — a plugin re-checking every page holds the audit. -->
+            <br /><span data-testid="quality-audit-feed-wait"
+              >Waits for {describeFeedWait(run.feedWait)}; it starts on its own when that is done.</span
+            >
+          {/if}
         </CardDescription>
       </CardHeader>
       <CardContent class="space-y-4 text-sm">
@@ -271,6 +277,9 @@
                 </TableCell>
                 <TableCell class="max-w-96 truncate text-xs" title={r.errorMessage ?? ""}>
                   {r.errorMessage ??
+                    (r.feedWait && r.feedWait.length > 0
+                      ? `Waits for ${describeFeedWait(r.feedWait)}`
+                      : null) ??
                     (r.classification.auditNeeded
                       ? r.classification.reasons.map((x) => x.rule).join(", ")
                       : "page checks only")}

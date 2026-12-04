@@ -82,11 +82,12 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   Record<PluginCapability, ReadonlyArray<keyof PluginManifest>>
 > = Object.freeze({
   cms_admin: [],
-  cms_admin_schema: ["adminSchema"],
+  cms_admin_schema: ["adminSchema", "renderOwnRows"],
   ai_provider: [],
   chat_runner_tools: ["tools"],
   background_workers: ["workers"],
-  change_journal: ["changeConsumer"],
+  // #1843 — the draft subscriptions of `contentFeed` need it, not the whole field.
+  change_journal: [],
   email: ["mailTemplates", "mailUnsubscribe"],
   head_contributions: ["contributes", "hasShareImages"],
   url_slots: ["urlContributions", "urlTables"],
@@ -102,7 +103,7 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   content_variants: ["hasContentVariants"],
   link_resolve: ["hasLinkResolve", "linkResolveReads"],
   consent_provider: [],
-  page_output: ["pageOutputObserver"],
+  page_output: ["contentFeed"],
   collections: ["collections", "collectionOperations"],
   batch_jobs: ["batchOperations"],
   visitor_ai: ["aiChatOperations"],

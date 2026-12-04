@@ -38,6 +38,8 @@ export interface ReleaseApproval {
   changes: ManifestChange[] | null;
   /** What the release differs in when it lists no permission and no change; null otherwise. */
   unchangedSummary: string | null;
+  /** #1845 — what its content-feed handlers read per page, as CI measured this release; empty without one. */
+  costPerPage: string[];
 }
 
 /** An installed package waiting for review. */

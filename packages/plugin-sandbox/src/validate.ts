@@ -193,6 +193,8 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
 // ---------------------------------------------------------------------------
 
 export type ValidationFailureKind =
+  /** #1843 — a writing hint, never a failure (`ValidationResult.warnings`). */
+  | "fetch-in-loop"
   | "manifest-shape"
   | "manifest-tier-mismatch"
   | "manifest-tier2-cap-leak"
@@ -227,6 +229,12 @@ export interface ValidationResult {
   readonly ok: boolean;
   readonly failures: ReadonlyArray<ValidationFailure>;
   readonly manifest: PluginManifest | null;
+  /**
+   * #1843 — writing hints that refuse nothing (a fetch inside a loop): the
+   * measurement before activation decides; the hint says what to write
+   * instead before it has to.
+   */
+  readonly warnings: ReadonlyArray<ValidationFailure>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1191,62 @@ export function validatePlugin(opts: {
     source: opts.source,
   });
   const all = [...manifestFailures, ...sourceFailures];
-  return { ok: all.length === 0, failures: all, manifest };
+  return { ok: all.length === 0, failures: all, manifest, warnings: fetchInLoopHints(opts.source) };
+}
+
+/** Storage and core reads a call names by its method (`ctx.adminQuery.list`, `ctx.cms.call`, …). */
+const FETCHES = new Set(["list", "readAll", "readByKeys", "distinct", "get", "getMany", "call"]);
+const FETCH_HANDLES = new Set(["adminQuery", "cms", "query", "pages", "anchors"]);
+const LOOPS = new Set([
+  "ForStatement",
+  "ForOfStatement",
+  "ForInStatement",
+  "WhileStatement",
+  "DoWhileStatement",
+]);
+const ITERATING = new Set(["map", "forEach", "flatMap", "filter", "reduce", "some", "every"]);
+
+/**
+ * #1843 — the AI's writing hint (decision 5: no rule list, the measurement
+ * decides): a read of storage or core data inside a loop or an iterating
+ * callback costs one round trip per item, and per page when the loop walks
+ * pages. A content-feed handler gets its pages' rows handed over; other
+ * code reads in bulk. Refuses nothing.
+ */
+export function fetchInLoopHints(source: string): ValidationFailure[] {
+  let ast: unknown;
+  try {
+    const parsed = parseSync("plugin.ts", source, { sourceType: "module" });
+    if (parsed.errors.length > 0) return [];
+    ast = parsed.program;
+  } catch {
+    return [];
+  }
+  const found = new Set<string>();
+  walk(ast, (node, parents) => {
+    const n = node as {
+      type?: string;
+      callee?: { type?: string; property?: { name?: string }; object?: unknown };
+    };
+    if (n.type !== "CallExpression" || n.callee?.type !== "MemberExpression") return;
+    const method = n.callee.property?.name;
+    const owner =
+      (n.callee.object as { property?: { name?: string }; name?: string } | undefined) ?? {};
+    const handle = owner.property?.name ?? owner.name;
+    if (!method || !FETCHES.has(method) || !handle || !FETCH_HANDLES.has(handle)) return;
+    const inLoop = parents.some((p) => {
+      const parent = p as { type?: string; callee?: { property?: { name?: string } } };
+      return (
+        (parent.type !== undefined && LOOPS.has(parent.type)) ||
+        (parent.type === "CallExpression" && ITERATING.has(parent.callee?.property?.name ?? ""))
+      );
+    });
+    if (inLoop) found.add(`${handle}.${method}`);
+  });
+  return [...found].sort().map((call) => ({
+    kind: "fetch-in-loop",
+    hint: `${call} runs inside a loop: that is one read per item, and per page when the loop walks pages, so its cost grows with the site and the measurement before activation refuses a feed handler whose cost per page grows. Read once for all items instead: readByKeys with every key, readAll once per call, or in a content-feed handler subscribe (ownRows keyed to the pages, runInputs.ownTables) or name what you need in the answer's needs.`,
+  }));
 }
 
 // ---------------------------------------------------------------------------

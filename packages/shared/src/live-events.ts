@@ -100,6 +100,8 @@ const EXACT: Readonly<Record<string, readonly LiveTopic[]>> = {
   "plugins.disable": ["pending"],
   "plugins.activate": ["pending"],
   "plugins.stage_installation": ["pending"],
+  "plugins.stage_installation_version": ["pending"],
+  "plugins.record_installation_cost": ["pending"],
   "plugins.reject": ["pending"],
   "plugins.execute_activation": ["pending"],
   "plugins.finalize_installation": ["pending"],

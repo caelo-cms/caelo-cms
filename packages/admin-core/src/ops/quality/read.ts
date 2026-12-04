@@ -38,6 +38,7 @@ import {
   problemSchema,
   stageClassificationSchema,
 } from "./_shared.js";
+import { type FeedWaitEntry, feedWaitEntrySchema } from "./feed-wait.js";
 import { loadAcceptances } from "./gate-loader.js";
 import { loadPreviousScores } from "./previous-scores.js";
 
@@ -72,6 +73,11 @@ export const runSummarySchema = z.object({
   stagedBy: stagedBySchema.nullable(),
   /** An editor's recorded "publish anyway" over this failed audit. */
   publishOverride: z.object({ by: z.string(), reason: z.string(), at: z.string() }).nullable(),
+  /**
+   * #1843 — a queued audit waits for these content-feed plugins, which
+   * re-check every page (their full pass); null when it waits for none.
+   */
+  feedWait: z.array(feedWaitEntrySchema).nullable(),
 });
 
 export type RunSummary = z.infer<typeof runSummarySchema>;
@@ -97,6 +103,7 @@ export interface RunDbRow {
   publish_override_reason: string | null;
   publish_override_at: string | Date | null;
   checks: unknown;
+  feed_wait: FeedWaitEntry[] | null;
 }
 
 export const RUN_COLUMNS = sql`
@@ -105,7 +112,7 @@ export const RUN_COLUMNS = sql`
   cardinality(q.target_page_ids) AS page_count, q.problem_count, q.base_url,
   q.error_code, q.error_message, q.created_at, q.started_at, q.finished_at,
   q.fix_round, q.retry_of::text AS retry_of, q.staged_by, q.publish_override_by::text AS publish_override_by,
-  q.publish_override_reason, q.publish_override_at, q.checks`;
+  q.publish_override_reason, q.publish_override_at, q.checks, q.feed_wait`;
 
 /** `quality_audit_runs.checks` as the read surfaces show it (`readStoredRan`). */
 export function storedChecks(stored: unknown): RunChecksSummary | null {
@@ -148,6 +155,7 @@ export function toRunSummary(r: RunDbRow): RunSummary {
             at: iso(r.publish_override_at),
           }
         : null,
+    feedWait: r.status === "queued" ? (r.feed_wait ?? null) : null,
   };
 }
 

@@ -62,7 +62,8 @@ describe("configuration and collections through the sandbox (#1645, #1648)", () 
     const ctx: PluginContext = {
       ...context,
       invocation: {
-        origin: "observer",
+        origin: "feed",
+        feed: "stage",
         actorId: "system",
         stageRunId: "33333333-3333-4333-8333-333333333333",
       },
@@ -623,7 +624,7 @@ describe("why a child exited", () => {
   });
 });
 
-describe("ctx.cms and ctx.changes through the sandbox (#1729)", () => {
+describe("ctx.cms through the sandbox (#1729)", () => {
   it("carries cms.call to the host handle and refuses what the wire cannot name or carry", async () => {
     const calls: unknown[][] = [];
     const cms = {
@@ -658,19 +659,10 @@ describe("ctx.cms and ctx.changes through the sandbox (#1729)", () => {
     expect(calls.map((c) => c[0])).toEqual(["pages.get", "pages.list"]);
   });
 
-  it("gives no ctx.cms or ctx.changes without the host handles", async () => {
+  it("gives no ctx.cms without the host handle, and no ctx.changes at all (#1843)", async () => {
     expect(await invoke(`return [typeof ctx.cms, typeof ctx.changes]`)).toEqual([
       "undefined",
       "undefined",
     ]);
-  });
-
-  it("answers ctx.changes.cursorState() from the host handle, with no arguments", async () => {
-    const changes = { cursorState: async () => ({ continuous: true }) };
-    expect(
-      await invoke(`return ctx.changes.cursorState()`, {
-        context: { ...context, changes } as PluginContext,
-      }),
-    ).toEqual({ continuous: true });
   });
 });
