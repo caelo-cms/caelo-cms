@@ -669,9 +669,9 @@ export const startPluginDataOp = defineOperation({
 
     // #1008 — re-render only plugins that run; their marks wait otherwise.
     // #1845 review — one that runs without a field #1843 removed renders:
-    // its bake regions come from its render points, which run, so visitors
-    // keep getting its data (an approved comment); only Publish live waits
-    // for its new version.
+    // its regions show its declared page data, which no plugin code reads,
+    // so visitors keep getting its data (an approved comment); only Publish
+    // live waits for its new version.
     const problems = new Map(
       (await activePluginProblems(tx))
         .filter((p) => p.kind !== "runs_without")

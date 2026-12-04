@@ -81,11 +81,11 @@ export function runsWithoutReason(removed: readonly RemovedDeclaration[]): strin
         ]
       : []),
   ];
-  // What it renders from rows those kept current (its page output, its
-  // baked data) shows them as they were when they stopped.
+  // What it shows from rows those kept current (its page data) shows them
+  // as they were when they stopped.
   const stale =
     removed.includes("changeConsumer") || removed.includes("pageOutputObserver")
-      ? "What it shows from those rows (its page output, its baked data) stays as it was until then. "
+      ? "What it shows from those rows (its page data) stays as it was until then. "
       : "";
   return (
     `its approved release declares ${fields}, which Caelo removed (#1843), so it runs without ${lacks}. ${stale}` +
