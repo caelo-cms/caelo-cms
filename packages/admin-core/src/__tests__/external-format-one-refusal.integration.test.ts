@@ -11,6 +11,9 @@
  *   stops at its next load, loudly: the load error is recorded as the
  *   plugin's (class `plugin`, no bug-intake report), its status stays the
  *   Owner's (#1008), and nothing of it runs.
+ * - So does one approved before #1843 that still declares the removed
+ *   `changeConsumer`, `pageOutputObserver` and `auditFindingsOperation`:
+ *   it is of format 1, and no part of it runs without the rest.
  * - A format-1 update an older release staged (inserted by SQL: staged
  *   artifacts are immutable) is listed with the installation reviews
  *   (Settings → Plugins → Installations reads them) and refused with the
@@ -71,6 +74,30 @@ const { manifestFormat: _f, tables: _t, ...rest } = manifest;
 const formatOne = { ...rest, schema: {}, adminSchema: { notes: { body: "text" } } };
 
 const REBUILD = "manifest format 1: rebuild this plugin against the current @caelo-cms/plugin-sdk";
+
+/** The same package as a release before #1843 approved it, with the fields #1843 removed. */
+const beforeFeed = {
+  ...formatOne,
+  changeConsumer: {
+    operationName: "ping",
+    rebuildOperationName: "ping",
+    kinds: ["page"],
+    ownTables: ["notes"],
+    lines: "main",
+  },
+  auditFindingsOperation: "ping",
+  pageOutputObserver: { operation: "ping" },
+};
+
+/** The plugin row's status and the load errors recorded for it. */
+async function statusAndErrors() {
+  return (await sqlSystem(
+    (tx) =>
+      tx`SELECT p.status, e.phase, e.error_class, e.message
+           FROM plugins p JOIN plugin_errors e ON e.plugin_slug = p.slug
+          WHERE p.slug = ${SLUG}`,
+  )) as unknown as { status: string; phase: string; error_class: string; message: string }[];
+}
 
 async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
   const sql = new SQL(process.env.ADMIN_DATABASE_URL as string);
@@ -134,13 +161,7 @@ describe("#1895 — a manifest of format 1 is refused with the rebuild", () => {
     expect(reloaded.reason).toContain(REBUILD);
     expect(loadedPlugins.bySlug(SLUG)).toBeUndefined();
 
-    const rows = (await sqlSystem(
-      (tx) =>
-        tx`SELECT p.status, e.phase, e.error_class, e.message
-             FROM plugins p JOIN plugin_errors e ON e.plugin_slug = p.slug
-            WHERE p.slug = ${SLUG}`,
-    )) as unknown as { status: string; phase: string; error_class: string; message: string }[];
-    const [row] = rows;
+    const [row] = await statusAndErrors();
     // Recorded for the Owner, never switched off by the host (#1008).
     expect(row?.status).toBe("active");
     expect(row?.phase).toBe("verify");
@@ -148,6 +169,32 @@ describe("#1895 — a manifest of format 1 is refused with the rebuild", () => {
     expect(row?.error_class).toBe("plugin");
     expect(row?.message).toContain(REBUILD);
     expect(row?.message).toContain("submit_plugin");
+  }, 120_000);
+
+  it("one approved before #1843 with its removed fields stops the same way, never running without them", async () => {
+    // Runs after the test above: the plugin is installed, active, not loaded.
+    await sqlSystem(async (tx) => {
+      await tx`DELETE FROM plugin_errors WHERE plugin_slug = ${SLUG}`;
+      await tx`UPDATE plugins SET manifest_json = (${JSON.stringify(beforeFeed)}::text)::jsonb
+                WHERE slug = ${SLUG}`;
+    });
+
+    const reloaded = await loadActivatedPlugin(SLUG);
+    expect(reloaded.loaded).toBe(false);
+    expect(reloaded.reason).toContain(REBUILD);
+    expect(loadedPlugins.bySlug(SLUG)).toBeUndefined();
+
+    const rows = await statusAndErrors();
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    expect(row?.status).toBe("active");
+    expect(row?.phase).toBe("verify");
+    expect(row?.error_class).toBe("plugin");
+    expect(row?.message).toContain(REBUILD);
+    expect(row?.message).toContain("submit_plugin");
+    // One issue, the rebuild: the removed fields are not listed one by one.
+    for (const field of ["changeConsumer", "pageOutputObserver", "auditFindingsOperation"])
+      expect(row?.message).not.toContain(field);
   }, 120_000);
 
   it("the reviews list such an artifact as refused with the rebuild, and approving one is refused", async () => {

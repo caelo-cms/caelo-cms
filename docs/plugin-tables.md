@@ -53,7 +53,11 @@ its status stays the Owner's (#1008), and the message names the rebuild
 and `submit_plugin` (`ExternalDeclarationUnavailableError`). The
 installation reviews and Settings → Plugins → Installations list such a
 package as refused with the same text (`storedManifestOf`), and approving
-it is refused. A shipped plugin is rebuilt with its release.
+it is refused. That includes a release approved before #1843 that still
+declares `changeConsumer`, `pageOutputObserver` or
+`auditFindingsOperation`: it is of format 1, so nothing of it runs (no
+part of a release ever runs without the rest). A shipped plugin is
+rebuilt with its release.
 
 ## 2. Tables
 

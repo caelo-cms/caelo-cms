@@ -9,7 +9,6 @@ import {
   measureSubmittedFeedCost,
   requirementsMessage,
   storedManifestOf,
-  withoutRemovedDeclarations,
 } from "@caelo-cms/plugin-host";
 import {
   externalArtifactDigest,
@@ -604,11 +603,7 @@ export const getApprovedPluginInstallationOp = defineOperation({
     const grants = (await tx.execute(
       sql`SELECT id::text AS id, capability FROM plugin_capability_grants WHERE plugin_id=${row.plugin_id}::uuid AND artifact_digest=${row.artifact_digest} AND revoked_at IS NULL ORDER BY id`,
     )) as unknown as { id: string; capability: z.infer<typeof pluginCapability> }[];
-    // #1845 — the running artifact may still declare a field #1843
-    // removed; it runs without it (plugin-host removed-declarations.ts).
-    const stored = storedManifestOf(
-      row.status === "active" ? withoutRemovedDeclarations(row.manifest_json) : row.manifest_json,
-    );
+    const stored = storedManifestOf(row.manifest_json);
     if (!stored.ok)
       return err({
         kind: "HandlerError",

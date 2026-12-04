@@ -80,8 +80,6 @@ export function healthProblem(h: PluginListRow["health"]): string {
   }
   // Epic #1893 — a failed collect, a backlog, a closed daily door.
   parts.push(...collectTableProblems(h.collectTables ?? []));
-  // #1845 — for as long as its running release declares them.
-  if (h.runsWithout) parts.push(`Publish live refuses: ${h.runsWithout.reason}`);
   return parts.join("; ");
 }
 
@@ -100,8 +98,6 @@ interface PluginListRow {
     consumerBackoff: { consecutiveFailures: number; nextRetryAt: string } | null;
     unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
     collectTables?: PluginCollectTableHealth[];
-    /** #1845 — `plugins.list` always reports it; optional in this narrowed view. */
-    runsWithout?: { declarations: string[]; reason: string } | null;
   };
   requiresPlugins: string[];
   requiredBy: string[];

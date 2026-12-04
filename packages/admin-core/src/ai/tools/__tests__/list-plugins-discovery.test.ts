@@ -182,23 +182,6 @@ describe("list_plugins — plugins found but not verified", () => {
     ).toBe(
       "worker weekly_digest off the schedule: its cron \"0 0 * * SUN6\" does not parse (CronPattern: Syntax error, a month or day name has to stand alone ('SUN6')); the plugin's other workers run, this one only after a release fixes the pattern",
     );
-    // #1845 — a running plugin whose release declares removed fields says
-    // what it lacks and that Publish live refuses, for as long as it does.
-    expect(
-      healthProblem({
-        state: "running",
-        awaitingCapabilities: [],
-        awaitingRelease: false,
-        awaitingManifestDigest: null,
-        problem: null,
-        consumerBackoff: null,
-        unscheduledWorkers: [],
-        runsWithout: {
-          declarations: ["changeConsumer"],
-          reason: "its approved release declares …",
-        },
-      }),
-    ).toBe("Publish live refuses: its approved release declares …");
     const r = await listPluginsTool.handler(
       AI,
       {} as never,
