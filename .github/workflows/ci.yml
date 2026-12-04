@@ -96,6 +96,12 @@ jobs:
         run: bun scripts/release.ts --check
 
       - name: Typecheck
+        # `tsc -b` checks every project in one process and keeps what it
+        # loaded: at the content feed (#1845) and the incremental Stage
+        # (#1927) its heap passed node's default of about 4 GB (a forced
+        # root build peaks at 4.3 GB RSS). The runner has 16 GB.
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: bun run typecheck
 
       - name: License check (MPL-2.0 compatibility)
@@ -229,7 +235,9 @@ jobs:
         # The tests load built package outputs — every shipped plugin's
         # `dist/` (shipped-plugins-validate, public-surface) among them —
         # which `bun run typecheck` built when it ran in this job; it runs
-        # in `lint` now, on another runner.
+        # in `lint` now, on another runner. The heap as in `lint` (Typecheck).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: bunx tsc -b
 
       - name: Test (this shard's files; raw coverage, no gate)
