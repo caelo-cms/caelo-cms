@@ -29,7 +29,6 @@ import {
   emailDeliveryProblem,
   inactiveRequiredPlugins,
   loadedPlugins,
-  removedDeclarationsOf,
   requiredPluginsOf,
   requirementsMessage,
   unapprovedCapabilities,
@@ -200,9 +199,6 @@ function healthInputs(rows: readonly PluginDb[]) {
     unapprovedCapabilities: unapprovedOf(r),
     releaseUnapproved: releaseUnapprovedOf(r),
     manifestDigest: approvedDigestOf(r),
-    // #1845 — an installed plugin's running release; a shipped plugin's
-    // manifest is this release's own, which cannot declare them.
-    runsWithout: r.tier === 2 ? removedDeclarationsOf(r.manifest_json) : [],
   }));
 }
 

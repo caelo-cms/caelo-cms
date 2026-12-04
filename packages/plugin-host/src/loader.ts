@@ -90,13 +90,6 @@ import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
 import { applyReleasePreapproval } from "./release-preapproval.js";
 import {
-  noteRunsWithout,
-  RemovedDeclarationsError,
-  removedDeclarationsOf,
-  resetRunsWithout,
-  withoutRemovedDeclarations,
-} from "./removed-declarations.js";
-import {
   configureRuntimeHeartbeat,
   inPhase,
   PluginLoadError,
@@ -672,21 +665,6 @@ async function loadTier2Row(
   // configuration's defaults and `$onActivate` register as for a shipped one.
   await registerPluginSurfaces(lp, opts);
   notifyPluginRegistered(lp);
-  // #1845 — a release approved before #1843 may still declare a field it
-  // removed: the plugin runs without it, and every load records that, with
-  // the next step, for the Owner and the Publish live gate.
-  const removed = removedDeclarationsOf(row.manifest_json);
-  noteRunsWithout(row.slug, removed);
-  if (removed.length > 0) {
-    await recordPluginError({
-      infra: opts.infra,
-      systemActorId: opts.systemActorId,
-      slug: row.slug,
-      pluginId: row.id,
-      phase: "register",
-      error: new RemovedDeclarationsError(removed),
-    });
-  }
 }
 
 interface LoadOpts {
@@ -910,14 +888,7 @@ export async function activateApprovedExternalPlugin(
       previousManifest: unknown;
       grantIds: string[];
     };
-    // #1845 — a running artifact may still declare a field #1843 removed:
-    // it runs without it (removed-declarations.ts). One not running yet was
-    // staged under the SDK that refuses them.
-    const manifest = pluginManifest.parse(
-      artifact.status === "active"
-        ? withoutRemovedDeclarations(artifact.manifest)
-        : artifact.manifest,
-    );
+    const manifest = pluginManifest.parse(artifact.manifest);
     // #1729 — only capabilities the status record marks brokered; the
     // installation policy refused the rest at staging and approval already.
     for (const capability of manifest.requestedCapabilities ?? []) {
@@ -1897,7 +1868,6 @@ export function resetPluginHost(): void {
   // disable() doesn't leak into the next fixture.
   resetDisabledSet();
   resetLocalLoadOutcomes();
-  resetRunsWithout();
   stopRuntimeHeartbeat();
   resetPluginRuntimeStats();
 }

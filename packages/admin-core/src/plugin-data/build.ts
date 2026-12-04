@@ -668,15 +668,7 @@ export const startPluginDataOp = defineOperation({
     if (targets.length === 0) return done("blocked", "no production deploy target is configured");
 
     // #1008 — re-render only plugins that run; their marks wait otherwise.
-    // #1845 review — one that runs without a field #1843 removed renders:
-    // its regions show its declared page data, which no plugin code reads,
-    // so visitors keep getting its data (an approved comment); only Publish
-    // live waits for its new version.
-    const problems = new Map(
-      (await activePluginProblems(tx))
-        .filter((p) => p.kind !== "runs_without")
-        .map((p) => [p.slug, p.reason]),
-    );
+    const problems = new Map((await activePluginProblems(tx)).map((p) => [p.slug, p.reason]));
     const eligible = new Map<string, Omit<RenderablePlugin, "pages">>();
     const waiting: string[] = [];
     for (const { plugin_id: pluginId } of pendingPlugins) {

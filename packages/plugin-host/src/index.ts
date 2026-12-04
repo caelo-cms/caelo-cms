@@ -430,16 +430,6 @@ export {
   resetPluginHostSync,
   syncPluginHost,
 } from "./reconcile.js";
-// #1845 — an approved release that still declares a field #1843 removed runs without it.
-export {
-  noteRunsWithout,
-  type PluginRunningWithout,
-  pluginsRunningWithout,
-  type RemovedDeclaration,
-  removedDeclarationsOf,
-  runsWithoutReason,
-  withoutRemovedDeclarations,
-} from "./removed-declarations.js";
 export {
   createPluginRenderFailureSink,
   type PluginRenderFailure,
