@@ -25,6 +25,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { EXTERNAL_OPS, registerExternalPluginOps } from "./external-ops.js";
 import { isPublicSideHost, readPublishedApprovalState } from "./published-state.js";
+import { withoutRemovedDeclarations } from "./removed-declarations.js";
 import { ExternalDeclarationUnavailableError } from "./runtime-health.js";
 
 /**
@@ -67,7 +68,6 @@ export function storedManifestOf(
       : `The stored package manifest is not valid: ${messages.join("; ")}. Submit a corrected version for approval (submit_plugin).`,
   };
 }
-import { withoutRemovedDeclarations } from "./removed-declarations.js";
 
 export interface ExternalApproval {
   readonly artifactDigest: string;
