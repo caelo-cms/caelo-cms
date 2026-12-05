@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALLOWED } from "./allowlist.js";
 import {
@@ -12,6 +14,8 @@ import {
   parsePlanLog,
   policyTermsOf,
   renderReport,
+  serverLogBytes,
+  unitePlanLogs,
 } from "./analyze.js";
 
 /** Plan entries as seqscan-filter.ts prints them (tabs as Postgres logs them). */
@@ -333,6 +337,81 @@ describe("query index gate analyzer (#1293)", () => {
     const [entry] = parsePlanLog(out);
     expect(entry?.query).toStartWith("INSERT INTO t");
     expect(distinctFindings(parsePlanLog(out)).map((f) => f.filter)).toEqual(["(x = ?)"]);
+  });
+
+  // CI runs the tier in shards; LOG's five entries split in two, the
+  // media.delete_many entry logged by both.
+  const ENTRIES = LOG.split("@@END\n")
+    .filter((e) => e !== "")
+    .map((e) => `${e}@@END\n`);
+  const SHARD_A = ENTRIES.slice(0, 3).join("");
+  const SHARD_B = ENTRIES.slice(2).join("");
+
+  it("judges the shards' plan logs as one run: each plan once, stale only when no shard matched", () => {
+    const united = unitePlanLogs([SHARD_A, SHARD_B]);
+    expect(united.map((e) => e.holder)).toEqual(entries.map((e) => e.holder));
+    const allowed = [
+      { table: "public.redirects", reason: "test" }, // logged by shard A only
+      { table: "plugin_forms.*", reason: "test" }, // logged by shard B only
+      { table: "public.gone", reason: "test" },
+    ];
+    const v = evaluate(distinctFindings(united), allowed);
+    expect(v.allowed).toBe(2);
+    expect(v.stale).toEqual([{ table: "public.gone", reason: "test" }]);
+    // One shard alone would call the other shard's entry stale.
+    expect(evaluate(distinctFindings(parsePlanLog(SHARD_A)), allowed).stale).toHaveLength(2);
+  });
+
+  it("reads how much server log a shard's stream filter counted", () => {
+    const stats = "50000000 bytes of server log read\n912345678 bytes of server log read (end)\n";
+    expect(serverLogBytes(stats)).toBe(912_345_678);
+    expect(serverLogBytes("")).toBe(0);
+  });
+
+  it("takes one log, catalog dump pair and stats file per shard, and fails an unobserved shard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "query-index-gate-"));
+    const shard = (name: string, log: string, bytes: number): string[] => {
+      const at = (file: string) => join(dir, `${name}-${file}`);
+      writeFileSync(at("seq.log"), log);
+      writeFileSync(at("policies.tsv"), "public.pages\t(true)\n");
+      writeFileSync(at("indexes.tsv"), "public.pages\tid\n");
+      writeFileSync(at("stats.txt"), `${bytes} bytes of server log read (end)\n`);
+      return [
+        at("seq.log"),
+        "--policies",
+        at("policies.tsv"),
+        "--indexes",
+        at("indexes.tsv"),
+        "--stats",
+        at("stats.txt"),
+      ];
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn(["bun", join(import.meta.dir, "analyze.ts"), ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
+      });
+      const [stdout, stderr] = [
+        await new Response(proc.stdout).text(),
+        await new Response(proc.stderr).text(),
+      ];
+      return { code: await proc.exited, stdout, stderr };
+    };
+    const a = shard("a", SHARD_A, 900_000_000);
+    const b = shard("b", SHARD_B, 900_000_000);
+
+    const both = await run([...a, ...b]);
+    expect(both.stdout).toContain(`${entries.length} distinct Seq Scan plans`);
+    expect(both.stdout).toContain("public.redirects");
+    expect(both.stdout).toContain("plugin_forms.submissions");
+
+    const unobserved = await run([...a, ...shard("c", SHARD_B, 1_000)]);
+    expect(unobserved.code).toBe(1);
+    expect(unobserved.stderr).toContain("c-stats.txt");
+
+    const missingStats = await run([...a, ...b.slice(0, -2)]);
+    expect(missingStats.code).toBe(2);
   });
 
   it("every allowlist entry has a reason", () => {
