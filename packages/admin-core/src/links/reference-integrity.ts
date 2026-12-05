@@ -52,11 +52,12 @@ import {
   linkCanonicaliseRun,
   linkIssueSeverity,
   type PendingLinkTarget,
+  type RenderReadSink,
   type SiteLinkIndex,
   urlFieldNamesInHtml,
 } from "@caelo-cms/shared";
 import { type ListFieldDef, listFieldsOf } from "../lists/local.js";
-import type { LinkTargets } from "./link-targets.js";
+import type { LinkTargetPage, LinkTargets } from "./link-targets.js";
 import {
   fixFor,
   issueMessage,
@@ -121,6 +122,12 @@ export interface ReferenceScanInput {
   /** The render-time index (env + link-resolve partition) of the scope. */
   readonly index: SiteLinkIndex;
   readonly env: ReferenceCheckEnv;
+  /**
+   * #1926 — where the scan of one page reports the link targets it
+   * resolved (`target:`, `group:`, `media:` keys), as a build's render does.
+   * Absent: nothing is recorded.
+   */
+  readonly reads?: RenderReadSink;
 }
 
 /**
@@ -337,6 +344,21 @@ export function referencePageInfo(targets: LinkTargets): ReferencePageInfo {
   return new Map(targets.pages.map((p) => [p.id, { path: p.path, status: p.status }]));
 }
 
+const targetPagesByIdCache = new WeakMap<LinkTargets, ReadonlyMap<string, LinkTargetPage>>();
+
+/**
+ * The target pages by id, built once per `targets`: a check that scans a
+ * site page by page (#1926) hands every scan the same targets.
+ */
+function targetPagesById(targets: LinkTargets): ReadonlyMap<string, LinkTargetPage> {
+  let byId = targetPagesByIdCache.get(targets);
+  if (!byId) {
+    byId = new Map(targets.pages.map((p) => [p.id, p]));
+    targetPagesByIdCache.set(targets, byId);
+  }
+  return byId;
+}
+
 /**
  * The scan of {@link findReferenceIssues} without the wording: the issues
  * and their places. A page is scanned when the model renders it (it has a
@@ -345,7 +367,7 @@ export function referencePageInfo(targets: LinkTargets): ReferencePageInfo {
  */
 export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): ReferenceScanRecords {
   const { model, targets, index } = input;
-  const pageInfo = new Map(targets.pages.map((p) => [p.id, p]));
+  const pageInfo = targetPagesById(targets);
   const livePage = (id: string) => pageInfo.has(id) && model.pageTemplates.has(id);
   const places = new Map<string, PlaceAcc>();
   const slots = new Map<string, ReferenceSlot[]>();
@@ -528,7 +550,11 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
    */
   const renderingPagesOf = (pv: SourcePluginValue): string[] => {
     if (pv.variant === null) return [];
-    const inVariant = index.pagesInVariant(pv.variant).filter(livePage);
+    // The scanned pages of the variant, asked page by page: a check of a
+    // few pages never walks every page of a language (#1926).
+    const inVariant = [...model.pageTemplates.keys()].filter(
+      (p) => livePage(p) && index.variantOf(p) === pv.variant,
+    );
     const { replaces } = pv;
     if (replaces === null) return inVariant;
     const shownOn =
@@ -768,8 +794,11 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
   }
 
   // ── Plugin data named by the plugins' link-locations hook. ──
-  model.plugins.forEach((pv, i) => {
-    const key = `plugin:${pv.pluginSlug}:${i}`;
+  // Review of #1926 — a place per stored value: the same key whichever
+  // values a scan is handed (every value, a page's language, the values of
+  // no language), so two values never share one place.
+  for (const pv of model.plugins) {
+    const key = `plugin:${pv.pluginSlug}/${pv.location}`;
     const acc = placeOf(key, {
       kind: "plugin",
       pluginSlug: pv.pluginSlug,
@@ -798,7 +827,7 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
     } else {
       addSlot(key, { kind: "json", value: pv.value, where: "value" }, "value");
     }
-  });
+  }
 
   const itemIdsOf = new Map<string, ReadonlySet<string>>();
   const brokenStructRef = (r: StructRef): { problem: ReferenceProblem; target: string } | null => {
@@ -870,7 +899,7 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
       const found = scanSlot(slot, input.lookup);
       for (const { ref, where } of found.refs) {
         for (const page of renderPages) {
-          const r = index.forPage(page).resolve(ref);
+          const r = index.forPage(page, input.reads).resolve(ref);
           if (r.status === "missing") {
             record(placeKey, "missing-target", goneLabel(ref), null, null, where, page);
           } else if (r.status === "no-variant") {
@@ -915,6 +944,27 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
     }
   }
 
+  const blockOfChrome = blockOfChromeOf(model);
+  const scanned = new Map<string, ScannedPlace>();
+  for (const [key, acc] of places) {
+    scanned.set(key, {
+      place: acc.place,
+      pageCount: acc.pages.size,
+      siteWide: acc.siteWide,
+      synced: acc.synced,
+    });
+  }
+  return { issues, places: scanned, blockOfChrome };
+}
+
+/**
+ * Chrome module id → the layout block it renders in (an operator's
+ * "header"): the layouts' blocks, and a language's own chrome module in
+ * the block it replaces.
+ */
+export function blockOfChromeOf(
+  model: Pick<ReferenceSourceModel, "layouts" | "plugins">,
+): Map<string, string> {
   const blockOfChrome = new Map<string, string>();
   for (const l of model.layouts.values()) {
     for (const block of l.blocks) {
@@ -926,16 +976,7 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
       blockOfChrome.set(pv.moduleId, pv.replaces.blockName);
     }
   }
-  const scanned = new Map<string, ScannedPlace>();
-  for (const [key, acc] of places) {
-    scanned.set(key, {
-      place: acc.place,
-      pageCount: acc.pages.size,
-      siteWide: acc.siteWide,
-      synced: acc.synced,
-    });
-  }
-  return { issues, places: scanned, blockOfChrome };
+  return blockOfChrome;
 }
 
 /**

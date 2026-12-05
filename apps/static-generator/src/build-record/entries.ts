@@ -66,7 +66,10 @@ export interface PageEntries {
   readonly scripts: readonly string[];
   /** What it adds to the CSP, per file it ships (page 1 and follow-ups), by path. */
   readonly csp: readonly { readonly path: string; readonly facts: CspPageFacts }[];
-  /** What the page-output observers were offered of it (a Stage with observers). */
+  /**
+   * What the page-output observers were offered of it, in a row written
+   * before #1883 (now `stage_page_records.observed`, read without the entries).
+   */
   readonly observed?: ObservedOffer;
   /** The Stage's reports about it. */
   readonly failures?: readonly RenderFailure[];

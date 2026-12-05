@@ -465,6 +465,10 @@ export function orphanedRunsStatement() {
              AND f.page_id = (SELECT s.page_id FROM stage_page_fact_sets s
                               WHERE s.run_id = c.run_id ORDER BY s.page_id LIMIT 1)
            LIMIT 1) IS NULL
+      AND (SELECT 1 FROM stage_build_progress p
+           WHERE p.target_id = (SELECT d.target_id FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1)
+             AND c.run_id = ANY(p.run_ids)
+           LIMIT 1) IS NULL
   `;
 }
 
@@ -481,6 +485,12 @@ export function orphanedRunsStatement() {
  * Never read: a running run (it is still writing), a succeeded one, and
  * one that committed, whose sets the store names (a read of them at every
  * build's start would be about 400 MB at 50,000 pages, review round 3).
+ * Second review of #1883 — never dropped: a run of a build that has not
+ * ended (`stage_build_progress`), which stopped between two chunks; the
+ * Stage that continues it takes its state over (`content_feed.adopt_runs`).
+ * Once the build ends or another one replaces it, the run is dead like any
+ * other, and its state goes at the next site build's start, whether or not
+ * a plugin subscribes to the feed then.
  *
  * Run at the start of each site build: one read ({@link orphanedRunsStatement}),
  * whose cost does not grow with the sets; nothing else unless a run is
@@ -488,7 +498,17 @@ export function orphanedRunsStatement() {
  */
 export async function discardOrphanedFeedState(tx: TransactionRunner): Promise<void> {
   const dead = (await tx.execute(orphanedRunsStatement())) as unknown as { run_id: string }[];
-  for (const { run_id } of dead) await discardContentFeedRun(tx, run_id);
+  for (const { run_id } of dead) {
+    await discardContentFeedRun(tx, run_id);
+    // Second review of #1883 — and the collection changes its handlers
+    // wrote, as a failed Stage's own failure path drops them
+    // (`collections.discard_run_changes`).
+    await tx.execute(sql`
+      UPDATE collection_changes c SET discarded_at = now()
+      WHERE c.run_id = ${run_id}::uuid AND c.applied_run_id IS NULL AND c.discarded_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM collection_release_changes m WHERE m.change_id = c.id)
+    `);
+  }
 }
 
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */

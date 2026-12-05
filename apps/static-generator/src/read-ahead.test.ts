@@ -74,4 +74,32 @@ describe("#1876 S3 — ReadAhead", () => {
     reads.start(async () => 1);
     expect(() => reads.start(async () => 2)).toThrow("already in flight");
   });
+
+  it("settles the read in flight before a chunk ends, leaving it to be taken; its failure thrown there (#1883)", async () => {
+    const reads = new ReadAhead<number>();
+    await reads.settle();
+    let finish!: (n: number) => void;
+    let ended = false;
+    reads.start(
+      () =>
+        new Promise<number>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const settled = reads.settle().then(() => {
+      ended = true;
+    });
+    await Bun.sleep(5);
+    expect(ended).toBe(false);
+    finish(7);
+    await settled;
+    expect(await reads.take()).toBe(7);
+    const cause = pgError("22012", "division by zero");
+    reads.start(async () => {
+      throw cause;
+    });
+    await expect(reads.settle()).rejects.toBe(cause);
+    // The failure was handed over: nothing is left in flight.
+    expect(() => reads.take()).toThrow(/no batch read is in flight/);
+  });
 });

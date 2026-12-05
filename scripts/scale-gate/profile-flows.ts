@@ -747,6 +747,24 @@ async function main(): Promise<void> {
     const answer = await tool("undo_this_chat", {});
     return answer.replace(/\s+/g, " ").slice(0, 200);
   });
+  // Third review of #1926 — the link check of the draft after a one-page
+  // edit (written outside the flow): it compares what the draft changed
+  // with the records the Stages above kept, never every page's (the
+  // editor's Publish click and set_pages_status_many ask the same).
+  await tool("set_page_module_content_many", {
+    items: [
+      {
+        pageId: page(10).id,
+        blockName: "content",
+        position: 0,
+        contentValues: { heading: "Checked on the draft", body: "<p>One page changed.</p>" },
+      },
+    ],
+  });
+  await flow("link check on the draft (one page changed)", async () => {
+    const answer = await tool("check_links", {});
+    return answer.replace(/\s+/g, " ").slice(0, 200);
+  });
 
   const lines = [
     "| flow | statements | rows | buffers | temp bytes | db ms | calls above the JIT cost |",

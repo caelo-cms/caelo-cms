@@ -297,6 +297,8 @@ export {
   type PluginLinkLocationSet,
   pluginAdminSchemaName,
   readMainPluginRow,
+  referenceCheckPluginIds,
+  referenceCheckPlugins,
   writeMainPluginColumn,
 } from "./link-locations.js";
 export {

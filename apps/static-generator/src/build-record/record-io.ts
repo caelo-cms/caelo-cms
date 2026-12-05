@@ -7,11 +7,15 @@
  * Every read here is scoped to what the plan needs: the per-page digests
  * (one statement, every page of the record: the faces are compared for all
  * of them), the stored set faces of changed pages, the readers of changed
- * keys (one indexed join), the clock pages and the page-set readers. The
- * record a build writes goes into `stage_page_records_pending` under its
- * run; `deploy.finish_trigger` makes it the record when the Stage succeeds
- * (admin-core `stage/build-record.ts`), so a failed Stage never leaves a
- * record that claims files nobody published.
+ * keys (one indexed join), the clock pages and the page-set readers.
+ *
+ * #1883 — a build writes the rows of each chunk of pages directly, as the
+ * chunk commits, under its run; `stage_build_progress` names the runs of
+ * the build, and each run's row (`stage_build_runs`, its face changes)
+ * says what it saw when it began. A build that stops before it ends leaves
+ * them: the next Stage continues it (build-plan.ts), keeping what the
+ * stopped runs built, and `deploy.finish_trigger` clears them when a Stage
+ * ends.
  */
 
 import {
@@ -23,7 +27,14 @@ import {
 import type { PageSetPredicate, ReadKey, StoredSetFace } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { ObservedOffer } from "../page-output.js";
-import type { PlanBase, PlanChanges, RecordedPage, RecordReader } from "./plan.js";
+import type {
+  ChangedKey,
+  PlanBase,
+  PlanChanges,
+  RecordedPage,
+  RecordReader,
+  SeenFace,
+} from "./plan.js";
 import { pickSample } from "./sample.js";
 
 /** The name of the Stage's change consumer for a target (`change_consumers.name`). */
@@ -49,12 +60,18 @@ function withoutPlugins(runId: string, found: boolean, problems: unknown): strin
   return `the last Stage (build ${runId}) was built while ${slugs.join(", ")} did not run, so its pages lack what ${slugs.length === 1 ? "that plugin renders" : "those plugins render"} (#1008)`;
 }
 
-/** The record's state and per-page digests, or null when the target has none. */
+/**
+ * The record's state and per-page digests, or null when the target has
+ * neither. Review of #1883 — a target whose first Stage stopped has rows
+ * and no state yet: its rows are returned with a null base, so the Stage
+ * that continues that build keeps what it built.
+ */
 export async function loadRecordBase(
   tx: TransactionRunner,
   targetId: string,
 ): Promise<{
-  base: PlanBase;
+  /** The last Stage that ended; null when none has (a stopped first build's rows only). */
+  base: PlanBase | null;
   recorded: Map<string, RecordedPage>;
   /** Review of #1927 — why the record cannot be planned from (a missing fact); null: it can. */
   unusable: string | null;
@@ -74,11 +91,24 @@ export async function loadRecordBase(
     plugin_problems: unknown;
   }[];
   const s = state[0];
-  if (!s) return null;
   const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, face_digest, link_digest, built
+    SELECT page_id::text AS page_id, face_digest, link_digest, built, run_id::text AS run_id
     FROM stage_page_records WHERE target_id = ${targetId}::uuid
-  `)) as unknown as { page_id: string; face_digest: string; link_digest: string; built: boolean }[];
+  `)) as unknown as {
+    page_id: string;
+    face_digest: string;
+    link_digest: string;
+    built: boolean;
+    run_id: string;
+  }[];
+  if (!s && rows.length === 0) return null;
+  const recorded = new Map(
+    rows.map((r) => [
+      r.page_id,
+      { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built, runId: r.run_id },
+    ]),
+  );
+  if (!s) return { base: null, recorded, unusable: null };
   return {
     base: {
       runId: s.base_run_id,
@@ -94,16 +124,78 @@ export async function loadRecordBase(
       s.build_facts.keyFacts === undefined || s.build_facts.siteFiles === undefined
         ? "the build record lacks the facts of its build (key facts, site files)"
         : withoutPlugins(s.base_run_id, s.run_found, s.plugin_problems),
-    recorded: new Map(
-      rows.map((r) => [
-        r.page_id,
-        { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built },
-      ]),
-    ),
+    recorded,
   };
 }
 
-/** What the Stage's change consumer collected for the target, and up to which mark. */
+/**
+ * Second review of #1883 — the runs among `runIds` (those the record's rows
+ * name) that did not end with success and are not among `continued`: their
+ * rows were written by a build that stopped, and no Stage keeps its files.
+ * A run whose record is gone counts too (unknown is not ended). One read of
+ * the runs, not of the rows.
+ */
+export async function runsNeitherEndedNorContinued(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+  continued: readonly string[],
+): Promise<string[]> {
+  const open = runIds.filter((id) => !continued.includes(id));
+  if (open.length === 0) return [];
+  const ended = new Set(
+    (
+      (await tx.execute(sql`
+        SELECT id::text AS id FROM deploy_runs
+        WHERE id = ANY(${uuidArray(open)}) AND status = 'succeeded'
+      `)) as unknown as { id: string }[]
+    ).map((r) => r.id),
+  );
+  return open.filter((id) => !ended.has(id)).sort();
+}
+
+/**
+ * Review of #1883 — what the plugins' per-page calls of `runIds` read
+ * (`stage_run_plugin_reads`), merged: a Stage that continues those runs
+ * keeps their pages, so it plans with what those pages read.
+ */
+export async function loadRunPluginReads(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<PlanBase["pluginReads"]> {
+  if (runIds.length === 0) return {};
+  const rows = (await tx.execute(sql`
+    SELECT plugin_reads FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(runIds)})
+  `)) as unknown as { plugin_reads: PlanBase["pluginReads"] }[];
+  return mergeReads(rows.map((r) => r.plugin_reads));
+}
+
+/** Plugin reads merged: per plugin, the union of its tables and core operations. */
+export function mergeReads(all: readonly PlanBase["pluginReads"][]): PlanBase["pluginReads"] {
+  const out: Record<string, { slug: string; tables: Set<string>; coreOps: Set<string> }> = {};
+  for (const reads of all) {
+    for (const [id, r] of Object.entries(reads)) {
+      const into = out[id] ?? { slug: r.slug, tables: new Set(), coreOps: new Set() };
+      for (const t of r.tables) into.tables.add(t);
+      for (const o of r.coreOps) into.coreOps.add(o);
+      out[id] = into;
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(out)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([id, r]) => [
+        id,
+        { slug: r.slug, tables: [...r.tables].sort(), coreOps: [...r.coreOps].sort() },
+      ]),
+  );
+}
+
+/**
+ * What the Stage's change consumer collected for the target, and up to
+ * which mark: every key first noted up to it, with the number it was last
+ * noted under (#1883: a page is planned by the keys its own build did not
+ * see, build-plan.ts).
+ */
 export async function loadChanges(
   tx: TransactionRunner,
   targetId: string,
@@ -119,15 +211,15 @@ export async function loadChanges(
   // What the Stage clears once it is staged: every key last noted up to the
   // mark (all of them read here), or, without a mark, up to the last read.
   let through: bigint | null = keysThrough === null ? null : BigInt(keysThrough);
-  const keys: string[] = [];
-  const full: string[] = [];
+  const keys: ChangedKey[] = [];
+  const full: ChangedKey<string>[] = [];
   for (const r of rows) {
     if (keysThrough === null) {
       const last = BigInt(r.last);
       if (through === null || last > through) through = last;
     }
-    if (r.key.startsWith("full:")) full.push(r.key.slice("full:".length));
-    else keys.push(r.key);
+    if (r.key.startsWith("full:")) full.push({ key: r.key.slice("full:".length), last: r.last });
+    else keys.push({ key: r.key, last: r.last });
   }
   return {
     // No consumer row yet: nothing was ever drained, so nothing is known.
@@ -214,8 +306,8 @@ export function recordReader(tx: TransactionRunner, targetId: string): RecordRea
   };
 }
 
-/** One row of the record a build writes (stage_page_records_pending). */
-export interface PendingRecordRow {
+/** One row of the record a build writes. */
+export interface RecordRow {
   readonly pageId: string;
   readonly removed?: true;
   readonly faceDigest?: string;
@@ -227,20 +319,32 @@ export interface PendingRecordRow {
   readonly pageSets?: readonly PageSetPredicate[] | null;
   readonly clock?: boolean;
   readonly entries?: unknown;
+  /** #1883 — what the content feed was offered of it (its own column: read without the entries). */
+  readonly observed?: unknown;
 }
 
-/** Rows per insert: bounded so one statement's parameter stays small. */
-const PENDING_CHUNK = 500;
+/** Rows per statement: bounded so one statement's parameter stays small. */
+const RECORD_CHUNK = 500;
 
-/** Write rows of the record this run built (pending until its Stage finishes). */
-export async function writePendingRecords(
+/**
+ * #1883 — write rows of the record in the chunk's transaction, under the
+ * run, in one statement per {@link RECORD_CHUNK} rows:
+ * - the run's page changes (`stage_run_pages`), against the record as it
+ *   was (added, changed, moved, same, removed);
+ * - the page's row, rewritten only when it differs (a build of every page
+ *   also stamps its run on every row, so its continuation knows them);
+ * - its read keys, rewritten only when they changed (the planner's GIN
+ *   index), dropped for a page that read none or is not built;
+ * - a removed page's row and keys, deleted.
+ */
+export async function writeRecordRows(
   tx: TransactionRunner,
-  runId: string,
-  targetId: string,
-  rows: readonly PendingRecordRow[],
+  write: { readonly runId: string; readonly targetId: string; readonly fullBuild: boolean },
+  rows: readonly RecordRow[],
 ): Promise<void> {
-  for (let at = 0; at < rows.length; at += PENDING_CHUNK) {
-    const chunk = rows.slice(at, at + PENDING_CHUNK).map((r) => ({
+  const { runId, targetId } = write;
+  for (let at = 0; at < rows.length; at += RECORD_CHUNK) {
+    const chunk = rows.slice(at, at + RECORD_CHUNK).map((r) => ({
       page_id: r.pageId,
       removed: r.removed === true,
       face_digest: r.faceDigest ?? null,
@@ -252,29 +356,283 @@ export async function writePendingRecords(
       page_sets: r.pageSets ?? null,
       clock: r.clock ?? null,
       entries: r.entries ?? null,
+      observed: r.observed ?? null,
     }));
+    // Data-modifying parts of one statement see one snapshot: the page
+    // changes compare with the record before this statement changes it.
     await tx.execute(sql`
-      INSERT INTO stage_page_records_pending
-        (run_id, target_id, page_id, removed, face_digest, link_digest, set_face, built, files,
-         deps, page_sets, clock, entries)
-      SELECT ${runId}::uuid, ${targetId}::uuid, r.page_id, r.removed, r.face_digest,
-             r.link_digest, r.set_face, r.built, r.files, r.deps, r.page_sets, r.clock, r.entries
-      FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb) AS r(
-        page_id uuid, removed boolean, face_digest text, link_digest text, set_face jsonb,
-        built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb)
-      ON CONFLICT (run_id, page_id) DO UPDATE SET
-        removed = EXCLUDED.removed, face_digest = EXCLUDED.face_digest,
-        link_digest = EXCLUDED.link_digest,
-        set_face = EXCLUDED.set_face, built = EXCLUDED.built, files = EXCLUDED.files,
-        deps = EXCLUDED.deps, page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock,
-        entries = EXCLUDED.entries
+      WITH r AS (
+        SELECT * FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb) AS r(
+          page_id uuid, removed boolean, face_digest text, link_digest text, set_face jsonb,
+          built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb,
+          observed jsonb)
+      ),
+      changes AS (
+        INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
+        SELECT ${runId}::uuid, r.page_id,
+               CASE WHEN r.removed THEN 'removed'
+                    WHEN o.page_id IS NULL OR NOT o.built THEN 'added'
+                    WHEN o.files = r.files THEN 'same'
+                    WHEN (SELECT array_agg(f->>'path' ORDER BY f->>'path') FROM jsonb_array_elements(o.files) f)
+                         IS DISTINCT FROM
+                         (SELECT array_agg(f->>'path' ORDER BY f->>'path') FROM jsonb_array_elements(r.files) f)
+                      THEN 'moved'
+                    ELSE 'changed' END,
+               CASE WHEN r.removed THEN NULL ELSE md5(r.files::text) END
+        FROM r
+        LEFT JOIN stage_page_records o ON o.target_id = ${targetId}::uuid AND o.page_id = r.page_id
+        WHERE r.removed OR r.built
+        ON CONFLICT (run_id, page_id) DO UPDATE SET
+          change = EXCLUDED.change, output_hash = EXCLUDED.output_hash
+      ),
+      records AS (
+        INSERT INTO stage_page_records AS x
+          (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files,
+           page_sets, clock, entries, observed)
+        SELECT ${targetId}::uuid, r.page_id, ${runId}::uuid, r.face_digest, r.link_digest,
+               r.set_face, r.built, r.files, r.page_sets, r.clock, r.entries, r.observed
+        FROM r WHERE NOT r.removed
+        ON CONFLICT (target_id, page_id) DO UPDATE SET
+          run_id = EXCLUDED.run_id, face_digest = EXCLUDED.face_digest,
+          link_digest = EXCLUDED.link_digest, set_face = EXCLUDED.set_face,
+          built = EXCLUDED.built, files = EXCLUDED.files,
+          page_sets = EXCLUDED.page_sets, clock = EXCLUDED.clock, entries = EXCLUDED.entries,
+          observed = EXCLUDED.observed
+        -- A row as it was is left alone (a new row version and its index
+        -- entries for nothing); a build of every page stamps its run.
+        WHERE (x.face_digest, x.link_digest, x.set_face, x.built, x.files, x.page_sets,
+               x.clock, x.entries, x.observed)
+              IS DISTINCT FROM
+              (EXCLUDED.face_digest, EXCLUDED.link_digest, EXCLUDED.set_face, EXCLUDED.built,
+               EXCLUDED.files, EXCLUDED.page_sets, EXCLUDED.clock, EXCLUDED.entries,
+               EXCLUDED.observed)
+           OR (${write.fullBuild} AND x.run_id IS DISTINCT FROM EXCLUDED.run_id)
+      ),
+      deps AS (
+        INSERT INTO stage_page_deps AS d (target_id, page_id, deps)
+        SELECT ${targetId}::uuid, r.page_id, r.deps FROM r
+        WHERE NOT r.removed AND r.built AND cardinality(r.deps) > 0
+        ON CONFLICT (target_id, page_id) DO UPDATE SET deps = EXCLUDED.deps
+        WHERE d.deps IS DISTINCT FROM EXCLUDED.deps
+      ),
+      undeps AS (
+        DELETE FROM stage_page_deps d USING r
+        WHERE d.target_id = ${targetId}::uuid AND d.page_id = r.page_id
+          AND (r.removed OR NOT r.built OR cardinality(r.deps) = 0)
+      ),
+      gone AS (
+        DELETE FROM stage_page_records x USING r
+        WHERE x.target_id = ${targetId}::uuid AND x.page_id = r.page_id AND r.removed
+      )
+      SELECT 1
     `);
   }
+}
+
+/** #1883 — the build of a target that has not ended (see migration 1150). */
+export interface BuildProgress {
+  /** Its runs, oldest first: the stopped ones and the one continuing them. */
+  readonly runIds: readonly string[];
+  readonly siteKey: string;
+  /** Its first run built every page: no page of an earlier build is kept. */
+  readonly fullBuild: boolean;
+}
+
+/** The target's unfinished build, or null. */
+export async function loadProgress(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<BuildProgress | null> {
+  const rows = (await tx.execute(sql`
+    SELECT run_ids::text[] AS run_ids, site_key, full_build
+    FROM stage_build_progress WHERE target_id = ${targetId}::uuid
+  `)) as unknown as { run_ids: string[]; site_key: string; full_build: boolean }[];
+  const p = rows[0];
+  return p ? { runIds: p.run_ids, siteKey: p.site_key, fullBuild: p.full_build } : null;
+}
+
+/** #1883 — what one run of an unfinished build planned with (`stage_build_runs`). */
+export interface BuildRun {
+  readonly runId: string;
+  /** The changed-key mark it planned from; null: there was no key. */
+  readonly keysThrough: string | null;
+  readonly keyFacts: Readonly<Record<string, string>>;
+}
+
+/** #1883 — a page whose face, as a run began, differed from the face the run before saw. */
+export interface FaceChange {
+  readonly runId: string;
+  readonly pageId: string;
+  /** The face the run before saw (null: no such page). */
+  readonly before: SeenFace | null;
+  /** The face this run saw (null: the page was gone). */
+  readonly after: SeenFace | null;
+}
+
+/** The rows of `runIds` in `stage_build_runs`, by run. */
+export async function loadBuildRuns(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<Map<string, BuildRun>> {
+  if (runIds.length === 0) return new Map();
+  const rows = (await tx.execute(sql`
+    SELECT run_id::text AS run_id, keys_through::text AS keys_through, key_facts
+    FROM stage_build_runs WHERE run_id = ANY(${uuidArray(runIds)})
+  `)) as unknown as {
+    run_id: string;
+    keys_through: string | null;
+    key_facts: Record<string, string>;
+  }[];
+  return new Map(
+    rows.map((r) => [
+      r.run_id,
+      { runId: r.run_id, keysThrough: r.keys_through, keyFacts: r.key_facts },
+    ]),
+  );
+}
+
+interface StoredFace {
+  readonly d: string;
+  readonly l: string;
+  readonly s: StoredSetFace;
+}
+const seenOf = (f: StoredFace | null): SeenFace | null =>
+  f === null ? null : { digest: f.d, linkDigest: f.l, setFace: f.s };
+const storedOf = (f: SeenFace | null): StoredFace | null =>
+  f === null ? null : { d: f.digest, l: f.linkDigest, s: f.setFace };
+
+/** The face changes `runIds` saw as they began. */
+export async function loadFaceChanges(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<FaceChange[]> {
+  if (runIds.length === 0) return [];
+  const rows = (await tx.execute(sql`
+    SELECT run_id::text AS run_id, page_id::text AS page_id, face_before, face_after
+    FROM stage_build_face_changes WHERE run_id = ANY(${uuidArray(runIds)})
+  `)) as unknown as {
+    run_id: string;
+    page_id: string;
+    face_before: StoredFace | null;
+    face_after: StoredFace | null;
+  }[];
+  return rows.map((r) => ({
+    runId: r.run_id,
+    pageId: r.page_id,
+    before: seenOf(r.face_before),
+    after: seenOf(r.face_after),
+  }));
+}
+
+/**
+ * #1883 — which pages `runIds` built (`stage_run_pages`: a row for every
+ * page a run built, one it built as its record already was included, in
+ * the transaction that wrote the page's record), as [page, run] pairs.
+ */
+export async function loadRunBuilds(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<[string, string][]> {
+  if (runIds.length === 0) return [];
+  const rows = (await tx.execute(sql`
+    SELECT page_id::text AS page_id, run_id::text AS run_id FROM stage_run_pages
+    WHERE run_id = ANY(${uuidArray(runIds)}) AND change <> 'removed'
+  `)) as unknown as { page_id: string; run_id: string }[];
+  return rows.map((r) => [r.page_id, r.run_id]);
+}
+
+/** Face changes per statement: bounded so one statement's parameter stays small. */
+const FACE_CHUNK = 2000;
+
+/**
+ * #1883 — record a run of the build before it builds a page, in its first
+ * transaction: the build's runs (this one last), the run's mark and facts,
+ * and the faces it saw change. The next Stage continues from them should
+ * this one stop. A run of another build no longer continued (one that
+ * stopped before a build of every page began) goes, with its face changes.
+ */
+export async function writeProgress(
+  tx: TransactionRunner,
+  targetId: string,
+  progress: BuildProgress & {
+    readonly run: BuildRun;
+    readonly faceChanges: readonly FaceChange[];
+  },
+): Promise<void> {
+  await tx.execute(sql`
+    INSERT INTO stage_build_progress AS p (target_id, run_ids, site_key, full_build)
+    VALUES (${targetId}::uuid, ${uuidArray(progress.runIds)}, ${progress.siteKey},
+            ${progress.fullBuild})
+    ON CONFLICT (target_id) DO UPDATE SET
+      run_ids = EXCLUDED.run_ids, site_key = EXCLUDED.site_key,
+      full_build = EXCLUDED.full_build, started_at = clock_timestamp()
+  `);
+  await tx.execute(sql`
+    DELETE FROM stage_build_runs
+    WHERE target_id = ${targetId}::uuid AND NOT (run_id = ANY(${uuidArray(progress.runIds)}))
+  `);
+  // A run's row is written once; a sample mismatch builds every page again
+  // under the same run (stage_build.discard_run drops what it wrote first).
+  await tx.execute(sql`
+    INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts)
+    VALUES (${progress.run.runId}::uuid, ${targetId}::uuid,
+            ${progress.run.keysThrough === null ? sql`NULL` : sql`${progress.run.keysThrough}::bigint`},
+            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb)
+    ON CONFLICT (run_id) DO UPDATE SET
+      keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts
+  `);
+  await tx.execute(sql`
+    DELETE FROM stage_build_face_changes WHERE run_id = ${progress.run.runId}::uuid
+  `);
+  for (let at = 0; at < progress.faceChanges.length; at += FACE_CHUNK) {
+    const chunk = progress.faceChanges.slice(at, at + FACE_CHUNK).map((c) => ({
+      page_id: c.pageId,
+      face_before: storedOf(c.before),
+      face_after: storedOf(c.after),
+    }));
+    await tx.execute(sql`
+      INSERT INTO stage_build_face_changes (run_id, page_id, face_before, face_after)
+      SELECT ${progress.run.runId}::uuid, c.page_id, c.face_before, c.face_after
+      FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb)
+        AS c(page_id uuid, face_before jsonb, face_after jsonb)
+    `);
+  }
+}
+
+/** #1883 — the run no longer holds its lease: another run may build the target now. */
+export class RunLeaseLost extends Error {
+  override readonly name = "RunLeaseLost";
+  constructor(readonly runId: string) {
+    super(
+      `build ${runId} lost its lease before a chunk of it committed (another Stage may have taken over its target), so nothing more of it is recorded. Stage again.`,
+    );
+  }
+}
+
+/**
+ * #1883 — a chunk commits only while its run holds its lease. A run whose
+ * heartbeat stopped for longer than the lease is marked failed by the next
+ * run's start (deploy-run-lifecycle.ts), which then continues the build; a
+ * chunk the stopped run committed after that would write the record under
+ * a build another run plans from. Taken right before the commit, the run
+ * row's share lock makes the takeover wait for the chunk, or the chunk see
+ * the takeover.
+ */
+export async function assertRunHoldsLease(tx: TransactionRunner, runId: string): Promise<void> {
+  const rows = (await tx.execute(sql`
+    SELECT 1 AS held FROM deploy_runs
+    WHERE id = ${runId}::uuid AND status = 'running'
+      AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp())
+    FOR SHARE
+  `)) as unknown as { held: number }[];
+  if (rows.length === 0) throw new RunLeaseLost(runId);
 }
 
 /** A built page of the record that this build keeps: its files and entries. */
 export interface KeptPage {
   readonly pageId: string;
+  /** #1883 — the run whose build has its files. */
+  readonly runId: string;
   readonly files: readonly { readonly path: string; readonly hash: string }[];
   readonly entries: unknown;
 }
@@ -299,7 +657,7 @@ export async function* keptOffers(
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, entries->'observed' AS observed FROM stage_page_records
+      SELECT page_id::text AS page_id, observed FROM stage_page_records
       WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
       ORDER BY page_id LIMIT ${KEPT_CHUNK}
     `)) as unknown as { page_id: string; observed: ObservedOffer | null }[];
@@ -320,15 +678,21 @@ export async function* keptPages(
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, files, entries FROM stage_page_records
+      SELECT page_id::text AS page_id, run_id::text AS run_id, files, entries
+      FROM stage_page_records
       WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
       ORDER BY page_id LIMIT ${KEPT_CHUNK}
-    `)) as unknown as { page_id: string; files: KeptPage["files"]; entries: unknown }[];
+    `)) as unknown as {
+      page_id: string;
+      run_id: string;
+      files: KeptPage["files"];
+      entries: unknown;
+    }[];
     if (rows.length === 0) return;
     after = rows[rows.length - 1]?.page_id ?? after;
     yield rows
       .filter((r) => keep.has(r.page_id))
-      .map((r) => ({ pageId: r.page_id, files: r.files, entries: r.entries }));
+      .map((r) => ({ pageId: r.page_id, runId: r.run_id, files: r.files, entries: r.entries }));
     if (rows.length < KEPT_CHUNK) return;
   }
 }

@@ -912,3 +912,142 @@ describe("a release waits only for a plugin that runs (#1845 review, X13)", () =
     await boot(reviewPlugin());
   });
 });
+
+/**
+ * Review of #1883 — a Stage that continues a stopped one keeps the pages it
+ * built without offering them as new: what the stopped run delivered is
+ * taken over (`content_feed.adopt_runs`) and commits with the Stage that
+ * ends the build; what a Stage that is not continued left is discarded.
+ */
+describe("a Stage that continues a stopped one keeps what it delivered (review of #1883)", () => {
+  async function stagingTarget(): Promise<string> {
+    const rows = (await sqlSystem(
+      async (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE name = 'staging'`,
+    )) as { id: string }[];
+    return (rows[0] as { id: string }).id;
+  }
+
+  /** Stop `runId` as a build that ended its chunk does: failed, its deliveries kept. */
+  async function stopped(runId: string): Promise<void> {
+    await sqlSystem(async (tx) => {
+      await tx`UPDATE deploy_runs SET status = 'failed', finished_at = clock_timestamp()
+               WHERE id = ${runId}::uuid`;
+    });
+    await afterFailedStage({ adapter, registry }, SYS, runId, { stopped: true });
+  }
+
+  /** Offer `built` with `titles` (the committed one otherwise) for run `runId`; the pages it must read. */
+  async function offer(
+    runId: string,
+    titles: Readonly<Record<string, string>>,
+    built: readonly string[] = ids,
+  ): Promise<string[]> {
+    const committed = await storeTitles();
+    return localBuildPluginServices.feedStageNeeds(
+      runId,
+      built.map((pageId) => ({
+        pageId,
+        htmlHash: hex(`html ${titles[pageId] ?? committed.get(pageId)}`),
+        modules: [],
+      })),
+      built.length,
+    );
+  }
+
+  async function commit(runId: string, built: readonly string[] = ids) {
+    const end = await localBuildPluginServices.feedStageFinish(runId, [...built], []);
+    return adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
+      commitContentFeedRun(tx, {
+        runId,
+        failed: end.failed,
+        waiting: end.waiting.map((w) => w.pluginId),
+        applyRows: applyStageRows,
+      }),
+    );
+  }
+
+  async function pendingOf(runId: string): Promise<{ facts: number; deliveries: number }> {
+    const [row] = (await sqlSystem(
+      async (tx) => tx`SELECT
+        (SELECT count(*)::int FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid) AS facts,
+        (SELECT count(*)::int FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid) AS deliveries`,
+    )) as { facts: number; deliveries: number }[];
+    return row as { facts: number; deliveries: number };
+  }
+
+  it("offers the stopped run's pages without reading them again, and commits its deliveries", async () => {
+    await fresh(["p0", "p1", "p2"]);
+    const [, p1, p2] = ids as [string, string, string];
+    const target = await stagingTarget();
+    const x = await openStage({ [p1]: "p1-x", [p2]: "p2-x" });
+    await stopped(x.runId);
+    expect(await pendingOf(x.runId)).toEqual({ facts: 2, deliveries: 2 });
+
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, [x.runId]);
+    expect(await pendingOf(x.runId)).toEqual({ facts: 0, deliveries: 0 });
+    expect(await offer(y, { [p1]: "p1-x", [p2]: "p2-x" })).toEqual([]);
+    const done = await commit(y);
+    expect(done.failed).toEqual([]);
+    expect((await storeTitles()).get(p1)).toBe("p1-x");
+    expect((await notes()).get(p2)).toBe("p2-x");
+  });
+
+  it("reads a kept page again when it changed after the stopped run delivered it", async () => {
+    await fresh(["p0", "p1"]);
+    const [, p1] = ids as [string, string];
+    const target = await stagingTarget();
+    const x = await openStage({ [p1]: "p1-x" });
+    await stopped(x.runId);
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, [x.runId]);
+    expect(await offer(y, { [p1]: "p1-y" })).toEqual([p1]);
+  });
+
+  it("removes a page the stopped run delivered that the continuing build no longer builds", async () => {
+    await fresh(["p0", "p1", "p2"]);
+    const [p0, p1, p2] = ids as [string, string, string];
+    const target = await stagingTarget();
+    const added = crypto.randomUUID();
+    const x = await openStage({ [added]: "new-x" }, [...ids, added]);
+    await stopped(x.runId);
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, [x.runId]);
+    expect(await offer(y, {}, [p0, p1, p2])).toEqual([]);
+    await commit(y, [p0, p1, p2]);
+    expect((await storeTitles()).has(added)).toBe(false);
+    const delivered = (await sqlSystem(
+      async (tx) => tx`SELECT item_id::text AS id FROM plugin_feed_deliveries
+                       WHERE plugin_id = ${pluginId}::uuid AND item_id = ${added}::uuid`,
+    )) as unknown[];
+    expect(delivered).toEqual([]);
+  });
+
+  it("discards what a stopped Stage left when the next one does not continue it", async () => {
+    await fresh(["p0", "p1"]);
+    const [, p1] = ids as [string, string];
+    const target = await stagingTarget();
+    const x = await openStage({ [p1]: "p1-x" });
+    await stopped(x.runId);
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, []);
+    expect(await pendingOf(x.runId)).toEqual({ facts: 0, deliveries: 0 });
+    expect(await pendingOf(y)).toEqual({ facts: 0, deliveries: 0 });
+    expect(await offer(y, { [p1]: "p1-x" })).toEqual([p1]);
+  });
+
+  it("takes over nothing a plugin received under a state that moved since", async () => {
+    await fresh(["p0", "p1"]);
+    const [, p1] = ids as [string, string];
+    const target = await stagingTarget();
+    const x = await openStage({ [p1]: "p1-x" });
+    await stopped(x.runId);
+    await sqlSystem(async (tx) => {
+      await tx`UPDATE plugin_feed_run_plugins SET digest = ${"f".repeat(64)} WHERE run_id = ${x.runId}::uuid`;
+    });
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, [x.runId]);
+    // The facts are the page's, whatever the plugin: they are taken over.
+    expect(await pendingOf(y)).toEqual({ facts: 1, deliveries: 0 });
+  });
+});

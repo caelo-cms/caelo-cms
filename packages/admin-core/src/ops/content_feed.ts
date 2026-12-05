@@ -107,9 +107,19 @@ export const contentFeedStageOfferOp = defineOperation({
     // What the last committed Stage built (#1843 review, X2): facts a
     // Stage that failed read are its own and were dropped with it, so the
     // next Stage reads such a page again and commits it.
+    // Review of #1883 — over it, the sets of this run: the ones it read,
+    // and those of the stopped runs it continues (`content_feed.adopt_runs`),
+    // whose pages it keeps without reading them again.
     const stored = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, source_hash, placements FROM stage_page_facts
-      WHERE page_id = ANY(${uuidArray(pageIds)})
+      SELECT DISTINCT ON (x.page_id) x.page_id::text AS page_id, x.source_hash, x.placements
+      FROM (
+        SELECT page_id, source_hash, placements, 0 AS ord FROM stage_page_fact_sets
+        WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
+        UNION ALL
+        SELECT page_id, source_hash, placements, 1 FROM stage_page_facts
+        WHERE page_id = ANY(${uuidArray(pageIds)})
+      ) x
+      ORDER BY x.page_id, x.ord
     `)) as unknown as { page_id: string; source_hash: string; placements: [string, number][] }[];
     const storedOf = new Map(stored.map((r) => [r.page_id, r] as const));
     const read = input.pages
@@ -119,6 +129,9 @@ export const contentFeedStageOfferOp = defineOperation({
     // page that shows the same content came or went): its counts are kept
     // for the run without reading its facts again, so a later full pass
     // judges its modules' steps by what this Stage built (Codex on #1845).
+    // Fourth review of #1883 — also over a set this run took over from a
+    // stopped run (`content_feed.adopt_runs`), facts and all: the counts
+    // this run sees are newer than the ones that run saw.
     const recounted = input.pages.filter((p) => {
       const s = storedOf.get(p.pageId);
       return (
@@ -139,7 +152,6 @@ export const contentFeedStageOfferOp = defineOperation({
           })),
         )}) AS x(page_id uuid, source_hash text, placements jsonb)
         ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
-          WHERE stage_page_fact_sets.facts IS NULL
       `);
     const states = new Map(
       (
@@ -156,15 +168,29 @@ export const contentFeedStageOfferOp = defineOperation({
     const needs: { pluginId: string; pageId: string; receivedHash: string | null }[] = [];
     if (caughtUp.length > 0) {
       // One statement for every plugin of the chunk.
+      // Over what each plugin received, what this run delivered (and took
+      // over from the stopped runs it continues); a pending removal is
+      // nothing received.
+      const plugins = uuidArray(caughtUp.map((p) => p.pluginId));
       const rows = (await tx.execute(sql`
-        SELECT plugin_id::text AS plugin_id, item_id::text AS item_id, item_hash, received_hash
-        FROM plugin_feed_deliveries
-        WHERE plugin_id = ANY(${uuidArray(caughtUp.map((p) => p.pluginId))})
-          AND item_kind = 'page' AND item_id = ANY(${uuidArray(pageIds)})
+        SELECT DISTINCT ON (x.plugin_id, x.item_id) x.plugin_id::text AS plugin_id,
+               x.item_id::text AS item_id, x.item_hash, x.received_hash
+        FROM (
+          SELECT plugin_id, item_id, CASE WHEN removed THEN NULL ELSE item_hash END AS item_hash,
+                 received_hash, 0 AS ord
+          FROM plugin_feed_delivery_pending
+          WHERE run_id = ${input.runId}::uuid AND plugin_id = ANY(${plugins})
+            AND item_kind = 'page' AND item_id = ANY(${uuidArray(pageIds)})
+          UNION ALL
+          SELECT plugin_id, item_id, item_hash, received_hash, 1
+          FROM plugin_feed_deliveries
+          WHERE plugin_id = ANY(${plugins}) AND item_kind = 'page' AND item_id = ANY(${uuidArray(pageIds)})
+        ) x
+        ORDER BY x.plugin_id, x.item_id, x.ord
       `)) as unknown as {
         plugin_id: string;
         item_id: string;
-        item_hash: string;
+        item_hash: string | null;
         received_hash: string;
       }[];
       const seen = new Map(rows.map((r) => [`${r.plugin_id}:${r.item_id}`, r] as const));
@@ -403,6 +429,12 @@ export const contentFeedStageFinishOp = defineOperation({
     // filtered scan of the whole table, the plain read of its keys is not.
     const stored = await storedPageIds(tx);
     const leaving = stored.filter((id) => !built.has(id));
+    // Review of #1883 — facts this run took over from a stopped run, of a
+    // page it no longer builds, are not the store's to commit.
+    await tx.execute(sql`
+      DELETE FROM stage_page_fact_sets
+      WHERE run_id = ${input.runId}::uuid AND NOT (page_id = ANY(${uuidArray(input.builtPageIds)}))
+    `);
     await tx.execute(sql`
       INSERT INTO stage_page_store_pending (run_id, page_count, module_counts, leaving)
       VALUES (${input.runId}::uuid, ${input.builtPageIds.length}, ${jsonbParam(Object.fromEntries(input.moduleCounts))}, ${jsonbParam(leaving)})
@@ -416,7 +448,17 @@ export const contentFeedStageFinishOp = defineOperation({
       placementChanges: { moduleId: string; before: number; after: number }[];
     }[] = [];
     for (const pluginId of input.pluginIds) {
-      const removed = (await deliveredPageIds(tx, pluginId)).filter((id) => !built.has(id));
+      // Review of #1883 — what this run took over from stopped runs counts
+      // as delivered: a page they delivered that this build no longer
+      // builds is removed too.
+      const pending = (await tx.execute(sql`
+        SELECT item_id::text AS item_id FROM plugin_feed_delivery_pending
+        WHERE run_id = ${input.runId}::uuid AND plugin_id = ${pluginId}::uuid
+          AND item_kind = 'page' AND NOT removed
+      `)) as unknown as { item_id: string }[];
+      const removed = [
+        ...new Set([...(await deliveredPageIds(tx, pluginId)), ...pending.map((r) => r.item_id)]),
+      ].filter((id) => !built.has(id));
       if (removed.length > 0)
         await tx.execute(sql`
           INSERT INTO plugin_feed_delivery_pending (run_id, plugin_id, item_kind, item_id, removed)
@@ -428,6 +470,110 @@ export const contentFeedStageFinishOp = defineOperation({
       out.push({ pluginId, removed, placementChanges });
     }
     return ok({ plugins: out });
+  },
+});
+
+/**
+ * Review of #1883 — a Stage that continues stopped runs takes over what
+ * they delivered: the facts they read, what each plugin received and
+ * answered, and the collection changes its handlers wrote. The continuing
+ * build keeps those runs' pages without delivering them again, so their
+ * deliveries count with its own when it commits. A plugin whose state
+ * moved since a stopped run delivered to it (another digest, a pass) gets
+ * nothing taken over: it is delivered to again. What earlier Stages of
+ * the target left pending and this one does not continue is discarded:
+ * the build that would have committed it ended.
+ */
+export const contentFeedAdoptRunsOp = defineOperation({
+  name: "content_feed.adopt_runs",
+  readScope: "request",
+  // Why system-only: the build's own bookkeeping, called by the plugin host.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      runId: uuid,
+      targetId: uuid,
+      /** The stopped runs whose pages this build keeps, oldest first. */
+      from: z.array(uuid).max(100),
+    })
+    .strict(),
+  output: z.object({ adopted: z.number().int(), discarded: z.number().int() }),
+  handler: async (_ctx, input, tx) => {
+    // The Stages of the target that did not end since the last one that
+    // did, besides the ones this build continues: only they can have left
+    // something pending (every Stage start takes over or discards the rest).
+    const ended = (
+      (await tx.execute(sql`
+        WITH last_ok AS (
+          SELECT max(started_at) AS at FROM deploy_runs
+          WHERE target_id = ${input.targetId}::uuid AND status = 'succeeded'
+        )
+        SELECT r.id::text AS id FROM deploy_runs r, last_ok
+        WHERE r.target_id = ${input.targetId}::uuid AND r.status = 'failed'
+          AND (last_ok.at IS NULL OR r.started_at >= last_ok.at)
+          AND r.id <> ${input.runId}::uuid AND NOT (r.id = ANY(${uuidArray(input.from)}))
+      `)) as unknown as { id: string }[]
+    ).map((r) => r.id);
+    for (const id of ended) await discardContentFeedRun(tx, id);
+    if (ended.length > 0)
+      await tx.execute(sql`
+        UPDATE collection_changes SET discarded_at = now()
+        WHERE run_id = ANY(${uuidArray(ended)}) AND applied_run_id IS NULL AND discarded_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM collection_release_changes m WHERE m.change_id = collection_changes.id)
+      `);
+    let adopted = 0;
+    // Newest first: a page an earlier run delivered again is the newer run's.
+    for (const from of [...input.from].reverse()) {
+      // The plugins this run delivered to whose state has not moved since.
+      const valid = uuidArray(
+        (
+          (await tx.execute(sql`
+            SELECT r.plugin_id::text AS plugin_id FROM plugin_feed_run_plugins r
+            JOIN plugin_feed_states s ON s.plugin_id = r.plugin_id
+            WHERE r.run_id = ${from}::uuid AND s.digest IS NOT DISTINCT FROM r.digest
+              AND s.pass_digest IS NULL AND s.pass_requested_at IS NULL
+              AND s.passed_at IS NOT DISTINCT FROM r.passed_at
+          `)) as unknown as { plugin_id: string }[]
+        ).map((r) => r.plugin_id),
+      );
+      const facts = (await tx.execute(sql`
+        UPDATE stage_page_fact_sets f SET run_id = ${input.runId}::uuid
+        WHERE f.run_id = ${from}::uuid AND NOT EXISTS (
+          SELECT 1 FROM stage_page_fact_sets n WHERE n.run_id = ${input.runId}::uuid AND n.page_id = f.page_id)
+        RETURNING 1
+      `)) as unknown as unknown[];
+      adopted += facts.length;
+      await tx.execute(sql`
+        UPDATE plugin_feed_delivery_pending d SET run_id = ${input.runId}::uuid
+        WHERE d.run_id = ${from}::uuid AND d.plugin_id = ANY(${valid}) AND NOT EXISTS (
+          SELECT 1 FROM plugin_feed_delivery_pending n
+          WHERE n.run_id = ${input.runId}::uuid AND n.plugin_id = d.plugin_id
+            AND n.item_kind = d.item_kind AND n.item_id = d.item_id)
+      `);
+      await tx.execute(sql`
+        UPDATE plugin_feed_findings_pending f SET run_id = ${input.runId}::uuid
+        WHERE f.run_id = ${from}::uuid AND f.plugin_id = ANY(${valid}) AND NOT EXISTS (
+          SELECT 1 FROM plugin_feed_findings_pending n
+          WHERE n.run_id = ${input.runId}::uuid AND n.plugin_id = f.plugin_id AND n.page_id = f.page_id)
+      `);
+      // Applied in id order at the commit, so an older run's rows come first.
+      await tx.execute(sql`
+        UPDATE plugin_feed_rows_pending SET run_id = ${input.runId}::uuid
+        WHERE run_id = ${from}::uuid AND plugin_id = ANY(${valid})
+      `);
+      await tx.execute(sql`
+        UPDATE collection_changes SET run_id = ${input.runId}::uuid
+        WHERE run_id = ${from}::uuid AND plugin_id = ANY(${valid})
+          AND applied_run_id IS NULL AND discarded_at IS NULL
+      `);
+      await tx.execute(sql`
+        UPDATE collection_changes SET discarded_at = now()
+        WHERE run_id = ${from}::uuid AND applied_run_id IS NULL AND discarded_at IS NULL
+      `);
+      await discardContentFeedRun(tx, from);
+    }
+    return ok({ adopted, discarded: ended.length });
   },
 });
 
@@ -632,6 +778,7 @@ export const CONTENT_FEED_OPS = [
   contentFeedRecordOp,
   contentFeedStageFinishOp,
   contentFeedDiscardRunOp,
+  contentFeedAdoptRunsOp,
   contentFeedStoreFindingsOp,
   contentFeedStoreRowsPendingOp,
   contentFeedWantPassOp,

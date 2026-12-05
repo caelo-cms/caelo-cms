@@ -7,6 +7,11 @@
 # compose phase) is held to scripts/scale-gate/stage-time-budget.json.
 # Nightly, by hand, and on a pull request that carries the `stage-time`
 # label. `flow-budget` (ci.yml) holds the same Stages' database work.
+#
+# Fourth review of #1883 — the nightly chain oracle beside it: 100 chains of
+# stopped Stages (incremental-stage-chains.integration.test.ts), from a seed
+# that moves by the day and is printed, so a failing seed reruns alone. PR CI
+# runs the fixed seeds and two rotating ones.
 
 name: Stage time
 
@@ -137,3 +142,70 @@ jobs:
             stage-time/verdict.txt
             stage-time/admin.log
           retention-days: 14
+
+  chain-oracle:
+    name: Chains of stopped Stages (100 seeds)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      POSTGRES_USER: caelo
+      POSTGRES_PASSWORD: caelo_ci
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: 5432
+      ADMIN_ROLE_PASSWORD: caelo_admin_ci
+      PUBLIC_ROLE_PASSWORD: caelo_public_ci
+      PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+      ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_admin
+      PUBLIC_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public
+      PUBLIC_DATABASE_URL: postgres://public_role:caelo_public_ci@localhost:5432/cms_public
+      PUBLIC_STAGING_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public_staging
+      PUBLIC_STAGING_DATABASE_URL: postgres://public_staging_role:caelo_public_staging_ci@localhost:5432/cms_public_staging
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name chain-pg --network host \
+            -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
+            postgres:17-alpine
+          for i in $(seq 1 90); do
+            docker exec chain-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          docker exec chain-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"
+
+      - name: Bootstrap databases, migrate
+        env:
+          PGHOST: localhost
+          PGPORT: 5432
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+        run: |
+          chmod +x packages/migrations/src/bootstrap.sh
+          packages/migrations/src/bootstrap.sh
+          bun run db:migrate
+
+      - name: Fetch the embedding models (the site-search plugin the chains run)
+        uses: ./.github/actions/embedding-models
+
+      - name: 100 chains from today's seed
+        run: |
+          set -o pipefail
+          # A new range every day, the same range all day: a failure reruns
+          # with CAELO_CHAIN_SEED=<seed> CAELO_CHAIN_SEEDS=1.
+          seed=$(( 2000000 + $(date -u +%s) / 86400 * 100 ))
+          echo "First seed: $seed" | tee -a "$GITHUB_STEP_SUMMARY"
+          CAELO_CHAIN_SEED=$seed CAELO_CHAIN_SEEDS=100 \
+            bun run test ./packages/admin-core/src/__tests__/incremental-stage-chains.integration.test.ts \
+            -t "random chains" --timeout 7000000 2>&1 | grep -v '^\[deploy\]' | tee chain-oracle.txt
+          grep -E '^seed [0-9]+:|^\[t1883c\]' chain-oracle.txt >> "$GITHUB_STEP_SUMMARY" || true

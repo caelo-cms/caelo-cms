@@ -81,11 +81,26 @@ const HUMAN: ExecutionContext = {
 const SYSTEM: ExecutionContext = { ...HUMAN, actorKind: "system" };
 const AI: ExecutionContext = { ...HUMAN, actorKind: "ai" };
 
-/** Like apps/static-generator's cli.ts: a one-file build, or a hang until killed. */
+/**
+ * Like apps/static-generator's cli.ts: a one-file build, or a hang until
+ * killed. A hanging build asked to stop (the request limit, the operator's
+ * Stop) says it is stopping and ends its chunk, as the generator does
+ * (review of #1883).
+ */
 const STUB_GENERATOR = `
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-for await (const line of console) {
+import { createInterface } from "node:readline";
+const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+let configured = false;
+lines.on("line", async (line) => {
+  if (configured) {
+    if (JSON.parse(line).kind !== "stop") return;
+    console.log(JSON.stringify({ kind: "stopping" }));
+    console.log(JSON.stringify({ kind: "error", message: "0 of the 1 pages it planned were built before the build stopped", stopped: { pagesDone: 0, pagesTotal: 1 } }));
+    process.exit(1);
+  }
+  configured = true;
   const cfg = JSON.parse(line);
   const buildDir = join(resolve(cfg.repoRoot, cfg.target.outDir), "builds", cfg.runId);
   mkdirSync(buildDir, { recursive: true });
@@ -96,13 +111,13 @@ for await (const line of console) {
     console.log(JSON.stringify({ kind: "error", message: "stub generator gave up" }));
     process.exit(1);
   }
-  console.log(JSON.stringify({ kind: "done", pageCount: 1, fileCount: 1, durationMs: 1,
+  console.log(JSON.stringify({ kind: "done", pageCount: 1, batches: 1, transactions: 3, fileCount: 1, durationMs: 1,
     phases: [], buildDir, peakRssMb: 1, unpublishedLinkTargets: [], crossVariantLinks: [],
     truncatedLists: [], renderFailures: [], renderFailureCount: 0, securityHeaders: ${JSON.stringify(SITE_HEADERS)},
     searchFeed: { base: null, changes: [], feedUrl: null, indexNowKey: null }, pageOutput: null,
     robotsRules: [], verdicts: { stored: true } }));
   process.exit(0);
-}
+});
 `;
 
 let adapter: DatabaseAdapter;
@@ -653,6 +668,8 @@ describe("a build inside the request its carrier holds open (#1574)", () => {
     expect(message).toContain("the longest a build may run here");
     expect(message).toContain("Cloud Run's request limit");
     expect(message).toContain("nothing it built was published");
+    // The request limit: what it built is kept, and the AI is told to Stage again.
+    expect(r.ok ? null : JSON.stringify(r.error)).toContain('"tool":"stage_changes"');
   });
 
   it("passes the operator's Stop on to a carried build while its caller waits", async () => {
@@ -670,6 +687,8 @@ describe("a build inside the request its carrier holds open (#1574)", () => {
     const carried = await pending;
     expect(carried.state).toBe("done");
     expect(JSON.stringify(carried)).toContain("the operator stopped it");
+    // A person's decision: the AI is not told to Stage again (review of #1883).
+    expect(JSON.stringify(carried)).not.toContain("stage_changes");
     expect((await orderRow(id))?.stop_requested).toBe(true);
     expect((await runRow(id))?.status).toBe("failed");
   });

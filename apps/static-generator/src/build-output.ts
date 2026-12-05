@@ -66,6 +66,14 @@ export interface BuildOutput {
   canKeepFrom?(runId: string): Promise<boolean>;
   /** Take `relPath` over, byte for byte, from the build of run `runId`. */
   keep?(relPath: string, runId: string): Promise<void>;
+  /**
+   * #1883 — at a chunk's end: the files of the chunks before it are at
+   * their destination and recorded there (a provider slot's checkpoint),
+   * while the chunk's own files upload on; `final`: every file. The build
+   * commits a chunk's record one chunk later (or at the final one), so a
+   * stopped build's record never names a file its destination may lack.
+   */
+  checkpoint?(final: boolean): Promise<void>;
 }
 
 /**
@@ -220,6 +228,15 @@ export interface StreamedKeep {
   readonly kind: "keep";
   readonly id: number;
   readonly relPath: string;
+  /** #1883 — the run whose files hold it (the served build's, or a stopped Stage's). */
+  readonly runId: string;
+}
+
+/** #1883 — the admin records what the upload took so far; answered like a file. */
+export interface StreamedCheckpoint {
+  readonly kind: "checkpoint";
+  readonly id: number;
+  readonly final: boolean;
 }
 
 /** A file event sent to the admin, and its answer. */
@@ -264,39 +281,55 @@ export class StreamOutput implements BuildOutput {
    */
   static readonly WINDOW_BYTES = 8 * 1024 * 1024;
   readonly local = false;
-  readonly #send: (event: StreamedFile | StreamedKeep) => void;
+  readonly #send: (event: StreamedFile | StreamedKeep | StreamedCheckpoint) => void;
   /** Size of each file sent and not yet acknowledged, by id. */
   readonly #pending = new Map<number, number>();
   readonly #window = new FilesInFlight(StreamOutput.WINDOW, StreamOutput.WINDOW_BYTES);
   #nextId = 0;
-  /** #1881 — the run whose files the admin's upload can keep; null: none. */
-  #keepFrom: string | null = null;
+  /** #1881, #1883 — the runs whose files the admin's upload can keep. */
+  #keepFrom: readonly string[] = [];
+
+  /** #1883 — checkpoints sent and not yet answered, by id. */
+  readonly #checkpoints = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
 
   /** @param send writes one event line to the admin. */
-  constructor(send: (event: StreamedFile | StreamedKeep) => void) {
+  constructor(send: (event: StreamedFile | StreamedKeep | StreamedCheckpoint) => void) {
     this.#send = send;
   }
 
-  /** #1881 — the admin said which build its upload can keep files from (cli.ts config). */
-  keepsFrom(runId: string | null): void {
-    this.#keepFrom = runId;
+  /** #1881, #1883 — the admin said which builds its upload can keep files from (cli.ts config). */
+  keepsFrom(runIds: readonly string[]): void {
+    this.#keepFrom = runIds;
   }
 
   async canKeepFrom(runId: string): Promise<boolean> {
-    return this.#keepFrom !== null && this.#keepFrom === runId;
+    return this.#keepFrom.includes(runId);
   }
 
-  /** #1881 — ask the admin to take `relPath` over from the served build; counted in the window as nothing. */
+  /** #1881 — ask the admin to take `relPath` over from build `runId`; counted in the window as nothing. */
   async keep(relPath: string, runId: string): Promise<void> {
-    if (runId !== this.#keepFrom) {
+    if (!this.#keepFrom.includes(runId)) {
       throw new Error(
-        `static-generator: cannot keep ${relPath} from build ${runId}: the upload keeps from ${this.#keepFrom ?? "none"}`,
+        `static-generator: cannot keep ${relPath} from build ${runId}: the upload keeps from ${this.#keepFrom.join(", ") || "none"}`,
       );
     }
     await this.#window.enter(0);
     const id = ++this.#nextId;
     this.#pending.set(id, 0);
-    this.#send({ kind: "keep", id, relPath });
+    this.#send({ kind: "keep", id, relPath, runId });
+  }
+
+  /**
+   * #1883 — every file sent is taken (the pipe's window, not the upload's),
+   * then the admin records the earlier chunks' files in the slot.
+   */
+  async checkpoint(final: boolean): Promise<void> {
+    await this.flush();
+    const id = ++this.#nextId;
+    await new Promise<void>((resolve, reject) => {
+      this.#checkpoints.set(id, { resolve, reject });
+      this.#send({ kind: "checkpoint", id, final });
+    });
   }
 
   async write(file: BuildFileWrite): Promise<void> {
@@ -324,6 +357,13 @@ export class StreamOutput implements BuildOutput {
 
   /** The admin's answer to file `id`. */
   acknowledge(id: number, error: string | null): void {
+    const checkpoint = this.#checkpoints.get(id);
+    if (checkpoint) {
+      this.#checkpoints.delete(id);
+      if (error === null) checkpoint.resolve();
+      else checkpoint.reject(new Error(error));
+      return;
+    }
     const size = this.#pending.get(id);
     if (size === undefined) return;
     this.#pending.delete(id);
@@ -333,6 +373,8 @@ export class StreamOutput implements BuildOutput {
   /** The admin went away: fail everything in flight and every later write. */
   close(reason: string): void {
     this.#pending.clear();
+    for (const c of this.#checkpoints.values()) c.reject(new Error(reason));
+    this.#checkpoints.clear();
     this.#window.fail(new Error(reason));
   }
 }

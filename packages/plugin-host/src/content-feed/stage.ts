@@ -193,6 +193,21 @@ function stateOf(runId: string): Promise<RunState> {
   return s;
 }
 
+/**
+ * Review of #1883 — the build continues the stopped runs `from` (oldest
+ * first; empty when it continues none): it takes over what they delivered,
+ * and what other Stages of the target left pending is discarded
+ * (`content_feed.adopt_runs`). Called once, after the build planned and
+ * before it offers a page.
+ */
+export async function feedStageAdopt(
+  runId: string,
+  targetId: string,
+  from: readonly string[],
+): Promise<void> {
+  await op("content_feed.adopt_runs", { runId, targetId, from });
+}
+
 /** The pages of a chunk whose facts the generator must read. */
 export async function feedStageNeeds(
   runId: string,

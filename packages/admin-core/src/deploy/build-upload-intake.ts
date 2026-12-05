@@ -37,6 +37,11 @@ export async function takeBuildFile(upload: BuildUpload, file: BuildUploadFile):
  * straight to `upload` ({@link takeBuildFile}). `around` wraps each hand-over
  * (a test's environment for the publisher's fakes).
  */
+/** #1883 — the runs an upload keeps files from: the served build's, and a stopped Stage's. */
+export function keepsFromRunsOf(upload: BuildUpload): readonly string[] {
+  return upload.keepsFromRuns ?? (upload.keepsFrom ? [upload.keepsFrom] : []);
+}
+
 export function uploadOutput(
   upload: BuildUpload,
   around: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
@@ -56,13 +61,18 @@ export function uploadOutput(
     // uploads themselves (publishStaging).
     flush: async () => undefined,
     // #1881 — a file of the build staging serves, taken over unread.
-    canKeepFrom: async (runId) => upload.keep !== undefined && upload.keepsFrom === runId,
+    canKeepFrom: async (runId) =>
+      upload.keep !== undefined && keepsFromRunsOf(upload).includes(runId),
     keep: (relPath, runId) =>
       around(async () => {
-        if (!upload.keep || upload.keepsFrom !== runId) {
+        if (!upload.keep || !keepsFromRunsOf(upload).includes(runId)) {
           throw new Error(`the upload cannot keep ${relPath} from build ${runId}`);
         }
-        await upload.keep(relPath);
+        await upload.keep(relPath, runId);
       }),
+    // #1883 — the files of the chunks before, recorded in the slot after each chunk.
+    checkpoint: async (final) => {
+      await upload.checkpoint?.({ final });
+    },
   };
 }
