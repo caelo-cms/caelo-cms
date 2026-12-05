@@ -300,6 +300,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   redirect_changes:
     "which transactions changed redirects, folded by the redirect sync; the journaled redirects table is the source",
   static_bakes: "derived build output of plugin-baked regions",
+  check_verdicts:
+    "#1875 D2: clean verdicts of two pure build checks, keyed by the fingerprint of their input; no entity state, read and written only by the build",
   collection_changes:
     "plugin collection writes waiting for an index (#1648): the indexing job consumes them, nothing reads them as state",
   stage_output_commits:

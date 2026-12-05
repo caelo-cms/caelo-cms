@@ -153,11 +153,12 @@ function inputFor(pageId: string) {
 function composeAll(chrome: ChromeRenders | null) {
   return PAGES.map((pageId) => {
     const { input, linkResolver, lists, variant } = inputFor(pageId);
-    const out = composePageWithLayout(
+    const { bodyEndInContent, ...out } = composePageWithLayout(
       chrome === null ? input : { ...input, chrome: { renders: chrome, variant: String(variant) } },
     );
     return {
-      out,
+      // The answer, not the function that works it out (#1929 review).
+      out: { ...out, bodyEndInContent: bodyEndInContent() },
       observed: linkResolver.observed,
       trail: lists.breadcrumbTrail(),
       issues: lists.overlayIssues(),
