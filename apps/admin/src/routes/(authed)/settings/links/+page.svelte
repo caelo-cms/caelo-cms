@@ -28,6 +28,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -73,7 +74,7 @@
         <input type="hidden" name="_csrf" value={data.csrfToken} />
         <input type="hidden" name="runId" value={form.runId} />
         <input type="hidden" name="skipConflicts" value="true" />
-        <Button type="submit" variant="outline" size="sm">Revert the rest, keep the edited parts</Button>
+        <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Revert the rest, keep the edited parts</Button>
       </form>
     {/if}
   {/if}
@@ -122,7 +123,7 @@
           <form method="post" action="?/revert" use:confirmSubmit={{ title: "Revert this link conversion?", description: "Every converted link on the site goes back to its old form.", confirmLabel: "Revert" }}>
             <input type="hidden" name="_csrf" value={data.csrfToken} />
             <input type="hidden" name="runId" value={data.revertableRun.runId} />
-            <Button type="submit" variant="destructive" size="sm">
+            <Button type="submit" disabled={untilHydrated()} variant="destructive" size="sm">
               Revert the conversion of {new Date(data.revertableRun.createdAt).toLocaleString()}
             </Button>
           </form>

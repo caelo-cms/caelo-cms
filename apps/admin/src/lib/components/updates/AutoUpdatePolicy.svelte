@@ -251,25 +251,25 @@
             </label>
             <div class={cn("space-y-2 pl-6", mode !== "auto" && "hidden")} data-testid="policy-auto-kinds">
               <label class="flex items-start gap-2">
-                <input type="checkbox" name="autoSecurity" checked={policy.autoSecurity} class="mt-1" data-testid="policy-auto-security" />
+                <input type="checkbox" name="autoSecurity" defaultChecked={policy.autoSecurity} class="mt-1" data-testid="policy-auto-security" />
                 <span>Security fixes <span class="text-muted-foreground">({waitWords(securitySoakHours)})</span></span>
               </label>
               <label class="flex items-start gap-2">
-                <input type="checkbox" name="autoPatch" checked={policy.autoPatch} class="mt-1" data-testid="policy-auto-patch" />
+                <input type="checkbox" name="autoPatch" defaultChecked={policy.autoPatch} class="mt-1" data-testid="policy-auto-patch" />
                 <span>
                   Bug fixes, for example 0.10.52 → 0.10.53
                   <span class="text-muted-foreground">({waitWords(soakHours)})</span>
                 </span>
               </label>
               <label class="flex items-start gap-2">
-                <input type="checkbox" name="autoMinor" checked={policy.autoMinor} class="mt-1" data-testid="policy-auto-minor" />
+                <input type="checkbox" name="autoMinor" defaultChecked={policy.autoMinor} class="mt-1" data-testid="policy-auto-minor" />
                 <span>
                   New features, for example 0.10 → 0.11
                   <span class="text-muted-foreground">({waitWords(soakHours)})</span>
                 </span>
               </label>
               <label class="flex items-start gap-2">
-                <input type="checkbox" name="autoConverge" checked={policy.autoConverge} class="mt-1" data-testid="policy-auto-converge" />
+                <input type="checkbox" name="autoConverge" defaultChecked={policy.autoConverge} class="mt-1" data-testid="policy-auto-converge" />
                 <span>
                   Updates that change your Google Cloud project
                   <span class="block text-xs text-muted-foreground" data-testid="policy-auto-converge-hint">

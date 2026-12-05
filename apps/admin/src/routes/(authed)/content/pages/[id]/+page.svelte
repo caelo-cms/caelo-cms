@@ -27,6 +27,7 @@
   import { Combobox } from "#lib/components/ui/combobox/index.js";
   import { parentCandidates } from "#lib/page-tree.js";
   import PageTypeSettings from "#lib/components/lists/PageTypeSettings.svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -438,7 +439,7 @@
       <CardContent>
         <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete page ${page.slug}?`, description: "The page is removed from the site.", confirmLabel: "Delete page" }}>
           <input type="hidden" name="_csrf" value={data.csrfToken} />
-          <Button type="submit" variant="destructive">Soft-delete this page</Button>
+          <Button type="submit" disabled={untilHydrated()} variant="destructive">Soft-delete this page</Button>
         </form>
       </CardContent>
     </Card>

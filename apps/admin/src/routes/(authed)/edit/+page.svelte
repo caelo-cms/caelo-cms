@@ -53,6 +53,7 @@
     samePreviewDocument,
   } from "#lib/components/edit/iframe-protocol.js";
   import { persistPreviewCookies } from "#lib/components/edit/preview-cookie-jar.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { browserPresence } from "#lib/live/presence.js";
   import { StreamedValue } from "#lib/components/edit/streamed-value.svelte.js";
   import { pageToFollow } from "#lib/components/edit/streamed-read.js";
@@ -679,7 +680,7 @@
 
     {#if pluginPreviewUrl}
       <code class="rounded bg-muted px-1.5 py-0.5 text-xs" data-testid="edit-url">Preview</code>
-      <button type="button" class="underline" onclick={closePluginPreview}>Website preview</button>
+      <button type="button" disabled={untilHydrated()} class="underline" onclick={closePluginPreview}>Website preview</button>
     {:else if activePage || knownPages.size > 0}
       <!-- The page address: what the browser's address bar is to a site.
            The SEO info sits where a browser shows the site info. -->
@@ -793,7 +794,7 @@
       type="button"
       onclick={() => (diffOpen = !diffOpen)}
       aria-pressed={diffOpen}
-      disabled={!!pluginPreviewUrl || !activePage || !data.activeChat}
+      disabled={untilHydrated(!!pluginPreviewUrl || !activePage || !data.activeChat)}
       class={cn(
         "hidden h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none md:inline-flex",
         diffOpen

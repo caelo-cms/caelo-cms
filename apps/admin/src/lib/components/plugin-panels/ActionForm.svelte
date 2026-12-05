@@ -12,6 +12,7 @@
   import { enhance } from "$app/forms";
   import { Button } from "#lib/components/ui/button/index.js";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   interface Props {
     /** The form action, e.g. `?/row`. */
@@ -38,12 +39,12 @@
   }: Props = $props();
 </script>
 
-{#snippet body()}
+{#snippet body(off: boolean)}
   <input type="hidden" name="_csrf" value={csrfToken} />
   {#each Object.entries(fields) as [name, value] (name)}
     <input type="hidden" {name} {value} />
   {/each}
-  <Button type="submit" {variant} {size} {disabled} data-testid={testId}>{label}</Button>
+  <Button type="submit" {variant} {size} disabled={off} data-testid={testId}>{label}</Button>
 {/snippet}
 
 {#if confirm}
@@ -57,10 +58,11 @@
       confirmLabel: confirm.confirmLabel,
     }}
   >
-    {@render body()}
+    <!-- Before hydration there is no dialog: the form would post without asking (#1950). -->
+    {@render body(untilHydrated(disabled))}
   </form>
 {:else}
   <form method="post" {action} use:enhance>
-    {@render body()}
+    {@render body(disabled)}
   </form>
 {/if}

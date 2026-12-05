@@ -11,6 +11,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { Select } from "#lib/components/ui/select/index.js";
 
   let { data, form } = $props();
 
@@ -59,12 +60,12 @@
       <form method="post" action="?/save" use:enhance class="grid gap-4 max-w-xl">
         <label class="grid gap-1 text-sm">
           <span>Transport</span>
-          <select bind:value={transport} name="transport" class="rounded border px-3 py-2 text-sm">
+          <Select bind:value={transport} name="transport" class="h-auto w-auto rounded border px-3 py-2 text-sm">
             <option value="none">None (no-op stub — logs to stderr)</option>
             <option value="resend">Resend (recommended for production)</option>
             <option value="smtp">SMTP (your mail provider's server)</option>
             <option value="ses" disabled>AWS SES (not available: use SMTP with SES SMTP credentials)</option>
-          </select>
+          </Select>
         </label>
         <label class="grid gap-1 text-sm">
           <span>From address</span>
@@ -90,10 +91,10 @@
           </div>
           <label class="grid gap-1 text-sm">
             <span>Encryption</span>
-            <select bind:value={smtpEncryption} name="smtpEncryption" class="rounded border px-3 py-2 text-sm">
+            <Select bind:value={smtpEncryption} name="smtpEncryption" class="h-auto w-auto rounded border px-3 py-2 text-sm">
               <option value="tls">TLS from the start (usually port 465)</option>
               <option value="starttls">STARTTLS (usually port 587)</option>
-            </select>
+            </Select>
           </label>
           <label class="grid gap-1 text-sm">
             <span>Username</span>

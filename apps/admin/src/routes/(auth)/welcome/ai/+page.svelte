@@ -64,9 +64,18 @@
   const selectedProvider = $derived(providers.find((p) => p.name === selected) ?? null);
 
   // The model list + default follow the selected provider. Changing the
-  // provider radio resets `model` to that provider's default.
+  // provider radio resets the model to that provider's default; a model that
+  // is not one of its models (a provider picked before the page was
+  // hydrated, which `bind:group` keeps) falls back to the default too.
   const models = $derived(selectedProvider ? modelsForProvider(selectedProvider.name) : []);
-  let model = $state(defaultModelForProvider(providers.find((p) => p.name === form?.provider)?.name ?? "anthropic"));
+  let modelChoice = $state(
+    defaultModelForProvider(providers.find((p) => p.name === form?.provider)?.name ?? "anthropic"),
+  );
+  const model = $derived(
+    selectedProvider && !models.some((m) => m.id === modelChoice)
+      ? defaultModelForProvider(selectedProvider.name)
+      : modelChoice,
+  );
 </script>
 
 <AuthPlate
@@ -91,10 +100,10 @@
             type="radio"
             name="provider"
             value={p.name}
-            checked={selected === p.name}
-            onchange={() => {
-              selected = p.name;
-              if (selectedProvider) model = defaultModelForProvider(selectedProvider.name);
+            bind:group={selected}
+            onchange={(e) => {
+              const picked = providers.find((x) => x.name === e.currentTarget.value);
+              if (picked) modelChoice = defaultModelForProvider(picked.name);
             }}
             class="mt-1"
           />
@@ -128,7 +137,7 @@
       </div>
       <div class="space-y-2">
         <Label for="model">Model</Label>
-        <Select id="model" name="model" bind:value={model}>
+        <Select id="model" name="model" bind:value={() => model, (v) => (modelChoice = v ?? "")}>
           {#each models as m (m.id)}
             <option value={m.id}>{m.label}</option>
           {/each}

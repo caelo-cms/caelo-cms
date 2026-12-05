@@ -21,6 +21,7 @@
     DialogTitle,
   } from "#lib/components/ui/dialog/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   type AssetSummary = {
     id: string;
@@ -158,6 +159,7 @@
             <li>
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="block w-full overflow-hidden rounded-md border border-border text-left transition-shadow hover:shadow-md motion-reduce:transition-none"
                 onclick={() => pick(a)}
                 title={`${a.originalName} — ${a.alt || "(no alt)"}`}
