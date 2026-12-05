@@ -11,7 +11,7 @@
  */
 
 import type { PageLayout } from "../layout-measure.js";
-import type { RenderedPage, StagedBuild, StagedPage } from "./check.js";
+import type { AuditPage, RenderedPage, StagedBuild } from "./check.js";
 import { checkIdOfRule, type Finding, findingSchema } from "./findings.js";
 import type { ChecksOutcome } from "./outcome.js";
 import type { RegisteredCheck } from "./registry.js";
@@ -62,7 +62,7 @@ export async function withTimeout<T>(work: Promise<T>, ms: number, what: string)
 function validateOutput(
   entry: { readonly id: string },
   output: unknown,
-  scopePage: StagedPage | null,
+  scopePage: AuditPage | null,
   pageIds: ReadonlySet<string>,
 ): { ok: true; findings: Finding[] } | { ok: false; message: string } {
   if (!Array.isArray(output)) return { ok: false, message: "run() did not return an array" };
@@ -128,13 +128,14 @@ export interface CheckDeadline {
  * the audit ends loudly within its job's run instead of being cut off.
  *
  * @param checks - the registry's findings entries, in run order.
- * @param pages - every page of the staged build that was fetched.
+ * @param pages - every page of the staged build the checks judge, with
+ *   the facts each check took of it (#1885: never its HTML).
  * @param build - the staged build, handed to site checks (#849).
  * @param deadline - when the checks must have ended.
  */
 export async function runFindingChecks(
   checks: readonly FindingsEntry[],
-  pages: readonly StagedPage[],
+  pages: readonly AuditPage[],
   build: StagedBuild,
   deadline?: CheckDeadline,
 ): Promise<FindingRunResult> {
@@ -144,12 +145,12 @@ export async function runFindingChecks(
   const pageIds = new Set(pages.map((p) => p.pageId));
   for (const entry of checks) {
     const check = entry.check;
-    const calls: { page: StagedPage | null; invoke: () => unknown }[] =
+    const calls: { page: AuditPage | null; invoke: () => unknown }[] =
       check.scope === "page"
         ? pages.map((page) => ({ page, invoke: () => check.run({ page }) }))
         : [{ page: null, invoke: () => check.run({ pages, build }) }];
     const timeoutMs = Math.min(check.timeoutMs ?? CHECK_CALL_TIMEOUT_MS, MAX_CHECK_CALL_TIMEOUT_MS);
-    const skipped: (StagedPage | null)[] = [];
+    const skipped: (AuditPage | null)[] = [];
     for (const call of calls) {
       const where = call.page ? ` on ${call.page.path}` : "";
       const left = deadline ? deadline.at - now() : timeoutMs;

@@ -30,7 +30,7 @@ import { drainAuditQueue } from "./drain-audits.js";
 import { ORACLE_HUMAN, ORACLE_SYS, type OracleSite, type OracleStage } from "./incremental-oracle.js";
 
 /** A module placed on one page by `pages.build_page`. */
-interface BentModule {
+export interface BentModule {
   readonly name: string;
   readonly html: string;
   readonly js?: string;
@@ -38,20 +38,27 @@ interface BentModule {
   readonly fields?: readonly Record<string, unknown>[];
 }
 
-const CARDS = (title: string) =>
+/** A card: a pattern deep and specific enough to count (`isPattern`). */
+export const card = (title: string) =>
   `<div class="card"><div class="card-body"><h3>${title}</h3><p>Card text for ${title}.</p></div><span class="tag">new</span></div>`;
+
 /** Three hand-written links to pages of the site (the same set in two modules). */
-const nav = (site: OracleSite) =>
+export const nav = (site: OracleSite) =>
   `<p><a href="/${site.prefix}-about">About</a> <a href="/${site.prefix}-news">News</a> <a href="/">Home</a></p>`;
 
-/** A page of the site whose body is `modules`. */
-export async function bentPage(
+/** A module whose rich-text field carries `body` as free markup. */
+export const free = (name: string, body: string): BentModule => ({
+  name,
+  html: '<section class="free">{{body}}</section>',
+  values: { body },
+});
+
+/** Replace the body of page `pageId` with `modules`. */
+export async function setBody(
   site: OracleSite,
-  name: string,
+  pageId: string,
   modules: readonly BentModule[],
-): Promise<string> {
-  const pageId = await site.page(name);
-  site.ids[name] = pageId;
+): Promise<void> {
   await site.run("pages.build_page", {
     page: { pageId },
     modules: modules.map((m) => ({
@@ -65,26 +72,55 @@ export async function bentPage(
       content: { source: "inline", values: m.values ?? {} },
     })),
   });
+}
+
+/** A new published page of the site whose body is `modules`. */
+export async function bentPage(
+  site: OracleSite,
+  name: string,
+  modules: readonly BentModule[],
+): Promise<string> {
+  const pageId = await site.page(name);
+  site.ids[name] = pageId;
+  await setBody(site, pageId, modules);
   return pageId;
+}
+
+/** Point the link in module "cards a" at `href` (the write tools refuse a path nothing serves). */
+export async function pointGoneLink(site: OracleSite, from: string, to: string): Promise<void> {
+  await site.sql(
+    (tx) => tx`
+      UPDATE modules SET html = replace(html, ${`href="${from}"`}, ${`href="${to}"`})
+      WHERE display_name = ${`${site.prefix} cards a`}`,
+  );
+}
+
+/**
+ * Set the free markup of module "<name>" on every page it is placed on (its
+ * content instances' `body`): a change of one module's values only.
+ */
+export async function setFreeBody(site: OracleSite, name: string, body: string): Promise<void> {
+  const changed = await site.sql(
+    (tx) => tx`
+      UPDATE content_instances ci SET values = jsonb_set(ci.values, '{body}', to_jsonb(${body}::text))
+      FROM modules m
+      WHERE m.id = ci.module_id AND m.display_name = ${`${site.prefix} ${name}`}
+      RETURNING ci.id`,
+  );
+  if ((changed as unknown[]).length === 0) throw new Error(`no content of module "${name}"`);
 }
 
 /** Bend the seeded oracle site (see the file comment). */
 export async function bendSite(site: OracleSite): Promise<void> {
-  const free = (name: string, body: string): BentModule => ({
-    name,
-    html: '<section class="free">{{body}}</section>',
-    values: { body },
-  });
   await bentPage(site, "cards-a", [
     {
       name: "cards a",
-      // Written to a page's path; pointed at nothing below (the write tools refuse it).
       html: `<section class="free">{{body}}<a class="gone" href="/${site.prefix}-about">gone</a></section>`,
-      values: { body: `${CARDS("Alpha")}${CARDS("Beta")}` },
+      values: { body: `${card("Alpha")}${card("Beta")}` },
     },
     free("nav a", nav(site)),
   ]);
-  await bentPage(site, "cards-b", [free("cards b", CARDS("Gamma")), free("nav b", nav(site))]);
+  await bentPage(site, "cards-b", [free("cards b", card("Gamma")), free("nav b", nav(site))]);
   await bentPage(site, "cards-c", [
     free(
       "cards c",
@@ -101,12 +137,7 @@ export async function bendSite(site: OracleSite): Promise<void> {
   ]);
   await bentPage(site, "lonely", [free("lonely", "<p>Nobody links here.</p>")]);
   // Stored as a page reference; made a path nothing serves.
-  await site.sql(
-    (tx) => tx`
-      UPDATE modules SET html = replace(html, ${`href="caelo:page/${site.ids.about}"`}, 'href="/nothing-here"')
-      WHERE display_name = ${`${site.prefix} cards a`}`,
-  );
-  await site.body(site.ids.about as string, "About us", site.ids.team as string);
+  await pointGoneLink(site, `caelo:page/${site.ids.about}`, "/nothing-here");
 }
 
 /** Every finding an audit recorded: per page and site-wide, sorted. */
@@ -152,30 +183,28 @@ async function cleanLighthouse(job: AuditJob): Promise<AuditJobResult> {
 export interface AuditedStage {
   readonly auditRunId: string;
   readonly findings: Finding[];
-  /** The staged pages whose HTML the audit's job fetched, by path. */
-  readonly fetched: string[];
+  /** The paths of the staged pages whose HTML the audit's job read. */
+  readonly read: string[];
 }
 
-/**
- * Audit `staged` the real way: queue its audit, run the audit's job in this
- * process against a loopback origin over the Stage's build directory, and
- * read back what it recorded.
- */
-export async function auditStage(site: OracleSite, staged: OracleStage): Promise<AuditedStage> {
-  const enqueued = await execute(site.registry, site.adapter, ORACLE_HUMAN, "quality_audits.enqueue", {
-    deployRunId: staged.runId,
-    chatSessionId: null,
-    branch: null,
-  });
-  if (!enqueued.ok) throw new Error(`quality_audits.enqueue: ${JSON.stringify(enqueued.error)}`);
-  const auditRunId = (enqueued.value as { auditRunId: string }).auditRunId;
-  // The staged pages only: probes of assets are not the audit's reads of pages.
-  const fetched: string[] = [];
-  const fetchPage: typeof fetch = async (input, init) => {
+/** Run every queued audit to its end the real way, counting the pages read. */
+async function drain(site: OracleSite, staged: OracleStage): Promise<string[]> {
+  const pagePaths = new Set(
+    (
+      (await site.sql(
+        (tx) => tx`SELECT current_path FROM pages
+                   WHERE status = 'published' AND deleted_at IS NULL AND chat_branch_id IS NULL`,
+      )) as { current_path: string }[]
+    ).map((r) => r.current_path),
+  );
+  const read: string[] = [];
+  const fetchPage = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if ((init?.method ?? "GET") === "GET" && !url.pathname.startsWith("/_")) fetched.push(url.pathname);
+    const path = url.pathname === "/" ? "/" : url.pathname.replace(/\/$/, "");
+    // Pages only: probes are HEAD requests, files of the build no page's path.
+    if ((init?.method ?? "GET") === "GET" && pagePaths.has(path)) read.push(path);
     return fetch(input, init);
-  };
+  }) as typeof fetch;
   await drainAuditQueue({
     adapter: site.adapter,
     registry: site.registry,
@@ -183,7 +212,51 @@ export async function auditStage(site: OracleSite, staged: OracleStage): Promise
     fetchPage,
     env: { provider: "self-hosted", loopbackSource: () => localBuildSource(staged.buildDir) },
   });
-  return { auditRunId, findings: await recordedFindings(site, auditRunId), fetched: fetched.sort() };
+  return read.sort();
+}
+
+/**
+ * The Stage's own audit (deploy.trigger queues one for every staging
+ * build), run the real way against a loopback origin over the Stage's build
+ * directory: it keeps the facts of every page whose file the audits before
+ * it read already.
+ */
+export async function auditOfStage(site: OracleSite, staged: OracleStage): Promise<AuditedStage> {
+  const read = await drain(site, staged);
+  const [own] = (await site.sql(
+    (tx) => tx`SELECT id::text AS id FROM quality_audit_runs
+               WHERE deploy_run_id = ${staged.runId}::uuid ORDER BY created_at LIMIT 1`,
+  )) as { id: string }[];
+  if (!own) throw new Error(`the Stage ${staged.runId} queued no audit`);
+  return { auditRunId: own.id, findings: await recordedFindings(site, own.id), read };
+}
+
+/**
+ * The oracle of an incremental audit: one that keeps nothing. The kept
+ * facts are emptied (`quality_audits.rebuild_page_facts`), and a new audit
+ * of the same build reads every page.
+ */
+export async function fullAuditOf(site: OracleSite, staged: OracleStage): Promise<AuditedStage> {
+  await site.run("quality_audits.rebuild_page_facts", {});
+  const enqueued = await execute(site.registry, site.adapter, ORACLE_HUMAN, "quality_audits.enqueue", {
+    deployRunId: staged.runId,
+    chatSessionId: null,
+    branch: null,
+  });
+  if (!enqueued.ok) throw new Error(`quality_audits.enqueue: ${JSON.stringify(enqueued.error)}`);
+  const auditRunId = (enqueued.value as { auditRunId: string }).auditRunId;
+  const read = await drain(site, staged);
+  return { auditRunId, findings: await recordedFindings(site, auditRunId), read };
+}
+
+/** The paths of the pages a Stage built to other bytes (added, changed, moved). */
+export async function changedPaths(site: OracleSite, staged: OracleStage): Promise<string[]> {
+  const rows = (await site.sql(
+    (tx) => tx`SELECT p.current_path FROM stage_run_pages r JOIN pages p ON p.id = r.page_id
+               WHERE r.run_id = ${staged.runId}::uuid AND r.change IN ('added', 'changed', 'moved')
+                 AND p.status = 'published' AND p.deleted_at IS NULL`,
+  )) as { current_path: string }[];
+  return rows.map((r) => r.current_path).sort();
 }
 
 /**
@@ -205,10 +278,13 @@ export async function namedFindings(site: OracleSite, findings: readonly Finding
     names.get(id) ??
     others.get(id) ??
     (others.set(id, `<id:${others.size + 1}>`).get(id) as string);
-  return findings.map((f) =>
-    JSON.stringify(f)
-      .replace(uuid, name)
-      .replace(/https?:\/\/127\.0\.0\.1:\d+/g, "<staging>")
-      .replaceAll(site.prefix, "<pfx>"),
-  );
+  // Sorted once named: ids differ from run to run, names do not.
+  return findings
+    .map((f) =>
+      JSON.stringify(f)
+        .replace(uuid, name)
+        .replace(/https?:\/\/127\.0\.0\.1:\d+/g, "<staging>")
+        .replaceAll(site.prefix, "<pfx>"),
+    )
+    .sort();
 }

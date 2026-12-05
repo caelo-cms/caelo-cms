@@ -29,6 +29,7 @@ import {
   srcsetUrls,
 } from "../links-analysis.js";
 import type { LinkLayout, LinkModule } from "../links-fix.js";
+import { auditPagesOf } from "../page-facts-pipeline.js";
 import { MAX_FINDINGS_PER_CALL, runFindingChecks } from "../runner.js";
 import { stagedBuildAt } from "../staged-build.js";
 
@@ -604,7 +605,11 @@ describe("createLinksCheck", () => {
     });
     expect(check.id).toBe(LINKS_CHECK_ID);
     const about = page(2, "/about", mod(TEXT, '<a href="/nope">x</a>'));
-    const result = await runFindingChecks(entry(check), [HOME, about, TEAM], buildWith([]));
+    const result = await runFindingChecks(
+      entry(check),
+      await auditPagesOf([check], [HOME, about, TEAM]),
+      buildWith([]),
+    );
     expect(result.errors).toEqual([]);
     expect(result.findings.map((f) => f.ruleId)).toEqual(["links/broken-internal"]);
   });
@@ -628,7 +633,11 @@ describe("createLinksCheck", () => {
       },
     };
     const about = page(2, "/about", '<img src="/media/x.webp" alt="">');
-    const result = await runFindingChecks(entry(check), [HOME, about, TEAM], failing);
+    const result = await runFindingChecks(
+      entry(check),
+      await auditPagesOf([check], [HOME, about, TEAM]),
+      failing,
+    );
     expect(result.findings).toEqual([]);
     expect(result.errors[0]?.message).toContain("502");
   });
@@ -868,7 +877,7 @@ describe("links/redirect-taken-over (#1517)", () => {
           check,
         },
       ],
-      [home, about],
+      await auditPagesOf([check], [home, about]),
       buildWith([]),
     );
     expect(asked).toEqual([[id(2)]]);

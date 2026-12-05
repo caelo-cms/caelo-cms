@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import type { PageCheck, SiteCheck, StagedPage } from "../check.js";
-import { fetchStagedPages } from "../fetch-pages.js";
+import type { AuditPage, PageCheck, SiteCheck, StagedPage } from "../check.js";
+import { fetchOne } from "../fetch-pages.js";
 import {
   checkIdOfRule,
   checkIdSchema,
@@ -11,6 +11,7 @@ import {
   findingSchema,
   ruleIdSchema,
 } from "../findings.js";
+import { auditPagesOf, collectPageFacts } from "../page-facts-pipeline.js";
 import { CheckRegistry, createCoreCheckRegistry, LIGHTHOUSE_CHECK_ID } from "../registry.js";
 import { runFindingChecks } from "../runner.js";
 import {
@@ -186,17 +187,22 @@ describe("runFindingChecks", () => {
 
   it("fetches no page past the deadline, and names the rest in one error", async () => {
     let fetches = 0;
-    const fetched = await fetchStagedPages(
+    const fetched = await collectPageFacts(
+      [placeholderDescriptionCheck],
       Array.from({ length: 1_000 }, (_, i) => ({
         pageId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
         path: `/p${i}`,
         url: `http://s.test/p${i}`,
+        outputHash: null,
       })),
-      (async () => {
-        fetches += 1;
-        return new Response("<html></html>");
-      }) as unknown as typeof fetch,
-      { at: 0, now: () => 1 },
+      {
+        store: null,
+        fetcher: (async () => {
+          fetches += 1;
+          return new Response("<html></html>");
+        }) as unknown as typeof fetch,
+        deadline: { at: 0, now: () => 1 },
+      },
     );
     expect(fetches).toBe(0);
     expect(fetched.pages).toEqual([]);
@@ -339,7 +345,12 @@ describe("the test-only placeholder check (proves the framework)", () => {
   });
 
   it("a real description passes; a TODO placeholder is an error with a fix", async () => {
-    const run = (html: string) => placeholderDescriptionCheck.run({ page: page(P1, "/", html) });
+    const run = async (html: string) =>
+      placeholderDescriptionCheck.run({
+        page: (
+          await auditPagesOf([placeholderDescriptionCheck], [page(P1, "/", html)])
+        )[0] as AuditPage,
+      });
     expect(await run('<head><meta name="description" content="Hello"></head>')).toEqual([]);
     const placeholder = await run('<head><meta name="description" content="TODO"></head>');
     expect(placeholder).toEqual([
@@ -354,14 +365,26 @@ describe("the test-only placeholder check (proves the framework)", () => {
   });
 });
 
-describe("fetchStagedPages", () => {
+/** #1885 — every page read, nothing kept: what an audit without kept facts does. */
+function collect(
+  pages: readonly { pageId: string; path: string; url: string }[],
+  fetcher: typeof fetch,
+) {
+  return collectPageFacts(
+    [placeholderDescriptionCheck],
+    pages.map((p) => ({ ...p, outputHash: null })),
+    { store: null, fetcher },
+  );
+}
+
+describe("reading the staged pages", () => {
   it("keeps the order and turns a bad status or a network failure into an error", async () => {
     const fetcher = (async (url: string) => {
       if (url.endsWith("/gone/")) return new Response("nope", { status: 404 });
       if (url.endsWith("/down/")) throw new Error("ECONNREFUSED");
       return new Response(`<p>${url}</p>`);
     }) as unknown as typeof fetch;
-    const r = await fetchStagedPages(
+    const r = await collect(
       [
         { pageId: P1, path: "/", url: "http://s/" },
         { pageId: P2, path: "/gone", url: "http://s/gone/" },
@@ -383,7 +406,7 @@ describe("fetchStagedPages", () => {
     };
 
     it("records where staging sent the page", async () => {
-      const r = await fetchStagedPages(
+      const r = await collect(
         [{ pageId: P1, path: "/new", url: "http://s/new/" }],
         answeredFrom("http://s/guides/old/"),
       );
@@ -391,7 +414,7 @@ describe("fetchStagedPages", () => {
     });
 
     it("names the redirect when its target does not answer", async () => {
-      const r = await fetchStagedPages(
+      const r = await collect(
         [{ pageId: P1, path: "/new", url: "http://s/new/" }],
         answeredFrom("http://s/gone/", 404),
       );
@@ -401,15 +424,15 @@ describe("fetchStagedPages", () => {
     });
 
     it("does not count the host's hop to the slash form", async () => {
-      const r = await fetchStagedPages(
-        [{ pageId: P1, path: "/new", url: "http://s/new" }],
+      const got = await fetchOne(
+        { pageId: P1, path: "/new", url: "http://s/new" },
         answeredFrom("http://s/new/"),
       );
-      expect(r.pages[0]).not.toHaveProperty("redirectedTo");
+      expect(got).not.toHaveProperty("redirectedTo");
     });
   });
 
-  it("fetches at most six pages at once", async () => {
+  it("reads at most six pages at once, and holds no more of their HTML", async () => {
     let inFlight = 0;
     let peak = 0;
     const fetcher = (async () => {
@@ -424,8 +447,9 @@ describe("fetchStagedPages", () => {
       path: `/${i}`,
       url: `http://s/${i}/`,
     }));
-    const r = await fetchStagedPages(many, fetcher);
+    const r = await collect(many, fetcher);
     expect(r.pages).toHaveLength(20);
     expect(peak).toBeLessThanOrEqual(6);
+    expect(r.peakHeld).toBeLessThanOrEqual(6);
   });
 });

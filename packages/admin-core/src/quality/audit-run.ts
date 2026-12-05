@@ -31,6 +31,7 @@ import { localBuildArchiveDir } from "../ops/deploy-common.js";
 import { findingChecksDeadline } from "./audit-time.js";
 import type { Finding } from "./checks/findings.js";
 import type { CheckRunErrorRecord } from "./checks/outcome.js";
+import type { FactsStore } from "./checks/page-facts-pipeline.js";
 import type { CheckRegistry, LighthouseRunner } from "./checks/registry.js";
 import { runChecksOnStagedBuild } from "./checks/run-staged.js";
 import { type MeasuredPage, runRenderedChecks } from "./checks/runner.js";
@@ -65,7 +66,7 @@ export interface ClaimedAuditRun {
   /** Lighthouse's pages; empty when the Stage needs no Lighthouse. */
   readonly pages: readonly ClaimedAuditPage[];
   /** #727 — every published page, for the findings checks. */
-  readonly checkPages: readonly ClaimedAuditPage[];
+  readonly checkPages: readonly ClaimedCheckPage[];
   /**
    * #1604 — the content the run's build could not render (the first of
    * them), for the `render` check. Absent in a claim from a release before
@@ -84,6 +85,16 @@ export interface ClaimedAuditPage {
   readonly isNotFoundPage: boolean;
 }
 
+/** A page the findings checks judge. */
+export interface ClaimedCheckPage extends ClaimedAuditPage {
+  /**
+   * #1885 — the hash of the file the audited Stage wrote for the page, from
+   * its build record; null (or absent, from an admin before #1885) when the
+   * record does not describe that Stage: the page is then read.
+   */
+  readonly outputHash?: string | null;
+}
+
 export type StagingOrigin =
   | {
       readonly ok: true;
@@ -99,6 +110,12 @@ export type StagingOrigin =
       readonly displayBaseUrl?: string;
       /** Set for a loopback origin this audit owns: close it afterwards. */
       readonly close?: () => Promise<void>;
+      /**
+       * #1885 — the origin serves the build's files as they are, never a
+       * redirect or a rewrite (the loopback origin): facts kept by a file's
+       * hash hold for what it serves. Absent for a staging host.
+       */
+      readonly servesBuildFiles?: true;
       /**
        * #875 — how a parallel audit task, which cannot open this admin's
        * loopback origin, reaches the same build. Absent when `baseUrl` is
@@ -222,6 +239,7 @@ export async function resolveStagingOrigin(
         : {}),
       ...(run.stagingOrigin ? { displayBaseUrl: run.stagingOrigin } : {}),
       close: origin.close,
+      servesBuildFiles: true as const,
       ...(slotted
         ? {
             stagedBuild: {
@@ -288,6 +306,11 @@ export interface AuditRunDeps {
   readonly runJob?: LighthouseRunner;
   /** Override the page fetch of the findings checks (tests). */
   readonly fetchPage?: typeof fetch;
+  /**
+   * #1885 — where the facts of the pages are kept (the admin, through the
+   * job's reports). Absent: every page is read and nothing is kept.
+   */
+  readonly factsStore?: FactsStore;
   /** Override provider env (tests). */
   readonly env?: OriginEnv;
   /**
@@ -361,26 +384,31 @@ export async function auditClaimedRun(
   let result: AuditJobResult | null = null;
   let checked: Awaited<ReturnType<typeof runChecksOnStagedBuild>>;
   try {
-    checked = await runChecksOnStagedBuild(
-      checks.findingChecks(),
-      run.checkPages.map((p) => ({
+    checked = await runChecksOnStagedBuild(checks.findingChecks(), {
+      pages: run.checkPages.map((p) => ({
         pageId: p.pageId,
         path: p.currentPath,
         url: pageUrl(p),
         ...(p.isNotFoundPage ? { notFoundPage: true as const } : {}),
+        outputHash: p.outputHash ?? null,
       })),
-      {
+      origin: {
         baseUrl: origin.baseUrl,
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
       },
-      deps.fetchPage,
-      {
+      // Facts are kept only where the origin serves the files as built.
+      store: origin.servesBuildFiles ? (deps.factsStore ?? null) : null,
+      ...(deps.fetchPage ? { fetcher: deps.fetchPage } : {}),
+      deadline: {
         at: findingChecksDeadline(
           deps.startedAt ?? Date.now(),
           run.pages.length,
           run.performanceRuns,
         ),
       },
+    });
+    console.log(
+      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) and kept the facts of ${checked.stats.kept}`,
     );
     if (run.pages.length > 0 && runLighthouse) {
       deps.beforeLighthouse?.();
@@ -448,7 +476,6 @@ export async function auditClaimedRun(
         message: displayText(e.message),
       })),
       checks: {
-        ...checked,
         ran: [...checked.ran, ...rendered.ran],
         pages: checked.pages.map((p) => ({ ...p, url: display(p.url) })),
         findings: [...checked.findings, ...rendered.findings, ...measured.findings].map((f) => ({

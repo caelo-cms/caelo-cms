@@ -21,6 +21,7 @@
  * chat's card, the gate of Publish live) reads that record.
  */
 
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { JobReporter } from "../reporting-jobs/job-reporter.js";
 import {
   deferAttempt,
@@ -34,6 +35,7 @@ import {
   pageIndexFromWire,
   pluginCallDigest,
   type SiteAuditCallArgs,
+  type WireKeptFacts,
 } from "./audit-job-wire.js";
 import {
   type AuditReport,
@@ -42,6 +44,7 @@ import {
   type OriginEnv,
 } from "./audit-run.js";
 import type { LinkSources } from "./checks/links.js";
+import type { FactsStore, KeptFacts } from "./checks/page-facts-pipeline.js";
 import {
   type FeedAuditContributor,
   type FeedAuditSource,
@@ -117,6 +120,48 @@ export function reportedCheckSources(reporter: JobReporter): {
       issues: (limit) => source({ name: "referenceIssues", limit }),
     },
   };
+}
+
+/**
+ * #1885 — the pages' facts kept by the admin (`quality_page_facts`): read
+ * and written through the job's reports. Facts travel as the gzip of their
+ * JSON: the admin keeps them without reading them.
+ */
+export function reportedFactsStore(reporter: JobReporter): FactsStore {
+  return {
+    async read(pages) {
+      const wire = await reporter.call<WireKeptFacts[]>("facts-read", { pages });
+      return wire.map(
+        (w): KeptFacts => ({
+          pageId: w.pageId,
+          key: w.key,
+          deps: w.deps,
+          facts: parseFacts(w.facts, w.pageId),
+        }),
+      );
+    },
+    async write(facts) {
+      await reporter.call("facts-write", {
+        pages: facts.map(
+          (f): WireKeptFacts => ({
+            pageId: f.pageId,
+            key: f.key,
+            deps: { ...f.deps },
+            facts: gzipSync(JSON.stringify(f.facts)).toString("base64"),
+          }),
+        ),
+      });
+    },
+  };
+}
+
+/** Kept facts back from their wire form; anything but an object is no facts. */
+function parseFacts(wire: string, pageId: string): Readonly<Record<string, unknown>> {
+  const value: unknown = JSON.parse(gunzipSync(Buffer.from(wire, "base64")).toString("utf8"));
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`the kept facts of page ${pageId} are not an object: a Caelo bug`);
+  }
+  return value as Record<string, unknown>;
 }
 
 /**
@@ -410,6 +455,7 @@ export async function runQualityAuditJob(
     report = await auditClaimedRun(start.run, {
       checks,
       startedAt,
+      factsStore: reportedFactsStore(watched.reporter),
       // #1886 — names for the measured text findings; the structure check
       // read the same modules already, so this is answered from its memo.
       moduleNames: async () =>

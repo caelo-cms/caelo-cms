@@ -75,14 +75,18 @@ import {
   stripMustache,
   truncateKeepingIds,
 } from "@caelo-cms/shared";
-import type { SiteCheck, StagedPage } from "./check.js";
+import { type AuditPage, factsOf, type SiteCheck, type StagedPage } from "./check.js";
 import type { Finding } from "./findings.js";
 import { siteHostsOf } from "./links-analysis.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 import {
-  analyseStructure,
+  type AnalysisPageFacts,
+  analysisPageFacts,
+  foldStructure,
   type LinkGroup,
   type PatternOccurrence,
+  type PreparedStructure,
+  prepareStructure,
   type StructureAnalysis,
   type StructureModule,
   selectorClasses,
@@ -94,11 +98,16 @@ import {
   scriptClassNames,
   unusedCssFindings,
 } from "./structure-css.js";
-import { moduleJsFindings, readBundleFiles } from "./structure-js.js";
+import {
+  type ModuleJsPageFacts,
+  moduleJsFindings,
+  moduleJsPageFacts,
+  readBundleFiles,
+} from "./structure-js.js";
 import { manualListingFindings, type StructurePageIndex } from "./structure-listing.js";
 import { unconfirmedPageTypeFindings } from "./structure-page-type.js";
 import { frameModuleIds, heavyChromeFindings, repeatedRenderFindings } from "./structure-weight.js";
-import { measurePage, type PageWeight } from "./structure-weight-analysis.js";
+import { measurePage, type PageWeight, type PartWeight } from "./structure-weight-analysis.js";
 
 export const STRUCTURE_CHECK_ID = "structure";
 
@@ -133,12 +142,61 @@ interface PatternGroup {
   readonly module: StructureModule | null;
 }
 
+/**
+ * #1885 — what the structure check takes of one page: the analysis' facts
+ * (module roots, free markup, links kept by hand, list renders), the
+ * elements each part of the page builds and the classes it renders (page
+ * weight, CSS use), and its module scripts.
+ */
+export interface StructurePageFacts extends AnalysisPageFacts {
+  /** `module:<id>`, `plugin:<slug>` or `layout` → elements and inline-SVG elements. */
+  readonly weight: readonly (readonly [string, number, number])[];
+  /** Every class an element of the page carries. */
+  readonly renderedClasses: readonly string[];
+  readonly js: ModuleJsPageFacts;
+}
+
+/** The structure facts of one page (see {@link StructurePageFacts}). */
+export function structurePageFacts(
+  page: StagedPage,
+  prepared: PreparedStructure,
+  note: (moduleId: string) => void,
+): StructurePageFacts {
+  const analysis = analysisPageFacts(page, parseMarkup(page.html), prepared, note);
+  const { weight, classes } = measurePage(page.pageId, page.path, page.html);
+  return {
+    ...analysis,
+    weight: [...weight.parts].map(([part, w]) => [part, w.elements, w.svg] as const),
+    renderedClasses: [...classes],
+    js: moduleJsPageFacts(page.html),
+  };
+}
+
+/** A page's structure facts with where it is. */
+interface StructurePage {
+  readonly pageId: string;
+  readonly path: string;
+  readonly url: string;
+  readonly notFoundPage?: true;
+  readonly facts: StructurePageFacts;
+}
+
 /** Build the core structure check over the given sources. */
 export function createStructureCheck(sources: StructureSources): SiteCheck {
   return {
     id: STRUCTURE_CHECK_ID,
     title: "Markup structure",
     scope: "site",
+    facts: {
+      async prepare() {
+        const prepared = prepareStructure(await sources.modules());
+        return {
+          extract: (page, note) => structurePageFacts(page, prepared, (id) => note(`module:${id}`)),
+          // A module no longer there reads as none: its template is unknown.
+          digest: (dep) => prepared.digests.get(dep.slice("module:".length)) ?? "",
+        };
+      },
+    },
     async run({ pages, build }) {
       const [modules, layouts, pageIndex] = await Promise.all([
         sources.modules(),
@@ -149,13 +207,36 @@ export function createStructureCheck(sources: StructureSources): SiteCheck {
         ...pageIndex.siteHosts,
         ...siteHostsOf([build.baseUrl, build.displayBaseUrl]),
       ]);
-      const bundleFiles = await readBundleFiles(pages, build);
-      return structureFindings(pages, modules, layouts, { ...pageIndex, siteHosts }, bundleFiles);
+      const structurePages = pages.map((p) => withStructureFacts(p));
+      const bundleFiles = await readBundleFiles(
+        structurePages.map((p) => ({ pageId: p.pageId, js: p.facts.js })),
+        build,
+      );
+      return findingsOfPages(
+        structurePages,
+        modules,
+        layouts,
+        { ...pageIndex, siteHosts },
+        bundleFiles,
+      );
     },
   };
 }
 
-/** The findings of one staged build. Pure; exported for tests. */
+function withStructureFacts(page: AuditPage): StructurePage {
+  return {
+    pageId: page.pageId,
+    path: page.path,
+    url: page.url,
+    ...(page.notFoundPage ? { notFoundPage: true as const } : {}),
+    facts: factsOf<StructurePageFacts>(page, STRUCTURE_CHECK_ID),
+  };
+}
+
+/**
+ * The findings of one staged build, from its pages' HTML: the facts taken
+ * now, then judged as an audit judges them. Pure; for tests.
+ */
 export function structureFindings(
   pages: readonly StagedPage[],
   modules: readonly StructureModule[],
@@ -163,7 +244,29 @@ export function structureFindings(
   pageIndex: StructurePageIndex,
   bundleFiles: ReadonlyMap<string, string> = new Map(),
 ): Finding[] {
-  const analysis = analyseStructure(pages, modules);
+  const prepared = prepareStructure(modules);
+  const structurePages = pages.map(
+    (p): StructurePage => ({
+      pageId: p.pageId,
+      path: p.path,
+      url: p.url,
+      ...(p.notFoundPage ? { notFoundPage: true as const } : {}),
+      facts: structurePageFacts(p, prepared, () => {}),
+    }),
+  );
+  return findingsOfPages(structurePages, modules, layouts, pageIndex, bundleFiles, prepared);
+}
+
+/** The findings of one staged build, from its pages' facts. Pure. */
+function findingsOfPages(
+  pages: readonly StructurePage[],
+  modules: readonly StructureModule[],
+  layouts: readonly StructureLayout[],
+  pageIndex: StructurePageIndex,
+  bundleFiles: ReadonlyMap<string, string>,
+  prepared: PreparedStructure = prepareStructure(modules),
+): Finding[] {
+  const analysis = foldStructure(pages, prepared);
   const byId = new Map(modules.map((m) => [m.id, m]));
   const groups = groupPatterns(analysis, byId, pageCounter(pageIndex.variantGroups));
   const findings = [
@@ -175,7 +278,13 @@ export function structureFindings(
     ...navigationFindings(analysis.linkGroups, byId),
     ...manualListingFindings(analysis.listingGroups, pages, pageIndex, byId),
     ...unconfirmedPageTypeFindings(pageIndex),
-    ...moduleJsFindings(analysis, pages, modules, layouts, bundleFiles),
+    ...moduleJsFindings(
+      analysis,
+      pages.map((p) => ({ pageId: p.pageId, js: p.facts.js })),
+      modules,
+      layouts,
+      bundleFiles,
+    ),
     ...weightFindings(pages, modules, layouts, pageIndex, analysis, byId),
   ];
   // Errors first (stable within a severity), so a cut keeps what blocks.
@@ -187,10 +296,10 @@ export function structureFindings(
 
 /**
  * Epic #1371 — the page-weight rules: the frame (structure-weight.ts) and
- * CSS where it is used (structure-css.ts). One measuring pass per page.
+ * CSS where it is used (structure-css.ts), from each page's measured facts.
  */
 function weightFindings(
-  pages: readonly StagedPage[],
+  pages: readonly StructurePage[],
   modules: readonly StructureModule[],
   layouts: readonly StructureLayout[],
   pageIndex: StructurePageIndex,
@@ -200,9 +309,17 @@ function weightFindings(
   const pageTypes = new Map([...pageIndex.pages].map(([id, p]) => [id, p.pageTypeId]));
   const fold = createRenderedFold(layouts, pageIndex.pageLayouts, pageTypes);
   const weights: PageWeight[] = pages.map((p) => {
-    const { weight, classes } = measurePage(p.pageId, p.path, p.html);
-    fold.add(p.pageId, classes);
-    return weight;
+    fold.add(p.pageId, new Set(p.facts.renderedClasses));
+    return {
+      pageId: p.pageId,
+      path: p.path,
+      parts: new Map(
+        p.facts.weight.map(([part, elements, svg]): [string, PartWeight] => [
+          part,
+          { elements, svg },
+        ]),
+      ),
+    };
   });
   const rendered = fold.result();
   const chromeSlugs = new Set(layouts.flatMap((l) => l.chromeModuleSlugs));

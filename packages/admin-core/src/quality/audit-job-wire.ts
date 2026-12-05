@@ -14,6 +14,9 @@
  *                    lives only in the admin)
  *   feed-findings    a content-feed plugin's stored findings of the staged
  *                    pages (#1843): no plugin call
+ *   facts-read       the kept facts of staged pages (#1885), by the key
+ *                    of the file each was taken from
+ *   facts-write      facts the job took of pages it read, to keep
  *   result           the audit's outcome, recorded by
  *                    `quality_audits.record_result`
  */
@@ -155,4 +158,38 @@ export const auditPluginRecordedSchema = z
 /** #1843 — what `feed-findings` carries: one content-feed plugin. */
 export const auditFeedFindingsSchema = z
   .object({ slug: z.string().regex(/^[a-z][a-z0-9-]{0,119}$/) })
+  .strict();
+
+/** A facts key: SHA-256 hex (page-facts-pipeline.ts `factsKey`). */
+const factsKeySchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+/** #1885 — what `facts-read` carries: the pages and the key their facts must have. */
+export const auditFactsReadSchema = z
+  .object({
+    pages: z.array(z.object({ pageId: z.string().uuid(), key: factsKeySchema }).strict()).max(1000),
+  })
+  .strict();
+
+/**
+ * #1885 — one page's kept facts on the wire: the dependencies they noted,
+ * and the facts as the gzip of their JSON, base64 (the admin keeps them
+ * without reading them).
+ */
+export const wireKeptFactsSchema = z
+  .object({
+    pageId: z.string().uuid(),
+    key: factsKeySchema,
+    deps: z.record(z.string().min(1).max(300), z.string().max(200)),
+    facts: z
+      .string()
+      .min(1)
+      .max(4 * 1024 * 1024),
+  })
+  .strict();
+
+export type WireKeptFacts = z.infer<typeof wireKeptFactsSchema>;
+
+/** #1885 — what `facts-write` carries. */
+export const auditFactsWriteSchema = z
+  .object({ pages: z.array(wireKeptFactsSchema).max(200) })
   .strict();

@@ -91,6 +91,14 @@ export function localBuildSource(buildDir: string): StagedFileSource {
     );
     return overrides;
   };
+  // #1885 — only a file that is not there is absent: any other failure
+  // (too many open files on a busy machine) throws, and the origin answers
+  // 500 naming it, instead of a 404 that reads as a page the build lacks.
+  const absent = (e: unknown) => {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return null;
+    throw e;
+  };
   return {
     async read(key) {
       let root: string;
@@ -98,16 +106,16 @@ export function localBuildSource(buildDir: string): StagedFileSource {
       try {
         root = await realpath(buildDir);
         file = await realpath(join(root, key));
-      } catch {
-        return null;
+      } catch (e) {
+        return absent(e);
       }
       // Symlinks or anything else resolving outside the build are refused.
       if (!file.startsWith(root + sep)) return null;
       let bytes: Buffer;
       try {
         bytes = await readFile(file);
-      } catch {
-        return null; // a directory, or vanished
+      } catch (e) {
+        return absent(e); // a directory, or vanished
       }
       const type = (await contentTypes())[key] ?? contentTypeFor(key);
       return { bytes: new Uint8Array(bytes), contentType: type };

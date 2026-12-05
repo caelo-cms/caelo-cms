@@ -42,9 +42,16 @@
  */
 
 import { truncateKeepingIds } from "@caelo-cms/shared";
-import type { SiteCheck, StagedBuild, StagedPage } from "./check.js";
+import {
+  type AuditPage,
+  factsOf,
+  type SiteCheck,
+  type StagedBuild,
+  type StagedPage,
+} from "./check.js";
 import type { Finding } from "./findings.js";
 import {
+  type ExtractedLink,
   extractLinks,
   followRedirects,
   indexRedirects,
@@ -141,8 +148,49 @@ type Resolution =
   | { readonly kind: "loop"; readonly hops: readonly RedirectHop[] }
   | { readonly kind: "unverified" };
 
+/**
+ * #1885 — what the check takes of a page: the URLs it references, each
+ * distinct one once in the order first seen, with how often it repeats
+ * (`n`, absent for once) — chrome repeats the same links on every page.
+ * Resolving them waits for `run`: it needs the audit's origin.
+ */
+export interface LinkFacts {
+  readonly links: readonly (ExtractedLink & { readonly n?: number })[];
+  readonly baseHref: string | null;
+  readonly truncated: boolean;
+}
+
+/** The facts of one page (pure in its HTML). */
+export function linkFacts(page: StagedPage): LinkFacts {
+  const extracted = extractLinks(page.html);
+  const at = new Map<string, number>();
+  const links: (ExtractedLink & { n?: number })[] = [];
+  for (const l of extracted.links) {
+    const key = JSON.stringify([
+      l.raw,
+      l.where,
+      l.kind,
+      l.navigational,
+      l.moduleId,
+      l.pluginSlug,
+      l.listItem,
+    ]);
+    const i = at.get(key);
+    if (i === undefined) {
+      at.set(key, links.length);
+      links.push({ ...l });
+    } else {
+      const seen = links[i] as ExtractedLink & { n?: number };
+      seen.n = (seen.n ?? 1) + 1;
+    }
+  }
+  return { links, baseHref: extracted.baseHref, truncated: extracted.truncated };
+}
+
 interface Occurrence {
-  readonly page: StagedPage;
+  readonly page: AuditPage;
+  /** How often the page carries this very link. */
+  readonly count: number;
   readonly raw: string;
   readonly where: string;
   readonly kind: LinkKind;
@@ -160,6 +208,7 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
     title: "Links",
     scope: "site",
     timeoutMs: LINKS_CHECK_TIMEOUT_MS,
+    facts: { prepare: async () => ({ extract: (page) => linkFacts(page), digest: () => "" }) },
     async run({ pages, build }) {
       const [modules, layouts, redirects, siteUrls, reportedDraftLinks] = await Promise.all([
         sources.modules(),
@@ -171,7 +220,7 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
       const ruled = pageIdsUnderRules(pages, redirects);
       const neverLivePageIds =
         ruled.length > 0 ? await sources.neverLivePageIds(ruled) : new Set<string>();
-      return linkFindings(pages, build, {
+      return linkFindingsOf(pages, build, {
         modules,
         layouts,
         redirects,
@@ -183,19 +232,38 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
   };
 }
 
-/** The findings of one staged build. Exported for tests. */
-export async function linkFindings(
+/** What the link rules read besides the pages: the check's sources' answers. */
+export interface LinkInput {
+  readonly modules: readonly LinkModule[];
+  readonly layouts: readonly LinkLayout[];
+  readonly redirects: readonly RedirectRow[];
+  readonly siteUrls: readonly string[];
+  readonly reportedDraftLinks: readonly ReportedDraftLink[];
+  /** Staged pages never live yet ({@link LinkSources.neverLivePageIds}). */
+  readonly neverLivePageIds: ReadonlySet<string>;
+}
+
+/**
+ * The findings of one staged build, from its pages' HTML: the facts taken
+ * now, then judged as an audit judges them. For tests.
+ */
+export function linkFindings(
   pages: readonly StagedPage[],
   build: StagedBuild,
-  input: {
-    readonly modules: readonly LinkModule[];
-    readonly layouts: readonly LinkLayout[];
-    readonly redirects: readonly RedirectRow[];
-    readonly siteUrls: readonly string[];
-    readonly reportedDraftLinks: readonly ReportedDraftLink[];
-    /** Staged pages never live yet ({@link LinkSources.neverLivePageIds}). */
-    readonly neverLivePageIds: ReadonlySet<string>;
-  },
+  input: LinkInput,
+): Promise<Finding[]> {
+  return linkFindingsOf(
+    pages.map((p) => ({ ...p, facts: { [LINKS_CHECK_ID]: linkFacts(p) } })),
+    build,
+    input,
+  );
+}
+
+/** The findings of one staged build, from its pages' facts. */
+async function linkFindingsOf(
+  pages: readonly AuditPage[],
+  build: StagedBuild,
+  input: LinkInput,
 ): Promise<Finding[]> {
   const hosts = siteHostsOf([build.baseUrl, build.displayBaseUrl, ...input.siteUrls]);
   const pageByKey = new Map(pages.map((p) => [pathKey(new URL(p.url).pathname), p]));
@@ -204,16 +272,16 @@ export async function linkFindings(
 
   const occurrences: Occurrence[] = [];
   for (const page of pages) {
-    const extracted = extractLinks(page.html);
+    const extracted = factsOf<LinkFacts>(page, LINKS_CHECK_ID);
     if (extracted.truncated) limits.push(`${page.path} has more URLs than the check reads`);
     const base = documentBase(page.url, extracted.baseHref);
-    for (const link of extracted.links) {
+    for (const { n, ...link } of extracted.links) {
       const target = resolveLink(link.raw, base, hosts);
       if (target.kind === "skip") continue;
       // #1600 — the render check reports it, with the URL to write instead;
       // baked plugin output joins the page after the media pass.
       if (link.pluginSlug === null && isUnpublishedMediaUrl(link.raw, target.requestPath)) continue;
-      occurrences.push({ ...link, page, target });
+      occurrences.push({ ...link, page, target, count: n ?? 1 });
     }
   }
 
@@ -258,7 +326,7 @@ function documentBase(pageUrl: string, baseHref: string | null): string {
 }
 
 interface ResolveCtx {
-  readonly pageByKey: ReadonlyMap<string, StagedPage>;
+  readonly pageByKey: ReadonlyMap<string, AuditPage>;
   readonly redirects: ReadonlyMap<string, RedirectRow>;
   readonly base: string;
   readonly hosts: ReadonlySet<string>;
@@ -350,8 +418,8 @@ function linkProblems(
     }
     const key = `${o.page.pageId}\u0000${ruleId}\u0000${o.target.requestPath}`;
     const g = groups.get(key);
-    if (g) g.count++;
-    else groups.set(key, { first: o, ruleId, count: 1 });
+    if (g) g.count += o.count;
+    else groups.set(key, { first: o, ruleId, count: o.count });
   }
   const findings: Finding[] = [];
   for (const { first: o, ruleId, count } of groups.values()) {
@@ -438,7 +506,7 @@ function rulesByKey(redirects: readonly RedirectRow[]): Map<string, RedirectRow[
 
 /** The staged pages (404 page aside) with a redirect rule on their URL. */
 function pageIdsUnderRules(
-  pages: readonly StagedPage[],
+  pages: readonly AuditPage[],
   redirects: readonly RedirectRow[],
 ): string[] {
   const rowsByKey = rulesByKey(redirects);
@@ -455,7 +523,7 @@ function pageIdsUnderRules(
  * as info, so the writer sees it, and never blocking.
  */
 function redirectsOnPages(
-  pages: readonly StagedPage[],
+  pages: readonly AuditPage[],
   redirects: readonly RedirectRow[],
   neverLivePageIds: ReadonlySet<string>,
 ): Finding[] {
@@ -512,7 +580,7 @@ function redirectsOnPages(
 
 /** Pages no other page links to (homepage and 404 page excepted). */
 function orphanPages(
-  pages: readonly StagedPage[],
+  pages: readonly AuditPage[],
   occurrences: readonly Occurrence[],
   resolutions: ReadonlyMap<string, Resolution>,
 ): Finding[] {
