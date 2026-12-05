@@ -96,9 +96,11 @@ async function useSession(page: Page): Promise<void> {
 /**
  * The email transport select of Settings -> Email. The page also has a key
  * transport select per gateway environment (#1944), so the name alone is
- * ambiguous: this one sits in the transport configuration form.
+ * ambiguous: this one sits in the transport configuration form, and so do
+ * the fields it shows (the gateway cards have their own `apiKey` and `smtpHost`).
  */
-const EMAIL_TRANSPORT = 'form[action="?/save"] select[name="transport"]';
+const EMAIL_FORM = 'form[action="?/save"]';
+const EMAIL_TRANSPORT = `${EMAIL_FORM} select[name="transport"]`;
 
 /**
  * A named select whose value the page sets never waits: the `Select` wrapper
@@ -252,7 +254,9 @@ test("an option picked before the script runs is kept when the page hydrates (#1
   await expect(transport).toHaveValue(target);
   // The page's state took it too: the fields for that transport show.
   await expect(
-    page.locator(target === "smtp" ? 'input[name="smtpHost"]' : 'input[name="apiKey"]'),
+    page
+      .locator(EMAIL_FORM)
+      .locator(target === "smtp" ? 'input[name="smtpHost"]' : 'input[name="apiKey"]'),
   ).toBeVisible();
 });
 
