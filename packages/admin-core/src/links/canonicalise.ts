@@ -118,7 +118,12 @@ export async function loadLinkTargetLookup(
   chatBranchId: string | null,
   extraOwnHosts: readonly string[] = [],
   imports: ActiveImportTargets | null = null,
-  opts: { readonly pageRows?: PageRows; readonly targetPages?: readonly LinkTargetPage[] } = {},
+  opts: {
+    readonly pageRows?: PageRows;
+    readonly targetPages?: readonly LinkTargetPage[];
+    /** See {@link loadLinkTargets}. */
+    readonly drift?: Set<string>;
+  } = {},
 ): Promise<
   LinkTargetLookup & {
     readonly targets: LinkTargets;

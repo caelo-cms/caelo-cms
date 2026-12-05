@@ -129,6 +129,9 @@ export const contentFeedStageOfferOp = defineOperation({
     // page that shows the same content came or went): its counts are kept
     // for the run without reading its facts again, so a later full pass
     // judges its modules' steps by what this Stage built (Codex on #1845).
+    // Fourth review of #1883 — also over a set this run took over from a
+    // stopped run (`content_feed.adopt_runs`), facts and all: the counts
+    // this run sees are newer than the ones that run saw.
     const recounted = input.pages.filter((p) => {
       const s = storedOf.get(p.pageId);
       return (
@@ -149,7 +152,6 @@ export const contentFeedStageOfferOp = defineOperation({
           })),
         )}) AS x(page_id uuid, source_hash text, placements jsonb)
         ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
-          WHERE stage_page_fact_sets.facts IS NULL
       `);
     const states = new Map(
       (

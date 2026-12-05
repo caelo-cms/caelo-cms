@@ -4,11 +4,24 @@
  * Review of #1926 — the kept reference check says which code wrote its
  * records (`REFERENCE_CHECK_CODE` in `reference-records.ts`, part of the
  * state's fingerprint): the SHA-256 of every source file in the import
- * closure of `reference-records.ts` (across the workspace packages it
- * imports, following each imported name to the file that defines it) and
- * of the versions of the other packages it imports. A change to the scan,
- * the canonicaliser, the walkers, the loaders or the planning is a new
- * fingerprint, so records an older check wrote are written again.
+ * closure of `reference-records.ts` (into `@caelo-cms/shared` and the
+ * static generator too, following each imported name to the file that
+ * defines it) and of the versions of the third-party packages it imports.
+ * A change to the scan, the canonicaliser, the walkers, the loaders or the
+ * planning is a new fingerprint, so records an older check wrote are
+ * written again.
+ *
+ * Third review of #1926 — what the digest leaves out, and why:
+ * - The other workspace packages (`query-api`, `plugin-host`,
+ *   `plugin-sdk`, `plugin-sandbox`, …) are opaque: they carry the
+ *   database plumbing and the plugin runtime, and what plugins contribute
+ *   to the findings is in the fingerprint's `plugins` part (each active
+ *   plugin's version and the digest of what it declares). Following them
+ *   would make every change there a new fingerprint.
+ * - Workspace package versions and `CAELO_VERSION`: `scripts/release.ts`
+ *   stamps them on the tag commit, where this test runs again (the
+ *   release workflow's fallback `bun run test`). The release is its own
+ *   part of the fingerprint already.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -17,15 +30,21 @@ import { dirname, join, relative, resolve } from "node:path";
 import { REFERENCE_CHECK_CODE } from "./reference-records.js";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
+/** The workspace packages the closure follows into (every other one is opaque). */
 const WORKSPACE: Readonly<Record<string, string>> = {
   "@caelo-cms/shared": "packages/shared/src",
-  "@caelo-cms/plugin-host": "packages/plugin-host/src",
-  "@caelo-cms/plugin-sdk": "packages/plugin-sdk/src",
-  "@caelo-cms/query-api": "packages/query-api/src",
   "@caelo-cms/static-generator": "apps/static-generator/src",
 };
-/** The line that holds the fingerprint itself (left out of its own digest). */
-const OWN_VALUE = /export const REFERENCE_CHECK_CODE =\s*"[0-9a-f]*";/;
+/** Workspace packages: never followed beyond {@link WORKSPACE}, their versions never hashed. */
+const OPAQUE = /^@caelo-cms\//;
+/**
+ * Lines a commit stamps without changing the check: the fingerprint itself
+ * (left out of its own digest) and the release version (a release stamps it).
+ */
+const STAMPED = [
+  /export const REFERENCE_CHECK_CODE =\s*"[0-9a-f]*";/,
+  /export const CAELO_VERSION = "[^"]*";/,
+];
 
 const scanner = new Bun.Transpiler({ loader: "ts" });
 
@@ -125,10 +144,12 @@ function checkClosure(): { files: string[]; packages: Map<string, string> } {
           const at = map.get(name);
           if (at === undefined)
             throw new Error(`${relative(ROOT, file)} imports ${name} from ${spec}: not exported`);
-          if (at.startsWith("bare:")) bare.add(at.slice("bare:".length));
-          else visit(at);
+          if (at.startsWith("bare:")) {
+            const pkg = at.slice("bare:".length);
+            if (!OPAQUE.test(pkg)) bare.add(pkg);
+          } else visit(at);
         }
-      } else if (!spec.startsWith("node:") && spec !== "bun") {
+      } else if (!spec.startsWith("node:") && spec !== "bun" && !OPAQUE.test(spec)) {
         bare.add(
           spec.startsWith("@")
             ? spec.split("/").slice(0, 2).join("/")
@@ -146,6 +167,18 @@ function checkClosure(): { files: string[]; packages: Map<string, string> } {
   return { files: [...files].map((f) => relative(ROOT, f)).sort(), packages };
 }
 
+/** The digest of the closure, its files read through `read` (a release stamps some of them). */
+function closureDigest(read: (file: string) => string): string {
+  const { files, packages } = checkClosure();
+  const hasher = new Bun.CryptoHasher("sha256");
+  for (const f of files) {
+    hasher.update(`${f}\u0000`);
+    hasher.update(STAMPED.reduce((code, line) => code.replace(line, ""), read(join(ROOT, f))));
+  }
+  for (const [pkg, version] of packages) hasher.update(`\u0000${pkg}@${version}`);
+  return hasher.digest("hex");
+}
+
 describe("review of #1926 — the reference check's code fingerprint", () => {
   it("is the SHA-256 of the check's import closure and the packages it imports", () => {
     const { files, packages } = checkClosure();
@@ -155,14 +188,23 @@ describe("review of #1926 — the reference check's code fingerprint", () => {
     expect(files).toContain("packages/shared/src/link-refs.ts");
     expect(files).toContain("packages/admin-core/src/links/reference-integrity.ts");
     expect(files).toContain("packages/admin-core/src/links/reference-sources.ts");
-    const hasher = new Bun.CryptoHasher("sha256");
-    for (const f of files) {
-      hasher.update(`${f}\u0000`);
-      hasher.update(sourceOf(join(ROOT, f)).replace(OWN_VALUE, ""));
-    }
-    for (const [pkg, version] of packages) hasher.update(`\u0000${pkg}@${version}`);
+    // Opaque packages stay out, and no workspace version is hashed.
+    expect(files.filter((f) => /^packages\/(query-api|plugin-host|plugin-sdk)\//.test(f))).toEqual(
+      [],
+    );
+    expect([...packages.keys()].filter((p) => OPAQUE.test(p))).toEqual([]);
     // A change to the check's code is a new fingerprint: record the computed
     // value in reference-records.ts.
-    expect(REFERENCE_CHECK_CODE).toBe(hasher.digest("hex"));
+    expect(REFERENCE_CHECK_CODE).toBe(closureDigest(sourceOf));
+  });
+
+  it("is the same on a release commit, which stamps the version (third review of #1926)", () => {
+    expect(checkClosure().files).toContain("packages/shared/src/version.ts");
+    const stamped = (file: string): string =>
+      file.endsWith("packages/shared/src/version.ts")
+        ? sourceOf(file).replace(/CAELO_VERSION = "[^"]*"/, 'CAELO_VERSION = "9.9.9"')
+        : sourceOf(file);
+    expect(stamped(join(ROOT, "packages/shared/src/version.ts"))).toContain('"9.9.9"');
+    expect(closureDigest(stamped)).toBe(closureDigest(sourceOf));
   });
 });

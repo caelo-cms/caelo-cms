@@ -187,7 +187,17 @@ export interface ReferenceScope {
   /** The scope's target pages by id. */
   readonly targetById: ReadonlyMap<string, LinkTargets["pages"][number]>;
   /** The chat branch the scope is, with its pending states; null: the main line. */
-  readonly branch: { readonly id: string; readonly overlays: BranchOverlays } | null;
+  readonly branch: {
+    readonly id: string;
+    readonly overlays: BranchOverlays;
+    /**
+     * Third review of #1926 — the pages whose path the branch recomposes
+     * (its pending page rows, what lies below a pending rename or move,
+     * what a pending URL plugin row names): with the changed pages, the
+     * only faces a branch's check compares with the records.
+     */
+    readonly drift: ReadonlySet<string>;
+  } | null;
 }
 
 /** Read what a check of the main line reads once. */
@@ -251,7 +261,8 @@ export async function loadBranchReferenceScope(
     readonly importTargets: ActiveImportTargets | null;
   },
 ): Promise<ReferenceScope> {
-  const lookup = await loadLinkTargetLookup(tx, branchId, [], opts.importTargets);
+  const drift = new Set<string>();
+  const lookup = await loadLinkTargetLookup(tx, branchId, [], opts.importTargets, { drift });
   const pageVariants =
     lookup.targets.pages.length > 0 && hasLinkResolveContributors()
       ? await resolveLinkVariants(
@@ -268,7 +279,7 @@ export async function loadBranchReferenceScope(
   });
   const overlays = await loadBranchOverlays(tx, branchId);
   const site = await loadBranchSiteReferenceSources(tx, branchId, overlays);
-  const branch = { id: branchId, overlays };
+  const branch = { id: branchId, overlays, drift };
   const paths = new Map(lookup.targets.pages.map((p) => [p.id, normaliseLinkPath(p.path)]));
   return {
     lookup,

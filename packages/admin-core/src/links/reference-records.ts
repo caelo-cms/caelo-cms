@@ -37,7 +37,12 @@
 
 import { createHash } from "node:crypto";
 import { referenceCheckPluginIds, referenceCheckPlugins } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
+import {
+  executeWithCustomPlan,
+  type TransactionRunner,
+  textArray,
+  uuidArray,
+} from "@caelo-cms/query-api";
 import { CAELO_VERSION } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
@@ -97,7 +102,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "1d00283507d2fe120a57535b30ee412be031bcf25c5be7accdecf50a3ce2e694";
+  "064ddae83f54acb39d91262d20c3ae429fd26650b44b1f24d39324ac2bd533a8";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -516,16 +521,18 @@ async function reachOf(
   // A changed page reaches the links to it only when what a link reads of
   // it moved: compared with the face its record keeps. When a plugin the
   // check reads wrote, every page's face is compared (its language and
-  // group are the plugin's answer), and so on a branch, whose pending move
-  // or rename recomposes the paths of pages it has no change of (their
-  // descendants, a URL plugin's rows); otherwise the changed pages'.
+  // group are the plugin's answer); otherwise the changed pages', and on a
+  // branch also the pages whose paths its pending moves, renames and URL
+  // plugin rows recompose (third review of #1926: the branch's drift, not
+  // every page).
   const faceChanged = (id: string, before: TargetFace | null): void => {
     const after = targetFaceOf(scope, id);
     if (stableJson(before) === stableJson(after)) return;
     for (const k of faceKeys(id, before, after)) reached.add(k);
     changedPages.add(id);
   };
-  if (pluginData || scope.branch !== null) {
+  for (const id of scope.branch?.drift ?? []) changedPages.add(id);
+  if (pluginData) {
     let after = "00000000-0000-0000-0000-000000000000";
     for (;;) {
       const rows = (await tx.execute(sql`
@@ -642,10 +649,15 @@ export async function updateReferenceRecords(
   // longer has: a release, a `full:` key or a plugin's link locations moving
   // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
-    await tx.execute(sql`
-      DELETE FROM stage_reference_pages
-      WHERE target_id = ${targetId}::uuid AND NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))
-    `);
+    // Third review of #1926 — a plan for this array's size (a cached
+    // generic one would test every row against every element).
+    await executeWithCustomPlan(
+      tx,
+      sql`
+        DELETE FROM stage_reference_pages
+        WHERE target_id = ${targetId}::uuid AND NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))
+      `,
+    );
     await checkAndStore(tx, targetId, scope, scope.scanOrder);
     return scope.scanOrder.length;
   };
@@ -752,26 +764,32 @@ export async function findingsFromRecords(
   const reach = await reachOf(tx, targetId, scope, state, [...stored.keys, ...keys]);
   if ("everyPage" in reach) return null;
   const ids = [...reach.pages];
-  // A chunk of pages at a time, keeping their issues only (review of #1926:
-  // not the keys of every page checked).
+  // A chunk of pages at a time, keeping their issues and, per instance they
+  // read, which of them read it (third review of #1926: asked again only
+  // for instances whose place may be shared, which took a second scan of
+  // every checked page). One page id per instance until a second reads it.
   const overrides = new Map<string, CheckedPage | null>(ids.map((id) => [id, null]));
+  const instanceReaders = new Map<string, string | Set<string>>();
   for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
-    for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES)))
+    for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES))) {
       overrides.set(r.pageId, { issues: r.issues });
-  }
-  // Which checked pages read an instance whose place may be shared: asked
-  // again for those instances alone, a chunk at a time.
-  const amongChecked: ReadersAmongChecked = async (wanted) => {
-    const keys = new Set(wanted.map((id) => `instance:${id}`));
-    const out = new Map<string, Set<string>>();
-    for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
-      for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES))) {
-        for (const k of r.keys) {
-          if (!keys.has(k)) continue;
-          const id = k.slice("instance:".length);
-          out.set(id, (out.get(id) ?? new Set()).add(r.pageId));
-        }
+      for (const k of r.keys) {
+        if (!k.startsWith("instance:")) continue;
+        const id = k.slice("instance:".length);
+        const was = instanceReaders.get(id);
+        if (was === undefined) instanceReaders.set(id, r.pageId);
+        else if (typeof was === "string") {
+          if (was !== r.pageId) instanceReaders.set(id, new Set([was, r.pageId]));
+        } else was.add(r.pageId);
       }
+    }
+  }
+  const amongChecked: ReadersAmongChecked = async (wanted) => {
+    const out = new Map<string, Set<string>>();
+    for (const id of wanted) {
+      const readers = instanceReaders.get(id);
+      if (readers !== undefined)
+        out.set(id, typeof readers === "string" ? new Set([readers]) : readers);
     }
     return out;
   };

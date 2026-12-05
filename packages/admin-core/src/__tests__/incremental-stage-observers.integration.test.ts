@@ -160,13 +160,17 @@ describe("review of #1927 — what the page-output observers are told", () => {
 });
 
 describe("second review of #1883 — a build the feed serves, in several Stages", () => {
+  /** The pages the last Stage that stopped planned (its stop says "N of the M pages"). */
+  let lastPlanned = 0;
   /** Stage with `vars` set; returns the Stage, or null when it stopped between two chunks. */
   async function stageWith(vars: Record<string, string>) {
     Object.assign(process.env, vars);
     try {
       return await site.stage();
     } catch (e) {
-      expect(String(e)).toMatch(/pages it planned were built/);
+      const stop = /(\d+) of the (\d+) pages it planned were built/.exec(String(e));
+      expect(stop).not.toBeNull();
+      lastPlanned = Number(stop?.[2]);
       return null;
     } finally {
       for (const k of Object.keys(vars)) delete process.env[k];
@@ -181,14 +185,6 @@ describe("second review of #1883 — a build the feed serves, in several Stages"
     // Every page's output changes: each run hands the observer pages the
     // last Stage that ended did not.
     for (const id of pages()) await site.body(id, "Delivered in hops", null);
-    /** The pages the build's last run planned (its progress row). */
-    const planned = async () =>
-      (
-        (await site.sql(
-          (tx) => tx`SELECT count(*)::int AS n FROM stage_build_progress_pages
-                     WHERE target_id = ${site.stagingTargetId}::uuid`,
-        )) as { n: number }[]
-      )[0]?.n ?? 0;
     // Three runs that stop after their first batch: each plans only what
     // the runs before it did not build. Before, the observers were asked
     // before the takeover (and the backstop dropped what a stopped run
@@ -196,7 +192,7 @@ describe("second review of #1883 — a build the feed serves, in several Stages"
     const left: number[] = [];
     for (let hop = 0; hop < 3; hop += 1) {
       expect(await stageWith(STOPS)).toBeNull();
-      left.push(await planned());
+      left.push(lastPlanned);
     }
     console.log(`[t1927o] planned per run: ${left.join(", ")}`);
     expect(left[1]).toBeLessThan(left[0] as number);

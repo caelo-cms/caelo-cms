@@ -550,7 +550,7 @@ export class OracleSite {
       for (const table of [
         "stage_page_deps",
         "stage_page_records",
-        "stage_build_progress_pages",
+        "stage_build_runs",
         "stage_build_progress",
       ])
         await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [ORACLE_TARGET_ID]);

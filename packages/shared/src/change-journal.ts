@@ -319,8 +319,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   stage_run_pages: "build state of a Stage (#1878): which pages a run built or removed",
   stage_build_progress:
     "build state of a Stage (#1883): the runs of a build that has not ended, which the next Stage continues",
-  stage_build_progress_pages:
-    "build state of a Stage (#1883): the pages an unfinished incremental build planned",
+  stage_build_runs:
+    "build state of a Stage (#1883): the mark and facts each run of an unfinished build planned with",
+  stage_build_face_changes:
+    "build state of a Stage (#1883): the page faces each run of an unfinished build saw change",
   stage_reference_pages:
     "derived state of the Stage's reference check (#1926): each page's link issues and what its references read; rebuilt by a check of every page",
   stage_reference_state:

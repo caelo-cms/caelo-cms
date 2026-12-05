@@ -15,11 +15,13 @@
  *   the next Stage builds every page. That key is cleared, like every key,
  *   only by a Stage that planned after it was noted.
  * - **The record.** #1883 — the generator writes the rows of the pages it
- *   built chunk by chunk, under its run, with the build's progress
- *   (`stage_build_progress`). `deploy.finish_trigger` ends the build in the
- *   transaction that records the Stage as succeeded ({@link applyBuildRecord}):
- *   a build of every page drops the rows of no run of it, and the progress
- *   goes. A run that stops leaves both; the next Stage continues it.
+ *   built chunk by chunk, under its run, after the build's progress and the
+ *   run's own row (`stage_build_progress`, `stage_build_runs`, its face
+ *   changes). `deploy.finish_trigger` ends the build in the transaction that
+ *   records the Stage as succeeded ({@link applyBuildRecord}): a build of
+ *   every page drops the rows of no run of it, the rows its stopped runs
+ *   wrote become this run's, and the progress goes. A run that stops leaves
+ *   them; the next Stage continues it.
  */
 
 import { randomUUID } from "node:crypto";
@@ -367,9 +369,12 @@ export async function applyBuildRecord(
   await foldLineagePageChanges(tx, summary.progress.runIds);
   // Second review of #1883 — the rows the stopped runs wrote are this
   // build's: the next Stage keeps their pages from the build staging serves
-  // (this one), so a row's run says only which build of the target holds
-  // it. Every row of the record is then a run's that ended, and a row of
-  // one that did not is a build no Stage continues (build-plan.ts).
+  // (this one), so a row's run says which build of the target holds its
+  // files. Every row of the record is then a run's that ended, and a row of
+  // one that did not is a build no Stage continues (build-plan.ts). Every
+  // page the record keeps is current as of this run's mark and facts (a
+  // page it kept had nothing newer than its own build's: build-plan.ts),
+  // so the next Stage plans every row by this build.
   const earlier = summary.progress.runIds.filter((id) => id !== runId);
   if (earlier.length > 0)
     await tx.execute(sql`
@@ -519,9 +524,12 @@ export async function hasBuildRecord(tx: TransactionRunner, targetId: string): P
   return rows.length > 0;
 }
 
-/** #1883 — a build of the target ended: there is nothing to continue. */
+/**
+ * #1883 — a build of the target ended: there is nothing to continue. Its
+ * runs' rows go with their face changes (`ON DELETE CASCADE`).
+ */
 async function clearBuildProgress(tx: TransactionRunner, targetId: string): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_build_progress_pages WHERE target_id = ${targetId}::uuid`);
+  await tx.execute(sql`DELETE FROM stage_build_runs WHERE target_id = ${targetId}::uuid`);
   await tx.execute(sql`DELETE FROM stage_build_progress WHERE target_id = ${targetId}::uuid`);
 }
 

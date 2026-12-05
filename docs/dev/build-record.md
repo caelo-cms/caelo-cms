@@ -15,7 +15,8 @@ Per staging target (migration 1130):
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
 | `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
-| `stage_build_progress`, `stage_build_progress_pages` | migration 1150 (#1883): the build that has not ended yet — its runs, its site key, the changed-key mark of its first run, the key facts of its last run, whether it builds every page, and (incremental) the pages it planned |
+| `stage_build_progress` | migration 1150 (#1883): the build that has not ended yet — its runs (oldest first), its site key, whether its first run built every page |
+| `stage_build_runs`, `stage_build_face_changes` | migration 1150 (#1883): per run of that build, the changed-key mark and the key facts it planned with, and the faces it saw change as it began (see "Continuing") |
 | `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
@@ -52,14 +53,17 @@ the chunk it was in.
 
 ### The progress row
 
-Before its first page the build writes its progress (`stage_build_progress`,
-`writeProgress`): the runs of the build that has not ended (oldest first),
-its site key, whether it builds every page, the changed-key mark of its
-FIRST run, the key facts of the run that wrote it (the last one), and an
-incremental build's planned pages (`stage_build_progress_pages`). `stage_build_state.base_run_id` stays the
-last Stage that ended, so a reader of the record that must know what is
-built (the audit, `stage_run_pages`) reads the progress row too: while one
-exists, the record holds pages of runs that did not end.
+Before its first page the build records itself, in its first transaction
+(`writeProgress`): the progress (`stage_build_progress`: the runs of the
+build that has not ended, oldest first, with this one last; its site key;
+whether its first run built every page), the run's own row
+(`stage_build_runs`: the changed-key mark it planned from and the key facts
+it planned with) and the faces it saw change as it began
+(`stage_build_face_changes`, below). All of it commits before any record row
+of the run. `stage_build_state.base_run_id` stays the last Stage that ended,
+so a reader of the record that must know what is built (the audit,
+`stage_run_pages`) reads the progress row too: while one exists, the record
+holds pages of runs that did not end.
 
 What the plugins' per-page calls of a run read is stored as it grows
 (`stage_run_plugin_reads`, written by the admin before it answers the call
@@ -68,11 +72,21 @@ A note adds to what is stored (the union per plugin, in one statement):
 plugin calls are answered concurrently, and a note of fewer reads may land
 after one of more.
 
+A chunk commits only while its run holds its lease (`assertRunHoldsLease`,
+the generator's last statement before each commit, with a share lock on the
+run's row): a run whose heartbeat stopped for longer than the lease is
+marked failed by the next run's start, which continues the build, and a
+chunk the stopped run committed after that would land in a build another
+run plans from.
+
 `deploy.finish_trigger` ends the build (`applyBuildRecord`): a build of every
 page drops the rows of no run of it; the plugin reads of all its runs merge
 into the record; the page changes of all its runs fold into the last run's
 `stage_run_pages`, against the build staging served (a page an earlier run
-built reads `same` in a later one); and the progress goes.
+built reads `same` in a later one); the rows the stopped runs wrote become
+this run's (a row's run names the build that holds its files: the next
+Stage keeps them from the build staging serves, this one); and the progress,
+the runs' rows and their face changes go.
 
 ### Stopping
 
@@ -89,35 +103,68 @@ went away, kill the generator at once, also while it ends its chunk.
 ### Continuing
 
 The next Stage continues the build (`build-plan.ts`) when it is not told to
-build every page and its site key is the stopped build's: it plans every key
-noted after the first run's mark, so a change to a page an earlier run built
-reaches that page; plans the readers of every key fact that differs from
-the facts the last run planned with (every page planned until then is in
-the progress, every other page shows those facts; against the served
-build's facts a fact that went A, B, A between runs would keep the pages a
-run built under B, and one that moved once would plan its readers again at
-every run); builds the pages the last run planned and did not build itself
-(a page an earlier run built and the last run planned again is stale until
-a run builds it after that plan; the same for a build of every page, whose
-later runs plan lists too); keeps the pages the stopped runs wrote from their files
-where it can keep from them; and builds the rest (a stopped incremental
-build's planned pages it did not write: reason `continued`). An incremental
-build continues only while the record's base can be planned from; a build of
-every page does not depend on the base, so it also continues the first Stage
-of a target (no state yet) and a Stage whose base a plugin problem makes
-unusable. A plan that builds every page starts a new lineage of its own run.
-Under another site key, or after 99 runs, the Stage builds every page. So
-does a Stage whose record holds rows of a run that neither ended nor belongs
-to the build it continues (a sample-mismatch retry that failed before it
-wrote its progress): what those rows say was built is not in any slot a
-Stage keeps from, so the rows are unknown (`runsNeitherEndedNorContinued`).
-A Stage that continues a build of every page does not check them: it counts
-no row of another run as built anyway, and forcing a new build would restart
-it at every Stage while such rows remain past where it stops. The Stage that
-ends a build makes its stopped runs' rows its own (`applyBuildRecord`), so
-every other row is of a run that ended (measured: about 26 ms and 35,000
-buffers for 2,400 rows at 3,620 pages, about 0.4 s and 0.5 M buffers at
-50,000, a few per cent of a first Stage's).
+build every page and its site key is the stopped build's. Under another site
+key, or after 99 runs, it builds every page. An incremental build continues
+only while the record's base can be planned from; a build of every page does
+not depend on the base, so it also continues the first Stage of a target (no
+state yet) and a Stage whose base a plugin problem makes unusable. A plan
+that builds every page begins a new build of its own run.
+
+**The rule, page by page.** Each page the record holds is planned by the
+build that last built it, its *builder*: the latest run of the stopped build
+that built it (`stage_run_pages`: a row for every page a run built, one it
+built as its record already was included) and whose files this Stage can
+keep, else the last Stage that ended. A page is built again when
+
+- a key it reads was last noted after its builder's mark (for the last
+  Stage that ended: any key the record still holds; the keys it planned
+  were cleared when it ended);
+- a key fact it reads (a module's verdict, a placement count) differs from
+  the facts its builder planned with;
+- a face it reads differs from the face its builder saw (below); or
+- it is not built: new, a row of a stopped run whose files this Stage
+  cannot keep, or, while the build is one of every page, a row older than
+  that build.
+
+Its own face, clock pages, baked regions, observers and the sample check
+plan pages as for any Stage. Nothing else is carried from one run to the
+next: no list of what a run planned, no mark or facts of the whole build.
+So a change between two runs reaches only the pages built before it: a run
+after the last change plans no page a run since that change built, and the
+build ends (`incremental-stage-convergence.integration.test.ts`).
+
+**Faces.** A face is not all in the journal (a never-published page's date is
+the run's start, the live date comes from the live record, an update that
+only moves `updated_at` leaves no journal row), so faces are compared, not
+keyed. Every run records, as it begins, each page whose face differs from
+the face last seen (the face the latest run's change left, else the face its
+row holds): the face before, the face it sees now (`face_before`,
+`face_after`; NULL where there is no such page). A page built by run *b* saw
+the faces as *b*'s own changes left them, so only changes of LATER runs
+reach it: for page *P* built by *b* and a page *Q* it reads, the face *P*
+saw of *Q* is the `face_before` of *Q*'s earliest change recorded by a run
+after *b*, and no such change means *Q* looks as it did. The keys and the
+page-set reach are then derived as for one Stage from *b* (`entry`,
+`target` when the link digest moved, `path` and `group` of the face before
+and now, every page set the page entered, left or moved within): a face
+that went A, X, A between runs reaches the pages built under X, and a page
+that moved reaches the readers of its old address. Every face a render reads
+of another page comes from the run's setup (the list data, the link index,
+the live record, all read before the plan), so a change during a run is
+seen by its next run's changes, not by a page it renders after it. A page
+whose own face differs from its row is built (`face`), as for any Stage.
+
+The Stage that ends the build clears the changed keys up to its own mark (no
+further than the reference check's records cover): every page it keeps has
+nothing newer than its builder saw, so all of them are as of this run. A
+Stage whose record holds rows of a run that neither ended nor belongs to the
+build it continues (a sample-mismatch retry that failed before it wrote its
+progress) builds every page: those rows replaced faces the last Stage's
+pages saw, and no run recorded what they were (`runsNeitherEndedNorContinued`).
+A build of every page does not check them: it keeps none of those pages and
+reads no face the last Stage saw. The take-over at the end (measured: about
+26 ms and 35,000 buffers for 2,400 rows at 3,620 pages, about 0.4 s and
+0.5 M buffers at 50,000) costs a few per cent of a first Stage.
 
 What the stopped runs delivered to the content feed is taken over by the run
 that continues them (`content_feed.adopt_runs`), right after its plan and

@@ -379,8 +379,8 @@ describe("a Stage whose process died (#1845 review)", () => {
     const open = await seedChange(stopped);
     await sqlSystem(
       (tx) =>
-        tx`INSERT INTO stage_build_progress (target_id, run_ids, site_key, keys_through, full_build, key_facts)
-           SELECT id, ARRAY[${stopped}::uuid], 'k', NULL, true, '{}'::jsonb
+        tx`INSERT INTO stage_build_progress (target_id, run_ids, site_key, full_build)
+           SELECT id, ARRAY[${stopped}::uuid], 'k', true
            FROM deploy_targets WHERE name = 'staging'
            ON CONFLICT (target_id) DO UPDATE SET run_ids = EXCLUDED.run_ids`,
     );

@@ -15,18 +15,23 @@ import { faceDigest, linkDigestOf, type PageFace, setFaceOf, stableJson } from "
 import {
   type PlanBase,
   type PlanNow,
+  type PlanPoint,
   planStage,
   type RecordedPage,
+  type SeenFace,
   type StagePlan,
 } from "./plan.js";
 import {
   type BuildProgress,
+  type FaceChange,
+  loadBuildRuns,
   loadChanges,
+  loadFaceChanges,
   loadProgress,
   loadRecordBase,
+  loadRunBuilds,
   loadRunPluginReads,
   mergeReads,
-  progressRemainder,
   recordReader,
   runsNeitherEndedNorContinued,
 } from "./record-io.js";
@@ -122,12 +127,30 @@ export interface BuildPlan {
    * files it keeps (`adopted`); null when it continues none.
    */
   readonly continuing: (BuildProgress & { readonly adopted: readonly string[] }) | null;
+  /**
+   * #1883 — the pages whose face this run sees changed as it begins: the
+   * run records them with its progress, before any row of its own.
+   */
+  readonly faceChanges: readonly Omit<FaceChange, "runId">[];
 }
 
 /** Runs one build may span (the progress row's `run_ids` holds at most 100). */
 const MAX_LINEAGE_RUNS = 99;
 
-/** Plan a Stage of `targetId`. */
+/**
+ * Plan a Stage of `targetId`.
+ *
+ * #1883 — a Stage that continues a stopped build plans each page by the
+ * build that last built it (docs/dev/build-record.md, "Continuing a
+ * stopped build"): the run of the stopped build that last built it, if its
+ * files can be kept, else the last Stage that ended. A page is built again
+ * when a key it reads was noted after that build's mark, a fact it reads
+ * differs from the facts that build saw, or a face it reads differs from
+ * the face that build saw. Which faces a build saw follows from the face
+ * changes each run recorded as it began: a page built by a run saw the
+ * faces as that run's own changes left them, so only changes of LATER runs
+ * reach it.
+ */
 export async function planBuild(
   tx: TransactionRunner,
   args: {
@@ -168,29 +191,29 @@ export async function planBuild(
     else if (progress.fullBuild || (loaded?.base && baseForce === null)) continuing = progress;
   }
   if (force === null && continuing === null) force = baseForce;
+  // A build of every page keeps no page of an earlier build.
+  const keepsBase = continuing === null || !continuing.fullBuild;
+  const chain = continuing?.runIds ?? [];
   // Second review of #1883 — rows of a run that neither ended nor belongs to
   // the build this Stage continues (a retry after a sample mismatch that
   // failed before it wrote its progress, a progress row lost otherwise)
-  // hold pages whose files no Stage keeps: what they recorded is unknown.
-  // Third review — a build of every page being continued counts no row of
-  // another run as built anyway (below), so it checks none: forcing it
-  // would start the build anew at every Stage while such rows remain past
-  // where it stops.
-  if (force === null && loaded !== null && !continuing?.fullBuild) {
+  // hold faces and files no record of this build describes: the faces
+  // the base's pages saw are gone with them. A build of every page keeps
+  // none of those pages and reads no face the base saw, so it checks none.
+  if (force === null && loaded !== null && keepsBase) {
     const stray = await runsNeitherEndedNorContinued(
       tx,
       [...new Set([...loaded.recorded.values()].flatMap((r) => (r.runId ? [r.runId] : [])))],
-      continuing?.runIds ?? [],
+      chain,
     );
     if (stray.length > 0)
       force = `the build record holds pages of a Stage that stopped and that no Stage continues (build ${stray[0]}${stray.length > 1 ? ` and ${stray.length - 1} more` : ""})`;
   }
-  const changes = await loadChanges(
-    tx,
-    args.targetId,
-    args.keysThrough,
-    continuing?.keysThrough ?? null,
-  );
+  const runs = await loadBuildRuns(tx, chain);
+  const missingRun = chain.find((id) => !runs.has(id));
+  if (force === null && missingRun !== undefined)
+    force = `the build record lacks what the stopped Stage (build ${missingRun}) planned with`;
+  const changes = await loadChanges(tx, args.targetId, args.keysThrough);
   const faces = new Map(
     [...args.faces].map(
       ([id, face]) =>
@@ -224,87 +247,163 @@ export async function planBuild(
       );
     },
   };
-  // #1883 — what the stopped runs wrote counts as built where this build
-  // can keep their files; what they did not write, or wrote where this
-  // build cannot keep it, is built again. Continuing a build of every
-  // page, only their rows are of this site key.
-  let recorded = loaded?.recorded ?? new Map<string, RecordedPage>();
-  let adopted: string[] = [];
-  if (continuing !== null) {
-    const lineage = continuing.runIds;
-    adopted = [];
-    for (const runId of lineage) if (await args.canKeepFrom(runId)) adopted.push(runId);
-    recorded = new Map(
-      [...recorded].map(([pageId, r]) => {
-        const ofLineage = r.runId !== undefined && lineage.includes(r.runId);
-        const usable = ofLineage ? adopted.includes(r.runId as string) : !continuing?.fullBuild;
-        return [pageId, usable ? r : { ...r, built: false }];
-      }),
-    );
-  }
-  const keepsBase = continuing === null || !continuing.fullBuild;
+  const reader = recordReader(tx, args.targetId);
+  const rows = loaded?.recorded ?? new Map<string, RecordedPage>();
+  // The runs of the stopped build whose files this build can keep.
+  const adopted = new Set<string>();
+  for (const runId of chain) if (await args.canKeepFrom(runId)) adopted.add(runId);
   if (force === null && keepsBase && loaded?.base && !(await args.canKeepFrom(loaded.base.runId))) {
     force = `the files of the last Stage (build ${loaded.base.runId}) are no longer where this build could keep them from`;
   }
-  // Continuing, the record is of the stopped build's site key, which is the
-  // one now; a stopped first build has no earlier one to keep pages from.
+
+  // The faces as the stopped build's runs saw them, and the changes this
+  // run sees as it begins (the latest face seen, else the row's).
+  const ordinal = new Map(chain.map((id, i) => [id, i] as const));
+  const stored = (await loadFaceChanges(tx, chain)).map((c) => ({
+    ...c,
+    ordinal: ordinal.get(c.runId) as number,
+  }));
+  const thisRun = chain.length;
+  const sees = await facesThisRunSees(stored, rows, now, reader);
+  const ownFaces = [...stored, ...sees.map((c) => ({ ...c, ordinal: thisRun }))];
+  /** The pages whose face now differs from what a build that began at `o` saw. */
+  const changedSince = (o: number): Map<string, SeenFace | null> => {
+    const earliest = new Map<string, (typeof ownFaces)[number]>();
+    for (const c of ownFaces) {
+      if (c.ordinal <= o) continue;
+      const was = earliest.get(c.pageId);
+      if (was === undefined || c.ordinal < was.ordinal) earliest.set(c.pageId, c);
+    }
+    const out = new Map<string, SeenFace | null>();
+    for (const [pageId, c] of earliest) {
+      if ((c.before?.digest ?? null) !== (now.faces.get(pageId)?.digest ?? null))
+        out.set(pageId, c.before);
+    }
+    return out;
+  };
+
+  // Which build last built each row's page (its point), or not built.
+  const builtBy = new Map<string, number>();
+  for (const [pageId, runId] of await loadRunBuilds(
+    tx,
+    chain.filter((id) => adopted.has(id)),
+  )) {
+    const o = ordinal.get(runId) as number;
+    if ((builtBy.get(pageId) ?? -1) < o) builtBy.set(pageId, o);
+  }
+  const points: PlanPoint[] = [];
+  const pointAt = new Map<number, number>();
+  const pointOf = (o: number): number => {
+    let at = pointAt.get(o);
+    if (at === undefined) {
+      const run = o < 0 ? null : runs.get(chain[o] as string);
+      at = points.length;
+      points.push({
+        mark: run ? run.keysThrough : null,
+        keyFacts: run ? run.keyFacts : (loaded?.base?.keyFacts ?? {}),
+        changedFaces: changedSince(o),
+      });
+      pointAt.set(o, at);
+    }
+    return at;
+  };
+  const recorded = new Map<string, RecordedPage>();
+  for (const [pageId, r] of rows) {
+    const ofChain = r.runId !== undefined && ordinal.has(r.runId);
+    const by = builtBy.get(pageId);
+    // A row a run of this build wrote whose files it cannot keep, or a row
+    // older than a build of every page, is not built; a page a kept run
+    // built is that run's; any other row is the last Stage's.
+    const point =
+      !r.built || (ofChain && !adopted.has(r.runId as string))
+        ? null
+        : by !== undefined
+          ? pointOf(by)
+          : ofChain || !keepsBase
+            ? null
+            : pointOf(-1);
+    recorded.set(pageId, point === null ? { ...r, built: false } : { ...r, point });
+  }
+
   // Review of #1883 — the pages kept from the stopped runs read what their
   // plugin calls read; a build of every page keeps no other page, so the
-  // base's reads count only for an incremental one. Second review of
-  // #1883 — the facts are the last run's: every page the lineage planned
-  // until then is in its progress (continued below), every other page shows
-  // the facts as that run planned with them, so what changed since is what
-  // reaches pages now. (Against the served build's, a fact that went A, B,
-  // A between runs would keep the pages a run built under B, and a fact
-  // that moved once would plan its readers again at every run.)
-  const lineageReads = await loadRunPluginReads(tx, adopted);
-  const oldBase = continuing !== null && !continuing.fullBuild ? (loaded?.base ?? null) : null;
+  // base's reads count only for an incremental one.
+  const lineageReads = await loadRunPluginReads(tx, [...adopted]);
   const base: PlanBase | null =
     continuing === null
       ? (loaded?.base ?? null)
       : {
-          runId: loaded?.base?.runId ?? (continuing.runIds[0] as string),
+          runId: loaded?.base?.runId ?? (chain[0] as string),
           siteKey: now.siteKey,
           siteKeyParts: now.siteKeyParts,
-          pluginReads: oldBase ? mergeReads([oldBase.pluginReads, lineageReads]) : lineageReads,
-          keyFacts: continuing.keyFacts,
+          pluginReads:
+            keepsBase && loaded?.base
+              ? mergeReads([loaded.base.pluginReads, lineageReads])
+              : lineageReads,
+          keyFacts: loaded?.base?.keyFacts ?? {},
           siteFiles: loaded?.base?.siteFiles ?? {},
         };
-  let plan = await planStage({
-    force,
-    base,
-    recorded,
-    now,
-    changes,
-    reader: recordReader(tx, args.targetId),
-  });
-  // A build that stopped: the pages its last run planned and did not build
-  // are built now. Third review of #1883 — only that run's builds count: a
-  // page an earlier run built and the last one planned again (a fact or a
-  // key moved in between) is stale until a run builds it after that plan.
-  // A build of every page plans its pages by what no run of it built yet
-  // (`recorded`), and its later runs' plans are lists too.
-  if (plan.kind === "incremental" && continuing !== null) {
-    const incremental = plan;
-    const builtNow = new Set(now.built);
-    const last = continuing.runIds[continuing.runIds.length - 1] as string;
-    const rest = (
-      await progressRemainder(tx, args.targetId, adopted.includes(last) ? [last] : [])
-    ).filter((id) => builtNow.has(id) && !incremental.render.has(id));
-    if (rest.length > 0)
-      plan = {
-        ...incremental,
-        render: new Set([...incremental.render, ...rest]),
-        reasons: { ...incremental.reasons, continued: rest.length },
-      };
-  }
+  const plan = await planStage({ force, base, recorded, now, changes, reader, points });
   return {
     plan,
     base,
     throughSeq: changes.throughSeq,
     faces,
-    continuing: continuing === null ? null : { ...continuing, adopted },
+    continuing: continuing === null ? null : { ...continuing, adopted: [...adopted] },
+    // A build of every page begins a new build: its changes are against
+    // the record's faces alone (what an earlier build's runs saw is gone).
+    faceChanges:
+      plan.kind === "full" && stored.length > 0
+        ? await facesThisRunSees([], rows, now, reader)
+        : sees,
   };
+}
+
+/**
+ * #1883 — the pages whose face now differs from the face last seen: the
+ * one the latest of `stored` left, else the one the row holds (none: the
+ * page was not there).
+ */
+async function facesThisRunSees(
+  stored: readonly (FaceChange & { readonly ordinal: number })[],
+  rows: ReadonlyMap<string, RecordedPage>,
+  now: PlanNow,
+  reader: ReturnType<typeof recordReader>,
+): Promise<Omit<FaceChange, "runId">[]> {
+  const latest = new Map<string, FaceChange & { readonly ordinal: number }>();
+  for (const c of stored) {
+    const was = latest.get(c.pageId);
+    if (was === undefined || c.ordinal > was.ordinal) latest.set(c.pageId, c);
+  }
+  const ids = new Set([...now.faces.keys(), ...rows.keys(), ...latest.keys()]);
+  const seenDigest = (id: string): string | null => {
+    const c = latest.get(id);
+    if (c !== undefined) return c.after?.digest ?? null;
+    return rows.get(id)?.faceDigest ?? null;
+  };
+  const changed = [...ids]
+    .filter((id) => seenDigest(id) !== (now.faces.get(id)?.digest ?? null))
+    .sort();
+  const fromRows = await reader.setFaces(changed.filter((id) => !latest.has(id) && rows.has(id)));
+  return changed.map((pageId) => {
+    const c = latest.get(pageId);
+    const row = rows.get(pageId);
+    const rowSet = fromRows.get(pageId);
+    const before: SeenFace | null =
+      c !== undefined
+        ? c.after
+        : row !== undefined && rowSet !== undefined
+          ? { digest: row.faceDigest, linkDigest: row.linkDigest, setFace: rowSet }
+          : null;
+    const current = now.faces.get(pageId);
+    return {
+      pageId,
+      before,
+      after: current
+        ? { digest: current.digest, linkDigest: current.linkDigest, setFace: current.setFace }
+        : null,
+    };
+  });
 }
 
 /** Keys every page's record holds for what frames it. */

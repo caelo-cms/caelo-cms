@@ -486,10 +486,23 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
 
   async function progressRow() {
     const [row] = (await site.sql(
-      (tx) => tx`SELECT run_ids::text[] AS run_ids, keys_through::text AS keys_through, full_build
+      (tx) => tx`SELECT run_ids::text[] AS run_ids, full_build
                  FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`,
-    )) as { run_ids: string[]; keys_through: string | null; full_build: boolean }[];
+    )) as { run_ids: string[]; full_build: boolean }[];
     return row ?? null;
+  }
+
+  /** The changed-key mark each run of the unfinished build planned from, in its order. */
+  async function runMarks(runIds: readonly string[]): Promise<(string | null)[]> {
+    const rows = (await site.sql(
+      (tx) => tx`SELECT run_id::text AS run_id, keys_through::text AS mark FROM stage_build_runs
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { run_id: string; mark: string | null }[];
+    const byRun = new Map(rows.map((r) => [r.run_id, r.mark]));
+    return runIds.map((id) => {
+      if (!byRun.has(id)) throw new Error(`run ${id} of the build has no stage_build_runs row`);
+      return byRun.get(id) ?? null;
+    });
   }
 
   /** The pages run `runId` wrote into the record, built. */
@@ -512,14 +525,16 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     if (edited === undefined) throw new Error("the stopped run built none of the named pages");
     await site.body(edited, "Edited between the stops", null);
     // Two more Stages stop before they render a page: each continues the
-    // build and keeps the first run's mark.
+    // build and records the mark it planned from, past the edits before it.
     await stageThatStops(1);
     await site.body(edited, "Edited again between the stops", null);
     await stageThatStops(1);
     const third = await progressRow();
     expect(third?.run_ids).toHaveLength(3);
     expect(third?.run_ids[0]).toBe(x);
-    expect(third?.keys_through).toBe(first?.keys_through ?? null);
+    const marks = (await runMarks(third?.run_ids ?? [])).map((m) => BigInt(m ?? "0"));
+    expect(marks[1] as bigint).toBeGreaterThan(marks[0] as bigint);
+    expect(marks[2] as bigint).toBeGreaterThan(marks[1] as bigint);
     const last = await site.stage();
     expect(last.plan.kind).toBe("incremental");
     await site.expectOracleEquals(last);
@@ -558,7 +573,6 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     // A sample-mismatch retry that failed before it wrote its progress
     // leaves the stopped run's rows without one.
     await site.sql(async (tx) => {
-      await tx`DELETE FROM stage_build_progress_pages WHERE target_id = ${site.stagingTargetId}::uuid`;
       await tx`DELETE FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`;
     });
     const next = await site.stage();
@@ -761,7 +775,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
     const upTo = (k: { first: string }) => BigInt(k.first) <= BigInt(mark ?? "0");
     expect(keys.some((k) => !upTo(k))).toBe(true);
-    expect([...planned.keys].sort()).toEqual(
+    expect(planned.keys.map((k) => k.key).sort()).toEqual(
       keys
         .filter((k) => upTo(k) && !k.key.startsWith("full:"))
         .map((k) => k.key)
@@ -797,7 +811,10 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     const planned = await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
       loadChanges(tx, site.stagingTargetId, mark),
     );
-    expect(planned.keys).toContain(pageKey);
+    expect(planned.keys.map((k) => k.key)).toContain(pageKey);
+    // … with the number it was last noted under: a build whose mark is
+    // below it did not see the later change (#1883).
+    expect(planned.keys.find((k) => k.key === pageKey)?.last).toBe(noted?.last);
     expect(planned.throughSeq).toBe(mark);
     // … and clears only what was last noted up to its mark: the later
     // change waits for the next Stage.

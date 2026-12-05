@@ -56,6 +56,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
+import { assertRunHoldsLease } from "./build-record/record-io.js";
 import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { storeVerdictsAfterBuild } from "./check-verdicts.js";
@@ -223,6 +224,7 @@ async function main(): Promise<void> {
           chunkBoundary: async () => {
             // Tests pause before a transaction commits (CAELO_TEST_BUILD_PAUSE).
             await pauseForTest(chunks.count);
+            await assertRunHoldsLease(chunks.tx, input.runId);
             await chunks.next();
           },
           // Tests stop after a given transaction (CAELO_TEST_BUILD_STOP_AFTER).
@@ -254,6 +256,8 @@ async function main(): Promise<void> {
             emit({ kind: "serving" });
           },
         });
+        // The last transaction commits after the build returns: fenced too.
+        await assertRunHoldsLease(chunks.tx, input.runId);
         transactions = chunks.count;
         return built;
       },

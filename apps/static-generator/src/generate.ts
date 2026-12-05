@@ -1410,22 +1410,19 @@ async function buildSite(
       };
   }
   const plan = buildPlan?.plan ?? null;
-  // #1883 — what this build plans, before it builds a page: should it stop,
-  // the next Stage continues from it (its runs, its site key, its pages).
-  // A continuing build keeps the first run's mark: the keys noted before it
-  // are in the pages the lineage planned. Second review of #1883 — the
-  // facts are this run's own: the next run plans from what changed since
-  // this one planned (build-plan.ts).
+  // #1883 — this run of the build, before it builds a page: should it
+  // stop, the next Stage continues from it (its runs, its site key, the
+  // mark and facts it planned with, the faces it saw change). A build of
+  // every page begins a new build.
   const progressRuns = [...(lineage?.runIds ?? []), runId];
   const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
     await writeProgress(tx, recording.targetId, {
       runIds: progressRuns,
       siteKey: siteKey.key,
-      keysThrough: lineage ? lineage.keysThrough : buildPlan.throughSeq,
-      keyFacts,
       fullBuild: fullProgress,
-      pages: plan.kind === "incremental" ? [...plan.render] : [],
+      run: { runId, keysThrough: buildPlan.throughSeq, keyFacts },
+      faceChanges: buildPlan.faceChanges.map((c) => ({ ...c, runId })),
     });
   }
   // #1881 — the sample check: a few pages the plan keeps are built again

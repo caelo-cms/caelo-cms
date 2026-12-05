@@ -532,6 +532,22 @@ async function assertContentFontTextsExact(url: string): Promise<void> {
   }
 }
 
+/**
+ * Third review of #1883 — the per-file reset, for a file that needs a fresh
+ * database more than once (the chain oracle starts every seed from one, so
+ * a seed that fails runs alone exactly as it ran among the others).
+ */
+export async function resetTestDatabases(): Promise<void> {
+  if (!ADMIN_URL || !PUBLIC_URL || !RESET_OPTED_IN)
+    throw new Error(
+      "resetTestDatabases: needs the database URLs and CAELO_TEST_DB_RESET=1 (bun run test sets both)",
+    );
+  await Promise.all([
+    resetDatabase(ADMIN_URL, ADMIN_PRESERVE),
+    resetDatabase(PUBLIC_URL, PUBLIC_PRESERVE),
+  ]);
+}
+
 if (ADMIN_URL && PUBLIC_URL && RESET_OPTED_IN) {
   beforeAll(async () => {
     await Promise.all([
