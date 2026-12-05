@@ -32,11 +32,11 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { checkPluginMedia, describePluginMedia } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import { chunkPageIds } from "./render-points.js";
 
 /** A default share image core refused for a page. */
@@ -104,13 +104,16 @@ export async function resolveShareImages(
     const operationName = lp.definition.shareImagesOperation as string;
     const label = `share-images: ${lp.slug}.${operationName}`;
     for (const chunk of chunkPageIds(pageIds, { maxIds: SHARE_IMAGES_PAGES_PER_CALL })) {
-      const r = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: lp.slug,
-        operationName,
-        args: { pageIds: chunk },
-        maxAnswerBytes: SHARE_IMAGES_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them.
+      const r = await runRenderCall(lp, "shareImages", chunk, scope, (call) =>
+        runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { pageIds: chunk, ...call.args },
+          maxAnswerBytes: SHARE_IMAGES_ANSWER_MAX_BYTES,
+        }),
+      );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > SHARE_IMAGES_ANSWER_MAX_BYTES
         : r.error.message.includes("SandboxAnswerTooLarge");

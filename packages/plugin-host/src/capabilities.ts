@@ -63,12 +63,13 @@ import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
 import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
+import { renderGateOf } from "./render-gate.js";
 import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
 import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
-import { storageReadOf } from "./storage-read-notes.js";
+import { STORAGE_READ_OPS, storageReadOf } from "./storage-read-notes.js";
 import { approvedWriteRefusal } from "./tables/approved-writes.js";
 import {
   collectBeforeRead,
@@ -758,6 +759,9 @@ function makeScopedQuery(
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
     const input = withImports(opName, rawInput);
+    // #1880 — a render call of a point that declares its reads reads only
+    // what the declaration allows (render-gate.ts).
+    if (STORAGE_READ_OPS.has(opName)) renderGateOf(invocation)?.storageRead(opName, input);
     // #1878 — a build's per-page render call notes the tables it read,
     // through whichever read operation (storage-read-notes.ts).
     const reads = invocationReads(invocation);
@@ -1568,6 +1572,8 @@ function makePluginCms(
       registerPluginChangeOps(infra.registry);
       const refused = pluginCmsRefusal(infra.registry, plugin.slug, opName, invocation, options);
       if (refused) throw new Error(refused);
+      // #1880 — a declared render point asks core only what it declares.
+      renderGateOf(invocation)?.coreRead(opName, input);
       // #1878 — a build's per-page render call that asks core for data.
       invocationReads(invocation)?.coreOp(plugin.pluginId, plugin.slug, opName);
       // #1390 — counted per plugin and operation for plugin health; never acted on.

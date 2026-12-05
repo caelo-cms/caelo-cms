@@ -35,12 +35,12 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { checkPluginMedia, describePluginMedia } from "./plugin-values.js";
 import type { PublicUrlContext } from "./public-urls.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import type { StructuredDataInput } from "./structured-data.js";
 
 /** One video entry core writes; `thumbnail` is the library image's id. */
@@ -187,13 +187,16 @@ export async function collectSitemapEntries(
     for (const page of oversized) refuse(lp.slug, page.pageId, "page", RECORD_TOO_LARGE_RULE);
     for (const call of calls) {
       const asked = new Set(call.pages.map((p) => p.pageId));
-      const r = await runPluginOperation({
-        invocation: renderInvocation(opts),
-        pluginSlug: lp.slug,
-        operationName,
-        args: call.args,
-        maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them.
+      const r = await runRenderCall(lp, "sitemapEntries", [...asked], opts, (declared) =>
+        runPluginOperation({
+          invocation: declared.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { ...(call.args as object), ...declared.args },
+          maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
+        }),
+      );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > SITEMAP_ANSWER_MAX_BYTES
         : r.error.message.includes("SandboxAnswerTooLarge");

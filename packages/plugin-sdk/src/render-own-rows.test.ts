@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1880 — what every render point reads: the manifest vocabulary, its
+ * checks, and the storage handle a declared render call reads through.
+ */
+
+import { describe, expect, it } from "bun:test";
+import { manifestFromDefinition, type PluginAdminQuery, type PluginTables } from "./index.js";
+import { renderRowsQuery } from "./render-own-rows.js";
+
+const tables = {
+  page_variants: {
+    description: "Which page is which language's version of which group.",
+    columns: { page_id: "uuid", group_id: "uuid", locale_code: "string", status: "string" },
+    direction: { adminOnly: { draft: true } },
+    indexes: [["page_id"], ["group_id"]],
+  },
+  locales: {
+    description: "The site's languages.",
+    columns: { code: "string" },
+    direction: { adminOnly: { draft: true } },
+  },
+  settings: {
+    description: "Settings by key.",
+    columns: { key: "string", value: "jsonb" },
+    direction: { adminOnly: { draft: true } },
+    indexes: [["key"]],
+  },
+} satisfies PluginTables;
+
+const base = {
+  slug: "langs",
+  version: "1.0.0",
+  tier: 1 as const,
+  manifestFormat: 2 as const,
+  tables,
+  requestedCapabilities: ["cms_admin" as const],
+  operations: { head: async () => ({}) },
+  contributionsOperation: "head",
+  contributes: ["head" as const],
+};
+
+describe("#1880 — render point declarations", () => {
+  it("accepts reads by item and group, language, fixed key, whole table and core reads", () => {
+    const m = manifestFromDefinition({
+      ...base,
+      renderOwnRows: {
+        contributions: {
+          byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+          tables: ["locales"],
+          byValue: [{ table: "settings", column: "key", equals: ["prefix"] }],
+          columns: { page_variants: ["page_id", "group_id", "locale_code", "created_at"] },
+          core: [
+            { operation: "pages.list_statuses", pages: "group" },
+            { operation: "site_defaults.get" },
+          ],
+        },
+      },
+    });
+    expect(m.renderOwnRows?.contributions?.core).toHaveLength(2);
+  });
+
+  it("refuses a point the plugin does not answer", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: { shareImages: { tables: ["locales"] } },
+      }),
+    ).toThrow("renderOwnRows.shareImages names a render point the plugin does not answer");
+  });
+
+  it("refuses an undeclared table or column", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: { contributions: { byItem: [{ table: "page_variants", key: "nope" }] } },
+      }),
+    ).toThrow("page_variants.nope");
+    expect(() =>
+      manifestFromDefinition({ ...base, renderOwnRows: { contributions: { tables: ["gone"] } } }),
+    ).toThrow("which tables does not declare");
+  });
+
+  it("refuses a core read outside the vocabulary, or with a relation it does not take", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: { contributions: { core: [{ operation: "pages.list" }] } },
+      }),
+    ).toThrow("is list resolve's");
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: { contributions: { core: [{ operation: "modules.delete" }] } },
+      }),
+    ).toThrow("is no core read a render point may declare");
+    // A group read needs the group the declared rows name.
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: { core: [{ operation: "pages.list_statuses", pages: "group" }] },
+        },
+      }),
+    ).toThrow("needs a byItem with a group column");
+  });
+
+  it("refuses a byValue that names neither or both of equals and prefix", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: { byValue: [{ table: "settings", column: "key" }] },
+        },
+      }),
+    ).toThrow("name exactly one of `equals` and `prefix`");
+  });
+});
+
+/** A storage handle that answers nothing: a read reaching it would be one the call never declared. */
+const nothing = new Proxy({} as PluginAdminQuery, {
+  get: (_t, prop) => async () => {
+    throw new Error(`reached the real handle (${String(prop)})`);
+  },
+});
+
+describe("#1880 — renderRowsQuery reads the rows that came with the call", () => {
+  const rows = {
+    page_variants: [
+      { id: "1", page_id: "a", group_id: "g", locale_code: "en" },
+      { id: "2", page_id: "b", group_id: "g", locale_code: "de" },
+    ],
+    locales: [{ id: "l1", code: "en" }],
+    settings: [{ id: "s1", key: "share:de", value: {} }],
+  };
+  const args = {
+    ownRows: rows,
+    distinct: {},
+    ownRowsCover: {
+      page_variants: [
+        { column: "page_id", values: ["a"] },
+        { column: "group_id", values: ["g"] },
+      ],
+      locales: [{ all: true }],
+      settings: [{ column: "key", prefix: "share:" }],
+    },
+  };
+
+  it("answers reads the rows cover, by equality, anyOf, order and limit", async () => {
+    const q = renderRowsQuery(nothing, args);
+    expect(await q.list("page_variants", { anyOf: { page_id: ["a"] } })).toEqual([
+      rows.page_variants[0],
+    ]);
+    expect(
+      (await q.list("page_variants", { group_id: "g", orderBy: "id", orderDir: "desc" })).map(
+        (r) => r.id,
+      ),
+    ).toEqual(["2", "1"]);
+    expect(await q.list("locales", { limit: 500 })).toEqual(rows.locales);
+    expect(await q.list("settings", { key: "share:de" })).toEqual(rows.settings);
+  });
+
+  it("refuses a read the rows cannot answer in full, never answering with fewer rows", async () => {
+    const q = renderRowsQuery(nothing, args);
+    await expect(q.list("page_variants", { anyOf: { page_id: ["b"] } })).rejects.toThrow(
+      "received only the page_variants rows its renderOwnRows declaration names",
+    );
+    await expect(q.list("page_variants", {})).rejects.toThrow("received only");
+    await expect(q.list("settings", { key: "other" })).rejects.toThrow("received only");
+  });
+
+  it("hands a table the call did not receive to the real handle (whose gate decides)", async () => {
+    const q = renderRowsQuery(nothing, args);
+    await expect(q.list("glossary", {})).rejects.toThrow("reached the real handle");
+  });
+
+  it("is the handle itself for a call that carries no rows", () => {
+    expect(renderRowsQuery(nothing, { pageIds: [] })).toBe(nothing);
+  });
+});

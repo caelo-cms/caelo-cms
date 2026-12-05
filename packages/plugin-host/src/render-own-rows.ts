@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1843 (wave 3) — a plugin's own rows that come with each render chunk
- * (`renderOwnRows`, docs/content-feed.md "Own rows with a render").
+ * #1843 (wave 3), #1880 — a render point's declared reads
+ * (`renderOwnRows`, docs/content-feed.md "Own rows with a render chunk").
  *
- * A render point asks a plugin about a chunk of items (the modules of a
- * deferrals call, the pages of a list-sources call). A plugin that judged
- * them from its own tables read them itself, often once per category or
- * per page. Declared instead, Caelo reads them once per chunk, on the
- * render's branch, as the plugin: the rows keyed to the chunk's items (one
- * read per table), the small tables whole, the distinct values of a column
- * (one read each), and passes them as `args.ownRows` and `args.distinct`.
+ * A render point asks a plugin about a chunk of items (the pages of a head
+ * call, the modules of a deferrals call). A point that declares its reads
+ * gets them with the call: Caelo reads them once per chunk, on the render's
+ * branch, as the plugin — the rows keyed to the chunk's items and their
+ * groups (one read per table and key), the rows of each page's language,
+ * rows of fixed keys, small tables whole, distinct values — and passes them
+ * as `args.ownRows` with what they cover (`args.ownRowsCover`) and
+ * `args.distinct`.
+ *
+ * It also works out what each item's answer depends on, page by page
+ * ({@link DeclaredRenderCall.keysOf}): the build record keeps those keys,
+ * and the Stage's drain names the same keys for a changed row
+ * (`render-read-changes.ts`), so the row builds only the pages that read
+ * it. While the call runs, its invocation carries a gate
+ * (`render-gate.ts`): every other storage read and every undeclared core
+ * read is refused, for a shipped and a sandboxed plugin alike.
  */
 
 import {
@@ -18,61 +27,462 @@ import {
   type ContentFeedRow,
   type PluginInvocation,
   RENDER_OWN_ROWS_BYTES,
+  RENDER_OWN_ROWS_POINTS,
   type RenderOwnRows,
-  type RenderOwnRowsManifest,
+  type RenderOwnRowsPoint,
+  type RenderRowsCover,
+  renderCorePages,
   renderDistinctKey,
 } from "@caelo-cms/plugin-sdk";
+import { joinHeldTransaction } from "@caelo-cms/query-api";
+import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
-import { hostInfra, type LoadedPlugin } from "./dispatch.js";
+import { hostInfra, type LoadedPlugin, type RenderScope, renderInvocation } from "./dispatch.js";
+import { type RenderGate, renderGate, withRenderGate } from "./render-gate.js";
+
+/** A declared render call's arguments, what each item read, and its gate. */
+export interface DeclaredRenderCall {
+  /** What the call carries beside its own arguments. */
+  readonly args: RenderOwnRows;
+  /** The read keys an item's answer depends on (its own rows and declared core reads). */
+  readonly keysOf: (itemId: string) => ReadKey[];
+  /**
+   * The keys of what the call read for all its items alike (whole tables,
+   * fixed keys, site reads, and what it found itself): list resolve's, which
+   * asks about a language and a scope rather than pages.
+   */
+  readonly callKeys: () => ReadKey[];
+  /** The gate the call's invocation carries ({@link renderGate}). */
+  readonly gate: RenderGate;
+}
+
+/** What {@link renderOwnRowsFor} needs beyond the declaration. */
+export interface DeclaredRenderOptions {
+  /** Each page's language (its link-resolve variant), when the point reads `byLanguage`. */
+  readonly languagesOf?: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
+  /** List resolve: what the call's scope names (its core reads may name nothing else). */
+  readonly scope?: {
+    readonly listIds: readonly string[];
+    readonly contentInstanceIds: readonly string[];
+    readonly pageIds: readonly string[];
+  };
+}
+
+/** Rows of one table by the value of one column, kept for one render pass. */
+type ByValue = Map<string, ContentFeedRow[]>;
+
+interface PassRows {
+  readonly at: number;
+  readonly keyed: Map<string, ByValue>;
+  readonly whole: Map<string, ContentFeedRow[]>;
+  size: number;
+}
+
+/** Passes kept, and how long: a build's chunks share their reads across points. */
+const MAX_PASSES = 8;
+const PASS_TTL_MS = 120_000;
+/** Values one pass keeps before it starts over (a build of the whole site goes chunk by chunk). */
+const PASS_MAX_VALUES = 20_000;
+const passes = new Map<string, PassRows>();
 
 /**
- * The own rows a plugin declared for `point`, read for one chunk; null
- * when it declares none (the call carries nothing extra).
+ * The rows a render pass already read, by plugin: the points of one chunk
+ * ask about the same pages, so the variant rows of a chunk are read once,
+ * not once per point. No pass (a write composing an address, a tool): no
+ * cache, every read is fresh.
+ */
+function passRows(invocation: PluginInvocation, pluginId: string): PassRows | null {
+  const id = invocation.buildPassId ?? invocation.renderId;
+  if (id === undefined) return null;
+  const key = `${id}|${pluginId}|${invocation.chatBranchId ?? ""}`;
+  const now = Date.now();
+  for (const [k, p] of passes) if (now - p.at > PASS_TTL_MS) passes.delete(k);
+  let pass = passes.get(key);
+  if (pass === undefined || pass.size > PASS_MAX_VALUES) {
+    if (pass === undefined && passes.size >= MAX_PASSES)
+      passes.delete(passes.keys().next().value as string);
+    pass = { at: now, keyed: new Map(), whole: new Map(), size: 0 };
+    passes.set(key, pass);
+  }
+  return pass;
+}
+
+/** Rows by the string value of `column`. */
+function byColumn(rows: readonly ContentFeedRow[], column: string): ByValue {
+  const out: ByValue = new Map();
+  for (const r of rows) {
+    const v = r[column];
+    if (v === null || v === undefined) continue;
+    const k = String(v);
+    out.set(k, [...(out.get(k) ?? []), r]);
+  }
+  return out;
+}
+
+/**
+ * The declared reads of `point` for one chunk, or null when the point
+ * declares none (the call carries nothing extra, the plugin stays opaque).
  *
- * @param itemIds - the chunk's module ids (deferrals) or page ids (list sources).
+ * @param itemIds - the chunk's module ids (deferrals) or page ids (page points); none for list resolve
  */
 export async function renderOwnRowsFor(
   plugin: LoadedPlugin,
-  point: keyof RenderOwnRowsManifest,
+  point: RenderOwnRowsPoint,
   itemIds: readonly string[],
   invocation: PluginInvocation,
-): Promise<RenderOwnRows | null> {
+  opts: DeclaredRenderOptions = {},
+): Promise<DeclaredRenderCall | null> {
   const spec = plugin.definition.renderOwnRows?.[point];
   if (!spec) return null;
-  const q = hostAdminQueryFor(plugin, hostInfra(), invocation);
+  // The host's own reads: no read note of the plugin's (a copy of the
+  // invocation is tracked by nothing) and no gate.
+  const q = hostAdminQueryFor(plugin, hostInfra(), { ...invocation });
+  const pass = passRows(invocation, plugin.pluginId);
+  const pid = plugin.pluginId;
   const ownRows: Record<string, ContentFeedRow[]> = {};
+  const cover: Record<string, RenderRowsCover[]> = {};
   const distinct: Record<string, (string | number | boolean | null)[]> = {};
-  const wanted = new Set(itemIds.map((id) => id.toLowerCase()));
-  for (const { table, key } of spec.byItem ?? []) {
-    const rows: ContentFeedRow[] = [];
-    for (let i = 0; i < itemIds.length; i += BULK_KEYS_MAX)
-      rows.push(
-        ...(await q.readByKeys<string, ContentFeedRow>(
-          table,
-          key,
-          itemIds.slice(i, i + BULK_KEYS_MAX),
-        )),
+  const itemKeys = new Map<string, Set<ReadKey>>(itemIds.map((id) => [id, new Set<ReadKey>()]));
+  const everyKeys = new Set<ReadKey>();
+  const forEvery = (key: ReadKey) => {
+    everyKeys.add(key);
+    for (const set of itemKeys.values()) set.add(key);
+  };
+  const forItem = (id: string, key: ReadKey) => itemKeys.get(id)?.add(key);
+  const add = (table: string, rows: readonly ContentFeedRow[], c: RenderRowsCover) => {
+    const have = ownRows[table] ?? [];
+    const seen = new Set(have.map((r) => String(r.id)));
+    for (const r of rows) if (!seen.has(String(r.id))) have.push(r);
+    ownRows[table] = have;
+    cover[table] = [...(cover[table] ?? []), c];
+  };
+
+  /** The rows of `table` whose `column` holds one of `values`, through the pass's cache. */
+  const keyed = async (
+    table: string,
+    column: string,
+    values: readonly string[],
+  ): Promise<ContentFeedRow[]> => {
+    const wanted = [...new Set(values)];
+    const cacheKey = `${table}|${column}`;
+    const cached = pass?.keyed.get(cacheKey) ?? new Map<string, ContentFeedRow[]>();
+    const missing = wanted.filter((v) => !cached.has(v));
+    for (let i = 0; i < missing.length; i += BULK_KEYS_MAX) {
+      const slice = missing.slice(i, i + BULK_KEYS_MAX);
+      const read = byColumn(
+        await q.readByKeys<string, ContentFeedRow>(table, column, slice),
+        column,
       );
-    ownRows[table] = rows.filter((r) => wanted.has(String(r[key] ?? "").toLowerCase()));
-  }
+      for (const v of slice) cached.set(v, read.get(v) ?? []);
+    }
+    if (pass) {
+      pass.keyed.set(cacheKey, cached);
+      pass.size += missing.length;
+    }
+    return wanted.flatMap((v) => cached.get(v) ?? []);
+  };
   let wholeBytes = 0;
   const tooLarge = () =>
     new Error(
-      `plugin "${plugin.slug}": its renderOwnRows.${point} tables and distinct values take more than the ${RENDER_OWN_ROWS_BYTES} bytes that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
+      `plugin "${plugin.slug}": its renderOwnRows.${point} whole tables, value reads and distinct values take more than the ${RENDER_OWN_ROWS_BYTES} bytes that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
     );
-  for (const table of spec.tables ?? []) {
-    // Read only up to what is left of the call's allowance (#1843 review,
-    // X14): a large table is never read whole before it is refused.
+  const weigh = (value: unknown) => {
+    wholeBytes += Buffer.byteLength(JSON.stringify(value));
+    if (wholeBytes > RENDER_OWN_ROWS_BYTES) throw tooLarge();
+  };
+  /** A table read whole (only up to what the call may take), through the pass's cache. */
+  const whole = async (table: string): Promise<ContentFeedRow[]> => {
+    const cached = pass?.whole.get(table);
+    if (cached) return cached;
     const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
     if (read.over) throw tooLarge();
-    ownRows[table] = read.rows;
-    wholeBytes += Buffer.byteLength(JSON.stringify(ownRows[table]));
+    pass?.whole.set(table, read.rows);
+    return read.rows;
+  };
+
+  // The plugin's settings reach every answer (`ctx.config`).
+  forEvery(pluginTableKey(pid, "caelo_config"));
+  forEvery(pluginTableKey(pid, "caelo_entity_config"));
+
+  // Rows keyed to the items, and the rows of their groups.
+  const groupsOf = new Map<string, Set<string>>();
+  const membersOf = new Map<string, Set<string>>();
+  for (const { table, key, group } of spec.byItem ?? []) {
+    const mine = await keyed(table, key, itemIds);
+    add(table, mine, { column: key, values: [...itemIds] });
+    for (const id of itemIds) {
+      forItem(id, readKey.pluginReaders(pid, table));
+      forItem(id, readKey.pluginRow(pid, table, key, id));
+    }
+    if (group === undefined) continue;
+    const groups = new Set<string>();
+    for (const r of mine) {
+      const g = r[group];
+      if (g === null || g === undefined) continue;
+      groups.add(String(g));
+      const item = String(r[key]);
+      const set = groupsOf.get(item) ?? new Set<string>();
+      set.add(String(g));
+      groupsOf.set(item, set);
+    }
+    const members = await keyed(table, group, [...groups]);
+    add(table, members, { column: group, values: [...groups] });
+    for (const r of members) {
+      const g = String(r[group]);
+      const set = membersOf.get(g) ?? new Set<string>();
+      set.add(String(r[key]));
+      membersOf.set(g, set);
+    }
+    for (const id of itemIds)
+      for (const g of groupsOf.get(id) ?? []) forItem(id, readKey.pluginRow(pid, table, group, g));
+  }
+
+  // Rows of each page's language.
+  if ((spec.byLanguage ?? []).length > 0) {
+    if (!opts.languagesOf)
+      throw new Error(
+        `renderOwnRows.${point}: byLanguage needs the pages' languages, which this render point does not have`,
+      );
+    const languages = await opts.languagesOf(itemIds);
+    const codes = [...new Set(languages.values())];
+    for (const { table, column } of spec.byLanguage ?? []) {
+      add(table, await keyed(table, column, codes), { column, values: codes });
+      for (const id of itemIds) {
+        forItem(id, readKey.pluginReaders(pid, table));
+        const code = languages.get(id);
+        // A page without a language reads no row of it.
+        if (code !== undefined) forItem(id, readKey.pluginRow(pid, table, column, code));
+      }
+    }
+  }
+
+  // Rows of fixed keys.
+  for (const v of spec.byValue ?? []) {
+    if (v.equals !== undefined) {
+      const values = v.equals.map(String);
+      const rows = await keyed(v.table, v.column, values);
+      weigh(rows);
+      add(v.table, rows, { column: v.column, values });
+      for (const value of values) forEvery(readKey.pluginRow(pid, v.table, v.column, value));
+    } else if (v.prefix !== undefined) {
+      const prefix = v.prefix;
+      const rows = (await whole(v.table)).filter(
+        (r) => typeof r[v.column] === "string" && (r[v.column] as string).startsWith(prefix),
+      );
+      weigh(rows);
+      add(v.table, rows, { column: v.column, prefix });
+      forEvery(readKey.pluginRowPrefix(pid, v.table, v.column, prefix));
+    }
+    forEvery(readKey.pluginReaders(pid, v.table));
+  }
+
+  // Small tables whole.
+  for (const table of spec.tables ?? []) {
+    const rows = await whole(table);
+    weigh(rows);
+    add(table, rows, { all: true });
+    forEvery(pluginTableKey(pid, table));
+    forEvery(readKey.pluginReaders(pid, table));
   }
   for (const d of spec.distinct ?? []) {
     distinct[renderDistinctKey(d)] = await q.distinct(d.table, d.column, d.where ?? {});
-    wholeBytes += Buffer.byteLength(JSON.stringify(distinct[renderDistinctKey(d)]));
+    weigh(distinct[renderDistinctKey(d)]);
+    forEvery(pluginTableKey(pid, d.table));
+    forEvery(readKey.pluginReaders(pid, d.table));
   }
-  if (wholeBytes > RENDER_OWN_ROWS_BYTES) throw tooLarge();
-  return { ownRows, distinct };
+
+  // Declared core reads: what a group read reaches, page by page; what a
+  // site read reaches, for every page.
+  const groupPages = new Set<string>(itemIds);
+  for (const set of membersOf.values()) for (const p of set) groupPages.add(p);
+  for (const c of spec.core ?? []) {
+    const reach = RENDER_CORE_READS[c.operation];
+    const pages = renderCorePages(c);
+    if (reach === undefined || pages === undefined) continue;
+    if (pages === "site") for (const k of reach.site ?? []) forEvery(k);
+    if (pages === "group" && reach.pages)
+      for (const id of itemIds)
+        for (const g of groupsOf.get(id) ?? [])
+          for (const m of membersOf.get(g) ?? []) for (const k of reach.pages(m)) forItem(id, k);
+  }
+
+  const gate = renderGate({
+    plugin,
+    point,
+    spec,
+    itemPages: new Set(itemIds),
+    groupPages,
+    ...(opts.scope ? { scope: opts.scope } : {}),
+  });
+  return {
+    args: { ownRows, distinct, ownRowsCover: cover },
+    keysOf: (id) => [...new Set([...(itemKeys.get(id) ?? []), ...gate.noted])].sort(),
+    callKeys: () => [...new Set([...everyKeys, ...gate.noted])].sort(),
+    gate,
+  };
+}
+
+/** One render call, prepared: its invocation, what it carries, and how its reads are kept. */
+export interface PreparedRenderCall {
+  /** The call's invocation: gated when the point declares its reads, else tracked as before. */
+  readonly invocation: PluginInvocation;
+  /** What to add to the call's arguments (the declared rows), or nothing. */
+  readonly args: Partial<RenderOwnRows>;
+  /** The declared call, or null for a point without declaration (its plugin is opaque). */
+  readonly declared: DeclaredRenderCall | null;
+  /** Keep the call's reads for its pages in a build's record; call it once the plugin answered. */
+  done(): void;
+}
+
+/**
+ * #1880 — one render call of `point` about `itemIds`, as every point makes
+ * it: a point that declares its reads gets them with the call, under a
+ * gate, and its pages' keys go to the build's record (`scope.reads`); a
+ * point without declaration runs as before, its reads noted for the plugin
+ * as a whole (render-reads.ts), which makes the plugin opaque to the Stage.
+ *
+ * @param itemIds - the pages (or modules) the call is about; none for list resolve
+ */
+export async function prepareRenderCall(
+  plugin: LoadedPlugin | undefined,
+  point: RenderOwnRowsPoint,
+  itemIds: readonly string[],
+  scope: RenderScope,
+  opts: DeclaredRenderOptions = {},
+): Promise<PreparedRenderCall> {
+  if (plugin?.definition.renderOwnRows?.[point] === undefined) {
+    return { invocation: renderInvocation(scope), args: {}, declared: null, done: () => {} };
+  }
+  const untracked: RenderScope = { ...scope, reads: undefined };
+  // A render runs inside whatever transaction its caller holds (a page
+  // write composing an address): the declared rows are read in it, as the
+  // plugin's own reads would be (dispatch.ts `runPluginOperation`).
+  const declared = await joinHeldTransaction(() =>
+    renderOwnRowsFor(plugin, point, itemIds, renderInvocation(untracked), opts),
+  );
+  if (declared === null)
+    return { invocation: renderInvocation(scope), args: {}, declared: null, done: () => {} };
+  const invocation = withRenderGate(renderInvocation(untracked), declared.gate);
+  return {
+    invocation,
+    args: declared.args,
+    declared,
+    done: () => {
+      if (!scope.reads || RENDER_OWN_ROWS_POINTS[point] !== "pages") return;
+      // URL annotations compose addresses, and every page shows addresses
+      // of others (alternates, breadcrumbs, related pages) besides its own.
+      // What a page's address is composed from is its face (its language);
+      // what every address is composed from (whole tables, fixed keys) every
+      // built page records alike, so a page asked about as another page's
+      // target records nothing it does not record as itself.
+      const shows =
+        point === "listSources"
+          ? (plugin.definition.listSources ?? []).flatMap((s) => ("from" in s ? [] : [s.name]))
+          : undefined;
+      for (const id of itemIds)
+        scope.reads.page(
+          plugin.pluginId,
+          point,
+          id,
+          point === "urlAnnotations" ? declared.callKeys() : declared.keysOf(id),
+          shows,
+        );
+    },
+  };
+}
+
+/** What a plugin call answers (`runPluginOperation`). */
+type CallResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: { readonly kind: string; readonly message: string } };
+
+/**
+ * #1880 — {@link prepareRenderCall}, then `run` the call with it: a
+ * declaration whose rows cannot be read fails the call (kind
+ * `OwnRowsFailed`, the point reports it as it reports any failed call), and
+ * an answered call keeps its pages' reads.
+ */
+export async function runRenderCall<R extends CallResult>(
+  plugin: LoadedPlugin | undefined,
+  point: RenderOwnRowsPoint,
+  itemIds: readonly string[],
+  scope: RenderScope,
+  run: (call: PreparedRenderCall) => Promise<R>,
+  opts: DeclaredRenderOptions = {},
+): Promise<R | { ok: false; error: { kind: "OwnRowsFailed"; message: string } }> {
+  let call: PreparedRenderCall;
+  try {
+    call = await prepareRenderCall(plugin, point, itemIds, scope, opts);
+  } catch (e) {
+    return {
+      ok: false,
+      error: { kind: "OwnRowsFailed", message: e instanceof Error ? e.message : String(e) },
+    };
+  }
+  const r = await run(call);
+  if (r.ok) call.done();
+  return r;
+}
+
+/**
+ * #1880 — what a list-resolve plugin's overlay of one content's local list
+ * or one plugin source (a unit, `instance/<id>`, `source/<name>`) depends
+ * on, from its declaration alone, so a page records the same keys
+ * whichever pages were built with it:
+ *
+ * - its rows by list address (`byKey` with `as: "address"`), by the unit;
+ * - every other table it reads (its other `byKey` tables whole: the pages
+ *   a content is placed on and their languages, the versions of the pages
+ *   its entries link to), its fixed keys and small tables, its settings;
+ * - what its core reads reach beyond the unit itself (`scope`, `site`).
+ *
+ * The overlays of shared lists are compared instead (the generator's list
+ * overlays keep a digest per list); a point without a declaration has none
+ * (its plugin is opaque).
+ */
+export interface ListOverlayUnitReads {
+  readonly pluginId: string;
+  /** The rows read by list address: key `pluginRowUnit(pluginId, table, column, unit)`. */
+  readonly address: readonly { readonly table: string; readonly column: string }[];
+  /** The keys every unit of the plugin takes. */
+  readonly keys: readonly ReadKey[];
+}
+
+/** {@link ListOverlayUnitReads} of a list-resolve plugin, or null when its point declares nothing. */
+export function listOverlayUnitReads(plugin: LoadedPlugin): ListOverlayUnitReads | null {
+  const spec = plugin.definition.renderOwnRows?.listResolve;
+  if (!spec) return null;
+  const pid = plugin.pluginId;
+  const keys = new Set<ReadKey>([
+    pluginTableKey(pid, "caelo_config"),
+    pluginTableKey(pid, "caelo_entity_config"),
+  ]);
+  const address: { table: string; column: string }[] = [];
+  const whole = (table: string) => {
+    keys.add(pluginTableKey(pid, table));
+    keys.add(readKey.pluginReaders(pid, table));
+  };
+  for (const b of spec.byKey ?? []) {
+    keys.add(readKey.pluginReaders(pid, b.table));
+    if (b.as === "address") address.push({ table: b.table, column: b.column });
+    else whole(b.table);
+  }
+  for (const b of spec.byItem ?? []) whole(b.table);
+  for (const b of spec.byLanguage ?? []) whole(b.table);
+  for (const t of spec.tables ?? []) whole(t);
+  for (const d of spec.distinct ?? []) whole(d.table);
+  for (const v of spec.byValue ?? []) {
+    keys.add(readKey.pluginReaders(pid, v.table));
+    if (v.prefix !== undefined) keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
+    for (const value of v.equals ?? [])
+      keys.add(readKey.pluginRow(pid, v.table, v.column, String(value)));
+  }
+  for (const c of spec.core ?? []) {
+    const reach = RENDER_CORE_READS[c.operation];
+    const pages = renderCorePages(c);
+    if (pages === "site") for (const k of reach?.site ?? []) keys.add(k);
+    if (pages === "scope") for (const k of reach?.scope ?? []) keys.add(k);
+  }
+  return { pluginId: pid, address, keys: [...keys].sort() };
 }

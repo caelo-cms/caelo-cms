@@ -28,6 +28,9 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     `- Not available yet, refused: ${externallyUnavailableDeclarations()}.\n` +
     "- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`), from a worker, the Owner panel or an approved tool call; no free-form mail.\n" +
     "- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n" +
+    // #1880 — undeclared, a render point works but makes every Stage of the
+    // site build every page: a mistake nothing reports at submission.
+    "- A render point (head entries, list sources, content variants, share images, …) declares what it reads in `renderOwnRows.<point>`: its rows by page, group, language or key, whole small tables, and its core reads. The call gets those rows (`args.ownRows`, read them with `renderRowsQuery(ctx.adminQuery, args)`) and may read nothing else. Undeclared, every change of the plugin's data builds every page of the site at the next Stage.\n" +
     "- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
   schema: submitPluginToolInput,
   inputSchema: {

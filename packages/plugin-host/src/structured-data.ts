@@ -43,13 +43,13 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { resolveTargetPageUrls } from "./head-composition.js";
 import { checkPluginMedia, describePluginMedia } from "./plugin-values.js";
 import type { PublicUrlContext } from "./public-urls.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import {
   type CheckedPageAnswer,
   type CheckedRef,
@@ -124,13 +124,16 @@ export async function collectStructuredData(
     }
     for (const call of calls) {
       const asked = new Set(call.pages.map((p) => p.pageId));
-      const r = await runPluginOperation({
-        invocation: renderInvocation(opts),
-        pluginSlug: lp.slug,
-        operationName,
-        args: call.args,
-        maxAnswerBytes: STRUCTURED_DATA_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them.
+      const r = await runRenderCall(lp, "structuredData", [...asked], opts, (declared) =>
+        runPluginOperation({
+          invocation: declared.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { ...(call.args as object), ...declared.args },
+          maxAnswerBytes: STRUCTURED_DATA_ANSWER_MAX_BYTES,
+        }),
+      );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > STRUCTURED_DATA_ANSWER_MAX_BYTES
         : r.error.message.includes("SandboxAnswerTooLarge");

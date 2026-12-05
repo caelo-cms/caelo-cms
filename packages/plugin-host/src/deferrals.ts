@@ -46,12 +46,11 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { escapePluginText } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
-import { renderOwnRowsFor } from "./render-own-rows.js";
+import { type PreparedRenderCall, prepareRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, type RenderPointCall } from "./render-points.js";
 
 /**
@@ -121,12 +120,12 @@ export async function resolveModuleDeferrals(
     const label = `deferrals: ${lp.slug}.${operationName}`;
     let skipped = false;
     for (const chunk of chunks) {
-      const invocation = renderInvocation(scope);
       const moduleIds = chunk.map((m) => m.moduleId);
-      // #1843 — the plugin's own rows for these modules, read once per chunk.
-      let own: Awaited<ReturnType<typeof renderOwnRowsFor>> = null;
+      // #1843, #1880 — the plugin's declared rows for these modules, read
+      // once per chunk; the call reads nothing else.
+      let call: PreparedRenderCall;
       try {
-        own = await renderOwnRowsFor(lp, "deferrals", moduleIds, invocation);
+        call = await prepareRenderCall(lp, "deferrals", moduleIds, scope);
       } catch (e) {
         const reason = `${label}: its own rows could not be read: ${e instanceof Error ? e.message : String(e)}`;
         if (reportPluginRenderFailure(scope, { slug: lp.slug, point: "deferrals", reason })) {
@@ -136,10 +135,10 @@ export async function resolveModuleDeferrals(
         throw new Error(reason);
       }
       const r = await runPluginOperation({
-        invocation,
+        invocation: call.invocation,
         pluginSlug: lp.slug,
         operationName,
-        args: { moduleIds, modules: chunk, ...(own ?? {}) },
+        args: { moduleIds, modules: chunk, ...call.args },
         maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
       });
       if (!r.ok) {

@@ -137,6 +137,45 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
   ],
 };
 
+/**
+ * #1880 — how a plugin's render point reads a table, as its declaration
+ * says (`renderOwnRows.<point>`): by the page (`byItem` key), by its group
+ * (`byItem` group), by its language (`byLanguage`), by fixed keys or a key
+ * prefix (`byValue`), whole (`tables`, `distinct`), or by values the call
+ * finds itself (`byKey`, plain or as list addresses).
+ */
+export type RenderReadKind =
+  | "page"
+  | "group"
+  | "language"
+  | "value"
+  | "prefix"
+  | "table"
+  | "key"
+  | "address";
+
+/**
+ * #1880 — the render-read kinds a Stage follows row by row, each with the
+ * plugin-oracle mutation tests that prove it (incremental-stage-plugins:
+ * `preciseRead(name, …)`, which checks that its mutation changed a table
+ * read that way). A changed row of a table some point reads by a kind
+ * without proof builds every page and names the kind, as an unproven
+ * journal kind does ({@link PRECISE_KINDS}).
+ */
+export const PRECISE_RENDER_READS: Readonly<Record<RenderReadKind, readonly string[]>> = {
+  page: ["a page joins a language group: its group's versions and the pages that show them"],
+  group: ["a page joins a language group: its group's versions and the pages that show them"],
+  key: ["a page joins a language group: its group's versions and the pages that show them"],
+  language: ["the German header made the language's own: the German pages only"],
+  value: ["the default language gets its prefix: every page that reads the setting"],
+  prefix: ["a language's share image: the pages that ask for one"],
+  table: [
+    "a consent category reworded: the page listing the categories",
+    "a language renamed: every page",
+  ],
+  address: ["a menu entry hidden in German: the pages that show the menu"],
+};
+
 /** What the cause names for a kind the Stage does not follow page by page. */
 const KIND_NAMES: Readonly<Partial<Record<JournalKind, string>>> = {
   page_terms: "a page's terms",

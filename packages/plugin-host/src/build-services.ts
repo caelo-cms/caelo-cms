@@ -58,6 +58,7 @@ import {
 } from "./link-resolve.js";
 import {
   hasListResolveContributors,
+  listResolveContributors,
   type ResolvedListOverlays,
   reportListOverlayIssues,
   resolveListOverlays,
@@ -71,7 +72,8 @@ import { pluginListSourcesRegistry } from "./list-sources.js";
 import type { DeclaredSourceUse } from "./page-data/declarations.js";
 import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
-import type { PluginRenderReads } from "./render-reads.js";
+import { type ListOverlayUnitReads, listOverlayUnitReads } from "./render-own-rows.js";
+import type { PluginPageRead, PluginRenderReads } from "./render-reads.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
   type CollectedSitemapEntries,
@@ -159,6 +161,18 @@ export interface BuildPluginServices {
   collectBuildAssets(): Promise<PluginClientAsset[]>;
   /** #1763 — the files for agents the build writes (`/llms.txt`), as plugins switch them. */
   resolveAgentFiles(): Promise<SiteAgentFiles>;
+  /**
+   * #1880 — what the declared render points read for each of `pageIds`
+   * (render-own-rows.ts), handed over once: the build adds the keys to the
+   * pages' records. Empty outside a Stage that records.
+   */
+  pluginPageReads(pageIds: string[]): Promise<Record<string, PluginPageRead[]>>;
+  /**
+   * #1880 — per list-resolve plugin that declares its reads, what its
+   * overlay of a content's local list or a plugin source depends on
+   * (render-own-rows.ts `listOverlayUnitReads`).
+   */
+  listOverlayUnitReads(): Promise<ListOverlayUnitReads[]>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
   hasFeedSubscribers(): Promise<boolean>;
   /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
@@ -222,6 +236,12 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
     resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
     collectBuildAssets: () => collectBuildAssets(base),
     resolveAgentFiles: () => resolveAgentFiles(),
+    pluginPageReads: async (pageIds) => reads?.takePages(pageIds) ?? {},
+    listOverlayUnitReads: async () =>
+      listResolveContributors().flatMap((lp) => {
+        const r = listOverlayUnitReads(lp);
+        return r === null ? [] : [r];
+      }),
     hasFeedSubscribers: async () => hasStageFeedSubscribers(),
     feedStageNeeds: (runId, pages, publishedPageCount) =>
       feedStageNeeds(runId, pages, publishedPageCount),
@@ -294,6 +314,8 @@ export const BUILD_PLUGIN_METHODS = [
   "resolvePublicPageUrls",
   "collectBuildAssets",
   "resolveAgentFiles",
+  "pluginPageReads",
+  "listOverlayUnitReads",
   "hasFeedSubscribers",
   "feedStageNeeds",
   "feedStageDeliver",
