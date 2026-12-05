@@ -495,15 +495,25 @@ describe("epic #1893 — the language switcher through Stage and Publish live", 
   it("a chat's preview of a version the chat created lists its language group (review of #1944)", async () => {
     // The new version's membership exists only on the chat's branch: the
     // preview finds its group there, then the group's rows on the main line.
-    const session = await op<{ chatBranchId: string }>(SYS, "chat.create_session", {
-      isolation: "experiment",
-      title: `${PFX}preview-create`,
+    const session = await op<{ chatBranchId: string; chatSessionId: string }>(
+      SYS,
+      "chat.create_session",
+      { isolation: "experiment", title: `${PFX}preview-create` },
+    );
+    // The chat acts for an Owner: create_variant needs content.write.
+    const owner = crypto.randomUUID();
+    await sqlSystem(async (tx) => {
+      await tx`INSERT INTO actors (id, kind, display_name) VALUES (${owner}::uuid, 'human', 'Owner')`;
+      await tx`INSERT INTO users (id, email, password_hash) VALUES (${owner}::uuid, ${`${owner}@t1944.test`}, 'test-only')`;
+      await tx`INSERT INTO user_roles (user_id, role_id) SELECT ${owner}::uuid, id FROM roles WHERE name = 'owner'`;
     });
     const created = await runPluginOperation({
       invocation: {
         origin: "chat",
         actorId: "00000000-0000-0000-0000-000000000a1a",
+        operatorActorId: owner,
         chatBranchId: session.chatBranchId,
+        chatTaskId: session.chatSessionId,
       },
       pluginSlug: "international-site",
       operationName: "create_variant",
