@@ -187,7 +187,7 @@ async function factsRuns(): Promise<Map<string, string>> {
 }
 
 const footerHtml =
-  '<nav><a href="/t1876-a/">Footer A</a> <a href="https://other.org/x">Partner</a><img src="/x.png"></nav>';
+  '<nav><a href="/t1876-a/">Footer A</a> <a href="https://other.org/x">Partner</a><img src="https://other.org/logo.png"></nav>';
 const headerHtml = (label: string) =>
   `<div><h2 id="brand">Brand</h2><a href="/t1876-b/">${label}</a><a href="/">Home</a></div>`;
 
@@ -247,14 +247,10 @@ beforeAll(async () => {
         fields,
       })
     ).moduleId;
-  headerId = await module("header", headerHtml("Preise"));
-  footerId = await module("footer", footerHtml);
   bodyId = await module("body", `<section id="text"><h1>{{title}}</h1><p>{{body}}</p></section>`, [
     { name: "title", kind: "text", label: "Title" },
     { name: "body", kind: "text", label: "Body" },
   ]);
-  await ok("layout_modules.set", { layoutId, blockName: "header", moduleIds: [headerId] });
-  await ok("layout_modules.set", { layoutId, blockName: "footer", moduleIds: [footerId] });
   for (const slug of [...PAGES, HOME]) {
     const { pageId } = await ok<{ pageId: string }>("pages.create", {
       slug,
@@ -278,6 +274,18 @@ beforeAll(async () => {
     await ok("pages.update", { pageId, status: "published" });
     await ok("pages_seo.autofill", { pageId, metaDescription: `About ${slug}.` });
   }
+
+  // Live before the record began: each page keeps its date (pages.updated_at)
+  // from Stage to Stage, as on an install, instead of the build's start.
+  await sqlSystem(
+    (tx) =>
+      tx`UPDATE pages SET first_published_at = now() - interval '1 day' WHERE slug IN ${tx([...PAGES, HOME])}`,
+  );
+  // The chrome links to pages that exist now (an internal link must).
+  headerId = await module("header", headerHtml("Preise"));
+  footerId = await module("footer", footerHtml);
+  await ok("layout_modules.set", { layoutId, blockName: "header", moduleIds: [headerId] });
+  await ok("layout_modules.set", { layoutId, blockName: "footer", moduleIds: [footerId] });
 
   const subscriber = (slug: string, chrome: "pages" | "items", calls: ContentFeedArgs[]) => ({
     definition: definePlugin({
