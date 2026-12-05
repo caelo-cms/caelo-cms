@@ -262,7 +262,10 @@ beforeAll(async () => {
     const name = `${ctx.actorKind}:${op.name}`;
     previewCalls.getStore()?.push(name);
     tickCalls.getStore()?.push({ name, duringPreview: previewsRunning > 0 });
-    if (op.name === "plugin_storage.list") storeReads.getStore()?.push(JSON.stringify(input));
+    // #1880 — a declared render point's rows are read by the host for the
+    // plugin (`plugin_storage.read_by_keys`), with the pages it is asked about.
+    if (op.name === "plugin_storage.list" || op.name === "plugin_storage.read_by_keys")
+      storeReads.getStore()?.push(JSON.stringify(input));
     return runOperation(op, ctx, input);
   }) as typeof adapter.runOperation;
   registry = new OperationRegistry();
