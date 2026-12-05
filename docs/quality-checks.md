@@ -40,14 +40,16 @@ Accepted as the working target (maintainer, 2026-12-05), on the smallest install
 
 What it rests on, measured on a Mac (Apple M3 Pro, the audit's job in process, core checks only) on the oracle site plus N article pages with a shared 30-entry menu and a 40-link footer, 16 KB of HTML a page:
 
-| At 3,620 pages | main before #1885 (every page read) | facts kept per page | facts kept as parts |
+| At 3,620 pages | main before #1885 (every page read) | facts kept per page | facts kept as parts (this design) |
 |---|---|---|---|
-| one page changed: time · statements | 3,677 ms · 184 | 732 ms · 283 | **536 ms · 398** |
+| one page changed: time · statements | 3,677 ms · 184 | 732 ms · 283 | **478 ms · 398** |
 | one page changed: bytes read | 57.3 MB of HTML | 10.2 MB of facts | **5.8 MB of facts**, 66 KB of HTML |
-| one page changed: peak heap growth | 141 MB | 114 MB | **36 MB** |
-| every page built: time · peak heap growth | 6,678 ms · 91 MB | 8,911 ms · 171 MB | **7,813 ms · 69 MB** |
+| one page changed: peak heap growth | 141 MB | 114 MB | **34 MB** |
+| every page built: time · peak heap growth | 6,678 ms · 91 MB | 8,911 ms · 171 MB | **7,838 ms · 57 MB** |
 
-At 362 pages a one-page Stage's checks took 120 ms (main: 1,173 ms). Linear to 50,000 pages and doubled for a Cloud Run processor (the epic's factor of 1.5 to 2.5): a one-page Stage about 15 s with about 80 MB of facts read and 0.5 GB of heap, a Stage that built every page about 3.6 min and 1 GB of heap, inside the job's 2 GiB. The statements grow by about 0.05 a page (the kept records and parts are asked for a thousand at a time). Pages of 66 KB, as on searchVIU, carry about the same facts (the chrome's are shared) but four times the HTML: a Stage that built every page reads all of it, which searchVIU's Stage timings will show against the 6 minutes.
+At 362 pages a one-page Stage's checks took 120 ms (main: 1,173 ms). Linear to 50,000 pages and doubled for a Cloud Run processor (the epic's factor of 1.5 to 2.5): a one-page Stage about 13 s with about 80 MB of facts read, a Stage that built every page about 3.6 min. The statements grow by about 0.05 a page (the kept records and parts are asked for a thousand at a time). The daily sweep of unused parts (one hashed pass per target, 5,000 deleted per call) took 27 ms and 8 ms for a full batch at 3,620 pages; at 50,000 pages, about 14 times that, far inside its 60 s statement limit.
+
+**Memory.** The audit job has 2 GiB (`reporting-job-catalog.ts`, the audit runner; self-hosted runs it in the admin's process). The heap grows by the facts of every page, about 10 KB a page with the chrome held once, because each check's `run` takes every page (kept as it is): a one-page Stage about 0.5 GB at 50,000 pages, a Stage that built every page about 0.8 to 1 GB at 16 KB pages, since it also parses every page and writes their facts. At searchVIU's pages (about 66 KB, more links and modules each) a Stage that built every page holds more facts a page and more parsing garbage, and could approach the 2 GiB at 50,000 pages; searchVIU's Stage timings and the job's memory metric will show it. If an attempt runs out of memory, Cloud Run ends it without a report, the lease runs out (5 minutes) and the tick's backstop starts the next attempt (`core:reporting-jobs`). The facts the first attempt handed over (every 50 pages) are kept, so the next attempt reads fewer pages. After the third attempt the audit is given up loudly: it is errored, Publish live stays blocked (the Owner can publish anyway), and the remedy is ours, not the operator's: a larger job or a `run` that takes its pages as a stream.
 
 ## Plugin contributions (epic #1107)
 
