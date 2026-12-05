@@ -144,13 +144,6 @@ export const ALLOWED: readonly AllowedRule[] = [
     reason:
       "The release freeze reads every live row of a plugin's publish-release table (migrations public-projection.ts, epic #1893): a whole-table read by design, once per Stage or production build (deploy.start_trigger) and in the tests that freeze a release directly.",
   })),
-  {
-    table: "plugin_*.*",
-    op: "plugin_tables.legacy_prepare",
-    filter: "(caelo_chat_branch_id IS NOT NULL)",
-    reason:
-      "The format-2 legacy step moves the branch rows of a no-draft table to the main line once, at the first load of a table from before format 2; the never-branched CHECK the loader then adds makes every later load skip it (tables/legacy.ts). A one-time maintenance pass per table.",
-  },
   ...[
     "(public_user_id ~* ?)",
     "((public_user_id)~* ?)",
