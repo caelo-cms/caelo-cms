@@ -8,6 +8,14 @@
    * drop (`canPlace`: node kind, `max`, depth), so the operator cannot
    * build a tree the save would refuse. The buttons on each row do the same
    * moves for keyboard users and for touch screens.
+   *
+   * The drop goes where the pointer is (`useCursorForDetection`): on a row
+   * it lands at that row's place, in the indented area below a row it nests.
+   * By default svelte-dnd-action decides from the centre of the dragged
+   * block, and an entry with children is a tall block: its centre lies below
+   * the pointer by half its subtree (28 px for one child, more for each
+   * further one), so dropping it on a row could nest it in that row instead
+   * of placing it there.
    */
 
   import type { ListTypeDef } from "@caelo-cms/shared";
@@ -96,6 +104,7 @@
     dragDisabled: readOnly,
     dropFromOthersDisabled: refuseDrop,
     dropTargetStyle: { outline: "2px dashed var(--ring)" },
+    useCursorForDetection: true,
   }}
   onconsider={consider}
   onfinalize={finalize}
