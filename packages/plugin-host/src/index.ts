@@ -308,6 +308,7 @@ export {
   pluginAdminSchemaName,
   readMainPluginRow,
   referenceCheckPluginIds,
+  referenceCheckPlugins,
   writeMainPluginColumn,
 } from "./link-locations.js";
 export {

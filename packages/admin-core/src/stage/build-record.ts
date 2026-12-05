@@ -52,6 +52,7 @@ import {
 import { loadRunPluginReads, mergeReads, stageConsumerName } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { referenceRecordsMark } from "../links/reference-records.js";
 import { jsonbParam } from "../sql-helpers.js";
 
 /** What the generator reports of a Stage's record (GenerateResult.record), checked at the boundary. */
@@ -392,7 +393,17 @@ export async function applyBuildRecord(
   await tx.execute(sql`
     UPDATE deploy_runs SET build_plan = ${jsonbParam(summary.plan)} WHERE id = ${runId}::uuid
   `);
-  if (summary.throughSeq !== null) await clearPlannedKeys(tx, target, summary.throughSeq);
+  // Review of #1926 — never past the mark the reference check's records
+  // cover: a key they did not see waits for the next Stage's check.
+  const references = await referenceRecordsMark(tx, target);
+  const through = !references.exists
+    ? summary.throughSeq
+    : references.through === null || summary.throughSeq === null
+      ? null
+      : BigInt(references.through) < BigInt(summary.throughSeq)
+        ? references.through
+        : summary.throughSeq;
+  if (through !== null) await clearPlannedKeys(tx, target, through);
 }
 
 /**

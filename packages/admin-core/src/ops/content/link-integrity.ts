@@ -57,7 +57,11 @@ import {
   loadMainReferenceScope,
   scanScopeChunked,
 } from "../../links/reference-page-scan.js";
-import { findingsFromRecords, updateReferenceRecords } from "../../links/reference-records.js";
+import {
+  findingsFromRecords,
+  pendingBranchKeys,
+  updateReferenceRecords,
+} from "../../links/reference-records.js";
 import { jsonbParam } from "../../sql-helpers.js";
 import { undrainedStageKeys } from "../../stage/build-record.js";
 import { loadPublishPageUrlStyle } from "./public-urls.js";
@@ -130,9 +134,14 @@ async function referencesOf(
   });
   const target = await stagingTargetId(tx);
   let findings: ReferenceFinding[] | null = null;
-  const undrained = target === null ? null : await undrainedStageKeys(tx, target);
-  if (target !== null && undrained !== null) {
-    findings = await findingsFromRecords(tx, target, scope, undrained);
+  // Review of #1926 — the draft head before the main line's undrained
+  // changes: a change that leaves the head for the main line in between is
+  // in one of the two.
+  const pending = target === null ? null : await pendingBranchKeys(tx, opts.branchId);
+  const undrained =
+    target === null || pending === null ? null : await undrainedStageKeys(tx, target);
+  if (target !== null && pending !== null && undrained !== null) {
+    findings = await findingsFromRecords(tx, target, scope, [...pending, ...undrained]);
   }
   return { findings: findings ?? (await scanScopeChunked(tx, scope)), lookup: scope.lookup };
 }
@@ -643,6 +652,55 @@ export const stageReferencesOp = defineOperation({
       everyPage: update.everyPage,
       checked: update.checked,
     });
+  },
+});
+
+/**
+ * #1926, review — CLAUDE.md §2 (derived state is rebuildable): the staging
+ * target's reference records written anew from the main line, every page in
+ * chunks, as a Stage does when it cannot plan from them. The records it
+ * leaves equal the ones the Stages maintained (`reference-records`
+ * integration test). It records no run's check: a Stage does that.
+ */
+export const rebuildReferenceRecordsOp = defineOperation({
+  name: "links.rebuild_reference_records",
+  // Why site-wide: a rebuild of derived state from its source reads every page by purpose.
+  readScope: "site",
+  // Why system-only: maintenance of the Stage's derived state; nobody decides it.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ targetId: z.string().uuid() }).strict(),
+  output: z.object({ checked: z.number().int().nonnegative() }),
+  handler: async (_ctx, input, tx) => {
+    const pageUrlStyle = await loadPublishPageUrlStyle(tx);
+    if (pageUrlStyle === null) {
+      return err({
+        kind: "HandlerError",
+        operation: "links.rebuild_reference_records",
+        message:
+          "no default deploy target — the link check needs the page URL style of the target Publish serves. " +
+          "Next step: run the cms_admin migrations (they seed the production target) or mark a deploy target as default under Ops → Deploy.",
+      });
+    }
+    const scope = await loadMainReferenceScope(tx, {
+      env: "staging",
+      pageUrlStyle,
+      importTargets: await activeImportTargets(tx, null),
+      pluginScopeBranchId: null,
+    });
+    // The changed keys stay for the next Stage, which reads them as before.
+    const marked = (await tx.execute(sql`
+      SELECT keys_through::text AS through FROM stage_reference_state
+      WHERE target_id = ${input.targetId}::uuid
+    `)) as unknown as { through: string | null }[];
+    const update = await updateReferenceRecords(tx, {
+      targetId: input.targetId,
+      runId: null,
+      keysThrough: marked[0]?.through ?? "0",
+      force: "a rebuild of the link check's records",
+      scope,
+    });
+    return ok({ checked: update.checked });
   },
 });
 

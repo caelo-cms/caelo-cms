@@ -17,7 +17,12 @@ import {
   PRECISE_KINDS,
   STAGE_CLASSES,
 } from "@caelo-cms/shared";
-import { REFERENCE_PRECISE_KINDS, reachedKeys, referenceKeyReach } from "./reference-keys.js";
+import {
+  faceKeys,
+  REFERENCE_PRECISE_KINDS,
+  reachedKeys,
+  referenceKeyReach,
+} from "./reference-keys.js";
 
 const PROOFS = readFileSync(
   join(import.meta.dir, "..", "__tests__", "reference-records.integration.test.ts"),
@@ -67,13 +72,21 @@ describe("the reference check's precise kinds (#1926)", () => {
   });
 
   it("checks every page for a key an unproven kind gives", () => {
+    // Review of #1926 — every kind the build follows page by page is proven
+    // here today, so each is taken out in turn: its keys (and those of a
+    // proven kind with the same prefix) must then check every page.
+    let asserted = 0;
     for (const [kind, keys] of keysByKind()) {
+      const proven = { ...REFERENCE_PRECISE_KINDS };
+      delete proven[kind];
       for (const key of keys) {
-        const reach = referenceKeyReach(key, new Set()).reach;
-        if (REFERENCE_PRECISE_KINDS[kind] === undefined)
-          expect({ kind, key, reach }).toEqual({ kind, key, reach: "every-page" });
+        if (key.endsWith(":*")) continue;
+        const reach = referenceKeyReach(key, new Set(), proven).reach;
+        expect({ kind, key, reach }).toEqual({ kind, key, reach: "every-page" });
+        asserted += 1;
       }
     }
+    expect(asserted).toBeGreaterThan(5);
   });
 
   it("follows the keys of the proven kinds page by page", () => {
@@ -89,24 +102,33 @@ describe("the reference check's precise kinds (#1926)", () => {
     }
   });
 
-  it("checks every page for a full key and for data of a plugin the check reads, none for others", () => {
+  it("checks every page for a full key, compares a plugin the check reads, none for others", () => {
     const plugin = "33333333-3333-4333-8333-333333333333";
     expect(referenceKeyReach("full:a template changed", new Set()).reach).toBe("every-page");
     expect(referenceKeyReach(`pluginTable:${plugin}/variants`, new Set([plugin])).reach).toBe(
-      "every-page",
+      "plugin",
     );
     expect(referenceKeyReach(`placeholder:${plugin}`, new Set()).reach).toBe("none");
     expect(referenceKeyReach("somethingNew:1", new Set()).reach).toBe("every-page");
   });
 
-  it("reaches the links to a changed page and the path it answers", () => {
+  it("reaches a changed page's own readers; the links to it only through its face", () => {
     const id = "44444444-4444-4444-8444-444444444444";
-    expect(reachedKeys(`page:${id}`, () => "/about")).toEqual([
-      `page:${id}`,
-      "page:*",
+    expect(reachedKeys(`page:${id}`)).toEqual([`page:${id}`, "page:*"]);
+    expect(reachedKeys("module:m1")).toEqual(["module:m1", "module:*"]);
+    // Moved and regrouped: the links to it, both paths, both groups.
+    expect(faceKeys(id, { path: "/old", group: "g1" }, { path: "/new", group: "g2" })).toEqual([
+      `group:g1`,
+      "group:g2",
+      "path:/new",
+      "path:/old",
       `target:${id}`,
-      "path:/about",
     ]);
-    expect(reachedKeys("module:m1", () => null)).toEqual(["module:m1", "module:*"]);
+    // Restored (no record before): the links to it, its path and group.
+    expect(faceKeys(id, null, { path: "/back", group: "g1" })).toEqual([
+      "group:g1",
+      "path:/back",
+      `target:${id}`,
+    ]);
   });
 });

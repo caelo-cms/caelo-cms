@@ -311,16 +311,21 @@ read keys in this record's vocabulary, recorded by scanning the page alone
 through recording maps (`links/reference-page-scan.ts`: `module:`,
 `instance:`, `template:`, `layout:`, `list:`, `listType:`, their `*` walks,
 `target:`, `group:`, `media:`, `path:`, `mediaSlug:`, `lookup:path`,
-`lookup:host`, and `page:` of the page itself). Drafts are checked too, and
-they are never built, which is why the check keeps keys of its own instead of
-reading the build's.
+`lookup:host`, and `page:` of the page itself; a literal path a permanent
+redirect sends elsewhere notes the redirect's target path too), and what a
+link to the page reads of it, its target face (path, status, language,
+group). Drafts are checked too, and they are never built, which is why the
+check keeps keys of its own instead of reading the build's.
 
 A Stage brings the records up to date right after its drain, before its build
 (`links.stage_references`, `links/reference-records.ts`): it joins its changed
-keys with the pages' keys and checks those pages again; a changed page also
-reaches the links to it and the path it answers; a page that names a page an
-import still builds is checked at every Stage; a change of the redirects, an
-import's planned pages or the own hosts reaches the pages that asked. It
+keys with the pages' keys and checks those pages again, a chunk of pages at a
+time, writing only the rows that changed; a changed page reaches the links to
+it, the paths it answered and answers and the language groups it left and
+joined only when its target face moved (an edit of the homepage's text
+reaches no other page); a page that names a page an import still builds is
+checked at every Stage; a change of the redirects, an import's planned pages
+or the own hosts reaches the pages that asked. It
 records the run's check under the Publish policy (`deploy_runs.reference_check`,
 what the audit reports and Publish live refuses) and answers the Stage's
 warnings and language-link notice. An Owner's production build keeps the
@@ -329,20 +334,34 @@ chunked check of every page at its start.
 The same discipline as the build: a kind is followed page by page only where
 a mutation test proves it (`REFERENCE_PRECISE_KINDS`, `reference-keys.ts`,
 proofs in `reference-records.integration.test.ts`, enforced by
-`reference-keys.test.ts`); a key any other kind gives, a `full:` key, data of a
-plugin the check reads (link locations, link-resolve), records that a Stage of
-an older image left behind, or "Build everything again" check every page, in
-chunks, and write the records anew (the rebuild and the backfill). Plugin
-values that name no language belong to no page and are checked at every check.
+`reference-keys.test.ts`); a key any other kind gives, a `full:` key, records
+that a Stage of an older image left behind, records another check wrote (the
+state's fingerprint: Caelo's release, the digest of the check's code, the
+reference plugins it ran with, so a plugin that did not load on the Stage's
+instance is noticed when it runs again), a stored issue this release cannot
+read (they are read through a schema), or "Build everything again" check
+every page, in chunks, and write the records anew (the backfill: none needed,
+the first Stage finds no state). `links.rebuild_reference_records` (system)
+writes them anew from source; maintained == rebuilt is tested. Data of a
+plugin the check reads checks every page only when its link locations' values
+changed (their digest); the languages and groups it gives pages are compared
+page by page with the faces the records keep. Plugin values that name no
+language belong to no page and are checked at every check; each value's place
+is keyed by where it is stored (plugin, table, row, column). The state keeps
+the changed-key mark the records cover, and the Stage that ends the build
+clears no key past it.
 What a finding says beyond its pages (shared, synced, nested content) is read
 for the content places that have issues.
 
 A chat branch's check (`check_links`, `links.publish_notice`) reads the
 records without writing them: the pages that the main line's changes since the
 last Stage (`stage_changed_keys`, and the journal rows not drained yet, read
-without moving the consumer) and the branch's pending changes (the draft head)
-reach are checked again in the branch's view; when the records cannot serve
-it, the whole branch is checked a chunk of pages at a time.
+without moving the consumer) and the branch's pending changes (the draft
+head, read before the journal, so a change that leaves the head for the main
+line in between is in one of the two) reach are checked again in the
+branch's view, a chunk of pages at a time, keeping only their issues; when
+the records cannot serve it, the whole branch is checked a chunk of pages at
+a time.
 
 ## What a Stage reports
 

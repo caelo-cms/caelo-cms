@@ -11,17 +11,26 @@
 --   stage_reference_pages  — per staging target and page of the main line:
 --                            the read keys of its references (the build
 --                            record's vocabulary, `reference-records.ts`),
---                            its issues and their places (NULL: none), and
+--                            its issues and their places (NULL: none),
 --                            whether it names a page an import still builds
---                            (checked again at every Stage).
+--                            (checked again at every Stage), and what a link
+--                            to it reads of it (its face: path, status,
+--                            language, group), so a change of the page
+--                            reaches the links to it only when that moved.
 --   stage_reference_state  — per staging target: the Stage after whose
 --                            drain the records were brought up to date, the
---                            build record's base then, and digests of what
---                            the link lookup answers besides pages (old
---                            paths, own hosts).
+--                            build record's base then, the changed-key mark
+--                            they cover, the fingerprint of the check that
+--                            wrote them (release, its code, the reference
+--                            plugins it ran with), and digests of what the
+--                            link lookup answers besides pages (old paths,
+--                            own hosts) and of what the reference plugins
+--                            hand it (languages and groups, link locations).
 --
--- Derived state with a rebuild: a check of every page writes it anew (the
--- first Stage, a change the check does not follow page by page). Expand only.
+-- Derived state with a rebuild (`links.rebuild_reference_records`): a check
+-- of every page writes it anew (the first Stage, a change the check does not
+-- follow page by page, another fingerprint). Backfill: none needed, the first
+-- Stage after the update finds no state and checks every page. Expand only.
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
@@ -32,6 +41,7 @@ CREATE TABLE IF NOT EXISTS stage_reference_pages (
   keys           text[] NOT NULL CHECK (cardinality(keys) > 0),
   issues         jsonb NULL CHECK (issues IS NULL OR jsonb_typeof(issues) = 'object'),
   pending_import boolean NOT NULL DEFAULT false,
+  target_face    jsonb NOT NULL CHECK (jsonb_typeof(target_face) = 'object'),
   PRIMARY KEY (target_id, page_id)
 );
 -- The join of a Stage's changed keys with what each page's references read.
@@ -50,8 +60,14 @@ CREATE TABLE IF NOT EXISTS stage_reference_state (
   -- updating them (an older image) cleared keys they never saw.
   base_run_id       uuid NULL,
   updated_by_run_id uuid NULL,
+  -- The changed-key mark the records cover: the Stage that ends the build
+  -- clears no key past it (applyBuildRecord).
+  keys_through      bigint NULL,
+  -- What wrote the records: another one checks every page again.
+  check_fingerprint text NOT NULL CHECK (char_length(check_fingerprint) BETWEEN 1 AND 100),
   path_digest       text NOT NULL CHECK (char_length(path_digest) BETWEEN 1 AND 100),
   host_digest       text NOT NULL CHECK (char_length(host_digest) BETWEEN 1 AND 100),
+  plugin_digest     text NOT NULL CHECK (char_length(plugin_digest) BETWEEN 1 AND 100),
   updated_at        timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 

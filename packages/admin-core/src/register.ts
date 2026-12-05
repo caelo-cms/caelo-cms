@@ -172,6 +172,7 @@ import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
 import {
   checkReferencesOp,
   publishNoticeOp,
+  rebuildReferenceRecordsOp,
   stageReferencesOp,
 } from "./ops/content/link-integrity.js";
 import {
@@ -996,6 +997,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(checkReferencesOp);
   registry.register(publishNoticeOp);
   registry.register(stageReferencesOp);
+  registry.register(rebuildReferenceRecordsOp);
   registry.register(proposeUrlMigrationOp);
   registry.register(executeUrlMigrationOp);
   registry.register(listUrlMigrationPendingOp);

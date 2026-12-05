@@ -794,8 +794,11 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
   }
 
   // ── Plugin data named by the plugins' link-locations hook. ──
-  model.plugins.forEach((pv, i) => {
-    const key = `plugin:${pv.pluginSlug}:${i}`;
+  // Review of #1926 — a place per stored value: the same key whichever
+  // values a scan is handed (every value, a page's language, the values of
+  // no language), so two values never share one place.
+  for (const pv of model.plugins) {
+    const key = `plugin:${pv.pluginSlug}/${pv.location}`;
     const acc = placeOf(key, {
       kind: "plugin",
       pluginSlug: pv.pluginSlug,
@@ -824,7 +827,7 @@ export function scanReferenceRecords(input: Omit<ReferenceScanInput, "env">): Re
     } else {
       addSlot(key, { kind: "json", value: pv.value, where: "value" }, "value");
     }
-  });
+  }
 
   const itemIdsOf = new Map<string, ReadonlySet<string>>();
   const brokenStructRef = (r: StructRef): { problem: ReferenceProblem; target: string } | null => {

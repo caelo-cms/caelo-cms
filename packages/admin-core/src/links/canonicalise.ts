@@ -119,7 +119,18 @@ export async function loadLinkTargetLookup(
   extraOwnHosts: readonly string[] = [],
   imports: ActiveImportTargets | null = null,
   opts: { readonly pageRows?: PageRows; readonly targetPages?: readonly LinkTargetPage[] } = {},
-): Promise<LinkTargetLookup & { readonly targets: LinkTargets; readonly digests: LookupDigests }> {
+): Promise<
+  LinkTargetLookup & {
+    readonly targets: LinkTargets;
+    readonly digests: LookupDigests;
+    /**
+     * Review of #1926 — the path a permanent redirect sends `path` to, or
+     * null: a page created there answers `path` too, so a reference check
+     * that asked `path` notes that one as well.
+     */
+    readonly redirectTargetOf: (path: string) => string | null;
+  }
+> {
   const targets = await loadLinkTargets(tx, chatBranchId, opts);
   const byPath = new Map<string, string>();
   for (const p of targets.pages) byPath.set(normaliseLinkPath(p.path), p.id);
@@ -189,6 +200,7 @@ export async function loadLinkTargetLookup(
       const rebuilt = imports?.rebuiltByPath.get(path);
       return rebuilt !== undefined && pageIds.has(rebuilt) ? rebuilt : null;
     },
+    redirectTargetOf: (path) => (byPath.has(path) ? null : (redirectTo.get(path) ?? null)),
     mediaIdForSlug: (slug) => bySlug.get(slug) ?? null,
     pageExists: (id) => pageIds.has(id),
     mediaExists: (id) => mediaIds.has(id),

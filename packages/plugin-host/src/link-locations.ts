@@ -59,12 +59,14 @@ function contributors() {
 }
 
 /**
- * #1926 — the ids of the active plugins whose data the reference check
- * reads: the ones naming link locations, and the ones answering the
- * link-resolve point (a page's language and group). A change to any other
- * plugin's data leaves every reference finding as it is.
+ * #1926 — the active plugins whose data the reference check reads, as this
+ * instance runs them: the ones naming link locations, and the ones
+ * answering the link-resolve point (a page's language and group). A change
+ * to any other plugin's data leaves every reference finding as it is. A
+ * plugin that did not load here is not among them, so a check's record
+ * says which plugins it read (review of #1926).
  */
-export function referenceCheckPluginIds(): string[] {
+export function referenceCheckPlugins(): { id: string; slug: string; version: string }[] {
   return loadedPlugins
     .all()
     .filter((lp) => !isPluginDisabled(lp.slug))
@@ -73,8 +75,13 @@ export function referenceCheckPluginIds(): string[] {
         typeof lp.definition.linkLocationsOperation === "string" ||
         typeof lp.definition.linkResolveOperation === "string",
     )
-    .map((lp) => lp.pluginId)
-    .sort();
+    .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** #1926 — the ids of {@link referenceCheckPlugins}. */
+export function referenceCheckPluginIds(): string[] {
+  return referenceCheckPlugins().map((p) => p.id);
 }
 
 /** The private schema a plugin's admin tables live in. */

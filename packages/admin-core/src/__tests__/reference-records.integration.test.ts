@@ -66,6 +66,31 @@ beforeAll(async () => {
   ids.literal = await site.page("literal");
   await literalBody(ids.literal, `/${PFX}-later`);
   ids.lonely = await site.page("lonely");
+  // Review of #1926 — one content instance shown on two pages.
+  ids.sharedA = await site.page("shared-a");
+  ids.sharedB = await site.page("shared-b");
+  await site.body(ids.sharedA, "Shared", ids.target);
+  const [placed] = (await site.sql(
+    (tx) => tx`SELECT module_id::text AS module_id, content_instance_id::text AS instance
+               FROM page_modules WHERE page_id = ${ids.sharedA}::uuid AND block_name = 'content'`,
+  )) as { module_id: string; instance: string }[];
+  ids.sharedInstance = placed?.instance as string;
+  await site.run("pages.build_page", {
+    page: { pageId: ids.sharedB },
+    modules: [
+      {
+        blockName: "content",
+        moduleId: placed?.module_id,
+        content: { source: "existing", contentInstanceId: ids.sharedInstance, syncMode: "synced" },
+      },
+    ],
+  });
+  // Review of #1926 — a literal path a permanent redirect sends elsewhere,
+  // and an absolute URL on a host that is not the site's yet.
+  ids.redirected = await site.page("redirected");
+  await literalBody(ids.redirected, `/${PFX}-old`);
+  ids.absolute = await site.page("absolute");
+  await literalBody(ids.absolute, `https://${PFX}.example/${PFX}-nowhere`);
   // The build record's base, and the records of every page.
   await site.stage();
 }, 300_000);
@@ -143,7 +168,7 @@ async function wholeSite(): Promise<unknown> {
 
 async function records(): Promise<unknown[]> {
   return site.sql(
-    (tx) => tx`SELECT page_id::text AS page_id, keys, issues, pending_import
+    (tx) => tx`SELECT page_id::text AS page_id, keys, issues, pending_import, target_face
                FROM stage_reference_pages WHERE target_id = ${site.stagingTargetId}::uuid
                ORDER BY page_id`,
   );
@@ -203,15 +228,18 @@ describe("#1926 — the reference check kept per page", () => {
 
   proof("a page's address: the pages that link to it are checked again", async () => {
     await mutateAndCheck(
+      // The draft, the page linking it, and the pages whose literal paths
+      // asked the lookup (the rename's redirect moved what it answers).
       () => site.run("pages.update", { pageId: ids.draft, slug: `${PFX}-draft-moved` }),
-      pagesOnly(3),
+      pagesOnly(4),
     );
   });
 
   proof("a page unpublished: the pages that link to it are checked again", async () => {
     const c = await mutateAndCheck(
+      // The target, the reader and the two pages of the shared instance.
       () => site.run("pages.update", { pageId: ids.target, status: "draft" }),
-      pagesOnly(3),
+      pagesOnly(4),
     );
     expect(JSON.stringify(c.record)).toContain(`${PFX}-target`);
     await site.run("pages.update", { pageId: ids.target, status: "published" });
@@ -226,15 +254,41 @@ describe("#1926 — the reference check kept per page", () => {
     },
   );
 
-  proof("a page's meta description: that page is checked again, no other", async () => {
-    await mutateAndCheck(
-      () =>
-        site.run("pages_seo.set_many", {
-          items: [{ pageId: ids.lonely, metaDescription: "Nobody links here." }],
-        }),
-      pagesOnly(1),
-    );
-  });
+  proof(
+    "a page's SEO fields, which no link reads: that page alone is checked again, not the pages that link to it",
+    async () => {
+      // The reader links the target: before the review of #1926 every edit
+      // of a page reached the links to it.
+      const c = await mutateAndCheck(
+        () =>
+          site.run("pages_seo.set_many", {
+            items: [{ pageId: ids.target, metaDescription: "Linked, and described anew." }],
+          }),
+        pagesOnly(1),
+      );
+      expect(c.checked).toBe(1);
+    },
+  );
+
+  proof(
+    "a shared content instance's values: every page that shows it is checked again, no other",
+    async () => {
+      const c = await mutateAndCheck(
+        () =>
+          site.run("content_instances.set_values_many", {
+            items: [
+              {
+                id: ids.sharedInstance,
+                values: { heading: "Shared, edited", more: { href: `caelo:page/${ids.draft}` } },
+              },
+            ],
+          }),
+        pagesOnly(2),
+      );
+      expect(c.checked).toBe(2);
+      expect(JSON.stringify(c.record)).toContain(`${PFX}-draft`);
+    },
+  );
 
   proof("a page's own content: that page is checked again, no other", async () => {
     await mutateAndCheck(
@@ -274,6 +328,129 @@ describe("#1926 — the reference check kept per page", () => {
       () => site.media("a-new-picture"),
       (c) => expect(c.everyPage).toContain("does not yet follow page by page"),
     );
+  }, 300_000);
+
+  it("a page created where a redirect sends a literal path: the content naming the old path is checked again (review of #1926)", async () => {
+    await mutateAndCheck(
+      () =>
+        site.run("redirects.create", {
+          fromPath: `/${PFX}-old`,
+          toPath: `/${PFX}-new`,
+          statusCode: 301,
+        }),
+      (c) => expect(c.everyPage).toBeNull(),
+    );
+    const c = await mutateAndCheck(async () => {
+      ids.created = await site.page("new", { status: "draft" });
+    }, pagesOnly(2));
+    // The old path now lands on the draft: the finding moved with it.
+    expect(JSON.stringify(c.record)).toContain(`${PFX}-new`);
+  }, 300_000);
+
+  it("a host that becomes the site's own: the content with an absolute URL on it is checked again (review of #1926)", async () => {
+    const c = await mutateAndCheck(
+      () =>
+        site.sql(
+          (tx) => tx`INSERT INTO domains (hostname, kind) VALUES (${`${PFX}.example`}, 'public')`,
+        ),
+      (r) => {
+        expect(r.everyPage).toBeNull();
+        expect(r.checked).toBeGreaterThan(0);
+      },
+    );
+    // On the site's own host the path names no page.
+    expect(JSON.stringify(c.record)).toContain(`${PFX}-nowhere`);
+    await site.sql((tx) => tx`DELETE FROM domains WHERE hostname = ${`${PFX}.example`}`);
+    await check();
+  }, 300_000);
+
+  it("a deleted page restored: the links to it are checked again (review of #1926)", async () => {
+    // Its face is back, which reaches the links to it, its path and its
+    // group (reference-records-plugins: a language group).
+    await site.run("pages.delete", { pageId: ids.target });
+    const gone = await check();
+    expect(JSON.stringify(gone.record)).toContain(ids.target as string);
+    await mutateAndCheck(
+      () => site.sql((tx) => tx`UPDATE pages SET deleted_at = NULL WHERE id = ${ids.target}::uuid`),
+      (r) => {
+        expect(r.everyPage).toBeNull();
+        expect(r.checked).toBeGreaterThan(1);
+      },
+    );
+  }, 300_000);
+
+  it("a page that names a page an import still builds is checked at every Stage (review of #1926)", async () => {
+    const session = await site.run<{ chatSessionId: string }>("chat.create_session", {
+      title: `${PFX} import`,
+    });
+    const run = (
+      (await site.sql(
+        (tx) => tx`INSERT INTO import_runs (source_url, proposed_by, status, chat_session_id)
+                   VALUES (${`https://${PFX}-source.example`}, ${SYSTEM_ACTOR_ID}::uuid,
+                           'ready_for_review', ${session.chatSessionId}::uuid)
+                   RETURNING id::text AS id`,
+      )) as { id: string }[]
+    )[0]?.id as string;
+    await site.sql(
+      (tx) => tx`INSERT INTO import_pages (run_id, source_url, proposed_slug, proposed_title)
+                 VALUES (${run}::uuid, ${`https://${PFX}-source.example/${PFX}-planned`},
+                         ${`${PFX}-planned`}, 'Planned')`,
+    );
+    ids.planned = await site.page("planned-linker");
+    await mutateAndCheck(
+      () => literalBody(ids.planned as string, `/${PFX}-planned`),
+      (r) => expect(r.everyPage).toBeNull(),
+    );
+    const [row] = (await site.sql(
+      (tx) => tx`SELECT pending_import FROM stage_reference_pages
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${ids.planned}::uuid`,
+    )) as { pending_import: boolean }[];
+    expect(row?.pending_import).toBe(true);
+    // Nothing changed, the page is checked again all the same.
+    const idle = await check();
+    expect(idle.checked).toBeGreaterThanOrEqual(1);
+    expect(idle.record).toEqual(await wholeSite());
+    // The import ends: its link is a broken literal again.
+    const ended = await mutateAndCheck(
+      () =>
+        site.sql((tx) => tx`UPDATE import_runs SET status = 'completed' WHERE id = ${run}::uuid`),
+      (r) => expect(r.everyPage).toBeNull(),
+    );
+    expect(JSON.stringify(ended.record)).toContain(`${PFX}-planned`);
+  }, 300_000);
+
+  it("the records the Stages maintained equal a rebuild from source (CLAUDE.md §2, review of #1926)", async () => {
+    await check();
+    const maintained = await records();
+    const rebuilt = await site.run<{ checked: number }>("links.rebuild_reference_records", {
+      targetId: site.stagingTargetId,
+    });
+    expect(rebuilt.checked).toBeGreaterThan(0);
+    expect(await records()).toEqual(maintained);
+    // The rebuild keeps the records usable: the next check plans from them.
+    const next = await check();
+    expect(next.everyPage).toBeNull();
+  }, 300_000);
+
+  it("records of another check, or of a release, check every page (review of #1926)", async () => {
+    await check();
+    await site.sql(
+      (tx) => tx`UPDATE stage_reference_state SET check_fingerprint = 'another check'
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    );
+    const c = await check();
+    expect(c.everyPage).toContain("another Caelo release");
+    expect(c.record).toEqual(await wholeSite());
+    // A stored issue this release cannot read is no record either.
+    await site.sql(
+      (
+        tx,
+      ) => tx`UPDATE stage_reference_pages SET issues = '{"issues":[{"key":1}],"places":{}}'::jsonb
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${ids.linker}::uuid`,
+    );
+    const unread = await check();
+    expect(unread.everyPage).toContain("not one this release reads");
+    expect(unread.record).toEqual(await wholeSite());
   }, 300_000);
 
   it("a change of nothing checks nothing", async () => {
@@ -356,6 +533,18 @@ describe("#1926 — the reference check of a chat branch", () => {
 
   it("a branch with nothing pending checks as the main line does", async () => {
     await expectBranchEqualsWhole();
+  }, 300_000);
+
+  it("main-line changes since the last Stage reach the branch's check, drained or not (review of #1926)", async () => {
+    // Not yet drained: only in the change journal.
+    await site.run("pages.update", { pageId: ids.draft, slug: `${PFX}-draft-again` });
+    await expectBranchEqualsWhole();
+    // Drained by the tick, not yet checked by a Stage.
+    await site.run("stage_build.drain_changes", { targetId: site.stagingTargetId });
+    await site.run("pages.update", { pageId: ids.target, status: "draft" });
+    await expectBranchEqualsWhole();
+    await site.run("pages.update", { pageId: ids.target, status: "published" });
+    await check();
   }, 300_000);
 
   it("a page a branch unpublishes: the branch's pages that link to it", async () => {

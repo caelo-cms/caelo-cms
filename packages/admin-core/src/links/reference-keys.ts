@@ -32,9 +32,13 @@ export const REFERENCE_PRECISE_KINDS: Readonly<Partial<Record<JournalKind, reado
     "a page unpublished: the pages that link to it are checked again",
     "a new page at a path some content names: that content's pages are checked again",
   ],
-  page_seo: ["a page's meta description: that page is checked again, no other"],
+  page_seo: [
+    "a page's SEO fields, which no link reads: that page alone is checked again, not the pages that link to it",
+  ],
   page_layout: ["a page's own content: that page is checked again, no other"],
-  content_instance: ["a page's own content: that page is checked again, no other"],
+  content_instance: [
+    "a shared content instance's values: every page that shows it is checked again, no other",
+  ],
   module: ["a module's markup: every page that shows it is checked again"],
   list: ["the shared menu: every page that shows it is checked again"],
 };
@@ -75,38 +79,41 @@ const KINDS_OF_PREFIX: ReadonlyMap<string, ReadonlySet<JournalKind>> = (() => {
 export type ReferenceKeyReach =
   | { readonly reach: "pages" }
   | { readonly reach: "every-page"; readonly cause: string }
+  /**
+   * Data of a plugin the check reads: what the check reads of it (the
+   * languages and groups, the link locations' values) is compared by its
+   * digest (`reference-records.ts`), which decides.
+   */
+  | { readonly reach: "plugin" }
   | { readonly reach: "none" };
 
 /**
  * What a changed key of the Stage asks of the reference check: check the
  * pages whose references read it, check every page (a `full:` key, a kind
- * not proven here, data of a plugin the check reads), or nothing (data of
- * a plugin no reference reads).
+ * not proven here), compare what a plugin the check reads hands it (its
+ * data changed), or nothing (data of a plugin no reference reads).
  *
  * @param referencePlugins the ids of the plugins whose data the check reads
  *   (`referenceCheckPluginIds`).
+ * @param proven the kinds followed page by page (a test passes fewer).
  */
 export function referenceKeyReach(
   key: string,
   referencePlugins: ReadonlySet<string>,
+  proven: Readonly<Partial<Record<JournalKind, readonly string[]>>> = REFERENCE_PRECISE_KINDS,
 ): ReferenceKeyReach {
   if (key.startsWith("full:")) return { reach: "every-page", cause: key.slice("full:".length) };
   const prefix = keyPrefix(key);
   if (prefix === "pluginTable" || prefix === "placeholder") {
     const rest = key.slice(prefix.length + 1);
     const pluginId = prefix === "pluginTable" ? rest.slice(0, rest.indexOf("/")) : rest;
-    return referencePlugins.has(pluginId)
-      ? {
-          reach: "every-page",
-          cause: "a plugin whose data the link check reads changed it",
-        }
-      : { reach: "none" };
+    return referencePlugins.has(pluginId) ? { reach: "plugin" } : { reach: "none" };
   }
   const kinds = KINDS_OF_PREFIX.get(prefix);
   if (kinds === undefined) {
     return { reach: "every-page", cause: `a change the link check does not know (${prefix})` };
   }
-  const unproven = [...kinds].filter((k) => REFERENCE_PRECISE_KINDS[k] === undefined);
+  const unproven = [...kinds].filter((k) => proven[k] === undefined);
   if (unproven.length > 0) {
     return {
       reach: "every-page",
@@ -118,19 +125,31 @@ export function referenceKeyReach(
 
 /**
  * The read keys whose readers a precise changed key reaches: the key
- * itself and its kind's catch-all (`module:*` reads every module). A page
- * change also reaches the links to it and the literal paths it answers
- * (its current one; the old one is a `target:` reader already, since a
- * literal that resolved to the page recorded the page).
+ * itself and its kind's catch-all (`module:*` reads every module). Review
+ * of #1926 — a page change reaches the links to the page only when what a
+ * link reads of it moved (its face, compared with the record's:
+ * `reference-records.ts`), not at every edit of it.
  */
-export function reachedKeys(key: string, pathOf: (pageId: string) => string | null): string[] {
-  const prefix = keyPrefix(key);
-  const out = [key, `${prefix}:*`];
-  if (prefix === "page") {
-    const id = key.slice("page:".length);
-    out.push(`target:${id}`);
-    const path = pathOf(id);
-    if (path !== null) out.push(`path:${path}`);
+export function reachedKeys(key: string): string[] {
+  return [key, `${keyPrefix(key)}:*`];
+}
+
+/**
+ * Review of #1926 — what links to page `pageId` read whose face moved
+ * (`before` the record's, `after` now; null: no page): the links to it,
+ * the literal paths it answered and answers, and the language groups it
+ * left and joined (a sibling lookup reads who is in a group).
+ */
+export function faceKeys(
+  pageId: string,
+  before: { readonly path: string; readonly group: string | null } | null,
+  after: { readonly path: string; readonly group: string | null } | null,
+): string[] {
+  const out = new Set([`target:${pageId}`]);
+  for (const face of [before, after]) {
+    if (face === null) continue;
+    out.add(`path:${face.path}`);
+    if (face.group !== null) out.add(`group:${face.group}`);
   }
-  return out;
+  return [...out].sort();
 }

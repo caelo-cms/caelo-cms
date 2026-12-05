@@ -103,6 +103,12 @@ export interface SourceLayout {
 /** One plugin-stored value that may carry links. */
 export interface SourcePluginValue {
   readonly pluginSlug: string;
+  /**
+   * Review of #1926 — where the value is stored (`<table>/<row id>/<column>`
+   * of the plugin's schema): its place's identity in the check, the same
+   * whatever else the plugin names.
+   */
+  readonly location: string;
   /** Operator-facing ("German footer — layout main"), from the plugin. */
   readonly label: string;
   readonly value: unknown;
@@ -733,6 +739,7 @@ async function loadPluginValues(
           : null;
       out.push({
         pluginSlug: set.pluginSlug,
+        location: `${loc.table}/${loc.rowId}/${loc.column}`,
         label: loc.label,
         value,
         fields,

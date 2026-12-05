@@ -17,6 +17,7 @@ import { hasLinkResolveContributors, resolveLinkVariants } from "@caelo-cms/plug
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   createSiteLinkIndex,
+  type LinkPageVariant,
   type LinkTargetLookup,
   normaliseLinkPath,
   type PageUrlStyle,
@@ -24,6 +25,7 @@ import {
   type SiteLinkIndex,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import { z } from "zod";
 import { loadPageRows } from "../lists/pages-view.js";
 import { type LookupDigests, loadLinkTargetLookup } from "./canonicalise.js";
 import type { ActiveImportTargets } from "./import-targets.js";
@@ -37,7 +39,7 @@ import {
   type PlacedInstances,
   REFERENCE_CHUNK_PAGES,
 } from "./reference-chunks.js";
-import type { ReferencePlace, ReferenceProblem } from "./reference-fix.js";
+import { REFERENCE_PROBLEMS, type ReferencePlace, type ReferenceProblem } from "./reference-fix.js";
 import {
   finishReferenceFindings,
   type ReferenceCheckEnv,
@@ -80,12 +82,87 @@ export interface StoredIssues {
   >;
 }
 
+/**
+ * Review of #1926 — what a link to a page reads of it: its path, status,
+ * language and group. A change of the page reaches the links to it only
+ * when this moved (`reference-records.ts`).
+ */
+export interface TargetFace {
+  readonly path: string;
+  readonly status: string;
+  readonly variant: string | null;
+  readonly group: string | null;
+}
+
+const id = z.string().min(1).max(200);
+const name = z.string().max(1000);
+const referencePlaceSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("content"),
+      moduleId: id,
+      moduleName: name,
+      contentInstanceId: id,
+      field: name,
+      nested: z.boolean(),
+    })
+    .strict(),
+  z.object({ kind: z.literal("module-html"), moduleId: id, moduleName: name }).strict(),
+  z
+    .object({ kind: z.literal("module-default"), moduleId: id, moduleName: name, field: name })
+    .strict(),
+  z.object({ kind: z.literal("layout-html"), layoutId: id, layoutName: name }).strict(),
+  z.object({ kind: z.literal("template-html"), templateId: id, templateName: name }).strict(),
+  z
+    .object({
+      kind: z.literal("plugin"),
+      pluginSlug: id,
+      label: name,
+      area: name.optional(),
+    })
+    .strict(),
+  z
+    .object({ kind: z.literal("module-field"), moduleId: id, moduleName: name, field: name })
+    .strict(),
+  z.object({ kind: z.literal("list"), listId: id, listSlug: name, listName: name }).strict(),
+  z.object({ kind: z.literal("list-type"), listTypeId: id, listTypeSlug: name }).strict(),
+  z.object({ kind: z.literal("page"), pageId: id, pagePath: name }).strict(),
+]) satisfies z.ZodType<ReferencePlace>;
+
+/**
+ * Review of #1926 — a page's stored issues, as a record holds them: read
+ * through this schema, never cast. A record this release cannot read is no
+ * record: the check builds every page's anew.
+ */
+export const storedIssuesSchema = z
+  .object({
+    issues: z.array(
+      z
+        .object({
+          key: z.string().min(1).max(10_000),
+          problem: z.enum(REFERENCE_PROBLEMS),
+          target: z.string().max(10_000),
+          targetPageId: z.string().nullable(),
+          variant: z.string().nullable(),
+          where: z.string().max(10_000),
+          placeKey: z.string().min(1).max(1000),
+        })
+        .strict(),
+    ),
+    places: z.record(
+      z.string(),
+      z.object({ place: referencePlaceSchema, synced: z.boolean() }).strict(),
+    ),
+  })
+  .strict() satisfies z.ZodType<StoredIssues>;
+
 /** One page's part of the check. */
 export interface PageRecord {
   readonly pageId: string;
   readonly keys: readonly string[];
   readonly issues: StoredIssues | null;
   readonly pendingImport: boolean;
+  readonly targetFace: TargetFace;
 }
 
 /** What the check of a scope reads once: the link targets, the design, the index. */
@@ -93,7 +170,10 @@ export interface ReferenceScope {
   readonly lookup: LinkTargetLookup & {
     readonly targets: LinkTargets;
     readonly digests: LookupDigests;
+    readonly redirectTargetOf: (path: string) => string | null;
   };
+  /** Each page's language and group, as the link-resolve plugins answer them. */
+  readonly variants: ReadonlyMap<string, LinkPageVariant>;
   readonly targets: LinkTargets;
   readonly index: SiteLinkIndex;
   readonly site: SiteReferenceSources;
@@ -103,6 +183,8 @@ export interface ReferenceScope {
   readonly scanOrder: readonly string[];
   /** Page id → its normalised path (for the paths a changed page answers). */
   readonly pathOf: (pageId: string) => string | null;
+  /** The scope's target pages by id. */
+  readonly targetById: ReadonlyMap<string, LinkTargets["pages"][number]>;
   /** The chat branch the scope is, with its pending states; null: the main line. */
   readonly branch: { readonly id: string; readonly overlays: BranchOverlays } | null;
 }
@@ -141,12 +223,14 @@ export async function loadMainReferenceScope(
   const paths = new Map(lookup.targets.pages.map((p) => [p.id, normaliseLinkPath(p.path)]));
   return {
     lookup,
+    variants: pageVariants ?? new Map(),
     targets: lookup.targets,
     index,
     site,
     designInstances: await loadInstanceClosure(tx, designInstanceSeeds(site), new Map()),
     scanOrder: pages.scanOrder,
     pathOf: (id) => paths.get(id) ?? null,
+    targetById: new Map(lookup.targets.pages.map((p) => [p.id, p])),
     branch: null,
   };
 }
@@ -187,12 +271,14 @@ export async function loadBranchReferenceScope(
   const paths = new Map(lookup.targets.pages.map((p) => [p.id, normaliseLinkPath(p.path)]));
   return {
     lookup,
+    variants: pageVariants ?? new Map(),
     targets: lookup.targets,
     index,
     site,
     designInstances: await loadInstanceClosure(tx, designInstanceSeeds(site), new Map(), branch),
     scanOrder: lookup.targets.pages.map((p) => p.id),
     pathOf: (id) => paths.get(id) ?? null,
+    targetById: new Map(lookup.targets.pages.map((p) => [p.id, p])),
     branch,
   };
 }
@@ -297,13 +383,17 @@ function recordingModel(
 }
 
 /** The link lookup as one page's scan asks it: each path, slug and host it asked. */
-function recordingLookup(lookup: LinkTargetLookup, keys: Set<string>): LinkTargetLookup {
+function recordingLookup(lookup: ReferenceScope["lookup"], keys: Set<string>): LinkTargetLookup {
   const isPending = lookup.isPendingPagePath;
   return {
     ...lookup,
     pageIdForPath(path) {
       keys.add(`path:${path}`);
       keys.add("lookup:path");
+      // Review of #1926 — a page created where a redirect sends the path
+      // answers it too.
+      const to = lookup.redirectTargetOf(path);
+      if (to !== null) keys.add(`path:${to}`);
       const id = lookup.pageIdForPath(path);
       if (id !== null) keys.add(`target:${id}`);
       return id;
@@ -367,6 +457,15 @@ export async function loadChunk(
   };
 }
 
+/** What a link to page `pageId` reads of it now (it must be a target of the scope). */
+export function targetFaceOf(scope: ReferenceScope, pageId: string): TargetFace | null {
+  const path = scope.pathOf(pageId);
+  const page = scope.targetById.get(pageId);
+  if (path === null || page === undefined) return null;
+  const v = scope.variants.get(pageId);
+  return { path, status: page.status, variant: v?.variant ?? null, group: v?.group ?? null };
+}
+
 /** Scan one page alone: its issues and what its references read. */
 export function scanPage(scope: ReferenceScope, chunk: ChunkModel, pageId: string): PageRecord {
   const keys = new Set<string>([`page:${pageId}`]);
@@ -397,11 +496,15 @@ export function scanPage(scope: ReferenceScope, chunk: ChunkModel, pageId: strin
     const p = records.places.get(i.placeKey);
     if (p) places[i.placeKey] = { place: p.place, synced: p.synced };
   }
+  const targetFace = targetFaceOf(scope, pageId);
+  if (targetFace === null)
+    throw new Error(`reference records: page ${pageId} is scanned but no target of its scope`);
   return {
     pageId,
     keys: [...keys].sort(),
     issues: issues.length > 0 ? { issues, places } : null,
     pendingImport: issues.some((i) => i.problem === "pending-import-link"),
+    targetFace,
   };
 }
 
