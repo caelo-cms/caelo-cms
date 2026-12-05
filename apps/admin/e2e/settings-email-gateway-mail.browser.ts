@@ -42,6 +42,9 @@ const RESET = `
 const main = (page: Page) => page.getByRole("main");
 
 async function login(page: Page): Promise<void> {
+  // Each test signs in: the bucket allows 5 sign-ins per 5 minutes and IP,
+  // which this file and the specs beside it would use up together.
+  clearLoginRateBucket();
   await page.goto("/login");
   await page.getByLabel("Email").fill("dev-owner@example.com");
   await page.getByLabel("Password").fill("dev owner password");
@@ -51,7 +54,6 @@ async function login(page: Page): Promise<void> {
 
 test.describe("Settings → Email: the gateways' mail (#1896)", () => {
   test.describe.configure({ mode: "serial" });
-  test.beforeAll(() => clearLoginRateBucket());
   test.beforeEach(() => runBunInline(RESET));
   test.afterAll(() => runBunInline(RESET));
 
