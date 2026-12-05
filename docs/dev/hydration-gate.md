@@ -38,7 +38,9 @@ The UI wrappers in `lib/components/ui/` apply it themselves:
 
 **A named `Select` with a value** would be set back at hydration: Svelte selects the value again and undoes an option picked before. So while the page hydrates (`isHydrating()`), the wrapper reads its server-rendered select. When the option shown is not the one the server marked, someone picked it, and the wrapper takes it over as its value; Svelte does the same for a typed field.
 - Such a select never waits. It stays usable and in the accessibility tree, and without JavaScript it posts the option it shows like any select.
-- That holds for a required select with nothing chosen too: a pick made before hydration is kept, and while nothing is picked, the browser's required check stops a submit.
+- That holds for a required select whose empty option is the one the server marked (pages and templates create, import accept): a pick made before hydration is kept, and while nothing is picked, the browser's required check stops a submit.
+- A select whose value matches no option has no marked option, so a pick made before hydration is not kept: hydration resets it to blank, visibly, and the required check then stops a submit (a required plugin field with no stored value and no empty option, `FieldsSection`).
+- The pick is taken over as one string. A named `Select` with `multiple` or non-string option values would need its own handling; none exists today.
 - Accepting imported pages (Settings → Import) works without JavaScript this way.
 
 Two earlier designs were dropped (PR #1951 reviews):
