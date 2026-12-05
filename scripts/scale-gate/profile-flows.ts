@@ -41,6 +41,7 @@ import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts"
 import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
 import { CHANGE_CONSUMER_SLUGS } from "./plugins.ts";
+import { WHOLE_READ_MIN_ROWS, wholeReadsOf } from "./whole-reads.ts";
 
 /** One statement of a flow, by its normalised text. */
 export interface FlowStatement {
@@ -104,8 +105,10 @@ export interface FlowCost {
   readonly seqRows: Readonly<Record<string, number>>;
   /**
    * Tables the flow read whole: at least a table's worth of rows through
-   * sequential scans, for tables of {@link WHOLE_READ_MIN_ROWS} rows or
-   * more. The budget names the ones each flow may read whole.
+   * sequential scans, or an index's worth of entries through one of its
+   * indexes (#1853: a partial index read whole), for tables and indexes of
+   * {@link WHOLE_READ_MIN_ROWS} rows or more (`whole-reads.ts`). The budget
+   * names the ones each flow may read whole.
    */
   readonly wholeReads: readonly string[];
   /**
@@ -192,8 +195,6 @@ const FLOW_WINDOW_SECONDS = 10;
  * idle. `pg_stat_statements` counts at each statement's end, without lag.
  */
 const STATS_FLUSH_MS = 11_000;
-/** A table smaller than this is not a whole read worth a name: the planner scans it by choice. */
-const WHOLE_READ_MIN_ROWS = 1000;
 /** How long the admin is quiet before the next write of a flow that settles between its writes. */
 const STEP_QUIET_MS = 1500;
 /** A Stage that has not finished after this long fails the profile. */
@@ -499,13 +500,21 @@ async function main(): Promise<void> {
       n: string;
     }[];
     const seq = seqAll.slice(0, 5);
-    const wholeReads = seqAll
-      .filter((r) => {
-        const rows = tableRows.get(r.t) ?? 0;
-        return rows >= WHOLE_READ_MIN_ROWS && Number(r.n) >= rows;
-      })
-      .map((r) => r.t.replace(/^public\./, ""))
-      .sort();
+    const indexReads = (await pg`
+      SELECT s.schemaname || '.' || s.relname AS t, s.indexrelname AS i,
+             s.idx_tup_read::bigint AS n, c.reltuples::bigint AS entries
+        FROM pg_stat_user_indexes s JOIN pg_class c ON c.oid = s.indexrelid
+       WHERE s.idx_tup_read > 0`) as { t: string; i: string; n: string; entries: string }[];
+    const wholeReads = wholeReadsOf(
+      seqAll.map((r) => ({ table: r.t, rows: Number(r.n) })),
+      tableRows,
+      indexReads.map((r) => ({
+        table: r.t,
+        index: r.i,
+        entriesRead: Number(r.n),
+        entries: Number(r.entries),
+      })),
+    );
     const wholeReadStatements: Record<
       string,
       { calls: number; rows: number; buffers: number; query: string }[]

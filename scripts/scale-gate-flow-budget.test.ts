@@ -13,6 +13,7 @@ import {
   type MeasuredFlow,
   recordFlowBudgets,
 } from "./scale-gate/flow-budget.ts";
+import { wholeReadsOf } from "./scale-gate/whole-reads.ts";
 
 const budgets: FlowBudgets = {
   pages: [100, 1000],
@@ -101,6 +102,43 @@ describe("flow budget (#1853)", () => {
     expect(check({}, { "editor load": { statements: 300, buffers: 2600 } })[0]).toContain(
       "buffers 2000 → 2600",
     );
+  });
+
+  it("#1853: fails a whole read through an index (a partial index read whole) at both sizes", () => {
+    // The regression: an uncapped `count(*) … WHERE deleted_at IS NULL` added
+    // to a page load. Each flow starts vacuumed, so the planner reads the
+    // partial index on live rows (index only, or as a bitmap) instead of
+    // the table: no sequential scan, every entry of the index.
+    const measured = (instances: number): string[] =>
+      wholeReadsOf([], new Map([["public.content_instances", instances]]), [
+        {
+          table: "public.content_instances",
+          index: "content_instances_shared_first_idx",
+          entriesRead: instances,
+          entries: instances,
+        },
+        // A lookup by key: one entry of the primary key.
+        { table: "public.pages", index: "pages_pkey", entriesRead: 1, entries: instances / 10 },
+      ]);
+    expect(measured(16_000)).toEqual(["content_instances"]);
+    expect(measured(168_000)).toEqual(["content_instances"]);
+    const at = (instances: number) => ({
+      statements: 300,
+      buffers: 2000,
+      wholeReads: measured(instances),
+    });
+    expect(check({ "editor load": at(16_000) })).toEqual([
+      "editor load: reads content_instances whole at 100 pages, which it did not before",
+    ]);
+    expect(check({}, { "editor load": { ...at(168_000), buffers: 2200 } })).toEqual([
+      "editor load: reads content_instances whole at 1000 pages, which it did not before",
+    ]);
+    // A small index is not named: the planner reads it by choice.
+    expect(
+      wholeReadsOf([], new Map(), [
+        { table: "public.page_types", index: "page_types_pkey", entriesRead: 40, entries: 40 },
+      ]),
+    ).toEqual([]);
   });
 
   it("fails a whole-table read the budget does not name, by table", () => {
