@@ -59,6 +59,14 @@ export interface OverlayBatchPage {
  */
 export const KEPT_PAGES_PER_CALL = 1_000;
 
+/** One batch's overlays, and where its render notes the entries it refused. */
+export interface BatchListOverlays {
+  /** The answers the batch renders with; undefined when its pages need none. */
+  readonly overlays: ResolvedListOverlays | undefined;
+  /** Note entries this batch's render refused, attributed against this batch's own answers. */
+  noteIssues(issues: readonly ListOverlayIssue[]): void;
+}
+
 /** One variant's overlay as plain JSON (the shape `PluginListOverlays` carries). */
 interface VariantOverlay {
   values: Record<string, unknown>;
@@ -90,8 +98,6 @@ export class BuildListOverlays {
   readonly #kept = new Map<string, Map<string, VariantOverlay>>();
   /** #1729 — what the media table says of the media the answers name (§4.5). */
   readonly #media = new Map<string, PluginMediaFacts>();
-  /** The answers of the batch being rendered (issue attribution). */
-  #current: ResolvedListOverlays | undefined;
   readonly #issues: ListOverlayIssue[] = [];
   /** Per plugin, per variant: the refused addresses (what `reportListOverlayIssues` attributes by). */
   readonly #issueOwners = new Map<string, Map<string, VariantOverlay>>();
@@ -107,15 +113,18 @@ export class BuildListOverlays {
   }
 
   /**
-   * The overlays the batch's pages need, or undefined when none of them
-   * shows anything an overlay can change (no plugin is asked then).
+   * The overlays the batch's pages need (`overlays` undefined when none of
+   * them shows anything an overlay can change: no plugin is asked then),
+   * with the batch's own handle for the entries its render refuses.
+   *
+   * #1876 S3 — the next batch is asked while this one still renders
+   * (read ahead in generate.ts), so the answers of "the current batch" are
+   * not one slot of the build: each batch notes its refused entries
+   * against its own answers, through the handle this returns.
    */
-  async forBatch(pages: readonly OverlayBatchPage[]): Promise<ResolvedListOverlays | undefined> {
+  async forBatch(pages: readonly OverlayBatchPage[]): Promise<BatchListOverlays> {
     const asks = this.#asksOf(pages);
-    if (asks.size === 0) {
-      this.#current = undefined;
-      return undefined;
-    }
+    if (asks.size === 0) return this.#batchOf(undefined);
     const batch = new Map<string, Map<string, VariantOverlay>>();
     // In variant order, so a build asks the same calls every time.
     for (const [variant, ask] of [...asks].sort(([a], [b]) => a.localeCompare(b))) {
@@ -125,22 +134,29 @@ export class BuildListOverlays {
       }
       this.#listsAsked.add(variant);
     }
-    this.#current = this.#merge(new Set(asks.keys()), batch);
-    return this.#current;
+    return this.#batchOf(this.#merge(new Set(asks.keys()), batch));
+  }
+
+  /** A batch's overlays and the handle that notes its refused entries against them. */
+  #batchOf(overlays: ResolvedListOverlays | undefined): BatchListOverlays {
+    return {
+      overlays,
+      noteIssues: (issues) => this.#note(overlays, issues),
+    };
   }
 
   /**
-   * Note overlay entries the render of the current batch refused, for
-   * {@link issueReport}. Repeats (every batch re-prepares the kept list
-   * overlays) are folded.
+   * Note overlay entries a batch's render refused, for {@link issueReport},
+   * each attributed to the plugin whose answer to that batch sent it.
+   * Repeats (every batch re-prepares the kept list overlays) are folded.
    */
-  noteIssues(issues: readonly ListOverlayIssue[]): void {
+  #note(answers: ResolvedListOverlays | undefined, issues: readonly ListOverlayIssue[]): void {
     for (const issue of issues) {
       if (this.#issues.some((i) => i.address === issue.address && i.variant === issue.variant)) {
         continue;
       }
       this.#issues.push(issue);
-      const owner = this.#current ? overlayIssueOwner(this.#current, issue) : null;
+      const owner = answers ? overlayIssueOwner(answers, issue) : null;
       if (owner === null) continue;
       const byVariant = this.#issueOwners.get(owner) ?? new Map<string, VariantOverlay>();
       const o = byVariant.get(issue.variant) ?? { values: {}, hidden: [] };

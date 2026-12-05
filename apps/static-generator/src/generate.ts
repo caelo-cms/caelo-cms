@@ -6,6 +6,7 @@ import {
   MissingMetaDescriptionRefusal,
   pagesMissingMetaDescription,
 } from "./missing-meta-descriptions.js";
+import { ModuleDefinitions } from "./module-definitions.js";
 import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
 import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "./sitemap-index.js";
 
@@ -158,7 +159,11 @@ import { loadSiteFontUsage } from "./font-usage-sources.js";
 import { defaultFontsCacheDir, resolveThemeFonts } from "./fonts-resolver.js";
 import { loadBuildLinkIndex } from "./link-index.js";
 import { loadBuildListRenderData, renderVariants, withListOverlays } from "./list-data.js";
-import { BuildListOverlays, type OverlayBatchPage } from "./list-overlay-batches.js";
+import {
+  type BatchListOverlays,
+  BuildListOverlays,
+  type OverlayBatchPage,
+} from "./list-overlay-batches.js";
 import { buildLlmsTxt, LLMS_TXT_CONTENT_TYPE, LLMS_TXT_FILE } from "./llms-txt.js";
 import {
   type MediaDelivery,
@@ -194,6 +199,7 @@ import {
 } from "./pagination-pass.js";
 import { BakeStore, type BakeTarget, runPluginRenderPass } from "./plugin-pass.js";
 import { rewritePreviewFontUrls } from "./preview-font-urls.js";
+import { ReadAhead } from "./read-ahead.js";
 import { redirectFiles } from "./redirects-pass.js";
 import { CspScanner } from "./security-headers-pass.js";
 import {
@@ -254,6 +260,17 @@ export function pageBatchOf(env: Readonly<Record<string, string | undefined>>): 
  * (PAGE_BATCH is reached first).
  */
 export const CHUNK_HTML_CHARS = 8 * 1024 * 1024;
+
+/**
+ * #1876 S3 — {@link CHUNK_HTML_CHARS}, or less when `CAELO_CHUNK_HTML_CHARS`
+ * asks (the tests write a batch of small pages in several chunks).
+ */
+export function chunkHtmlCharsOf(env: Readonly<Record<string, string | undefined>>): number {
+  const asked = Number(env.CAELO_CHUNK_HTML_CHARS);
+  return Number.isInteger(asked) && asked > 0 && asked < CHUNK_HTML_CHARS
+    ? asked
+    : CHUNK_HTML_CHARS;
+}
 
 /** The pages of a batch composed since the previous chunk was written. */
 interface PageChunk {
@@ -1260,6 +1277,8 @@ async function buildSite(
   const pluginListNames = await args.plugins.declaredListSourceNames();
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
+  // #1876 S3 — every module's code and fields, read once per build.
+  const moduleDefinitions = new ModuleDefinitions();
   // #1875 D2 — the checks' clean verdicts of earlier builds (check-verdicts.ts).
   const verdicts = await BuildVerdicts.open(tx);
 
@@ -1537,6 +1556,8 @@ async function buildSite(
     if (recording === null) return;
     pendingRows.push(row);
   };
+  /** #1876 S3 — wait for the batch read in flight, if any (set once the reads exist). */
+  let settleReads: () => Promise<void> = async () => {};
   /** Rendered pages whose record is committed: what a stopped build built. */
   let pagesCommitted = 0;
   let pagesRenderedAtLastEnd = 0;
@@ -1549,6 +1570,9 @@ async function buildSite(
    * The `final` end records every file and writes every row.
    */
   const chunkEnd = async (opts: { readonly final?: boolean } = {}): Promise<void> => {
+    // #1876 S3 — the batch read in flight ends in this chunk's transaction
+    // (its failure, which aborted the transaction, is the build's).
+    await settleReads();
     if (recording !== null) {
       await output.flush();
       if ("checkpoint" in output) await output.checkpoint?.(opts.final === true);
@@ -1587,11 +1611,17 @@ async function buildSite(
       linkIndex.variantOf(pageId),
     ]);
 
-  /** Compose one page (a paginated overview: every page of it) into `chunk`. */
+  /**
+   * Compose one page (a paginated overview: every page of it) into `chunk`.
+   *
+   * @param overlays the page's batch's list overlays: what its render
+   *   refuses is noted against that batch's own answers (#1876 S3).
+   */
   const composePage = (
     page: PageRow,
     loaded: LoadedBatch,
     listContext: ListRenderContext,
+    overlays: BatchListOverlays | undefined,
     chunk: PageChunk,
     chromeRenders: ChromeRenders,
   ): void => {
@@ -1690,7 +1720,7 @@ async function buildSite(
     const seenCrossVariant = new Set<string>();
     renders.forEach(({ composed, lists, linkResolver }, index) => {
       const n = index + 1;
-      listOverlays?.noteIssues(lists.overlayIssues());
+      overlays?.noteIssues(lists.overlayIssues());
       pages.push({
         html: composed.html,
         pageId: page.page_id,
@@ -2085,53 +2115,87 @@ async function buildSite(
       ];
     });
 
-  // #1883 — no transaction spans more than one batch: what the build set
-  // up before it is in memory.
-  const pageBatch = pageBatchOf(process.env);
-  await chunkEnd();
-  for (let at = 0; at < renderRows.length; at += pageBatch) {
-    if (at > 0) await chunkEnd();
-    batches += 1;
-    const batch = renderRows.slice(at, at + pageBatch);
-    const loaded = await timer.measure(parts, "load-batch", () =>
-      loadBatch({
-        tx,
-        plugins: args.plugins,
-        batch,
-        layoutModulesByLayout,
-        noLayoutModules,
-        listModuleRefs,
-        pageUrlStyle,
-        siteBaseUrl: seoSettings.siteBaseUrl,
-      }),
-    );
+  /**
+   * #1876 S3 — read one batch: its placements, content variants and nested
+   * modules in `readTx`, its plugin list sources and list overlays from the
+   * admin. The one place a batch is read, so the transaction it reads in is
+   * this argument's alone: the build passes its own (`tx`, the chunk's).
+   * With one transaction per chunk (#1883) a read must not straddle a
+   * chunk's commit: the chunk's end waits for the read in flight first
+   * (`chunkEnd`), so a read runs whole in the chunk it started in.
+   */
+  const readBatch = async (
+    readTx: TransactionRunner,
+    batch: readonly PageRow[],
+  ): Promise<{ loaded: LoadedBatch; overlays: BatchListOverlays | undefined }> => {
+    const loaded = await loadBatch({
+      tx: readTx,
+      plugins: args.plugins,
+      batch,
+      layoutModulesByLayout,
+      noLayoutModules,
+      listModuleRefs,
+      pageUrlStyle,
+      siteBaseUrl: seoSettings.siteBaseUrl,
+      modules: moduleDefinitions,
+    });
     // #1307 — this batch's list overlays, held only while it renders.
-    const batchOverlays = listOverlays
-      ? await timer.measure(parts, "list-overlays", () =>
-          listOverlays.forBatch(overlayBatchPages(batch, loaded)),
-        )
+    const overlays = listOverlays
+      ? await listOverlays.forBatch(overlayBatchPages(batch, loaded))
       : undefined;
-    const listContext = batchOverlays
-      ? createListRenderContext(withListOverlays(listData, batchOverlays), listRenderOpts)
-      : baseListContext;
-    listOverlays?.noteIssues(listContext.overlayIssues);
-    // The batch's pages go through the passes CHUNK_HTML_CHARS of HTML at
-    // a time (see there): a batch of large pages is several chunks.
-    let chunk = newPageChunk();
-    // #1875 — the layout modules' renders, kept for the batch: its list
-    // context, nested modules and plugin answers are the batch's.
-    const chromeRenders = new ChromeRenders();
-    for (const page of batch) {
-      chunk.pageCount += 1;
-      await timer.measure(parts, "compose", () =>
-        composePage(page, loaded, listContext, chunk, chromeRenders),
-      );
-      if (chunk.htmlChars >= CHUNK_HTML_CHARS) {
-        await finishChunk(chunk);
-        chunk = newPageChunk();
+    return { loaded, overlays };
+  };
+
+  // #1876 S3 — each batch is read while the batch before it composes and
+  // runs its passes (read-ahead.ts): the database and the admin answer
+  // while this process composes. One batch ahead, so at most two batches
+  // are in memory. #1883 — no transaction spans more than one batch: what
+  // the build set up before it is in memory, and a batch's chunk ends after
+  // the read of the next batch, which it started, has ended (chunkEnd).
+  const pageBatches: (readonly PageRow[])[] = [];
+  const pageBatch = pageBatchOf(process.env);
+  const chunkHtmlChars = chunkHtmlCharsOf(process.env);
+  for (let at = 0; at < renderRows.length; at += pageBatch)
+    pageBatches.push(renderRows.slice(at, at + pageBatch));
+  const reads = new ReadAhead<Awaited<ReturnType<typeof readBatch>>>();
+  settleReads = () => reads.settle();
+  await chunkEnd();
+  const first = pageBatches[0];
+  if (first) reads.start(() => readBatch(tx, first));
+  for (const [b, batch] of pageBatches.entries()) {
+    if (b > 0) await chunkEnd();
+    batches += 1;
+    // What the batch still waits for once the batch before it is written.
+    const { loaded, overlays } = await timer.measure(parts, "load-batch", () => reads.take());
+    const next = pageBatches[b + 1];
+    if (next) reads.start(() => readBatch(tx, next));
+    try {
+      const listContext = overlays?.overlays
+        ? createListRenderContext(withListOverlays(listData, overlays.overlays), listRenderOpts)
+        : baseListContext;
+      overlays?.noteIssues(listContext.overlayIssues);
+      // The batch's pages go through the passes chunkHtmlChars of HTML at
+      // a time (CHUNK_HTML_CHARS): a batch of large pages is several chunks.
+      let chunk = newPageChunk();
+      // #1875 — the layout modules' renders, kept for the batch: its list
+      // context, nested modules and plugin answers are the batch's.
+      const chromeRenders = new ChromeRenders();
+      for (const page of batch) {
+        chunk.pageCount += 1;
+        await timer.measure(parts, "compose", () =>
+          composePage(page, loaded, listContext, overlays, chunk, chromeRenders),
+        );
+        if (chunk.htmlChars >= chunkHtmlChars) {
+          await finishChunk(chunk);
+          chunk = newPageChunk();
+        }
       }
+      if (chunk.pageCount > 0) await finishChunk(chunk);
+    } catch (e) {
+      // A failed read aborts the shared transaction: this batch's next
+      // statement fails on that abort, and the read's error is the cause.
+      throw await reads.causeOf(e);
     }
-    if (chunk.pageCount > 0) await finishChunk(chunk);
   }
   await chunkEnd();
   timer.lapParts(parts, "batches");

@@ -94,9 +94,11 @@ export class OracleSite {
     site.#restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
     for (const [name, value] of [
       ["CAELO_SKIP_STAGING_SERVE_CHECK", "1"],
-      // #1883 — the small site builds in several page batches, each in a
-      // transaction of its own, as a large site does.
-      ["CAELO_PAGE_BATCH", "4"],
+      // #1883, #1876 S3 — the small site builds in batches of two pages,
+      // each in a transaction of its own and read while the batch before it
+      // composes (read-ahead.ts), as a large site does: every Stage's record
+      // and output prove both.
+      ["CAELO_PAGE_BATCH", "2"],
       ["MEDIA_ROOT_DIR", join(site.root, "media")],
       // A page-output observer records what it received only when its
       // collection store works, as on an install; otherwise every Stage
