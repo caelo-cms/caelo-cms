@@ -48,6 +48,8 @@ import {
   type PluginAi,
   type PluginContextTier1,
   type PluginWrite,
+  renderOwnRowsArgs,
+  renderRowsQuery,
   type SitemapContribution,
   z,
 } from "@caelo-cms/plugin-sdk";
@@ -100,6 +102,7 @@ import {
   translateVariantPage,
 } from "./page-translation.js";
 import { batchIn, onceIn, renderMemoOf } from "./render-memo.js";
+import { RENDER_OWN_ROWS } from "./render-reads.js";
 import { siteAudit } from "./site-audit.js";
 import { chunked, listAll, listWhereAnyOf, STORE_READ_MAX } from "./store-reads.js";
 import { languageLinksSource, languageSwitcherTemplate } from "./switcher.js";
@@ -235,6 +238,41 @@ function adminQueryOf(ctx: unknown): PluginAdminQuery {
   return q;
 }
 
+/**
+ * #1880 — a render call of a point that declares its reads
+ * (`renderOwnRows`, ./render-reads.ts): its storage handle answers from the
+ * rows that came with the call, and it shares nothing with other calls of
+ * the pass (each call reads only what its own point declares). Any other
+ * call is `ctx` itself.
+ */
+function declaredCtx(ctx: unknown, args: unknown): unknown {
+  if ((args as { ownRows?: unknown } | null)?.ownRows === undefined) return ctx;
+  const c = ctx as { adminQuery?: PluginAdminQuery; invocation?: Record<string, unknown> };
+  const q = c.adminQuery ? renderRowsQuery(c.adminQuery, args) : undefined;
+  // A memo of the call's own: a pass id no other call has.
+  const invocation = {
+    ...c.invocation,
+    renderId: `${DECLARED_CALL}${crypto.randomUUID()}`,
+    buildPassId: undefined,
+  };
+  return new Proxy(ctx as object, {
+    get(target, prop, receiver) {
+      if (prop === "adminQuery") return q;
+      if (prop === "invocation") return invocation;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+/** The pass id prefix of a declared render call ({@link declaredCtx}). */
+const DECLARED_CALL = "declared:";
+
+/** Whether `ctx` is a declared render call's ({@link declaredCtx}). */
+function isDeclaredCall(ctx: unknown): boolean {
+  const id = (ctx as { invocation?: { renderId?: unknown } } | undefined)?.invocation?.renderId;
+  return typeof id === "string" && id.startsWith(DECLARED_CALL);
+}
+
 interface LocaleRegistry {
   rows: LocaleRow[];
   byCode: Map<string, LocaleRow>;
@@ -294,8 +332,21 @@ async function loadPrefixDefaultLocaleSetting(
  * asset id. A row whose value is not the shape this plugin writes is schema
  * drift, and fails loudly (CLAUDE.md §2).
  */
-async function loadLocaleShareImages(q: PluginAdminQuery): Promise<Record<string, string>> {
-  const rows = (await listAll(q, "settings")) as unknown as (SettingRow & { key: string })[];
+async function loadLocaleShareImages(
+  q: PluginAdminQuery,
+  codes?: readonly string[],
+): Promise<Record<string, string>> {
+  // #1880 — a render call reads the settings of its languages by key
+  // (renderOwnRows.shareImages declares the key prefix); a tool reads all.
+  const rows = (codes === undefined
+    ? await listAll(q, "settings")
+    : (
+        await Promise.all(
+          codes.map((code) =>
+            q.list("settings", { key: `${LOCALE_SHARE_IMAGE_KEY_PREFIX}${code}`, limit: 100 }),
+          ),
+        )
+      ).flat()) as unknown as (SettingRow & { key: string })[];
   const images: Record<string, string> = {};
   for (const row of rows) {
     if (!row.key.startsWith(LOCALE_SHARE_IMAGE_KEY_PREFIX)) continue;
@@ -329,8 +380,10 @@ async function loadVariantsByPage(
       // preview asks for every page of the site), paging the table is at
       // most as many reads as the batches and does not grow with the
       // untranslated pages (#1212 cost test).
+      // A declared render call (#1880) reads by page ids only: the rows that
+      // came with it, or the reads its declaration allows.
       const rows = (
-        missing.length > STORE_READ_MAX
+        missing.length > STORE_READ_MAX && !isDeclaredCall(ctx)
           ? await listAll(q, "page_variants")
           : await listWhereAnyOf(q, "page_variants", "page_id", missing)
       ) as PageVariantRow[];
@@ -456,9 +509,13 @@ async function pageVariantPartition(
   return out;
 }
 
-const linkResolveArgs = z.object({ pageIds: z.array(z.string().uuid()) }).strict();
+const linkResolveArgs = z
+  .object({ pageIds: z.array(z.string().uuid()), ...renderOwnRowsArgs })
+  .strict();
 
-const shareImagesArgs = z.object({ pageIds: z.array(z.string().uuid()) }).strict();
+const shareImagesArgs = z
+  .object({ pageIds: z.array(z.string().uuid()), ...renderOwnRowsArgs })
+  .strict();
 
 const localeShareImageValue = z.object({ assetId: z.string().uuid() }).strict();
 
@@ -864,20 +921,25 @@ async function localeRootPageIds(
   q: PluginAdminQuery,
   pageIds: readonly string[],
 ): Promise<Set<string>> {
-  // The home's counterparts are the same for every page of a pass.
-  const roots = await onceIn(renderMemoOf(ctx), "localeRoots", async () => {
-    const homePageId = (await siteRootPagesIn(ctx)).rootPageId;
-    if (!homePageId) return new Set<string>(); // the site has no home page at all
-    const homeVariant = (await loadVariantsByPage(q, [homePageId], ctx)).get(homePageId);
-    if (!homeVariant) return new Set<string>(); // home is not in any variant group
-    const group = (await loadGroupMembers(q, [homeVariant.group_id], ctx)).get(
-      homeVariant.group_id,
-    );
-    // The designated home keeps core's own root handling; only its
-    // counterparts need the annotation.
-    return new Set((group ?? []).map((v) => v.page_id).filter((id) => id !== homePageId));
-  });
-  return new Set(pageIds.filter((id) => roots.has(id)));
+  const homePageId = (await siteRootPagesIn(ctx)).rootPageId;
+  if (!homePageId) return new Set<string>(); // the site has no home page at all
+  // #1880 — read from each page's own group (what renderOwnRows.urlAnnotations
+  // declares): a page is a root when its group holds the home. The
+  // designated home keeps core's own root handling; only its counterparts
+  // need the annotation.
+  const variants = await loadVariantsByPage(q, pageIds, ctx);
+  const groups = await loadGroupMembers(
+    q,
+    [...new Set([...variants.values()].map((v) => v.group_id))],
+    ctx,
+  );
+  return new Set(
+    pageIds.filter((id) => {
+      const group = variants.get(id)?.group_id;
+      if (id === homePageId || group === undefined) return false;
+      return (groups.get(group) ?? []).some((v) => v.page_id === homePageId);
+    }),
+  );
 }
 
 /** #741 — the Power-MCP half of the translation tools' descriptions. */
@@ -1090,6 +1152,9 @@ export default definePlugin<PluginContextTier1>({
         source_hash: "text",
       },
       direction: { adminOnly: { draft: true } },
+      // #1880 — the content-variants point reads the variants of its pages'
+      // languages (renderOwnRows.contentVariants.byLanguage).
+      indexes: [["locale_code", "target_key"]],
     },
     // Epic #1107 — list translations by value address
     // (`list/<listId>/item/<itemId>/<field>`,
@@ -1253,7 +1318,9 @@ export default definePlugin<PluginContextTier1>({
      * invariant); with NO locales registered at all, every page is
      * annotation-free and composes to its bare shape.
      */
-    url_annotations: async (ctx, args) => {
+    url_annotations: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.urlAnnotations declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const { pageIds } = args as { pageIds: string[] };
       const q = adminQueryOf(ctx);
       const reg = await refreshLocaleCache(q, ctx);
@@ -1294,7 +1361,9 @@ export default definePlugin<PluginContextTier1>({
      * language, the translated list values (by address) and the entries
      * hidden there. Read-only; a chat's preview sees the chat's rows.
      */
-    list_resolve: async (ctx, args) => {
+    list_resolve: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.listResolve declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const deps = await chromeDepsOf(ctx);
       return resolveListOverlays(
         deps,
@@ -1414,7 +1483,9 @@ export default definePlugin<PluginContextTier1>({
      * #592 — the content-variants composition point: core asks, while
      * rendering, which chrome each page shows. Read-only.
      */
-    content_variants: async (ctx, args) => {
+    content_variants: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.contentVariants declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const deps = await chromeDepsOf(ctx);
       return resolveChromeVariants(deps, args, (pageIds) =>
         localesByPage(deps.q, pageIds, deps.locales, ctx),
@@ -1426,7 +1497,9 @@ export default definePlugin<PluginContextTier1>({
      * language and variant group, so core resolves internal links to the
      * same-language version of their target. Read-only.
      */
-    link_resolve: async (ctx, args) => {
+    link_resolve: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.linkResolve declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const { pageIds } = linkResolveArgs.parse(args);
       const q = adminQueryOf(ctx);
       const reg = await refreshLocaleCache(q, ctx);
@@ -2137,7 +2210,9 @@ export default definePlugin<PluginContextTier1>({
      * so a German version is announced as German even though the site's
      * stored language is the default locale's.
      */
-    head_contributions: async (ctx, args) => {
+    head_contributions: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.contributions declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const { pageIds } = args as { pageIds: string[] };
       const q = adminQueryOf(ctx);
       const reg = await refreshLocaleCache(q, ctx);
@@ -2205,13 +2280,15 @@ export default definePlugin<PluginContextTier1>({
      * default. Pages of a language without one are absent from the answer
      * and take the site default.
      */
-    share_images: async (ctx, args) => {
+    share_images: async (rawCtx, args) => {
+      // #1880 — reads only what renderOwnRows.shareImages declares.
+      const ctx = declaredCtx(rawCtx, args) as typeof rawCtx;
       const { pageIds } = shareImagesArgs.parse(args);
       const q = adminQueryOf(ctx);
-      const byLocale = await loadLocaleShareImages(q);
+      const reg = await refreshLocaleCache(q, ctx);
+      const byLocale = await loadLocaleShareImages(q, [...reg.byCode.keys()]);
       const images: Record<string, string> = {};
       if (Object.keys(byLocale).length === 0) return { images };
-      const reg = await refreshLocaleCache(q, ctx);
       for (const [pageId, locale] of await localesByPage(q, pageIds, reg.byCode, ctx)) {
         const assetId = byLocale[locale.code];
         if (assetId !== undefined) images[pageId] = assetId;
@@ -2758,6 +2835,9 @@ export default definePlugin<PluginContextTier1>({
     pageColumns: { page_variants: "page_id" },
   },
   linkLocationsOperation: "link_locations",
+  // #1880 — what every render point reads (./render-reads.ts): the Stage
+  // follows a changed row to the pages that read it.
+  renderOwnRows: RENDER_OWN_ROWS,
   /**
    * #399 — companion skills (CLAUDE.md §2: skills are the official way
    * to teach AI behaviour; no prompt scaffolding in tool handlers).

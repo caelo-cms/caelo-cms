@@ -45,11 +45,11 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { describePluginMedia, pluginMediaId } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import {
   assertAnswerSize,
   RENDER_POINT_CHUNK_BYTES,
@@ -206,13 +206,39 @@ export async function askListResolve(
     // #1729 — a scope too big for one wire line is asked in parts
     // (render-points.ts); a preview's scope is one page's and fits in one.
     for (const pageScope of chunkListResolveScope(scopeFor(lp.slug))) {
-      const r = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: lp.slug,
-        operationName,
-        args: { variants: [...variants], ...(pageScope ? { scope: pageScope } : {}) },
-        maxAnswerBytes: LIST_RESOLVE_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them: its
+      // core reads stay inside the scope. What a page that shows the overlay
+      // records comes from the declaration (`listOverlayUnitReads`) and the
+      // shared lists' digests (the generator's list overlays). A call
+      // without a scope (a list's source preview) is about the whole site's
+      // list state, which no page records: it reads as before.
+      const r = await runRenderCall(
+        pageScope ? lp : undefined,
+        "listResolve",
+        [],
+        scope,
+        (call) =>
+          runPluginOperation({
+            invocation: call.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: {
+              variants: [...variants],
+              ...(pageScope ? { scope: pageScope } : {}),
+              ...call.args,
+            },
+            maxAnswerBytes: LIST_RESOLVE_ANSWER_MAX_BYTES,
+          }),
+        pageScope
+          ? {
+              scope: {
+                listIds: pageScope.listIds,
+                contentInstanceIds: pageScope.contentInstanceIds,
+                pageIds: pageScope.pageIds,
+              },
+            }
+          : {},
+      );
       if (!r.ok) {
         const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
         // #1087 — a preview renders the stored values and flags the plugin.

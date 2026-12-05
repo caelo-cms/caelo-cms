@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * What every render point reads (#1843 `renderOwnRows`, extended to every
+ * point by Fast Stage D, #1880; docs/content-feed.md "Own rows with a
+ * render chunk").
+ *
+ * A render point asks a plugin about a chunk of items: the pages of a head,
+ * list-source or content-variants call, the modules of a deferrals call, one
+ * language and the lists of a page batch for list resolve. A Stage keeps a
+ * page only while nothing it showed changed, so Caelo must know which of the
+ * plugin's data and which core data each answer depends on. The plugin says
+ * it here, per point, in the manifest the Owner approves:
+ *
+ * - **own rows by key** — `byItem` (the rows naming the item, and with
+ *   `group` the rows of the item's group), `byLanguage` (the rows of the
+ *   page's language), `byValue` (rows of fixed keys or a key prefix),
+ *   `tables` (small tables read whole), `distinct` (the values of a column).
+ *   Caelo reads them once per chunk, on the render's branch, as the plugin,
+ *   and hands them to the call as `args.ownRows` with what they cover
+ *   (`args.ownRowsCover`); {@link renderRowsQuery} answers the plugin's
+ *   reads from them.
+ * - **own rows the call finds itself** — `byKey` (list resolve, whose keys
+ *   come out of core data): the call reads them through its storage handle,
+ *   each read naming values of a declared column, and every value is noted
+ *   for the call's pages.
+ * - **core data** — `core`: the operations the call may ask core
+ *   (`ctx.cms.call`) and which pages their input may name (the item, its
+ *   group, the call's scope, or none).
+ *
+ * The host refuses every other read during the call, for a shipped and a
+ * sandboxed plugin alike, and the render point fails loudly with the next
+ * step (a render failure; Publish live refuses the build). A point without
+ * a declaration keeps its reads, and its plugin is opaque to the Stage: a
+ * change of the data it read builds every page, and the Stage names the
+ * plugin.
+ *
+ * @example
+ * ```ts
+ * renderOwnRows: {
+ *   contributions: {
+ *     byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+ *     tables: ["locales"],
+ *     byValue: [{ table: "settings", column: "key", equals: ["prefix_default_locale"] }],
+ *     columns: { page_variants: ["page_id", "group_id", "locale_code", "created_at"] },
+ *     core: [
+ *       { operation: "pages.list_statuses", pages: "group" },
+ *       { operation: "site_defaults.get" },
+ *     ],
+ *   },
+ * },
+ * // In the operation:
+ * head_contributions: async (ctx, args) => {
+ *   const q = renderRowsQuery(ctx.adminQuery, args); // reads the rows that came with the call
+ *   const mine = await q.list("page_variants", { anyOf: { page_id: args.pageIds } });
+ *   …
+ * },
+ * ```
+ */
+
+import { z } from "zod";
+import type { PluginAdminQuery, PluginQueryFilter } from "./index.js";
+
+/** Bytes a render call's whole tables, value reads and distinct values may take. */
+export const RENDER_OWN_ROWS_BYTES = 256 * 1024;
+
+/** One row of the plugin's own storage, as a render call receives it. */
+export type RenderRow = Readonly<Record<string, unknown>>;
+
+const ident = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
+const keyValue = z.union([z.string().max(2000), z.number(), z.boolean()]);
+
+/**
+ * Every render point a plugin can declare reads for, with the kind of item
+ * one call is asked about.
+ */
+export const RENDER_OWN_ROWS_POINTS = {
+  /** `deferralsOperation` — items are modules. */
+  deferrals: "modules",
+  /** Code list sources (`listSourcesOperation`) — items are pages. */
+  listSources: "pages",
+  /** Head and sitemap entries (`contributionsOperation`) — items are pages. */
+  contributions: "pages",
+  /** `contentVariantsOperation` — items are pages. */
+  contentVariants: "pages",
+  /** `linkResolveOperation` — items are pages. */
+  linkResolve: "pages",
+  /** `listResolveOperation` — one language and the lists, contents and pages a batch shows. */
+  listResolve: "scope",
+  /** `shareImagesOperation` — items are pages. */
+  shareImages: "pages",
+  /** `structuredDataOperation` — items are pages. */
+  structuredData: "pages",
+  /** `sitemapEntriesOperation` — items are pages. */
+  sitemapEntries: "pages",
+  /** `urlAnnotationsOperation` (code URL contributions) — items are pages. */
+  urlAnnotations: "pages",
+} as const;
+
+/** A render point with declarable reads. */
+export type RenderOwnRowsPoint = keyof typeof RENDER_OWN_ROWS_POINTS;
+
+/**
+ * The core operations a render point may declare (`core`), with the page
+ * relations their input may take. Each is a read whose reach the Stage
+ * knows (`@caelo-cms/shared` `RENDER_CORE_READS`):
+ *
+ * - `item` — the call's own pages;
+ * - `group` — the call's pages and every page of their groups (the group
+ *   rows a `byItem` with `group` read);
+ * - `scope` — what a list-resolve call's scope names;
+ * - `site` — no page input: the whole kind it reads reaches every page that
+ *   called the point.
+ */
+export const RENDER_CORE_OPERATIONS = {
+  "pages.list_statuses": ["item", "group"],
+  "pages.resolve_public_urls": ["item", "group"],
+  "site_defaults.get": ["site"],
+  "list_types.list": ["site", "scope"],
+  "page_types.list": ["site"],
+  "lists.list": ["scope"],
+  "modules.list": ["scope"],
+  "content_instances.list": ["scope"],
+  "pages.list": ["scope"],
+  "pages.list_shared_content": ["scope"],
+} as const satisfies Readonly<Record<string, readonly RenderCorePages[]>>;
+
+/** How a declared core read's input relates to the call's pages. */
+export type RenderCorePages = "item" | "group" | "scope" | "site";
+
+/** A core operation a render point may declare. */
+export type RenderCoreOperation = keyof typeof RENDER_CORE_OPERATIONS;
+
+const renderRowsSpec = z
+  .object({
+    /**
+     * The plugin's rows keyed to each item of the chunk (a module of a
+     * deferrals call, a page of a page call): every row whose `key` column
+     * holds one of the chunk's ids. With `group`: also every row whose
+     * `group` column holds the value an item's own row holds there (the
+     * other language versions of a page). `key` must lead a declared index.
+     */
+    byItem: z
+      .array(z.object({ table: ident, key: ident, group: ident.optional() }).strict())
+      .max(4)
+      .optional(),
+    /**
+     * Rows whose `column` holds the page's language (its language as
+     * Caelo's link resolution knows it): the same rows on every page of one
+     * language. Page points only.
+     */
+    byLanguage: z
+      .array(z.object({ table: ident, column: ident }).strict())
+      .max(4)
+      .optional(),
+    /**
+     * Rows of fixed keys: whose `column` equals one of `equals`, or starts
+     * with `prefix`. A settings row by its name.
+     */
+    byValue: z
+      .array(
+        z
+          .object({
+            table: ident,
+            column: ident,
+            equals: z.array(keyValue).min(1).max(16).optional(),
+            prefix: z.string().min(1).max(200).optional(),
+          })
+          .strict()
+          .refine((v) => (v.equals === undefined) !== (v.prefix === undefined), {
+            message: "name exactly one of `equals` and `prefix`",
+          }),
+      )
+      .max(4)
+      .optional(),
+    /** Small tables read whole (settings, categories), host-paged. */
+    tables: z.array(ident).max(8).optional(),
+    /**
+     * The distinct values of a column among the rows that match `where`
+     * (the categories in use): one read, whatever the number of values.
+     */
+    distinct: z
+      .array(
+        z
+          .object({
+            table: ident,
+            column: ident,
+            where: z.record(ident, keyValue).optional(),
+          })
+          .strict(),
+      )
+      .max(4)
+      .optional(),
+    /**
+     * Rows the call finds itself, because their keys come out of core data
+     * (list resolve: the translations of the entries a batch shows). Each
+     * read through the storage handle must name values of `column` (an
+     * equality, `anyOf` or `readByKeys`); every value read is noted for the
+     * call's pages. `as: "address"`: the column holds a list address
+     * (`list/<id>/…`, `instance/<id>/…`, `page/<id>/…`, `source/<name>/…`),
+     * noted and followed by the list, content or page it names.
+     */
+    byKey: z
+      .array(
+        z.object({ table: ident, column: ident, as: z.literal("address").optional() }).strict(),
+      )
+      .max(8)
+      .optional(),
+    /**
+     * The columns the point reads of a table. A change of other columns
+     * only (a translation's status) reaches no page. Leave a table out to
+     * read every column.
+     */
+    columns: z.record(ident, z.array(ident).min(1).max(32)).optional(),
+    /** The core operations the call asks (`ctx.cms.call`), and which pages their input names. */
+    core: z
+      .array(
+        z
+          .object({
+            operation: z.string().min(1).max(100),
+            pages: z.enum(["item", "group", "scope", "site"]).optional(),
+          })
+          .strict(),
+      )
+      .max(12)
+      .optional(),
+  })
+  .strict();
+
+/**
+ * #1843, #1880 — what each render point reads, per point (see the file
+ * comment). Caelo reads the declared rows once per chunk, on the render's
+ * branch, and hands them to the call; every other read is refused.
+ */
+export const renderOwnRowsManifest = z
+  .object(
+    Object.fromEntries(
+      Object.keys(RENDER_OWN_ROWS_POINTS).map((p) => [p, renderRowsSpec.optional()]),
+    ) as Record<RenderOwnRowsPoint, z.ZodOptional<typeof renderRowsSpec>>,
+  )
+  .strict();
+
+export type RenderOwnRowsManifest = Partial<Record<RenderOwnRowsPoint, RenderOwnRowsSpec>>;
+export type RenderOwnRowsSpec = z.infer<typeof renderRowsSpec>;
+
+/** The key of one declared distinct read in {@link RenderOwnRows.distinct}: `<table>.<column>`. */
+export function renderDistinctKey(d: { readonly table: string; readonly column: string }): string {
+  return `${d.table}.${d.column}`;
+}
+
+/**
+ * What one table's rows in a call cover: every row (`all`), or the rows
+ * whose `column` holds one of `values`, or starts with `prefix`. A read the
+ * cover cannot answer in full is refused ({@link renderRowsQuery}).
+ */
+export type RenderRowsCover =
+  | { readonly all: true }
+  | { readonly column: string; readonly values: readonly (string | number | boolean)[] }
+  | { readonly column: string; readonly prefix: string };
+
+/**
+ * What a render call carries of the plugin's own rows, when its point
+ * declares `renderOwnRows`: per table, the rows it declared for the chunk
+ * (`ownRows`) and what they cover (`ownRowsCover`); per `<table>.<column>`,
+ * the distinct values.
+ */
+export interface RenderOwnRows {
+  readonly ownRows: Readonly<Record<string, readonly RenderRow[]>>;
+  readonly distinct: Readonly<Record<string, readonly (string | number | boolean | null)[]>>;
+  readonly ownRowsCover?: Readonly<Record<string, readonly RenderRowsCover[]>>;
+}
+
+/** Whether `value` is one a cover's rows answer for. */
+function covers(cover: RenderRowsCover, column: string, value: unknown): boolean {
+  if ("all" in cover) return true;
+  if (cover.column !== column) return false;
+  if ("prefix" in cover) return typeof value === "string" && value.startsWith(cover.prefix);
+  return cover.values.some((v) => v === value || String(v) === String(value));
+}
+
+/** The values a filter restricts `column` to, or null when it does not restrict it. */
+function restrictedValues(
+  filter: Readonly<Record<string, unknown>>,
+  column: string,
+): readonly unknown[] | null {
+  const anyOf = filter.anyOf as Readonly<Record<string, readonly unknown[]>> | undefined;
+  if (anyOf && Array.isArray(anyOf[column])) return anyOf[column] as readonly unknown[];
+  if (Object.hasOwn(filter, column)) return [filter[column]];
+  return null;
+}
+
+const RESERVED = new Set(["limit", "orderBy", "orderDir", "since", "before", "anyOf", "afterId"]);
+
+/** Whether `row` matches a storage filter (equality, `anyOf`, `since`/`before`). */
+function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boolean {
+  for (const [k, v] of Object.entries(filter)) {
+    if (k === "anyOf") {
+      for (const [col, values] of Object.entries((v ?? {}) as Record<string, unknown[]>)) {
+        if (!values.some((x) => x === row[col] || String(x) === String(row[col]))) return false;
+      }
+    } else if (k === "since") {
+      if (Date.parse(String(row.created_at)) < Date.parse(String(v))) return false;
+    } else if (k === "before") {
+      if (Date.parse(String(row.created_at)) >= Date.parse(String(v))) return false;
+    } else if (!RESERVED.has(k) && !(v === row[k] || String(v) === String(row[k]))) return false;
+  }
+  return true;
+}
+
+/** `rows` ordered and paged as `list` orders and pages a filter. */
+function ordered(rows: RenderRow[], filter: Readonly<Record<string, unknown>>): RenderRow[] {
+  const by = typeof filter.orderBy === "string" ? filter.orderBy : "id";
+  const dir = filter.orderDir === "desc" ? -1 : 1;
+  const out = [...rows].sort((a, b) => {
+    const x = String(a[by] ?? "");
+    const y = String(b[by] ?? "");
+    return (x < y ? -1 : x > y ? 1 : 0) * dir || (String(a.id) < String(b.id) ? -1 : 1);
+  });
+  const after = typeof filter.afterId === "string" ? filter.afterId : null;
+  const from = after === null ? 0 : out.findIndex((r) => String(r.id) === after) + 1;
+  const limit = typeof filter.limit === "number" ? filter.limit : out.length;
+  return out.slice(after !== null && from === 0 ? out.length : from, from + limit);
+}
+
+/**
+ * #1880 — the plugin's storage handle for a render call that declares its
+ * reads: a read of a table the call's rows cover is answered from them
+ * (`list`, `readAll`, `readByKeys`, `distinct` over the covered rows); a read
+ * they cannot answer in full is refused with the next step, never answered
+ * with fewer rows; a table the call did not receive goes to the real handle,
+ * which refuses it unless the point declares it in `byKey`. Without
+ * `args.ownRows` (a tool, a worker, an undeclared point) it is `q` itself.
+ *
+ * @param q the plugin's storage handle (`ctx.adminQuery`)
+ * @param args the render call's arguments
+ */
+export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdminQuery {
+  const own = (args as Partial<RenderOwnRows> | null)?.ownRows;
+  if (own === undefined) return q;
+  const cover = (args as Partial<RenderOwnRows>).ownRowsCover ?? {};
+  const answer = (method: string, table: string, filter: Readonly<Record<string, unknown>>) => {
+    const rows = own[table];
+    if (rows === undefined) return null;
+    const covering = cover[table] ?? [{ all: true }];
+    const answered = covering.some((c) => {
+      if ("all" in c) return true;
+      const values = restrictedValues(filter, c.column);
+      return values?.every((v) => covers(c, c.column, v)) ?? false;
+    });
+    if (!answered) {
+      throw new Error(
+        `${method}("${table}"): this render call received only the ${table} rows its renderOwnRows declaration names (${covering
+          .map((c) =>
+            "all" in c
+              ? "all"
+              : "prefix" in c
+                ? `${c.column} starting with "${c.prefix}"`
+                : `${c.column} in the call's keys`,
+          )
+          .join(
+            ", ",
+          )}) — read by those keys, or declare the rows this read needs in renderOwnRows (docs/content-feed.md "Own rows with a render chunk")`,
+      );
+    }
+    return rows.filter((r) => matches(r, filter));
+  };
+  return new Proxy(q, {
+    get(target, prop, receiver) {
+      if (prop === "list")
+        return async (table: string, filter: PluginQueryFilter = {}) => {
+          const f = filter as Record<string, unknown>;
+          const rows = answer("list", table, f);
+          return rows === null ? target.list(table, filter) : ordered(rows, f);
+        };
+      if (prop === "readAll")
+        return async (table: string, filter: PluginQueryFilter = {}) =>
+          answer("readAll", table, filter as Record<string, unknown>) ??
+          target.readAll(table, filter as never);
+      if (prop === "readByKeys")
+        return async (
+          table: string,
+          column: string,
+          values: readonly (string | number | boolean)[],
+        ) =>
+          answer("readByKeys", table, { anyOf: { [column]: [...values] } }) ??
+          target.readByKeys(table, column, values);
+      if (prop === "distinct")
+        return async (table: string, column: string, filter: PluginQueryFilter = {}) => {
+          const rows = answer("distinct", table, filter as Record<string, unknown>);
+          if (rows === null) return target.distinct(table, column, filter as never);
+          return [...new Set(rows.map((r) => r[column] as string | number | boolean | null))];
+        };
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+/** The manifest fields that say which render points a plugin answers. */
+interface AnsweringManifest {
+  readonly renderOwnRows?: RenderOwnRowsManifest;
+  readonly hasDeferrals?: boolean;
+  readonly listSources?: ReadonlyArray<object>;
+  readonly contributes?: ReadonlyArray<string>;
+  readonly hasContentVariants?: boolean;
+  readonly hasLinkResolve?: boolean;
+  readonly hasListResolve?: boolean;
+  readonly hasShareImages?: boolean;
+  readonly hasStructuredData?: boolean;
+  readonly hasSitemapEntries?: boolean;
+  readonly urlContributions?: ReadonlyArray<object>;
+}
+
+/** Whether the manifest announces `point` (a declaration for a point nobody calls is a mistake). */
+function answers(m: AnsweringManifest, point: RenderOwnRowsPoint): boolean {
+  switch (point) {
+    case "deferrals":
+      return m.hasDeferrals === true;
+    case "listSources":
+      // Code sources only: a declared source (`from`) is read by core.
+      return (m.listSources ?? []).some((s) => !("from" in s));
+    case "contributions":
+      return (m.contributes ?? []).length > 0;
+    case "contentVariants":
+      return m.hasContentVariants === true;
+    case "linkResolve":
+      return m.hasLinkResolve === true;
+    case "listResolve":
+      return m.hasListResolve === true;
+    case "shareImages":
+      return m.hasShareImages === true;
+    case "structuredData":
+      return m.hasStructuredData === true;
+    case "sitemapEntries":
+      return m.hasSitemapEntries === true;
+    case "urlAnnotations":
+      return (m.urlContributions ?? []).length > 0;
+  }
+}
+
+/**
+ * #1843, #1880 — `renderOwnRows` names points the plugin answers, its own
+ * tables and their declared columns, and core reads from
+ * {@link RENDER_CORE_OPERATIONS} with a relation they allow.
+ *
+ * @param own the plugin's tables and their columns (`tables.<name>.columns`)
+ */
+export function checkRenderOwnRows(
+  m: AnsweringManifest,
+  own: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+  issueAt: (path: readonly (string | number)[], message: string) => void,
+  /** Each table's index column lists: a column read by key must lead one. */
+  indexes: Readonly<Record<string, readonly (readonly string[])[]>> = {},
+): void {
+  for (const [p, spec] of Object.entries(m.renderOwnRows ?? {})) {
+    const point = p as RenderOwnRowsPoint;
+    if (spec === undefined) continue;
+    const at = (...rest: (string | number)[]) => ["renderOwnRows", point, ...rest];
+    if (!answers(m, point))
+      issueAt(at(), `renderOwnRows.${point} names a render point the plugin does not answer`);
+    const column = (table: string, col: string, path: (string | number)[]) => {
+      const t = own[table];
+      if (!t) issueAt(path, `renderOwnRows names "${table}", which tables does not declare`);
+      // `id` and `created_at` are the host's, on every table.
+      else if (col !== "id" && col !== "created_at" && !(col in t))
+        issueAt(
+          path,
+          `renderOwnRows names "${table}.${col}", which tables.${table} does not declare`,
+        );
+    };
+    const pagePoint = RENDER_OWN_ROWS_POINTS[point] === "pages";
+    // A read by key runs on every render: its column leads an index, as the
+    // storage handle requires (docs/plugin-indexes.md).
+    const leads = (table: string, col: string, path: (string | number)[]) => {
+      if (col === "id" || own[table] === undefined) return;
+      // A `ref:` column is indexed by the host itself.
+      const spec = own[table]?.[col];
+      if (typeof spec === "string" && spec.startsWith("ref:")) return;
+      if (!(indexes[table] ?? []).some((cols) => cols[0] === col))
+        issueAt(
+          path,
+          `renderOwnRows reads "${table}" by ${col}, which leads no index of it — add tables.${table}.indexes: [["${col}"]]`,
+        );
+    };
+    for (const [j, b] of (spec.byItem ?? []).entries()) {
+      column(b.table, b.key, at("byItem", j));
+      leads(b.table, b.key, at("byItem", j));
+      if (b.group !== undefined) {
+        column(b.table, b.group, at("byItem", j, "group"));
+        leads(b.table, b.group, at("byItem", j, "group"));
+      }
+    }
+    for (const [j, b] of (spec.byLanguage ?? []).entries()) {
+      column(b.table, b.column, at("byLanguage", j));
+      leads(b.table, b.column, at("byLanguage", j));
+      if (!pagePoint)
+        issueAt(
+          at("byLanguage", j),
+          `renderOwnRows.${point} is asked about no page: byLanguage needs a page point`,
+        );
+    }
+    for (const [j, b] of (spec.byValue ?? []).entries())
+      column(b.table, b.column, at("byValue", j));
+    for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
+    for (const [j, d] of (spec.distinct ?? []).entries()) {
+      column(d.table, d.column, at("distinct", j));
+      for (const c of Object.keys(d.where ?? {})) column(d.table, c, at("distinct", j, "where"));
+    }
+    for (const [j, b] of (spec.byKey ?? []).entries()) column(b.table, b.column, at("byKey", j));
+    const read = new Set([
+      ...(spec.byItem ?? []).map((b) => b.table),
+      ...(spec.byLanguage ?? []).map((b) => b.table),
+      ...(spec.byValue ?? []).map((b) => b.table),
+      ...(spec.tables ?? []),
+      ...(spec.distinct ?? []).map((d) => d.table),
+      ...(spec.byKey ?? []).map((b) => b.table),
+    ]);
+    for (const [table, cols] of Object.entries(spec.columns ?? {})) {
+      if (!read.has(table))
+        issueAt(
+          at("columns", table),
+          `renderOwnRows.${point}.columns names "${table}", which the point does not read`,
+        );
+      for (const c of cols) column(table, c, at("columns", table));
+    }
+    const hasGroup = (spec.byItem ?? []).some((b) => b.group !== undefined);
+    for (const [j, c] of (spec.core ?? []).entries()) {
+      const allowed = (
+        RENDER_CORE_OPERATIONS as Readonly<Record<string, readonly RenderCorePages[]>>
+      )[c.operation];
+      if (allowed === undefined) {
+        issueAt(
+          at("core", j, "operation"),
+          `"${c.operation}" is no core read a render point may declare (it may: ${Object.keys(RENDER_CORE_OPERATIONS).join(", ")})`,
+        );
+        continue;
+      }
+      const pages = c.pages ?? (allowed.length === 1 ? allowed[0] : undefined);
+      if (pages === undefined || !allowed.includes(pages))
+        issueAt(
+          at("core", j, "pages"),
+          `${c.operation} takes pages: ${allowed.map((a) => `"${a}"`).join(" or ")}`,
+        );
+      else if (pages === "scope" && point !== "listResolve")
+        issueAt(
+          at("core", j, "pages"),
+          `pages: "scope" is list resolve's: other points name "item", "group" or "site"`,
+        );
+      else if (pages === "group" && !hasGroup)
+        issueAt(
+          at("core", j, "pages"),
+          `pages: "group" needs a byItem with a group column: the group is what its rows name`,
+        );
+      else if (pages !== "site" && pages !== "scope" && !pagePoint)
+        issueAt(at("core", j, "pages"), `renderOwnRows.${point} is asked about no page`);
+    }
+  }
+}
+
+/** The page relation of a declared core read (its `pages`, or the one relation its operation allows). */
+export function renderCorePages(c: {
+  readonly operation: string;
+  readonly pages?: RenderCorePages;
+}): RenderCorePages | undefined {
+  const allowed = (RENDER_CORE_OPERATIONS as Readonly<Record<string, readonly RenderCorePages[]>>)[
+    c.operation
+  ];
+  return c.pages ?? (allowed?.length === 1 ? allowed[0] : undefined);
+}
+
+/**
+ * #1880 — what a declared render call adds to its point's arguments, for
+ * the point's own argument schema: `z.object({ pageIds, ...renderOwnRowsArgs }).strict()`.
+ */
+export const renderOwnRowsArgs = {
+  ownRows: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))).optional(),
+  distinct: z
+    .record(z.string(), z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])))
+    .optional(),
+  ownRowsCover: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))).optional(),
+};

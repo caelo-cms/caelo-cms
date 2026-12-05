@@ -41,7 +41,7 @@ import {
 import { translationGlossary } from "./neutral-terms.js";
 import { decodeAnswers, type SegmentedStrings, segmentStrings } from "./segment-strings.js";
 import { basisOf } from "./stable-json.js";
-import { listAll } from "./store-reads.js";
+import { listAll, listWhereAnyOf } from "./store-reads.js";
 import {
   type GlossaryEntry,
   renderGlossaryBlock,
@@ -192,6 +192,27 @@ export function chromeTargetsOf(shared: SharedContent): ChromeTarget[] {
  */
 export async function loadChromeVariants(q: PluginAdminQuery): Promise<ChromeVariantRow[]> {
   return onePerChromeTarget(await loadChromeVariantRows(q)).rows;
+}
+
+/**
+ * #1880 — the stored chrome variants of these languages, as
+ * {@link loadChromeVariants} reads them for every language: the content
+ * variants render point reads only its pages' languages
+ * (`renderOwnRows.contentVariants.byLanguage`).
+ */
+export async function loadChromeVariantsIn(
+  q: PluginAdminQuery,
+  localeCodes: readonly string[],
+): Promise<ChromeVariantRow[]> {
+  if (localeCodes.length === 0) return [];
+  return onePerChromeTarget(
+    (await listWhereAnyOf(
+      q,
+      "chrome_variants",
+      "locale_code",
+      localeCodes,
+    )) as unknown as ChromeVariantRow[],
+  ).rows;
 }
 
 /** Every stored chrome variant row, as stored. */
@@ -442,7 +463,10 @@ export async function resolveChromeVariants(
   const localized = pages.filter((p) => pageLocale.get(p.pageId)?.is_default === false);
   if (localized.length === 0) return { resolutions };
 
-  const variants = await loadChromeVariants(deps.q);
+  // #1880 — the variants of the languages these pages are in, no other.
+  const variants = await loadChromeVariantsIn(deps.q, [
+    ...new Set(localized.map((p) => (pageLocale.get(p.pageId) as LocaleRow).code)),
+  ]);
   const variantOf = (key: string, locale: string) =>
     variants.find((v) => v.target_key === key && v.locale_code === locale);
   // #1843 — a placement carries its fields with their list types, so

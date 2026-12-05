@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1880 — what a changed row of a plugin table names for the Stage, when a
+ * render point declares it reads that table (`renderOwnRows`,
+ * render-own-rows.ts). The other half of the mapping a page's build
+ * recorded: a page that read the rows of `page_variants` whose `group_id`
+ * is G holds `pluginRow:<plugin>/page_variants/group_id=G`, and a changed
+ * row of that table names the same key from the value it holds now, so it
+ * builds the pages that read it and no other.
+ *
+ * - **Key known** (an insert, an update of no key column): the row's key
+ *   columns as they are now name `pluginRow:` keys — by page, group,
+ *   language, fixed key (`=`), key prefix (`^`) or list address (`@`).
+ * - **Key unknown** (a delete, an update of a key column or of every
+ *   column, a truncate, a row gone by the time of the drain): the earlier
+ *   key cannot be read, so the change names `pluginReaders:<plugin>/<table>`,
+ *   which every page that read the table by any key holds.
+ * - **Columns no point reads** (the declaration's `columns`): an update of
+ *   only those names no row key.
+ * - **A kind without proof** (`PRECISE_RENDER_READS`): the change builds
+ *   every page and names the kind.
+ *
+ * A whole table read (`tables`, `distinct`) is followed by the table's own
+ * key (`pluginTable:`), which every change names (`changeKeys`). A row of
+ * the staging environment names nothing: a build reads live rows only. No
+ * plugin code runs: declarations and rows are core's to read.
+ */
+
+import { type RenderOwnRowsSpec, tableHasEnvironment } from "@caelo-cms/plugin-sdk";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
+import {
+  listAddressUnit,
+  PRECISE_RENDER_READS,
+  type ReadKey,
+  type RenderReadKind,
+  readKey,
+} from "@caelo-cms/shared";
+import { sql } from "drizzle-orm";
+import { type LoadedPlugin, loadedPlugins } from "./dispatch.js";
+import { pluginTableSchema } from "./page-data/read.js";
+import type { DeclaredSourceChange } from "./page-data/stage-keys.js";
+
+/** One way a render point reads a key column of a table. */
+interface KeyRead {
+  readonly column: string;
+  readonly kind: RenderReadKind;
+  /** `value`: the fixed keys; `prefix`: the key prefix. */
+  readonly values?: readonly string[];
+  readonly prefix?: string;
+}
+
+/** What the running plugins' render points read of one physical table. */
+interface TableReads {
+  readonly plugin: LoadedPlugin;
+  readonly table: string;
+  readonly keys: KeyRead[];
+  /** Kinds the table is read by (whole tables included), for the proof check. */
+  readonly kinds: Set<RenderReadKind>;
+  /** The columns read; null when a point reads every column. */
+  columns: Set<string> | null;
+  /** Where the reads are declared, for a cause. */
+  readonly points: Set<string>;
+}
+
+/** Every declared read of the running plugins, by physical table `plugin_<slug>.<table>`. */
+function declaredTableReads(): Map<string, TableReads> {
+  const out = new Map<string, TableReads>();
+  for (const plugin of loadedPlugins.all()) {
+    for (const [point, s] of Object.entries(plugin.definition.renderOwnRows ?? {})) {
+      const spec = s as RenderOwnRowsSpec | undefined;
+      if (spec === undefined) continue;
+      const of = (table: string): TableReads => {
+        const key = `${pluginTableSchema(plugin.slug)}.${table}`;
+        let t = out.get(key);
+        if (t === undefined) {
+          t = {
+            plugin,
+            table,
+            keys: [],
+            kinds: new Set(),
+            columns: new Set(),
+            points: new Set(),
+          };
+          out.set(key, t);
+        }
+        t.points.add(point);
+        const cols = spec.columns?.[table];
+        if (cols === undefined) t.columns = null;
+        else if (t.columns !== null) for (const c of cols) t.columns.add(c);
+        return t;
+      };
+      const keyed = (table: string, read: KeyRead) => {
+        const t = of(table);
+        t.keys.push(read);
+        t.kinds.add(read.kind);
+      };
+      for (const b of spec.byItem ?? []) {
+        keyed(b.table, { column: b.key, kind: "page" });
+        if (b.group !== undefined) keyed(b.table, { column: b.group, kind: "group" });
+      }
+      for (const b of spec.byLanguage ?? []) keyed(b.table, { column: b.column, kind: "language" });
+      for (const v of spec.byValue ?? []) {
+        if (v.prefix !== undefined)
+          keyed(v.table, { column: v.column, kind: "prefix", prefix: v.prefix });
+        else
+          keyed(v.table, { column: v.column, kind: "value", values: (v.equals ?? []).map(String) });
+      }
+      for (const b of spec.byKey ?? [])
+        keyed(b.table, { column: b.column, kind: b.as === "address" ? "address" : "key" });
+      for (const t of spec.tables ?? []) of(t).kinds.add("table");
+      for (const d of spec.distinct ?? []) of(d.table).kinds.add("table");
+    }
+  }
+  return out;
+}
+
+/** A plain SQL identifier, quoted (declarations are checked; a bad one is a host bug). */
+function ident(name: string): string {
+  if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) {
+    throw new Error(`render reads: "${name}" is not a plain identifier`);
+  }
+  return `"${name}"`;
+}
+
+/** The keys a key column's value names, for one way of reading it. */
+function keysOfValue(pid: string, table: string, read: KeyRead, value: string): ReadKey[] {
+  switch (read.kind) {
+    case "value":
+      return read.values?.includes(value)
+        ? [readKey.pluginRow(pid, table, read.column, value)]
+        : [];
+    case "prefix":
+      return read.prefix !== undefined && value.startsWith(read.prefix)
+        ? [readKey.pluginRowPrefix(pid, table, read.column, read.prefix)]
+        : [];
+    case "address": {
+      const unit = listAddressUnit(value);
+      return unit === null
+        ? [readKey.pluginReaders(pid, table)]
+        : [readKey.pluginRowUnit(pid, table, read.column, unit)];
+    }
+    default:
+      return [readKey.pluginRow(pid, table, read.column, value)];
+  }
+}
+
+/**
+ * The read keys the changes of tables render points declare name (see the
+ * file header). Changes of other tables name nothing here; a change of a
+ * plugin this process has not loaded is `declaredSourceChangeKeys`'s
+ * (it names a full build).
+ */
+export async function renderReadChangeKeys(
+  tx: TransactionRunner,
+  changes: readonly DeclaredSourceChange[],
+): Promise<ReadKey[]> {
+  const reads = declaredTableReads();
+  const out = new Set<ReadKey>();
+  const byTable = new Map<string, DeclaredSourceChange[]>();
+  for (const c of changes) {
+    if (!reads.has(c.table)) continue;
+    byTable.set(c.table, [...(byTable.get(c.table) ?? []), c]);
+  }
+  for (const [physical, list] of byTable) {
+    const t = reads.get(physical) as TableReads;
+    const pid = t.plugin.pluginId;
+    const unproven = [...t.kinds].filter((k) => PRECISE_RENDER_READS[k].length === 0);
+    if (unproven.length > 0) {
+      out.add(
+        `full:the ${t.plugin.slug} plugin's ${[...t.points].sort().join(", ")} reads its ${t.table} rows by ${unproven.sort().join(", ")}, which a Stage does not yet follow page by page`,
+      );
+      continue;
+    }
+    if (t.keys.length === 0) continue;
+    const keyColumns = new Set(t.keys.map((k) => k.column));
+    const read = t.columns === null ? null : new Set([...t.columns, ...keyColumns]);
+    const known: string[] = [];
+    for (const c of list) {
+      if (c.op === "truncate") {
+        out.add(readKey.pluginReaders(pid, t.table));
+        continue;
+      }
+      if (c.op === "update" && c.changedColumns !== null && read !== null) {
+        // Only columns no point reads: no page shows the change.
+        if (!c.changedColumns.some((col) => read.has(col))) continue;
+      }
+      const keyKnown =
+        c.op === "insert" ||
+        (c.op === "update" &&
+          c.changedColumns !== null &&
+          !c.changedColumns.some((col) => keyColumns.has(col)));
+      if (keyKnown) known.push(c.rowId);
+      else out.add(readKey.pluginReaders(pid, t.table));
+    }
+    const ids = [...new Set(known)];
+    if (ids.length === 0) continue;
+    const decl = t.plugin.definition.tables?.[t.table];
+    const env = decl !== undefined && tableHasEnvironment(decl);
+    const columns = [...keyColumns].map((c) => `${ident(c)}::text AS ${ident(c)}`).join(", ");
+    const fq = sql.raw(`"${pluginTableSchema(t.plugin.slug)}".${ident(t.table)}`);
+    const rows = await withPluginScope(
+      tx,
+      pid,
+      async () =>
+        (await tx.execute(sql`
+          SELECT id::text AS id, ${sql.raw(env ? `"environment"` : `'live'`)} AS caelo_env,
+                 ${sql.raw(columns)}
+          FROM ${fq}
+          WHERE id = ANY(${uuidArray(ids)})
+        `)) as unknown as Array<Record<string, string | null>>,
+    );
+    // A row gone since its change (deleted in a later transaction) names
+    // the key it held then, which it no longer shows: every reader.
+    if (rows.length < ids.length) out.add(readKey.pluginReaders(pid, t.table));
+    for (const row of rows) {
+      if (row.caelo_env !== "live") continue;
+      for (const k of t.keys) {
+        const value = row[k.column];
+        if (typeof value !== "string") continue;
+        for (const key of keysOfValue(pid, t.table, k, value)) out.add(key);
+      }
+    }
+  }
+  return [...out].sort();
+}
+
+/**
+ * Run `read` with the plugin's row security scope set (the plugin tables'
+ * policy reads `caelo.plugin_id`), restoring the caller's afterwards.
+ */
+async function withPluginScope<T>(
+  tx: TransactionRunner,
+  pluginId: string,
+  read: () => Promise<T>,
+): Promise<T> {
+  const prev = (await tx.execute(
+    sql`SELECT coalesce(current_setting('caelo.plugin_id', true), '') AS v`,
+  )) as unknown as { v: string }[];
+  await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`);
+  try {
+    return await read();
+  } finally {
+    await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${prev[0]?.v ?? ""}, true)`);
+  }
+}
+
+/**
+ * #1880 — how the running plugins' render points read each table, by
+ * physical table (`plugin_<slug>.<table>`): the kinds a change of it is
+ * followed by. The plugin oracle checks with it that a precise kind's proof
+ * changed a table read that way (`PRECISE_RENDER_READS`).
+ */
+export function renderReadKindsByTable(): Map<string, RenderReadKind[]> {
+  return new Map([...declaredTableReads()].map(([t, r]) => [t, [...r.kinds].sort()]));
+}

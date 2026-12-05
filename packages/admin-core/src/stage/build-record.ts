@@ -24,7 +24,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { declaredSourceChangeKeys } from "@caelo-cms/plugin-host";
+import { declaredSourceChangeKeys, renderReadChangeKeys } from "@caelo-cms/plugin-host";
 import {
   beginConsumerRebuild,
   claimConsumer,
@@ -161,11 +161,11 @@ export async function drainStageChanges(
       }
       // Epic #1893 — a changed row of a plugin's declared source reaches the
       // pages that show it, by the key it holds (plugin-host stage-keys.ts).
-      for (const k of await declaredSourceChangeKeys(
-        tx,
-        batch.changes.filter((c) => c.kind === "plugin_storage"),
-      ))
-        keys.add(k);
+      const pluginChanges = batch.changes.filter((c) => c.kind === "plugin_storage");
+      for (const k of await declaredSourceChangeKeys(tx, pluginChanges)) keys.add(k);
+      // #1880 — and a changed row of a table a render point declares it
+      // reads reaches the pages that read it, by the key it holds.
+      for (const k of await renderReadChangeKeys(tx, pluginChanges)) keys.add(k);
       await noteKeys(tx, targetId, [...keys]);
       if (!(await commitChangesIfCurrent(tx, name, batch.token, { holder }))) {
         throw new Error(

@@ -21,13 +21,19 @@ import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
-import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
+import {
+  bootstrap,
+  renderReadKindsByTable,
+  resetPluginHost,
+  runPluginOperation,
+} from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
+import { PRECISE_RENDER_READS } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { runDataImport } from "../data-imports/run.js";
 import { getMediaStorage } from "../media/storage.js";
@@ -266,6 +272,46 @@ async function unsampled(mutate: () => Promise<unknown>): Promise<OracleStagePla
   }
 }
 
+/**
+ * #1880 — a render-read kind's proof: the mutation changed a plugin table a
+ * render point reads that way (`PRECISE_RENDER_READS`), and the Stage
+ * after it equals a build of every page.
+ */
+function preciseRead(name: string, fn: () => Promise<void>, timeout = 300_000): void {
+  it(
+    name,
+    async () => {
+      const mark = await site.journalMark();
+      await fn();
+      const proves = Object.entries(PRECISE_RENDER_READS)
+        .filter(([, tests]) => tests.includes(name))
+        .map(([kind]) => kind);
+      const tables = (await site.sql(
+        (tx) => tx`
+          SELECT DISTINCT table_name FROM entity_changes
+          WHERE created_at > ${mark}::timestamptz AND chat_branch_id IS NULL
+            AND kind = 'plugin_storage'`,
+      )) as { table_name: string }[];
+      const kinds = renderReadKindsByTable();
+      const written = new Set(tables.flatMap((t) => kinds.get(t.table_name) ?? []));
+      expect([...written]).toEqual(expect.arrayContaining(proves));
+    },
+    timeout,
+  );
+}
+
+/** Run a plugin operation as the Owner panel would; throws on refusal. */
+async function plugin(slug: string, operationName: string, args: unknown): Promise<unknown> {
+  const r = await runPluginOperation({
+    invocation: { origin: "system", actorId: ORACLE_SYS.actorId },
+    pluginSlug: slug,
+    operationName,
+    args,
+  });
+  if (!r.ok) throw new Error(`${slug}.${operationName}: ${r.error.message}`);
+  return r.value;
+}
+
 /** Stage after `mutate` and compare the Stage with the oracle; returns the plan. */
 async function mutateAndCompare(mutate: () => Promise<unknown>): Promise<OracleStagePlan> {
   await mutate();
@@ -379,28 +425,22 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     for (const name of ["talk1", "talk2"] as const) expect(talk(name)).toContain("opening hours");
   }, 300_000);
 
-  it("a consent category reworded: the page listing the categories shows the new words", async () => {
-    // Its render reads the plugin's categories through a bulk read
-    // (render own-rows): the read is noted, so the change reaches the page.
-    const plan = await unsampled(async () => {
-      const r = await runPluginOperation({
-        invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
-        pluginSlug: "consent-manager",
-        operationName: "describe_categories",
-        args: {
-          categories: [{ key: "necessary", description: "Reworded: what the site needs to run." }],
-        },
-      });
-      if (!r.ok) throw new Error(`describe_categories: ${r.error.message}`);
-    });
-    expect(plan.kind === "full" && plan.cause).toContain("consent-manager plugin changed data");
+  preciseRead("a consent category reworded: the page listing the categories", async () => {
+    // Its list source reads the categories whole (renderOwnRows): only the
+    // page that shows the source is built again.
+    const plan = await unsampled(() =>
+      plugin("consent-manager", "describe_categories", {
+        categories: [{ key: "necessary", description: "Reworded: what the site needs to run." }],
+      }),
+    );
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1 });
     expect(
       readFileSync(
         join(site.root, "output/staging/current", `${PFX}-privacy`, "index.html"),
         "utf8",
       ),
     ).toContain("Reworded: what the site needs to run.");
-  }, 300_000);
+  });
 
   it("one page's content", async () => {
     await mutateAndCompare(() => site.body(site.ids.team as string, "The team, again", null));
@@ -424,5 +464,128 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
         lists: [site.menu([["Start", site.ids.home as string]])],
       }),
     );
+  }, 300_000);
+
+  it("a German version's text: the version and the pages that show it, not the site", async () => {
+    // A translation edit: the German page's copy and title, and its
+    // translation's state (a column no render point reads).
+    const plan = await mutateAndCompare(async () => {
+      await site.body(site.ids.ueber as string, "Über die Firma", site.ids.team ?? null);
+      await site.run("pages.update", { pageId: site.ids.ueber, title: "Über die Firma" });
+      await site.sql(async (tx) => {
+        const [p] =
+          (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`) as {
+            id: string;
+          }[];
+        await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${p?.id}', true)`);
+        await tx`UPDATE plugin_international_site.page_variants
+                 SET translation_status = 'up_to_date' WHERE page_id = ${site.ids.ueber}::uuid`;
+      });
+    });
+    expect(plan.kind).toBe("incremental");
+    if (plan.kind === "incremental") expect(plan.kept).toBeGreaterThan(0);
+  }, 300_000);
+
+  preciseRead(
+    "a page joins a language group: its group's versions and the pages that show them",
+    async () => {
+      // The team page gets a German version: a new page first (its own
+      // Stage), then it joins the team page's group.
+      site.ids.teamDe = await site.page("team-de");
+      await site.sql(
+        (tx) =>
+          tx`UPDATE pages SET first_published_at = now() - interval '2 days' WHERE id = ${site.ids.teamDe}::uuid`,
+      );
+      await mutateAndCompare(async () => {});
+      const plan = await mutateAndCompare(() =>
+        plugin("international-site", "link_page_variants", {
+          groupPageId: site.ids.team,
+          pageId: site.ids.teamDe,
+          localeCode: "de",
+        }),
+      );
+      expect(plan.kind).toBe("incremental");
+      if (plan.kind === "incremental") expect(plan.kept).toBeGreaterThan(0);
+    },
+  );
+
+  preciseRead("the German header made the language's own: the German pages only", async () => {
+    const plan = await unsampled(() =>
+      plugin("international-site", "set_chrome_variants", {
+        variants: [{ targetKey: `layout:${site.layoutId}:header:0`, localeCode: "de" }],
+      }),
+    );
+    // The two German versions (the about page's and the team page's), and
+    // the three pages that show the never-published news page, whose face
+    // moves with every Stage's start (`firstPublishedAt`, faces.ts). No
+    // English page reads the German chrome.
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 5 });
+  });
+
+  preciseRead("a language's share image: the pages that ask for one", async () => {
+    // The image first: a new media file, and its renditions at the next
+    // Stage, are kinds a Stage does not follow page by page yet.
+    const image = await site.media("share-de");
+    await mutateAndCompare(async () => {});
+    await mutateAndCompare(async () => {});
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_locale_share_image", { localeCode: "de", mediaId: image }),
+    );
+    expect(plan.kind).toBe("incremental");
+  });
+
+  preciseRead(
+    "the default language gets its prefix: every page that reads the setting",
+    async () => {
+      // The URL shape of the default language (`prefix_default_locale`): the
+      // addresses move with the Owner's URL migration; every page's
+      // annotations read the setting.
+      // The share image's renditions, made by the last Stage, first.
+      await mutateAndCompare(async () => {});
+      const plan = await mutateAndCompare(() =>
+        plugin("international-site", "set_locales", {
+          locales: [
+            { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },
+            { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
+          ],
+          prefixDefaultLocale: true,
+        }),
+      );
+      expect(plan.kind).toBe("incremental");
+    },
+  );
+
+  preciseRead("a language renamed: every page", async () => {
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_locales", {
+        locales: [
+          { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },
+          { code: "de", displayName: "German", urlStrategy: "subdirectory", isDefault: false },
+        ],
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+  });
+
+  preciseRead("a menu entry hidden in German: the pages that show the menu", async () => {
+    const [list] = (await site.sql(
+      (tx) => tx`SELECT items FROM lists WHERE id = ${site.menuListId}::uuid`,
+    )) as { items: { id: string }[] }[];
+    const item = list?.items[0]?.id as string;
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_list_item_visibility", {
+        items: [
+          { localeCode: "de", address: `list/${site.menuListId}/item/${item}`, hidden: true },
+        ],
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+  });
+
+  it("a German version leaves its group: every page that read the groups", async () => {
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "unlink_page_variants", { pageId: site.ids.teamDe }),
+    );
+    expect(plan.kind).toBe("incremental");
   }, 300_000);
 });

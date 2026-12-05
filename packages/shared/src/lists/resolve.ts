@@ -1527,6 +1527,11 @@ function createPageContext(
   };
 
   const pluginEntries = (name: string): ScopeValue => {
+    // #1880 — the page shows the source: its point's reads count for it,
+    // and in a language a list-resolve plugin answers for, so do its reads
+    // of the source's translations.
+    reads.key(readKey.listSource(name));
+    if (overlay) reads.key(readKey.overlayUnit(`source/${name}`));
     const entries = opts.pluginSources?.[name];
     if (entries === undefined) {
       const owner = s.dormant[name] ?? "unknown";
@@ -1726,6 +1731,10 @@ function createPageContext(
       ? { ok: true as const, items: checkPluginListEntries(type, tree.items, fromPlugin.owner) }
       : tree;
     const ci = holder.contentInstanceId;
+    // #1880 — a content's local list in a language a list-resolve plugin
+    // answers for: what it reads of the content's translations counts for
+    // the page.
+    if (ci !== null && overlay) reads.key(readKey.overlayUnit(`instance/${ci}`));
     const local: TreeCtx = {
       type,
       field: field.name,
