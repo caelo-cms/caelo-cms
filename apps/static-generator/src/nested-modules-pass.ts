@@ -31,7 +31,7 @@ import {
   type TemplateField,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
-import type { ModuleDefinitions } from "./module-definitions.js";
+import { type ModuleDefinitions, nestedResourceOf } from "./module-definitions.js";
 
 /**
  * The renderer stops at depth 8, so 8 rounds of reference-following is
@@ -62,7 +62,7 @@ function effectiveValues(m: ComposeModuleValues): Record<string, unknown> {
  * build, after content variants), following refs transitively.
  *
  * @param definitions the build's module definitions (#1876 S3): a nested
- *   module is read once per build, not once per batch.
+ *   module's code is read once while it stays the same, not once per batch.
  * @param listRefs modules embedded in shared list entries
  *   (`collectListModuleRefs`), which no placement's values carry.
  * @returns a resolver for `ComposeInput.nestedModules`. Refs that point
@@ -99,11 +99,10 @@ export async function loadNestedModules(
     pendingInstances = new Set();
 
     if (moduleIds.length > 0) {
-      // #1876 S3 — the build's definitions: each module read once per build.
-      await definitions.load(tx, moduleIds);
-      for (const id of moduleIds) {
-        const resource = definitions.nested(id);
-        if (resource) modules.set(id, resource);
+      // #1876 S3 — the build's definitions at the modules' current
+      // versions: the code is read only where the cache does not hold it.
+      for (const [id, def] of await definitions.current(tx, moduleIds)) {
+        modules.set(id, nestedResourceOf(def));
       }
     }
     if (instanceIds.length > 0) {

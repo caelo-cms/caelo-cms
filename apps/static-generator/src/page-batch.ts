@@ -192,6 +192,84 @@ export async function resolveDeferredModules(
   return out;
 }
 
+/**
+ * How often a batch reads its placements before it gives up on a module
+ * that keeps changing between that read and the read of its code (two
+ * statements apart). Each retry needs another commit to that module in
+ * those milliseconds; a third in a row means something writes it without
+ * pause, and the build says so instead of rendering code and values of
+ * different moments.
+ */
+const PLACEMENT_READS = 3;
+
+/**
+ * #1876 S3 — a batch's placements with their modules' definitions, code
+ * and values of one moment. The placement row carries its module's id and
+ * version (`m.xmin`) in the statement that reads its content values; the
+ * code comes from the build's definitions at that version
+ * (module-definitions.ts). A module that changed between the two reads
+ * (a chat merged meanwhile) makes the batch read its placements again, so
+ * the values are those of the code that renders them. The join keeps the
+ * filters: a placement of a deleted or chat-branch module renders nothing.
+ */
+async function readPlacements(
+  tx: TransactionRunner,
+  pageIds: readonly string[],
+  modules: ModuleDefinitions,
+): Promise<ModuleRow[]> {
+  for (let attempt = 1; ; attempt += 1) {
+    const placed = (await tx.execute(sql`
+      SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
+             pm.module_id::text AS module_id,
+             m.xmin::text AS module_version,
+             ci.values::text AS content_values,
+             pm.content_instance_id::text AS content_instance_id,
+             pm.sync_mode,
+             -- #1752 — decided on the stored content, before content variants.
+             EXISTS (
+               SELECT 1 FROM pages_seo s
+                WHERE s.page_id = pm.page_id
+                  AND s.nosnippet_content ? pm.content_instance_id::text
+             ) AS nosnippet
+      FROM page_modules pm
+        JOIN modules m            ON m.id  = pm.module_id
+        -- PR #61 follow-up — every placement carries a
+        -- content_instance_id (page_modules schema, v0.12.0); join
+        -- is INNER because the column is NOT NULL. ci.values fills
+        -- the module's curly-brace placeholders.
+        JOIN content_instances ci ON ci.id = pm.content_instance_id
+      WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(pageIds)})::uuid)
+        AND m.deleted_at IS NULL
+        -- v0.9.0 — main-only.
+        AND m.chat_branch_id IS NULL
+      ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
+    `)) as unknown as (Omit<ModuleRow, "module"> & {
+      module_version: string;
+      nosnippet: boolean;
+    })[];
+    const { definitions, moved } = await modules.atVersions(
+      tx,
+      new Map(placed.map((r) => [r.module_id, r.module_version])),
+    );
+    if (moved.length === 0) {
+      return placed.map(({ module_version: _version, ...r }) => {
+        const module = definitions.get(r.module_id);
+        if (module === undefined) {
+          throw new Error(
+            `static-generator: the definition of placed module ${r.module_id} was not taken (a Caelo bug)`,
+          );
+        }
+        return { ...r, module };
+      });
+    }
+    if (attempt === PLACEMENT_READS) {
+      throw new Error(
+        `static-generator: module(s) ${moved.join(", ")} changed between two reads of the same pages ${PLACEMENT_READS} times in a row, so their code and their pages' content could not be read from one moment. Something is still writing them; Stage again once it has finished.`,
+      );
+    }
+  }
+}
+
 /** What one batch of pages needs to compose. */
 export interface LoadedBatch {
   /** Per page: its blocks and the layout's, content variants applied. */
@@ -223,50 +301,12 @@ export async function loadBatch(args: {
   readonly pageUrlStyle: PageUrlStyle;
   /** The origin the build renders for (#650): plugin list sources link on it. */
   readonly siteBaseUrl: string;
-  /** #1876 S3 — the build's module definitions, each read once per build. */
+  /** #1876 S3 — the build's module definitions, each read once while it stays the same. */
   readonly modules: ModuleDefinitions;
 }): Promise<LoadedBatch> {
   const { tx, plugins, batch } = args;
   const ids = batch.map((p) => p.page_id);
-  // #1876 S3 — a placement carries its module's id; the module itself
-  // (HTML, CSS, JS, fields) comes from the build's definitions, read once
-  // per build instead of once per placement. The join keeps the filters.
-  const placed = (await tx.execute(sql`
-    SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
-           pm.module_id::text AS module_id,
-           ci.values::text AS content_values,
-           pm.content_instance_id::text AS content_instance_id,
-           pm.sync_mode,
-           -- #1752 — decided on the stored content, before content variants.
-           EXISTS (
-             SELECT 1 FROM pages_seo s
-              WHERE s.page_id = pm.page_id
-                AND s.nosnippet_content ? pm.content_instance_id::text
-           ) AS nosnippet
-    FROM page_modules pm
-      JOIN modules m            ON m.id  = pm.module_id
-      -- PR #61 follow-up — every placement carries a
-      -- content_instance_id (page_modules schema, v0.12.0); join
-      -- is INNER because the column is NOT NULL. ci.values fills
-      -- the module's curly-brace placeholders.
-      JOIN content_instances ci ON ci.id = pm.content_instance_id
-    WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-      AND m.deleted_at IS NULL
-      -- v0.9.0 — main-only.
-      AND m.chat_branch_id IS NULL
-    ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
-  `)) as unknown as (Omit<ModuleRow, "module"> & { nosnippet: boolean })[];
-  await args.modules.load(
-    tx,
-    placed.map((r) => r.module_id),
-  );
-  const modRows: ModuleRow[] = placed.flatMap((r) => {
-    const module = args.modules.get(r.module_id);
-    // The join's filters held when the placement was read; a module read
-    // later in the build (another chunk's transaction) that is gone since
-    // renders nothing, as the join would have dropped it.
-    return module ? [{ ...r, module }] : [];
-  });
+  const modRows = await readPlacements(tx, ids, args.modules);
   const modRowsByPage = new Map<string, ModuleRow[]>();
   for (const r of modRows) {
     const list = modRowsByPage.get(r.page_id);
@@ -300,6 +340,7 @@ export async function loadBatch(args: {
         synced: r.sync_mode === "synced",
       })),
     })),
+    args.modules,
   );
   // Every page's blocks as the composer will receive them (content
   // variants applied), so the nested-module load below sees exactly the
