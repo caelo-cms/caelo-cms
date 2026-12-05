@@ -35,6 +35,7 @@ import {
   changedPaths,
   free,
   fullAuditOf,
+  keptFactsOf,
   namedFindings,
   nav,
   pointGoneLink,
@@ -115,6 +116,23 @@ describe("#1885 — an audit that keeps facts equals one that reads every page",
     await mutateAndCompare(() => site.body(site.ids.team as string, "The team, reworded", null));
   }, 180_000);
 
+  it("another page's text: the last Stage's own audit kept the first page's facts", async () => {
+    // #1885 review — the full audit's writes are taken back (fullAuditOf):
+    // the facts of the page read one Stage ago are the incremental audit's.
+    const kept = await keptFactsOf(site);
+    const team = kept.records.filter((r) => (r as { page_id: string }).page_id === site.ids.team);
+    expect(team).toHaveLength(1);
+    await mutateAndCompare(() =>
+      site.body(site.ids.n1 as string, "News 1, reworded", site.ids.n1 ?? null),
+    );
+    // Not read, not written: the record is the one the last Stage's own
+    // audit wrote (a full audit's write would carry another time).
+    const after = (await keptFactsOf(site)).records.filter(
+      (r) => (r as { page_id: string }).page_id === site.ids.team,
+    );
+    expect(after).toEqual(team);
+  }, 180_000);
+
   it("a card copy removed on one page clears the other page's repeated markup, which is kept", async () => {
     const findings = await mutateAndCompare(() =>
       setFreeBody(site, "cards b", "<p>No card here any more.</p>"),
@@ -144,15 +162,20 @@ describe("#1885 — an audit that keeps facts equals one that reads every page",
     expect(has(findings, "links/broken-internal", "cards-a")).toBe(false);
   }, 180_000);
 
-  it("a page unpublished: its findings and its kept facts go", async () => {
+  it("a page unpublished: its findings go; its kept facts are never read and go with its build record", async () => {
     await mutateAndCompare(() =>
       site.run("pages.set_status_many", { pageIds: [site.ids.friend as string], status: "draft" }),
     );
+    // The audit asks only for the pages of the build; a record of the page
+    // stays as long as the build record keeps the page (cascade).
     const kept = await site.sql(
-      (tx) => tx`SELECT count(*)::int AS n FROM quality_page_facts
-                 WHERE page_id = ${site.ids.friend as string}::uuid`,
+      (tx) => tx`SELECT (SELECT count(*)::int FROM quality_page_facts
+                          WHERE page_id = ${site.ids.friend as string}::uuid) AS facts,
+                        (SELECT count(*)::int FROM stage_page_records
+                          WHERE page_id = ${site.ids.friend as string}::uuid) AS records`,
     );
-    expect(kept).toEqual([{ n: 0 }]);
+    const [row] = kept as { facts: number; records: number }[];
+    expect(row?.facts).toBeLessThanOrEqual(row?.records ?? 0);
   }, 180_000);
 
   it("the header module's markup: every page is read again", async () => {
@@ -201,4 +224,48 @@ describe("#1885 — an audit that keeps facts equals one that reads every page",
     ];
     for (let i = 0; i < STEPS; i += 1) await mutateAndCompare(pick(edits));
   }, 600_000);
+});
+
+describe("#1885 review — the kept pages read again (the sample)", () => {
+  async function withSample<T>(n: string, fn: () => Promise<T>): Promise<T> {
+    process.env.CAELO_AUDIT_FACTS_SAMPLE = n;
+    try {
+      return await fn();
+    } finally {
+      process.env.CAELO_AUDIT_FACTS_SAMPLE = "0";
+    }
+  }
+
+  it("the default three: a Stage that changed nothing reads three kept pages and finds what a full audit finds", async () => {
+    await withSample("3", async () => {
+      const staged = await site.stage();
+      const incremental = await auditOfStage(site, staged);
+      const full = await fullAuditOf(site, staged);
+      expect(await namedFindings(site, incremental.findings)).toEqual(
+        await namedFindings(site, full.findings),
+      );
+      // The pages built to other bytes (pages never published live carry
+      // the Stage's time), and three kept pages besides.
+      const changed = await changedPaths(site, staged);
+      expect(changed.filter((p) => !incremental.read.includes(p))).toEqual([]);
+      expect(incremental.read.filter((p) => !changed.includes(p))).toHaveLength(3);
+    });
+  }, 180_000);
+
+  it("a kept page whose file is not the record's fails the audit", async () => {
+    await withSample("1000", async () => {
+      const staged = await site.stage();
+      // The file of a page the record says is unchanged, altered after the build.
+      const [team] = (await site.sql(
+        (tx) => tx`SELECT current_path FROM pages WHERE id = ${site.ids.team as string}::uuid`,
+      )) as { current_path: string }[];
+      expect(await changedPaths(site, staged)).not.toContain(team?.current_path);
+      const file = join(staged.buildDir, (team?.current_path ?? "").slice(1), "index.html");
+      await writeFile(file, `${await readFile(file, "utf8")}<!-- altered -->`);
+      // The audit reads every kept page again here, and refuses to vouch.
+      await expect(auditOfStage(site, staged)).rejects.toThrow(
+        /facts-record-mismatch.*than the Stage's build record names/,
+      );
+    });
+  }, 180_000);
 });

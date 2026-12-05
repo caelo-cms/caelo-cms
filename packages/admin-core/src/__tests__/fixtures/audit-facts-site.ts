@@ -234,9 +234,12 @@ export async function auditOfStage(site: OracleSite, staged: OracleStage): Promi
 /**
  * The oracle of an incremental audit: one that keeps nothing. The kept
  * facts are emptied (`quality_audits.rebuild_page_facts`), and a new audit
- * of the same build reads every page.
+ * of the same build reads every page. Afterwards the facts the Stage's own
+ * audits kept are put back, as they were: the next Stage's audit reuses
+ * what incremental audits wrote, never what this full one wrote.
  */
 export async function fullAuditOf(site: OracleSite, staged: OracleStage): Promise<AuditedStage> {
+  const kept = await keptFactsOf(site);
   await site.run("quality_audits.rebuild_page_facts", {});
   const enqueued = await execute(site.registry, site.adapter, ORACLE_HUMAN, "quality_audits.enqueue", {
     deployRunId: staged.runId,
@@ -246,7 +249,50 @@ export async function fullAuditOf(site: OracleSite, staged: OracleStage): Promis
   if (!enqueued.ok) throw new Error(`quality_audits.enqueue: ${JSON.stringify(enqueued.error)}`);
   const auditRunId = (enqueued.value as { auditRunId: string }).auditRunId;
   const read = await drain(site, staged);
+  await restoreKeptFacts(site, kept);
   return { auditRunId, findings: await recordedFindings(site, auditRunId), read };
+}
+
+/** The kept facts and parts as stored (bytea as base64). */
+interface KeptState {
+  readonly records: unknown[];
+  readonly parts: unknown[];
+}
+
+/** Every kept record and part, as stored. Exported for tests. */
+export async function keptFactsOf(site: OracleSite): Promise<KeptState> {
+  const records = (await site.sql(
+    (tx) => tx`SELECT target_id, page_id, facts_key, deps, encode(facts, 'base64') AS facts,
+                      to_jsonb(parts) AS parts, updated_at
+               FROM quality_page_facts ORDER BY target_id, page_id`,
+  )) as unknown[];
+  const parts = (await site.sql(
+    (tx) => tx`SELECT target_id, digest, encode(items, 'base64') AS items, created_at
+               FROM quality_fact_parts ORDER BY target_id, digest`,
+  )) as unknown[];
+  return { records: [...records], parts: [...parts] };
+}
+
+/** Put `kept` back in place of whatever is kept now. */
+async function restoreKeptFacts(site: OracleSite, kept: KeptState): Promise<void> {
+  await site.sql(async (tx) => {
+    await tx`DELETE FROM quality_page_facts`;
+    await tx`DELETE FROM quality_fact_parts`;
+    await tx`INSERT INTO quality_fact_parts (target_id, digest, items, created_at)
+             SELECT x.target_id, x.digest, decode(x.items, 'base64'), x.created_at
+             FROM jsonb_to_recordset(${JSON.stringify(kept.parts)}::text::jsonb)
+               AS x(target_id uuid, digest text, items text, created_at timestamptz)`;
+    await tx`INSERT INTO quality_page_facts (target_id, page_id, facts_key, deps, facts, parts, updated_at)
+             SELECT x.target_id, x.page_id, x.facts_key, x.deps, decode(x.facts, 'base64'),
+                    ARRAY(SELECT jsonb_array_elements_text(x.parts)), x.updated_at
+             FROM jsonb_to_recordset(${JSON.stringify(kept.records)}::text::jsonb)
+               AS x(target_id uuid, page_id uuid, facts_key text, deps jsonb, facts text,
+                    parts jsonb, updated_at timestamptz)`;
+  });
+  const now = await keptFactsOf(site);
+  if (JSON.stringify(now) !== JSON.stringify(kept)) {
+    throw new Error("the oracle could not put back the kept facts as they were");
+  }
 }
 
 /** The paths of the pages a Stage built to other bytes (added, changed, moved). */
