@@ -16,7 +16,12 @@
 import { type Cookie, expect, type Page, test } from "@playwright/test";
 import { clearLoginRateBucket, runBunInline } from "./helpers.js";
 
-// Per worker: each worker creates and removes its own fixture list.
+// One worker for the whole file: one sign-in for its session, one fixture
+// list. Every sign-in counts against the per-IP login limit (5 in 5 min)
+// that all specs share.
+test.describe.configure({ mode: "serial" });
+
+// The process id keeps the slug apart from a rerun's.
 const ts = `${Date.now()}-${process.pid}`;
 const LIST = `e2e-nojs-${ts}`;
 
@@ -39,7 +44,7 @@ function systemOp<T = unknown>(name: string, input: unknown): T {
   return JSON.parse(out) as T;
 }
 
-/** The dev owner's session, signed in once per worker (see `signIn`). */
+/** The dev owner's session, signed in once for the file (see `signIn`). */
 let session: Cookie[] = [];
 
 test.beforeAll(async ({ browser }, testInfo) => {
@@ -70,8 +75,7 @@ test.afterAll(() => {
 
 /**
  * Signs in through the plain form post: no script is needed for it. The
- * tests sign in once per worker and reuse the session (`useSession`): every
- * sign-in counts against the per-IP login limit the other specs share.
+ * other tests reuse the session signed in once in `beforeAll` (`useSession`).
  */
 async function signIn(page: Page): Promise<void> {
   clearLoginRateBucket();
