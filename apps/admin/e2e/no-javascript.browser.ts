@@ -13,10 +13,11 @@
  * what the server renders, then once with it on to see the gate lift.
  */
 
-import { expect, type Page, test } from "@playwright/test";
+import { type Cookie, expect, type Page, test } from "@playwright/test";
 import { clearLoginRateBucket, runBunInline } from "./helpers.js";
 
-const ts = Date.now();
+// Per worker: each worker creates and removes its own fixture list.
+const ts = `${Date.now()}-${process.pid}`;
 const LIST = `e2e-nojs-${ts}`;
 
 /** Runs one admin operation as the system actor, through the Query API; returns its output. */
@@ -38,7 +39,18 @@ function systemOp<T = unknown>(name: string, input: unknown): T {
   return JSON.parse(out) as T;
 }
 
-test.beforeAll(() => {
+/** The dev owner's session, signed in once per worker (see `signIn`). */
+let session: Cookie[] = [];
+
+test.beforeAll(async ({ browser }, testInfo) => {
+  const context = await browser.newContext({
+    baseURL: testInfo.project.use.baseURL,
+    javaScriptEnabled: false,
+  });
+  const page = await context.newPage();
+  await signIn(page);
+  session = await context.cookies();
+  await context.close();
   systemOp("lists.upsert_many", {
     lists: [
       {
@@ -56,9 +68,12 @@ test.afterAll(() => {
   systemOp("lists.delete_many", { slugs: [LIST] });
 });
 
-/** Signs in through the plain form post: no script is needed for it. */
+/**
+ * Signs in through the plain form post: no script is needed for it. The
+ * tests sign in once per worker and reuse the session (`useSession`): every
+ * sign-in counts against the per-IP login limit the other specs share.
+ */
 async function signIn(page: Page): Promise<void> {
-  // One sign-in per test would trip the per-IP login limit.
   clearLoginRateBucket();
   await page.goto("/login");
   await page.getByLabel("Email").fill("dev-owner@example.com");
@@ -67,6 +82,11 @@ async function signIn(page: Page): Promise<void> {
   await expect(signInButton).toBeEnabled();
   await signInButton.click();
   await page.waitForURL((u) => !u.pathname.startsWith("/login"), { timeout: 15_000 });
+}
+
+/** Gives the page the session signed in once in `beforeAll`. */
+async function useSession(page: Page): Promise<void> {
+  await page.context().addCookies(session);
 }
 
 /**
@@ -100,7 +120,7 @@ test.describe("without JavaScript", () => {
   });
 
   test("live edit: the chat and the toolbar menus wait for the script", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto("/edit");
     await expect(page.getByTestId("chat-composer")).toBeDisabled();
     await expect(page.getByRole("button", { name: "Switch chat" })).toBeDisabled();
@@ -108,7 +128,7 @@ test.describe("without JavaScript", () => {
   });
 
   test("menu editor: its buttons wait for the script, its list form does not", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto(`/content/lists/${LIST}`);
     // Adding an entry is the editor's own JavaScript.
     await expect(page.getByRole("button", { name: /^Add / }).first()).toBeDisabled();
@@ -120,7 +140,7 @@ test.describe("without JavaScript", () => {
   });
 
   test("list structure: the type editor waits for the script", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto(`/content/lists/${LIST}/structure`);
     const editor = page.getByTestId("type-editor");
     await expect(editor.getByRole("button", { name: "Add field" }).first()).toBeDisabled();
@@ -129,7 +149,7 @@ test.describe("without JavaScript", () => {
   });
 
   test("MCP settings: the token form posts; a select bound to the page waits", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto("/settings/mcp");
     await expect(page.locator("#displayName")).toBeEnabled();
     await expect(page.getByRole("button", { name: "Create token" })).toBeEnabled();
@@ -141,7 +161,7 @@ test.describe("without JavaScript", () => {
   test("a required select with nothing chosen keeps the browser's required check", async ({
     page,
   }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto("/content/templates");
     // Nothing saved to keep, so it does not wait: a submit without a choice
     // is stopped by the browser, as without the gate.
@@ -152,13 +172,13 @@ test.describe("without JavaScript", () => {
   });
 
   test("email settings: the transport select, bound to the page, waits", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto("/settings/email");
     await expectHeldSelect(page, "transport");
   });
 
   test("theme editor: reached by links; its tabs wait for the script", async ({ page }) => {
-    await signIn(page);
+    await useSession(page);
     await page.goto("/design/themes");
     const firstTheme = page.locator('a[href^="/design/themes/"]').first();
     await firstTheme.click();
@@ -168,7 +188,7 @@ test.describe("without JavaScript", () => {
 });
 
 test("with JavaScript the same controls work once the page is hydrated", async ({ page }) => {
-  await signIn(page);
+  await useSession(page);
   await page.goto(`/content/lists/${LIST}`);
   await expect(page.locator("html")).toHaveAttribute("data-hydrated", "");
   const add = page.getByRole("button", { name: /^Add / }).first();
@@ -203,7 +223,7 @@ test("a box ticked before the script runs is the one that is saved (#1950)", asy
     roleNames: ["reviewer"],
   });
   try {
-    await signIn(page);
+    await useSession(page);
     // Hold the page's script, so the tick lands before hydration.
     let release = () => {};
     const held = new Promise<void>((resolve) => {
