@@ -7,8 +7,8 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
 
 | Gate | What it checks | Where |
 |---|---|---|
-| **Plan gate** | Every query a Query API transaction runs during the integration tier: a filtered full scan fails unless a list entry explains it. | CI job `Query index gate (unindexed filters)`; `scripts/query-index-gate/` |
-| **FK index lint** | Every foreign key of the migrated `cms_admin` and `cms_public` schemas has a non-partial index with the FK columns leading. | `scripts/query-index-gate/fk-index-lint.integration.test.ts` (runs in the main check and in the gate job) |
+| **Plan gate** | Every query a Query API transaction runs during the integration tier: a filtered full scan fails unless a list entry explains it. | CI jobs `Query index gate shard <i>/4` and `Query index gate (unindexed filters)`; `scripts/query-index-gate/` |
+| **FK index lint** | Every foreign key of the migrated `cms_admin` and `cms_public` schemas has a non-partial index with the FK columns leading. | `scripts/query-index-gate/fk-index-lint.integration.test.ts` (runs in the main check and in a gate shard) |
 
 ## How the plan gate works
 
@@ -30,7 +30,7 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
    `log_line_prefix='@@%a@@ '`. With `enable_seqscan=off` the planner takes
    any index that can serve a predicate, even on a three-row test table, so
    a full scan that still filters means no index serves that filter.
-3. **Stream filter.** The raw log of a run is about a gigabyte. The
+3. **Stream filter.** The raw log of a shard is about a gigabyte. The
    server's logging collector writes it into a FIFO that
    `seqscan-filter.ts` reads on the runner (the collector reassembles each
    message, so the plans of concurrent backends never interleave, which
@@ -42,7 +42,7 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
    `Index Cond`; a cut entry carries a marker, and should no scan node
    survive, the analyzer fails with a `(truncated plan)` finding instead
    of dropping it. An empty plan log passes (everything indexed);
-   a run in which the filter read under 50 MB of server log fails as
+   a shard whose filter read under 50 MB of server log fails as
    unobserved (`--stats`). The filter keeps only
    tagged plans that contain a Seq Scan or an Index (Only) Scan with a
    `Filter` but no `Index Cond` (a whole index walked for its order), strips
@@ -73,7 +73,22 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
 5. **Verdict.** Every Seq Scan finding must match an `ALLOWED` entry of
    `allowlist.ts`, and every entry must match at least one finding —
    a stale entry fails too. The job summary and the `query-index-gate`
-   artifact (`seq.log`, `findings.json`) carry the details.
+   artifact (`findings.json`) carry the details, each shard's
+   `query-index-gate-shard-<i>` artifact its `seq.log`.
+
+**Shards.** The integration tier runs in four jobs, each on its own
+database with its own plan log (`shard-files.ts`: the test job's split by
+file size), because in one job it passed its 40-minute bound on a slow
+runner (2026-12-04: the tier takes about 31 min serially without the plan
+log, the plan log adds about 13 %, and the same tier took 26 min on one
+runner and 38.5 on another). The job `Query index gate (unindexed
+filters)` judges all shards as one run: it checks that the shards' file
+lists are the whole tier with each file once, reads every shard's plan
+log, stats and catalog dumps (`analyze.ts` takes one set per shard), and
+fails unless every shard passed. A finding fails whichever shard logged
+it; an entry is stale only when no shard's plans matched it. When a shard
+failed or timed out, a stale entry in its report may be one the shard's
+unrun files would have matched: fix the shard first.
 
 ## Reading a failure
 
