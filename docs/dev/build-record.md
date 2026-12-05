@@ -16,6 +16,7 @@ Per staging target (migration 1130):
 | `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
 | `stage_build_progress`, `stage_build_progress_pages` | migration 1150 (#1883): the build that has not ended yet — its runs, its site key, the changed-key mark and key facts of its first run, whether it builds every page, and (incremental) the pages it planned |
+| `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
@@ -274,6 +275,49 @@ a Stage that crosses a size writes every part anew under its new name. Every rea
 - **Page-output observers**: a kept page an observer needs again (its rules or
   settings changed, it failed, it never received the page) is built, so the
   observer gets its facts (`PageOutputCollector.keptNeeds`).
+
+## The reference check (#1926)
+
+The check of every stored link before a build (missing targets, drafts,
+language versions, literal paths; `links/reference-integrity.ts`) is kept per
+page, next to the build record: `stage_reference_pages` (migration 1152) holds
+each main-line page's issues (none for most) and what its references read, as
+read keys in this record's vocabulary, recorded by scanning the page alone
+through recording maps (`links/reference-page-scan.ts`: `module:`,
+`instance:`, `template:`, `layout:`, `list:`, `listType:`, their `*` walks,
+`target:`, `group:`, `media:`, `path:`, `mediaSlug:`, `lookup:path`,
+`lookup:host`, and `page:` of the page itself). Drafts are checked too, and
+they are never built, which is why the check keeps keys of its own instead of
+reading the build's.
+
+A Stage brings the records up to date right after its drain, before its build
+(`links.stage_references`, `links/reference-records.ts`): it joins its changed
+keys with the pages' keys and checks those pages again; a changed page also
+reaches the links to it and the path it answers; a page that names a page an
+import still builds is checked at every Stage; a change of the redirects, an
+import's planned pages or the own hosts reaches the pages that asked. It
+records the run's check under the Publish policy (`deploy_runs.reference_check`,
+what the audit reports and Publish live refuses) and answers the Stage's
+warnings and language-link notice. An Owner's production build keeps the
+chunked check of every page at its start.
+
+The same discipline as the build: a kind is followed page by page only where
+a mutation test proves it (`REFERENCE_PRECISE_KINDS`, `reference-keys.ts`,
+proofs in `reference-records.integration.test.ts`, enforced by
+`reference-keys.test.ts`); a key any other kind gives, a `full:` key, data of a
+plugin the check reads (link locations, link-resolve), records that a Stage of
+an older image left behind, or "Build everything again" check every page, in
+chunks, and write the records anew (the rebuild and the backfill). Plugin
+values that name no language belong to no page and are checked at every check.
+What a finding says beyond its pages (shared, synced, nested content) is read
+for the content places that have issues.
+
+A chat branch's check (`check_links`, `links.publish_notice`) reads the
+records without writing them: the pages that the main line's changes since the
+last Stage (`stage_changed_keys`, and the journal rows not drained yet, read
+without moving the consumer) and the branch's pending changes (the draft head)
+reach are checked again in the branch's view; when the records cannot serve
+it, the whole branch is checked a chunk of pages at a time.
 
 ## What a Stage reports
 

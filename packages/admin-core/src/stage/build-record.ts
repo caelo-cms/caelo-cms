@@ -35,6 +35,7 @@ import {
   type JournalFilter,
   type OperationRegistry,
   pollChanges,
+  readChanges,
   registerConsumer,
   releaseConsumer,
   type TransactionRunner,
@@ -174,6 +175,40 @@ export async function drainStageChanges(
   } finally {
     await releaseConsumer(tx, name, holder);
   }
+}
+
+/**
+ * #1926 — the keys of the main-line changes the target's Stage consumer has
+ * not drained yet, read without draining (a check an operator or the AI
+ * runs may read the consumer, not move it). Null when they cannot be told
+ * exactly: no consumer yet, one that starts over, rows lost behind the
+ * journal's horizon, or more than one read of them.
+ */
+export async function undrainedStageKeys(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<string[] | null> {
+  const rows = (await tx.execute(sql`
+    SELECT cursor_snapshot::text AS cursor, rebuild_pending FROM change_consumers
+    WHERE name = ${stageConsumerName(targetId)}
+  `)) as unknown as { cursor: string; rebuild_pending: boolean }[];
+  const consumer = rows[0];
+  if (!consumer || consumer.rebuild_pending) return null;
+  const read = await readChanges(tx, {
+    cursor: consumer.cursor,
+    target: null,
+    after: null,
+    filter: STAGE_FILTER,
+    limit: DRAIN_BATCH,
+  });
+  if (read.needsRebuild || read.more) return null;
+  const keys = new Set<string>();
+  for (const change of read.changes) {
+    const meaning = changeKeys(change);
+    if ("fullBuild" in meaning) keys.add(`full:${meaning.fullBuild}`);
+    else for (const k of meaning.keys) keys.add(k);
+  }
+  return [...keys];
 }
 
 /**

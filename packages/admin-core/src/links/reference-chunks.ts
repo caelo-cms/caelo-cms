@@ -49,6 +49,8 @@ import {
   scanReferenceRecords,
 } from "./reference-integrity.js";
 import {
+  applyInstanceOverlay,
+  type BranchOverlays,
   loadMainSiteReferenceSources,
   loadSourceInstances,
   loadSourcePlacements,
@@ -83,7 +85,7 @@ export interface MainReferenceScan {
  * page wherever else nothing nests it; where something does, its nested
  * places are kept across chunks.
  */
-type PlacedInstances = ReadonlyMap<string, boolean>;
+export type PlacedInstances = ReadonlyMap<string, boolean>;
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
@@ -101,17 +103,20 @@ function uuidsIn(value: unknown, into: Set<string>): void {
  * of what the scan looks up: an instance it renders or checks for
  * existence (an embedded module) is never missing from the model.
  */
-async function loadInstanceClosure(
+export async function loadInstanceClosure(
   tx: TransactionRunner,
   seeds: ReadonlySet<string>,
   known: ReadonlyMap<string, SourceInstance>,
+  branch: { readonly id: string; readonly overlays: BranchOverlays } | null = null,
 ): Promise<Map<string, SourceInstance>> {
   const out = new Map<string, SourceInstance>();
   const asked = new Set<string>(known.keys());
   let wanted = [...seeds].filter((id) => !asked.has(id));
   while (wanted.length > 0) {
     for (const id of wanted) asked.add(id);
-    const loaded = await loadSourceInstances(tx, null, wanted);
+    const loaded = await loadSourceInstances(tx, branch?.id ?? null, wanted);
+    // #1926 — on a branch, its pending states of the instances asked.
+    if (branch) applyInstanceOverlay(branch.overlays, loaded, new Set(wanted));
     const next = new Set<string>();
     for (const [id, inst] of loaded) {
       out.set(id, inst);
@@ -130,7 +135,7 @@ async function loadInstanceClosure(
  * with it, so a chunk of pages created together reads rows that lie
  * together, and its index reads touch few heap pages.
  */
-async function loadMainPages(
+export async function loadMainPages(
   tx: TransactionRunner,
 ): Promise<{ targets: LinkTargetPage[]; scanOrder: string[] }> {
   // Pages created in one statement (an import, a bulk create) share their
@@ -152,7 +157,7 @@ async function loadMainPages(
 }
 
 /** {@link PlacedInstances} of the main line: one pass over its placements. */
-async function loadPlacedInstances(tx: TransactionRunner): Promise<PlacedInstances> {
+export async function loadPlacedInstances(tx: TransactionRunner): Promise<PlacedInstances> {
   const rows = (await tx.execute(sql`
     SELECT pm.content_instance_id::text AS id,
            (count(DISTINCT pm.page_id) > 1 OR bool_or(pm.sync_mode = 'synced')) AS shared
@@ -178,7 +183,7 @@ function contentInstanceOf(place: ReferencePlace): string | null {
  * an instance whose pages can lie in several chunks, and kept places add
  * up their page counts.
  */
-class MergedRecords {
+export class MergedRecords {
   private readonly issues = new Map<string, ScannedIssue & { readonly pages: Set<string> }>();
   private readonly places = new Map<string, ScannedPlace>();
   private blockOfChrome: ReadonlyMap<string, string> = new Map();
@@ -260,7 +265,7 @@ function mergePlaces(a: ScannedPlace, b: ScannedPlace): ScannedPlace {
 }
 
 /** The instances the design renders wherever it renders: nested by module defaults, lists, plugin values. */
-function designInstanceSeeds(site: SiteReferenceSources): Set<string> {
+export function designInstanceSeeds(site: SiteReferenceSources): Set<string> {
   const seeds = new Set<string>();
   for (const m of site.modules.values()) uuidsIn(m.fields, seeds);
   for (const l of site.lists.values()) uuidsIn(l.items, seeds);

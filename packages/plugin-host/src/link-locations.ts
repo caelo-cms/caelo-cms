@@ -58,6 +58,25 @@ function contributors() {
     .sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
+/**
+ * #1926 — the ids of the active plugins whose data the reference check
+ * reads: the ones naming link locations, and the ones answering the
+ * link-resolve point (a page's language and group). A change to any other
+ * plugin's data leaves every reference finding as it is.
+ */
+export function referenceCheckPluginIds(): string[] {
+  return loadedPlugins
+    .all()
+    .filter((lp) => !isPluginDisabled(lp.slug))
+    .filter(
+      (lp) =>
+        typeof lp.definition.linkLocationsOperation === "string" ||
+        typeof lp.definition.linkResolveOperation === "string",
+    )
+    .map((lp) => lp.pluginId)
+    .sort();
+}
+
 /** The private schema a plugin's admin tables live in. */
 export function pluginAdminSchemaName(slug: string): string {
   return `plugin_${slug.replace(/-/g, "_")}`;

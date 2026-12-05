@@ -174,7 +174,7 @@ import {
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
-import { buildReferenceGate, type RecordedReferenceCheck } from "./content/link-integrity.js";
+import { buildReferenceGate } from "./content/link-integrity.js";
 
 import {
   effectiveOutDir,
@@ -500,10 +500,12 @@ export const startTriggerOp = defineOperation({
     // the merge's gate alone let them reach the generator's render gate.
     // #1604 — a production build refuses a link to something deleted here;
     // a Stage reports it (its build records it, Publish live refuses it).
+    // #1926 — a Stage checks its links after its drain, from the records of
+    // the pages a change reached (`links.stage_references`); only an Owner's
+    // production build reads every page here.
     let linkWarnings: string[] = [];
     let linkNotice: LinkNotice | null = null;
-    let referenceCheck: RecordedReferenceCheck | null = null;
-    if (target.env === "staging" || target.env === "production") {
+    if (target.env === "production") {
       const links = await buildReferenceGate(tx, target.env);
       if (!links.ok) {
         await recordBlockedRun(tx, ctx, {
@@ -520,7 +522,6 @@ export const startTriggerOp = defineOperation({
       }
       linkWarnings = links.warnings;
       linkNotice = links.notice;
-      referenceCheck = links.audit;
     }
     timer.lap("references");
     // #1008 — a site built without an active plugin lacks what it adds. A
@@ -613,13 +614,9 @@ export const startTriggerOp = defineOperation({
     if (auditRequest !== null) {
       const planned = await planStagingAudit(tx, { deployRunId: input.runId, ...auditRequest });
       // #1594 — the audit reports the links of what this build renders: the
-      // check above, under the Publish policy.
-      if (referenceCheck === null) {
-        throw new Error(`staging build ${input.runId} has no link check to record for its audit`);
-      }
+      // Stage's link check records them (`links.stage_references`).
       await tx.execute(sql`
-        UPDATE deploy_runs
-        SET planned_audit = ${jsonbParam(planned)}, reference_check = ${jsonbParam(referenceCheck)}
+        UPDATE deploy_runs SET planned_audit = ${jsonbParam(planned)}
         WHERE id = ${input.runId}::uuid
       `);
     }
@@ -1189,6 +1186,9 @@ async function runTrigger(
     let keysThrough: string | null = null;
     /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
     let slotPinned = false;
+    /** #1926 — a Stage's link check, after its drain (null: the start's, an Owner's production build). */
+    let stageLinks: { readonly warnings: string[]; readonly notice: LinkNotice | null } | null =
+      null;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1212,6 +1212,24 @@ async function runTrigger(
       // up to now goes into the Stage's changed keys before the build plans.
       ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
       timer.lap("record-drain");
+      // #1926 — the links of the main line the build renders, from the
+      // records of the pages a change reached; Publish live refuses what the
+      // run records under its policy.
+      const links = await execute(registry, adapter, sys, "links.stage_references", {
+        targetId: plan.target.id,
+        runId,
+        keysThrough,
+        force: input.rebuildAll ? `it was asked for: ${input.rebuildAll.reason}` : recordForce,
+      });
+      timer.lap("references");
+      if (!links.ok)
+        return await fail(
+          `Blocked, links: ${describeError(links.error)}`,
+          describeError(links.error),
+          true,
+        );
+      const checked = links.value as { warnings: string[]; notice: LinkNotice | null };
+      stageLinks = { warnings: checked.warnings, notice: checked.notice };
     }
     // The active theme's raster favicon ships as its 64 px rendition
     // (ops/media_favicon.ts). One bound before that rule has none: create
@@ -1430,8 +1448,9 @@ async function runTrigger(
       plan.target.env === "staging"
         ? stagedRenderReport(built.renderFailures, built.renderFailureCount)
         : null;
-    const missedLinks = linksTheCheckMissed(plan.linkNotice, built.crossVariantLinks);
-    const linkNotice = withBuiltLinks(plan.linkNotice, missedLinks);
+    const checkedNotice = stageLinks ? stageLinks.notice : plan.linkNotice;
+    const missedLinks = linksTheCheckMissed(checkedNotice, built.crossVariantLinks);
+    const linkNotice = withBuiltLinks(checkedNotice, missedLinks);
     if (missedLinks.length > 0) {
       await reportGateDisagreement(
         steps,
@@ -1655,7 +1674,7 @@ async function runTrigger(
       ...(previewUrl ? { previewUrl } : {}),
       draftPages: (finished.value as { draftPages: z.infer<typeof draftPagesSummary> }).draftPages,
       unpublishedLinkTargets: built.unpublishedLinkTargets,
-      linkWarnings: plan.linkWarnings,
+      linkWarnings: stageLinks ? stageLinks.warnings : plan.linkWarnings,
       linkNotice,
       truncatedLists: built.truncatedLists,
       renderReport,

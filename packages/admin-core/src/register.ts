@@ -169,7 +169,11 @@ import {
   updateLayoutOp,
 } from "./ops/content/layouts.js";
 import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
-import { checkReferencesOp, publishNoticeOp } from "./ops/content/link-integrity.js";
+import {
+  checkReferencesOp,
+  publishNoticeOp,
+  stageReferencesOp,
+} from "./ops/content/link-integrity.js";
 import {
   createModuleOp,
   deleteModuleOp,
@@ -991,6 +995,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Epic #724 (rollout F) — reference integrity read (check_links, Publish-live check).
   registry.register(checkReferencesOp);
   registry.register(publishNoticeOp);
+  registry.register(stageReferencesOp);
   registry.register(proposeUrlMigrationOp);
   registry.register(executeUrlMigrationOp);
   registry.register(listUrlMigrationPendingOp);
