@@ -10,20 +10,18 @@
 
 import type { BuildPluginServices, PageDataCut } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import {
-  type ComposeField,
-  type NestedRefValue,
-  type PageUrlStyle,
-  templateFieldsFromJson,
-} from "@caelo-cms/shared";
+import type { ComposeField, NestedRefValue, PageUrlStyle } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import {
   applyContentVariants,
   resolveBuildContentVariants,
   type VariantComposeModule,
 } from "./content-variants-pass.js";
+import type { ModuleDefinition, ModuleDefinitions } from "./module-definitions.js";
 import { type LoadedNestedModules, loadNestedModules } from "./nested-modules-pass.js";
 import { type BuildPageData, readBatchPageData } from "./page-data-pass.js";
+
+export { parseModuleFields } from "./module-definitions.js";
 
 /** One page row of the build (its HTML lives in the template / layout maps). */
 export interface PageRow {
@@ -43,12 +41,8 @@ export interface ModuleRow {
   block_name: string;
   position: number;
   module_id: string;
-  slug: string;
-  display_name: string;
-  html: string;
-  css: string;
-  js: string;
-  fields: string | null;
+  /** #1876 S3 — its module's definition, read and parsed once per build. */
+  module: ModuleDefinition;
   content_values: string | null;
   content_instance_id: string;
   sync_mode: "synced" | "unsynced";
@@ -94,25 +88,6 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
 }
 
 /**
- * Parse the jsonb `modules.fields` column as it comes back from
- * `m.fields::text` into the fields the shared template engine renders
- * with (name, kind, default, a `list` field's binding — see
- * `templateFieldsFromJson`). Returns undefined when the column is null /
- * empty / malformed — the caller treats that as "no field-default
- * substitution to do" rather than throwing, so a legacy module with a
- * NULL fields column still ships.
- */
-export function parseModuleFields(raw: string | null): ComposeField[] | undefined {
-  if (!raw) return undefined;
-  try {
-    const out = templateFieldsFromJson(JSON.parse(raw));
-    return out.length > 0 ? out : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * Parse the jsonb `content_instances.values` column. Per-placement
  * override map keyed by module field name — see
  * `renderModuleFields` in `@caelo-cms/shared/preview-compose` for
@@ -138,12 +113,12 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
     const arr = grouped.get(r.block_name) ?? [];
     arr.push({
       moduleId: r.module_id,
-      slug: r.slug,
-      displayName: r.display_name,
-      html: r.html,
-      css: r.css,
-      js: r.js,
-      fields: parseModuleFields(r.fields),
+      slug: r.module.slug,
+      displayName: r.module.displayName,
+      html: r.module.html,
+      css: r.module.css,
+      js: r.module.js,
+      fields: r.module.fields,
       contentValues: parseContentValues(r.content_values),
       ...(r.variant
         ? { sourceInstanceId: r.content_instance_id }
@@ -218,6 +193,84 @@ export async function resolveDeferredModules(
   return out;
 }
 
+/**
+ * How often a batch reads its placements before it gives up on a module
+ * that keeps changing between that read and the read of its code (two
+ * statements apart). Each retry needs another commit to that module in
+ * those milliseconds; a third in a row means something writes it without
+ * pause, and the build says so instead of rendering code and values of
+ * different moments.
+ */
+const PLACEMENT_READS = 3;
+
+/**
+ * #1876 S3 — a batch's placements with their modules' definitions, code
+ * and values of one moment. The placement row carries its module's id and
+ * version (`m.xmin`) in the statement that reads its content values; the
+ * code comes from the build's definitions at that version
+ * (module-definitions.ts). A module that changed between the two reads
+ * (a chat merged meanwhile) makes the batch read its placements again, so
+ * the values are those of the code that renders them. The join keeps the
+ * filters: a placement of a deleted or chat-branch module renders nothing.
+ */
+async function readPlacements(
+  tx: TransactionRunner,
+  pageIds: readonly string[],
+  modules: ModuleDefinitions,
+): Promise<ModuleRow[]> {
+  for (let attempt = 1; ; attempt += 1) {
+    const placed = (await tx.execute(sql`
+      SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
+             pm.module_id::text AS module_id,
+             m.xmin::text AS module_version,
+             ci.values::text AS content_values,
+             pm.content_instance_id::text AS content_instance_id,
+             pm.sync_mode,
+             -- #1752 — decided on the stored content, before content variants.
+             EXISTS (
+               SELECT 1 FROM pages_seo s
+                WHERE s.page_id = pm.page_id
+                  AND s.nosnippet_content ? pm.content_instance_id::text
+             ) AS nosnippet
+      FROM page_modules pm
+        JOIN modules m            ON m.id  = pm.module_id
+        -- PR #61 follow-up — every placement carries a
+        -- content_instance_id (page_modules schema, v0.12.0); join
+        -- is INNER because the column is NOT NULL. ci.values fills
+        -- the module's curly-brace placeholders.
+        JOIN content_instances ci ON ci.id = pm.content_instance_id
+      WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(pageIds)})::uuid)
+        AND m.deleted_at IS NULL
+        -- v0.9.0 — main-only.
+        AND m.chat_branch_id IS NULL
+      ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
+    `)) as unknown as (Omit<ModuleRow, "module"> & {
+      module_version: string;
+      nosnippet: boolean;
+    })[];
+    const { definitions, moved } = await modules.atVersions(
+      tx,
+      new Map(placed.map((r) => [r.module_id, r.module_version])),
+    );
+    if (moved.length === 0) {
+      return placed.map(({ module_version: _version, ...r }) => {
+        const module = definitions.get(r.module_id);
+        if (module === undefined) {
+          throw new Error(
+            `static-generator: the definition of placed module ${r.module_id} was not taken (a Caelo bug)`,
+          );
+        }
+        return { ...r, module };
+      });
+    }
+    if (attempt === PLACEMENT_READS) {
+      throw new Error(
+        `static-generator: module(s) ${moved.join(", ")} changed between two reads of the same pages ${PLACEMENT_READS} times in a row, so their code and their pages' content could not be read from one moment. Something is still writing them; Stage again once it has finished.`,
+      );
+    }
+  }
+}
+
 /** What one batch of pages needs to compose. */
 export interface LoadedBatch {
   /** Per page: its blocks and the layout's, content variants applied. */
@@ -257,35 +310,12 @@ export async function loadBatch(args: {
   readonly siteBaseUrl: string;
   /** Epic #1893 — how the build reads declared sources; null when no running plugin declares one. */
   readonly pageData: BuildPageData | null;
+  /** #1876 S3 — the build's module definitions, each read once while it stays the same. */
+  readonly modules: ModuleDefinitions;
 }): Promise<LoadedBatch> {
   const { tx, plugins, batch } = args;
   const ids = batch.map((p) => p.page_id);
-  const modRows = (await tx.execute(sql`
-    SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
-           m.id::text AS module_id,
-           m.slug, m.display_name, m.html, m.css, m.js, m.fields::text AS fields,
-           ci.values::text AS content_values,
-           pm.content_instance_id::text AS content_instance_id,
-           pm.sync_mode,
-           -- #1752 — decided on the stored content, before content variants.
-           EXISTS (
-             SELECT 1 FROM pages_seo s
-              WHERE s.page_id = pm.page_id
-                AND s.nosnippet_content ? pm.content_instance_id::text
-           ) AS nosnippet
-    FROM page_modules pm
-      JOIN modules m            ON m.id  = pm.module_id
-      -- PR #61 follow-up — every placement carries a
-      -- content_instance_id (page_modules schema, v0.12.0); join
-      -- is INNER because the column is NOT NULL. ci.values fills
-      -- the module's curly-brace placeholders.
-      JOIN content_instances ci ON ci.id = pm.content_instance_id
-    WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-      AND m.deleted_at IS NULL
-      -- v0.9.0 — main-only.
-      AND m.chat_branch_id IS NULL
-    ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
-  `)) as unknown as ModuleRow[];
+  const modRows = await readPlacements(tx, ids, args.modules);
   const modRowsByPage = new Map<string, ModuleRow[]>();
   for (const r of modRows) {
     const list = modRowsByPage.get(r.page_id);
@@ -307,18 +337,19 @@ export async function loadBatch(args: {
         position: r.position,
         module: {
           moduleId: r.module_id,
-          slug: r.slug,
-          displayName: r.display_name,
-          html: r.html,
-          css: r.css,
-          js: r.js,
-          fields: parseModuleFields(r.fields),
+          slug: r.module.slug,
+          displayName: r.module.displayName,
+          html: r.module.html,
+          css: r.module.css,
+          js: r.module.js,
+          fields: r.module.fields,
           contentValues: parseContentValues(r.content_values),
         },
         contentInstanceId: r.content_instance_id,
         synced: r.sync_mode === "synced",
       })),
     })),
+    args.modules,
   );
   // Every page's blocks as the composer will receive them (content
   // variants applied), so the nested-module load below sees exactly the
@@ -356,6 +387,7 @@ export async function loadBatch(args: {
   // recursively, exactly as the editor preview does.
   const nestedModules = await loadNestedModules(
     tx,
+    args.modules,
     [...composeInputs.values()].flatMap((c) =>
       [...c.blocks, ...c.layoutBlocks].flatMap((b) => b.modules),
     ),
