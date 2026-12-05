@@ -366,18 +366,54 @@ async function main(): Promise<void> {
     }
   };
 
+  /** The heartbeat stays younger than its refresh age for the next flow window. */
+  const heartbeatStaysYoung = async (): Promise<boolean> => {
+    const r = (await pg`
+      SELECT extract(epoch FROM now() - max(heartbeat_at))::float8 AS age
+        FROM plugin_runtime`) as { age: number | null }[];
+    const age = r[0]?.age;
+    return (
+      age === null || age === undefined || age + FLOW_WINDOW_SECONDS < HEARTBEAT_REFRESH_SECONDS
+    );
+  };
+  /**
+   * Vacuum every site database once no other backend holds a snapshot:
+   * row versions a snapshot can still see are not removed, and a later
+   * lookup then reads the page they sit on too (one block more per read of
+   * `plugins` in one run of five).
+   */
+  const vacuumAll = async (): Promise<void> => {
+    for (const db of databases) {
+      for (let waited = 0; ; waited += 100) {
+        const r = (await db`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND backend_xmin IS NOT NULL`) as { n: number }[];
+        if ((r[0]?.n ?? 0) === 0) break;
+        if (waited >= 30_000)
+          throw new Error("a backend held a snapshot for 30 s: nothing to vacuum against");
+        await Bun.sleep(100);
+      }
+      await db.unsafe("VACUUM");
+      await flushStats(db);
+    }
+  };
+
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
     // Everything before the flow has sent its table statistics, so none
     // of it is counted after the reset.
     await quiet(STATS_FLUSH_MS);
     // No dead rows of earlier flows or heartbeats left to read (autovacuum
-    // is off in the job). Not ANALYZE: the plans stay the seeded ones.
-    for (const db of databases) {
-      await db.unsafe("VACUUM");
-      await flushStats(db);
+    // is off in the job): vacuumed last, after the heartbeat's own request,
+    // and checked again in case the vacuum took up the heartbeat's window.
+    for (let attempt = 0; ; attempt += 1) {
+      await settleHeartbeat();
+      await vacuumAll();
+      if (await heartbeatStaysYoung()) break;
+      if (attempt === 3)
+        throw new Error("the vacuum keeps outlasting the plugin heartbeat's window");
     }
-    await settleHeartbeat();
     await flushStats(pg);
     await pg`SELECT pg_stat_statements_reset()`;
     // The reset is not the admin's doing: the wait after the flow starts

@@ -250,6 +250,8 @@ async function pageThrough(
 
 const readAll = defineOperation({
   name: BULK_STORAGE_OPS.readAll,
+  // #1853 — reads only (a declared read opens read-only; Postgres refuses a write).
+  readOnly: true,
   pluginAccess: "handle",
   readScope: "request",
   // Why plugin-only: the caller's plugin id scopes the RLS policy.
@@ -297,6 +299,7 @@ const readAll = defineOperation({
 
 const readByKeys = defineOperation({
   name: BULK_STORAGE_OPS.readByKeys,
+  readOnly: true,
   pluginAccess: "handle",
   readScope: "request",
   // Why plugin-only: see read_all.
@@ -360,6 +363,7 @@ const DISTINCT_MAX = 10_000;
 
 const distinct = defineOperation({
   name: BULK_STORAGE_OPS.distinct,
+  readOnly: true,
   pluginAccess: "handle",
   readScope: "request",
   // Why plugin-only: see read_all.

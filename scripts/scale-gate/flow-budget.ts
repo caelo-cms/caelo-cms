@@ -76,6 +76,10 @@ export const WRITES_ON_OTHER_CALLS: Readonly<Record<string, string>> = {
   "pages_seo.get": "records the draft states an AI chat on the shared draft read (#1260)",
   "page_module_content.list_for_page":
     "records the draft states an AI chat on the shared draft read (#1260)",
+  "page_module_content.list_for_pages":
+    "records the draft states an AI chat on the shared draft read (#1260)",
+  "collections.unstarted_runs":
+    "fails the index releases that wait for a plugin that stopped re-checking the pages (#1843 review X13)",
   "job_capacity.admit": "starts the executions the CPU budget admits (#1776)",
   "job_capacity.sweep": "deletes the bookings of executions that ended (#1776)",
   "quality_audits.sweep_unstarted": "supersedes outdated audit runs",
