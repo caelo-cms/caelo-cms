@@ -17,6 +17,7 @@ import {
   ExtraSitemaps,
   MediaPass,
   prepareSeoPass,
+  SITEMAP_PART_URLS,
   SiteFiles,
 } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../../deploy/render-failures.js";
@@ -124,7 +125,9 @@ export async function runSeoPass(args: {
     await write("sitemap.xml", sitemap.index);
   }
   // #1761 — the news and video sitemaps, as the generator writes them.
-  const extraSitemaps = sitemapEmitted ? await extra.write(write) : [];
+  const extraSitemaps = sitemapEmitted
+    ? (await extra.write(write, { partUrls: SITEMAP_PART_URLS, hash: (xml) => xml })).files
+    : [];
   return {
     sitemapEmitted,
     extraSitemaps,

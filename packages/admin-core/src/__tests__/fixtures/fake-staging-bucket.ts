@@ -60,7 +60,8 @@ export function fakeStagingBucket(
       inFlight -= 1;
     }
   };
-  const keep = (name: string) => opts.keepBodies !== false || name.endsWith(".manifest.json");
+  const keep = (name: string) =>
+    opts.keepBodies !== false || name.endsWith(".manifest.json") || name.includes(".partial/");
   const objects = new Map<string, Buffer>();
   const generations = new Map<string, number>();
   let generation = 0;

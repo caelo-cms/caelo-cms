@@ -251,9 +251,14 @@ afterAll(async () => {
   else process.env.CAELO_SKIP_STAGING_SERVE_CHECK = prevSkipServeCheck;
   if (prevOutputRoot === undefined) delete process.env.CAELO_OUTPUT_ROOT;
   else process.env.CAELO_OUTPUT_ROOT = prevOutputRoot;
-  await cleanup();
-  await restoreBase?.();
-  await restoreLanguage?.();
+  // The site settings go back whatever the clean-up does: a later file must
+  // not inherit this file's base URL or language.
+  try {
+    await cleanup();
+  } finally {
+    await restoreBase?.();
+    await restoreLanguage?.();
+  }
   await rm(testRoot, { recursive: true, force: true });
   await adapter.close();
 });

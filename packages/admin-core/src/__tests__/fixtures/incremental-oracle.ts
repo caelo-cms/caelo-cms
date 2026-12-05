@@ -30,6 +30,9 @@ import { pinSiteLanguage } from "./site-language.js";
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL as string;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL as string;
 
+/** The oracle's page batch (`CAELO_PAGE_BATCH`): every Stage builds the small site in several. */
+export const ORACLE_PAGE_BATCH = 2;
+
 export const ORACLE_SYS: ExecutionContext = {
   actorId: "00000000-0000-0000-0000-00000000ffff",
   actorKind: "system",
@@ -94,10 +97,11 @@ export class OracleSite {
     site.#restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
     for (const [name, value] of [
       ["CAELO_SKIP_STAGING_SERVE_CHECK", "1"],
-      // #1876 S3 — the small site builds in batches of two pages, each read
-      // while the batch before it composes (read-ahead.ts), as a large
-      // site does: every Stage's record and output prove the read-ahead.
-      ["CAELO_PAGE_BATCH", "2"],
+      // #1883, #1876 S3 — the small site builds in batches of two pages,
+      // each in a transaction of its own and read while the batch before it
+      // composes (read-ahead.ts), as a large site does: every Stage's record
+      // and output prove both.
+      ["CAELO_PAGE_BATCH", String(ORACLE_PAGE_BATCH)],
       ["MEDIA_ROOT_DIR", join(site.root, "media")],
       // A page-output observer records what it received only when its
       // collection store works, as on an install; otherwise every Stage
@@ -417,8 +421,19 @@ export class OracleSite {
    * `publishAt`, into its own directory and record rows (pending under a run
    * of a target of its own). Its files and record must equal the Stage's.
    */
-  async expectOracleEquals(staged: OracleStage): Promise<void> {
+  async expectOracleEquals(
+    staged: OracleStage,
+    opts: {
+      /**
+       * Third review of #1883 — hands what the oracle's build offered the
+       * content feed (per page: the staged page's hash and its placement
+       * counts) to compare with what the Stage's commit left in the store.
+       */
+      readonly feedStore?: (oracle: Map<string, unknown>) => void;
+    } = {},
+  ): Promise<void> {
     const runId = crypto.randomUUID();
+    await this.#forgetOracleRecord();
     await this.sql(
       (tx) => tx`
         INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
@@ -452,6 +467,10 @@ export class OracleSite {
       },
     });
     if (!built.ok) throw new Error(`the oracle build failed: ${built.message} ${built.stderr}`);
+    // #1883 — no transaction of the build spans more than one page batch:
+    // one to prepare, one per batch, one (or more) to finish.
+    expect(built.result.batches).toBeGreaterThan(1);
+    expect(built.result.transactions).toBeGreaterThanOrEqual(built.result.batches + 2);
     const oracleDir = join(this.root, "output/oracle/builds", runId);
     const stageFiles = await filesOf(staged.buildDir);
     expect(stageFiles).toEqual(await filesOf(oracleDir));
@@ -468,11 +487,13 @@ export class OracleSite {
       "x.target_id",
       this.stagingTargetId,
     );
+    // #1883 — the oracle's build wrote its record directly, under its own target.
     const oracle = await this.#record(
-      "stage_page_records_pending x",
-      "x.deps",
-      "x.run_id",
-      runId,
+      `stage_page_records x LEFT JOIN stage_page_deps d
+         ON d.target_id = x.target_id AND d.page_id = x.page_id`,
+      "coalesce(d.deps, '{}')",
+      "x.target_id",
+      ORACLE_TARGET_ID,
     );
     expect(record).toEqual(oracle);
     // Review of #1927 — the record's facts too: the site key, the facts by
@@ -504,11 +525,36 @@ export class OracleSite {
       for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
       for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
     }
+    if (opts.feedStore) {
+      const offers = (await this.sql(
+        (tx) => tx`SELECT page_id::text AS page_id, observed FROM stage_page_records
+                   WHERE target_id = ${ORACLE_TARGET_ID}::uuid AND observed IS NOT NULL
+                   ORDER BY page_id`,
+      )) as { page_id: string; observed: { hash: string; modules: unknown } }[];
+      opts.feedStore(
+        new Map(offers.map((r) => [r.page_id, [r.observed.hash, r.observed.modules]])),
+      );
+    }
+    await this.#forgetOracleRecord();
     await this.sql(async (tx) => {
-      await tx`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
     });
     await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
+  }
+
+  /** The oracle target's record and progress (each oracle build writes them anew). */
+  async #forgetOracleRecord(): Promise<void> {
+    await this.sql(async (tx) => {
+      for (const table of [
+        "stage_page_deps",
+        "stage_page_records",
+        "stage_build_progress_pages",
+        "stage_build_progress",
+      ])
+        await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [ORACLE_TARGET_ID]);
+    });
   }
 
   async #record(
@@ -520,7 +566,7 @@ export class OracleSite {
     return (await this.sql((tx) =>
       tx.unsafe(
         `SELECT x.page_id::text AS page_id, x.face_digest, x.link_digest, x.set_face, x.built,
-                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries
+                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries, x.observed
          FROM ${from} WHERE ${column} = $1::uuid ORDER BY x.page_id`,
         [value],
       ),

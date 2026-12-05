@@ -169,7 +169,12 @@ import {
   updateLayoutOp,
 } from "./ops/content/layouts.js";
 import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
-import { checkReferencesOp, publishNoticeOp } from "./ops/content/link-integrity.js";
+import {
+  checkReferencesOp,
+  publishNoticeOp,
+  rebuildReferenceRecordsOp,
+  stageReferencesOp,
+} from "./ops/content/link-integrity.js";
 import {
   createModuleOp,
   deleteModuleOp,
@@ -860,6 +865,7 @@ import {
   discardStageRunRecordOp,
   drainAllStageChangesOp,
   drainStageChangesOp,
+  noteRunPluginReadsOp,
 } from "./stage/build-record.js";
 import { laterChangesReachOp } from "./stage/later-changes.js";
 
@@ -990,6 +996,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Epic #724 (rollout F) — reference integrity read (check_links, Publish-live check).
   registry.register(checkReferencesOp);
   registry.register(publishNoticeOp);
+  registry.register(stageReferencesOp);
+  registry.register(rebuildReferenceRecordsOp);
   registry.register(proposeUrlMigrationOp);
   registry.register(executeUrlMigrationOp);
   registry.register(listUrlMigrationPendingOp);
@@ -1674,6 +1682,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(laterChangesReachOp);
   registry.register(drainAllStageChangesOp);
   registry.register(discardStageRunRecordOp);
+  registry.register(noteRunPluginReadsOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.

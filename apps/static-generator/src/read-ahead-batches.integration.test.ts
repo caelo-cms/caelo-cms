@@ -41,7 +41,8 @@ import type { ExecutionContext, ListOverlayScope } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { type SQL as DrizzleSql, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { generateSite } from "./generate.js";
+import { withChunkTransactions } from "./chunk-transactions.js";
+import { BuildStopped, generateSite } from "./generate.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -358,5 +359,83 @@ describe("#1876 S3: a batch read ahead keeps every batch's errors its own", () =
     expect(failedOnce).toBe(true);
     // division_by_zero, the read's own failure, not 25P02.
     expect(extractPgFields(error)?.code).toBe("22012");
+  }, 120_000);
+});
+
+describe("#1883 with #1876 S3: a batch read ahead in a build of one transaction per chunk", () => {
+  it("a stop at a chunk boundary while the next batch's read is in flight: the read ends in its chunk, which then commits, and the build stops", async () => {
+    const events: string[] = [];
+    const plugins = pluginsWith({
+      hasLinkResolveContributors: async () => true,
+      resolveLinkVariants: async (ids: string[]) =>
+        new Map(ids.map((id) => [id, { variant: "en", group: null }])),
+      hasListResolveContributors: async () => true,
+      resolveListOverlays: async (
+        _variants: string[],
+        scope: ListOverlayScope,
+      ): Promise<ResolvedListOverlays> => {
+        // Batch 1's overlays (pages 3 and 4): the read ahead, slow enough to
+        // be in flight when batch 0's chunk ends.
+        if (scope.contentInstanceIds.includes(chipInstances[2] as string)) {
+          events.push("read started");
+          await Bun.sleep(300);
+          events.push("read ended");
+        }
+        return { plugins: [] };
+      },
+    });
+    const root = mkdtempSync(join(tmpdir(), "caelo-read-ahead-stop-"));
+    roots.push(root);
+    const buildAdapter = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+    });
+    const before = process.env.CAELO_PAGE_BATCH;
+    process.env.CAELO_PAGE_BATCH = String(BATCH);
+    try {
+      const stopped = await withChunkTransactions(
+        (fn) => buildAdapter.withAdminTransaction(SYSTEM, fn, { holder: "static-generator.build" }),
+        (chunks) =>
+          generateSite({
+            publishAt: "2026-12-05T00:00:00.000Z",
+            tx: chunks.tx,
+            chunkBoundary: async () => {
+              events.push("commit");
+              await chunks.next();
+            },
+            // Stop at the first boundary after batch 1's read began.
+            shouldStop: () => events.includes("read started"),
+            plugins,
+            target: {
+              id: "00000000-0000-0000-0000-0000000018a6",
+              name: "dev",
+              env: "dev",
+              outDir: "out",
+              baseUrl: "https://read-ahead.example",
+              robotsDefault: "noindex",
+            },
+            runId: `${PFX}-stop`,
+            repoRoot: root,
+            retainBuilds: 1,
+          }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(stopped).toBeInstanceOf(BuildStopped);
+      // The read ended before the chunk it started in committed; the build
+      // stopped at that commit, before batch 1 was built.
+      const started = events.indexOf("read started");
+      const ended = events.indexOf("read ended");
+      const commit = events.findIndex((e, i) => i > started && e === "commit");
+      expect(started).toBeGreaterThan(-1);
+      expect(ended).toBeGreaterThan(started);
+      expect(ended).toBeLessThan(commit);
+      expect(events.slice(commit + 1)).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.CAELO_PAGE_BATCH;
+      else process.env.CAELO_PAGE_BATCH = before;
+      await buildAdapter.close();
+    }
   }, 120_000);
 });

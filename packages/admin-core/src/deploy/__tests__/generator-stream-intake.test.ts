@@ -164,6 +164,8 @@ const ENV = {
   CAELO_STUB_FILE_BYTES: String(FILE_BYTES),
   CAELO_STUB_DONE: JSON.stringify({
     kind: "done",
+    batches: 1,
+    transactions: 3,
     pageCount: 0,
     fileCount: 1,
     durationMs: 1,

@@ -103,6 +103,12 @@ export interface SourceLayout {
 /** One plugin-stored value that may carry links. */
 export interface SourcePluginValue {
   readonly pluginSlug: string;
+  /**
+   * Review of #1926 — where the value is stored (`<table>/<row id>/<column>`
+   * of the plugin's schema): its place's identity in the check, the same
+   * whatever else the plugin names.
+   */
+  readonly location: string;
   /** Operator-facing ("German footer — layout main"), from the plugin. */
   readonly label: string;
   readonly value: unknown;
@@ -342,6 +348,26 @@ export async function loadMainSiteReferenceSources(
   };
 }
 
+/**
+ * #1926 — the design-scale sources of a chat branch, read once for a check
+ * that scans its pages in chunks: the main line's with the branch's pending
+ * modules and templates over them.
+ */
+export async function loadBranchSiteReferenceSources(
+  tx: TransactionRunner,
+  branchId: string,
+  overlays: BranchOverlays,
+): Promise<SiteReferenceSources> {
+  const site = await loadSiteDesign(tx, branchId);
+  applyDesignOverlay(overlays, site);
+  const lists = await loadSourceLists(tx, branchId);
+  return {
+    ...site,
+    ...lists,
+    plugins: await loadPluginValues(tx, branchId, branchId, site.modules),
+  };
+}
+
 /** Page id → template of the scope's live pages. */
 export function pageTemplatesOf(pageRows: PageRows): Map<string, string> {
   return new Map(
@@ -514,22 +540,39 @@ async function loadSourceLists(
 }
 
 /**
- * Apply a branch's pending edits on top of the live rows it can see:
- * the latest pending snapshot per entity, as the Stage merge would replay
- * it. Returns the branch's placement list.
+ * #1926 — a branch's pending states of what the reference scan reads, read
+ * once (the draft head: one row per pending entity, so O(pending), not
+ * O(site)) and applied to the main line's rows by {@link applyDesignOverlay}
+ * and {@link applyPageOverlay}.
  */
-async function overlayBranch(
+export interface BranchOverlays {
+  readonly modules: ReadonlyMap<string, unknown>;
+  readonly templates: ReadonlyMap<string, unknown>;
+  readonly instances: ReadonlyMap<string, unknown>;
+  readonly pages: ReadonlyMap<string, unknown>;
+  readonly layouts: ReadonlyMap<string, unknown>;
+}
+
+/** Read the branch's pending states the reference scan applies. */
+export async function loadBranchOverlays(
   tx: TransactionRunner,
   branchId: string,
-  m: {
-    pageTemplates: Map<string, string>;
-    placements: SourcePlacement[];
-    modules: Map<string, SourceModule>;
-    instances: Map<string, SourceInstance>;
-    templates: Map<string, SourceTemplate>;
-  },
-): Promise<SourcePlacement[]> {
-  for (const [id, raw] of await overlay(tx, branchId, "module_snapshots")) {
+): Promise<BranchOverlays> {
+  return {
+    modules: await overlay(tx, branchId, "module_snapshots"),
+    templates: await overlay(tx, branchId, "template_snapshots"),
+    instances: await overlay(tx, branchId, "content_instance_snapshots"),
+    pages: await overlay(tx, branchId, "page_snapshots"),
+    layouts: await overlay(tx, branchId, "page_layout_snapshots"),
+  };
+}
+
+/** The branch's pending modules and templates over the main line's. */
+export function applyDesignOverlay(
+  o: BranchOverlays,
+  m: { modules: Map<string, SourceModule>; templates: Map<string, SourceTemplate> },
+): void {
+  for (const [id, raw] of o.modules) {
     const s = parseAndUpgradeModuleState(raw);
     if (s.deletedAt) m.modules.delete(id);
     else {
@@ -542,7 +585,7 @@ async function overlayBranch(
       });
     }
   }
-  for (const [id, raw] of await overlay(tx, branchId, "template_snapshots")) {
+  for (const [id, raw] of o.templates) {
     const s = parseAndUpgradeTemplateState(raw);
     const live = m.templates.get(id);
     if (s.deletedAt) m.templates.delete(id);
@@ -554,21 +597,39 @@ async function overlayBranch(
         layoutId: live?.layoutId ?? null,
       });
   }
-  for (const [id, raw] of await overlay(tx, branchId, "content_instance_snapshots")) {
+}
+
+/** The branch's pending instances over the main line's. */
+export function applyInstanceOverlay(
+  o: BranchOverlays,
+  instances: Map<string, SourceInstance>,
+  only?: ReadonlySet<string>,
+): void {
+  for (const [id, raw] of o.instances) {
+    if (only && !only.has(id.toLowerCase())) continue;
     const s = raw as { moduleId: string; values: unknown; deletedAt: string | null };
-    if (s.deletedAt) m.instances.delete(id);
-    else m.instances.set(id, { id, moduleId: s.moduleId, values: asRecord(s.values) });
+    if (s.deletedAt) instances.delete(id);
+    else instances.set(id, { id, moduleId: s.moduleId, values: asRecord(s.values) });
   }
-  for (const [id, raw] of await overlay(tx, branchId, "page_snapshots")) {
+}
+
+/**
+ * The branch's pending pages and page layouts over the main line's
+ * templates and placements (of the pages `pageTemplates` holds).
+ */
+export function applyPageOverlay(
+  o: BranchOverlays,
+  m: { pageTemplates: Map<string, string>; placements: readonly SourcePlacement[] },
+): SourcePlacement[] {
+  for (const [id, raw] of o.pages) {
     const s = raw as { templateId?: string; deletedAt?: string | null };
     if (s.deletedAt) m.pageTemplates.delete(id);
     else if (s.templateId && m.pageTemplates.has(id)) m.pageTemplates.set(id, s.templateId);
   }
-  const layoutOverlay = await overlay(tx, branchId, "page_layout_snapshots");
   const kept = m.placements.filter(
-    (p) => m.pageTemplates.has(p.pageId) && !layoutOverlay.has(p.pageId),
+    (p) => m.pageTemplates.has(p.pageId) && !o.layouts.has(p.pageId),
   );
-  for (const [pageId, raw] of layoutOverlay) {
+  for (const [pageId, raw] of o.layouts) {
     if (!m.pageTemplates.has(pageId)) continue;
     const s = parseAndUpgradePageLayoutState(raw);
     for (const b of s.blocks) {
@@ -596,6 +657,24 @@ async function overlayBranch(
     }
   }
   return kept;
+}
+
+/** Apply a branch's pending states to a whole model of the scope. */
+async function overlayBranch(
+  tx: TransactionRunner,
+  branchId: string,
+  m: {
+    pageTemplates: Map<string, string>;
+    placements: SourcePlacement[];
+    modules: Map<string, SourceModule>;
+    instances: Map<string, SourceInstance>;
+    templates: Map<string, SourceTemplate>;
+  },
+): Promise<SourcePlacement[]> {
+  const o = await loadBranchOverlays(tx, branchId);
+  applyDesignOverlay(o, m);
+  applyInstanceOverlay(o, m.instances);
+  return applyPageOverlay(o, m);
 }
 
 /**
@@ -660,6 +739,7 @@ async function loadPluginValues(
           : null;
       out.push({
         pluginSlug: set.pluginSlug,
+        location: `${loc.table}/${loc.rowId}/${loc.column}`,
         label: loc.label,
         value,
         fields,

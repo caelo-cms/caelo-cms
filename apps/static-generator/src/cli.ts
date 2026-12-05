@@ -46,6 +46,7 @@
  * Exit: 0 on done, 1 on error.
  */
 
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   type BuildPluginMethod,
@@ -58,7 +59,8 @@ import { fileEventLine, StreamOutput } from "./build-output.js";
 import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
 import { storeVerdictsAfterBuild } from "./check-verdicts.js";
-import { type DeployTarget, generateSite } from "./generate.js";
+import { withChunkTransactions } from "./chunk-transactions.js";
+import { BuildStopped, type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
 import { MissingMetaDescriptionRefusal } from "./missing-meta-descriptions.js";
 import { RenderFailureError } from "./nested-modules-pass.js";
@@ -82,13 +84,13 @@ interface CliInput {
   outputMode?: "stream";
   /**
    * #1878 — a Stage of a target with a build record (see generateSite's
-   * `record`); #1881 — `keepFrom`: the run whose files a streamed build's
-   * upload can keep.
+   * `record`); #1881, #1883 — `keepsFrom`: the runs whose files a streamed
+   * build's upload can keep (the served build's, a stopped Stage's).
    */
   record?: {
     targetId: string;
     force: string | null;
-    keepFrom?: string | null;
+    keepsFrom?: readonly string[];
     keysThrough?: string | null;
   };
 }
@@ -129,6 +131,9 @@ function emitFinal(line: Record<string, unknown>): Promise<void> {
   });
 }
 
+/** #1883 — set when the admin asks the build to stop (it ends after the current chunk). */
+let stopRequested = false;
+
 async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -149,7 +154,13 @@ async function main(): Promise<void> {
       resolveConfig(config);
       return;
     }
-    const msg = decodeBuildPayload(line) as PluginResult | FileAck;
+    const msg = decodeBuildPayload(line) as PluginResult | FileAck | { kind: "stop" };
+    // #1883 — the admin asks the build to stop between two chunks.
+    if (msg.kind === "stop") {
+      stopRequested = true;
+      emit({ kind: "stopping" });
+      return;
+    }
     if (msg.kind === "file-ack") {
       stream.acknowledge(msg.id, msg.ok ? null : (msg.message ?? "the admin refused the file"));
       return;
@@ -174,7 +185,7 @@ async function main(): Promise<void> {
 
   const input = await configReady;
   // #1881 — the build the admin's upload can keep files from.
-  stream.keepsFrom(input.record?.keepFrom ?? null);
+  stream.keepsFrom(input.record?.keepsFrom ?? []);
   let nextId = 0;
   const plugins = remoteBuildPluginServices(
     (method: BuildPluginMethod, args: unknown[]) =>
@@ -194,11 +205,31 @@ async function main(): Promise<void> {
     publicDatabaseUrl: input.publicDatabaseUrl,
   });
   try {
-    const result = await adapter.withAdminTransaction(
-      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: `gen-${input.runId}` },
-      (tx) =>
-        generateSite({
-          tx,
+    const ctx = {
+      actorId: SYSTEM_ACTOR_ID,
+      actorKind: "system" as const,
+      requestId: `gen-${input.runId}`,
+    };
+    // #1883 — one transaction per chunk of the build (chunk-transactions.ts).
+    // Each is named for the long-transaction allowlist (query-api
+    // pool-guard.ts): a chunk renders between its statements, so the 0392
+    // idle timeouts are lifted, and it allows no nested checkout.
+    let transactions = 0;
+    const result = await withChunkTransactions(
+      (fn) => adapter.withAdminTransaction(ctx, fn, { holder: "static-generator.build" }),
+      async (chunks) => {
+        const built = await generateSite({
+          tx: chunks.tx,
+          chunkBoundary: async () => {
+            // Tests pause before a transaction commits (CAELO_TEST_BUILD_PAUSE).
+            await pauseForTest(chunks.count);
+            await chunks.next();
+          },
+          // Tests stop after a given transaction (CAELO_TEST_BUILD_STOP_AFTER).
+          shouldStop: () =>
+            stopRequested ||
+            (Number(process.env.CAELO_TEST_BUILD_STOP_AFTER) > 0 &&
+              chunks.count >= Number(process.env.CAELO_TEST_BUILD_STOP_AFTER)),
           plugins,
           target: input.target,
           runId: input.runId,
@@ -222,12 +253,10 @@ async function main(): Promise<void> {
             servingGuard.markServing();
             emit({ kind: "serving" });
           },
-        }),
-      // The whole build runs in this one transaction, so it lasts as long
-      // as the build: the name puts it on the
-      // long-transaction allowlist (query-api pool-guard.ts), which lifts
-      // the 0392 timeouts and allows no nested checkout.
-      { holder: "static-generator.build" },
+        });
+        transactions = chunks.count;
+        return built;
+      },
     );
     // #1875 D2 — the checks' verdicts, in a short transaction of their own
     // after the build's (check-verdicts.ts): never a lock a concurrent
@@ -253,11 +282,29 @@ async function main(): Promise<void> {
         `[static-generator] the build's check verdicts were not stored: ${stored.error}`,
       );
     }
-    await emitFinal({ kind: "done", ...done, verdicts: stored });
+    await emitFinal({ kind: "done", ...done, verdicts: stored, transactions });
   } finally {
     lines.close();
     await adapter.close();
   }
+}
+
+/**
+ * #1883 — tests only: with `CAELO_TEST_BUILD_PAUSE=<dir>`, the build stops
+ * once, before its transaction number `CAELO_TEST_BUILD_PAUSE_AT` commits
+ * (2 when unset: the end of its first page batch), writes its pid to
+ * `<dir>/paused` and goes on when `<dir>/resume` exists, so a test can write
+ * to the site in the middle of a build, or kill it mid-transaction (3: the
+ * end of the second batch, which wrote the first batch's record rows).
+ */
+let pausedForTest = false;
+async function pauseForTest(transaction: number): Promise<void> {
+  const dir = process.env.CAELO_TEST_BUILD_PAUSE;
+  if (!dir || pausedForTest) return;
+  if (transaction !== Number(process.env.CAELO_TEST_BUILD_PAUSE_AT ?? "2")) return;
+  pausedForTest = true;
+  await Bun.write(join(dir, "paused"), String(process.pid));
+  while (!(await Bun.file(join(dir, "resume")).exists())) await Bun.sleep(25);
 }
 
 main()
@@ -279,6 +326,10 @@ main()
       ...(e instanceof RecordUnreadableError ? { recordUnreadable: { pageId: e.pageId } } : {}),
       // #1882 — the admin words the SEO refusal.
       ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
+      // #1883 — stopped between two chunks: the next Stage continues.
+      ...(e instanceof BuildStopped
+        ? { stopped: { pagesDone: e.pagesDone, pagesTotal: e.pagesTotal } }
+        : {}),
     });
     process.exit(1);
   });
