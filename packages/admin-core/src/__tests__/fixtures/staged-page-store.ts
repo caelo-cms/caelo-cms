@@ -68,8 +68,10 @@ export async function seedStoredPages(
       AS x(page_id uuid, source_hash text, facts_hash text, audit_hash text, placements jsonb)`;
 }
 
-/** Empties the store: its rows and every Stage's facts sets. */
+/** Empties the store: its rows, every Stage's facts sets and its chrome parts. */
 export async function clearStagedPageStore(tx: Tx): Promise<void> {
   await tx`DELETE FROM stage_page_facts`;
   await tx`DELETE FROM stage_page_fact_sets`;
+  await tx`DELETE FROM stage_chrome_parts`;
+  await tx`DELETE FROM stage_chrome_part_sets`;
 }

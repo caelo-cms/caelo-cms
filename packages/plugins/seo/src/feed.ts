@@ -31,6 +31,7 @@ import type {
   PluginAuditFinding,
   PluginContextTier1,
 } from "@caelo-cms/plugin-sdk";
+import { withWholePages } from "@caelo-cms/plugin-sdk";
 import { type FeedRunContext, pageAuditFindings, type TopicLink } from "./checks/index.js";
 import { AUDIT_RULES } from "./rule-sets.js";
 import { AUTHOR_REFS_TABLE, authorPathsOf } from "./schema/data-rules.js";
@@ -134,7 +135,9 @@ function mergeRows(
 
 /** The content-feed handler (`contentFeed.operation`). */
 export async function seoFeed(ctx: Ctx, raw: unknown): Promise<ContentFeedAnswer> {
-  const args = raw as ContentFeedArgs;
+  // S3 (#1876): the rules judge each page as a whole (one H1, the heading
+  // order, a few findings per rule and page), its layout's parts included.
+  const args = withWholePages(raw as ContentFeedArgs);
   const index = feedPageIndex(args);
   const run = await runContext(ctx, args);
   const findings: (PluginAuditFinding & { pageId: string })[] = [];

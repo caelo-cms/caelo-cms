@@ -206,6 +206,8 @@ function call(
       pluginTexts: { sources: [], failed: [] },
     },
     more: null,
+    chrome: {},
+    chromeChanges: [],
     ...rest,
   };
 }

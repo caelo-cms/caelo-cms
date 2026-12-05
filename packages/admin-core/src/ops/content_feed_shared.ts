@@ -29,7 +29,11 @@ export const deliveryRow = z
     pageId: uuid,
     sourceHash: hash,
     itemHash: hash,
-    receivedHash: hash,
+    /**
+     * What the plugin received: the hash of the page's own facts, then
+     * (S3, #1876), when it reads them, a dot and its chrome's key.
+     */
+    receivedHash: z.string().regex(/^[0-9a-f]{64}(\.[0-9a-f]{64})?$/),
     digest: hash,
   })
   .strict();

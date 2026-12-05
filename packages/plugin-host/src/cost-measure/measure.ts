@@ -442,6 +442,7 @@ async function stagePass(
       pageId: p.pageId,
       ...(details.has("output") ? { output: p.output } : {}),
       ...(details.has("audit") ? { audit: p.audit } : {}),
+      ...(details.has("output") || details.has("audit") ? { chrome: p.chrome } : {}),
       ...(details.has("settings")
         ? { settings: { page: null, modules: {}, contentInstances: {} } }
         : {}),
@@ -474,6 +475,21 @@ async function stagePass(
       publishedPageCount: total,
       run: inputs,
       more,
+      // S3 (#1876): the parts the call's pages name, with the details subscribed.
+      chrome:
+        details.has("output") || details.has("audit")
+          ? Object.fromEntries(
+              Object.entries(model.chrome).map(([hash, part]) => [
+                hash,
+                {
+                  hash,
+                  ...(details.has("output") ? { output: part.output } : {}),
+                  ...(details.has("audit") ? { audit: part.audit } : {}),
+                },
+              ]),
+            )
+          : {},
+      chromeChanges: [],
     };
     const answer = await run(operation, feedContext(manifest, store, meter, "stage"), args);
     askedForPass ||= asksForPass(answer);
