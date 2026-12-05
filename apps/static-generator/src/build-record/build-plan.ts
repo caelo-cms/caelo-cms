@@ -117,8 +117,11 @@ export async function planBuild(
     readonly keyFacts: Readonly<Record<string, string>>;
     readonly listData: ListRenderData;
     readonly mediaSlugs: ReadonlyMap<string, string>;
-    /** Plugins whose region bakes data ({@link PlanNow.bakingPlugins}). */
-    readonly bakingPlugins: ReadonlySet<string>;
+    /**
+     * Epic #1893 — keys that changed beyond the journal: the declared
+     * sources of the imports this run stamped (record-io.ts `stampedImportKeys`).
+     */
+    readonly importKeys: readonly string[];
     /** Whether the output can take files over from the base build. */
     readonly canKeepFrom: (runId: string) => Promise<boolean>;
   },
@@ -149,7 +152,6 @@ export async function planBuild(
     listTypeSlugs: new Map([...args.listData.listTypes.values()].map((t) => [t.id, t.def.slug])),
     pageTypeSlugs: new Map([...args.listData.pageTypes.values()].map((t) => [t.id, t.def.slug])),
     mediaSlugs: args.mediaSlugs,
-    bakingPlugins: args.bakingPlugins,
     sortsBefore: (window, pageId) => {
       const page = args.listData.pages.get(pageId);
       return (
@@ -167,7 +169,10 @@ export async function planBuild(
     base: loaded?.base ?? null,
     recorded: loaded?.recorded ?? new Map(),
     now,
-    changes,
+    changes:
+      args.importKeys.length === 0
+        ? changes
+        : { ...changes, keys: [...changes.keys, ...args.importKeys] },
     reader: recordReader(tx, args.targetId),
   });
   return {

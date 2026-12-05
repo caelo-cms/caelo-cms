@@ -114,12 +114,14 @@ function page(p: PageInput): ContentFeedPage {
       moduleId: HEADER,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
     })),
     texts: (p.texts ?? []).map(([text, moduleId]) => ({
       text,
       moduleId,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
       source: "text",
     })),
     headings: [],
@@ -162,6 +164,7 @@ function page(p: PageInput): ContentFeedPage {
       contentInstanceId: null,
       zone: "layout",
       pluginSlug: null,
+      pluginSource: null,
     })),
   } as unknown as PageOutputFacts;
   return {
@@ -358,7 +361,7 @@ describe("the content-feed handler on a language group", () => {
     const ctx = new Proxy(
       {
         // The host's read rule applies (#1536): a read no index drives throws.
-        adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+        adminQuery: indexCheckedQuery(plugin, "tables", {
           list: async (table: string, filter: unknown) => {
             reads.push({ table, filter });
             return [];

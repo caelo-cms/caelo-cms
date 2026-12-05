@@ -1,7 +1,7 @@
 {
   "slug": "consent-manager",
-  "version": "0.3.0",
-  "declarationsDigest": "1931b35e1755a43e2e41c3b00e0ade0069bc159c874e0e8af4ec5b8b1f2762b7",
+  "version": "0.4.0",
+  "declarationsDigest": "4058f4202c72b72a7669c12168a93108b4a9dc50201d47a950fd5dbeb6fa8e54",
   "handlers": [
     {
       "handler": "consent_feed (modules)",

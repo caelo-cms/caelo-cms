@@ -11,6 +11,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  BACKEND_MEMORY_MB,
   type DatabaseMemory,
   GATEWAY_POOL_MAX,
   GATEWAY_ROLE_CONNECTION_LIMIT,
@@ -72,19 +73,21 @@ const defaultScaleOut = (provider: Exclude<BudgetProvider, "self-hosted">) =>
 /**
  * [admin instances, gateway instances, cms_admin pool per admin instance,
  * which half sized it]. #1772 — the default database tier's memory decides:
- * a db-f1-micro (614 MB) holds one admin instance next to eight gateway
- * instances, where its 100 connections alone allowed four and ten; Azure's
- * Standard_B2s (4 GiB) nine admin-side replicas, where its 429 connections
- * allowed thirty.
+ * a db-f1-micro (614 MB) holds one admin instance next to six gateway
+ * instances, where its 100 connections alone allowed four and ten; AWS's
+ * db.t4g.small (2 GiB) four admin instances with a pool of 4, where its
+ * connections allowed 5 (since adminPool is 37 MB); Azure's Standard_B2s
+ * (4 GiB) six admin-side replicas, where its 429 connections allowed
+ * thirty.
  */
 const EXPECTED: Record<
   Exclude<BudgetProvider, "self-hosted">,
   [number, number, number, "connections" | "memory"]
 > = {
-  gcp: [1, 8, 4, "memory"],
-  "gcp-firebase": [1, 8, 4, "memory"],
-  aws: [4, 10, 5, "connections"],
-  azure: [9, 10, 4, "memory"],
+  gcp: [1, 6, 4, "memory"],
+  "gcp-firebase": [1, 6, 4, "memory"],
+  aws: [4, 10, 4, "memory"],
+  azure: [6, 10, 6, "memory"],
 };
 
 describe("stack budgets at the default config", () => {
@@ -124,8 +127,8 @@ describe("stack budgets at the default config", () => {
       sharedBuffersMb: 128,
       headroomMb: 154,
       backendsMb: 332,
-      reservedMb: 202,
-      adminPoolsMb: 128,
+      reservedMb: 182,
+      adminPoolsMb: 148,
       unassignedMb: 2,
     });
   });
@@ -162,7 +165,7 @@ describe("stack budgets at the default config", () => {
         stagingGatewayMaxInstances: 1,
       }),
     ).toThrow(
-      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier with at least 1950 MB of memory\.$/,
+      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier with at least 2142 MB of memory\.$/,
     );
     const set = stackScaleOut("gcp", {
       maxConnections: 100,
@@ -375,11 +378,12 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
           "caelo-budget-public-pool": "4",
         },
       });
-      // Eight of the gateways' ten: all ten would leave the admin no pool.
+      // Six of the gateways' ten: a seventh would leave the admin below its
+      // minimum pool.
       expect(stack.service(gateway)).toMatchObject({
-        maxInstances: 8,
+        maxInstances: 6,
         poolEnv: { CAELO_DB_PUBLIC_POOL_MAX: "2" },
-        budgetLabels: { "caelo-budget-max-instances": "8" },
+        budgetLabels: { "caelo-budget-max-instances": "6" },
       });
     }, 60_000);
 
@@ -424,7 +428,7 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
       // Only adminMaxInstances was set: the step does not tell the operator
       // to lower a gateway count they never touched.
       expect(stack.stderr).toContain(
-        "Lower adminMaxInstances to 1; the server then holds at most 8 gateway instances (gatewayMaxInstances; a count that is not set comes down by itself) next to it. Or choose a database tier with at least 1950 MB of memory.",
+        "Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances (gatewayMaxInstances; a count that is not set comes down by itself) next to it. Or choose a database tier with at least 2142 MB of memory.",
       );
       expect(stack.stderr).not.toContain("and gatewayMaxInstances to");
       // Two instances kept warm where the tier holds one: Cloud Run would
@@ -524,7 +528,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     // searchVIU, 2026-12-01: maxScale 5, no pool env, ten gateway instances.
     const live = liveScaleOut("gcp-firebase", running(f1Micro, { admin: at(5), gateway: at(10) }));
     expect(live.adminMaxInstances).toBe(1);
-    expect(live.gatewayMaxInstances).toBe(8);
+    expect(live.gatewayMaxInstances).toBe(6);
     expect(live.stagingGatewayMaxInstances).toBe(1);
     expect(live.env.admin).toEqual([
       { name: "CAELO_DB_POOL_MAX", value: "4" },
@@ -541,7 +545,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
       how: "follows",
       record: "1",
     });
-    expect(live.settings.gatewayMaxInstances).toMatchObject({ value: 8, was: 10, how: "follows" });
+    expect(live.settings.gatewayMaxInstances).toMatchObject({ value: 6, was: 10, how: "follows" });
     expect(live.settings.adminPool).toMatchObject({ value: 4, was: null, how: "set" });
     expect(live.recordLabels).toEqual({
       admin: {
@@ -549,7 +553,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
         "caelo-budget-pool": "4",
         "caelo-budget-public-pool": "4",
       },
-      gateway: { "caelo-budget-max-instances": "8" },
+      gateway: { "caelo-budget-max-instances": "6" },
     });
   });
 
@@ -581,7 +585,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
   });
 
   it("an install an update lowered comes back up when its database grows", () => {
-    // db-f1-micro: one instance, pools of 4, eight gateway instances.
+    // db-f1-micro: one instance, pools of 4, six gateway instances.
     const lowered = liveScaleOut("gcp", running(f1Micro, { admin: at(5), gateway: at(10) }));
     // The Owner moves the instance to a larger machine type; the next
     // update reads the same services with their records.
@@ -589,7 +593,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     expect([grown.adminMaxInstances, grown.gatewayMaxInstances]).toEqual([4, 10]);
     expect(grown.budget.adminPoolMax).toBe(5);
     expect(grown.settings.adminMaxInstances).toMatchObject({ value: 4, was: 1, how: "follows" });
-    expect(grown.settings.gatewayMaxInstances).toMatchObject({ value: 10, was: 8, how: "follows" });
+    expect(grown.settings.gatewayMaxInstances).toMatchObject({ value: 10, was: 6, how: "follows" });
     expect(grown.settings.adminPool).toMatchObject({ value: 5, was: 4, how: "follows" });
     // … and what a fresh install on that machine type deploys.
     const fresh = stackScaleOut("gcp", {
@@ -600,7 +604,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     expect(grown.recordLabels).toEqual(fresh.recordLabels);
     // Back on the small one, it comes down again.
     const shrunk = liveScaleOut("gcp", leftBy(f1Micro, grown));
-    expect([shrunk.adminMaxInstances, shrunk.gatewayMaxInstances]).toEqual([1, 8]);
+    expect([shrunk.adminMaxInstances, shrunk.gatewayMaxInstances]).toEqual([1, 6]);
     expect(shrunk.settings.adminMaxInstances.how).toBe("follows");
   });
 
@@ -613,7 +617,8 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     );
     expect(live.adminMaxInstances).toBe(1);
     expect(live.settings.adminMaxInstances).toMatchObject({ owner: "operator", how: "kept" });
-    // 41 connections would fit the one instance; it gets the pool of four.
+    // The splits would hand the one instance 38 connections (its memory's
+    // share; 41 by the connections alone); it gets the pool of four.
     expect(live.budget.adminPoolMax).toBe(5);
     expect(live.budget.limitedBy).toBe("ceiling");
     expect(live.env.admin[0]).toEqual({ name: "CAELO_DB_POOL_MAX", value: "5" });
@@ -718,7 +723,7 @@ describe("#1772 — what an upgrade brings a running install to", () => {
       record: "operator",
     });
     expect(own.budget.adminPoolMax).toBe(12);
-    expect(own.budget.memory?.adminPoolsMb).toBe(12 * 32);
+    expect(own.budget.memory?.adminPoolsMb).toBe(12 * BACKEND_MEMORY_MB.adminPool);
     expect(own.env.admin[0]).toEqual({ name: "CAELO_DB_POOL_MAX", value: "12" });
     // More than the server holds for four instances: replaced.
     const over = liveScaleOut("gcp", running(roomy, { admin: at(4, "4"), pool: at(12, "5") }));
@@ -790,6 +795,6 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     expect(connections.neededConnections).toBe(36);
     const memory = refusalOf(running({ memoryMb: 300, sharedBuffersMb: 64 }));
     expect(memory.half).toBe("memory");
-    expect(memory.neededBackendsMb).toBe(260);
+    expect(memory.neededBackendsMb).toBe(280);
   });
 });

@@ -201,6 +201,8 @@ export function anchorDocuments(
     // there: the search resolves it to whatever page is there when the
     // visitor searches, so a page published or created at that address
     // later is named without the linking page being delivered again.
+    // A link among a plugin's page data (a page-data region) is no anchor:
+    // the page's text there is not counted either (rules.ts textMayCount).
     if (link.path === null || link.pluginSlug !== null) continue;
     const target = canonicalSitePath(link.path);
     const text = normalizeAnchorText(link.text);

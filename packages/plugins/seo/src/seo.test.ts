@@ -51,10 +51,24 @@ describe("seo plugin definition", () => {
       expect(manifest.operations).toContain(tool.operationName);
   });
 
+  it("is manifest format 2 with admin-only tables (epic #1893)", () => {
+    const manifest = pluginManifest.parse(manifestFromDefinition(seo));
+    expect(manifest.manifestFormat).toBe(2);
+    const tables = Object.entries(manifest.tables ?? {});
+    expect(tables.map(([name]) => name).sort()).toEqual([
+      "author_refs",
+      "feed_marks",
+      "page_index",
+      "type_mappings",
+    ]);
+    // Unchanged behaviour: every table keeps its draft, as before #1893.
+    for (const [, decl] of tables) expect(decl.direction).toEqual({ adminOnly: { draft: true } });
+  });
+
   it("has no visitor-facing surface", () => {
     const manifest = manifestFromDefinition(seo);
     expect(manifest.publicOperations ?? []).toEqual([]);
-    expect(Object.keys(manifest.schema)).toEqual([]);
+    expect(manifest.listSources ?? []).toEqual([]);
   });
 });
 

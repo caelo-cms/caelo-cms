@@ -70,7 +70,6 @@ import {
   readPublishedRegistry,
   setUnpublishedRegistry,
 } from "./published-state.js";
-import { withoutRemovedDeclarations } from "./removed-declarations.js";
 
 /** How stale the gateway's view of the registry may get. Matches the gateway's settings TTL. */
 export const SYNC_TTL_MS = 5_000;
@@ -440,9 +439,7 @@ async function attachRuntimeAuthored(
   if (externalArtifactDigest(artifact?.manifest_json, source) !== approval.artifactDigest) {
     throw new Error("ExternalPluginArtifactMismatch");
   }
-  // #1845 — a release that still declares a field #1843 removed runs
-  // without it: its visitor operations keep answering (removed-declarations.ts).
-  const manifest = pluginManifest.parse(withoutRemovedDeclarations(artifact?.manifest_json));
+  const manifest = pluginManifest.parse(artifact?.manifest_json);
   if (manifest.tier !== 2) throw new Error("ExternalPluginRejected: not a tier-2 manifest");
   const definition = declarativeDefinition(manifest);
   if (definition.slug !== row.slug || definition.version !== row.version) {

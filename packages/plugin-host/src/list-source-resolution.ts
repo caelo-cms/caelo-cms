@@ -44,6 +44,7 @@ import {
 } from "./dispatch.js";
 import { overlayListSources } from "./list-source-overlays.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
+import { resolvePreviewPageData } from "./page-data/preview.js";
 import {
   checkPluginMedia,
   checkPluginValue,
@@ -140,6 +141,9 @@ export function checkListSourceEntries(
  * @param pageIds pages being rendered in this pass.
  * @param pageUrlStyle the serving target's page URL style, handed to the
  *   plugin so the page links it lists equal the canonical URLs (#590).
+ * @param pageData "read": the editor preview, which also reads the
+ *   declared sources (epic #1893, page-data/preview.ts); "skip": a build,
+ *   which reads them in its own transaction (page-batch.ts).
  * @returns the entries each page may iterate, in the page's variant
  *   (#1323, `list-source-overlays.ts`), their values checked for the page
  *   (#1729, `plugin-values.ts`). Empty when no active plugin offers any —
@@ -149,10 +153,20 @@ export async function resolveListSources(
   pageIds: ReadonlyArray<string>,
   scope: RenderScope,
   pageUrlStyle: PageUrlStyle,
+  pageData: "read" | "skip",
 ): Promise<ResolvedListSources> {
-  return checkSourceValues(
+  const answered = await checkSourceValues(
     await overlayListSources(await sourceEntriesOf(pageIds, scope, pageUrlStyle), scope),
   );
+  if (pageData === "skip") return answered;
+  // Epic #1893 — declared sources are data: read, never answered by code.
+  const declared = await resolvePreviewPageData(pageIds, scope, pageUrlStyle);
+  if (declared.size === 0) return answered;
+  const out = new Map<string, Readonly<Record<string, PluginSourceEntry[]>>>(answered);
+  for (const [pageId, bySource] of declared) {
+    out.set(pageId, { ...(out.get(pageId) ?? {}), ...bySource });
+  }
+  return out;
 }
 
 /**

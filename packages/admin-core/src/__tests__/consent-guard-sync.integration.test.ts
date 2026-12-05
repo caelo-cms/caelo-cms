@@ -102,7 +102,7 @@ async function mainGuards(): Promise<{ status: string; category_key: string }[]>
  */
 async function offered(chatBranchId: string | null): Promise<string[]> {
   const page = "00000000-0000-4000-8000-000000001214";
-  const sources = await resolveListSources([page], { chatBranchId }, "directory");
+  const sources = await resolveListSources([page], { chatBranchId }, "directory", "skip");
   return (sources.get(page)?.consent_categories ?? []).map((c) => c.id);
 }
 

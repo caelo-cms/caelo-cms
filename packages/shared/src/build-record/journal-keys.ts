@@ -17,9 +17,11 @@
  * - `fullBuild` — rendered in a way the record cannot follow (a plugin's
  *   activation, version or permissions): the change builds every page and
  *   names its cause.
- * - `plugin` — a plugin's own data: it reaches a page only through the
- *   plugin's render points, so the key names the table and the planner asks
- *   whether the last build's render points read it.
+ * - `plugin` — a plugin's own data: it reaches a page through the plugin's
+ *   render points, so the key names the table and the planner asks whether
+ *   the last build's render points read it, and through the plugin's
+ *   declared sources, whose readers the Stage's drain names by the changed
+ *   rows' keys (epic #1893).
  * - `siteFiles` — only the site-wide files (redirects, static files): they
  *   are written again at every Stage from their tables.
  * - `none` — not rendered, with the reason.
@@ -205,11 +207,10 @@ export function changeKeys(change: StageJournalChange): StageChangeMeaning {
           : change.kind === "plugin_file"
             ? "caelo_private_files"
             : (change.table.split(".")[1] ?? change.table);
-      // Review of #1927 — the pages that carry the plugin's region follow
-      // any change to its data, whatever its render points noted.
-      return {
-        keys: [pluginTableKey(change.pluginId, table), readKey.placeholder(change.pluginId)],
-      };
+      // Epic #1893 — the pages that show a declared source over the table
+      // follow its rows by their keys: the Stage's drain reads the changed
+      // rows' key values (plugin-host `declaredSourceChangeKeys`).
+      return { keys: [pluginTableKey(change.pluginId, table)] };
     }
     case "page":
       if (PRECISE_KINDS[change.kind as JournalKind] === undefined)

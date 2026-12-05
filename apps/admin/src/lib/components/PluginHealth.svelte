@@ -36,8 +36,16 @@
       consumerRebuild?: { resumable: boolean; since: string } | null;
       /** #1728 — workers a live server keeps off the schedule (their cron does not parse). */
       unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
-      /** #1845 — its running release declares fields Caelo removed; it runs without them. */
-      runsWithout: { declarations: string[]; reason: string } | null;
+      /** Epic #1893 — its collect and both tables, per environment. */
+      collectTables?: {
+        table: string;
+        environment: "live" | "staging";
+        lastFull: string | null;
+        backlog: number;
+        cappedAt: string | null;
+        lastError: string | null;
+        lastErrorAt: string | null;
+      }[];
       callCost: {
         since: string | null;
         calls: number;
@@ -57,6 +65,11 @@
       unreported: "Starting",
       not_running: "Not running",
     }[health.state],
+  );
+
+  /** Epic #1893 — the tables with something to report: a failed collect, rows left outside, a closed door. */
+  const tableProblems = $derived(
+    (health.collectTables ?? []).filter((t) => t.lastError || t.backlog > 0 || t.cappedAt),
   );
 
   /** A duration in the unit a person reads it in. */
@@ -130,11 +143,6 @@
       </ul>
     </div>
   {/if}
-  {#if health.runsWithout}
-    <p class="max-w-md text-xs text-red-700 dark:text-red-400" data-testid="plugin-health-runs-without-{slug}">
-      Runs without part of its release, so Publish live refuses: {health.runsWithout.reason}
-    </p>
-  {/if}
   {#if health.consumerRebuild}
     <p class="max-w-md text-xs text-muted-foreground" data-testid="plugin-health-rebuild-{slug}">
       Rebuilding what it derives from the site (last progress {new Date(health.consumerRebuild.since).toLocaleString()}).
@@ -147,6 +155,24 @@
       {new Date(health.consumerBackoff.nextRetryAt).toLocaleTimeString()}. Nothing is lost, and other plugins keep
       running. Last error: <code class="break-all">{health.consumerBackoff.lastError}</code>
     </p>
+  {/if}
+  {#if tableProblems.length > 0}
+    <ul class="max-w-md list-disc space-y-1 pl-5 text-xs text-amber-700 dark:text-amber-400" data-testid="plugin-health-tables-{slug}">
+      {#each tableProblems as t (t.table + t.environment)}
+        <li>
+          <span class="font-mono">{t.table}</span> ({t.environment === "live" ? "live site" : "test data"}):
+          {#if t.lastError}
+            collecting visitor entries failed at {t.lastErrorAt ? new Date(t.lastErrorAt).toLocaleString() : "an unknown time"};
+            it tries again within minutes. <code class="break-all">{t.lastError}</code>
+          {:else if t.backlog > 0}
+            {t.backlog} visitor entries are still waiting to be collected.
+          {/if}
+          {#if t.cappedAt}
+            The daily limit was reached at {new Date(t.cappedAt).toLocaleTimeString()}; visitors were told to try again tomorrow.
+          {/if}
+        </li>
+      {/each}
+    </ul>
   {/if}
   {#if health.callCost.calls > 0}
     <details class="text-xs" data-testid="plugin-health-cost-{slug}">

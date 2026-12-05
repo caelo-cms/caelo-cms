@@ -92,9 +92,15 @@ const plugin = definePlugin({
   slug: PLUGIN_SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { links: { label: "text", data: "jsonb", variant: "text", replaces: "text" } },
-  requestedCapabilities: ["cms_admin_schema", "link_resolve"],
+  manifestFormat: 2,
+  tables: {
+    links: {
+      description: "Link values, site-wide or a language's own version.",
+      columns: { label: "text", data: "jsonb", variant: "text", replaces: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: ["link_resolve"],
   linkResolveOperation: "resolve",
   linkResolveReads: { tables: [] },
   linkLocationsOperation: "link_locations",

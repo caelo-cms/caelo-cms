@@ -154,6 +154,11 @@ export interface SeoPagesContext {
    * 1): self-canonical, `noindex` and out of the sitemap unless indexable.
    */
   followUp?: { readonly page: number; readonly indexable: boolean };
+  /**
+   * Epic #1893 — false when the build knows the page carries no page-data
+   * region: its plugin fingerprint is null without reading the page.
+   */
+  hasSourceRegions?: boolean;
 }
 
 /** The SEO pass of one build, prepared once and applied page batch by page batch. */
@@ -643,7 +648,7 @@ export async function prepareSeoPass(args: {
           legacyFingerprints: { 1: pageContentFingerprintV1({ ...shown, title: bundle.title }) },
           // What the plugins baked into it (comments): the same digest the
           // plugin-data build takes from the live file it re-bakes.
-          pluginFingerprint: pluginRegionsDigest(p.html),
+          pluginFingerprint: p.hasSourceRegions === false ? null : pluginRegionsDigest(p.html),
           title: headTitle,
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,

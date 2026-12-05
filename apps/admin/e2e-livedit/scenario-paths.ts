@@ -59,16 +59,18 @@ const PLUGIN_RUNTIME = [
   "packages/plugin-sandbox/**",
   "packages/plugin-component-kit/**",
   `${A}/ops/plugins/**`,
-  `${A}/ops/plugin-data.ts`,
   `${A}/plugin-data/**`,
   `${A}/ai/plugin-*.ts`,
   `${A}/ai/tools/activate-plugin.ts`,
-  `${A}/ai/tools/add-plugin-to-page.ts`,
   `${A}/ai/tools/list-plugins.ts`,
   `${A}/ai/tools/plugin-lifecycle-tools.ts`,
   `${A}/ai/tools/_plugin-write-hints.ts`,
   `${ADMIN}/lib/server/plugin-*.ts`,
   `${SHARED}/plugin-preview.ts`,
+  // Epic #1893 — a plugin's tables (constants, region grammar) and the
+  // renderer of its page-data regions.
+  `${SHARED}/plugin-tables.ts`,
+  `${SHARED}/page-data-regions.ts`,
 ] as const;
 
 /** Lists, list types and page types (epic #1107). */
@@ -533,9 +535,11 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/platform_health.ts`,
   `${A}/email/**`,
   `${A}/ops/email_config*.ts`,
-  // The public mail outboxes' drain (#1337): system-only ops on the
-  // scheduler tick, which no chat reaches.
-  `${A}/ops/mail_outbox.ts`,
+  // Epic #1893 (#1896) — declared mails: the site's frame and templates,
+  // the gateways' mail settings and deliveries. No scenario sends a mail.
+  `${A}/ops/mail/**`,
+  `${SHARED}/mail-html.ts`,
+  `${SHARED}/mail-release.ts`,
   `${A}/release-check-worker.ts`,
   `${A}/password.ts`,
   `${A}/csrf.ts`,

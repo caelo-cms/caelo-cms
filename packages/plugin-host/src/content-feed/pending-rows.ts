@@ -17,6 +17,7 @@
 import { BULK_WRITE_MAX, type ContentFeedAnswer, type ContentFeedRow } from "@caelo-cms/plugin-sdk";
 import { execute, joinHeldTransaction } from "@caelo-cms/query-api";
 import { hostInfra, hostSystemActorId, type LoadedPlugin, loadedPlugins } from "../dispatch.js";
+import { approvedWriteRefusal } from "../tables/approved-writes.js";
 import { urlTableRole } from "../url-tables.js";
 import { feedAdminQuery } from "./reader.js";
 import { matching } from "./row-keys.js";
@@ -26,11 +27,21 @@ export type TableWrites = NonNullable<ContentFeedAnswer["rows"]>[string];
 
 /** Why a table may not take an answer's rows, or null. */
 function tableRefusal(plugin: LoadedPlugin, table: string, write: TableWrites): string | null {
-  if (!Object.hasOwn(plugin.definition.adminSchema ?? {}, table))
-    return `plugin "${plugin.slug}" answered rows of "${table}", which is not a table of its private storage (adminSchema) — answer rows of a declared table`;
+  const decl = plugin.definition.tables[table];
+  if (!decl)
+    return `plugin "${plugin.slug}" answered rows of "${table}", which is not one of its tables — answer rows of a declared table`;
   const urls = plugin.definition.urlTables;
   if (urls && urlTableRole(urls, table) !== null)
     return `plugin "${plugin.slug}" answered rows of "${table}", one of its URL tables, whose every write is checked against the site's addresses — write it from a chat tool, one row at a time`;
+  // Epic #1893 — refused when the answer is kept, not only at the commit.
+  const approval = approvedWriteRefusal({
+    plugin,
+    table,
+    decl,
+    invocation: { origin: "feed" },
+    call: "content-feed answer rows",
+  });
+  if (approval) return approval;
   const deletes = write.delete ?? [];
   const columns = Object.keys(deletes[0] ?? {})
     .sort()

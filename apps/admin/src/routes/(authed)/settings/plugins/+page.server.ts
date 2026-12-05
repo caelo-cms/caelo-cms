@@ -5,9 +5,11 @@
  * Tier 1 (core, signed) and Tier 2 (AI-authored, sandboxed) listed
  * separately; Approve / Disable / Reject / Re-enable / Reapprove
  * actions per row. Activate orchestrates prepare → provision → commit
- * with a public-schema rollback on commit failure.
+ * with a public-schema rollback on commit failure. The Owner also holds a
+ * plugin to fewer emails a day than approved with it (#1735).
  */
 
+import { describeError, type PluginMailCapEntry } from "@caelo-cms/admin-core";
 import { externalArtifactDigest, loadActivatedPlugin } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { error, fail } from "@sveltejs/kit";
@@ -53,8 +55,6 @@ interface PluginRow {
     consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
     consumerRebuild?: { resumable: boolean; since: string } | null;
     unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
-    /** #1845 — its running release declares fields Caelo removed; it runs without them. */
-    runsWithout: { declarations: string[]; reason: string } | null;
     callCost: {
       since: string | null;
       calls: number;
@@ -110,7 +110,12 @@ export const load: PageServerLoad = async ({ locals }) => {
   const tier2Failed = plugins.filter((p) => p.tier === 2 && p.status === "draft");
   const tier2Disabled = plugins.filter((p) => p.tier === 2 && p.status === "disabled");
   const tier2Rejected = plugins.filter((p) => p.tier === 2 && p.status === "rejected");
+  // #1735 — each plugin's daily mail cap: the approved one and the Owner's.
+  const caps = await execute(registry, adapter, locals.ctx, "plugins.list_mail_caps", {});
+  if (!caps.ok)
+    error(500, `Could not read the plugins' daily mail caps: ${describeError(caps.error)}`);
   return {
+    mailCaps: (caps.value as { plugins: PluginMailCapEntry[] }).plugins,
     tier1,
     tier2Active,
     tier2AwaitingActivation,
@@ -280,4 +285,33 @@ export const actions: Actions = {
     if (!r.ok) return fail(400, { error: r.error.kind });
     return { ok: true, message: `Revalidated ${slug}.` };
   },
+  // #1735 — hold one plugin to fewer mails a day than approved with it, or stop doing so.
+  setMailCap: async ({ request, locals }) => mailCapAction(request, locals, "set"),
+  clearMailCap: async ({ request, locals }) => mailCapAction(request, locals, "clear"),
 };
+
+/** Sets or clears the Owner's daily mail cap of one plugin (`plugins.set_mail_cap`). */
+async function mailCapAction(request: Request, locals: App.Locals, mode: "set" | "clear") {
+  requirePermission(locals, "settings.write");
+  const form = await request.formData();
+  const pluginId = String(form.get("pluginId") ?? "");
+  const raw = String(form.get("dailyCap") ?? "").trim();
+  const dailyCap = mode === "clear" ? null : Number(raw);
+  if (dailyCap !== null && (raw === "" || !Number.isInteger(dailyCap))) {
+    return fail(400, { error: "Enter a whole number of emails a day." });
+  }
+  const { adapter, registry } = getQueryContext();
+  const r = await execute(registry, adapter, locals.ctx, "plugins.set_mail_cap", {
+    pluginId,
+    dailyCap,
+  });
+  if (!r.ok) return fail(400, { error: describeError(r.error) });
+  const { plugin } = r.value as { plugin: PluginMailCapEntry };
+  return {
+    ok: true,
+    message:
+      dailyCap === null
+        ? `${plugin.slug} may again send the ${plugin.effectiveDailyCap} emails a day approved with it.`
+        : `${plugin.slug} now sends at most ${dailyCap} emails a day.`,
+  };
+}

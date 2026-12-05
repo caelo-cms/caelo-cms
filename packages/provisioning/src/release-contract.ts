@@ -23,8 +23,14 @@
  * Raise it when a release depends on a migration or runtime change that
  * an older install has not been through (the expand/contract rule only
  * guarantees N-1 → N).
+ *
+ * 0.12.25 (epic #1893 parts B + C): that release ships the Owner's
+ * approval of a shipped plugin's new manifest before the install (#1894,
+ * PR #1901). Parts B + C move every shipped plugin to manifest format 2,
+ * so an install from an older release would stop every plugin whose
+ * manifest changed on the live site after the update.
  */
-export const RELEASE_MIN_FROM_VERSION = "0.10.0";
+export const RELEASE_MIN_FROM_VERSION = "0.12.25";
 
 /**
  * Repo-relative paths (a trailing `/` means "everything below") whose

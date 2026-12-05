@@ -1,7 +1,7 @@
 {
   "slug": "international-site",
   "version": "0.2.0",
-  "declarationsDigest": "35704c4cddbf4344c0cee542bffa53b78c6ffaa7318cf4dd9d80a960c4e46dc8",
+  "declarationsDigest": "9ce05678b1cbf7f4d000541adcdbf2658f9bdbc2d085158fde404e8c1d8d336a",
   "handlers": [
     {
       "handler": "content_feed (pages)",
@@ -23,7 +23,7 @@
       "handler": "content_feed (draft_pages)",
       "small": {
         "pages": 50,
-        "calls": 2,
+        "calls": 3,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -32,7 +32,7 @@
       },
       "large": {
         "pages": 5000,
-        "calls": 26,
+        "calls": 27,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -45,7 +45,7 @@
       "handler": "content_feed (draft_content)",
       "small": {
         "pages": 50,
-        "calls": 5,
+        "calls": 6,
         "rows": 0,
         "largest": {
           "call": "list chrome_variants",
@@ -54,7 +54,7 @@
       },
       "large": {
         "pages": 5000,
-        "calls": 101,
+        "calls": 102,
         "rows": 0,
         "largest": {
           "call": "list chrome_variants",
@@ -67,7 +67,7 @@
       "handler": "content_feed (draft_modules)",
       "small": {
         "pages": 50,
-        "calls": 2,
+        "calls": 3,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -76,7 +76,7 @@
       },
       "large": {
         "pages": 5000,
-        "calls": 4,
+        "calls": 5,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -89,7 +89,7 @@
       "handler": "content_feed (draft_lists)",
       "small": {
         "pages": 50,
-        "calls": 4,
+        "calls": 5,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -98,7 +98,7 @@
       },
       "large": {
         "pages": 5000,
-        "calls": 4,
+        "calls": 5,
         "rows": 0,
         "largest": {
           "call": "list list_value_translations",
@@ -111,19 +111,19 @@
       "handler": "content_feed (draft_own)",
       "small": {
         "pages": 50,
-        "calls": 1,
+        "calls": 2,
         "rows": 0,
         "largest": {
-          "call": "list list_value_translations",
+          "call": "list page_variants",
           "rows": 0
         }
       },
       "large": {
         "pages": 5000,
-        "calls": 1,
+        "calls": 2,
         "rows": 0,
         "largest": {
-          "call": "list list_value_translations",
+          "call": "list page_variants",
           "rows": 0
         }
       },

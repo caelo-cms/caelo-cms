@@ -43,11 +43,12 @@ import {
   isDuplicatePendingError,
   resolveChatSessionId,
 } from "../_propose-helpers.js";
+import { manifestTableNames } from "./manifest-tables.js";
 
 /** What the manifest tells us a plugin will contribute once it runs. */
 interface ActivationManifest {
-  schema?: Record<string, unknown>;
-  adminSchema?: Record<string, unknown>;
+  /** Epic #1893 — the plugin's tables. */
+  tables?: Record<string, unknown>;
   urlContributions?: Array<{ slot: string }>;
   tools?: Array<{ name?: string }>;
   skills?: Array<{ slug?: string }>;
@@ -121,6 +122,7 @@ export const proposePluginActivationOp = defineOperation({
     }
 
     const manifest = (plugin.manifest_json ?? {}) as ActivationManifest;
+    const tableNames = manifestTableNames(manifest);
     const payload = {
       slug: input.slug,
       pluginId: plugin.id,
@@ -148,8 +150,8 @@ export const proposePluginActivationOp = defineOperation({
         cookies: p.cookies.map((c) => c.name),
       })),
       schemasProvisioned: [
-        ...Object.keys(manifest.schema ?? {}).map((t) => `cms_public.${t}`),
-        ...Object.keys(manifest.adminSchema ?? {}).map((t) => `cms_admin.${t}`),
+        ...tableNames.public.map((t) => `cms_public.${t}`),
+        ...tableNames.admin.map((t) => `cms_admin.${t}`),
       ],
       note:
         (manifest.urlContributions ?? []).length > 0

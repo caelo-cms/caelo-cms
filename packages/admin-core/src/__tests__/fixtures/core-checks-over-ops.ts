@@ -21,6 +21,7 @@ import {
   createCoreCheckRegistry,
   type LighthouseRunner,
 } from "../../quality/checks/registry.js";
+import { moduleContractAnswer } from "../../quality/checks/plugin-module-contract-source.js";
 import { structureSourcesFromOps } from "../../quality/checks/structure-sources.js";
 import type { JobReporter } from "../../reporting-jobs/job-reporter.js";
 
@@ -39,6 +40,7 @@ export function coreChecksOverOps(
       links: linkSourcesFromOps(registry, adapter, ctx, recorded),
       references: referenceSourcesOf(recorded),
       render: { failures: async () => ({ failures: [], total: 0 }) },
+      moduleContract: { copies: () => moduleContractAnswer(registry, adapter, ctx) },
     });
   };
 }

@@ -492,7 +492,7 @@ describe("runUpgraderJob", () => {
       expect.objectContaining({
         level: "warn",
         message:
-          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (none set before, which is Cloud Run's 100); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 8 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (none set before, which is Cloud Run's 100); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 6 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
       }),
     );
     const describe = step(

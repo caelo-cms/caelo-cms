@@ -67,6 +67,9 @@ const fixture = (op: "reset" | "file" | "suggest" | "fail" | "close", title = ""
   runBunInline(FIXTURE, { E2E_OP: op, E2E_TITLE: title });
 
 async function login(page: Page): Promise<void> {
+  // Each test signs in: the bucket allows 5 sign-ins per 5 minutes and IP,
+  // which this file and the specs beside it would use up together.
+  clearLoginRateBucket();
   await page.goto("/login");
   await page.getByLabel("Email").fill("dev-owner@example.com");
   await page.getByLabel("Password").fill("dev owner password");
@@ -78,7 +81,6 @@ const row = (page: Page, title: string) => page.getByRole("button", { name: new 
 
 test.describe("Detected bugs → Caelo team", () => {
   test.describe.configure({ mode: "serial" });
-  test.beforeAll(() => clearLoginRateBucket());
   test.beforeEach(() => fixture("reset"));
   test.afterAll(() => fixture("reset"));
 

@@ -134,7 +134,7 @@ export async function resolveVisitorConsentRule(): Promise<VisitorConsentRule | 
   ).adminQuery;
   if (!admin) {
     throw new Error(
-      `visitor consent: ${slug} has no published admin data (the cms_admin_schema grant)`,
+      `visitor consent: ${slug} has no handle on its released rows here (its consentProvider reads a publish: { when: "release" } table)`,
     );
   }
   const rows = await admin.list(declared.policyVersion.table, { limit: 1 });

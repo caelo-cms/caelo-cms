@@ -12,11 +12,8 @@
  *   - the active-plugin registry and, for runtime-authored plugins, their
  *     reviewed source and capability receipts (`published_plugins`,
  *     `published_plugin_grants`);
- *   - each plugin's declared `visitorProjection` of its private storage
- *     (`published_plugin_rows`), behind a READ-ONLY `ctx.adminQuery`;
- *   - and it writes the plugin op audit of visitor calls into
- *     `gateway_plugin_op_events`, which the admin reads back only as an
- *     untrusted hint (docs/dev/public-admin-boundary.md).
+ *   - the released columns of each plugin's `publish: { when: "release" }`
+ *     tables (`published_plugin_rows`), behind a READ-ONLY `ctx.adminQuery`.
  *
  * A host is in this mode exactly when its adapter has no cms_admin pool
  * (`adapter.hasAdminDatabase === false`) — there is no flag to forget.
@@ -24,12 +21,12 @@
  * {@link ProjectionNotPublishedError}, never an empty answer: "no plugin is
  * active" and "nobody told us yet" must not look alike.
  *
- * These reads (and the op-event insert) are fixed SQL run through the
- * adapter's `withPublicTransaction` as the `system` actor rather than
- * Query API ops: the gateway has no op registry for cms_public state, the
- * statements take no identifier from a caller, and RLS on every table
- * (cms_public 0280) still bounds what public_role can see or write. A
- * visitor call is audited by the op event this module writes.
+ * These reads are fixed SQL run through the adapter's
+ * `withPublicTransaction` as the `system` actor rather than Query API ops:
+ * the gateway has no op registry for cms_public state, the statements take
+ * no identifier from a caller, and RLS on every table (cms_public 0280)
+ * still bounds what public_role can see. A visitor call is recorded by the
+ * gateway's request log.
  */
 
 import { externalArtifactDigest } from "@caelo-cms/plugin-sandbox/artifact";
@@ -40,6 +37,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { sameValue } from "./private-storage.js";
+import { releaseProjectionOf } from "./tables/definition.js";
 
 /** A projection section the admin has not published yet (fresh install, upgrade in flight). */
 export class ProjectionNotPublishedError extends Error {
@@ -231,8 +229,8 @@ export async function readPublishedApprovalState(
 const projectedRow = z.record(z.string(), z.unknown());
 
 /**
- * The gateway's `ctx.adminQuery`: a READ-ONLY handle over the plugin's
- * declared `visitorProjection`. Same `list` surface as private storage
+ * The gateway's `ctx.adminQuery`: a READ-ONLY handle over the released
+ * columns of the plugin's `publish: { when: "release" }` tables. Same `list` surface as private storage
  * (equality filters, `orderBy`, `limit`, `since` on a projected
  * `created_at`), evaluated over the published main-line rows. Every write
  * throws — a visitor request never writes author data (CMS_REQUIREMENTS
@@ -242,8 +240,8 @@ export function makeProjectedAdminQuery(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
 ): PluginAdminQuery {
-  const projection = plugin.definition.visitorProjection ?? {};
-  const label = `ctx.adminQuery (visitor projection of "${plugin.slug}")`;
+  const projection = releaseProjectionOf(plugin.definition.tables);
+  const label = `ctx.adminQuery (released rows of "${plugin.slug}")`;
   const refuse = (method: string) => async (): Promise<never> => {
     throw new Error(
       `${label}.${method}: the public side cannot write private storage — write from a chat tool, the Owner panel, a worker or onActivate`,
@@ -251,14 +249,14 @@ export function makeProjectedAdminQuery(
   };
   const readOnlyList = (method: string) => async (): Promise<never> => {
     throw new Error(
-      `${label}.${method}: the public side reads the visitor projection with list (filtered, at most 1000 rows)`,
+      `${label}.${method}: the public side reads the released rows with list (filtered, at most 1000 rows)`,
     );
   };
   function columnsOf(table: string): Set<string> {
     const cols = projection[table];
     if (!cols) {
       throw new Error(
-        `${label}.list: table "${table}" is not in the plugin's visitorProjection — declare it there if visitor operations genuinely need it`,
+        `${label}.list: table "${table}" is not one of the plugin's publish: { when: "release" } tables — publish it there if visitor operations genuinely need it`,
       );
     }
     return new Set(["id", ...cols]);
@@ -272,7 +270,7 @@ export function makeProjectedAdminQuery(
       const { limit = 100, orderBy, orderDir = "asc", since, before, ...equals } = filter ?? {};
       for (const k of [...Object.keys(equals), ...(orderBy ? [orderBy] : [])]) {
         if (!columns.has(k)) {
-          throw new Error(`${label}.list: column "${k}" is not in visitorProjection.${table}`);
+          throw new Error(`${label}.list: column "${k}" is not a published column of ${table}`);
         }
       }
       for (const [k, v] of [
@@ -280,7 +278,9 @@ export function makeProjectedAdminQuery(
         ["before", before],
       ] as const) {
         if (v !== undefined && !columns.has("created_at")) {
-          throw new Error(`${label}.list: \`${k}\` needs created_at in visitorProjection.${table}`);
+          throw new Error(
+            `${label}.list: \`${k}\` needs created_at among ${table}'s published columns`,
+          );
         }
       }
       if (typeof limit !== "number" || limit <= 0 || limit > 1000) {
@@ -329,6 +329,7 @@ export function makeProjectedAdminQuery(
     insertMany: refuse("insertMany"),
     upsertMany: refuse("upsertMany"),
     deleteMany: refuse("deleteMany"),
+    collectNow: refuse("collectNow"),
   };
 }
 
@@ -338,44 +339,4 @@ function compareValues(a: unknown, b: unknown): number {
   if (b === null || b === undefined) return -1;
   if (typeof a === "number" && typeof b === "number") return a - b;
   return String(a) < String(b) ? -1 : 1;
-}
-
-/**
- * The gateway's plugin op audit (#635): one row per successful visitor
- * call of a declared baked-data trigger (#1338: no row for any other call,
- * which nobody reads), in cms_public. The admin reads it back only for the plugin-data
- * build (#1155), and treats every row as an UNTRUSTED hint: a page id
- * counts only for a declared baked-data trigger of a plugin the admin runs
- * and a page that exists (admin-core `plugin-data/visitor-hints.ts`). The operator's audit trail of authoring actions
- * stays in cms_admin, where the public side cannot forge rows (#763 L7).
- */
-export async function emitPublicPluginOpEvent(
-  infra: PluginHostInfra,
-  args: {
-    readonly pluginId: string;
-    readonly actorId: string;
-    readonly operation: string;
-    readonly inputHash: string;
-    readonly entityId: string | null;
-    /** #1155 — the page a declared baked-data trigger named (an untrusted hint for the admin). */
-    readonly pageId: string | null;
-  },
-): Promise<void> {
-  await infra.adapter.withPublicTransaction(
-    {
-      actorId: args.actorId,
-      actorKind: "plugin",
-      pluginId: args.pluginId,
-      requestId: `plugin-op-event-${args.operation}`,
-    },
-    async (tx) => {
-      await tx.execute(sql`
-        INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, entity_id,
-                                              page_id)
-        VALUES (${args.pluginId}::uuid, ${args.operation}, ${args.inputHash}, true,
-                ${args.entityId === null ? null : sql`${args.entityId}::uuid`},
-                ${args.pageId === null ? null : sql`${args.pageId}::uuid`})
-      `);
-    },
-  );
 }

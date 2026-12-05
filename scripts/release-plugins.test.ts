@@ -69,9 +69,15 @@ describe("#1894 — the shipped plugins in the release manifest", async () => {
       slug: "fed",
       version: "1.0.0",
       tier: 1,
-      schema: {},
-      adminSchema: { rows: { page_id: "text" } },
-      requestedCapabilities: ["cms_admin_schema", "page_output"],
+      manifestFormat: 2,
+      tables: {
+        rows: {
+          description: "One row per page.",
+          columns: { page_id: "text" },
+          direction: { adminOnly: { draft: true } },
+        },
+      },
+      requestedCapabilities: ["page_output"],
       contentFeed: {
         operation: "feed",
         subscriptions: [{ name: "pages", feed: "stage", items: "pages" }],
@@ -95,7 +101,8 @@ describe("#1894 — the shipped plugins in the release manifest", async () => {
       slug: "odd",
       version: "1.0.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: {},
     } as unknown as PluginDefinition<never>;
     expect(() => releasePluginEntry(definition)).toThrow(/not tier 1/);

@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { sourceRegionStart, wrapSourceRegion } from "@caelo-cms/shared";
 import type { StagedBuild, StagedPage } from "../check.js";
 import { findingSchema } from "../findings.js";
 import {
@@ -53,6 +54,20 @@ const TEXT: LinkModule = {
   displayName: "Text",
   html: '<section class="prose"><div class="body">{{body}}</div></section>',
 };
+/** Shows plugin "events"' list "upcoming": the section is a page-data region. */
+const EVENTS: LinkModule = {
+  id: id(204),
+  slug: "upcoming-events",
+  displayName: "Upcoming events",
+  html: '<section class="events"><a href="/all-events/">All events</a><ul>{{#upcoming}}<li><a href="{{url}}">{{title}}</a></li>{{/upcoming}}</ul></section>',
+};
+/** A module from before manifest format 2 that still holds a plugin placeholder. */
+const OLD_FORM: LinkModule = {
+  id: id(205),
+  slug: "old-form",
+  displayName: "Old form",
+  html: '<section><div data-caelo-plugin="forms" data-page-id="x"><a href="/thanks">ok</a></div></section>',
+};
 const LAYOUT: LinkLayout = {
   id: id(301),
   displayName: "Main layout",
@@ -61,6 +76,14 @@ const LAYOUT: LinkLayout = {
 
 function mod(m: LinkModule, inner: string): string {
   return `<section data-caelo-module-id="${m.id}">${inner}</section>`;
+}
+
+/** A page-data region of plugin "events"' list "upcoming" on page `n`, as the build wraps it. */
+function eventsRegion(n: number, inner: string): string {
+  return wrapSourceRegion(
+    { slug: "events", source: "upcoming", pageId: id(n), tplHash: "0123456789abcdef" },
+    inner,
+  );
 }
 
 function page(n: number, path: string, body: string, opts: { head?: string } = {}): StagedPage {
@@ -95,7 +118,7 @@ function buildWith(files: readonly string[]): StagedBuild & { probed: string[] }
 }
 
 const INPUT = {
-  modules: [NAV, CTA, TEXT],
+  modules: [NAV, CTA, TEXT, EVENTS, OLD_FORM],
   layouts: [LAYOUT],
   redirects: [] as RedirectRow[],
   siteUrls: ["https://example.com", "www.example.com"],
@@ -174,7 +197,7 @@ describe("links/broken-internal", () => {
       "/about",
       [
         mod(TEXT, '<a href="/coming-soon/">stored</a>'),
-        `<div data-caelo-plugin="events"><a href="/coming-soon/">plugin output</a></div>`,
+        mod(EVENTS, eventsRegion(2, '<li><a href="/coming-soon/">plugin output</a></li>')),
         mod(CTA, '<a href="/old-offer">legacy</a>'),
       ].join(""),
     );
@@ -205,6 +228,45 @@ describe("links/broken-internal", () => {
     expect(
       other.findings.filter((f) => f.ruleId === "links/broken-internal").map((f) => f.pageId),
     ).toContain(team.pageId);
+  });
+
+  it("#724 F — a reported draft link inside a page-data region is the references check's finding", async () => {
+    // A plugin's stored link (link-locations hook) renders in its region;
+    // the region's module template renders its own links there too.
+    const about = page(
+      2,
+      "/about",
+      mod(
+        EVENTS,
+        eventsRegion(
+          2,
+          '<a href="/all-events/">All events</a><li><a href="/coming-soon/">Fair</a></li>',
+        ),
+      ),
+    );
+    const reported: ReportedDraftLink[] = [
+      {
+        targetPath: "/coming-soon",
+        pageIds: [about.pageId],
+        origin: { kind: "plugin", pluginSlug: "events" },
+      },
+      {
+        targetPath: "/all-events",
+        pageIds: [about.pageId],
+        origin: { kind: "module", moduleId: EVENTS.id },
+      },
+    ];
+    const { findings } = await findingsOf([HOME, about, TEAM], { reported });
+    expect(findings.filter((f) => f.ruleId === "links/broken-internal")).toEqual([]);
+    // Another plugin's report is not this region's.
+    const other = await findingsOf([HOME, about, TEAM], {
+      reported: [
+        { ...(reported[0] as ReportedDraftLink), origin: { kind: "plugin", pluginSlug: "forms" } },
+      ],
+    });
+    expect(
+      other.findings.filter((f) => f.ruleId === "links/broken-internal").map((f) => f.message),
+    ).toHaveLength(2);
   });
 
   it("pages answer to every form: trailing slash, index.html, query, fragment, relative", async () => {
@@ -340,9 +402,10 @@ describe("what is out of scope", () => {
   it("leaves a media URL the build could not publish to the render check (#1600)", async () => {
     // The build rewrites every media URL it can publish to /_assets/…; one
     // still on the page is a recorded render failure, reported there with
-    // the URL to write instead. A path the media pass does not read, a
-    // spelling it does not match (relative, no leading slash) and baked
-    // plugin output (spliced in after the media pass) stay broken assets.
+    // the URL to write instead. The media pass reads page-data regions and
+    // old plugin placeholders like any module markup. A path it does not
+    // read and a spelling it does not match (relative, no leading slash)
+    // stay broken assets.
     const about = page(
       2,
       "/about",
@@ -354,25 +417,23 @@ describe("what is out of scope", () => {
           '<a href="https://example.com/_caelo/media/gone-file">x</a>',
           '<img src="/_caelo/media/Not-A-Slug.png" alt="">',
           '<img src="_caelo/media/relative-photo/webp-800" alt="">',
-          '<div data-caelo-plugin="gallery"><img src="/_caelo/media/plugin-photo" alt=""></div>',
         ].join(""),
-      ),
+      ) +
+        mod(EVENTS, eventsRegion(2, '<li><img src="/_caelo/media/plugin-photo" alt=""></li>')) +
+        mod(
+          OLD_FORM,
+          '<div data-caelo-plugin="gallery"><img src="/_caelo/media/form-photo" alt=""></div>',
+        ),
       { head: `<base href="${BASE}/">` },
     );
     const { findings, probed } = await findingsOf([HOME, about, TEAM]);
     const broken = findings.filter((f) => f.pageId === about.pageId);
-    expect(broken.map((f) => f.ruleId)).toEqual([
-      "links/broken-asset",
-      "links/broken-asset",
-      "links/broken-asset",
-    ]);
+    expect(broken.map((f) => f.ruleId)).toEqual(["links/broken-asset", "links/broken-asset"]);
     const messages = broken.map((f) => f.message).join(" ");
     expect(messages).toContain('"/_caelo/media/Not-A-Slug.png"');
     expect(messages).toContain('"_caelo/media/relative-photo/webp-800"');
-    expect(messages).toContain('"/_caelo/media/plugin-photo"');
     expect(probed.sort()).toEqual([
       "/_caelo/media/Not-A-Slug.png",
-      "/_caelo/media/plugin-photo",
       "/_caelo/media/relative-photo/webp-800",
     ]);
     const path = "/_caelo/media/url-history/webp-800";
@@ -538,16 +599,48 @@ describe("where the fix goes", () => {
     expect(fixOf("/gone-value/")?.fix?.tool).toBe("set_page_module_content_many");
   });
 
-  it("output of a plugin points at the plugin", async () => {
+  it("a URL that came with a plugin's rows points at the plugin's data (epic #1893)", async () => {
     const about = page(
       2,
       "/about",
-      '<div data-caelo-plugin="forms" data-page-id="x"><a href="/thanks">ok</a></div>',
+      mod(
+        EVENTS,
+        eventsRegion(
+          2,
+          '<a href="/all-events/">All events</a><li><a href="/events/old-fair">Fair</a></li>',
+        ),
+      ),
     );
     const { findings } = await findingsOf([HOME, about, TEAM]);
-    expect(findings.find((f) => f.ruleId === "links/broken-internal")?.fix?.tool).toBe(
-      "get_plugin",
+    const fixOf = (href: string) => findings.find((f) => f.message.includes(`"${href}"`));
+    // Not in the module's HTML: it came with the rows of the region's source.
+    expect(fixOf("/events/old-fair")?.fix?.tool).toBe("get_plugin");
+    expect(fixOf("/events/old-fair")?.message).toContain(
+      `in list "upcoming" of plugin "events", shown by module "Upcoming events" (${EVENTS.id})`,
     );
+    expect(fixOf("/events/old-fair")?.fix?.hint).toContain(
+      'comes from the rows of list "upcoming" of plugin "events"',
+    );
+    expect(fixOf("/events/old-fair")?.fix?.hint).toContain("set_page_module_content_many");
+    // Spelled out in the module's HTML: the region froze the module's template.
+    expect(fixOf("/all-events/")?.fix?.tool).toBe("edit_content");
+  });
+
+  it("an old plugin placeholder is its module's own markup, not plugin output", async () => {
+    // Nothing fills `data-caelo-plugin` since manifest format 2: a link
+    // inside it is written in the module, so the module is fixed.
+    const about = page(
+      2,
+      "/about",
+      mod(
+        OLD_FORM,
+        '<div data-caelo-plugin="forms" data-page-id="x"><a href="/thanks">ok</a></div>',
+      ),
+    );
+    const { findings } = await findingsOf([HOME, about, TEAM]);
+    const broken = findings.find((f) => f.ruleId === "links/broken-internal");
+    expect(broken?.fix?.tool).toBe("edit_content");
+    expect(broken?.message).toContain(`in the template of module "Old form" (${OLD_FORM.id})`);
   });
 });
 
@@ -669,7 +762,7 @@ describe("links-analysis helpers", () => {
     });
   });
 
-  it("extractLinks attributes each URL to its module or plugin", () => {
+  it("extractLinks attributes each URL to its module", () => {
     const r = extractLinks(
       `<a href="/top">t</a><div data-caelo-module-id="${CTA.id}"><a href="/in">i</a><br><img src="/i.png"></div><a href="/after">a</a>`,
     );
@@ -678,6 +771,31 @@ describe("links-analysis helpers", () => {
       ["/in", CTA.id],
       ["/i.png", CTA.id],
       ["/after", null],
+    ]);
+  });
+
+  it("extractLinks attributes a URL to the page-data region around it, never to data-caelo-plugin", () => {
+    const unclosed = sourceRegionStart({
+      slug: "events",
+      source: "past",
+      pageId: id(2),
+      tplHash: "fedcba9876543210",
+    });
+    const r = extractLinks(
+      `<a href="/top">t</a><ul>${eventsRegion(2, '<li><a href="/e1">1</a></li><li><img src="/e.png"></li>')}<li><a href="/after">a</a></li></ul>` +
+        `<script defer src="/_caelo/plugin-assets/forms/form.0123456789ab.js" data-caelo-plugin="forms"></script>` +
+        `<div data-caelo-plugin="forms"><a href="/placeholder">p</a></div>${unclosed}<a href="/no-end">n</a>`,
+    );
+    const events = { slug: "events", source: "upcoming" };
+    expect(r.links.map((l) => [l.raw, l.region])).toEqual([
+      ["/top", null],
+      ["/e1", events],
+      ["/e.png", events],
+      ["/after", null],
+      ["/_caelo/plugin-assets/forms/form.0123456789ab.js", null],
+      ["/placeholder", null],
+      // A start marker without its end marker is no region.
+      ["/no-end", null],
     ]);
   });
 });

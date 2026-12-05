@@ -11,6 +11,7 @@
   import { page } from "$app/state";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
   import { buttonVariants } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -219,6 +220,9 @@
               {#each section.columns as column, c (column.key)}
                 <TableCell class={cn("align-top", column.format === "number" && "text-right")}>
                   <PanelValue display={column} value={row.cells[c]} />
+                  {#if c === 0 && row.testData}
+                    <Badge variant="secondary" class="ml-2" data-testid="panel-row-test-data">Test data</Badge>
+                  {/if}
                 </TableCell>
               {/each}
               {#if hasRowActions}

@@ -8,7 +8,7 @@
  * page was written — memory that grew with the site.
  */
 
-import type { BuildPluginServices } from "@caelo-cms/plugin-host";
+import type { BuildPluginServices, PageDataCut } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import type { ComposeField, NestedRefValue, PageUrlStyle } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -19,6 +19,7 @@ import {
 } from "./content-variants-pass.js";
 import type { ModuleDefinition, ModuleDefinitions } from "./module-definitions.js";
 import { type LoadedNestedModules, loadNestedModules } from "./nested-modules-pass.js";
+import { type BuildPageData, readBatchPageData } from "./page-data-pass.js";
 
 export { parseModuleFields } from "./module-definitions.js";
 
@@ -281,8 +282,14 @@ export interface LoadedBatch {
     }
   >;
   readonly nestedModules: LoadedNestedModules;
-  /** Plugin list sources per page. */
+  /** Plugin list sources per page (answered and declared alike). */
   readonly sources: ListSources;
+  /** Epic #1893 — declared sources a page shows cut at their `max`. */
+  readonly pageDataCut: readonly PageDataCut[];
+  /** Epic #1893 — per page and declared source: the key its rows were read by (regions). */
+  readonly pageDataKeys: ReadonlyMap<string, Readonly<Record<string, string | null>>>;
+  /** #1878 — per page, the read keys of the declared sources it shows (a Stage's record). */
+  readonly pageDataReads: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -301,6 +308,8 @@ export async function loadBatch(args: {
   readonly pageUrlStyle: PageUrlStyle;
   /** The origin the build renders for (#650): plugin list sources link on it. */
   readonly siteBaseUrl: string;
+  /** Epic #1893 — how the build reads declared sources; null when no running plugin declares one. */
+  readonly pageData: BuildPageData | null;
   /** #1876 S3 — the build's module definitions, each read once while it stays the same. */
   readonly modules: ModuleDefinitions;
 }): Promise<LoadedBatch> {
@@ -384,9 +393,40 @@ export async function loadBatch(args: {
     ),
     args.listModuleRefs,
   );
-  const sources = await plugins.resolveListSources(ids, {
+  const answered = await plugins.resolveListSources(ids, {
     siteBaseUrl: args.siteBaseUrl,
     pageUrlStyle: args.pageUrlStyle,
   });
-  return { composeInputs, nestedModules, sources };
+  if (args.pageData === null) {
+    return {
+      composeInputs,
+      nestedModules,
+      sources: answered,
+      pageDataCut: [],
+      pageDataKeys: new Map(),
+      pageDataReads: new Map(),
+    };
+  }
+  // Epic #1893 — declared sources: read here, in the build's transaction.
+  const declared = await readBatchPageData(
+    tx,
+    args.pageData,
+    [...composeInputs].map(([pageId, c]) => ({
+      pageId,
+      modules: [...c.blocks, ...c.layoutBlocks].flatMap((b) => b.modules),
+    })),
+    nestedModules.modules,
+  );
+  const sources = new Map(answered);
+  for (const [pageId, bySource] of declared.entries) {
+    sources.set(pageId, { ...(sources.get(pageId) ?? {}), ...bySource });
+  }
+  return {
+    composeInputs,
+    nestedModules,
+    sources,
+    pageDataCut: declared.cut,
+    pageDataKeys: declared.keys,
+    pageDataReads: declared.reads,
+  };
 }

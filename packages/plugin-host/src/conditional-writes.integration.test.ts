@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { definePlugin, type PluginContextTier1, type PluginQuery } from "@caelo-cms/plugin-sdk";
+import {
+  definePlugin,
+  type PluginContextTier1,
+  type PluginQuery,
+  type PluginTables,
+} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { makePluginContext } from "./capabilities.js";
 import { bootstrap, loadedPlugins, resetPluginHost } from "./index.js";
 
 const actorId = "00000000-0000-0000-0000-00000000ffff";
-const schema = { state: { id: "uuid", revision: "text", payload: "jsonb", note: "text" } };
+const TABLES = {
+  state: {
+    description: "State.",
+    columns: { revision: "text", payload: "jsonb", note: "text" },
+    direction: { adminOnly: { draft: true } },
+  },
+} satisfies PluginTables;
 let adapter: DatabaseAdapter;
 const registry = new OperationRegistry();
 const handles = new Map<string, PluginQuery>();
-const names = ["cas-public-a", "cas-public-b", "cas-private-a", "cas-private-b"];
+const names = ["cas-private-a", "cas-private-b"];
 
 beforeAll(async () => {
   if (!process.env.ADMIN_DATABASE_URL || !process.env.PUBLIC_ADMIN_DATABASE_URL)
@@ -25,13 +36,8 @@ beforeAll(async () => {
       slug,
       tier: 1,
       version: "1.0.0",
-      schema: slug.includes("public") ? schema : {},
-      tableKinds: slug.includes("public")
-        ? Object.fromEntries(Object.keys(schema).map((t) => [t, "visitor-state" as const]))
-        : {},
-      ...(slug.includes("private")
-        ? { adminSchema: schema, requestedCapabilities: ["cms_admin_schema" as const] }
-        : {}),
+      manifestFormat: 2,
+      tables: TABLES,
       operations: { probe: async () => true },
     }),
   );
@@ -50,7 +56,7 @@ beforeAll(async () => {
       infra: { adapter, registry },
       invocation: { origin: "system", actorId },
     })) as PluginContextTier1;
-    const query = name.includes("private") ? context.adminQuery : context.query;
+    const query = context.adminQuery;
     if (!query) throw new Error(`No query for ${name}`);
     handles.set(name, query);
   }
@@ -60,7 +66,8 @@ afterAll(async () => {
   await adapter.close();
 });
 
-for (const pool of ["public", "private"]) {
+{
+  const pool = "private";
   describe(`atomic conditional writes in ${pool} plugin storage`, () => {
     it("allows exactly one concurrent revision change and persists the winning JSON value", async () => {
       const query = handles.get(`cas-${pool}-a`)!;
@@ -80,7 +87,8 @@ for (const pool of ["public", "private"]) {
         ),
       );
       expect(won.filter(Boolean)).toHaveLength(1);
-      const current = (await query.list("state", { id: row.id }))[0]!;
+      // One row by id: format-2 tables read it by key (the list filter refuses `id`).
+      const current = (await query.list("state", { anyOf: { id: [row.id] } }))[0]!;
       expect(current.payload).toEqual([current.revision, { complete: true }]);
       expect(
         await query.compareAndSwap("state", row.id, { revision: "base" }, { revision: "lost" }),
@@ -129,7 +137,7 @@ for (const pool of ["public", "private"]) {
         infra: { adapter, registry },
         invocation: { origin: "system", actorId },
       })) as PluginContextTier1;
-      const mismatched = pool === "private" ? context.adminQuery! : context.query;
+      const mismatched = context.adminQuery!;
       expect(
         await mismatched.compareAndSwap(
           "state",

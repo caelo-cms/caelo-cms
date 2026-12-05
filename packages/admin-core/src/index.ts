@@ -113,18 +113,23 @@ export {
 export * from "./editor/active-page.js";
 export * from "./editor/editor-reads.js";
 export * from "./editor/plugin-workflows.js";
+// Epic #1893 part C — the declared mails the admin sends itself.
+export {
+  ADMIN_MAIL_SEND_BOUND_MS,
+  type AdminMailSenderDeps,
+  createAdminMailSender,
+} from "./email/declared-send.js";
+export {
+  type GatewayMailKeyResult,
+  removeGatewayMailKey,
+  storeGatewayMailKey,
+} from "./email/gateway-mail-key.js";
 export {
   type DeliverResetEmailArgs,
   deliverPasswordResetEmail,
   passwordResetEmailProblem,
   type ResetEmailContext,
 } from "./email/password-reset.js";
-// P12 review pass — email transport factory (consumed by hooks.server.ts).
-export {
-  buildEmailTransport,
-  type EmailConfigRow,
-  emailDeliveryProblem,
-} from "./email/transport.js";
 export {
   createGatewayRefresher,
   GATEWAY_REFRESH_TIMEOUT_MS,
@@ -172,6 +177,8 @@ export { approverPermissionsOf } from "./ops/_approver-permission.js";
 export * from "./ops/auth.js";
 // The Draft changes panel: one conversation's changes in the operator's words.
 export type { DraftSummary, DraftSummaryRow } from "./ops/chat/draft-summary.js";
+// Epic #1893 — module templates: the library's copies of plugin templates.
+export type { TemplateCopy } from "./ops/content/module-templates.js";
 // #971 — credentials an approval produced, collected by the approver in the admin.
 export {
   type CredentialHandoffRef,
@@ -190,6 +197,8 @@ export {
   microcentsToMajorUnits,
 } from "./ops/imports-cost.js";
 export type { CapacityBooking } from "./ops/job_capacity.js";
+// #1735 — each plugin's daily mail caps, as Settings → Plugins shows them.
+export type { PluginMailCapEntry } from "./ops/mail/plugin-caps.js";
 export {
   type PlatformUpdateEvent,
   type PlatformUpdateRequest,

@@ -92,13 +92,21 @@ const ownPlugin = definePlugin<PluginContextTier1>({
   slug: OWN,
   version: "1.0.0",
   tier: 1,
-  schema: {},
-  adminSchema: {
-    notes: { id: "uuid", page_id: "uuid", title: "text" },
-    glossary: { id: "uuid", term: "text" },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { page_id: "uuid", title: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"]],
+    },
+    glossary: {
+      description: "glossary.",
+      columns: { term: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  indexes: { adminSchema: { notes: [["page_id"]] } },
-  requestedCapabilities: ["page_output", "cms_admin_schema", "cms_admin"],
+  requestedCapabilities: ["page_output", "cms_admin"],
   contentFeed: {
     operation: "feed",
     subscriptions: [
@@ -164,7 +172,8 @@ const outPlugin = (slug: string) =>
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: ["page_output"],
     contentFeed: {
       operation: "feed",

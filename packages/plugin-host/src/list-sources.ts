@@ -30,12 +30,19 @@
  */
 
 import type { PluginListSourceSpec } from "@caelo-cms/plugin-sdk";
+import type { DeclaredSourceBinding } from "./page-data/declarations.js";
 
 interface ActiveSource {
   readonly pluginSlug: string;
   readonly spec: PluginListSourceSpec;
-  /** Operation name that resolves this plugin's sources for a page set. */
-  readonly operationName: string;
+  /**
+   * Operation name that resolves this plugin's sources for a page set;
+   * null for a declared source (epic #1893), which the build reads from
+   * data ({@link ActiveSource.data}) and no operation answers.
+   */
+  readonly operationName: string | null;
+  /** A declared source's binding (page-data/declarations.ts). */
+  readonly data?: DeclaredSourceBinding;
 }
 
 class ListSourcesRegistry {
@@ -73,6 +80,29 @@ class ListSourcesRegistry {
     }
   }
 
+  /**
+   * Epic #1893 — activate a running plugin's declared sources (read by the
+   * build from its tables or configuration). `declare` must have run with
+   * their node specs (`declaredSourceSpec`) first.
+   */
+  registerData(pluginSlug: string, bindings: readonly DeclaredSourceBinding[]): void {
+    for (const binding of bindings) {
+      this.#active.set(binding.source.name, {
+        pluginSlug,
+        spec: binding.spec,
+        operationName: null,
+        data: binding,
+      });
+    }
+  }
+
+  /** Epic #1893 — every running declared source, in name order. */
+  activeData(): DeclaredSourceBinding[] {
+    return [...this.#active.values()]
+      .flatMap((a) => (a.data ? [a.data] : []))
+      .sort((a, b) => a.source.name.localeCompare(b.source.name));
+  }
+
   /** Drop a plugin's LIVE sources; its declarations stay known. */
   unregisterPlugin(pluginSlug: string): void {
     for (const [name, entry] of this.#active) {
@@ -90,6 +120,8 @@ class ListSourcesRegistry {
       { pluginSlug: string; operationName: string; specs: Map<string, PluginListSourceSpec> }
     >();
     for (const [name, entry] of this.#active) {
+      // A declared source has no operation: the build reads it (page-data/read.ts).
+      if (entry.operationName === null) continue;
       const key = `${entry.pluginSlug}.${entry.operationName}`;
       const bucket = out.get(key) ?? {
         pluginSlug: entry.pluginSlug,

@@ -83,7 +83,6 @@ function plan(args: {
     listTypeSlugs: new Map([["lt1", "navigation"]]),
     pageTypeSlugs: new Map([["pt1", "news"]]),
     mediaSlugs: new Map([["m1", "hero.jpg"]]),
-    bakingPlugins: new Set(["baker"]),
     sortsBefore: () => false,
     ...args.nowOver,
   };
@@ -314,12 +313,54 @@ describe("the Stage planner (#1878, #1881)", () => {
     );
   });
 
-  it("follows a baking plugin's region by its signature, not by its data's placeholder key (review of #1927)", async () => {
+  it("follows a declared source's rows by their keys, page and group (epic #1893, #1880)", async () => {
+    const s = site(4);
+    const src = "pluginSourceKey:plug/approved_comments";
+    (s.recorded.p0 as { deps: string[] }).deps = [
+      "page:p0",
+      "pluginSource:plug/approved_comments",
+      `${src}/page:p0`,
+    ];
+    (s.recorded.p1 as { deps: string[] }).deps = [
+      "page:p1",
+      "pluginSource:plug/approved_comments",
+      `${src}/page:p1`,
+    ];
+    const links = "pluginSourceKey:plug/language_links";
+    (s.recorded.p2 as { deps: string[] }).deps = [
+      "page:p2",
+      "pluginSource:plug/language_links",
+      `${links}/page:p2`,
+      `${links}/group:g1`,
+    ];
+    (s.recorded.p3 as { deps: string[] }).deps = [
+      "page:p3",
+      "pluginSource:plug/language_links",
+      `${links}/page:p3`,
+    ];
+    // A comment on p1 reaches p1 only.
+    expect(rendered(await plan({ ...s, keys: [`${src}/page:p1`] }))).toEqual(["p1"]);
+    // A change in group g1 reaches its members; a row naming p3 reaches p3.
+    expect(rendered(await plan({ ...s, keys: [`${links}/group:g1`, `${links}/page:p3`] }))).toEqual(
+      ["p2", "p3"],
+    );
+    // A change whose key the Stage could not name reaches every reader.
+    expect(rendered(await plan({ ...s, keys: ["pluginSource:plug/approved_comments"] }))).toEqual([
+      "p0",
+      "p1",
+    ]);
+  });
+
+  it("builds the pages whose declared source depends on the plugin's settings when they change, without a full build (epic #1893)", async () => {
     const s = site(3);
-    (s.recorded.p1 as { deps: string[] }).deps = ["page:p1", "placeholder:baker"];
-    (s.recorded.p2 as { deps: string[] }).deps = ["page:p2", "placeholder:other"];
-    const p = await plan({ ...s, keys: ["placeholder:baker", "placeholder:other"] });
-    expect(rendered(p)).toEqual(["p2"]);
+    (s.recorded.p1 as { deps: string[] }).deps = [
+      "page:p1",
+      "pluginSource:plug/popular_queries",
+      "pluginTable:plug/caelo_config",
+    ];
+    // No render point of the plugin answered in the build: its settings
+    // reach only the pages that recorded them.
+    expect(rendered(await plan({ ...s, keys: ["pluginTable:plug/caelo_config"] }))).toEqual(["p1"]);
   });
 
   it("builds everything when a plugin's page output read core data that changed, and only then", async () => {

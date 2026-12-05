@@ -1,92 +1,92 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * @caelo-cms/plugin-ratings — Tier-1 plugin: 1-5 star ratings per (page, visitor).
+ * @caelo-cms/plugin-ratings — Tier-1 plugin: 1-5 star ratings of pages
+ * (manifest format 2, epic #1893; docs in ../README.md).
  *
- * Votes are an inbox, averages are published (#1333, epic #763 E10): a
- * visitor only adds a vote (`ratings`, INSERT only for the visitor role),
- * and the admin recomputes the averages on its scheduler tick and writes
- * them into `rating_aggregates`, which visitors can only read. A
- * compromised gateway can therefore not rewrite an average, and cannot
- * read, change or delete anyone's vote.
- *
- * The recompute runs once per public database (`publicDatabases: "each"`):
- * the live averages come from live votes, the staging averages from the
- * staging site's test votes, and neither crosses into the other or into
- * cms_admin.
- *
- * Schema (cms_public.plugin_ratings.*):
- *   ratings           — one row per vote. A visitor who consented to the
- *                       visitor-id cookie votes again with the same
- *                       visitor_id: the recompute counts their newest vote
- *                       per page and deletes the older ones. visitor_id is
- *                       NULL (never de-duplicated) for the rest.
+ * - A visitor's vote goes through the declared `submit` (proof-of-work, rate
+ *   limit) into the outside twin of the `ratings` collect table. A
+ *   compromised gateway can add votes, but read, change or delete none,
+ *   and cannot touch an average: those live only in the admin.
+ * - The admin collects the votes within the hour. Every five minutes the
+ *   worker `_refresh` collects what is waiting, counts each consented
+ *   visitor's newest live vote per page and every anonymous one, adds the
+ *   imported totals, and writes `rating_aggregates` (only the pages whose
+ *   numbers changed). Votes sent on the staging site are test data: shown
+ *   in the panel, never counted.
+ * - The rating is page data (`rating_summary`). The AI copies the module
+ *   template `page-rating` onto the pages that should be rated; the build
+ *   renders each page's rating into it and the plugin-data tick refreshes
+ *   it after a recount. The runtime only posts votes (`runtime.ts`).
+ * - The Stage audit names every placed module that still holds the
+ *   `<caelo-rating>` element of ratings 1.x, which shows nothing now
+ *   (`page-rating-outdated`, `outdated-markup.ts`).
  *
  * Consent: ratings is the plugin the gateway's visitor id (an entry of its
- * `__session` cookie) exists for.
- * It declares the `visitor_id` purpose (`functional`: it serves the
- * visitor's own rating action — a second vote replaces the first — and
- * measures nothing) and requires the consent-manager plugin, which asks
- * the visitor. Without consent the vote still counts, as a new one.
- *   rating_aggregates — denormalised count + sum + average for fast static reads.
- *
- * Operations:
- *   submit            — PUBLIC, declared (#1340): inserts the vote.
- *   list_aggregates   — PUBLIC, declared: lists the published averages.
- *   panel_aggregates  — the same averages for the admin panel and AI tool.
- *   _refresh          — worker (every 5 min, each public database) + owner
- *                       panel + AI tool (live). Recomputes the averages from
- *                       the votes; idempotent.
- *
- * AI tools:
- *   list_rating_aggregates   — per-page count + average. Read.
- *   refresh_rating_aggregates — recompute now instead of waiting for the
- *                               worker. Direct: idempotent, derived data only.
+ * `__session` cookie) exists for. It declares the `visitor_id` purpose
+ * (`functional`: a second vote replaces the first; it measures nothing)
+ * and requires the consent-manager plugin, which asks the visitor. A
+ * plugin that declares a purpose has its scripts parked until the visitor
+ * grants its categories (core, `plugin-host/src/client-assets.ts`), so the
+ * stars appear once functional cookies are allowed; the rating itself is
+ * in the HTML for everyone.
  */
 
-import { attachCaptchaProof, KIT_CSS, postPluginJson } from "@caelo-cms/plugin-component-kit";
 import {
-  defineComponent,
   definePlugin,
+  type PluginAdminQuery,
   type PluginContextTier1,
+  type PluginWriteHintsArgs,
   VISITOR_ID_COOKIE,
   z,
 } from "@caelo-cms/plugin-sdk";
+import { PAGE_RATING, RATING_SUMMARY_SOURCE, RATINGS_TABLES } from "./data.js";
+import { outdatedRatingModules } from "./outdated-markup.js";
+import { RUNTIME_CSS, VOTE_RUNTIME_JS } from "./runtime.js";
+import { RATINGS_SKILLS } from "./skills.js";
+import { writeHints } from "./write-hints.js";
 
 /** A visitor's vote (#1332): validated by the host before `submit` runs. */
 const submitInput = z
   .object({
-    pageId: z.string().trim().min(1).max(200),
+    pageId: z.string().uuid(),
     score: z.number().int().min(1).max(5),
   })
   .strict();
 
-/** Which page's aggregate a visitor reads; all pages without one. */
-const listAggregatesInput = z.object({ pageId: z.string().max(200).optional() }).strict();
+/** `panel_aggregates`: one page's rating, or the most-rated pages. */
+const listAggregatesInput = z.object({ pageId: z.string().uuid().optional() }).strict();
 
-/** Most rows one `ctx.query.list` returns (the SDK's cap). */
-const QUERY_LIST_CAP = 1000;
+/** `list_votes`: the panel's Live/Test filter, or both. */
+const listVotesInput = z.object({ environment: z.enum(["live", "staging"]).optional() }).strict();
+
+/** Most rows one `list` returns (the SDK's cap), and one bulk write. */
+const PAGE_ROWS = 1000;
 
 /**
- * Most votes one recompute reads (pages of {@link QUERY_LIST_CAP}). Past it
- * the run rewrites nothing and fails loudly (it only prunes); the pruning
- * of superseded votes keeps a site well below it.
+ * Most vote pages one recount reads (pages of {@link PAGE_ROWS}). Past it
+ * the run rewrites no average and fails loudly (it only prunes); pruning
+ * superseded votes keeps a site well below it.
  */
-const REFRESH_VOTE_PAGES = 50;
+const REFRESH_VOTE_PAGES = 100;
 
 interface VoteRow {
   id: string;
   page_id: string;
-  visitor_id?: string | null;
+  visitor_id: string | null;
   score: number;
   created_at: string;
 }
 
 interface AggregateRow {
+  id: string;
   page_id: string;
   count: number;
   sum: number;
   average: number;
+  average_whole: number | null;
+  average_tenth: number | null;
+  half_stars: number | null;
 }
 
 /** One imported total (`rating_totals`), checked by `check_rating_totals`. */
@@ -96,7 +96,13 @@ interface ImportedTotal {
   starSum: number;
 }
 
-/** Every imported total this call's database shows (`ctx.imports`, paged by row id). */
+/** The plugin's storage handle; every admin-side operation reads and writes through it. */
+function store(ctx: PluginContextTier1): PluginAdminQuery {
+  if (!ctx.adminQuery) throw new Error("ratings: the host gave no storage handle (adminQuery)");
+  return ctx.adminQuery;
+}
+
+/** Every imported total the live release shows (`ctx.imports`, paged by row id). */
 async function importedTotals(ctx: PluginContextTier1): Promise<ImportedTotal[]> {
   if (!ctx.imports)
     throw new Error("ratings: the host gave no ctx.imports for the declared import kind");
@@ -104,7 +110,7 @@ async function importedTotals(ctx: PluginContextTier1): Promise<ImportedTotal[]>
   let afterRowId: string | undefined;
   for (;;) {
     const rows = await ctx.imports.rows("rating_totals", {
-      limit: QUERY_LIST_CAP,
+      limit: PAGE_ROWS,
       ...(afterRowId ? { afterRowId } : {}),
     });
     for (const r of rows) {
@@ -115,9 +121,42 @@ async function importedTotals(ctx: PluginContextTier1): Promise<ImportedTotal[]>
         starSum: Number(r.values.starSum),
       });
     }
-    if (rows.length < QUERY_LIST_CAP) return out;
+    if (rows.length < PAGE_ROWS) return out;
     afterRowId = rows[rows.length - 1]?.rowId;
   }
+}
+
+/** The stored numbers of one page's rating. */
+function aggregateOf(count: number, sum: number) {
+  const tenths = Math.round((sum / count) * 10);
+  return {
+    count,
+    sum,
+    average: Math.round((sum / count) * 100),
+    average_whole: Math.floor(tenths / 10),
+    average_tenth: tenths % 10,
+    half_stars: Math.round((sum / count) * 2),
+  };
+}
+
+type Aggregate = ReturnType<typeof aggregateOf>;
+
+function sameAggregate(a: AggregateRow, b: Aggregate): boolean {
+  return (
+    a.count === b.count &&
+    a.sum === b.sum &&
+    a.average === b.average &&
+    a.average_whole === b.average_whole &&
+    a.average_tenth === b.average_tenth &&
+    a.half_stars === b.half_stars
+  );
+}
+
+/** Split `items` into chunks of at most {@link PAGE_ROWS}. */
+function chunks<T>(items: readonly T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += PAGE_ROWS) out.push(items.slice(i, i + PAGE_ROWS));
+  return out;
 }
 
 const checkTotalsInput = z
@@ -142,32 +181,30 @@ const checkTotalsInput = z
 
 export default definePlugin<PluginContextTier1>({
   slug: "ratings",
-  version: "1.2.0",
+  version: "2.0.0",
   tier: 1,
-  schema: {
-    ratings: {
-      id: "uuid",
-      page_id: "string",
-      visitor_id: "string",
-      score: "int",
-      created_at: "timestamp",
-    },
-    rating_aggregates: {
-      id: "uuid",
-      page_id: "string",
-      count: "int",
-      sum: "int",
-      average: "int",
-      updated_at: "timestamp",
-    },
+  manifestFormat: 2,
+  tables: RATINGS_TABLES,
+  listSources: [RATING_SUMMARY_SOURCE],
+  moduleTemplates: [PAGE_RATING],
+  /**
+   * `background_workers`: the recount. `client_assets`: the vote runtime
+   * on every page. `companion_skills`: the setup skill. `list_sources`: the
+   * rating as page data. `cms_admin`: the Stage audit reads the modules
+   * and where they show, and nothing else (`capabilityConstraints`).
+   * Declared so the Owner sees them at approval.
+   */
+  requestedCapabilities: [
+    "background_workers",
+    "chat_runner_tools",
+    "client_assets",
+    "cms_admin",
+    "companion_skills",
+    "list_sources",
+  ],
+  capabilityConstraints: {
+    cms_admin: { operations: ["modules.list", "modules.list_usage"] },
   },
-  /** #1292 — the panel lists most-rated first; the recompute pages votes by id. */
-  indexes: {
-    schema: {
-      rating_aggregates: [["page_id"], ["count"]],
-    },
-  },
-  requestedCapabilities: ["background_workers", "chat_runner_tools"],
   // The visitor id below exists only with the visitor's consent, and only
   // a consent provider can ask for it.
   requiresPlugins: ["consent-manager"],
@@ -187,56 +224,32 @@ export default definePlugin<PluginContextTier1>({
       ],
     },
   ],
-  /** Visitor-facing surface (default deny — everything else is
-   *  refused a visitor-context dispatch). */
+  /** Visitor-facing surface (default deny — everything else is refused a visitor-context dispatch). */
   publicOperations: [
     {
       name: "submit",
       kind: "write",
       input: submitInput,
       rateLimit: { max: 20, windowSeconds: 60 },
-      // Adds a vote; the recompute finds the visitor's earlier one.
+      reads: [],
+      // Adds a vote; the recount finds the visitor's earlier one.
       writes: ["ratings"],
       // One vote row per submit. A consented visitor's id lets the
-      // recompute keep only their newest vote per page; without consent
+      // recount keep only their newest vote per page; without consent
       // (#677) the vote is anonymous and counts on its own, bounded by the
-      // per-address rate limit and the captcha.
+      // per-address rate limit, the captcha and the daily cap.
       run: {
         action: "insert",
         table: "ratings",
         values: {
-          page_id: { from: "input", field: "pageId", trim: true },
+          page_id: { from: "input", field: "pageId" },
           visitor_id: { from: "visitor", key: "id" },
           score: { from: "input", field: "score" },
         },
         answer: { recorded: true, id: { from: "inserted-id" } },
       },
     },
-    {
-      name: "list_aggregates",
-      kind: "read",
-      captcha: "none",
-      input: listAggregatesInput,
-      reads: ["rating_aggregates"],
-      // Most-rated first, like the admin panel.
-      run: {
-        action: "list",
-        table: "rating_aggregates",
-        where: { page_id: { from: "input", field: "pageId", optional: true } },
-        orderBy: "count",
-        orderDir: "desc",
-        limit: 200,
-        columns: ["id", "page_id", "count", "sum", "average", "updated_at"],
-        as: "aggregates",
-      },
-    },
   ],
-  /**
-   * #1333 — votes are what visitors send in (`inbox`: insert only); the
-   * averages are what the admin recomputes and publishes, visitors only
-   * read them (`published`).
-   */
-  tableKinds: { ratings: "inbox", rating_aggregates: "published" },
   imports: [
     {
       kind: "rating_totals",
@@ -263,7 +276,8 @@ export default definePlugin<PluginContextTier1>({
     /**
      * Data imports — every vote is 1 to 5 stars, so a total's star sum lies
      * between its vote count and five times it. Stores nothing: core keeps
-     * the rows and `_refresh` reads them through `ctx.imports`.
+     * the rows and `_refresh` reads them through `ctx.imports` once the
+     * import is live.
      */
     check_rating_totals: async (_ctx, args) => {
       const input = checkTotalsInput.parse(args);
@@ -275,26 +289,71 @@ export default definePlugin<PluginContextTier1>({
         }));
       return { refused };
     },
-    /** The averages for the admin panel and the AI tool (the visitor read is declared). */
+
+    /** The ratings for the admin panel and the AI tool, most-rated first. */
     panel_aggregates: async (ctx, args) => {
       const input = listAggregatesInput.parse(args ?? {});
-      // Most-rated first: the admin panel lists them in this order.
-      const filter: Record<string, unknown> = { limit: 200, orderBy: "count", orderDir: "desc" };
-      if (input.pageId) filter.page_id = input.pageId;
-      const rows = await ctx.query.list<"rating_aggregates", AggregateRow>(
-        "rating_aggregates",
-        filter,
-      );
-      return { aggregates: rows };
+      const rows = await store(ctx).list<"rating_aggregates", AggregateRow>("rating_aggregates", {
+        ...(input.pageId ? { page_id: input.pageId } : {}),
+        orderBy: "count",
+        orderDir: "desc",
+        limit: 200,
+      });
+      return {
+        aggregates: rows.map((r) => ({
+          page_id: r.page_id,
+          count: r.count,
+          sum: r.sum,
+          average: r.average,
+        })),
+      };
+    },
+
+    /** The newest votes for the panel, live and test ones unless filtered. */
+    list_votes: async (ctx, args) => {
+      const input = listVotesInput.parse(args ?? {});
+      const rows = await store(ctx).list<"ratings", VoteRow & { environment: string }>("ratings", {
+        ...(input.environment ? { environment: input.environment } : {}),
+        orderBy: "created_at",
+        orderDir: "desc",
+        limit: 200,
+      });
+      return {
+        votes: rows.map((r) => ({
+          id: r.id,
+          page_id: r.page_id,
+          score: r.score,
+          remembered: typeof r.visitor_id === "string" && r.visitor_id.length > 0 ? "yes" : "no",
+          environment: r.environment,
+          created_at: r.created_at,
+        })),
+      };
     },
 
     /**
-     * Worker handler, on the admin's scheduler tick (#1140) every 5 minutes,
-     * once per public database (#1333). Recomputes per-page averages from
-     * the votes: a consented visitor's newest vote per page counts, their
-     * older ones are deleted; anonymous votes count each. Idempotent.
+     * The Stage audit's whole-site call (`siteAuditOperation`): the
+     * modules that still hold the ratings 1.x element. Reads only.
+     */
+    audit: async (ctx) => ({ findings: await outdatedRatingModules(ctx) }),
+
+    /** Core's write-hints hook (`write-hints.ts`): reads the AI's own module markup, writes nothing. */
+    write_hints: async (_ctx, args) => ({
+      hints: writeHints((args as PluginWriteHintsArgs).writes ?? []),
+    }),
+
+    /**
+     * The recount: the worker every five minutes (#1140), the panel's
+     * "Refresh now" and the AI tool. Collects the waiting votes, counts a
+     * consented visitor's newest live vote per page and every anonymous
+     * live vote, adds the imported totals the live release shows, and
+     * writes the pages whose numbers changed. Superseded votes, and votes a
+     * visitor could never have cast (a score outside 1-5: collected rows
+     * are untrusted), are deleted once the averages are written.
+     * Idempotent.
      */
     _refresh: async (ctx, _args) => {
+      const q = store(ctx);
+      await q.collectNow("ratings");
       const votes: VoteRow[] = [];
       let afterId: string | undefined;
       let truncated = false;
@@ -303,21 +362,26 @@ export default definePlugin<PluginContextTier1>({
           truncated = true;
           break;
         }
-        const batch = await ctx.query.list<"ratings", VoteRow>("ratings", {
+        const batch = await q.list<"ratings", VoteRow>("ratings", {
+          environment: "live",
           orderBy: "id",
           orderDir: "asc",
-          limit: QUERY_LIST_CAP,
+          limit: PAGE_ROWS,
           ...(afterId ? { afterId } : {}),
         });
         votes.push(...batch);
-        if (batch.length < QUERY_LIST_CAP) break;
+        if (batch.length < PAGE_ROWS) break;
         afterId = batch[batch.length - 1]?.id;
       }
       // Newest vote per (page, visitor); ties on created_at go to the larger id.
       const newest = new Map<string, VoteRow>();
-      const superseded: string[] = [];
+      const dropped: string[] = [];
       const counted: VoteRow[] = [];
       for (const v of votes) {
+        if (!Number.isInteger(v.score) || v.score < 1 || v.score > 5) {
+          dropped.push(v.id);
+          continue;
+        }
         if (typeof v.visitor_id !== "string" || v.visitor_id.length === 0) {
           counted.push(v);
           continue;
@@ -331,7 +395,7 @@ export default definePlugin<PluginContextTier1>({
         const at = new Date(v.created_at).getTime();
         const prevAt = new Date(prev.created_at).getTime();
         const later = at > prevAt || (at === prevAt && v.id > prev.id);
-        superseded.push(later ? prev.id : v.id);
+        dropped.push(later ? prev.id : v.id);
         if (later) newest.set(key, v);
       }
       if (truncated) {
@@ -339,59 +403,48 @@ export default definePlugin<PluginContextTier1>({
         // lose theirs and the rest would be wrong. The superseded votes it
         // found are still pruned, so the next run reads fewer; then refuse
         // loudly, on the worker's task row and to the panel's caller.
-        for (const id of superseded) await ctx.query.delete("ratings", id);
+        for (const ids of chunks(dropped)) await q.deleteMany("ratings", ids);
         throw new Error(
-          `_refresh: more than ${REFRESH_VOTE_PAGES * QUERY_LIST_CAP} votes to read in one run; the averages were left as they were (${superseded.length} superseded votes pruned, the next run reads fewer)`,
+          `_refresh: more than ${REFRESH_VOTE_PAGES * PAGE_ROWS} live votes to read in one run; the averages were left as they were (${dropped.length} superseded votes pruned, the next run reads fewer)`,
         );
       }
       counted.push(...newest.values());
-      const buckets = new Map<string, { page_id: string; count: number; sum: number }>();
-      for (const v of counted) {
-        const b = buckets.get(v.page_id) ?? { page_id: v.page_id, count: 0, sum: 0 };
-        b.count += 1;
-        b.sum += v.score;
-        buckets.set(v.page_id, b);
+      const buckets = new Map<string, { count: number; sum: number }>();
+      const add = (pageId: string, count: number, sum: number) => {
+        const b = buckets.get(pageId) ?? { count: 0, sum: 0 };
+        b.count += count;
+        b.sum += sum;
+        buckets.set(pageId, b);
+      };
+      for (const v of counted) add(v.page_id, 1, v.score);
+      // Data imports: the totals another site collected, as the live release
+      // shows them, count on top of the votes cast here.
+      for (const t of await importedTotals(ctx)) add(t.pageId, t.votes, t.starSum);
+
+      const existing = await q.readAll<"rating_aggregates", AggregateRow>("rating_aggregates");
+      const byPage = new Map(existing.map((e) => [e.page_id, e]));
+      const now = new Date().toISOString();
+      const changed: { key: { page_id: string }; values: Record<string, unknown> }[] = [];
+      for (const [pageId, b] of buckets) {
+        const next = aggregateOf(b.count, b.sum);
+        const have = byPage.get(pageId);
+        // An unchanged row is not written: a write marks the page for the
+        // next plugin-data build, which would re-render it for nothing.
+        if (have && sameAggregate(have, next)) continue;
+        changed.push({ key: { page_id: pageId }, values: { ...next, updated_at: now } });
       }
-      // Data imports: the totals another site collected, as this database's
-      // release shows them, count on top of the votes cast here.
-      for (const t of await importedTotals(ctx)) {
-        const b = buckets.get(t.pageId) ?? { page_id: t.pageId, count: 0, sum: 0 };
-        b.count += t.votes;
-        b.sum += t.starSum;
-        buckets.set(t.pageId, b);
-      }
-      // Upsert per page instead of wipe + reinsert: a refresh that overlaps
-      // another (the worker and an on-demand refresh) then never leaves a
-      // page without its average, and any duplicate row an overlap did
-      // create is removed by the next run.
-      const existing = await ctx.query.list<"rating_aggregates", { id: string; page_id: string }>(
-        "rating_aggregates",
-        { limit: QUERY_LIST_CAP },
-      );
-      const byPage = new Map<string, string[]>();
-      for (const e of existing) byPage.set(e.page_id, [...(byPage.get(e.page_id) ?? []), e.id]);
-      let written = 0;
-      for (const b of buckets.values()) {
-        const row = {
-          page_id: b.page_id,
-          count: b.count,
-          sum: b.sum,
-          average: Math.round((b.sum / b.count) * 100), // 2-decimal int (×100)
-        };
-        const [keep, ...extra] = byPage.get(b.page_id) ?? [];
-        if (keep) await ctx.query.update("rating_aggregates", keep, row);
-        else await ctx.query.insert("rating_aggregates", row);
-        for (const id of extra) await ctx.query.delete("rating_aggregates", id);
-        written += 1;
-      }
-      for (const [pageId, ids] of byPage) {
-        if (buckets.has(pageId)) continue;
-        for (const id of ids) await ctx.query.delete("rating_aggregates", id);
-      }
+      for (const part of chunks(changed)) await q.upsertMany("rating_aggregates", part);
+      const gone = existing.filter((e) => !buckets.has(e.page_id)).map((e) => e.id);
+      for (const ids of chunks(gone)) await q.deleteMany("rating_aggregates", ids);
       // Only once the new averages are written: a run that fails before
       // keeps every vote for the next one.
-      for (const id of superseded) await ctx.query.delete("ratings", id);
-      return { refreshed: written, pruned: superseded.length };
+      for (const ids of chunks(dropped)) await q.deleteMany("ratings", ids);
+      return {
+        rated: buckets.size,
+        refreshed: changed.length,
+        removed: gone.length,
+        pruned: dropped.length,
+      };
     },
   },
   workers: [
@@ -399,8 +452,6 @@ export default definePlugin<PluginContextTier1>({
       name: "refresh_aggregates",
       cron: "*/5 * * * *",
       operationName: "_refresh",
-      // #1333 — live averages from live votes, staging from staging votes.
-      publicDatabases: "each",
     },
   ],
   /** Page ratings in the admin (rendered from this declaration). */
@@ -417,12 +468,12 @@ export default definePlugin<PluginContextTier1>({
           id: "aggregates",
           title: "Page ratings",
           description:
-            "Most-rated pages first. Ratings are recounted every five minutes; refresh to recount now.",
+            "Most-rated pages first, from the live site's votes and imported totals. Ratings are recounted every five minutes; refresh to recount now.",
           operation: "panel_aggregates",
           rowsKey: "aggregates",
           emptyMessage: "No ratings yet.",
           columns: [
-            { key: "page_id", label: "Page", format: "code" },
+            { key: "page_id", label: "Page", format: "page" },
             { key: "count", label: "Votes", format: "number" },
             { key: "average", label: "Average", format: "number", divisor: 100, decimals: 2 },
           ],
@@ -432,8 +483,26 @@ export default definePlugin<PluginContextTier1>({
               label: "Refresh now",
               operation: "_refresh",
               variant: "secondary",
-              successMessage: "Recounted the ratings of {refreshed} pages.",
+              successMessage: "Recounted the ratings: {refreshed} pages changed.",
             },
+          ],
+        },
+        {
+          kind: "table",
+          id: "votes",
+          title: "Newest votes",
+          description:
+            "The latest votes as they arrived. Votes from the staging site are marked as test data and never count.",
+          operation: "list_votes",
+          rowsKey: "votes",
+          rowKey: "id",
+          environments: { arg: "environment" },
+          emptyMessage: "No votes yet.",
+          columns: [
+            { key: "page_id", label: "Page", format: "page" },
+            { key: "score", label: "Stars", format: "number" },
+            { key: "remembered", label: "Visitor remembered", format: "badge" },
+            { key: "created_at", label: "Received", format: "datetime" },
           ],
         },
       ],
@@ -443,103 +512,29 @@ export default definePlugin<PluginContextTier1>({
     {
       name: "list_rating_aggregates",
       description:
-        "Read visitor star ratings per page: vote count, sum and average (average is ×100, so 437 = 4.37 stars). Optional pageId to scope to one page. " +
-        "Aggregates are recomputed every 5 minutes; call refresh_rating_aggregates first if the operator needs the very latest votes.",
+        "Read the star ratings of pages: vote count, star sum and average (average is ×100, so 437 = 4.37 stars), most-rated first; pageId for one page. " +
+        "Counts live votes plus imported totals, recounted every 5 minutes; call refresh_rating_aggregates first when the operator needs the very latest votes.",
       operationName: "panel_aggregates",
       inputJsonSchema: {
         type: "object",
         additionalProperties: false,
-        properties: { pageId: { type: "string" } },
+        properties: { pageId: { type: "string", format: "uuid" } },
       },
     },
     {
       name: "refresh_rating_aggregates",
       description:
-        "Recompute the per-page rating aggregates from the raw votes now, instead of waiting for the 5-minute refresh. Safe to repeat; it only rebuilds derived numbers. If the site has more votes than one refresh can read, it changes no average and says so.",
+        "Recount the page ratings from the votes now, instead of waiting for the 5-minute recount. Safe to repeat; it only rebuilds derived numbers. If the site has more votes than one recount can read, it changes no average and says so.",
       operationName: "_refresh",
       requiredPermission: "settings.write",
       inputJsonSchema: { type: "object", additionalProperties: false, properties: {} },
     },
   ],
-  /**
-   * Web Component `<caelo-rating>` — five-star rating widget. Posts the
-   * vote to /api/plugin/ratings/submit and re-renders the running average.
-   *
-   * Attributes: page-id.
-   */
-  component: defineComponent({
-    tag: "caelo-rating",
-    shadowMode: "open",
-    mounted: async (host) => {
-      const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
-      const pageId = host.getAttribute("page-id") ?? "";
-      const extraCss = `
-        :host { display: inline-block; }
-        .stars { display: flex; gap: 0.125rem; }
-        .stars button {
-          background: transparent;
-          border: 0;
-          cursor: pointer;
-          font-size: 1.25rem;
-          padding: 0.125rem;
-          color: var(--caelo-color-muted, #d1d5db);
-        }
-        .stars button[data-active="true"] { color: var(--caelo-color-warning, #f59e0b); }
-        .summary { font-size: 0.75rem; color: var(--caelo-color-muted, #6b7280); margin-top: 0.25rem; }
-      `;
-      root.innerHTML = `
-        <style>${KIT_CSS}${extraCss}</style>
-        <div class="stars" role="radiogroup" aria-label="Rate this page">
-          ${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-score="${n}" aria-label="${n} stars">★</button>`).join("")}
-        </div>
-        <div class="summary" data-summary>—</div>
-      `;
-      const summaryEl = root.querySelector("[data-summary]") as HTMLDivElement;
-      const buttons = root.querySelectorAll<HTMLButtonElement>("button[data-score]");
-
-      function highlight(n: number): void {
-        for (const b of buttons) {
-          b.dataset.active = Number.parseInt(b.dataset.score ?? "0", 10) <= n ? "true" : "false";
-        }
-      }
-
-      async function refreshAggregate(): Promise<void> {
-        try {
-          const json = await postPluginJson<{
-            aggregates: Array<{ count: number; average: number }>;
-          }>("ratings", "list_aggregates", { pageId });
-          if (!json.ok || !json.data?.aggregates?.[0]) {
-            summaryEl.textContent = "No ratings yet";
-            return;
-          }
-          const a = json.data.aggregates[0];
-          summaryEl.textContent = `${(a.average / 100).toFixed(1)} from ${a.count} rating${a.count === 1 ? "" : "s"}`;
-        } catch {
-          /* best-effort */
-        }
-      }
-      await refreshAggregate();
-
-      for (const b of buttons) {
-        b.addEventListener("mouseenter", () =>
-          highlight(Number.parseInt(b.dataset.score ?? "0", 10)),
-        );
-        b.addEventListener("click", async () => {
-          const score = Number.parseInt(b.dataset.score ?? "0", 10);
-          highlight(score);
-          try {
-            const captcha = await attachCaptchaProof("ratings", "submit").catch(() => null);
-            await postPluginJson("ratings", "submit", {
-              pageId,
-              score,
-              ...(captcha ? { _caelo_captcha: captcha } : {}),
-            });
-            await refreshAggregate();
-          } catch {
-            /* best-effort; keep visual feedback */
-          }
-        });
-      }
-    },
-  }),
+  /** The vote buttons' behaviour; loads on every page and stops at once where no rating control exists. */
+  clientFiles: { "runtime.js": VOTE_RUNTIME_JS, "runtime.css": RUNTIME_CSS },
+  siteAuditOperation: "audit",
+  writeHintsOperation: "write_hints",
+  // The hints read module markup only.
+  writeHintsKinds: ["module"],
+  skills: RATINGS_SKILLS,
 });

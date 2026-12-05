@@ -63,14 +63,20 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  // `site_prefix` is a site-wide URL setting (like a locale strategy):
-  // changing it moves every untagged page, so it needs a URL migration.
-  adminSchema: {
-    tags: { page_id: "uuid", prefix: "string" },
-    site_prefix: { prefix: "string" },
+  manifestFormat: 2,
+  tables: {
+    tags: {
+      description: "tags.",
+      columns: { page_id: "uuid", prefix: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
+    site_prefix: {
+      description: "site prefix.",
+      columns: { prefix: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin", "url_slots"],
+  requestedCapabilities: ["cms_admin", "url_slots"],
   urlAnnotationsOperation: "annotations",
   urlContributions: [
     {

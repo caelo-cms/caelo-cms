@@ -29,6 +29,8 @@
 import { z } from "zod";
 import type { PluginConfigSchema } from "./config.js";
 import { configLeaves } from "./config.js";
+import { PUBLIC_DROP_PATTERNS } from "./public-run.js";
+import { type PluginTables, tableDirectionKind } from "./tables.js";
 
 const opName = z.string().regex(/^[a-z_][a-z0-9_]{0,119}$/);
 const pluginSlug = z
@@ -92,6 +94,34 @@ export const aiChatOperationManifest = z
      * starts, whatever the site's captcha setting (visitor AI spends money).
      */
     captcha: z.enum(["pow"]).default("pow"),
+    /**
+     * Epic #1893 — keep each question: the gateway inserts it into `table`
+     * (a collect table of manifest format 2 whose visitors insert
+     * `question`, and `lang` when declared) during the turn, through the
+     * table's door. `onlyIf` stores only while the plugin's released config
+     * leaf equals `equals` (the Owner's switch); `drop` stores nothing for
+     * a question that looks like personal data. The visitor's turn never
+     * depends on it.
+     */
+    questions: z
+      .object({
+        table: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/),
+        onlyIf: z
+          .object({
+            config: configPath,
+            equals: z.union([z.string().max(200), z.number(), z.boolean(), z.null()]),
+          })
+          .strict()
+          .optional(),
+        drop: z
+          .object({
+            patterns: z.array(z.enum(PUBLIC_DROP_PATTERNS)).min(1).max(PUBLIC_DROP_PATTERNS.length),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type AiChatOperationManifest = z.infer<typeof aiChatOperationManifest>;
@@ -111,6 +141,8 @@ export interface AiChatManifestView {
   readonly requires?: readonly string[];
   readonly requiresPlugins?: readonly string[];
   readonly collectionOperations?: readonly { readonly name: string; readonly kind: string }[];
+  /** Epic #1893 — where `questions` are stored. */
+  readonly tables: PluginTables;
 }
 
 /**
@@ -152,6 +184,7 @@ export function checkAiChatOperations(
           `"${field}" is not visitor-visible: mark it \`visitorVisible: true\` so it is published to the gateway`,
         );
     }
+    if (op.questions) checkQuestions(m, op.questions, [...path, "questions"], leaves, issue);
     const tools = new Set<string>();
     for (const [j, t] of op.tools.entries()) {
       const key = `${t.plugin}/${t.operation}`;
@@ -176,6 +209,39 @@ export function checkAiChatOperations(
         );
       }
     }
+  }
+}
+
+/** A conversation's `questions`: a collect table visitors insert a question into, a visible switch. */
+function checkQuestions(
+  m: AiChatManifestView,
+  q: NonNullable<AiChatOperationManifest["questions"]>,
+  path: readonly (string | number)[],
+  leaves: ReadonlyMap<string, { readonly visitorVisible?: boolean }>,
+  issue: Issue,
+): void {
+  const decl = m.tables[q.table];
+  if (!decl) {
+    issue([...path, "table"], `"${q.table}" is not declared in tables`);
+  } else {
+    if (tableDirectionKind(decl) !== "collect")
+      issue([...path, "table"], `"${q.table}" must be a collect table`);
+    const spec = decl.columns.question;
+    if ((spec !== "string" && spec !== "text") || !decl.visitors?.insert.includes("question"))
+      issue(
+        [...path, "table"],
+        `"${q.table}" needs a string or text column "question" that visitors insert`,
+      );
+  }
+  if (q.onlyIf) {
+    const leaf = leaves.get(q.onlyIf.config);
+    if (!leaf)
+      issue([...path, "onlyIf", "config"], `"${q.onlyIf.config}" is not a leaf of \`config\``);
+    else if (leaf.visitorVisible !== true)
+      issue(
+        [...path, "onlyIf", "config"],
+        `"${q.onlyIf.config}" is not visitor-visible: mark it \`visitorVisible: true\` so its released value reaches the gateway`,
+      );
   }
 }
 

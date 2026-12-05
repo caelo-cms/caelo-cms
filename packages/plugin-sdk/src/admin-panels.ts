@@ -384,6 +384,14 @@ export const panelTableSection = z
     bulkActions: z.array(panelBulkAction).max(6).optional(),
     actions: z.array(panelToolbarAction).max(4).optional(),
     download: panelDownload.optional(),
+    /**
+     * Epic #1893 — rows of a collect or both table (manifest format 2)
+     * carry `environment`: what visitors sent the live site or the staging
+     * site. The renderer adds a Live/Test filter whose value (`live` or
+     * `staging`, or nothing for both) goes to `arg`, and marks every row
+     * whose `environment` is `staging` "Test data".
+     */
+    environments: z.object({ arg: argName }).strict().optional(),
     /** Shown when the operation returns no rows. */
     emptyMessage: copy,
   })
@@ -391,6 +399,11 @@ export const panelTableSection = z
   .refine(
     (t) => t.rowKey !== undefined || (!t.rowActions?.length && !t.bulkActions?.length),
     "row and bulk actions need a rowKey",
+  )
+  .refine(
+    (t) =>
+      t.environments === undefined || !(t.filters ?? []).some((f) => f.arg === t.environments?.arg),
+    "environments.arg is the Live/Test filter's argument: no other filter may use it",
   );
 
 export type PanelTableSection = z.infer<typeof panelTableSection>;

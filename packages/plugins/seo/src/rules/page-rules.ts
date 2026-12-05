@@ -42,13 +42,22 @@ function quote(text: string, max = 80): string {
   return `"${text.length > max ? `${text.slice(0, max - 1)}…` : text}"`;
 }
 
-/** Where a fact sits, for the AI to find it: the module, list entry or plugin output. */
+/**
+ * Where a fact sits, for the AI to find it: the module, list entry or a
+ * plugin's page data (a page-data region: its module's template writes the
+ * markup, the plugin's rows the values).
+ */
 function where(place: {
   readonly moduleId: string | null;
   readonly listItem: string | null;
   readonly pluginSlug: string | null;
+  readonly pluginSource: string | null;
 }): string {
-  if (place.pluginSlug) return ` (output of the ${place.pluginSlug} plugin)`;
+  if (place.pluginSlug) {
+    const list = place.pluginSource ? `list ${place.pluginSource}` : "page data";
+    const module = place.moduleId ? ` in module ${place.moduleId}` : "";
+    return ` (among the rows of the ${place.pluginSlug} plugin's ${list}${module}: the module's template writes the markup, the plugin's rows the values)`;
+  }
   if (place.listItem)
     return ` (list entry ${place.listItem}${place.moduleId ? ` in module ${place.moduleId}` : ""})`;
   if (place.moduleId) return ` (module ${place.moduleId})`;

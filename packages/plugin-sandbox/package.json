@@ -12,6 +12,7 @@
     "./installation-policy": "./src/installation-policy.ts",
     "./manifest": "./src/manifest.ts",
     "./schema": "./src/schema.ts",
+    "./tables-schema": "./src/tables-schema.ts",
     "./client-assets": "./src/client-assets.ts"
   },
   "scripts": {

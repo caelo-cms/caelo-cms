@@ -85,8 +85,13 @@ const SYSTEM: ExecutionContext = {
  * subscribes to has no content feed, so the page-output pass (three
  * hashes, two serialisations, a parse) and the placement stamps it needed
  * (put on in compose, stripped in compose and before the write) are gone.
+ *
+ * 58 with epic #1893 B (PR #1944): the plugin pass and its bake markers are
+ * gone; a page's own marker-shaped comments are neutralised once (one
+ * pass), and a page without a page-data region is read for regions neither
+ * in its body digest nor in its plugin fingerprint.
  */
-const PAGE_PASS_BUDGET = 59;
+const PAGE_PASS_BUDGET = 58;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**

@@ -92,7 +92,8 @@ const auditPlugin = definePlugin<PluginContextTier1>({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["page_output"],
   contentFeed: {
     operation: "feed",

@@ -285,7 +285,7 @@ export const CONSENT_TOOLS: ReadonlyArray<PluginToolSpec> = [
   {
     name: "consent_stats",
     description:
-      "How visitors answer the banner, in aggregate: share of accept-all, reject-all and custom choices, how often each category is granted, and the same per policy version, over the last `days` (default 30). Counts only — no individual record. " +
+      "How visitors answer the banner, in aggregate: share of accept-all, reject-all and custom choices, how often each category is granted, and the same per policy version, over the last `days` (default 30). Counts only — no individual record. Live visitors only: clicks on the staging site are test data and never counted. " +
       "Use when the operator asks how many visitors accept tracking, how much analytics data is missing, or whether a banner change moved the rates. The individual consent records are personal data and are not available to you; the Owner exports them from the admin's consent panel.",
     operationName: "consent_stats",
     inputJsonSchema: {
@@ -299,7 +299,7 @@ export const CONSENT_TOOLS: ReadonlyArray<PluginToolSpec> = [
   {
     name: "bump_consent_policy_version",
     description:
-      "Invalidate every stored consent so all visitors are asked again. " +
+      "Invalidate every stored consent so all visitors are asked again, from the next Publish live on (the new version goes live with the pages whose banner asks for it). " +
       "Use ONLY when what the site does with data has actually changed outside the tag registry — e.g. a new purpose described in the privacy policy. Adding or changing a tag already does this by itself. " +
       "NOT for wording changes (that is describe_categories): re-asking everyone for a reworded sentence trains people to click Accept without reading.",
     operationName: "bump_policy_version",

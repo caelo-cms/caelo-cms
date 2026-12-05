@@ -68,6 +68,8 @@ export {
   type ServiceName,
   type StructuredLogEntry,
 } from "./logger.js";
+export * from "./mail-html.js";
+export * from "./mail-release.js";
 export * from "./markup-segments.js";
 export * from "./markup-structure.js";
 export * from "./mcp-access.js";
@@ -81,11 +83,13 @@ export {
 } from "./module-id-tag.js";
 export * from "./nested-module-render.js";
 export * from "./owner-setup-token.js";
+export * from "./page-data-regions.js";
 export * from "./page-log.js";
 export * from "./page-reading.js";
 export * from "./phase-timer.js";
 export * from "./platform-updates.js";
 export * from "./plugin-preview.js";
+export * from "./plugin-tables.js";
 export * from "./pool-budget.js";
 export * from "./pool-budget-fit.js";
 export * from "./pool-budget-memory.js";

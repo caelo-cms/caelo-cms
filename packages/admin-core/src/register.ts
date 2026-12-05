@@ -7,8 +7,11 @@ import {
   readFontOp,
   resolveFontOp,
 } from "@caelo-cms/font-service";
-// The gateway runs these too, so they live in plugin-host (gateway-ops.ts, #634).
-import { commentArchiveListForPageOp, registerImportRowOps } from "@caelo-cms/plugin-host";
+import {
+  registerImportRowOps,
+  registerTableImportOps,
+  setModuleTemplateValidator,
+} from "@caelo-cms/plugin-host";
 import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
 import { COLLECTION_INDEX_OPS } from "./collections/ops.js";
@@ -171,6 +174,12 @@ import {
 } from "./ops/content/layouts.js";
 import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
 import { checkReferencesOp, publishNoticeOp } from "./ops/content/link-integrity.js";
+import {
+  insertFromPluginTemplateOp,
+  listTemplateCopiesOp,
+  moduleTemplateValidator,
+  outdatedTemplateCopiesOp,
+} from "./ops/content/module-templates.js";
 import {
   createModuleOp,
   deleteModuleOp,
@@ -396,14 +405,8 @@ import {
 } from "./ops/links.js";
 import { resolveImportLinksOp } from "./ops/links-import.js";
 import { registerListOps } from "./ops/lists/index.js";
+import { registerMailOps } from "./ops/mail/register.js";
 import { getMailCapsOp, proposeSetMailCapsOp, setMailCapsOp } from "./ops/mail_caps.js";
-import {
-  claimMailOutboxOp,
-  completeMailOutboxOp,
-  finishMailDeliveriesOp,
-  mailLinkConfigOp,
-  reserveMailDeliveriesOp,
-} from "./ops/mail_outbox.js";
 import { listMcpApprovalHandoffsOp } from "./ops/mcp_approval_handoffs.js";
 import {
   executeMcpTokenProposalOp,
@@ -497,19 +500,11 @@ import {
   proposePluginConfigOp,
   rejectPluginConfigProposalOp,
 } from "./ops/plugin_config_pending.js";
-import { markPluginDataPagesOp } from "./ops/plugin-data.js";
 import { executePluginActivationOp, proposePluginActivationOp } from "./ops/plugins/activation.js";
 import {
   listPluginCapabilityGrantsOp,
   proposeRevokePluginCapabilityOp,
 } from "./ops/plugins/capability_proposals.js";
-import {
-  commentArchiveImportManyOp,
-  commentArchiveInsertOp,
-  commentArchivePostTeamOp,
-  commentArchiveRemoveImportOp,
-  commentArchiveStatsManyOp,
-} from "./ops/plugins/comment_archive.js";
 import { getDraftRowsOp, unseenDraftRowsOp } from "./ops/plugins/draft-rows.js";
 import {
   approvePluginInstallationOp,
@@ -857,6 +852,7 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import { drainPageDataOp } from "./plugin-data/page-data-marks.js";
 import {
   discardStageRunRecordOp,
   drainAllStageChangesOp,
@@ -1287,7 +1283,13 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(updateDeployProgressOp);
   // #969 — the keep-alive worker's refresh of the served staging preview.
   // #1155 — plugin data into the live HTML: stale marks + the plugin-data build.
-  registry.register(markPluginDataPagesOp);
+  registry.register(drainPageDataOp);
+  // Epic #1893 — module templates: the copy op, its reads, and the checks a
+  // plugin's templates must pass before it runs (the ones these ops run).
+  registry.register(insertFromPluginTemplateOp);
+  registry.register(listTemplateCopiesOp);
+  registry.register(outdatedTemplateCopiesOp);
+  setModuleTemplateValidator(moduleTemplateValidator);
   registry.register(buildPluginDataOp);
   // #1220 — deploy.build_plugin_data's steps (no transaction across the upload).
   registry.register(startPluginDataOp);
@@ -1462,6 +1464,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Data imports (docs/data-imports.md): import runs and their uploads.
   for (const op of DATA_IMPORT_OPS) registry.register(op as never);
   registerImportRowOps(registry);
+  registerTableImportOps(registry);
   // Issue #1461 — static files on the site's domain, gated (§11.A).
   registry.register(listStaticFilesOp);
   registry.register(getSecurityHeadersOp);
@@ -1647,15 +1650,12 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(giveUpBuildOrderOp);
   registry.register(listUnstartedBuildOrdersOp);
   registry.register(sweepBuildOrdersOp);
-  // #1337 — the public mail outboxes' drain (system-only).
-  registry.register(claimMailOutboxOp);
-  registry.register(completeMailOutboxOp);
-  registry.register(reserveMailDeliveriesOp);
-  registry.register(mailLinkConfigOp);
-  registry.register(finishMailDeliveriesOp);
+  // #1337 — the Owner's caps on the mails the admin sends.
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);
   registry.register(proposeSetMailCapsOp);
+  // Epic #1893 part C — mail design, the admin's declared mails, gateway mail.
+  registerMailOps(registry);
   // #1654 — the visitor AI's settings, its key record and the gateway's ledger.
   registry.register(getVisitorAiOp);
   registry.register(setVisitorAiOp);
@@ -1789,12 +1789,4 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rejectPluginOp);
   registry.register(revalidatePluginOp);
   registry.register(reloadPluginOp);
-  // v0.2.18 — comments long-term archive (cms_public is now ephemeral
-  // after moderation; long-term store + static-render reads land here).
-  registry.register(commentArchiveInsertOp);
-  registry.register(commentArchivePostTeamOp);
-  registry.register(commentArchiveListForPageOp);
-  registry.register(commentArchiveStatsManyOp);
-  registry.register(commentArchiveImportManyOp);
-  registry.register(commentArchiveRemoveImportOp);
 }

@@ -17,11 +17,19 @@ import type { PluginWrite } from "@caelo-cms/plugin-sdk";
 import {
   attributesOf,
   FORMS_CONTRACT as C,
+  type ExtractedForm,
   extractForms,
   type FormFieldDef,
   fieldDifferences,
   sameFields,
 } from "./contract.js";
+
+/** A registered form, as the hints and the Stage audit compare it with the markup. */
+export interface RegisteredForm {
+  readonly fields: readonly FormFieldDef[];
+  /** Whether its mails carry the answers (`data-form-mail="answers"` when saved). */
+  readonly mailAnswers: boolean;
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FORM_OPEN_RE = /<form\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
@@ -75,7 +83,7 @@ function hasAttr(html: string, attr: string): boolean {
 export function formModuleHints(
   html: string,
   moduleId: string | null,
-  registered: ReadonlyMap<string, readonly FormFieldDef[]>,
+  registered: ReadonlyMap<string, RegisteredForm>,
 ): string[] {
   if (!carriesForm(html)) return [];
   const out: string[] = [];
@@ -112,6 +120,12 @@ export function formModuleHints(
     out.push(
       `The form is missing ${missing.join("; ")}. Without them the plugin keeps the form hidden.`,
     );
+  } else if (!hasAttr(html, C.busy)) {
+    // #1864 — the spam check runs in the visitor's browser before the
+    // message leaves, which can take seconds on a phone.
+    out.push(
+      `Add <span ${C.busy} hidden>{{site_text.<key>}}</span> ("Sending…") inside ${C.status}: the plugin shows it while the message is on its way, so a visitor never waits at a button that seems dead.`,
+    );
   }
 
   const literals = literalTexts(html);
@@ -128,18 +142,30 @@ export function formModuleHints(
   const unregistered = forms.filter((f) => {
     if (f.problems.length > 0) return false;
     const known = registered.get(f.slug);
-    return !known || !sameFields(f.fields, known);
+    return !known || !sameFields(f.fields, known.fields) || known.mailAnswers !== f.mailAnswers;
   });
   if (unregistered.length > 0) {
     const names = unregistered.map((f) => {
       const known = registered.get(f.slug);
-      const diff = known ? ` (${fieldDifferences(f.fields, known).join("; ")})` : "";
-      return `"${f.slug}"${diff}`;
+      const diff = known ? registrationDifferences(f, known) : [];
+      return `"${f.slug}"${diff.length > 0 ? ` (${diff.join("; ")})` : ""}`;
     });
     out.push(
       `Register the fields of ${names.join(", ")} with save_forms${moduleId ? ` (moduleIds ["${moduleId}"])` : ""} unless you did after this change: the site accepts only registered fields and refuses everything else visitors send.`,
     );
   }
+  return out;
+}
+
+/** How a form's markup differs from its registration, in words for the AI. */
+export function registrationDifferences(form: ExtractedForm, known: RegisteredForm): string[] {
+  const out = fieldDifferences(form.fields, known.fields);
+  if (form.mailAnswers !== known.mailAnswers)
+    out.push(
+      form.mailAnswers
+        ? `${C.mail}="answers" is new: the mails would carry the answers`
+        : `the mails would no longer carry the answers`,
+    );
   return out;
 }
 
@@ -156,7 +182,7 @@ export function formSlugsOf(writes: ReadonlyArray<PluginWrite>): string[] {
 /** The hints for a batch of writes (core shows at most five). */
 export function writeHints(
   writes: ReadonlyArray<PluginWrite>,
-  registered: ReadonlyMap<string, readonly FormFieldDef[]>,
+  registered: ReadonlyMap<string, RegisteredForm>,
 ): string[] {
   const out: string[] = [];
   for (const w of writes) {

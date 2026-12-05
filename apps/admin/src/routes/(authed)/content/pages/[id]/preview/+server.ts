@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { pluginsNotRunningHere, pluginsRunningWithout } from "@caelo-cms/plugin-host";
+import { pluginsNotRunningHere } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { error } from "@sveltejs/kit";
 import { requirePermission } from "#lib/server/guards.js";
@@ -39,11 +39,7 @@ export const GET: RequestHandler = async ({ params, locals, cookies }) => {
     html: string;
     pluginFailures?: { slug: string; reason: string }[];
   };
-  const problems = previewPluginProblems(
-    pluginsNotRunningHere(),
-    pluginFailures,
-    pluginsRunningWithout(),
-  );
+  const problems = previewPluginProblems(pluginsNotRunningHere(), pluginFailures);
   return previewDocumentResponse(withPluginProblemsBanner(html, problems), {
     cookies,
     userId: user.id,

@@ -132,6 +132,18 @@ describe("extractForms", () => {
     expect(form.problems.join(" ")).toContain("at least one named field");
   });
 
+  it("reads the mail setting: answers only when the form says so (epic #1893)", () => {
+    expect(only(skillMarkup()).mailAnswers).toBe(true);
+    const notice = only(
+      skillMarkup().replace('data-form-mail="answers"', 'data-form-mail="notice"'),
+    );
+    expect([notice.mailAnswers, notice.problems]).toEqual([false, []]);
+    const none = only(skillMarkup().replace(' data-form-mail="answers"', ""));
+    expect([none.mailAnswers, none.problems]).toEqual([false, []]);
+    const wrong = only(skillMarkup().replace('data-form-mail="answers"', 'data-form-mail="all"'));
+    expect(wrong.problems.join(" ")).toContain('"answers"');
+  });
+
   it("refuses a form left open before another form", () => {
     const forms = extractForms(
       '<form data-caelo-form="a"><input name="x"><form data-caelo-form="b"><input name="y"></form>',

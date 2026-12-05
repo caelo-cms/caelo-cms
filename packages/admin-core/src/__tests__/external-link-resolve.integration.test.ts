@@ -64,8 +64,14 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { variants: { page_id: "uuid", variant: "text", group_key: "text" } },
+  manifestFormat: 2,
+  tables: {
+    variants: {
+      description: "variants.",
+      columns: { page_id: "uuid", variant: "text", group_key: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["resolve", "set_variant"],
   hasLinkResolve: true,
   linkResolveReads: {
@@ -73,10 +79,9 @@ const manifest = {
     columns: ["page_id", "variant", "group_key"],
     pageColumns: { variants: "page_id" },
   },
-  requestedCapabilities: ["link_resolve", "cms_admin_schema"],
+  requestedCapabilities: ["link_resolve"],
   capabilityReasons: {
     link_resolve: "Send each language's links to its own pages",
-    cms_admin_schema: "Keep which page is which language",
   },
 };
 // Each call tags its groups with a value of its own, so a test can tell an
@@ -110,7 +115,8 @@ const rival = definePlugin({
   slug: `${PFX}-rival`,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["link_resolve"],
   linkResolveOperation: "resolve",
   linkResolveReads: { tables: [] },

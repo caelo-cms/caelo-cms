@@ -85,7 +85,35 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   renderOwnRows: "Which of its own data comes with each page it helps render",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
+  // Epic #1893 — manifest format 2.
+  manifestFormat: "Manifest format",
+  tables: "Its data tables, and which rows visitors send or see",
+  moduleTemplates: "Ready-made modules it offers",
+  mails: "Mails it sends, and to whom",
 };
+
+/**
+ * Epic #1893 — a decision inside one field that the Owner reads on its own
+ * line: which tables change only with a person's approval
+ * (`tables.<name>.writes: "approved"`). A table that gains it shows as
+ * added; one that loses it, which the plugin could then change on its own,
+ * as removed.
+ */
+const APPROVAL_AREA = "Tables only a person's approval changes";
+
+/** The tables a stored manifest declares `writes: "approved"`. */
+function approvedWriteTablesOf(manifest: Record<string, unknown>): string[] {
+  const tables = manifest.tables;
+  if (tables === null || typeof tables !== "object") return [];
+  return Object.entries(tables as Record<string, unknown>)
+    .filter(
+      ([, decl]) =>
+        decl !== null &&
+        typeof decl === "object" &&
+        (decl as { writes?: unknown }).writes === "approved",
+    )
+    .map(([name]) => name);
+}
 
 /** Stable JSON: two values compare equal whatever their key order in jsonb. */
 function canonical(value: unknown): string {
@@ -183,6 +211,11 @@ export function describeManifestChanges(previous: unknown, next: unknown): Manif
     const change = compare(area, before[field], after[field]);
     return change ? [change] : [];
   });
+  const approval = compare(
+    APPROVAL_AREA,
+    approvedWriteTablesOf(before),
+    approvedWriteTablesOf(after),
+  );
   const unknownFields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .filter((field) => !DESCRIBED.has(field))
     .sort();
@@ -190,5 +223,5 @@ export function describeManifestChanges(previous: unknown, next: unknown): Manif
     const change = compare(undescribedArea(field), before[field], after[field]);
     return change ? [change] : [];
   });
-  return [...known, ...unknown];
+  return [...known, ...(approval ? [approval] : []), ...unknown];
 }

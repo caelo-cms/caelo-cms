@@ -13,12 +13,13 @@
  *
  *   - **Immediate sections** — `settings` (each environment its own cookie
  *     secret, so staging never holds the live one), `staging` (the gate),
- *     `rate_limits`, `comments` (moderation and team posts) and, for the
- *     staging database only, `redirects`: the live rows and the shared
+ *     `rate_limits` and, for the staging database only, `redirects`: the
+ *     live rows and the shared
  *     draft's Staged changes (#1550), which the staging gateway serves
  *     itself against the staged build. Published from the current state.
  *   - **Release sections** — `plugins` (the registry with its grants) and
- *     each `plugin:<id>` (a plugin's visitorProjection rows). They follow
+ *     each `plugin:<id>` (the released columns of a plugin's
+ *     `publish: { when: "release" }` tables). They follow
  *     the release: a Stage freezes them with its build ({@link freezeRelease},
  *     `projection_releases`, cms_admin 0531), each environment serves the
  *     frozen state its pointer names (`projection_release_pointers`), and
@@ -46,8 +47,8 @@
  * public side that rewrites them can mislead only itself, never the admin.
  *
  * What crosses is declared here, column by column (the `SECTION_*` SQL
- * below) and, for plugin private storage, by the plugin's
- * `visitorProjection` in its signed definition. Adding a column to the
+ * below) and, for a plugin's tables, by the `publish: { when: "release",
+ * columns }` direction in its signed definition. Adding a column to the
  * projection is a reviewed change to this file or to a plugin manifest.
  *
  * ## Freshness
@@ -110,6 +111,15 @@
 
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
+import {
+  GATEWAY_MAIL_SETTINGS_COLUMNS,
+  GATEWAY_MAIL_SETTINGS_RECORDSET,
+  isMailRelease,
+  type MailRelease,
+  readGatewayMailSettings,
+  readMailRelease,
+  writeMailRelease,
+} from "./release-extensions.js";
 
 /** The query surface a publisher needs on each side (a drizzle transaction fits). */
 export interface ProjectionTx {
@@ -145,7 +155,7 @@ export interface ProjectionDatabases {
  * A plugin's declared visitor-readable projection of its private storage:
  * table → the columns visitor operations may read (`id` always included).
  */
-export type VisitorProjection = Readonly<Record<string, ReadonlyArray<string>>>;
+export type ReleaseProjection = Readonly<Record<string, ReadonlyArray<string>>>;
 
 /**
  * What a freezing process knows of each plugin's projection, by slug:
@@ -157,7 +167,7 @@ export type VisitorProjection = Readonly<Record<string, ReadonlyArray<string>>>;
  *     frozen here then ({@link freezeRelease} refuses): the frozen state
  *     would miss that plugin's rows.
  */
-export type VisitorProjectionDeclarations = ReadonlyMap<string, VisitorProjection | null>;
+export type ReleaseProjectionDeclarations = ReadonlyMap<string, ReleaseProjection | null>;
 
 /** A section of the projection, as the outbox and `published_projection_sections` name it. */
 export type ProjectionSection =
@@ -166,7 +176,6 @@ export type ProjectionSection =
   | "staging_site"
   | "rate_limits"
   | "plugins"
-  | "comments"
   | "redirects"
   | `plugin:${string}`;
 
@@ -174,8 +183,6 @@ export type ProjectionSection =
 export interface PublishReport {
   /** Sections published, per target. */
   readonly sections: Readonly<Record<PublicTarget, readonly ProjectionSection[]>>;
-  /** Comments republished one by one (outbox entities), not counting a full resync. */
-  readonly comments: number;
   /** Outbox rows consumed. */
   readonly drained: number;
   /**
@@ -201,11 +208,6 @@ export const GATEWAY_PROJECTION_CHANNEL = "caelo_gateway_settings";
  */
 function textArray(values: readonly string[]): SQL {
   return sql`ARRAY(SELECT jsonb_array_elements_text((${JSON.stringify(values)}::text)::jsonb))`;
-}
-
-/** {@link textArray} for uuids. */
-function uuidArray(values: readonly string[]): SQL {
-  return sql`ARRAY(SELECT jsonb_array_elements_text((${JSON.stringify(values)}::text)::jsonb)::uuid)`;
 }
 
 const PROJECTION_TRY_LOCK = sql`SELECT pg_try_advisory_xact_lock(hashtext('caelo_public_projection')) AS locked`;
@@ -276,15 +278,15 @@ async function rows(tx: ProjectionTx, query: SQL): Promise<Row[]> {
  * SQL. The manifest schema already checks it; this is the publisher's own
  * gate, because the migration job reads declarations straight from disk.
  */
-export function assertVisitorProjection(slug: string, projection: VisitorProjection): void {
-  if (!SLUG_RE.test(slug)) throw new Error(`visitorProjection: invalid plugin slug "${slug}"`);
+export function assertReleaseProjection(slug: string, projection: ReleaseProjection): void {
+  if (!SLUG_RE.test(slug)) throw new Error(`release projection: invalid plugin slug "${slug}"`);
   for (const [table, columns] of Object.entries(projection)) {
     if (!IDENT_RE.test(table)) {
-      throw new Error(`visitorProjection of "${slug}": invalid table name "${table}"`);
+      throw new Error(`release projection of "${slug}": invalid table name "${table}"`);
     }
     for (const c of columns) {
       if (!IDENT_RE.test(c) || c.startsWith("caelo_")) {
-        throw new Error(`visitorProjection of "${slug}".${table}: invalid column "${c}"`);
+        throw new Error(`release projection of "${slug}".${table}: invalid column "${c}"`);
       }
     }
   }
@@ -389,8 +391,7 @@ type ProjectionUnit =
   | "staging_site"
   | "rate_limits"
   | "redirects"
-  | "plugins"
-  | "comments";
+  | "plugins";
 
 /**
  * Lock `section`'s row of `published_projection_sections` for this
@@ -457,7 +458,7 @@ async function later(tx: ProjectionTx, a: string, b: string): Promise<boolean> {
  */
 async function claimUnit(
   tx: ProjectionTx,
-  unit: Exclude<ProjectionUnit, "comments">,
+  unit: ProjectionUnit,
   gen: Generation,
 ): Promise<boolean> {
   const claimed = await rows(
@@ -504,6 +505,12 @@ export interface ReleaseState {
    * leaf path). Absent in states frozen before it existed: nothing published.
    */
   readonly visitorConfig?: readonly Row[];
+  /**
+   * Epic #1893 part C — the site's mail design (release-extensions.ts):
+   * frame, site name, logo and the staging team. Its template and team
+   * rows ride in `pluginRows`. Absent in states frozen before it existed.
+   */
+  readonly mail?: MailRelease;
 }
 
 const releaseState = {
@@ -517,7 +524,8 @@ const releaseState = {
       !Array.isArray(v.grants) ||
       !Array.isArray(v.pluginRows) ||
       !Array.isArray(v.projected) ||
-      (v.visitorConfig !== undefined && !Array.isArray(v.visitorConfig))
+      (v.visitorConfig !== undefined && !Array.isArray(v.visitorConfig)) ||
+      (v.mail !== undefined && !isMailRelease(v.mail))
     ) {
       throw new Error("projection_releases.state has an unknown shape (expected version 1)");
     }
@@ -537,12 +545,16 @@ async function readActivePlugins(tx: ProjectionTx): Promise<ActivePlugin[]> {
   )) as unknown as ActivePlugin[];
 }
 
-/** Whether every declared table and column exists (the admin's boot evolves them). */
-async function provisioned(
+/**
+ * Every declared table's columns, or null when a declared table or column
+ * does not exist yet (the admin's boot evolves them).
+ */
+async function provisionedColumns(
   tx: ProjectionTx,
   schema: string,
-  projection: VisitorProjection,
-): Promise<boolean> {
+  projection: ReleaseProjection,
+): Promise<Map<string, Set<string>> | null> {
+  const out = new Map<string, Set<string>>();
   for (const [table, columns] of Object.entries(projection)) {
     const found = (await rows(
       tx,
@@ -550,28 +562,60 @@ async function provisioned(
           WHERE table_schema = ${schema} AND table_name = ${table}`,
     )) as unknown as { c: string }[];
     const have = new Set(found.map((r) => r.c));
-    if (!["id", ...columns].every((c) => have.has(c))) return false;
+    if (!["id", ...columns].every((c) => have.has(c))) return null;
+    out.set(table, have);
   }
-  return true;
+  return out;
+}
+
+/** Whether every declared table and column exists (the admin's boot evolves them). */
+async function provisioned(
+  tx: ProjectionTx,
+  schema: string,
+  projection: ReleaseProjection,
+): Promise<boolean> {
+  return (await provisionedColumns(tx, schema, projection)) !== null;
+}
+
+/**
+ * Epic #1893 — whether the row `t` of a format-2 table is in the release
+ * of run `runId`: a row no import wrote always, an imported row while its
+ * import is shown in that run's build (the plugin host's
+ * `importedRowShownSql` with `{ buildRunId }`, inlined: this package does
+ * not depend on the host). The build stamped its imports in the
+ * transaction that freezes it (deploy.start_trigger), so the release
+ * carries exactly the imports the build does.
+ */
+function importedRowInRun(runId: string): SQL {
+  const start = sql`(SELECT r.started_at FROM deploy_runs r WHERE r.id = ${runId}::uuid)`;
+  return sql`(t."caelo_import_id" IS NULL OR EXISTS (
+    SELECT 1 FROM data_imports di WHERE di.id = t."caelo_import_id"
+      AND di.staged_since <= ${start}
+      AND (di.undo_staged_since IS NULL OR di.undo_staged_since > ${start})))`;
 }
 
 async function readPluginRows(
   tx: ProjectionTx,
   plugin: ActivePlugin,
-  projection: VisitorProjection,
+  projection: ReleaseProjection,
+  runId: string,
 ): Promise<Row[] | null> {
-  assertVisitorProjection(plugin.slug, projection);
+  assertReleaseProjection(plugin.slug, projection);
   const schema = `plugin_${plugin.slug.replace(/-/g, "_")}`;
-  if (!(await provisioned(tx, schema, projection))) return null;
+  const columnsOf = await provisionedColumns(tx, schema, projection);
+  if (columnsOf === null) return null;
   // The plugin's private tables are RLS-scoped to its id.
   await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${plugin.id}, true)`);
   const out: Row[] = [];
   for (const [table, columns] of Object.entries(projection)) {
+    const imports = columnsOf.get(table)?.has("caelo_import_id")
+      ? sql`AND ${importedRowInRun(runId)}`
+      : sql``;
     const found = await rows(
       tx,
       sql`SELECT t.id::text AS row_id, ${projectedRowJson(columns)} AS row
           FROM ${sql.raw(`"${schema}"."${table}"`)} t
-          WHERE t."caelo_deleted_at" IS NULL AND t."caelo_chat_branch_id" IS NULL`,
+          WHERE t."caelo_deleted_at" IS NULL AND t."caelo_chat_branch_id" IS NULL ${imports}`,
     );
     for (const r of found) out.push({ plugin_id: plugin.id, table_name: table, ...r });
   }
@@ -664,8 +708,9 @@ export type FreezeCompleteness = "required" | "as-loaded";
 /** The release sections of the current main line, read in `tx`. */
 async function readCurrentRelease(
   tx: ProjectionTx,
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   completeness: FreezeCompleteness,
+  runId: string,
 ): Promise<ReleaseState> {
   const active = await readActivePlugins(tx);
   const plugins = await rows(
@@ -732,7 +777,7 @@ async function readCurrentRelease(
     }
     const projection = declarations.get(plugin.slug);
     if (!projection || Object.keys(projection).length === 0) continue;
-    const found = await readPluginRows(tx, plugin, projection);
+    const found = await readPluginRows(tx, plugin, projection, runId);
     if (found === null) {
       if (completeness === "as-loaded") continue;
       throw new ReleaseFreezeError(
@@ -742,7 +787,19 @@ async function readCurrentRelease(
     pluginRows.push(...found);
     projected.push(plugin.id);
   }
-  return { version: 1, plugins, grants, pluginRows, projected, visitorConfig };
+  // Epic #1893 part C — the mail design: templates, team addresses, frame.
+  const mail = await readMailRelease(
+    tx,
+    active.map((p) => ({ ...p, manifest: manifests.find((m) => m.id === p.id)?.manifest_json })),
+    (slug, table) => {
+      if (completeness === "as-loaded") return;
+      throw new ReleaseFreezeError(
+        `plugin "${slug}" declares mails but its table "${table}" is not provisioned yet, so its mail design cannot be frozen; reload it`,
+      );
+    },
+  );
+  pluginRows.push(...mail.pluginRows);
+  return { version: 1, plugins, grants, pluginRows, projected, visitorConfig, mail: mail.mail };
 }
 
 /** Why a frozen release state was taken. */
@@ -762,12 +819,12 @@ export async function freezeRelease(
   input: {
     readonly runId: string;
     readonly reason: ReleaseReason;
-    readonly declarations: VisitorProjectionDeclarations;
+    readonly declarations: ReleaseProjectionDeclarations;
     readonly completeness: FreezeCompleteness;
   },
 ): Promise<void> {
   if (!UUID_RE.test(input.runId)) throw new Error(`freezeRelease: run id ${input.runId}`);
-  const state = await readCurrentRelease(tx, input.declarations, input.completeness);
+  const state = await readCurrentRelease(tx, input.declarations, input.completeness, input.runId);
   await tx.execute(sql`
     INSERT INTO projection_releases (run_id, reason, state)
     VALUES (${input.runId}::uuid, ${input.reason}, (${JSON.stringify(state)}::text)::jsonb)
@@ -992,6 +1049,7 @@ export function narrowRelease(state: ReleaseState, now: CurrentNarrowing): Relea
     pluginRows: state.pluginRows.filter((r) => active(r.plugin_id)),
     projected: state.projected.filter((id) => active(id)),
     visitorConfig: (state.visitorConfig ?? []).filter((c) => active(c.plugin_id)),
+    ...(state.mail ? { mail: state.mail } : {}),
   };
 }
 
@@ -1020,46 +1078,6 @@ interface Snapshot {
    * run its pointer names, of active plugins only. Published with the release.
    */
   collections?: Record<PublicTarget, Row[]>;
-  /** Full comment resync. */
-  allComments?: Row[];
-  /** Per-entity comment changes: archive id → approved row, or null to remove. */
-  commentChanges: Map<string, Row | null>;
-}
-
-const COMMENT_COLUMNS =
-  "id, public_row_id, page_id, parent_id, author_name, content, submitted_at, archived_at";
-
-/**
- * Whether the import of comment `ca` is shown in `env`: its pointer's run
- * started at or after the run that stamped the import, and before the one
- * that stamped its undo (docs/data-imports.md; the same rule as the plugin
- * host's `importShownSql`). Comments not from an import are always shown.
- */
-function commentShownIn(env: PublicTarget): SQL {
-  const start = sql`(SELECT r.started_at FROM projection_release_pointers p
-                     JOIN deploy_runs r ON r.id = p.run_id WHERE p.environment = ${env})`;
-  return sql`(ca.data_import_id IS NULL OR EXISTS (
-    SELECT 1 FROM data_imports di WHERE di.id = ca.data_import_id
-      AND di.staged_since <= ${start}
-      AND (di.undo_staged_since IS NULL OR di.undo_staged_since > ${start})))`;
-}
-
-/**
- * The timestamps travel as text: the rows are written through JSON, a driver
- * `Date` would cut them to milliseconds, and the thread's cursor (#1169) has
- * to find the same microsecond on both sides. `shown_live` / `shown_staging`
- * say which public databases get the row; the writer drops it from the
- * others.
- */
-function commentQuery(where: SQL): SQL {
-  return sql`
-    SELECT ca.id::text AS id, ca.public_row_id::text AS public_row_id,
-           ca.page_id::text AS page_id, ca.parent_id::text AS parent_id, ca.author_name,
-           ca.content, ca.submitted_at::text AS submitted_at,
-           ca.archived_at::text AS archived_at,
-           ${commentShownIn("live")} AS shown_live, ${commentShownIn("staging")} AS shown_staging
-    FROM comment_archive ca WHERE ca.status = 'approved' AND ${where}
-  `;
 }
 
 async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
@@ -1083,12 +1101,13 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
       | { staging_host: string | null }
       | undefined
   )?.staging_host;
+  const baseUrl = (
+    (await rows(tx, sql`SELECT site_base_url FROM site_defaults WHERE id = 1`))[0] as
+      | { site_base_url: string | null }
+      | undefined
+  )?.site_base_url;
   const origins = liveSiteOrigins({
-    baseUrl: (
-      (await rows(tx, sql`SELECT site_base_url FROM site_defaults WHERE id = 1`))[0] as
-        | { site_base_url: string | null }
-        | undefined
-    )?.site_base_url,
+    baseUrl,
     publicHosts: (
       (await rows(tx, sql`SELECT hostname FROM domains WHERE kind = 'public'`)) as {
         hostname: string;
@@ -1097,12 +1116,18 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
     stagingHost,
   });
   const row = found[0];
+  // Epic #1893 part C — each environment's mail settings (cms_admin 1057).
+  const mail = await readGatewayMailSettings(tx, {
+    live: liveSiteOrigins({ baseUrl: baseUrl, publicHosts: [], stagingHost: null })[0] ?? null,
+    staging: stagingSiteOrigins(stagingHost)[0] ?? null,
+  });
   // A secret not set up yet leaves the section unpublished (the gateway
   // answers ProjectionNotPublished), never a shared or empty one.
   const of = (
     secret: string | null | undefined,
     allowed: readonly string[],
     mailLinkKey: string | null | undefined,
+    mailSettings: Row,
   ): Row[] =>
     row && secret
       ? [
@@ -1113,17 +1138,19 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
             captcha_pow_target_prefix: row.captcha_pow_target_prefix,
             live_origins: allowed,
             mail_link_key: mailLinkKey ?? null,
+            ...mailSettings,
           },
         ]
       : [];
   return {
-    live: of(row?.gateway_cookie_secret, origins, row?.mail_link_key),
+    live: of(row?.gateway_cookie_secret, origins, row?.mail_link_key, mail.live),
     // #1330 — the staging gateway takes plugin posts only from the staging
     // site's own pages; a live page must never write into staging data.
     staging: of(
       row?.gateway_staging_cookie_secret,
       stagingSiteOrigins(stagingHost),
       row?.mail_link_staging_key,
+      mail.staging,
     ),
   };
 }
@@ -1211,10 +1238,8 @@ async function readVisitorAi(tx: ProjectionTx): Promise<SettingsRows> {
 async function readSnapshot(
   tx: ProjectionTx,
   want: ReadonlySet<ProjectionSection>,
-  fullComments: boolean,
-  commentIds: ReadonlySet<string>,
 ): Promise<Snapshot> {
-  const snap: Snapshot = { commentChanges: new Map() };
+  const snap: Snapshot = {};
   if (want.has("settings")) {
     snap.settings = await readSettings(tx);
     snap.visitorAi = await readVisitorAi(tx);
@@ -1318,14 +1343,6 @@ async function readSnapshot(
         .map(({ plugin_id, collection, release_key }) => ({ plugin_id, collection, release_key }));
     snap.collections = { live: of("live"), staging: of("staging") };
   }
-  if (fullComments) {
-    snap.allComments = await rows(tx, commentQuery(sql`true`));
-  } else if (commentIds.size > 0) {
-    const ids = [...commentIds];
-    const found = await rows(tx, commentQuery(sql`ca.id = ANY(${uuidArray(ids)})`));
-    const byId = new Map(found.map((r) => [String(r.id), r]));
-    for (const id of ids) snap.commentChanges.set(id, byId.get(id) ?? null);
-  }
   return snap;
 }
 
@@ -1333,14 +1350,14 @@ async function readSnapshot(
 // Writing a snapshot into one public database.
 // ---------------------------------------------------------------------------
 
-const COMMENT_RECORDSET =
-  "id uuid, public_row_id uuid, page_id uuid, parent_id uuid, author_name text, content text, submitted_at timestamptz, archived_at timestamptz";
-
 async function writeRelease(
   tx: ProjectionTx,
   release: ReleaseState,
   collections: readonly Row[],
+  target: PublicTarget,
 ): Promise<ProjectionSection[]> {
+  // Epic #1893 part C — the mail frame, and staging's team list.
+  await writeMailRelease(tx, release.mail, target);
   await replaceAll(
     tx,
     "published_collections",
@@ -1421,91 +1438,17 @@ async function writeStagingSite(
   `);
 }
 
-/**
- * #1594 — write the comments `snap` carries, each only where no publish of
- * a later read wrote that comment (`published_comment_generations`, one
- * row per comment, raised only). Comments are published one by one as
- * moderation changes them, so a later publish does not cover an earlier
- * one: it may carry other comments. A full resync claims every comment it
- * knows and every one published now.
- *
- * Previous-release publishers keep no generations; under the marker's
- * lock, a mark later than both this read and the newest current publisher's
- * read is theirs, and the comments are left to the next drain (the caller
- * keeps their outbox rows).
- *
- * @returns how many comments a per-entity publish changed (0 for a full
- *   resync), or null when the comments were left alone.
- */
-async function writeComments(
-  tx: ProjectionTx,
-  target: PublicTarget,
-  snap: Snapshot,
-  gen: Generation,
-): Promise<number | null> {
-  const marked = await lockMarker(tx, "comments", gen);
-  const [current] = (await rows(
-    tx,
-    sql`SELECT read_at::text AS at FROM published_projection_generations
-        WHERE unit = 'comments' FOR UPDATE`,
-  )) as unknown as { at: string }[];
-  if (
-    marked !== null &&
-    (await later(tx, marked, gen.readAt)) &&
-    (current === undefined || (await later(tx, marked, current.at)))
-  ) {
-    return null;
-  }
-  await tx.execute(sql`
-    INSERT INTO published_projection_generations (unit, generation, read_at)
-    VALUES ('comments', ${gen.generation}::bigint, ${gen.readAt}::timestamptz)
-    ON CONFLICT (unit) DO UPDATE SET
-      generation = GREATEST(published_projection_generations.generation, EXCLUDED.generation),
-      read_at = GREATEST(published_projection_generations.read_at, EXCLUDED.read_at)
-  `);
-  const carried = snap.allComments
-    ? new Map(snap.allComments.map((r) => [String(r.id), r] as const))
-    : snap.commentChanges;
-  const candidates = snap.allComments
-    ? sql`SELECT id FROM unnest(${uuidArray([...carried.keys()])}) AS c(id)
-          UNION SELECT id FROM published_comments`
-    : sql`SELECT id FROM unnest(${uuidArray([...carried.keys()])}) AS c(id)`;
-  const claimed = (await rows(
-    tx,
-    sql`
-      INSERT INTO published_comment_generations (id, generation)
-      SELECT id, ${gen.generation}::bigint FROM (${candidates}) AS candidates ORDER BY id
-      ON CONFLICT (id) DO UPDATE SET generation = EXCLUDED.generation
-        WHERE published_comment_generations.generation < EXCLUDED.generation
-      RETURNING id::text AS id
-    `,
-  )) as unknown as { id: string }[];
-  const ids = claimed.map((r) => r.id);
-  if (ids.length > 0) {
-    await tx.execute(sql`DELETE FROM published_comments WHERE id = ANY(${uuidArray(ids)})`);
-    const shown = target === "live" ? "shown_live" : "shown_staging";
-    const approved = ids
-      .map((id) => carried.get(id) ?? null)
-      .filter((r): r is Row => r !== null && r[shown] === true);
-    await insertRows(tx, "published_comments", COMMENT_COLUMNS, COMMENT_RECORDSET, approved);
-  }
-  return snap.allComments ? 0 : snap.commentChanges.size;
-}
-
 async function writeSnapshot(
   tx: ProjectionTx,
   target: PublicTarget,
   snap: Snapshot,
   gateSecret: string | null,
   gen: Generation,
-): Promise<{ sections: ProjectionSection[]; comments: number; skipped: ProjectionUnit[] }> {
+): Promise<{ sections: ProjectionSection[]; skipped: ProjectionUnit[] }> {
   const sections: ProjectionSection[] = [];
   const skipped: ProjectionUnit[] = [];
   /** Claim `unit` when the snapshot carries it (see {@link claimUnit}). */
-  const may = async (
-    unit: Exclude<ProjectionUnit, "comments">,
-    carried: boolean,
-  ): Promise<boolean> => {
+  const may = async (unit: ProjectionUnit, carried: boolean): Promise<boolean> => {
     if (!carried) return false;
     if (await claimUnit(tx, unit, gen)) return true;
     skipped.push(unit);
@@ -1530,8 +1473,8 @@ async function writeSnapshot(
     await replaceAll(
       tx,
       "published_gateway_settings",
-      "cookie_secret, max_body_bytes, captcha_provider, captcha_pow_target_prefix, live_origins, mail_link_key",
-      "cookie_secret text, max_body_bytes int, captcha_provider text, captcha_pow_target_prefix text, live_origins text[], mail_link_key text",
+      `cookie_secret, max_body_bytes, captcha_provider, captcha_pow_target_prefix, live_origins, mail_link_key, ${GATEWAY_MAIL_SETTINGS_COLUMNS}`,
+      `cookie_secret text, max_body_bytes int, captcha_provider text, captcha_pow_target_prefix text, live_origins text[], mail_link_key text, ${GATEWAY_MAIL_SETTINGS_RECORDSET}`,
       settings,
     );
     sections.push("settings");
@@ -1587,20 +1530,10 @@ async function writeSnapshot(
   }
   const release = snap.releases?.[target];
   if (release && (await may("plugins", true))) {
-    sections.push(...(await writeRelease(tx, release, snap.collections?.[target] ?? [])));
-  }
-  let comments = 0;
-  if (snap.allComments !== undefined || snap.commentChanges.size > 0) {
-    const written = await writeComments(tx, target, snap, gen);
-    if (written === null) {
-      skipped.push("comments");
-    } else {
-      comments = written;
-      sections.push("comments");
-    }
+    sections.push(...(await writeRelease(tx, release, snap.collections?.[target] ?? [], target)));
   }
   for (const s of sections) await markPublished(tx, s, gen);
-  return { sections, comments, skipped };
+  return { sections, skipped };
 }
 
 /** Write `snap` to every public database and collect what was published. */
@@ -1610,21 +1543,18 @@ async function writeAll(
   gen: Generation,
 ): Promise<{
   sections: PublishReport["sections"];
-  comments: number;
   superseded: PublishReport["superseded"];
 }> {
   const sections: Record<PublicTarget, ProjectionSection[]> = { live: [], staging: [] };
   const superseded: Record<PublicTarget, string[]> = { live: [], staging: [] };
-  let comments = 0;
   for (const target of PUBLIC_TARGETS) {
     await dbs.writePublic(target, async (ptx) => {
       const written = await writeSnapshot(ptx, target, snap, dbs.stagingGateSecret ?? null, gen);
       sections[target] = written.sections;
       superseded[target] = written.skipped;
-      comments = Math.max(comments, written.comments);
     });
   }
-  return { sections, comments, superseded };
+  return { sections, superseded };
 }
 
 function unreleasedOf(snap: Snapshot): PublicTarget[] {
@@ -1649,7 +1579,7 @@ const ALL_SECTIONS: readonly ProjectionSection[] = [
  */
 async function bootstrapPointers(
   tx: ProjectionTx,
-  declarations: VisitorProjectionDeclarations | null,
+  declarations: ReleaseProjectionDeclarations | null,
 ): Promise<void> {
   if (declarations === null) return;
   const pointed = (await rows(
@@ -1676,7 +1606,7 @@ async function bootstrapPointers(
  * key enters as its own sha256, so the stored digest reveals nothing of it.
  */
 export function bootPublishInputsDigest(
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   stagingGateSecret: string | null,
 ): string {
   const plugins = [...declarations]
@@ -1740,10 +1670,8 @@ export async function recordBootPublish(
 }
 
 /**
- * Publish everything to both public databases: the immediate sections, the
- * release sections each environment's pointer names, and — with
- * `comments: true` — a full resync of the approved comments (the migration
- * job; the admin's boot drains comment changes instead). Also consumes the
+ * Publish everything to both public databases: the immediate sections and
+ * the release sections each environment's pointer names. Also consumes the
  * outbox it covers.
  *
  * `declarations` (the loaded plugins' projections) lets an install from
@@ -1752,21 +1680,23 @@ export async function recordBootPublish(
  */
 export async function publishPublicProjection(
   dbs: ProjectionDatabases,
-  declarations: VisitorProjectionDeclarations | null,
-  opts: { readonly comments: boolean; readonly lockWait?: ProjectionLockWait },
+  declarations: ReleaseProjectionDeclarations | null,
+  opts: { readonly lockWait?: ProjectionLockWait } = {},
 ): Promise<PublishReport> {
   const read = await withProjectionLock(dbs, opts.lockWait ?? {}, async (tx) => {
     const gen = await readGeneration(tx);
     await bootstrapPointers(tx, declarations);
     const outbox = await readOutbox(tx);
-    const commentIds = opts.comments ? new Set<string>() : outbox.commentIds;
-    const snap = await readSnapshot(tx, new Set(ALL_SECTIONS), opts.comments, commentIds);
+    const snap = await readSnapshot(tx, new Set(ALL_SECTIONS));
     return { gen, outbox, snap };
   });
   return writeAndConsume(dbs, read);
 }
 
-/** The write units an outbox section feeds ({@link readSnapshot}); a plugin's own rows feed none. */
+/**
+ * The write units an outbox section feeds ({@link readSnapshot}); a
+ * plugin's own rows feed none.
+ */
 function unitsOfSection(section: string): readonly string[] {
   if (section === "staging") return ["staging", "staging_site"];
   if (section.startsWith("plugin:")) return [];
@@ -1803,7 +1733,6 @@ async function writeAndConsume(
   await dbs.readAdmin((tx) => consumeOutbox(tx, consumed));
   return {
     sections: written.sections,
-    comments: written.comments,
     drained: read.outbox.count,
     unreleased: unreleasedOf(read.snap),
     superseded: written.superseded,
@@ -1817,7 +1746,6 @@ interface OutboxBatch {
   readonly rows: readonly { readonly id: string; readonly section: string }[];
   readonly count: number;
   readonly sections: Set<ProjectionSection>;
-  readonly commentIds: Set<string>;
 }
 
 const OUTBOX_BATCH = 5000;
@@ -1895,26 +1823,21 @@ export async function withProjectionLock<T>(
 async function readOutbox(tx: ProjectionTx): Promise<OutboxBatch> {
   const found = (await rows(
     tx,
-    sql`SELECT id::text AS id, section, entity_id::text AS entity_id
+    sql`SELECT id::text AS id, section
         FROM public_projection_outbox ORDER BY id LIMIT ${OUTBOX_BATCH}`,
-  )) as unknown as { id: string; section: string; entity_id: string | null }[];
+  )) as unknown as { id: string; section: string }[];
   const sections = new Set<ProjectionSection>();
-  const commentIds = new Set<string>();
   for (const r of found) {
-    if (r.section === "comments") {
-      if (r.entity_id && UUID_RE.test(r.entity_id)) commentIds.add(r.entity_id);
-    } else if (!r.section.startsWith("plugin:")) {
-      // A plugin's own rows changed in the admin: its published rows
-      // follow the next frozen release, so the row is only consumed.
-      sections.add(r.section as ProjectionSection);
-    }
+    // A plugin's own rows changed in the admin: its published rows follow
+    // the next frozen release, so the row is only consumed.
+    if (r.section.startsWith("plugin:")) continue;
+    sections.add(r.section as ProjectionSection);
   }
   return {
     ids: found.map((r) => r.id),
     rows: found.map((r) => ({ id: r.id, section: r.section })),
     count: found.length,
     sections,
-    commentIds,
   };
 }
 
@@ -1957,7 +1880,7 @@ async function consumeOutbox(tx: ProjectionTx, ids: readonly string[]): Promise<
  */
 export async function releaseMainLineForTests(
   dbs: ProjectionDatabases,
-  declarations: VisitorProjectionDeclarations,
+  declarations: ReleaseProjectionDeclarations,
   completeness: FreezeCompleteness = "required",
 ): Promise<PublishReport> {
   const read = await withProjectionLock(dbs, {}, async (tx) => {
@@ -1977,7 +1900,7 @@ export async function releaseMainLineForTests(
              set_config('caelo.actor_id', ${String(session?.id ?? "")}, true)`);
     for (const env of PUBLIC_TARGETS) await pointRelease(tx, env, runId);
     const outbox = await readOutbox(tx);
-    const snap = await readSnapshot(tx, new Set(ALL_SECTIONS), true, new Set());
+    const snap = await readSnapshot(tx, new Set(ALL_SECTIONS));
     return { gen, outbox, snap };
   });
   return writeAndConsume(dbs, read);
@@ -2001,21 +1924,20 @@ export async function drainPublicProjection(
       const gen = await readGeneration(tx);
       const outbox = await readOutbox(tx);
       if (outbox.count === 0) {
-        return { sections: empty, comments: 0, drained: 0, unreleased: [], superseded: empty };
+        return { sections: empty, drained: 0, unreleased: [], superseded: empty };
       }
-      if (outbox.sections.size === 0 && outbox.commentIds.size === 0) {
+      if (outbox.sections.size === 0) {
         // Nothing to publish (a plugin's own rows follow the next release):
         // consumed here, nothing is written to a public database.
         await consumeOutbox(tx, outbox.ids);
         return {
           sections: empty,
-          comments: 0,
           drained: outbox.count,
           unreleased: [],
           superseded: empty,
         };
       }
-      const snap = await readSnapshot(tx, outbox.sections, false, outbox.commentIds);
+      const snap = await readSnapshot(tx, outbox.sections);
       return { gen, outbox, snap };
     },
   );

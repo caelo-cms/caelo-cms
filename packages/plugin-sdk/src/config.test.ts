@@ -258,3 +258,52 @@ describe("config schema", () => {
     expect(entityConfigValue(fields, { mode: null })).toEqual({ mode: "auto" });
   });
 });
+
+describe("emails leaf (epic #1893)", () => {
+  const leaf = {
+    type: "emails",
+    label: "Notify",
+    description: "Who hears about new submissions.",
+    effect: "none",
+    default: [],
+  } as const;
+
+  it("takes up to ten distinct addresses", () => {
+    const schema = parseConfigSchema({ notify: leaf });
+    const value = configValueSchema(schema);
+    expect(value.safeParse({ notify: ["team@example.org", "Sales@example.org"] }).success).toBe(
+      true,
+    );
+    expect(value.safeParse({ notify: ["team@example.org", "TEAM@example.org"] }).success).toBe(
+      false,
+    );
+    expect(value.safeParse({ notify: ["not an address"] }).success).toBe(false);
+    const eleven = Array.from({ length: 11 }, (_, i) => `t${i}@example.org`);
+    expect(value.safeParse({ notify: eleven }).success).toBe(false);
+    expect(configDefaults(schema)).toEqual({ notify: [] });
+  });
+
+  it("needs scope release and a valid default", () => {
+    const issues: string[] = [];
+    checkConfig(
+      parseConfigSchema({
+        notify: { ...leaf, scope: "immediate" },
+        bad: { ...leaf, default: ["nope"] },
+      }),
+      undefined,
+      (path) => issues.push(path.join(".")),
+    );
+    expect(issues).toContain("config.notify.scope");
+    expect(issues).toContain("config.bad.default");
+  });
+
+  it("is never visitor-visible", () => {
+    const issues: string[] = [];
+    checkConfig(
+      parseConfigSchema({ notify: { ...leaf, visitorVisible: true } }),
+      undefined,
+      (path) => issues.push(path.join(".")),
+    );
+    expect(issues).toEqual(["config.notify.visitorVisible"]);
+  });
+});

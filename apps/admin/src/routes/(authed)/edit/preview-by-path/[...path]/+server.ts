@@ -25,7 +25,7 @@
  * not see answers 404.
  */
 
-import { pluginsNotRunningHere, pluginsRunningWithout } from "@caelo-cms/plugin-host";
+import { pluginsNotRunningHere } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { error } from "@sveltejs/kit";
@@ -95,7 +95,7 @@ export const GET: RequestHandler = async ({ params, url, locals, cookies }) => {
   const html = injectEditOverlay(
     withPluginProblemsBanner(
       out.html,
-      previewPluginProblems(pluginsNotRunningHere(), out.pluginFailures, pluginsRunningWithout()),
+      previewPluginProblems(pluginsNotRunningHere(), out.pluginFailures),
     ),
     {
       pageId: out.pageId,

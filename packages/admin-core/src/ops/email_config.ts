@@ -10,18 +10,19 @@
  * construct the transport).
  */
 
+import {
+  buildEmailTransport,
+  checkSmtpConfig,
+  emailDeliveryProblem,
+  SES_NOT_IMPLEMENTED,
+  senderDomainOf,
+} from "@caelo-cms/plugin-host";
 import { defineOperation } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../audit.js";
-import { resendSenderDomain, SenderDomainError, senderDomainOf } from "../email/sender-domain.js";
-import { checkSmtpConfig } from "../email/smtp-config.js";
-import {
-  buildEmailTransport,
-  emailDeliveryProblem,
-  SES_NOT_IMPLEMENTED,
-} from "../email/transport.js";
+import { resendSenderDomain, SenderDomainError } from "../email/sender-domain.js";
 
 const transportEnum = z.enum(["none", "smtp", "resend", "ses"]);
 

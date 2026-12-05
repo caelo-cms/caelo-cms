@@ -5,8 +5,8 @@
  * #1336 (P6) — no refusal names the form's slug, so a visitor learns
  * nothing about which forms a site has, and #1829 — a choice field takes
  * only a choice the form offers, a number field a number, a checkbox
- * true or false. The definition is read from the published projection of
- * private storage (`of: "adminSchema"`), as the gateway reads it.
+ * true or false. The definition is the released `forms` row the gateway
+ * reads, and the host checks the `fields` column against it (epic #1893).
  */
 
 import { describe, expect, it } from "bun:test";
@@ -24,7 +24,14 @@ import plugin from "./index.js";
 function submit(ctx: PluginContextTier1, args: unknown): Promise<unknown> {
   const op = publicOperationOf(plugin.publicOperations, "submit");
   if (!op) throw new Error("submit missing");
-  return runDeclaredPublicOperation(op, ctx, op.input.parse(args));
+  return runDeclaredPublicOperation(
+    op,
+    ctx,
+    op.input.parse(args),
+    undefined,
+    undefined,
+    plugin.tables,
+  );
 }
 
 const SLUG = "secret-partner-intake";
@@ -47,11 +54,11 @@ function harness(form: typeof FORM | null) {
   const inserted: unknown[] = [];
   const ctx = {
     invocation: { origin: "visitor", actorId: "v" },
-    adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+    adminQuery: indexCheckedQuery(plugin, "tables", {
       list: async (_t: string, filter: { slug?: string }) =>
         form && filter.slug === form.slug ? [form] : [],
     }),
-    query: indexCheckedQuery(plugin, "schema", {
+    query: indexCheckedQuery(plugin, "tables", {
       insert: async (_table: string, row: unknown) => {
         inserted.push(row);
         return { id: "44444444-4444-4444-8444-444444444444" };
@@ -99,7 +106,8 @@ describe("forms submit refusals", () => {
     const data = { ...VALID, topic: "", seats: "3" };
     const r = await submit(h.ctx, { formSlug: SLUG, pageId: PAGE_ID, data });
     expect(r).toEqual({ submissionId: "44444444-4444-4444-8444-444444444444" });
-    expect(h.inserted).toEqual([{ form_slug: SLUG, page_id: PAGE_ID, data, status: "new" }]);
+    // No status: the team's column is never written from outside.
+    expect(h.inserted).toEqual([{ form_slug: SLUG, page_id: PAGE_ID, data }]);
   });
 
   it("answers a filled spam trap like success and stores nothing", async () => {

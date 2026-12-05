@@ -9,7 +9,9 @@
  * observer indexes the whole page. Every text run says where it sits:
  *
  * - the module (`data-caelo-module-id`, inherited by nested modules), its
- *   list entry and baked plugin region, as the audit facts do;
+ *   list entry and the page-data region it sits in (`<!--caelo-src:…-->`,
+ *   the shared grammar's `sourceRegionLookup`: the plugin and the declared
+ *   source whose rows the module shows there), as the audit facts do;
  * - the zone of the placement it belongs to (layout chrome or the page's own
  *   placements), from the composition: a module nested in another module's
  *   field inherits its parent's zone;
@@ -25,7 +27,11 @@
 
 import { createHash } from "node:crypto";
 import { canonicalSitePath, headingLevel, placementKey } from "@caelo-cms/plugin-sdk";
-import { CONTENT_INSTANCE_ATTRIBUTE } from "@caelo-cms/shared";
+import {
+  CONTENT_INSTANCE_ATTRIBUTE,
+  type SourceRegion,
+  sourceRegionLookup,
+} from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 
 /** Where a module sits in a page's composition. */
@@ -45,7 +51,10 @@ export interface PageHtmlText {
   /** The content instance of the placement it sits in (two placements of one design differ). */
   readonly contentInstanceId: string | null;
   readonly listItem: string | null;
+  /** The plugin whose page data (a `caelo-src` region) the run sits in, if any. */
   readonly pluginSlug: string | null;
+  /** That region's declared source. */
+  readonly pluginSource: string | null;
   readonly source: string;
   readonly heading: number | null;
   readonly anchor: string | null;
@@ -63,7 +72,10 @@ export interface PageHtmlLink {
   readonly moduleId: string | null;
   readonly contentInstanceId: string | null;
   readonly zone: PageOutputZone | null;
+  /** The plugin whose page data (a `caelo-src` region) the link sits in, if any. */
   readonly pluginSlug: string | null;
+  /** That region's declared source. */
+  readonly pluginSource: string | null;
 }
 
 /** The facts of one page as the generator reads them from the HTML. */
@@ -79,7 +91,13 @@ export interface PageHtmlFacts {
   readonly modules: readonly ComposedModuleRef[];
   readonly texts: readonly PageHtmlText[];
   readonly links: readonly PageHtmlLink[];
-  /** A module withheld by a plugin (`data-caelo-deferred`) or a baked plugin region. */
+  /**
+   * A module a plugin withholds until the visitor consents
+   * (`data-caelo-deferred`): some visitors see other text. A page-data
+   * region is no such thing (every visitor gets its rows in the HTML), and
+   * `data-caelo-plugin` marks a plugin's scripts and styles, or a 1.x
+   * placeholder nothing fills any more.
+   */
   readonly hasDeferredContent: boolean;
   /** Text or links past the bounds were left out. */
   readonly truncated: boolean;
@@ -98,7 +116,8 @@ interface Scope {
   readonly contentInstanceId: string | null;
   readonly zone: PageOutputZone | null;
   readonly listItem: string | null;
-  readonly pluginSlug: string | null;
+  /** The page-data region the element opened in. */
+  readonly region: SourceRegion | null;
   readonly invisible: boolean;
   readonly literal: boolean;
   readonly noTranslate: boolean;
@@ -112,7 +131,7 @@ const ROOT: Scope = {
   contentInstanceId: null,
   zone: null,
   listItem: null,
-  pluginSlug: null,
+  region: null,
   invisible: false,
   literal: false,
   noTranslate: false,
@@ -200,8 +219,15 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
   const open: { href: string; label: string | null; scope: Scope; text: string; depth: number }[] =
     [];
   const top = (): Scope => stack[stack.length - 1] ?? ROOT;
+  const regionAt = sourceRegionLookup(input.html);
   let textChars = 0;
-  const addText = (raw: string, scope: Scope, source: string): void => {
+  /** `region`: the one at a text node's own offset, or an attribute's element's. */
+  const addText = (
+    raw: string,
+    scope: Scope,
+    source: string,
+    region: SourceRegion | null,
+  ): void => {
     const text = collapse(raw);
     if (text === "" || !/\p{L}|\p{N}/u.test(text)) return;
     // A page's facts stay deliverable in one observer call (the sandbox's
@@ -216,7 +242,8 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
       moduleId: scope.moduleId,
       contentInstanceId: scope.contentInstanceId,
       listItem: scope.listItem,
-      pluginSlug: scope.pluginSlug,
+      pluginSlug: region?.slug ?? null,
+      pluginSource: region?.source ?? null,
       source: scope.literal || scope.noTranslate ? "literal" : source,
       heading: scope.heading,
       anchor,
@@ -224,7 +251,7 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
       inLink: open.length > 0,
     });
   };
-  const parser = new Parser(
+  const parser: Parser = new Parser(
     {
       onopentag(name, attrs) {
         const parent = top();
@@ -255,7 +282,7 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
           zone,
           listItem:
             attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
-          pluginSlug: attrs["data-caelo-plugin"] ?? parent.pluginSlug,
+          region: regionAt(parser.startIndex),
           invisible: parent.invisible || INVISIBLE.has(name),
           literal: parent.literal || LITERAL.has(name),
           noTranslate: translate === "no" || (translate !== "yes" && parent.noTranslate),
@@ -263,8 +290,7 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
           inForm: parent.inForm || name === "form",
         };
         stack.push(scope);
-        if (attrs["data-caelo-deferred"] !== undefined || attrs["data-caelo-plugin"] !== undefined)
-          hasDeferredContent = true;
+        if (attrs["data-caelo-deferred"] !== undefined) hasDeferredContent = true;
         if (name === "html" && attrs.lang !== undefined) lang = attrs.lang;
         if (name === "title" && stack.some((s) => s.tag === "head")) {
           inTitle = true;
@@ -286,14 +312,14 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
           anchor = attrs.id;
         for (const attr of VISIBLE_ATTRS) {
           const v = attrs[attr];
-          if (v !== undefined) addText(v, scope, attr);
+          if (v !== undefined) addText(v, scope, attr, scope.region);
         }
         if (
           name === "input" &&
           BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase()) &&
           attrs.value !== undefined
         )
-          addText(attrs.value, scope, "value");
+          addText(attrs.value, scope, "value", scope.region);
         if (name === "a" && attrs.href !== undefined) {
           open.push({
             href: attrs.href,
@@ -309,7 +335,7 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
         const scope = top();
         if (scope.invisible) return;
         for (const l of open) l.text += raw;
-        addText(raw, scope, "text");
+        addText(raw, scope, "text", regionAt(parser.endIndex));
       },
       onclosetag(name) {
         if (name === "title" && inTitle) {
@@ -326,7 +352,8 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
             moduleId: last.scope.moduleId,
             contentInstanceId: last.scope.contentInstanceId,
             zone: last.scope.zone,
-            pluginSlug: last.scope.pluginSlug,
+            pluginSlug: last.scope.region?.slug ?? null,
+            pluginSource: last.scope.region?.source ?? null,
           });
         }
         stack.pop();

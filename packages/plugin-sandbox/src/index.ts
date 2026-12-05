@@ -5,7 +5,7 @@
  *
  * Three independent layers per CMS_REQUIREMENTS §14.5:
  *  1. validate.ts  — oxc-parser walk; rejects forbidden patterns.
- *  2. schema.ts    — schema-from-spec SQL emitter (FORCE RLS scoped to caelo.plugin_id).
+ *  2. schema.ts, tables-schema.ts — plugin schema DDL (FORCE RLS scoped to caelo.plugin_id).
  *  3. manifest.ts  — Ed25519 manifest signature verifier (Tier 1 only).
  *
  * The Deno subprocess and SDK broker live in @caelo-cms/plugin-host.
@@ -29,8 +29,10 @@ export {
   ADMIN_REF_ALLOWLIST,
   type AdminGrantTarget,
   adminGrantTarget,
-  adminSchemaFromSpec,
   type EmittedSchema,
+  type HostTableIndexes,
+  type HostTables,
+  hostTablesFromSpec,
   PLUGIN_INDEX_PREFIX,
   type PluginSchemaRoles,
   PRIVATE_LIVE_ROW_PREDICATE,
@@ -39,9 +41,6 @@ export {
   pluginSchemaGrantees,
   privateReadColumns,
   publicGrantTargets,
-  publicTableGrants,
-  schemaFromSpec,
-  VISITOR_TABLE_PRIVILEGES,
 } from "./schema.js";
 export {
   cronPatternProblem,

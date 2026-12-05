@@ -120,10 +120,13 @@ export const ADMIN_PRESERVE: ReadonlySet<string> = new Set([
   "ai_pricing",
   "deploy_targets",
   "email_config",
+  // #1896 — one seeded row per gateway environment; the settings publish
+  // refuses without them.
+  "gateway_mail_config",
   "layout_blocks",
   "layouts",
-  // Seed-bearing since 0611 (#1337): the Owner's caps on visitor mail.
-  // Tests that change them restore them (mail-outbox.integration.test.ts).
+  // Seed-bearing since 0611 (#1337): the Owner's caps on the admin's mail.
+  // Tests that change them restore them (mail-settings.integration.test.ts).
   "mail_delivery_caps",
   // Seed-bearing since 0740 (#1654): the Owner's visitor-AI settings.
   // Tests that change them restore them (visitor-ai*.integration.test.ts).

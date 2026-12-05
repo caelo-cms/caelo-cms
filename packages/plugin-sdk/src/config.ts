@@ -30,10 +30,15 @@
  * leaves with scope `release` qualify, so what the gateway reads is frozen
  * with a Stage and live with Publish live like everything else visitors see.
  * Everything not marked stays on the authoring side.
+ *
+ * `emails` (epic #1893 part C) holds the team's addresses a plugin mails
+ * (`mails[].to.team`): up to ten distinct addresses, released with the
+ * Stage like every leaf the gateway reads, never visitor-visible.
  */
 
 import { EMBEDDING_MODEL_IDS } from "@caelo-cms/shared/embedding-models";
 import { z } from "zod";
+import { MAIL_RECIPIENT_MAX, MAIL_RECIPIENT_RE } from "./mail-links.js";
 
 /** What a change of a field touches. */
 export const CONFIG_EFFECTS = ["none", "query", "pages", "rebuild"] as const;
@@ -135,6 +140,26 @@ const refLeaves = [
     .strict(),
 ] as const;
 
+/** The most addresses an `emails` leaf holds. */
+export const MAX_EMAILS_LEAF_ADDRESSES = 10;
+
+const emailAddress = z
+  .string()
+  .max(MAIL_RECIPIENT_MAX)
+  .regex(MAIL_RECIPIENT_RE, "an e-mail address (name@example.org)");
+
+/** A list of addresses, compared without case. */
+const emailsValue = z
+  .array(emailAddress)
+  .max(MAX_EMAILS_LEAF_ADDRESSES)
+  .refine((a) => new Set(a.map((e) => e.toLowerCase())).size === a.length, {
+    message: "an address is listed twice",
+  });
+
+const emailsLeaf = z
+  .object({ type: z.literal("emails"), ...leafMeta, default: z.array(z.string()) })
+  .strict();
+
 const mapField = z
   .object({
     type: z.literal("map"),
@@ -150,6 +175,7 @@ const mapField = z
 export type ConfigField =
   | ConfigScalarField
   | z.output<(typeof refLeaves)[number]>
+  | z.output<typeof emailsLeaf>
   | z.output<typeof mapField>
   | {
       readonly type: "group";
@@ -162,6 +188,7 @@ export type ConfigField =
 export type ConfigFieldInput =
   | z.input<typeof scalarField>
   | z.input<(typeof refLeaves)[number]>
+  | z.input<typeof emailsLeaf>
   | z.input<typeof mapField>
   | {
       readonly type: "group";
@@ -170,7 +197,7 @@ export type ConfigFieldInput =
       readonly fields: Readonly<Record<string, ConfigFieldInput>>;
     };
 
-const leafField = z.union([scalarField, ...refLeaves, mapField]);
+const leafField = z.union([scalarField, ...refLeaves, emailsLeaf, mapField]);
 
 const configField: z.ZodType<ConfigField, ConfigFieldInput> = z.lazy(() =>
   z.union([
@@ -263,6 +290,8 @@ function leafValueSchema(field: ConfigLeaf["field"]): z.ZodType {
     case "catalogModel":
       // #1650 — only a model of the core catalog; null turns semantic search off.
       return z.enum(EMBEDDING_MODEL_IDS as [string, ...string[]]).nullable();
+    case "emails":
+      return emailsValue;
     case "map":
       return z.record(mapKey, scalarValueSchema(field.value));
     default:
@@ -439,6 +468,19 @@ function checkLeaf(path: string[], field: ConfigLeaf["field"], issue: Issue): vo
     return;
   }
   if (field.type === "pageRef" || field.type === "listRef") return;
+  if (field.type === "emails") {
+    if (field.scope !== "release")
+      issue(
+        [...path, "scope"],
+        'an emails field needs scope "release": the gateway mails the addresses the last Publish live released',
+      );
+    if (!emailsValue.safeParse(field.default).success)
+      issue(
+        [...path, "default"],
+        `default must be at most ${MAX_EMAILS_LEAF_ADDRESSES} distinct e-mail addresses (often [])`,
+      );
+    return;
+  }
   if (!scalarValueSchema(field).safeParse(field.default).success)
     issue(
       [...path, "default"],
