@@ -147,6 +147,9 @@ test("a staging decision is test data in the consent log, the filter and the exp
   expect(liveCsv.some((l) => l.includes(STAGING_ID))).toBe(false);
 
   await filter.getByRole("link", { name: "Live and test" }).click();
+  // The export link carries the filter of the page it is on: wait for both rows.
+  await expect(rows.filter({ hasText: STAGING_ID })).toHaveCount(1);
+  await expect(rows.filter({ hasText: LIVE_ID })).toHaveCount(1);
   const allCsv = await csvOf();
   expect(allCsv.find((l) => l.includes(STAGING_ID))).toContain('"staging"');
 });

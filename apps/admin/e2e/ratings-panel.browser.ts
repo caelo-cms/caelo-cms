@@ -148,7 +148,10 @@ test("test votes are marked and never counted; Refresh now recounts the live one
   await ratings.getByRole("button", { name: "Refresh now" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Recounted the ratings" })).toBeVisible();
   // The live vote counts (4.00 from one vote); the staging vote does not.
-  const row = ratings.getByTestId("panel-row").filter({ hasText: PAGE_ID });
+  // A page value shows as its editor link, not as the id.
+  const row = ratings
+    .getByTestId("panel-row")
+    .filter({ has: page.locator(`a[href="/edit?page=${PAGE_ID}"]`) });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("4.00");
 });
