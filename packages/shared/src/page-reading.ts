@@ -13,18 +13,62 @@
  *   anywhere else (inside `<noscript>`, `<svg>`, `<math>`, a `<select>`, or
  *   where the browser does not read the slot as an element at all) renders
  *   with every plugin value in it refused;
- * - when any module on the page (a nested one included), or the template
- *   that frames the page, does not end in plain HTML content, every plugin
- *   value on the page is refused: what follows it reads otherwise, and the
- *   order of the page's parts is not tracked here, so all of them.
+ * - when a module on the page (a nested one included) does not end in plain
+ *   HTML content, every plugin value AFTER it is refused (#1875 D1, below);
+ *   when the template that frames the page does not end in it inside the
+ *   layout, or the order of the page's parts is not known (a slot the
+ *   layout or template repeats), every plugin value on the page is.
  *
  * Both checks are about plugins' values only: a core value renders as it
  * always has, so a page without plugin values renders exactly as before.
  * The refusals are render failures (listed in the preview, recorded by a
  * Stage, blocking Publish live), so the module that ends outside content
  * gets fixed rather than silently tolerated.
+ *
+ * **Why only the values after an open part (#1875 D1, soundness).** A
+ * placed module's values are verified where they land in the module's own
+ * render, read as a `<body>`'s content (`template-verification.ts`). On the
+ * page that reading holds when the bytes before the module leave the
+ * parser in plain HTML element content, and the rule above keeps exactly
+ * that: the frame places the module's slot in plain content, and every part
+ * before the module ends in it. The bytes after the module play no part:
+ *
+ * 1. The HTML tokenizer reads left to right. Its state at a byte (data,
+ *    RCDATA, raw text, script data, a tag, an attribute value, a comment)
+ *    follows from the bytes before it alone, so what a later part leaves
+ *    open cannot change how an earlier value was tokenized.
+ * 2. The tree builder inserts each token by the insertion mode, the stack of
+ *    open elements and the namespace that the earlier tokens left. A later
+ *    token never changes a node's namespace or an attribute's value, and
+ *    never moves a node into or out of raw text, RCDATA, SVG, MathML, a
+ *    `<select>` or a `<template>`'s content. The only changes a later token
+ *    makes to earlier nodes are the adoption agency's re-parenting of HTML
+ *    nodes among HTML elements, which keeps every text node and attribute
+ *    in the kind of place it was read in: the kind the verification checks
+ *    (`ValuePlace`), never a parent.
+ *
+ * 3. A later `<meta charset>` could make a browser decode the document
+ *    again from the start with another encoding, which would reread every
+ *    byte before it. That never happens here: the published site is served
+ *    with `charset=utf-8` in its `Content-Type`, and a charset the transport
+ *    names wins over any `<meta>` in the page.
+ *
+ * So a part that ends outside content can only move the values after it,
+ * and those are refused. The order is the document's: the layout's slots
+ * in the order they stand, the template's (inside the layout's `content`
+ * slot) in theirs, a block's modules in their order, every module nested in
+ * a placement inside it. A placement's own values are verified in its own
+ * render, nested modules and all, so a nested module that leaves markup
+ * open inside its parent refuses the parent's later values there; only
+ * where the placement as a whole ends counts for the parts after it. A slot
+ * the frame repeats would put one part at two places: the order is then
+ * unknown and the old rule (every value of the page) holds, as it does when
+ * the template ends outside content in its layout. Refusing more is always
+ * sound; this refuses less only where the argument above holds. Held
+ * against a reading of the whole page by `page-reading-order.test.ts`.
  */
 
+import { Parser } from "htmlparser2";
 import {
   type DefaultTreeAdapterTypes,
   defaultTreeAdapter,
@@ -32,7 +76,7 @@ import {
   parse,
   parseFragment,
 } from "parse5";
-import { listSlotNames } from "./preview-scanner.js";
+import { listSlotNames, templateBodyRegion } from "./preview-scanner.js";
 import { placeholderContexts } from "./template-contexts.js";
 import { renderedEndsInContent } from "./template-verification.js";
 
@@ -47,6 +91,18 @@ export interface FrameReading {
   readonly slotsOutside: ReadonlySet<string>;
   /** The frame's markup ends in plain HTML content. */
   readonly endsInContent: boolean;
+  /**
+   * #1875 D1 — the names of the frame's slots in the order they stand (a
+   * layout's), or null when a name stands twice: the order of the page's
+   * parts is then unknown.
+   */
+  readonly slotOrder: readonly string[] | null;
+  /**
+   * The same for the slots in the region a layout takes of a template (its
+   * `<body>`'s content, `templateBodyRegion`), null as well when a slot
+   * stands outside it.
+   */
+  readonly bodySlotOrder: readonly string[] | null;
 }
 
 const FRAME_CACHE_SIZE = 256;
@@ -63,6 +119,8 @@ export function frameReading(html: string): FrameReading {
   const read: FrameReading = {
     slotsOutside: slotsOutside(html),
     endsInContent: templateEndsInContent(html),
+    slotOrder: slotOrder(html, false),
+    bodySlotOrder: slotOrder(html, true),
   };
   frames.set(html, read);
   if (frames.size > FRAME_CACHE_SIZE) {
@@ -117,6 +175,87 @@ function slotsOutside(html: string): Set<string> {
 }
 
 /**
+ * #1875 D1 — the frame's slots in the order they stand ({@link FrameReading.slotOrder}):
+ * every slot, or (`body`) the ones inside the region a layout takes of a
+ * template, found as the composer finds it (`templateBodyRegion`). Slots
+ * are found as `applySlotReplacements` finds them.
+ */
+function slotOrder(html: string, body: boolean): string[] | null {
+  const slots: { readonly name: string; readonly at: number }[] = [];
+  const parser = new Parser(
+    {
+      onopentag(name, attrs) {
+        if (name === "caelo-slot") slots.push({ name: attrs.name ?? "", at: parser.startIndex });
+      },
+    },
+    { lowerCaseTags: true, recognizeSelfClosing: false },
+  );
+  parser.write(html);
+  parser.end();
+  const names = new Set(slots.map((s) => s.name));
+  if (names.size !== slots.length) return null;
+  if (body) {
+    const region = templateBodyRegion(html);
+    if (region !== null && slots.some((s) => s.at < region.start || s.at >= region.end)) {
+      return null;
+    }
+  }
+  return slots.map((s) => s.name);
+}
+
+/**
+ * #1875 D1 — where a placed module stands in the page, in document order:
+ * the layout slot, the template slot inside the layout's `content` slot (0
+ * for a layout block), and the module's index in its block. Compared with
+ * {@link positionBefore}.
+ */
+export type PagePosition = readonly [number, number, number];
+
+/** Whether `a` stands before `b` in the page. */
+export function positionBefore(a: PagePosition, b: PagePosition): boolean {
+  for (let i = 0; i < 3; i += 1) {
+    const x = a[i] as number;
+    const y = b[i] as number;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
+/**
+ * #1875 D1 — where the page stops reading as plain content: at the end of
+ * the placement at `position`, or (`including`) inside it, before its own
+ * values (a module nested in it, or a withheld module's placeholder, ends
+ * outside content; the placement's own values are refused too, as the rule
+ * always did there).
+ */
+export interface OpenFrom {
+  readonly position: PagePosition;
+  readonly including: boolean;
+}
+
+/**
+ * #1875 D1 — which plugin values a render refuses because part of the page
+ * ends outside content: none, every one (`"all"`), or the ones from an
+ * {@link OpenFrom} on.
+ */
+export type OpenRefusal = null | "all" | OpenFrom;
+
+/** Whether refusal `a` refuses values `b` keeps (it starts earlier). */
+export function refusesMore(a: OpenRefusal, b: OpenRefusal): boolean {
+  if (a === null || b === "all") return false;
+  if (a === "all" || b === null) return true;
+  if (positionBefore(a.position, b.position)) return true;
+  return !positionBefore(b.position, a.position) && a.including && !b.including;
+}
+
+/** Whether the placement at `at` stands where `from` refuses its values. */
+export function refusedFrom(from: OpenFrom, at: PagePosition): boolean {
+  return (
+    positionBefore(from.position, at) || (from.including && !positionBefore(at, from.position))
+  );
+}
+
+/**
  * Where a page's frame (its layout and template) puts the modules, for
  * their plugins' values.
  */
@@ -128,11 +267,33 @@ export interface PageFrame {
    */
   readonly open: boolean;
   /**
+   * #1875 D1 — the order of the page's parts is known: an open part refuses
+   * the values after it ({@link positionOf}). Without a layout, or when a
+   * frame repeats a slot, it is not, and an open part refuses every value.
+   */
+  readonly ordered: boolean;
+  /**
    * The rule a module in `block` (a template block, or a layout block when
    * `inLayout`) refuses its plugin values with, or undefined. `open`: a
    * part of the page ends outside content, so every module refuses them.
    */
   refusalFor(block: string, inLayout: boolean, open: boolean): string | undefined;
+  /**
+   * #1875 D1 — where the `index`th module of `block` stands, or null when
+   * its block's content does not reach the page (no slot takes it). Only
+   * when {@link ordered}.
+   */
+  positionOf(block: string, inLayout: boolean, index: number): PagePosition | null;
+  /**
+   * #1875 D1 — the rule the `index`th module of `block` refuses its plugin
+   * values with under `refuse`, or undefined.
+   */
+  refusalAt(
+    block: string,
+    inLayout: boolean,
+    index: number,
+    refuse: OpenRefusal,
+  ): string | undefined;
 }
 
 /** How the page's layout (when it has one) and template place its modules. */
@@ -144,15 +305,119 @@ export function pageFrame(input: {
   const layout = input.layoutHtml !== undefined ? frameReading(input.layoutHtml) : null;
   const contentOutside = layout?.slotsOutside.has("content") ?? false;
   const frameOpen = layout !== null && !template.endsInContent;
+  const layoutOrder = layout?.slotOrder ?? null;
+  const templateOrder = layout !== null ? template.bodySlotOrder : null;
+  const contentAt = layoutOrder?.indexOf("content") ?? -1;
+  const ordered = layoutOrder !== null && templateOrder !== null && contentAt !== -1;
+  const refusalFor = (block: string, inLayout: boolean, open: boolean): string | undefined => {
+    if (open || frameOpen) return OPEN_MARKUP_RULE;
+    const outside = inLayout
+      ? (layout?.slotsOutside.has(block) ?? false)
+      : contentOutside || template.slotsOutside.has(block);
+    return outside ? SLOT_PLACEMENT_RULE : undefined;
+  };
+  const positionOf = (block: string, inLayout: boolean, index: number): PagePosition | null => {
+    if (!ordered || layoutOrder === null || templateOrder === null) {
+      throw new Error("pageFrame.positionOf: the order of this page's parts is not known");
+    }
+    if (inLayout) {
+      const at = block === "content" ? -1 : layoutOrder.indexOf(block);
+      return at === -1 ? null : [at, 0, index];
+    }
+    const at = templateOrder.indexOf(block);
+    return at === -1 ? null : [contentAt, at, index];
+  };
   return {
     open: frameOpen,
-    refusalFor(block, inLayout, open) {
-      if (open || frameOpen) return OPEN_MARKUP_RULE;
-      const outside = inLayout
-        ? (layout?.slotsOutside.has(block) ?? false)
-        : contentOutside || template.slotsOutside.has(block);
-      return outside ? SLOT_PLACEMENT_RULE : undefined;
+    ordered,
+    refusalFor,
+    positionOf,
+    refusalAt(block, inLayout, index, refuse) {
+      if (refuse === "all") return refusalFor(block, inLayout, true);
+      if (refuse !== null) {
+        const at = positionOf(block, inLayout, index);
+        if (at !== null && refusedFrom(refuse, at)) return OPEN_MARKUP_RULE;
+      }
+      return refusalFor(block, inLayout, false);
     },
+  };
+}
+
+/**
+ * #1875 D1 — one placement on a page as the open-markup rule reads it: its
+ * position (null: its block reaches no slot), the part of the placed module
+ * itself (`end`, how the placement ends), the parts inside it (`within`:
+ * every module nested in it, a withheld module's placeholder, which stands
+ * before the module's markup), whether a plugin's value renders in it, and
+ * whether one was refused there (for any rule: a value refused where it
+ * landed is still a value the page carries).
+ */
+export interface PageUnit {
+  readonly position: PagePosition | null;
+  readonly end: readonly RenderedPart[];
+  readonly within: readonly RenderedPart[];
+  readonly pluginValues: boolean;
+  readonly refusedValues: boolean;
+}
+
+/** What {@link readOpenUnits} found. */
+export interface OpenUnits {
+  /**
+   * Where the page first stops reading as plain content before a plugin
+   * value that renders (or was refused for it): the values from there on
+   * are refused. Null when nowhere.
+   */
+  readonly openFrom: OpenFrom | null;
+  /**
+   * #1818 — the parts that do not end in content, as the AI repairs them,
+   * in the order they were added: read from their renders up to the last
+   * placement with plugin values, from their templates after it.
+   */
+  readonly leftOpen: MarkupLeftOpen[];
+}
+
+/**
+ * #1875 D1 — the open-markup rule over a page whose parts' order is known.
+ * Only the placements up to the last one with plugin values are read from
+ * their renders ({@link readRenderedParts}): what a part leaves open moves
+ * nothing before it (file header). A placement whose nested module or
+ * placeholder ends outside content refuses its own values too; one that
+ * ends outside content itself refuses the values after it.
+ */
+export function readOpenUnits(units: readonly PageUnit[]): OpenUnits {
+  const placed = units
+    .filter((u): u is PageUnit & { readonly position: PagePosition } => u.position !== null)
+    .sort((a, b) =>
+      positionBefore(a.position, b.position) ? -1 : positionBefore(b.position, a.position) ? 1 : 0,
+    );
+  let last = -1;
+  for (let k = placed.length - 1; k >= 0; k -= 1) {
+    const u = placed[k];
+    if (u && (u.pluginValues || u.refusedValues)) {
+      last = k;
+      break;
+    }
+  }
+  let openFrom: OpenFrom | null = null;
+  const readOf = new Map<PageUnit, RenderedPart[]>();
+  for (let k = 0; k <= last; k += 1) {
+    const u = placed[k];
+    if (!u) continue;
+    const within = readRenderedParts(u.within, true);
+    // The last placement's own end moves nothing that carries a value.
+    const end = k < last ? readRenderedParts(u.end, true) : u.end;
+    readOf.set(u, [...end, ...within]);
+    if (openFrom !== null) continue;
+    if (anyPartEndsOutsideContent(within)) {
+      openFrom = { position: u.position, including: true };
+    } else if (k < last && anyPartEndsOutsideContent(end)) {
+      openFrom = { position: u.position, including: false };
+    }
+  }
+  // Named as the rule always named them: the placed module, then those in it.
+  return {
+    openFrom,
+    leftOpen: partsLeftOpen(units.flatMap((u) => readOf.get(u) ?? [...u.end, ...u.within])),
   };
 }
 

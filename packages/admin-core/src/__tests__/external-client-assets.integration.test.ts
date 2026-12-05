@@ -17,6 +17,7 @@
  */
 
 import { afterAll, beforeAll, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,11 +25,15 @@ import {
   activateApprovedExternalPlugin,
   bootstrap,
   collectBuildAssets,
+  localBuildPluginServices,
   MAIN_RENDER,
+  PLUGIN_ASSETS_LEFT_OUT,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
+import { generateSite, pageOutputPath } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
+import { type DefaultTreeAdapterTypes, parse } from "parse5";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 import { rawSystemSql } from "./_raw-system-sql.js";
@@ -255,7 +260,7 @@ it("the preview carries the reviewed files, the escaped data and the declared pl
   expect(preview.html).toContain(PROBE_JS);
   // The build data: escaped, so it cannot end its block.
   expect(preview.html).toContain(
-    `<script type="application/json" data-caelo-plugin-data="${SLUG}">{"greeting":"\\u003c/script>\\u003cscript>alert(1)\\u003c/script>"}</script>`,
+    `<script type="application/json" data-caelo-plugin-data="${SLUG}">{"greeting":"\\u003c\\/script\\u003e\\u003cscript\\u003ealert(1)\\u003c\\/script\\u003e"}</script>`,
   );
   expect(preview.html).not.toContain("<script>alert(1)");
   // The withheld embed: the declared placeholder with escaped text, the
@@ -278,6 +283,147 @@ it("the preview carries the reviewed files, the escaped data and the declared pl
   expect(JSON.parse(csp?.content ?? "{}")).toEqual({
     origins: { connect: ["https://api.example.com"] },
   });
+}, 180_000);
+
+/** The scripts of a page as a browser reads it: [type attribute, text]. */
+function scriptsOf(html: string): [string, string][] {
+  const out: [string, string][] = [];
+  const walk = (n: DefaultTreeAdapterTypes.Node): void => {
+    const el = n as DefaultTreeAdapterTypes.Element;
+    if (el.tagName === "script") {
+      const text =
+        (el.childNodes?.[0] as DefaultTreeAdapterTypes.TextNode | undefined)?.value ?? "";
+      out.push([el.attrs.find((a) => a.name === "type")?.value ?? "", text]);
+    }
+    const kids =
+      (el as unknown as { childNodes?: DefaultTreeAdapterTypes.Node[] }).childNodes ?? [];
+    for (const k of kids) walk(k);
+  };
+  walk(parse(html));
+  return out;
+}
+
+// #1929 review — the plugin's files go where the layout's own body ends,
+// never at a `</body>` a search finds (in a module's script, in a comment
+// after the body), and nowhere where a module leaves markup open there.
+it("a staging build puts the plugin's files at the layout's own body end and leaves them out after open markup", async () => {
+  const { layoutId } = (await call("layouts.create", {
+    slug: `${PFX}-tail-layout`,
+    displayName: "T1929 layout with a comment after its body",
+    html: '<body><caelo-slot name="content"></caelo-slot></body><!-- </body> -->',
+    css: "",
+    blocks: [{ name: "content", displayName: "Content", position: 0 }],
+  })) as { layoutId: string };
+  const { templateId } = (await call("templates.create", {
+    pageType: "home",
+    slug: `${PFX}-tail-tpl`,
+    displayName: "T1929 tail",
+    html: '<!doctype html><html><head><title>T</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>',
+    css: "",
+    layoutId,
+  })) as { templateId: string };
+  await call("template_blocks.set", {
+    templateId,
+    blocks: [{ name: "content", displayName: "Content", position: 0 }],
+  });
+  const published = async (slug: string, html: string): Promise<string> => {
+    const { pageId } = (await call("pages.build_page", {
+      page: { slug: `${PFX}-${slug}`, title: slug, templateId, pageType: "home" },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} ${slug}`,
+          description: "A module of the #1929 build test.",
+          kind: "content",
+          html,
+          fields: [],
+          content: { source: "inline", values: {} },
+        },
+      ],
+    })) as { pageId: string };
+    await call("pages.set_status_many", { pageIds: [pageId], status: "published" });
+    return pageId;
+  };
+  const plain = await published("plain", "<p>Plain</p><script>var end = '</body>';</script>");
+  const open = await published("open", "<p>Open</p><textarea>");
+  await call("pages.set_home_page", { pageId: plain });
+
+  // A build needs the public site URL and language; restored after.
+  const before = (await rawSystemSql(
+    (tx) => tx`SELECT site_base_url, site_language FROM site_defaults WHERE id = 1`,
+  )) as { site_base_url: string | null; site_language: string | null }[];
+  await rawSystemSql(
+    (tx) =>
+      tx`UPDATE site_defaults SET site_base_url = 'https://assets.example', site_language = 'en' WHERE id = 1`,
+  );
+  const siteRoot = await mkdtemp(join(tmpdir(), "caelo-client-assets-site-"));
+  // The generator is a process of its own: its own connection, the plugin
+  // calls answered outside its transaction.
+  const buildAdapter = new DatabaseAdapter({
+    adminDatabaseUrl: process.env.ADMIN_DATABASE_URL as string,
+    publicDatabaseUrl: process.env.PUBLIC_ADMIN_DATABASE_URL as string,
+  });
+  try {
+    const result = await buildAdapter.withAdminTransaction(system, (tx) =>
+      generateSite({
+        publishAt: "2026-12-01T00:00:00.000Z",
+        tx,
+        plugins: localBuildPluginServices,
+        target: {
+          id: "00000000-0000-0000-0000-0000000000c9",
+          name: "staging",
+          env: "staging",
+          outDir: "out",
+          baseUrl: "https://assets.example",
+          robotsDefault: "noindex",
+        },
+        runId: `${PFX}-tail`,
+        repoRoot: siteRoot,
+        retainBuilds: 2,
+      }),
+    );
+    const reasons = (pageId: string) =>
+      result.renderFailures.filter((f) => f.pageId === pageId).map((f) => f.reason);
+    expect(reasons(open)).toContain(PLUGIN_ASSETS_LEFT_OUT);
+    expect(reasons(plain)).not.toContain(PLUGIN_ASSETS_LEFT_OUT);
+    const file = async (pageId: string) => {
+      const { page } = (await call("pages.get", { pageId })) as { page: { currentPath: string } };
+      return readFileSync(
+        join(siteRoot, "out", "builds", `${PFX}-tail`, pageOutputPath(page.currentPath)),
+        "utf8",
+      );
+    };
+    const plainHtml = await file(plain);
+    // Before the layout's own end, the comment after it untouched.
+    expect(plainHtml).toContain("</body><!-- </body> -->");
+    expect(plainHtml.indexOf("data-caelo-plugin-data")).toBeLessThan(
+      plainHtml.indexOf("</body><!--"),
+    );
+    // The module's script keeps its text; the data stands as its own block,
+    // whole, and the plugin's script is an element of its own.
+    const scripts = scriptsOf(plainHtml);
+    expect(scripts.some(([type, text]) => type === "" && text === "var end = '</body>';")).toBe(
+      true,
+    );
+    const blocks = scripts.filter(([type]) => type === "application/json");
+    expect(blocks.map(([, text]) => JSON.parse(text))).toEqual([
+      { greeting: "</script><script>alert(1)</script>" },
+    ]);
+    expect(plainHtml).toMatch(
+      /<script defer src="\/_caelo\/plugin\/asset-probe\/probe\.[0-9a-f]+\.js"/,
+    );
+    // After open markup: no data block and no plugin script at all.
+    const openHtml = await file(open);
+    expect(openHtml).not.toContain("data-caelo-plugin-data");
+    expect(openHtml).not.toContain("/_caelo/plugin/asset-probe/probe.");
+  } finally {
+    await buildAdapter.close();
+    await rm(siteRoot, { recursive: true, force: true });
+    await rawSystemSql(
+      (tx) =>
+        tx`UPDATE site_defaults SET site_base_url = ${before[0]?.site_base_url ?? null}, site_language = ${before[0]?.site_language ?? null} WHERE id = 1`,
+    );
+  }
 }, 180_000);
 
 it("a client file changed after approval no longer matches the approved artifact", async () => {

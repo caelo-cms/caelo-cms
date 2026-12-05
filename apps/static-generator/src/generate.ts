@@ -53,6 +53,7 @@ import { join, resolve } from "node:path";
 import {
   type BuildPluginServices,
   injectPluginAssets,
+  PLUGIN_ASSETS_LEFT_OUT,
   withAssetContent,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -79,8 +80,10 @@ import {
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
+  type MarkupLeftOpen,
   type MediaRef,
   makeDateFormatter,
+  PAGE_BODY_END,
   type PaginationRequest,
   type PartTiming,
   PhaseTimer,
@@ -108,6 +111,7 @@ import {
   type ThemeDocument,
   themeFaviconRendition,
   trimSlashes,
+  useVerdictStore,
   WEBSUB_HUB_URL,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -145,6 +149,7 @@ import {
 import { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
 import { type SiteKey, siteKeyOf } from "./build-record/site-key.js";
 import { BuildRefusal } from "./build-refusal.js";
+import { BuildVerdicts, type VerdictWrites } from "./check-verdicts.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
@@ -297,6 +302,12 @@ export interface DeployTarget {
 }
 
 export interface GenerateResult {
+  /**
+   * #1875 D2 — the check verdicts to store after the build, in a short
+   * transaction of their own (`storeVerdicts`, check-verdicts.ts): never in
+   * the build's. Not part of what the generator reports.
+   */
+  readonly verdicts: VerdictWrites;
   readonly pageCount: number;
   /** #1883 — the page batches it rendered, each in a transaction of its own. */
   readonly batches: number;
@@ -776,6 +787,8 @@ export async function generateSite(args: {
     return await buildSite(args, start, timer);
   } finally {
     timer.close();
+    // #1875 D2 — a build that stopped leaves no store installed.
+    useVerdictStore(null);
   }
 }
 
@@ -1232,6 +1245,8 @@ async function buildSite(
       return [minifyPluginAsset(file).then((content) => withAssetContent(file, content))];
     }),
   );
+  // #1929 review — the build puts plugin scripts or data at each page's body end.
+  const pluginScripts = clientAssets.some((a) => a.kind === "js" || a.kind === "data");
   // #1454 — what the build ships, for the CSP of its pages: the plugins'
   // sources now, every page's facts once all are known (SiteFiles).
   const csp = new CspScanner(seoSettings.siteBaseUrl);
@@ -1247,6 +1262,8 @@ async function buildSite(
   const pluginListNames = await args.plugins.declaredListSourceNames();
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
+  // #1875 D2 — the checks' clean verdicts of earlier builds (check-verdicts.ts).
+  const verdicts = await BuildVerdicts.open(tx);
 
   // Epic #1872 (#1878, #1881) — a Stage of a target with a build record
   // plans what it builds: the pages the changes since the last Stage reach.
@@ -1516,6 +1533,8 @@ async function buildSite(
   let pagesDone = 0;
   /** #1883 — the page batches the build rendered (one transaction each). */
   let batches = 0;
+  /** #1875 D2 — pages composed (a build of every page may prune stored verdicts). */
+  let composedPages = 0;
   /**
    * #1875 — the variant a page's layout modules render for: the language its
    * list view (site texts, list overlays) and its link resolver read. Two
@@ -1538,6 +1557,7 @@ async function buildSite(
     const { pages, bakeTargets, paginatedOverviews } = chunk;
     const composeInput = loaded.composeInputs.get(page.page_id);
     if (!composeInput) return;
+    composedPages += 1;
     const { blocks, layoutBlocks } = composeInput;
     const template = templates.get(page.template_id);
     const layout = layouts.get(page.layout_id);
@@ -1603,6 +1623,8 @@ async function buildSite(
           // Epic #1644 — the feed tells two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
+          // #1929 review — where the plugin scripts and data go (plugin-assets pass).
+          markBodyEnd: true,
           // #1875 — the layout's header, footer and menus render once per
           // batch and variant where they read nothing of the page.
           chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
@@ -1642,6 +1664,10 @@ async function buildSite(
             ? outputPathOf(page)
             : pageOutputPath(pagedPath(page.current_path, n), target.pageUrlStyle),
         breadcrumbTrail: lists.breadcrumbTrail(),
+        // #1929 review — whether the plugin scripts and data may go where the
+        // body ends: every part's end is read only when the build has any.
+        bodyEndInContent: pluginScripts ? composed.bodyEndInContent() : true,
+        markupLeftOpen: composed.markupLeftOpen,
         listedPages: lists.listedPages(),
         ...(n > 1 && pagination
           ? { followUp: { page: n, indexable: pagination.followUps === "index" } }
@@ -1770,7 +1796,30 @@ async function buildSite(
     await timer.measure(parts, "plugin-assets", () => {
       // Runs AFTER the plugin render pass so a runtime that hydrates baked
       // markup is guaranteed to find it already in the document.
-      for (const p of pages) p.html = injectPluginAssets(p.html, clientAssets, "linked");
+      // #1929 review — at the composer's mark of the layout's own body end;
+      // left out, as a render failure, where the page does not read as
+      // plain content there.
+      for (const p of pages) {
+        const injected = injectPluginAssets(p.html, clientAssets, "linked", {
+          mark: PAGE_BODY_END,
+          inContent: p.bodyEndInContent,
+        });
+        p.html = injected.html;
+        if (!injected.leftOut) continue;
+        renderFailures.push({
+          pageId: p.pageId,
+          pageTitle: p.pageTitle,
+          pagePath: pagePathOf.get(p.pageId) ?? `/${p.relPath}`,
+          blockName: null,
+          moduleSlug: null,
+          field: null,
+          reason: PLUGIN_ASSETS_LEFT_OUT,
+          target: null,
+          ...(p.markupLeftOpen.length > 0 ? { markupLeftOpen: p.markupLeftOpen } : {}),
+          line: `page "${p.pageSlug}": the plugins' scripts and data were left out — a part of the page leaves markup open before the end of its body`,
+        });
+      }
+      if (!reportsRenderFailures) assertNoRenderFailures(renderFailures);
       // #605 — a plugin list-source section that survived composition means
       // the page would ship raw `{{#source}}` markers to visitors. #1604 — a
       // staging build ships them as the preview shows them and reports
@@ -2047,6 +2096,13 @@ async function buildSite(
   // #1881 — before a single file is kept: a sampled page that did not build
   // as its record says stops the Stage, and the admin builds every page.
   if (sampleMismatches.length > 0) throw new SampleMismatchError(sampleMismatches);
+  // #1875 D2 — what to store after the build. Only a build that composed
+  // every page of the site may prune the keys it did not use. An
+  // incremental Stage (#1927) keeps pages it never composed, whose keys it
+  // never asked for: it only adds, whatever it rendered.
+  const verdictWrites = verdicts.finish(
+    plan?.kind !== "incremental" && composedPages === pageRows.length,
+  );
 
   // #1881 — the pages this Stage keeps: their files are taken over from the
   // last Stage's build, unread, and their entries from the record.
@@ -2445,6 +2501,7 @@ async function buildSite(
   }
 
   return {
+    verdicts: verdictWrites,
     pageCount: pageRows.length,
     batches,
     fileCount,
@@ -2704,6 +2761,10 @@ interface BuiltPage {
   followUp?: { page: number; indexable: boolean };
   /** #1647 — the modules the composition placed, with their zone (page 1 only). */
   composed?: ComposedModuleRef[];
+  /** #1929 review — the page reads as plain content where its body ends (the plugin scripts go there). */
+  bodyEndInContent: boolean;
+  /** #1818 — the parts that do not end in content, named when the scripts are left out. */
+  markupLeftOpen: readonly MarkupLeftOpen[];
   /** #1879 — the page-script files it references (set by the page-scripts pass). */
   scripts?: string[];
   /** #1879 — the media its HTML names (set by the media pass). */

@@ -84,7 +84,7 @@ for await (const line of console) {
     phases: [], buildDir, peakRssMb: 1, unpublishedLinkTargets: [], crossVariantLinks: [],
     truncatedLists: [], renderFailures: [], renderFailureCount: 0, securityHeaders: ${JSON.stringify(SITE_HEADERS)},
     searchFeed: { base: null, changes: [], feedUrl: null, indexNowKey: null }, pageOutput: null,
-    robotsRules: [] }));
+    robotsRules: [], verdicts: { stored: true } }));
   process.exit(0);
 }
 `;

@@ -186,6 +186,11 @@ jobs:
         run: bun run lint
 
       - name: Typecheck
+        # The heap as in ci.yml (Typecheck, #1941): `tsc -b` passed node's
+        # default of about 4 GB once the content feed and the incremental
+        # Stage merged, and the release gate of v0.12.28 ran out there.
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: bun run typecheck
 
       - name: Run migrations

@@ -58,6 +58,7 @@ import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { fileEventLine, StreamOutput } from "./build-output.js";
 import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
+import { storeVerdictsAfterBuild } from "./check-verdicts.js";
 import { withChunkTransactions } from "./chunk-transactions.js";
 import { BuildStopped, type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
@@ -256,7 +257,31 @@ async function main(): Promise<void> {
         return built;
       },
     );
-    await emitFinal({ kind: "done", ...result, transactions });
+    // #1875 D2 — the checks' verdicts, in a short transaction of their own
+    // after the build's (check-verdicts.ts): never a lock a concurrent
+    // build could wait on.
+    // A failure there never fails the build, which has committed: it is
+    // reported with the run (`verdicts`) and logged, and the next build
+    // checks what this one could not store.
+    const { verdicts, ...done } = result;
+    const stored = await storeVerdictsAfterBuild(
+      (fn) =>
+        adapter.withAdminTransaction(
+          {
+            actorId: SYSTEM_ACTOR_ID,
+            actorKind: "system",
+            requestId: `gen-${input.runId}-verdicts`,
+          },
+          fn,
+        ),
+      verdicts,
+    );
+    if (!stored.stored) {
+      console.error(
+        `[static-generator] the build's check verdicts were not stored: ${stored.error}`,
+      );
+    }
+    await emitFinal({ kind: "done", ...done, verdicts: stored, transactions });
   } finally {
     lines.close();
     await adapter.close();

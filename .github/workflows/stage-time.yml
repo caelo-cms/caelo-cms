@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Epic #1872 (step S2, #1875) — the nightly timed full Stage. The fixture's
+# 3,620 pages with a real install's history shape and every shipped plugin,
+# staged four times against the admin's production build; the median time
+# per page of the last three Stages (the whole Stage, the generator, its
+# compose phase) is held to scripts/scale-gate/stage-time-budget.json.
+# Nightly, by hand, and on a pull request that carries the `stage-time`
+# label. `flow-budget` (ci.yml) holds the same Stages' database work.
+
+name: Stage time
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-time-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stage-time:
+    name: Full Stage time per page (3,620 pages)
+    # On a pull request only with the label; the nightly and manual runs always.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      POSTGRES_USER: caelo
+      POSTGRES_PASSWORD: caelo_ci
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: 5432
+      PGHOST: localhost
+      PGPORT: 5432
+      PGPASSWORD: caelo_ci
+      ADMIN_ROLE_PASSWORD: caelo_admin_ci
+      PUBLIC_ROLE_PASSWORD: caelo_public_ci
+      PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+      ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_admin
+      PUBLIC_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public
+      PUBLIC_DATABASE_URL: postgres://public_role:caelo_public_ci@localhost:5432/cms_public
+      PUBLIC_STAGING_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public_staging
+      PUBLIC_STAGING_DATABASE_URL: postgres://public_staging_role:caelo_public_staging_ci@localhost:5432/cms_public_staging
+      PG_SUPERUSER_URL: postgres://caelo:caelo_ci@localhost:5432/cms_admin
+      # Test-only key material for the throwaway database of this job.
+      CAELO_SECRET_KEK: "0000000000000000000000000000000000000000000000000000000000000001"
+      CAELO_INTERNAL_SECRET: stage-time-internal-secret-0000000000000001
+      CAELO_SCALE_GATE_THROWAWAY_DB: "1"
+      SCALE_GATE_PAGES: "3620"
+      ORIGIN: http://localhost:4391
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name stage-time-pg --network host \
+            -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
+            postgres:17-alpine -c autovacuum=off
+          # Over TCP: the image's init phase answers on its socket only.
+          for i in $(seq 1 90); do
+            docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"
+
+      - name: Build the admin
+        run: |
+          bun run --filter '@caelo-cms/shared' build
+          bun run --filter '@caelo-cms/mcp-server' build
+          cd apps/admin
+          bun run plugins:build
+          bun run build
+
+      - name: Seed the 3,620-page fixture
+        run: |
+          chmod +x packages/migrations/src/bootstrap.sh
+          packages/migrations/src/bootstrap.sh
+          bun run db:migrate
+          mkdir -p stage-time/site
+          bun scripts/scale-gate/fixture.ts --out stage-time/fixture.json \
+            --history searchviu --history-factor 0.1
+
+      - name: Stage four times and hold the time per page
+        run: |
+          set -o pipefail
+          (
+            cd apps/admin
+            PORT=4391 NODE_ENV=development \
+              CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/stage-time/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+              CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
+              CAELO_SEARCH_NOTIFY=off \
+              bun run build/index.js > "$GITHUB_WORKSPACE/stage-time/admin.log" 2>&1 &
+            echo $! > "$GITHUB_WORKSPACE/stage-time/admin.pid"
+          )
+          for i in $(seq 1 120); do
+            curl -sf -o /dev/null "$ORIGIN/login" && break
+            sleep 1
+          done
+          curl -sf -o /dev/null "$ORIGIN/login"
+          kill -0 "$(cat stage-time/admin.pid)"
+          status=0
+          bun scripts/scale-gate/stage-time.ts --fixture stage-time/fixture.json \
+            --base-url "$ORIGIN" --runs 4 --out stage-time/result.json \
+            2>&1 | tee stage-time/verdict.txt || status=$?
+          kill "$(cat stage-time/admin.pid)" || true
+          {
+            echo '### Full Stage time per page (3,620 pages)'
+            echo '```'
+            cat stage-time/verdict.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-time-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            stage-time/result.json
+            stage-time/verdict.txt
+            stage-time/admin.log
+          retention-days: 14
