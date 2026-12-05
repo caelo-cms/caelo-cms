@@ -27,6 +27,26 @@ A Stage that changed one page builds that page and keeps the rest (the increment
 - **Derived state.** A page's facts follow its build record row (a page the record drops loses them); an audit without a row reads the page, which is the rebuild from source; `quality_audits.rebuild_page_facts` empties both tables. A release takes every page's facts again (the release is part of the key); between releases `AUDIT_FACTS_EPOCH` does, and `page-facts-epoch.test.ts` fails when core's facts of a fixed corpus change while the epoch stays.
 - **Not kept.** A page staging answered with a redirect, and a page on which a check's facts step failed (the check fails loudly; the page is read again next time).
 
+### The budget at 50,000 pages (#1885)
+
+Accepted as the working target (maintainer, 2026-12-05), on the smallest install (admin 1 vCPU, db-f1-micro):
+
+| The findings checks of … | Budget at 50,000 pages |
+|---|---|
+| a Stage that changed one page | **≤ 30 s** |
+| a Stage that built every page (the first after an update, "Build everything again") | **≤ 6 min** |
+
+What it rests on, measured on a Mac (Apple M3 Pro, the audit's job in process, core checks only) on the oracle site plus N article pages with a shared 30-entry menu and a 40-link footer, 16 KB of HTML a page:
+
+| At 3,620 pages | main before #1885 (every page read) | facts kept per page | facts kept as parts |
+|---|---|---|---|
+| one page changed: time · statements | 3,677 ms · 184 | 732 ms · 283 | **536 ms · 398** |
+| one page changed: bytes read | 57.3 MB of HTML | 10.2 MB of facts | **5.8 MB of facts**, 66 KB of HTML |
+| one page changed: peak heap growth | 141 MB | 114 MB | **36 MB** |
+| every page built: time · peak heap growth | 6,678 ms · 91 MB | 8,911 ms · 171 MB | **7,813 ms · 69 MB** |
+
+At 362 pages a one-page Stage's checks took 120 ms (main: 1,173 ms). Linear to 50,000 pages and doubled for a Cloud Run processor (the epic's factor of 1.5 to 2.5): a one-page Stage about 15 s with about 80 MB of facts read and 0.5 GB of heap, a Stage that built every page about 3.6 min and 1 GB of heap, inside the job's 2 GiB. The statements grow by about 0.05 a page (the kept records and parts are asked for a thousand at a time). Pages of 66 KB, as on searchVIU, carry about the same facts (the chrome's are shared) but four times the HTML: a Stage that built every page reads all of it, which searchVIU's Stage timings will show against the 6 minutes.
+
 ## Plugin contributions (epic #1107)
 
 **On the content feed (#1843).** A plugin that subscribes to the staged pages answers its page findings in its content feed answers, stored per page; the audit reads them without calling the plugin, and a plugin's checks across pages are one call per audit (`siteAuditOperation`, label `site`, through the call ledger below). The audit waits, queued and with progress, while such a plugin re-checks every page. The whole contract is in [docs/content-feed.md](./content-feed.md) "The Stage audit". seo, site-search and site-assistant work this way; the older path below stays for the plugins not moved yet (international-site, consent-manager, forms).
