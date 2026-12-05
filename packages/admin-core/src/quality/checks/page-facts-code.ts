@@ -49,11 +49,12 @@ const FACTS_ENTRIES: readonly ((...args: never[]) => unknown)[] = [
   joinFacts,
 ];
 
-/** Import scanners by loader (Bun's own: no syntax tree is built). */
-const scanners = {
-  ts: new Bun.Transpiler({ loader: "ts" }),
-  js: new Bun.Transpiler({ loader: "js" }),
-};
+/**
+ * Import scanners by loader (Bun's own: no syntax tree is built). Made on
+ * first use: the admin's build imports this module under Node, where only
+ * an audit, never an import, may need Bun.
+ */
+let scanners: { readonly ts: Bun.Transpiler; readonly js: Bun.Transpiler } | null = null;
 
 /** An import of the facts code as the walk takes it. */
 export interface CodeImport {
@@ -70,6 +71,10 @@ export interface CodeImport {
  * admin's bundle; the scan holds none.
  */
 function importsOf(url: string, source: string): CodeImport[] {
+  scanners ??= {
+    ts: new Bun.Transpiler({ loader: "ts" }),
+    js: new Bun.Transpiler({ loader: "js" }),
+  };
   const scanner = url.endsWith(".ts") ? scanners.ts : scanners.js;
   try {
     return scanner

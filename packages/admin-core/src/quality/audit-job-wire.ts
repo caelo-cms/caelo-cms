@@ -218,6 +218,14 @@ export const FACTS_WRITE_MAX_PAGES = 200;
 /** #1885 — the most parts one `facts-write` report carries, whatever its records. */
 export const FACTS_WRITE_MAX_PARTS = 5000;
 
+/**
+ * #1885 review — the most characters of facts (gzip, base64) one
+ * `facts-write` report carries; one record or part larger than that goes
+ * alone (each is at most 4 MiB). Far under the reporter's upload limit
+ * (128 parts of 1 MiB), and what the admin holds of one report at once.
+ */
+export const FACTS_WRITE_MAX_CHARS = 16 * 1024 * 1024;
+
 /** #1885 — what `facts-write` carries: records, and the parts the store does not keep yet. */
 export const auditFactsWriteSchema = z
   .object({

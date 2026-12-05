@@ -234,6 +234,22 @@ describe("#1885 — what fails loudly", () => {
     expect(r.errors.map((e) => e.code)).toEqual(["facts-record-mismatch"]);
   });
 
+  it("a page that starts with a byte-order mark is the record's file (the bytes are hashed)", async () => {
+    // #1885 review — the generator hashes the file as written, mark included;
+    // decoding the response drops it.
+    const s = site(2, (i) => (i === 0 ? "\uFEFF<p>marked</p>" : `<p>page ${i}</p>`));
+    const r = await collectPageFacts([lengthCheck()], s.pages, {
+      store: new MemoryStore(),
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    expect(r.errors).toEqual([]);
+    expect(r.pages.map((p) => p.facts)).toEqual([
+      { len: "<p>marked</p>".length },
+      { len: "<p>page 1</p>".length },
+    ]);
+  });
+
   it("a facts step that throws fails its check and keeps nothing of the page", async () => {
     const s = site(2);
     const store = new MemoryStore();

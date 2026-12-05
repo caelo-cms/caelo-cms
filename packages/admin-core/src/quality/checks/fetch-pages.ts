@@ -12,6 +12,7 @@
  * skipped it would pass the build.
  */
 
+import { createHash } from "node:crypto";
 import type { StagedPage } from "./check.js";
 import { pathKey } from "./links-analysis.js";
 
@@ -49,14 +50,20 @@ function redirectedAway(page: PageToFetch, res: Response): string | null {
   return pathKey(final) === pathKey(new URL(page.url).pathname) ? null : final;
 }
 
+/** The file hash the generator records (`fileHash`, generate.ts): of the bytes as written. */
+export function fileHash(content: string | Uint8Array): string {
+  return createHash("sha256").update(content).digest("base64url").slice(0, 32);
+}
+
 /**
- * Read one page from the staged origin: the page, or why it could not be
- * read (a page staging does not serve is itself broken).
+ * Read one page from the staged origin: the page with the hash of the bytes
+ * staging served, or why it could not be read (a page staging does not
+ * serve is itself broken).
  */
 export async function fetchOne(
   page: PageToFetch,
   fetcher: typeof fetch,
-): Promise<StagedPage | PageFetchError> {
+): Promise<(StagedPage & { readonly hash: string }) | PageFetchError> {
   try {
     const res = await fetcher(page.url, {
       redirect: "follow",
@@ -74,7 +81,10 @@ export async function fetchOne(
             : `staging answered ${res.status} for ${page.path} — a published page the staged build does not serve; Stage again, and if it persists check the page's template and path`,
       };
     }
-    const html = await res.text();
+    // #1885 review — the bytes as served: the build record hashes the file
+    // as written, a leading byte-order mark included, which decoding drops.
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const html = new TextDecoder().decode(bytes);
     if (html.length > MAX_PAGE_BYTES) {
       return {
         pageId: page.pageId,
@@ -88,6 +98,7 @@ export async function fetchOne(
       path: page.path,
       url: page.url,
       html,
+      hash: fileHash(bytes),
       ...(page.notFoundPage ? { notFoundPage: true as const } : {}),
       ...(redirectedTo !== null ? { redirectedTo } : {}),
     };

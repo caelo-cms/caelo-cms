@@ -31,6 +31,7 @@ import {
 } from "../reporting-jobs/job-reporter.js";
 import {
   type AuditStart,
+  FACTS_WRITE_MAX_CHARS,
   FACTS_WRITE_MAX_PAGES,
   FACTS_WRITE_MAX_PARTS,
   type PageIndexWire,
@@ -174,19 +175,44 @@ export function reportedFactsStore(reporter: JobReporter): FactsStore {
           parts: [...f.parts],
         }),
       );
-      // #1885 review — the parts of a batch of pages are not bounded by its
-      // page count (a page of many modules has many runs): they go in
-      // reports under the report's own caps, and the records that name them
-      // ride with the last of them (one report in the usual case).
-      let p = 0;
-      let r = 0;
-      while (p < wireParts.length || r < wirePages.length) {
-        const partsNow = wireParts.slice(p, p + FACTS_WRITE_MAX_PARTS);
-        p += partsNow.length;
-        const pagesNow = p < wireParts.length ? [] : wirePages.slice(r, r + FACTS_WRITE_MAX_PAGES);
-        r += pagesNow.length;
-        await reporter.call("facts-write", { pages: pagesNow, parts: partsNow });
+      // #1885 review — what a batch of pages carries is bounded neither in
+      // parts (a page of many modules has many runs) nor in size: reports
+      // are packed under the report's caps, parts first and the records
+      // that name them after (one report in the usual case).
+      let report: { pages: WireKeptFacts[]; parts: WireFactsPart[]; chars: number } = {
+        pages: [],
+        parts: [],
+        chars: 0,
+      };
+      const send = async () => {
+        if (report.pages.length + report.parts.length === 0) return;
+        const { pages, parts } = report;
+        report = { pages: [], parts: [], chars: 0 };
+        await reporter.call("facts-write", { pages, parts });
+      };
+      for (const p of wireParts) {
+        const chars = p.items.length + p.digest.length;
+        if (
+          report.parts.length >= FACTS_WRITE_MAX_PARTS ||
+          report.chars + chars > FACTS_WRITE_MAX_CHARS
+        ) {
+          await send();
+        }
+        report.parts.push(p);
+        report.chars += chars;
       }
+      for (const r of wirePages) {
+        const chars = r.facts.length + r.parts.length * 24 + JSON.stringify(r.deps).length;
+        if (
+          report.pages.length >= FACTS_WRITE_MAX_PAGES ||
+          report.chars + chars > FACTS_WRITE_MAX_CHARS
+        ) {
+          await send();
+        }
+        report.pages.push(r);
+        report.chars += chars;
+      }
+      await send();
     },
     bytesRead: () => bytes,
   };

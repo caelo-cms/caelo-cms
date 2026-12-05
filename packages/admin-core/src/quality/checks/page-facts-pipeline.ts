@@ -45,6 +45,7 @@ import {
 } from "./check.js";
 import {
   fetchOne,
+  fileHash,
   PAGE_FETCH_CONCURRENCY,
   type PageFetchError,
   type PageToFetch,
@@ -166,9 +167,9 @@ export interface CollectedPages {
   readonly peakHeld: number;
 }
 
-/** The file hash the generator records (`fileHash`, generate.ts). */
-export function htmlHash(html: string): string {
-  return createHash("sha256").update(html).digest("base64url").slice(0, 32);
+/** The file hash the generator records of `html` written as UTF-8 ({@link fileHash}). */
+export function htmlHash(html: string | Uint8Array): string {
+  return fileHash(html);
 }
 
 /** The URL path a page is served at (what its facts saw of its address). */
@@ -353,7 +354,8 @@ export async function collectPageFacts(
       peakHeld = Math.max(peakHeld, held);
       htmlBytes += got.html.length;
       try {
-        const hash = htmlHash(got.html);
+        // Of the bytes staging served, as the record hashed the file.
+        const hash = got.hash;
         if (
           page.outputHash !== null &&
           got.redirectedTo === undefined &&

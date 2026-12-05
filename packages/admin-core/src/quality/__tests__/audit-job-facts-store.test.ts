@@ -7,10 +7,15 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type { JobReporter } from "../../reporting-jobs/job-reporter.js";
 import { reportedFactsStore } from "../audit-job.js";
-import { auditFactsWriteSchema, FACTS_WRITE_MAX_PARTS } from "../audit-job-wire.js";
+import {
+  auditFactsWriteSchema,
+  FACTS_WRITE_MAX_CHARS,
+  FACTS_WRITE_MAX_PARTS,
+} from "../audit-job-wire.js";
 import { type FactsPart, PARTS_REF, partDigest } from "../checks/page-facts-parts.js";
 import type { KeptFacts } from "../checks/page-facts-pipeline.js";
 
@@ -73,6 +78,27 @@ describe("reportedFactsStore.write", () => {
     expect(calls).toHaveLength(1);
     const sent = auditFactsWriteSchema.parse(calls[0]?.payload);
     expect([sent.parts.length, sent.pages.length]).toEqual([2, 1]);
+  });
+});
+
+describe("reportedFactsStore.write, by size", () => {
+  it("packs a batch larger than one report's size into several, none over it", async () => {
+    // 24 parts of about 1.3 MB each on the wire (random text does not compress).
+    const parts = Array.from({ length: 24 }, (_, i) => {
+      const items = [{ moduleId: `m${i}`, text: randomBytes(1 << 20).toString("base64") }];
+      return { digest: partDigest(items), items };
+    });
+    const { reporter, calls } = fakeReporter();
+    await reportedFactsStore(reporter).write([record(1, parts)], parts);
+    const sent = calls.map((c) => auditFactsWriteSchema.parse(c.payload));
+    expect(sent.length).toBeGreaterThan(1);
+    for (const r of sent) {
+      const chars = r.parts.reduce((n, p) => n + p.items.length + p.digest.length, 0);
+      expect(chars).toBeLessThanOrEqual(FACTS_WRITE_MAX_CHARS);
+    }
+    expect(sent.flatMap((r) => r.parts.map((p) => p.digest))).toEqual(parts.map((p) => p.digest));
+    // The record rides with the last parts.
+    expect(sent.map((r) => r.pages.length)).toEqual([...sent.slice(1).map(() => 0), 1]);
   });
 });
 
