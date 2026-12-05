@@ -75,8 +75,12 @@ function defaultSample(): number {
 /** Pages whose facts are handed to the admin in one report. */
 export const FACTS_WRITE_BATCH = 50;
 
-/** Pages whose kept facts are asked for in one report, and parts in one report. */
-export const FACTS_READ_BATCH = 500;
+/**
+ * Pages whose kept records are asked for in one report, and parts in one
+ * report (the reports' limit): every report is a round trip and a few
+ * statements of the admin.
+ */
+export const FACTS_READ_BATCH = 1000;
 
 /** A page of the staged build to check, with the hash of its file. */
 export interface PageToCheck extends PageToFetch {
