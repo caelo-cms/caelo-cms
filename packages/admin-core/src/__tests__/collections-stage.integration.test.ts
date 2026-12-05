@@ -489,8 +489,13 @@ afterAll(async () => {
     else process.env[k] = v;
   }
   resetCollectionStores();
-  await wipe();
-  for (const r of restore) await r();
+  // The site settings go back whatever the clean-up does: a later file must
+  // not inherit this file's base URL or language.
+  try {
+    await wipe();
+  } finally {
+    for (const r of restore) await r();
+  }
   await rm(root, { recursive: true, force: true });
   await adapter.close();
   await stagingAdapter.close();
