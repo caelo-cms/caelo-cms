@@ -12,6 +12,7 @@
     previewUrl,
   } from "#lib/components/edit/iframe-protocol.js";
   import { persistPreviewCookies } from "#lib/components/edit/preview-cookie-jar.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { browserPresence } from "#lib/live/presence.js";
 
   let { data, form } = $props();
@@ -124,6 +125,7 @@
       ></iframe>
       <button
         type="button"
+        disabled={untilHydrated()}
         onclick={togglePreview}
         class="absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-background/90 px-2 py-1 text-xs shadow ring-1 ring-border hover:bg-accent"
         aria-label="Hide live preview"
@@ -139,6 +141,7 @@
       <div class="border-b px-3 py-1.5 flex items-center justify-end">
         <button
           type="button"
+          disabled={untilHydrated()}
           onclick={togglePreview}
           class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ring-1 ring-border hover:bg-accent"
           aria-label="Show live preview"

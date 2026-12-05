@@ -27,6 +27,7 @@
 
   import { X } from "lucide-svelte";
   import { Button } from "#lib/components/ui/button/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   interface Props {
     open: boolean;
@@ -86,6 +87,7 @@
           <label class="flex items-center gap-1.5">
             <input
               type="checkbox"
+              disabled={untilHydrated()}
               checked={!excluded.has(ed.moduleId)}
               onchange={() => toggleExcluded(ed.moduleId)}
               class="h-3.5 w-3.5 rounded border-input"

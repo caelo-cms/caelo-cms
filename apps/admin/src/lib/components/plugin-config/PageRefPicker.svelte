@@ -11,6 +11,7 @@
   import { X } from "lucide-svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   interface Found {
     id: string;
@@ -82,7 +83,7 @@
     <ul class="max-w-80 rounded-md border bg-popover text-sm" role="listbox">
       {#each found as p (p.id)}
         <li>
-          <button type="button" class="w-full px-2 py-1 text-left hover:bg-accent" onclick={() => pick(p)}>
+          <button type="button" disabled={untilHydrated()} class="w-full px-2 py-1 text-left hover:bg-accent" onclick={() => pick(p)}>
             {p.title} <span class="font-mono text-xs text-muted-foreground">{p.currentPath}</span>
           </button>
         </li>

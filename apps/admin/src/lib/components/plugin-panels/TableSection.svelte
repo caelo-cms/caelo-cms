@@ -27,6 +27,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { TableState } from "#lib/plugin-panels.js";
   import { cn } from "#lib/utils.js";
   import ActionForm from "./ActionForm.svelte";
@@ -206,6 +207,7 @@
                   {#if row.key !== null}
                     <input
                       type="checkbox"
+                      disabled={untilHydrated()}
                       class="size-4"
                       aria-label="Select row {i + 1}"
                       checked={selected.includes(key)}

@@ -36,6 +36,7 @@
     DialogTitle,
   } from "#lib/components/ui/dialog/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   interface Item {
     label: string;
@@ -224,6 +225,7 @@
         <li>
           <button
             type="button"
+            disabled={untilHydrated()}
             role="option"
             aria-selected={i === activeIdx}
             class={`flex w-full items-center gap-3 rounded-md px-2 py-2 text-left text-sm ${i === activeIdx ? "bg-accent" : "hover:bg-accent"}`}
