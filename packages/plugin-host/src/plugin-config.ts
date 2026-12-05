@@ -76,7 +76,7 @@ export const CONFIG_TABLE = "caelo_config";
 /** Host-owned table of the per-entity configuration rows. */
 export const ENTITY_CONFIG_TABLE = "caelo_entity_config";
 /** Host-owned table of the site's mail template overrides (shared mail-release.ts). */
-export { MAIL_TEMPLATE_COLUMNS, MAIL_TEMPLATES_TABLE };
+export { MAIL_TEMPLATES_TABLE };
 
 const CONFIG_COLUMNS = {
   id: "uuid",
@@ -95,7 +95,7 @@ const ENTITY_COLUMNS = {
  * mails: one row per mail (`hostRowId("mail:<name>")`), `template` `{}`
  * while the plugin's default applies. Branch-aware like the configuration.
  */
-const MAIL_TEMPLATE_COLUMNS = { id: "uuid", mail: "text", template: "jsonb" } as const;
+export const MAIL_TEMPLATE_COLUMNS = { id: "uuid", mail: "text", template: "jsonb" } as const;
 
 /** The namespace of the host's deterministic row ids (a random v4, fixed forever). */
 const NAMESPACE = "3d8e1f52-7c4b-4a3e-9b1d-5f2c6a7e8d90";
