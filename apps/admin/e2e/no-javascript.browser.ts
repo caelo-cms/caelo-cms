@@ -94,14 +94,21 @@ async function useSession(page: Page): Promise<void> {
 }
 
 /**
+ * The email transport select of Settings -> Email. The page also has a key
+ * transport select per gateway environment (#1944), so the name alone is
+ * ambiguous: this one sits in the transport configuration form.
+ */
+const EMAIL_TRANSPORT = 'form[action="?/save"] select[name="transport"]';
+
+/**
  * A named select whose value the page sets never waits: the `Select` wrapper
  * takes over an option picked before hydration. It stays usable, posts the
  * option it shows, and stays in the accessibility tree (an `inert` select
  * dropped out of it, PR #1951 review). Checked in Chromium's own tree, not
  * Playwright's aria snapshot.
  */
-async function expectUsableSelect(page: Page, name: string): Promise<void> {
-  const select = page.locator(`select[name="${name}"]`);
+async function expectUsableSelect(page: Page, selector: string): Promise<void> {
+  const select = page.locator(selector);
   await expect(select).toBeEnabled();
   await expect(select).not.toHaveAttribute("inert");
   const cdp = await page.context().newCDPSession(page);
@@ -166,7 +173,7 @@ test.describe("without JavaScript", () => {
     await page.goto("/settings/mcp");
     await expect(page.locator("#displayName")).toBeEnabled();
     await expect(page.getByRole("button", { name: "Create token" })).toBeEnabled();
-    await expectUsableSelect(page, "scope");
+    await expectUsableSelect(page, 'select[name="scope"]');
   });
 
   test("a required select with nothing chosen keeps the browser's required check", async ({
@@ -182,7 +189,7 @@ test.describe("without JavaScript", () => {
   test("email settings: the transport select, bound to the page, is usable", async ({ page }) => {
     await useSession(page);
     await page.goto("/settings/email");
-    await expectUsableSelect(page, "transport");
+    await expectUsableSelect(page, EMAIL_TRANSPORT);
   });
 
   test("theme editor: reached by links; its tabs wait for the script", async ({ page }) => {
@@ -235,7 +242,7 @@ test("an option picked before the script runs is kept when the page hydrates (#1
   await useSession(page);
   const release = await holdScripts(page);
   await page.goto("/settings/email", { waitUntil: "commit" });
-  const transport = page.locator('select[name="transport"]');
+  const transport = page.locator(EMAIL_TRANSPORT);
   const target = (await transport.inputValue()) === "resend" ? "smtp" : "resend";
   await transport.selectOption(target);
   await expect(page.locator("html")).not.toHaveAttribute("data-hydrated");
