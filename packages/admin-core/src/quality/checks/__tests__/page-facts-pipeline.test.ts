@@ -253,14 +253,54 @@ describe("#1885 — what fails loudly", () => {
       run: () => [],
     };
     const r = await collectPageFacts([broken], s.pages, { store, fetcher: s.fetcher, sample: 0 });
+    // #1885 review: the check does not run, so its error names no page (a
+    // page id would let it count as measured, with no findings, elsewhere).
     expect(r.checkErrors).toEqual([
-      {
-        checkId: "broken",
-        pageId: s.pages[1]?.pageId,
-        message: "check 'broken' on /p1 failed: boom",
-      },
+      { checkId: "broken", message: "check 'broken' on /p1 failed: boom" },
     ]);
     expect([...store.rows.keys()]).toEqual([s.pages[0]?.pageId]);
+  });
+
+  it("a facts step that throws on many pages is one error of its check", async () => {
+    const s = site(4);
+    const broken: PageCheck = {
+      id: "broken",
+      title: "b",
+      scope: "page",
+      facts: {
+        prepare: async () => ({
+          extract: (page) => {
+            if (page.path !== "/p0") throw new Error("boom");
+            return 1;
+          },
+          digest: () => "",
+        }),
+      },
+      run: () => [],
+    };
+    const r = await collectPageFacts([broken], s.pages, { store: null, fetcher: s.fetcher });
+    expect(r.checkErrors).toHaveLength(1);
+    expect(r.checkErrors[0]?.message).toMatch(
+      /^check 'broken' failed on 3 pages \(the first: \/p\d\): boom$/,
+    );
+  });
+
+  it("the pages never reached before the deadline are one error that names no page", async () => {
+    const s = site(3);
+    const r = await collectPageFacts([lengthCheck()], s.pages, {
+      store: null,
+      fetcher: s.fetcher,
+      deadline: { at: 1, now: () => 2 },
+    });
+    expect(r.pages).toEqual([]);
+    // A page id here would be dropped by record_result once that page is
+    // deleted, and the audit would pass with every page unread.
+    expect(r.errors).toEqual([
+      {
+        code: "page-fetch-deadline",
+        message: expect.stringContaining("3 of 3 pages were not fetched (the first: /p0)"),
+      },
+    ]);
   });
 
   it("a check whose sources fail to read fails alone, and nothing is kept", async () => {

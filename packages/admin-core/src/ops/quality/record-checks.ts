@@ -68,6 +68,9 @@ export async function loadCheckAcceptances(
  * every check that ran, minus one that failed on that page or failed as a
  * whole. A page check measures nothing site-wide, and a rendered check
  * (the `layout` check) only the pages the audit browser loaded (`pageIds`).
+ * #1885 review: a page the checks could not read (an error of no check)
+ * leaves every check across pages unmeasured everywhere, since each judged
+ * the site without it (a broken link to it, its share of a repeat).
  */
 export function measuredCheckIdsFor(checks: ChecksOutcome, pageId: string | null): Set<string> {
   const failed = new Set(
@@ -75,11 +78,13 @@ export function measuredCheckIdsFor(checks: ChecksOutcome, pageId: string | null
       .filter((e) => e.checkId !== null && (e.pageId === undefined || e.pageId === pageId))
       .map((e) => e.checkId as string),
   );
+  const pagesMissing = checks.errors.some((e) => e.checkId === null);
   return new Set(
     checks.ran
       .filter(
         (c) =>
           !failed.has(c.id) &&
+          !(pagesMissing && c.scope === "site") &&
           (pageId !== null || c.scope === "site") &&
           (c.pageIds === undefined || (pageId !== null && c.pageIds.includes(pageId))),
       )

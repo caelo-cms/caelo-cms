@@ -120,20 +120,31 @@ export interface FactsStore {
   bytesRead?(): number;
 }
 
-/** A check's facts step failing (on a page, or before any): the check then fails loudly. */
+/**
+ * A check's facts step failing (on pages, or before any). The check then
+ * does not run at all, so the error names no page: a check that did not
+ * run measured nothing anywhere, and none of its acceptances may move
+ * (`measuredCheckIdsFor`). The pages it failed on are named in the message.
+ */
 export interface FactsCheckError {
   readonly checkId: string;
-  readonly pageId?: string;
   readonly message: string;
 }
+
+/**
+ * A page the checks could not judge (`pageId`), or pages they never reached
+ * (no `pageId`: the deadline's one error for all of them, which must fail
+ * the audit even when the page it names first is deleted meanwhile).
+ */
+export type FactsPageError = PageFetchError | Omit<PageFetchError, "pageId" | "url">;
 
 /** What {@link collectPageFacts} hands the checks. */
 export interface CollectedPages {
   /** Every page the checks judge, in the order given, with its facts. */
   readonly pages: readonly AuditPage[];
   /** Pages that could not be read, and files that are not the record's. */
-  readonly errors: readonly PageFetchError[];
-  /** Checks whose facts step threw (one entry per check and page). */
+  readonly errors: readonly FactsPageError[];
+  /** Checks whose facts step threw: one entry per check, naming no page. */
   readonly checkErrors: readonly FactsCheckError[];
   /** How many pages were read from the staged origin, and how many kept. */
   readonly read: number;
@@ -287,7 +298,8 @@ export async function collectPageFacts(
   );
   const toRead = pages.filter((p) => !kept.has(p.pageId) || verify.has(p.pageId));
 
-  const errors: PageFetchError[] = [];
+  const errors: FactsPageError[] = [];
+  const failures = new Map<string, StepFailure>();
   const unread: PageToCheck[] = [];
   let pending: KeptFacts[] = [];
   let pendingParts: FactsPart[] = [];
@@ -334,7 +346,7 @@ export async function collectPageFacts(
           // its kept facts were taken from.
           continue;
         }
-        const taken = takeFacts(got, prepared, checkErrors);
+        const taken = takeFacts(got, prepared, failures);
         // The page's runs of shared items, each held once: a part another
         // page carries already gives this page that page's items.
         const split = splitFacts(taken.facts, shared);
@@ -382,14 +394,15 @@ export async function collectPageFacts(
   if (first) {
     // One error for all of them, so a site of 50,000 pages cannot swell the
     // audit's report; the pages not read are not checked, and none of their
-    // acceptances move.
+    // acceptances move. It names no page: an error of a page deleted while
+    // the audit ran is dropped, and this one must fail the audit whatever
+    // happened to the first page it names.
     errors.push({
-      pageId: first.pageId,
-      url: first.url,
       code: "page-fetch-deadline",
       message: `${unread.length} of ${pages.length} pages were not fetched (the first: ${first.path}): the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report.`,
     });
   }
+  checkErrors.push(...stepErrors(failures));
   const auditPages: AuditPage[] = [];
   for (const p of pages) {
     const f = facts.get(p.pageId);
@@ -430,11 +443,29 @@ function depsHold(
   return true;
 }
 
+/** A check's facts step failing on pages: how often, and on which page first. */
+interface StepFailure {
+  first: string;
+  message: string;
+  pages: number;
+}
+
+/** One error per check whose facts step failed on a page (see {@link FactsCheckError}). */
+function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError[] {
+  return [...failures].map(([checkId, f]) => ({
+    checkId,
+    message:
+      f.pages === 1
+        ? `check '${checkId}' on ${f.first} failed: ${f.message}`
+        : `check '${checkId}' failed on ${f.pages} pages (the first: ${f.first}): ${f.message}`,
+  }));
+}
+
 /** Every check's facts of one read page, with the dependencies they noted. */
 function takeFacts(
   page: StagedPage,
   prepared: ReadonlyMap<string, PreparedFacts>,
-  checkErrors: FactsCheckError[],
+  failures: Map<string, StepFailure>,
 ): { facts: Record<string, unknown>; deps: Record<string, string>; failed: boolean } {
   const facts: Record<string, unknown> = {};
   const deps: Record<string, string> = {};
@@ -448,11 +479,14 @@ function takeFacts(
       });
     } catch (e) {
       failed = true;
-      checkErrors.push({
-        checkId,
-        pageId: page.pageId,
-        message: `check '${checkId}' on ${page.path} failed: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      const known = failures.get(checkId);
+      if (known) known.pages += 1;
+      else
+        failures.set(checkId, {
+          first: page.path,
+          message: e instanceof Error ? e.message : String(e),
+          pages: 1,
+        });
     }
   }
   return { facts, deps, failed };
@@ -478,7 +512,7 @@ export async function auditPagesOf(
 ): Promise<AuditPage[]> {
   const prepared = new Map<string, PreparedFacts>();
   for (const c of checks) if (c.facts) prepared.set(c.id, await c.facts.prepare());
-  const errors: FactsCheckError[] = [];
+  const failures = new Map<string, StepFailure>();
   const out = pages.map(
     (p): AuditPage => ({
       pageId: p.pageId,
@@ -486,10 +520,10 @@ export async function auditPagesOf(
       url: p.url,
       ...(p.notFoundPage ? { notFoundPage: true as const } : {}),
       ...(p.redirectedTo !== undefined ? { redirectedTo: p.redirectedTo } : {}),
-      facts: takeFacts(p, prepared, errors).facts,
+      facts: takeFacts(p, prepared, failures).facts,
     }),
   );
-  const firstError = errors[0];
+  const firstError = stepErrors(failures)[0];
   if (firstError) throw new Error(firstError.message);
   return out;
 }

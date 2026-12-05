@@ -70,8 +70,9 @@ export async function runChecksOnStagedBuild(
       ...(input.deadline ? { deadline: input.deadline } : {}),
     },
   );
-  // A check whose facts step threw on a page has failed already: it does
-  // not run on facts it lacks.
+  // A check whose facts step threw has failed already: it does not run on
+  // facts it lacks, and its error names no page, so it measured nothing
+  // anywhere (none of its acceptances move, record-checks.ts).
   const broken = new Set(collected.checkErrors.map((e) => e.checkId));
   const result = await runFindingChecks(
     checks.filter((c) => !broken.has(c.id)),
@@ -86,14 +87,12 @@ export async function runChecksOnStagedBuild(
     errors: [
       ...collected.errors.map((e) => ({
         checkId: null,
-        pageId: e.pageId,
-        url: e.url,
+        ...("pageId" in e ? { pageId: e.pageId, url: e.url } : {}),
         code: e.code,
         message: e.message,
       })),
       ...collected.checkErrors.map((e) => ({
         checkId: e.checkId,
-        ...(e.pageId ? { pageId: e.pageId } : {}),
         code: "check-failed",
         message: e.message,
       })),
