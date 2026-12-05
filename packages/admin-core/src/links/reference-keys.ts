@@ -43,6 +43,31 @@ export const REFERENCE_PRECISE_KINDS: Readonly<Partial<Record<JournalKind, reado
   list: ["the shared menu: every page that shows it is checked again"],
 };
 
+/**
+ * Review of #1926 — the key prefixes a reach of the check can name (the
+ * keys of the precise kinds, their catch-alls, a page's face, the lookup's
+ * digests): only those are stored. A key of another prefix comes from a kind
+ * that checks every page; when one becomes precise, its prefix joins here
+ * and `REFERENCE_CHECK_EPOCH` (reference-records.ts) is raised, so the
+ * records are written again with it. `reference-keys.test.ts` fails on a
+ * reach that names a prefix not stored.
+ */
+export const STORED_KEY_PREFIXES: ReadonlySet<string> = new Set([
+  "module",
+  "instance",
+  "list",
+  "lists",
+  "target",
+  "path",
+  "group",
+  "lookup",
+]);
+
+/** Whether a page's record keeps `key` ({@link STORED_KEY_PREFIXES}). */
+export function storedKey(key: string): boolean {
+  return STORED_KEY_PREFIXES.has(keyPrefix(key));
+}
+
 /** The prefix of a read key (`page` of `page:<id>`, `lists` of `lists:*`). */
 export function keyPrefix(key: string): string {
   const i = key.indexOf(":");

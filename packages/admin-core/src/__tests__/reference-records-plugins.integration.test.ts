@@ -115,12 +115,13 @@ beforeAll(async () => {
   const { layoutId } = await sysOp<{ layoutId: string }>("layouts.create", {
     slug: `${PFX}-layout`,
     displayName: `${PFX} layout`,
-    html: '<body><caelo-slot name="header"></caelo-slot><caelo-slot name="content"></caelo-slot><caelo-slot name="footer"></caelo-slot></body>',
+    html: '<body><caelo-slot name="header"></caelo-slot><caelo-slot name="content"></caelo-slot><caelo-slot name="footer"></caelo-slot><caelo-slot name="aside"></caelo-slot></body>',
     css: "",
     blocks: [
       { name: "header", displayName: "Header", position: 0 },
       { name: "content", displayName: "Content", position: 1 },
       { name: "footer", displayName: "Footer", position: 2 },
+      { name: "aside", displayName: "Aside", position: 3 },
     ],
   });
   ids.layout = layoutId;
@@ -148,6 +149,7 @@ beforeAll(async () => {
   ids.home = await page("start");
   ids.versioned = await page("versioned");
   ids.gone = await page("gone");
+  ids.goneLater = await page("gone-later");
   const { moduleId } = await sysOp<{ moduleId: string }>("modules.create", {
     slug: `${PFX}-menu`,
     displayName: `${PFX} menu`,
@@ -232,6 +234,36 @@ beforeAll(async () => {
     ],
   });
   await sysOp("layout_modules.set", { layoutId, blockName: "footer", moduleIds: [] });
+  // The English aside shows a module of its own; another one links a page
+  // that will go (review of #1926: switching to it changes no value).
+  const aside = async (name: string, html: string) =>
+    (
+      await sysOp<{ moduleId: string }>("modules.create", {
+        slug: `${PFX}-${name}`,
+        displayName: `${PFX} ${name}`,
+        html,
+        css: "",
+        js: "",
+        fields: [],
+      })
+    ).moduleId;
+  ids.asideBase = await aside("aside", "<aside>Base</aside>");
+  ids.asideOne = await aside("aside-one", "<aside>One</aside>");
+  ids.asideTwo = await aside(
+    "aside-two",
+    `<aside><a href="caelo:page/${ids.goneLater}">Later</a></aside>`,
+  );
+  await sysOp("layout_modules.set", { layoutId, blockName: "aside", moduleIds: [ids.asideBase] });
+  await intl("set_chrome_variants", {
+    variants: [
+      {
+        targetKey: `layout:${layoutId}:aside:0`,
+        localeCode: "en",
+        moduleId: ids.asideOne,
+        values: {},
+      },
+    ],
+  });
   const [plugin] = (await sqlSystem(
     (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`,
   )) as { id: string }[];
@@ -336,6 +368,25 @@ describe("review of #1926 — the kept reference check with a plugin it reads", 
     expect(back.everyPage).toBeNull();
     expect(back.record).toEqual(await wholeSite());
     expect(JSON.stringify(back.record)).not.toContain("variant-missing");
+  }, 120_000);
+
+  it("a language's own module switched, with no value changed, is checked again (review of #1926)", async () => {
+    await check();
+    await sysOp("pages.delete", { pageId: ids.goneLater });
+    await check();
+    await intl("set_chrome_variants", {
+      variants: [
+        {
+          targetKey: `layout:${ids.layout}:aside:0`,
+          localeCode: "en",
+          moduleId: ids.asideTwo,
+          values: {},
+        },
+      ],
+    });
+    const c = await check();
+    expect(c.record).toEqual(await wholeSite());
+    expect(JSON.stringify(c.record)).toContain(ids.goneLater as string);
   }, 120_000);
 
   it("a plugin write that moves nothing the check reads checks no page again", async () => {

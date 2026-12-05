@@ -172,7 +172,11 @@ export async function planBuild(
   // the build this Stage continues (a retry after a sample mismatch that
   // failed before it wrote its progress, a progress row lost otherwise)
   // hold pages whose files no Stage keeps: what they recorded is unknown.
-  if (force === null && loaded !== null) {
+  // Third review — a build of every page being continued counts no row of
+  // another run as built anyway (below), so it checks none: forcing it
+  // would start the build anew at every Stage while such rows remain past
+  // where it stops.
+  if (force === null && loaded !== null && !continuing?.fullBuild) {
     const stray = await runsNeitherEndedNorContinued(
       tx,
       [...new Set([...loaded.recorded.values()].flatMap((r) => (r.runId ? [r.runId] : [])))],
@@ -274,14 +278,19 @@ export async function planBuild(
     changes,
     reader: recordReader(tx, args.targetId),
   });
-  // An incremental build that stopped: the pages it planned and did not
-  // build are built now.
-  if (plan.kind === "incremental" && continuing !== null && !continuing.fullBuild) {
+  // A build that stopped: the pages its last run planned and did not build
+  // are built now. Third review of #1883 — only that run's builds count: a
+  // page an earlier run built and the last one planned again (a fact or a
+  // key moved in between) is stale until a run builds it after that plan.
+  // A build of every page plans its pages by what no run of it built yet
+  // (`recorded`), and its later runs' plans are lists too.
+  if (plan.kind === "incremental" && continuing !== null) {
     const incremental = plan;
     const builtNow = new Set(now.built);
-    const rest = (await progressRemainder(tx, args.targetId, adopted)).filter(
-      (id) => builtNow.has(id) && !incremental.render.has(id),
-    );
+    const last = continuing.runIds[continuing.runIds.length - 1] as string;
+    const rest = (
+      await progressRemainder(tx, args.targetId, adopted.includes(last) ? [last] : [])
+    ).filter((id) => builtNow.has(id) && !incremental.render.has(id));
     if (rest.length > 0)
       plan = {
         ...incremental,

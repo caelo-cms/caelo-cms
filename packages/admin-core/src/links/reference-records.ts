@@ -38,10 +38,9 @@
 import { createHash } from "node:crypto";
 import { referenceCheckPluginIds, referenceCheckPlugins } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
-import { CAELO_VERSION, createSiteLinkIndex } from "@caelo-cms/shared";
+import { CAELO_VERSION } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
-import { loadLinkTargetLookup } from "./canonicalise.js";
 import { REFERENCE_CHUNK_PAGES } from "./reference-chunks.js";
 import type { ReferencePlace } from "./reference-fix.js";
 import {
@@ -52,7 +51,6 @@ import {
   referencePageInfo,
   type ScannedIssue,
   type ScannedPlace,
-  scanReferenceRecords,
 } from "./reference-integrity.js";
 import { faceKeys, reachedKeys, referenceKeyReach } from "./reference-keys.js";
 import {
@@ -61,7 +59,6 @@ import {
   type ReferenceScope,
   rendersPlace,
   type StoredIssues,
-  scanPage,
   scanPages,
   scanSiteWide,
   storedIssuesSchema,
@@ -74,7 +71,7 @@ import {
  * cannot see (a change in a package it calls whose functions are not
  * hashed below).
  */
-const REFERENCE_CHECK_EPOCH = 1;
+const REFERENCE_CHECK_EPOCH = 2;
 
 /** Canonical JSON: object keys sorted, so equal values give equal text. */
 function stableJson(value: unknown): string {
@@ -92,29 +89,15 @@ function digestOf(value: unknown): string {
   return createHash("sha256").update(stableJson(value)).digest("hex");
 }
 
-let codeIdentity: string | null = null;
-
 /**
- * Review of #1926 — the digest of the check's code: the source of the
- * functions that scan a page, resolve and look up its links and plan what
- * a change reaches, as this process runs them (bundled or not).
+ * Review of #1926 — the SHA-256 of the check's code: every source file in
+ * the import closure of this file (across the workspace packages, each
+ * imported name followed to its file) and the versions of the other
+ * packages it imports. `reference-code.test.ts` computes it and fails until
+ * this is the computed value.
  */
-function checkCodeIdentity(): string {
-  codeIdentity ??= digestOf(
-    [
-      scanReferenceRecords,
-      finishReferenceFindings,
-      scanPage,
-      loadLinkTargetLookup,
-      createSiteLinkIndex,
-      referenceKeyReach,
-      reachedKeys,
-      faceKeys,
-      targetFaceOf,
-    ].map((f) => f.toString()),
-  );
-  return codeIdentity;
-}
+export const REFERENCE_CHECK_CODE =
+  "1d00283507d2fe120a57535b30ee412be031bcf25c5be7accdecf50a3ce2e694";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -125,7 +108,7 @@ export function referenceCheckFingerprint(): string {
   return digestOf({
     release: CAELO_VERSION,
     epoch: REFERENCE_CHECK_EPOCH,
-    code: checkCodeIdentity(),
+    code: REFERENCE_CHECK_CODE,
     plugins: referenceCheckPlugins(),
   });
 }
@@ -136,14 +119,15 @@ export function referenceCheckFingerprint(): string {
  * faces the records keep: `reachOf`).
  */
 function pluginValuesDigestOf(scope: ReferenceScope): string {
+  // Review of #1926 — every part of a value: its module and fields (how its
+  // value is read), its label and area (how a finding names it) as much as
+  // its value.
   return digestOf(
-    scope.site.plugins
-      .map((pv) => [pv.pluginSlug, pv.location, pv.variant, pv.replaces, pv.value])
-      .sort((a, b) => {
-        const x = `${a[0]}/${a[1]}`;
-        const y = `${b[0]}/${b[1]}`;
-        return x < y ? -1 : x > y ? 1 : 0;
-      }),
+    [...scope.site.plugins].sort((a, b) => {
+      const x = `${a.pluginSlug}/${a.location}`;
+      const y = `${b.pluginSlug}/${b.location}`;
+      return x < y ? -1 : x > y ? 1 : 0;
+    }),
   );
 }
 
@@ -266,13 +250,14 @@ async function contentPlaceFacts(
 /** A page checked again in a scope that does not store it: its issues and the instances it reads. */
 interface CheckedPage {
   readonly issues: StoredIssues | null;
-  readonly instanceKeys: readonly string[];
 }
 
-/** What a page's record keeps for the findings: its issues and the instances it reads. */
-function checkedPageOf(r: PageRecord): CheckedPage {
-  return { issues: r.issues, instanceKeys: r.keys.filter((k) => k.startsWith("instance:")) };
-}
+/**
+ * The pages among a scope's checked pages that read each instance of
+ * `ids`: asked only for the instances whose places may be shared, so the
+ * checked pages' keys are never held for all of them at once.
+ */
+type ReadersAmongChecked = (ids: readonly string[]) => Promise<Map<string, Set<string>>>;
 
 /**
  * For each instance of `ids`, the pages whose references read it (one
@@ -284,6 +269,7 @@ async function readersOfInstances(
   targetId: string,
   ids: readonly string[],
   overrides: ReadonlyMap<string, CheckedPage | null>,
+  amongChecked: ReadersAmongChecked,
 ): Promise<Map<string, Set<string>>> {
   const out = new Map(ids.map((id) => [id, new Set<string>()]));
   if (ids.length === 0) return out;
@@ -298,9 +284,8 @@ async function readersOfInstances(
     if (overrides.has(r.page_id)) continue;
     for (const k of r.hit) out.get(k.slice("instance:".length))?.add(r.page_id);
   }
-  for (const [pageId, c] of overrides) {
-    for (const k of c?.instanceKeys ?? []) out.get(k.slice("instance:".length))?.add(pageId);
-  }
+  if (overrides.size > 0)
+    for (const [id, pages] of await amongChecked(ids)) for (const p of pages) out.get(id)?.add(p);
   return out;
 }
 
@@ -316,6 +301,7 @@ async function findingsOfRecords(
   siteWide: ReferenceScanRecords,
   /** Pages checked again in this scope that are not stored (null: the page is not in it). */
   overrides: ReadonlyMap<string, CheckedPage | null> = new Map(),
+  amongChecked: ReadersAmongChecked = async () => new Map(),
 ): Promise<ReferenceFinding[]> {
   const stored = (await tx.execute(sql`
     SELECT page_id::text AS page_id, issues FROM stage_reference_pages
@@ -372,6 +358,7 @@ async function findingsOfRecords(
       ),
     ],
     overrides,
+    amongChecked,
   );
   const nestedElsewhere = new Set<string>();
   const others = new Map<string, string[]>();
@@ -529,14 +516,16 @@ async function reachOf(
   // A changed page reaches the links to it only when what a link reads of
   // it moved: compared with the face its record keeps. When a plugin the
   // check reads wrote, every page's face is compared (its language and
-  // group are the plugin's answer); otherwise the changed pages'.
+  // group are the plugin's answer), and so on a branch, whose pending move
+  // or rename recomposes the paths of pages it has no change of (their
+  // descendants, a URL plugin's rows); otherwise the changed pages'.
   const faceChanged = (id: string, before: TargetFace | null): void => {
     const after = targetFaceOf(scope, id);
     if (stableJson(before) === stableJson(after)) return;
     for (const k of faceKeys(id, before, after)) reached.add(k);
     changedPages.add(id);
   };
-  if (pluginData) {
+  if (pluginData || scope.branch !== null) {
     let after = "00000000-0000-0000-0000-000000000000";
     for (;;) {
       const rows = (await tx.execute(sql`
@@ -648,8 +637,15 @@ export async function updateReferenceRecords(
     if ("everyPage" in reach) everyPage = reach.everyPage;
     else pages = reach.pages;
   }
+  // Review of #1926 — a check of every page rewrites only the rows that
+  // changed (the upsert skips the others) and drops the pages the scope no
+  // longer has: a release, a `full:` key or a plugin's link locations moving
+  // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
-    await tx.execute(sql`DELETE FROM stage_reference_pages WHERE target_id = ${targetId}::uuid`);
+    await tx.execute(sql`
+      DELETE FROM stage_reference_pages
+      WHERE target_id = ${targetId}::uuid AND NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))
+    `);
     await checkAndStore(tx, targetId, scope, scope.scanOrder);
     return scope.scanOrder.length;
   };
@@ -756,13 +752,38 @@ export async function findingsFromRecords(
   const reach = await reachOf(tx, targetId, scope, state, [...stored.keys, ...keys]);
   if ("everyPage" in reach) return null;
   const ids = [...reach.pages];
+  // A chunk of pages at a time, keeping their issues only (review of #1926:
+  // not the keys of every page checked).
   const overrides = new Map<string, CheckedPage | null>(ids.map((id) => [id, null]));
   for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
     for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES)))
-      overrides.set(r.pageId, checkedPageOf(r));
+      overrides.set(r.pageId, { issues: r.issues });
   }
+  // Which checked pages read an instance whose place may be shared: asked
+  // again for those instances alone, a chunk at a time.
+  const amongChecked: ReadersAmongChecked = async (wanted) => {
+    const keys = new Set(wanted.map((id) => `instance:${id}`));
+    const out = new Map<string, Set<string>>();
+    for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
+      for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES))) {
+        for (const k of r.keys) {
+          if (!keys.has(k)) continue;
+          const id = k.slice("instance:".length);
+          out.set(id, (out.get(id) ?? new Set()).add(r.pageId));
+        }
+      }
+    }
+    return out;
+  };
   try {
-    return await findingsOfRecords(tx, targetId, scope, scanSiteWide(scope), overrides);
+    return await findingsOfRecords(
+      tx,
+      targetId,
+      scope,
+      scanSiteWide(scope),
+      overrides,
+      amongChecked,
+    );
   } catch (e) {
     if (e instanceof RecordsUnreadable) return null;
     throw e;

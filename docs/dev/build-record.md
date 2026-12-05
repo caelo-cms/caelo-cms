@@ -96,7 +96,10 @@ the facts the last run planned with (every page planned until then is in
 the progress, every other page shows those facts; against the served
 build's facts a fact that went A, B, A between runs would keep the pages a
 run built under B, and one that moved once would plan its readers again at
-every run); keeps the pages the stopped runs wrote from their files
+every run); builds the pages the last run planned and did not build itself
+(a page an earlier run built and the last run planned again is stale until
+a run builds it after that plan; the same for a build of every page, whose
+later runs plan lists too); keeps the pages the stopped runs wrote from their files
 where it can keep from them; and builds the rest (a stopped incremental
 build's planned pages it did not write: reason `continued`). An incremental
 build continues only while the record's base can be planned from; a build of
@@ -108,8 +111,13 @@ does a Stage whose record holds rows of a run that neither ended nor belongs
 to the build it continues (a sample-mismatch retry that failed before it
 wrote its progress): what those rows say was built is not in any slot a
 Stage keeps from, so the rows are unknown (`runsNeitherEndedNorContinued`).
-The Stage that ends a build makes its stopped runs' rows its own
-(`applyBuildRecord`), so every other row is of a run that ended.
+A Stage that continues a build of every page does not check them: it counts
+no row of another run as built anyway, and forcing a new build would restart
+it at every Stage while such rows remain past where it stops. The Stage that
+ends a build makes its stopped runs' rows its own (`applyBuildRecord`), so
+every other row is of a run that ended (measured: about 26 ms and 35,000
+buffers for 2,400 rows at 3,620 pages, about 0.4 s and 0.5 M buffers at
+50,000, a few per cent of a first Stage's).
 
 What the stopped runs delivered to the content feed is taken over by the run
 that continues them (`content_feed.adopt_runs`), right after its plan and
@@ -336,16 +344,22 @@ a mutation test proves it (`REFERENCE_PRECISE_KINDS`, `reference-keys.ts`,
 proofs in `reference-records.integration.test.ts`, enforced by
 `reference-keys.test.ts`); a key any other kind gives, a `full:` key, records
 that a Stage of an older image left behind, records another check wrote (the
-state's fingerprint: Caelo's release, the digest of the check's code, the
-reference plugins it ran with, so a plugin that did not load on the Stage's
+state's fingerprint: Caelo's release, the digest of the check's code (every
+file of its import closure across the workspace packages and the versions
+of the packages it imports, `REFERENCE_CHECK_CODE`, which
+`reference-code.test.ts` computes), the reference plugins it ran with, so a plugin that did not load on the Stage's
 instance is noticed when it runs again), a stored issue this release cannot
 read (they are read through a schema), or "Build everything again" check
-every page, in chunks, and write the records anew (the backfill: none needed,
+every page, in chunks, and write the rows that changed (the backfill: none needed,
 the first Stage finds no state). `links.rebuild_reference_records` (system)
 writes them anew from source; maintained == rebuilt is tested. Data of a
-plugin the check reads checks every page only when its link locations' values
-changed (their digest); the languages and groups it gives pages are compared
-page by page with the faces the records keep. Plugin values that name no
+plugin the check reads checks every page only when one of its link
+locations changed (their digest: value, module, fields, label, area, where
+it renders); the languages and groups it gives pages are compared page by
+page with the faces the records keep. A record keeps only the keys a reach
+can name (`STORED_KEY_PREFIXES`: modules, instances, lists, targets, paths,
+groups, the lookup's digests); a kind that becomes precise adds its prefix
+and raises `REFERENCE_CHECK_EPOCH`. Plugin values that name no
 language belong to no page and are checked at every check; each value's place
 is keyed by where it is stored (plugin, table, row, column). The state keeps
 the changed-key mark the records cover, and the Stage that ends the build
@@ -359,7 +373,10 @@ last Stage (`stage_changed_keys`, and the journal rows not drained yet, read
 without moving the consumer) and the branch's pending changes (the draft
 head, read before the journal, so a change that leaves the head for the main
 line in between is in one of the two) reach are checked again in the
-branch's view, a chunk of pages at a time, keeping only their issues; when
+branch's view, a chunk of pages at a time, keeping only their issues (the
+pages that read an instance whose place may be shared are asked again for
+that instance alone); every target's face is compared there, since a pending
+move or rename recomposes the paths of pages with no pending change; when
 the records cannot serve it, the whole branch is checked a chunk of pages at
 a time.
 

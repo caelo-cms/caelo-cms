@@ -19,9 +19,11 @@ import {
 } from "@caelo-cms/shared";
 import {
   faceKeys,
+  keyPrefix,
   REFERENCE_PRECISE_KINDS,
   reachedKeys,
   referenceKeyReach,
+  STORED_KEY_PREFIXES,
 } from "./reference-keys.js";
 
 const PROOFS = readFileSync(
@@ -130,5 +132,23 @@ describe("the reference check's precise kinds (#1926)", () => {
       "path:/back",
       `target:${id}`,
     ]);
+  });
+
+  it("stores every prefix a reach of the check names (review of #1926)", () => {
+    const named = new Set<string>(["lookup:path", "lookup:host"]);
+    for (const [kind, keys] of keysByKind()) {
+      if (REFERENCE_PRECISE_KINDS[kind] === undefined) continue;
+      for (const key of keys) for (const k of reachedKeys(key)) named.add(k);
+    }
+    for (const k of faceKeys("p", { path: "/a", group: "g" }, { path: "/b", group: "h" }))
+      named.add(k);
+    for (const key of named) {
+      // A page's own key is reached directly (its own change), never through a record.
+      if (keyPrefix(key) === "page") continue;
+      expect({ key, stored: STORED_KEY_PREFIXES.has(keyPrefix(key)) }).toEqual({
+        key,
+        stored: true,
+      });
+    }
   });
 });

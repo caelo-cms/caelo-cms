@@ -421,7 +421,17 @@ export class OracleSite {
    * `publishAt`, into its own directory and record rows (pending under a run
    * of a target of its own). Its files and record must equal the Stage's.
    */
-  async expectOracleEquals(staged: OracleStage): Promise<void> {
+  async expectOracleEquals(
+    staged: OracleStage,
+    opts: {
+      /**
+       * Third review of #1883 — hands what the oracle's build offered the
+       * content feed (per page: the staged page's hash and its placement
+       * counts) to compare with what the Stage's commit left in the store.
+       */
+      readonly feedStore?: (oracle: Map<string, unknown>) => void;
+    } = {},
+  ): Promise<void> {
     const runId = crypto.randomUUID();
     await this.#forgetOracleRecord();
     await this.sql(
@@ -515,8 +525,19 @@ export class OracleSite {
       for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
       for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
     }
+    if (opts.feedStore) {
+      const offers = (await this.sql(
+        (tx) => tx`SELECT page_id::text AS page_id, observed FROM stage_page_records
+                   WHERE target_id = ${ORACLE_TARGET_ID}::uuid AND observed IS NOT NULL
+                   ORDER BY page_id`,
+      )) as { page_id: string; observed: { hash: string; modules: unknown } }[];
+      opts.feedStore(
+        new Map(offers.map((r) => [r.page_id, [r.observed.hash, r.observed.modules]])),
+      );
+    }
     await this.#forgetOracleRecord();
     await this.sql(async (tx) => {
+      await tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
     });

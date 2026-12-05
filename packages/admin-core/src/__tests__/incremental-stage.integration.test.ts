@@ -569,6 +569,42 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect(await builtBy(x)).toEqual([]);
   }, 300_000);
 
+  it("a build of every page continued across a stopped run's rows past where it stops (third review of #1883)", async () => {
+    await site.stage();
+    // An incremental build that plans every page and stops late: its rows
+    // reach far into the site.
+    const pages = Object.values(site.ids).filter((id) => typeof id === "string");
+    const live = new Set(
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT id::text AS id FROM pages WHERE deleted_at IS NULL AND status = 'published'`,
+        )) as { id: string }[]
+      ).map((r) => r.id),
+    );
+    for (const id of pages) if (live.has(id)) await site.body(id, "Planned by X", null);
+    await stageThatStops(8);
+    const x = (await progressRow())?.run_ids[0] as string;
+    expect((await builtBy(x)).length).toBeGreaterThan(BATCH);
+    // A setting every page shows: the next Stage builds every page anew, and
+    // stops early, before it reaches what X wrote.
+    await site.sql(
+      (tx) => tx`UPDATE site_defaults SET site_name = ${`${PFX} renamed`} WHERE id = 1`,
+    );
+    await stageThatStops(4);
+    const y = await progressRow();
+    expect(y?.full_build).toBe(true);
+    expect(y?.run_ids).toHaveLength(1);
+    // The next one continues that build: X's rows are no build of it, so
+    // they hold nothing up (before, they forced a new build at every Stage).
+    await stageThatStops(4);
+    const z = await progressRow();
+    expect(z?.run_ids).toHaveLength(2);
+    expect(z?.run_ids[0]).toBe(y?.run_ids[0]);
+    const last = await site.stage();
+    await site.expectOracleEquals(last);
+  }, 300_000);
+
   it("a run's plugin reads only grow: a note of fewer reads that lands last keeps the earlier ones (second review of #1883)", async () => {
     const { runId } = await site.stage();
     const plugin = crypto.randomUUID();

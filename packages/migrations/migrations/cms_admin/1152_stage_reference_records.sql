@@ -38,7 +38,7 @@ SET LOCAL caelo.actor_kind = 'system';
 CREATE TABLE IF NOT EXISTS stage_reference_pages (
   target_id      uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
   page_id        uuid NOT NULL,
-  keys           text[] NOT NULL CHECK (cardinality(keys) > 0),
+  keys           text[] NOT NULL,
   issues         jsonb NULL CHECK (issues IS NULL OR jsonb_typeof(issues) = 'object'),
   pending_import boolean NOT NULL DEFAULT false,
   target_face    jsonb NOT NULL CHECK (jsonb_typeof(target_face) = 'object'),

@@ -48,6 +48,7 @@ import {
   referencePageInfo,
   scanReferenceRecords,
 } from "./reference-integrity.js";
+import { storedKey } from "./reference-keys.js";
 import {
   applyPageOverlay,
   type BranchOverlays,
@@ -501,7 +502,8 @@ export function scanPage(scope: ReferenceScope, chunk: ChunkModel, pageId: strin
     throw new Error(`reference records: page ${pageId} is scanned but no target of its scope`);
   return {
     pageId,
-    keys: [...keys].sort(),
+    // Review of #1926 — only what a reach reads (reference-keys.ts).
+    keys: [...keys].filter(storedKey).sort(),
     issues: issues.length > 0 ? { issues, places } : null,
     pendingImport: issues.some((i) => i.problem === "pending-import-link"),
     targetFace,
