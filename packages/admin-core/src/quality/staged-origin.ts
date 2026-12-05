@@ -374,13 +374,12 @@ export async function serveStagedBuild(
   };
   const listener = (req: OriginRequest, res: OriginResponse) => {
     handle(req, res).catch((e: unknown) => {
-      // The detail (a file system error names the server's paths) goes to
-      // the log; the answer only says the origin failed, not a page missing.
-      // One line per failure: no line break of the request reaches the log.
-      const line = (v: string) => v.replace(/[\r\n]+/g, " ");
-      console.error(
-        `[staged-origin] ${line(req.method ?? "?")} ${line(req.url ?? "?")} failed: ${line(e instanceof Error ? e.message : String(e))}`,
-      );
+      // The detail (a file system error names the server's paths and the
+      // file) goes to the log, on one line; the request itself is not
+      // logged (CodeQL: log injection). The answer only says the origin
+      // failed, not a page missing.
+      const detail = (e instanceof Error ? e.message : String(e)).replace(/\n|\r/g, " ");
+      console.error(`[staged-origin] a request failed: ${detail}`);
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("staged origin error: the file could not be read (the audit's log names the cause)");
     });
