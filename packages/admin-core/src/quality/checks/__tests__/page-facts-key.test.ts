@@ -13,9 +13,13 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { CAELO_VERSION } from "@caelo-cms/shared";
 import type { PageCheck } from "../check.js";
-import { codeDigestOf, factsCodeIdentity } from "../page-facts-code.js";
+import { codeDigestOf, factsCodeIdentity, isCode } from "../page-facts-code.js";
 import {
   AUDIT_FACTS_EPOCH,
   assertPlainJson,
@@ -90,6 +94,34 @@ describe("the digest of the facts code", () => {
 
   it("refuses a code import it cannot find", () => {
     expect(() => digest({ ...tree, "entry.ts": 'import "./gone.js";' })).toThrow(/not there/);
+  });
+
+  it("on disk: a directory import is its index, data is hashed and not scanned, a dynamic import never loaded is skipped", () => {
+    // Real path: the resolver names files by it (macOS: /private/var/…).
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), "t1885-code-"));
+    try {
+      mkdirSync(join(dir, "lib"));
+      writeFileSync(
+        join(dir, "entry.ts"),
+        'import "./lib";\nimport data from "./data.json";\nexport const load = () => import("./gone.js");\nexport const d = data;',
+      );
+      writeFileSync(join(dir, "lib", "index.ts"), "export const y = 2;");
+      // Looks like an import, but JSON is data: never scanned.
+      writeFileSync(join(dir, "data.json"), '{"a": "import \\"./nothing.js\\""}');
+      const entry = pathToFileURL(join(dir, "entry.ts")).href;
+      const walked = codeDigestOf([entry]);
+      expect(walked.files.map((f) => f.slice(pathToFileURL(dir).href.length))).toEqual([
+        "/entry.ts",
+        "/lib/index.ts",
+        "/data.json",
+      ]);
+      writeFileSync(join(dir, "data.json"), '{"a": 2}');
+      expect(codeDigestOf([entry]).digest).not.toBe(walked.digest);
+      expect(isCode(entry)).toBe(true);
+      expect(isCode(pathToFileURL(join(dir, "data.json")).href)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("walks every module of the core facts steps as this process runs them", () => {

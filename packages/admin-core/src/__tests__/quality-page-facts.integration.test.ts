@@ -18,6 +18,7 @@ import { gzipSync } from "node:zlib";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { sweepFactParts } from "../quality/fact-parts-gc.js";
 import { registerAdminOps } from "../register.js";
 import { type RunningAudit, startRunningAudit } from "./fixtures/running-audit.js";
 
@@ -196,28 +197,51 @@ describe("#1885 — kept page facts", () => {
     expect(read.value?.parts).toEqual([part(PART_B, [{ only: 0 }])]);
   });
 
-  it("a page's facts taken again replace the kept ones; the sweep drops a part no record names", async () => {
+  it("a page's facts taken again replace the kept ones; the sweep drops a part no record names, each checked again", async () => {
     await op("quality_audits.write_page_facts", {
       auditRunId: run.auditRunId,
       pages: [wire(pageIds[0] as string, OTHER_KEY, { n: 9 }, [PART_A])],
       parts: [],
     });
-    // Three more parts no record names: the sweep takes them a batch at a
-    // time and says when more are left.
+    // Three more parts no record names, written twice in one report (the
+    // op keeps one row per digest).
     const unused = ["e", "f", "g"].map((c) => c.repeat(22));
     await op("quality_audits.write_page_facts", {
       auditRunId: run.auditRunId,
       pages: [],
-      parts: unused.map((d) => part(d, [{ unused: d }])),
+      parts: [...unused, ...unused].map((d) => part(d, [{ unused: d }])),
     });
-    const first = await op<{ removed: number; more: boolean }>("quality_audits.gc_fact_parts", {
-      limit: 2,
+    const found = await op<{ targets: { targetId: string; digests: string[] }[] }>(
+      "quality_audits.find_unused_fact_parts",
+      {},
+    );
+    const ours = found.value?.targets.find((t) => t.targetId === targetId);
+    expect([...(ours?.digests ?? [])].sort()).toEqual([PART_B, ...unused].sort());
+    // A record written after the parts were found names one of them: the
+    // delete checks each part again, and that one stays.
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [wire(pageIds[1] as string, KEY, { n: 1 }, [unused[0] as string])],
+      parts: [],
     });
-    expect(first.value).toEqual({ removed: 2, more: true });
-    let rest = await op<{ removed: number; more: boolean }>("quality_audits.gc_fact_parts", {});
-    // Other targets' unused parts (none in a clean run) would be swept too.
-    while (rest.value?.more) rest = await op("quality_audits.gc_fact_parts", {});
-    expect(rest.value?.removed).toBeGreaterThanOrEqual(2);
+    const deleted = await op<{ removed: number }>("quality_audits.delete_unused_fact_parts", {
+      targetId,
+      digests: ours?.digests ?? [],
+    });
+    expect(deleted.value?.removed).toBe(3);
+    expect(
+      await asSystem(
+        (tx) =>
+          tx`SELECT digest FROM quality_fact_parts WHERE target_id = ${targetId}::uuid ORDER BY digest`,
+      ),
+    ).toEqual([{ digest: PART_A }, { digest: unused[0] }]);
+    // The page that named it lets it go; the tick's sweep takes it.
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [wire(pageIds[1] as string, KEY, { n: 1 }, [])],
+      parts: [],
+    });
+    expect(await sweepFactParts({ adapter, registry })).toBeGreaterThanOrEqual(1);
     const left = await asSystem(
       (tx) => tx`SELECT digest FROM quality_fact_parts WHERE target_id = ${targetId}::uuid`,
     );

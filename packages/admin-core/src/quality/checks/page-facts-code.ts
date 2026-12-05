@@ -27,7 +27,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { dirname, join, sep } from "node:path";
+import { dirname, extname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { linkFacts } from "./links.js";
 import { joinFacts, splitFacts } from "./page-facts-parts.js";
@@ -104,56 +104,73 @@ function packageOf(file: string): string {
 }
 
 /**
- * Resolve an import of the facts code. A relative one is its file (a `.js`
- * specifier of TypeScript source is its `.ts` file); a package of this
- * repository is its entry file, walked like the rest; an installed package
- * is its name and version; a builtin is nothing. A static import that does
- * not resolve is a Caelo bug (the module loaded with it); a dynamic one of
- * a package not installed never loads, so it is no code that runs.
+ * The files the walk reads as code and scans for imports. Any other file an
+ * import names (JSON, WebAssembly, a native addon, a stylesheet) is data:
+ * its bytes are in the digest, and it is never scanned.
+ */
+const CODE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+]);
+
+/** Whether the walk scans `url` for imports ({@link CODE_EXTENSIONS}). */
+export function isCode(url: string): boolean {
+  return CODE_EXTENSIONS.has(extname(new URL(url).pathname));
+}
+
+/**
+ * Resolve an import of the facts code with Bun's resolver, as the module
+ * was loaded: a relative one or a package of this repository is its file (a
+ * `.js` specifier of TypeScript source is its `.ts` file, a directory its
+ * index), an installed package is its name and version, a builtin is
+ * nothing. A static import that does not resolve is a Caelo bug (the module
+ * loaded with it); a dynamic one never loaded, so it is no code that runs.
  */
 function resolveImport(imp: CodeImport, from: string): ResolvedImport {
   const { specifier } = imp;
-  if (specifier.startsWith("./") || specifier.startsWith("../")) {
-    const path = fileURLToPath(new URL(specifier, from));
-    if (existsSync(path)) return { file: pathToFileURL(path).href };
-    if (path.endsWith(".js") && existsSync(`${path.slice(0, -3)}.ts`)) {
-      return { file: pathToFileURL(`${path.slice(0, -3)}.ts`).href };
-    }
-  } else {
-    if (
-      specifier.startsWith("node:") ||
-      specifier === "bun" ||
-      specifier.startsWith("bun:") ||
-      BUILTINS.has(specifier)
-    ) {
-      return null;
-    }
-    let path: string | null = null;
-    try {
-      path = Bun.resolveSync(specifier, dirname(fileURLToPath(from)));
-    } catch {
-      if (imp.dynamic) return null;
-    }
-    if (path !== null) {
-      return path.includes(`${sep}node_modules${sep}`)
-        ? { pkg: packageOf(path) }
-        : { file: pathToFileURL(path).href };
-    }
+  if (
+    specifier.startsWith("node:") ||
+    specifier === "bun" ||
+    specifier.startsWith("bun:") ||
+    BUILTINS.has(specifier)
+  ) {
+    return null;
   }
-  throw new Error(
-    `the facts code imports ${specifier} from ${from}, which is not there: the audit cannot tell which facts it may keep. A Caelo bug: report it with bug_report.`,
-  );
+  let path: string;
+  try {
+    path = Bun.resolveSync(specifier, dirname(fileURLToPath(from)));
+  } catch (e) {
+    if (imp.dynamic) return null;
+    throw new Error(
+      `the facts code imports ${specifier} from ${from}, which does not resolve (${e instanceof Error ? e.message : String(e)}): the audit cannot tell which facts it may keep. A Caelo bug: report it with bug_report.`,
+    );
+  }
+  return path.includes(`${sep}node_modules${sep}`)
+    ? { pkg: packageOf(path) }
+    : { file: pathToFileURL(path).href };
+}
+
+/** A file as the walk reads it: code as text, data byte for byte (latin1 maps each byte to one unit). */
+function readSource(url: string): string {
+  return readFileSync(fileURLToPath(url), isCode(url) ? "utf8" : "latin1");
 }
 
 /**
  * The digest of the source at `entries` and of every module they import,
  * transitively, in the order the walk meets them, with every installed
- * package they import by name and version. Exported for tests, which hand
- * it files of their own through `read` and `resolve`.
+ * package they import by name and version. A file that is not code
+ * ({@link isCode}) is hashed and not scanned. Exported for tests, which
+ * hand it files of their own through `read` and `resolve`.
  */
 export function codeDigestOf(
   entries: readonly string[],
-  read: (url: string) => string = (url) => readFileSync(fileURLToPath(url), "utf8"),
+  read: (url: string) => string = readSource,
   resolve: (imp: CodeImport, from: string) => ResolvedImport = resolveImport,
 ): { digest: string; files: string[]; packages: string[] } {
   const hash = createHash("sha256");
@@ -167,6 +184,7 @@ export function codeDigestOf(
     files.push(url);
     const source = read(url);
     hash.update(`${source.length}\u0000${source}`);
+    if (!isCode(url)) continue;
     for (const imp of importsOf(url, source)) {
       const to = resolve(imp, url);
       if (to === null) continue;

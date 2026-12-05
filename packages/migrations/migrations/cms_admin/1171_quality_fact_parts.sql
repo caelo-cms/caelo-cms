@@ -16,8 +16,14 @@
 --                              job wrote it. Stored once, whatever the
 --                              number of pages carrying it.
 --   quality_page_facts.parts   the digests a page's record names, for the
---                              sweep (per target, its parts EXCEPT the
---                              records' references: no index per element).
+--                              sweep: once a day it finds, per target, the
+--                              parts no reference names (one hash join),
+--                              then deletes them in batches, each part
+--                              checked again by the GIN index, so a record
+--                              committed in between keeps its parts.
+--
+-- Both digest columns are COLLATE "C" (as 0658's hash columns): a digest
+-- is compared byte for byte, never by the database's language rules.
 --
 -- A page's record holds, in place of each shared array, its runs' digests
 -- in order, so joining them gives the array back item for item. A part no
@@ -30,11 +36,12 @@
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
 
-ALTER TABLE quality_page_facts ADD COLUMN IF NOT EXISTS parts text[] NOT NULL DEFAULT '{}';
+ALTER TABLE quality_page_facts ADD COLUMN IF NOT EXISTS parts text[] COLLATE "C" NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS quality_page_facts_parts_idx ON quality_page_facts USING gin (parts);
 
 CREATE TABLE IF NOT EXISTS quality_fact_parts (
   target_id  uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
-  digest     text NOT NULL CHECK (digest ~ '^[A-Za-z0-9_-]{22}$'),
+  digest     text COLLATE "C" NOT NULL CHECK (digest ~ '^[A-Za-z0-9_-]{22}$'),
   items      bytea NOT NULL CHECK (octet_length(items) BETWEEN 1 AND 4194304),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (target_id, digest)

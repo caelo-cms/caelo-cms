@@ -22,7 +22,8 @@
  * site, not once per page.
  *
  *   quality_audits.read_fact_parts    the parts kept records name
- *   quality_audits.gc_fact_parts      drop parts no record names (daily)
+ *   quality_audits.find_unused_fact_parts    parts no record names (the daily sweep)
+ *   quality_audits.delete_unused_fact_parts  drop them, each checked again
  *
  * A part no record names any more goes with the daily sweep; a record
  * naming a part that went (a sweep racing a write) only makes the next
@@ -151,10 +152,15 @@ export const writePageFactsOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const target = await runningAuditTarget(tx, input.auditRunId);
     if (target === null) return notRunning("quality_audits.write_page_facts", input.auditRunId);
+    // One row per page and per digest: an upsert that lists a key twice
+    // fails ("cannot affect row a second time"). The job sends each once;
+    // a later record of a page wins, as it would in two writes.
+    const pages = [...new Map(input.pages.map((p) => [p.pageId, p])).values()];
+    const parts = [...new Map(input.parts.map((p) => [p.digest, p])).values()];
     // A report may carry parts only (a batch whose parts exceed one
     // report's cap sends them ahead of its records, audit-job.ts).
     const rows =
-      input.pages.length === 0
+      pages.length === 0
         ? []
         : ((await tx.execute(sql`
       INSERT INTO quality_page_facts AS f
@@ -162,7 +168,7 @@ export const writePageFactsOp = defineOperation({
       SELECT r.target_id, r.page_id, x.facts_key, x.deps, decode(x.facts, 'base64'),
              ARRAY(SELECT jsonb_array_elements_text(x.parts)), clock_timestamp()
       FROM jsonb_to_recordset(${jsonbParam(
-        input.pages.map((p) => ({
+        pages.map((p) => ({
           page_id: p.pageId,
           facts_key: p.key,
           deps: p.deps,
@@ -177,19 +183,21 @@ export const writePageFactsOp = defineOperation({
       RETURNING f.page_id
     `)) as unknown as { page_id: string }[]);
     // A part another record keeps already is the same bytes: kept once.
-    if (input.parts.length > 0) {
+    if (parts.length > 0) {
       await tx.execute(sql`
         INSERT INTO quality_fact_parts (target_id, digest, items)
         SELECT ${target}::uuid, x.digest, decode(x.items, 'base64')
-        FROM jsonb_to_recordset(${jsonbParam(input.parts)}) AS x(digest text, items text)
+        FROM jsonb_to_recordset(${jsonbParam(parts)}) AS x(digest text, items text)
         -- A part is written only when the audit holds none it could trust:
         -- one kept with other items than its digest names (#1885 review)
-        -- is replaced; the same items leave the row as it is.
+        -- is replaced; the same items leave the row as it is. The items are
+        -- the job's gzip: a runtime whose gzip writes other bytes for the
+        -- same JSON rewrites each part once, the next time it is written.
         ON CONFLICT (target_id, digest) DO UPDATE SET items = EXCLUDED.items
           WHERE quality_fact_parts.items IS DISTINCT FROM EXCLUDED.items
       `);
     }
-    return ok({ kept: rows.length, skipped: input.pages.length - rows.length });
+    return ok({ kept: rows.length, skipped: pages.length - rows.length });
   },
 });
 
@@ -213,54 +221,84 @@ export const rebuildPageFactsOp = defineOperation({
   },
 });
 
-/** Parts one sweep call deletes at most (each call is its own transaction). */
-export const FACT_PARTS_SWEEP_LIMIT = 5000;
+/** Unused parts one sweep finds at most, across targets (the rest wait for the next day). */
+export const FACT_PARTS_FIND_MAX = 200_000;
 
-export const gcFactPartsOp = defineOperation({
-  name: "quality_audits.gc_fact_parts",
+/** Parts one delete names at most (one statement, its own transaction). */
+export const FACT_PARTS_DELETE_BATCH = 5000;
+
+export const findUnusedFactPartsOp = defineOperation({
+  name: "quality_audits.find_unused_fact_parts",
   // Why human-only: system-only. The scheduler tick's daily sweep of
   // derived state (scheduler/core-tasks.ts `quality-fact-parts-gc`); no tool.
   actorScope: ["system"],
-  // Why site-wide: a sweep of every kept part against the records (its purpose).
+  // Why site-wide: a pass over every kept part and record reference (its purpose).
   readScope: "site",
   database: "cms_admin",
-  input: z
-    .object({ limit: z.number().int().min(1).max(FACT_PARTS_SWEEP_LIMIT).optional() })
-    .strict(),
-  output: z.object({ removed: z.number().int().nonnegative(), more: z.boolean() }),
-  handler: async (_ctx, input, tx) => {
-    const limit = input.limit ?? FACT_PARTS_SWEEP_LIMIT;
+  input: z.object({}).strict(),
+  output: z.object({
+    targets: z.array(
+      z.object({
+        targetId: z.string().uuid(),
+        digests: z.array(z.string()).max(FACT_PARTS_FIND_MAX),
+      }),
+    ),
+  }),
+  handler: async (_ctx, _input, tx) => {
     const targets = (await tx.execute(sql`
       SELECT id::text AS id FROM deploy_targets ORDER BY id
     `)) as unknown as { id: string }[];
-    let removed = 0;
-    let more = false;
+    const out: { targetId: string; digests: string[] }[] = [];
+    let room = FACT_PARTS_FIND_MAX;
     for (const t of targets) {
-      const room = limit - removed;
-      if (room <= 0) {
-        more = true;
-        break;
-      }
-      // One pass over the target's parts and its records' references, set
-      // against each other by hash (EXCEPT): no lookup per part, so the
-      // cost is the target's size once, whatever share of it is unused.
-      const dead = (await tx.execute(sql`
-        SELECT d.digest FROM (
-          SELECT digest FROM quality_fact_parts WHERE target_id = ${t.id}::uuid
-          EXCEPT
-          SELECT unnest(parts) FROM quality_page_facts WHERE target_id = ${t.id}::uuid
-        ) d
-        LIMIT ${room + 1}
+      if (room <= 0) break;
+      // One pass per target and day: every part against every reference,
+      // joined by hash (a join that outgrows work_mem goes on in batches on
+      // disk, where a set operation would sort everything), in the "C"
+      // collation both columns carry. The deletes recheck each part.
+      const rows = (await tx.execute(sql`
+        SELECT p.digest FROM quality_fact_parts p
+        WHERE p.target_id = ${t.id}::uuid
+          AND NOT EXISTS (
+            SELECT 1 FROM quality_page_facts f CROSS JOIN LATERAL unnest(f.parts) AS r(digest)
+            WHERE f.target_id = ${t.id}::uuid AND r.digest = p.digest)
+        LIMIT ${room}
       `)) as unknown as { digest: string }[];
-      if (dead.length > room) more = true;
-      const take = dead.slice(0, room).map((d) => d.digest);
-      if (take.length === 0) continue;
-      await tx.execute(sql`
-        DELETE FROM quality_fact_parts
-        WHERE target_id = ${t.id}::uuid AND digest = ANY(${textArray(take)})
-      `);
-      removed += take.length;
+      if (rows.length === 0) continue;
+      out.push({ targetId: t.id, digests: rows.map((r) => r.digest) });
+      room -= rows.length;
     }
-    return ok({ removed, more });
+    return ok({ targets: out });
+  },
+});
+
+export const deleteUnusedFactPartsOp = defineOperation({
+  name: "quality_audits.delete_unused_fact_parts",
+  // Why human-only: system-only, the second step of the daily sweep above.
+  actorScope: ["system"],
+  readScope: "request",
+  database: "cms_admin",
+  input: z
+    .object({
+      targetId: z.string().uuid(),
+      digests: z.array(z.string()).min(1).max(FACT_PARTS_DELETE_BATCH),
+    })
+    .strict(),
+  output: z.object({ removed: z.number().int().nonnegative() }),
+  handler: async (_ctx, input, tx) => {
+    // One statement that checks each part again, by the records' index on
+    // `parts`: a record committed since the parts were found keeps them.
+    const rows = (await tx.execute(sql`
+      WITH gone AS (
+        DELETE FROM quality_fact_parts p
+        WHERE p.target_id = ${input.targetId}::uuid
+          AND p.digest = ANY(${textArray(input.digests)})
+          AND NOT EXISTS (
+            SELECT 1 FROM quality_page_facts f
+            WHERE f.target_id = ${input.targetId}::uuid AND f.parts @> ARRAY[p.digest])
+        RETURNING 1)
+      SELECT count(*)::int AS n FROM gone
+    `)) as unknown as { n: number }[];
+    return ok({ removed: rows[0]?.n ?? 0 });
   },
 });
