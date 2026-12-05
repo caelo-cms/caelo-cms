@@ -174,6 +174,7 @@ const FIXED_ENGLISH = {
   moduleId: FOOTER,
   listItem: null,
   pluginSlug: null,
+  pluginSource: null,
 };
 
 const rulesOf = (found: readonly PluginAuditFinding[]) => found.map((f) => [f.rule, f.pageId]);
@@ -201,6 +202,18 @@ describe("language links", () => {
     expect(found.filter((f) => f.pageId === HOME_DE)).toEqual([]);
     // /preise offers no way to /en/pricing.
     expect(found.some((f) => f.rule === "switcher-missing")).toBe(true);
+  });
+
+  it("names the plugin whose page data holds the link, inside its module (epic #1893)", () => {
+    const model = new BuildModel(state());
+    const inRows = { ...FIXED_ENGLISH, pluginSlug: "comments", pluginSource: "approved_comments" };
+    const found = pageFindings(model, [
+      facts(HOME_DE, "/", "de"),
+      facts(HOME_EN, "/en", "en"),
+      facts(TEAM_DE, "/team", "de", { links: [inRows] }),
+    ]);
+    const hardcoded = found.find((f) => f.rule === "hardcoded-language-link");
+    expect(hardcoded?.message).toContain(`the rows of plugin comments in module ${FOOTER}`);
   });
 
   it("a switch built from language_links (each page's own versions) raises nothing", () => {
@@ -492,6 +505,7 @@ describe("content in the right language", () => {
     moduleId,
     listItem: null,
     pluginSlug: null,
+    pluginSource: null,
     source,
   });
 

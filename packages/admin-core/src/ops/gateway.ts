@@ -93,6 +93,42 @@ export const getGatewaySettingsOp = defineOperation({
 });
 
 /**
+ * #1864 — the average number of SHA-256 tries a visitor's browser makes
+ * to meet a proof-of-work target: a try passes when its first hex digits,
+ * as many as the target has, read as a number, are at most the target
+ * (`meetsPowTarget` in the gateway), so 16^length / (target + 1).
+ */
+export function powExpectedTries(targetPrefix: string): number {
+  return 16 ** targetPrefix.length / (Number.parseInt(targetPrefix, 16) + 1);
+}
+
+/**
+ * Tries a mid-range phone makes per second with the browser solver (one
+ * awaited Web Crypto digest per try): a rough figure for the wait a
+ * target costs a visitor, never a guarantee.
+ */
+const PHONE_TRIES_PER_SECOND = 20_000;
+
+/** #1864 — the work a proof-of-work target costs a visitor, in words. */
+export function powCostText(targetPrefix: string): string {
+  const tries = powExpectedTries(targetPrefix);
+  const seconds = tries / PHONE_TRIES_PER_SECOND;
+  const wait =
+    seconds < 1
+      ? "well under a second"
+      : seconds < 120
+        ? `about ${Math.round(seconds)} s`
+        : "minutes";
+  const verdict =
+    seconds < 10
+      ? ""
+      : seconds < 120
+        ? " (too long: visitors give up)"
+        : " (the form looks broken)";
+  return `${targetPrefix}: about ${Math.round(tries).toLocaleString("en-US")} tries per visitor write, ${wait} on a mid-range phone${verdict}`;
+}
+
+/**
  * The full gateway-settings row `gateway.set_settings` writes. Exported so
  * `owner_settings.propose_set_gateway_settings` can validate a merged
  * proposal against exactly what the apply step accepts.
@@ -112,7 +148,7 @@ export const gatewaySettingsInput = z
       .string()
       .regex(/^[0-9a-f]{1,16}$/)
       .describe(
-        "Proof-of-work difficulty: the hash's first hex digits must be at most this. Each leading 0 makes it 16x harder (000fff: 1 hash in 4,096 qualifies).",
+        "Proof-of-work difficulty (hex). A visitor's browser tries hashes until one's first digits, as many as this has, are at most this number: on average 16^length / (value + 1) tries. 000fff = 4,096 tries (well under a second on a mid-range phone); 0000 = 65,536 (about 3 s); each extra leading 0 is 16x more. Fewer digits or a higher value is easier. Stay at or below about 100,000 tries: the visitor waits that long on every form, comment or sign-up.",
       ),
   })
   .strict();

@@ -33,7 +33,14 @@ describe("#1843 — the fetch-in-loop writing hint", () => {
 
   it("is a warning, never a failure", () => {
     const r = validatePlugin({
-      manifest: { slug: "loop-hint", version: "0.1.0", tier: 2, schema: {}, operations: ["feed"] },
+      manifest: {
+        slug: "loop-hint",
+        version: "0.1.0",
+        tier: 2,
+        manifestFormat: 2,
+        tables: {},
+        operations: ["feed"],
+      },
       source: `export default { slug: "loop-hint", version: "0.1.0", tier: 2, operations: {
         feed: async (ctx, args) => { for (const p of args.pages) await ctx.adminQuery.list("t", {}); },
       } };`,

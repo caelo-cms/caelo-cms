@@ -33,7 +33,7 @@ import { pagesAuditRule } from "./pages-check.js";
 import { groupAllows } from "./robots-match.js";
 
 const PAGE = "00000000-0000-4000-8000-000000000001";
-const place = { moduleId: null, listItem: null, pluginSlug: null };
+const place = { moduleId: null, listItem: null, pluginSlug: null, pluginSource: null };
 
 function facts(over: Partial<PluginAuditPageFacts> = {}): PluginAuditPageFacts {
   return {
@@ -171,6 +171,23 @@ describe("link texts", () => {
   });
 });
 
+describe("plugin page data (epic #1893)", () => {
+  it("names the plugin, its list and the module of a fact inside a page-data region", () => {
+    const region = {
+      moduleId: "m-comments",
+      listItem: null,
+      pluginSlug: "comments",
+      pluginSource: "approved_comments",
+    };
+    const [image] = imageFindings(facts({ images: [img({ alt: null, ...region })] }));
+    expect(image?.message).toContain(
+      "among the rows of the comments plugin's list approved_comments in module m-comments",
+    );
+    const [empty] = linkTextFindings(facts({ links: [{ ...link(""), ...region }] }));
+    expect(empty?.message).toContain("comments plugin's list approved_comments");
+  });
+});
+
 describe("placeholder text", () => {
   it("flags lorem ipsum and notes for the writer, not code or real words", () => {
     expect(isPlaceholderText("Lorem ipsum dolor sit amet")).toBe(true);
@@ -281,7 +298,7 @@ describe("through the content feed", () => {
           throw new Error(`unexpected core call ${op}`);
         },
       },
-      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "adminSchema", {
+      adminQuery: indexCheckedQuery(manifestFromDefinition(seo), "tables", {
         readByKeys: async () => [],
       }),
     } as unknown as PluginContextTier1;

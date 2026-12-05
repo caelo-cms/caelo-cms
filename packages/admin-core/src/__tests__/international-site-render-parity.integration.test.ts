@@ -65,7 +65,7 @@ const HUMAN: ExecutionContext = { actorId: SYSTEM_ACTOR_ID, actorKind: "human", 
 const PFX = "tir";
 const GOLDEN = join(import.meta.dir, "international-site-render-parity.golden.json");
 /** The main commit the golden digests were rendered on (scripts/international-site-render-golden.ts). */
-const RENDERED_FROM = "404a9564e05d71e941514c6e8547bf5d21854297";
+const RENDERED_FROM = "0a17eed9b321b6ea2e58da0d41f60a4847cd82cf";
 const WRITE = process.env.CAELO_WRITE_RENDER_GOLDEN === "1";
 const DUMP = process.env.CAELO_RENDER_PARITY_DUMP;
 

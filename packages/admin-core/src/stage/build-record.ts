@@ -6,7 +6,9 @@
  *
  * - **The change consumer.** `core:stage-build/<target>` reads the main line
  *   of the change journal and keeps what each row means to the next Stage
- *   (`changeKeys`, `@caelo-cms/shared` build-record) in `stage_changed_keys`.
+ *   (`changeKeys`, `@caelo-cms/shared` build-record; for the rows of a
+ *   plugin's declared sources, the keys they hold, `declaredSourceChangeKeys`)
+ *   in `stage_changed_keys`.
  *   It is drained on every scheduler tick, so the journal's horizon never
  *   waits on a site that stages once a month, and once more by every Stage
  *   with the staging publication held, right before its generator plans.
@@ -25,6 +27,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { declaredSourceChangeKeys } from "@caelo-cms/plugin-host";
 import {
   beginConsumerRebuild,
   claimConsumer,
@@ -166,6 +169,13 @@ export async function drainStageChanges(
         if ("fullBuild" in meaning) keys.add(`full:${meaning.fullBuild}`);
         else for (const k of meaning.keys) keys.add(k);
       }
+      // Epic #1893 — a changed row of a plugin's declared source reaches the
+      // pages that show it, by the key it holds (plugin-host stage-keys.ts).
+      for (const k of await declaredSourceChangeKeys(
+        tx,
+        batch.changes.filter((c) => c.kind === "plugin_storage"),
+      ))
+        keys.add(k);
       await noteKeys(tx, targetId, [...keys]);
       if (!(await commitChangesIfCurrent(tx, name, batch.token, { holder }))) {
         throw new Error(

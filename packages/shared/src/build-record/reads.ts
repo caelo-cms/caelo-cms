@@ -76,8 +76,28 @@ export const readKey = {
   path: (path: string): ReadKey => `path:${path}`,
   /** A plugin's per-page answer (list source, variant, structured data, …): its data. */
   plugin: (slug: string): ReadKey => `plugin:${slug}`,
-  /** Review of #1927 — the page carries a plugin's rendered region: any change to its data. */
-  placeholder: (pluginId: string): ReadKey => `placeholder:${pluginId}`,
+  /**
+   * Epic #1893 — the page shows a plugin's declared source
+   * (`listSources[].from`, read by core, docs/plugin-page-data.md). A change
+   * of the source's rows whose key the Stage cannot name (a row deleted for
+   * good, a changed key column), any change of a site-keyed source, and an
+   * import of the plugin that the Stage stamped or stamped undone reach every
+   * page that shows the source.
+   */
+  pluginSource: (pluginId: string, source: string): ReadKey => `pluginSource:${pluginId}/${source}`,
+  /**
+   * Epic #1893 — the rows of a declared source the page read by its key:
+   * the rows naming the page (`page`, also how a group source finds the
+   * page's group) or the rows of the page's language group (`group`). A
+   * changed row names the key values it holds, so it reaches only the pages
+   * that show it (#1880).
+   */
+  pluginSourceKey: (
+    pluginId: string,
+    source: string,
+    kind: "page" | "group",
+    value: string,
+  ): ReadKey => `pluginSourceKey:${pluginId}/${source}/${kind}:${value}`,
 } as const;
 
 /** Where a render reports what it read. Every collector method is cheap and synchronous. */

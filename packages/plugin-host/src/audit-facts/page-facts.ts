@@ -6,8 +6,14 @@
  * hreflang, og:locale), the sitemap's alternates for the page, every
  * body link, the visible text, and (#1755, ./collectors.ts)
  * headings, images, JSON-LD and Open Graph / Twitter tags — each
- * attributed to the module, list entry or plugin output it sits in. One
- * parser pass reads all of them.
+ * attributed to the module and list entry it sits in, and to the plugin
+ * page data around it: a page-data region (`<!--caelo-src:…-->`, the
+ * shared grammar's `sourceRegionLookup`), where the module shows a
+ * plugin's declared source. A text run belongs to the region at its own
+ * offset, an element (and its attributes, a link, a heading) to the one it
+ * opens in. `data-caelo-plugin` marks no plugin output: the build stamps it
+ * on plugin scripts and styles, and a 1.x placeholder that still carries it
+ * is its module's own markup. One parser pass reads all of them.
  *
  * Why core extracts them: a plugin's backend runs in the sandbox, whose
  * bundle resolves nothing but the plugin entry and the SDK — no HTML
@@ -30,6 +36,7 @@ import {
   type PluginAuditPageFacts,
   type PluginAuditUrl,
 } from "@caelo-cms/plugin-sdk";
+import { type SourceRegion, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { type CollectorScope, createPageFactCollectors } from "./collectors.js";
 import { resolveLink, type SiteHosts } from "./site-urls.js";
@@ -101,6 +108,13 @@ function collapse(s: string): string {
 
 function cut(s: string): string {
   return s.length > AUDIT_FACT_LIMITS.textLength ? s.slice(0, AUDIT_FACT_LIMITS.textLength) : s;
+}
+
+/** The region an element opened in, as its scope carries it. */
+function placeRegion(scope: Scope): Pick<SourceRegion, "slug" | "source"> | null {
+  return scope.pluginSlug === null || scope.pluginSource === null
+    ? null
+    : { slug: scope.pluginSlug, source: scope.pluginSource };
 }
 
 function urlOf(raw: string, base: string, hosts: SiteHosts): PluginAuditUrl {
@@ -194,6 +208,7 @@ export function extractPageFacts(
       moduleId: null,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
       invisible: false,
       inert: false,
       ariaHidden: false,
@@ -204,7 +219,14 @@ export function extractPageFacts(
     (raw) => urlOf(raw, base, hosts),
     (fact) => cutFacts.add(fact),
   );
-  const addText = (raw: string, scope: Scope, source: string) => {
+  const regionAt = sourceRegionLookup(page.html);
+  /** `region`: the one at a text node's own offset, or an attribute's element's. */
+  const addText = (
+    raw: string,
+    scope: Scope,
+    source: string,
+    region: Pick<SourceRegion, "slug" | "source"> | null,
+  ) => {
     const text = collapse(raw);
     if (text === "" || !/\p{L}/u.test(text)) return;
     if (texts.length >= AUDIT_FACT_LIMITS.texts) {
@@ -215,23 +237,26 @@ export function extractPageFacts(
       text: cut(text),
       moduleId: scope.moduleId,
       listItem: scope.listItem,
-      pluginSlug: scope.pluginSlug,
+      pluginSlug: region?.slug ?? null,
+      pluginSource: region?.source ?? null,
       source: scope.code || scope.noTranslate ? "literal" : source,
     });
   };
-  const parser = new Parser(
+  const parser: Parser = new Parser(
     {
       onopentag(name, attrs) {
         const parent = top();
         const moduleId = attrs["data-caelo-module-id"];
         const translate = attrs.translate?.toLowerCase();
+        const region = regionAt(parser.startIndex);
         const scope: Scope = {
           tag: name,
           moduleId: moduleId ?? parent.moduleId,
           // A nested module root starts outside every list entry.
           listItem:
             attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
-          pluginSlug: attrs["data-caelo-plugin"] ?? parent.pluginSlug,
+          pluginSlug: region?.slug ?? null,
+          pluginSource: region?.source ?? null,
           invisible: parent.invisible || INVISIBLE.has(name),
           inert: parent.inert || name === "template",
           ariaHidden: parent.ariaHidden || attrs["aria-hidden"]?.trim().toLowerCase() === "true",
@@ -274,7 +299,7 @@ export function extractPageFacts(
         if (scope.invisible) return;
         for (const attr of VISIBLE_ATTRS) {
           const v = attrs[attr];
-          if (v !== undefined) addText(v, scope, attr);
+          if (v !== undefined) addText(v, scope, attr, placeRegion(scope));
         }
         // An image hidden from assistive technology (aria-hidden on it or
         // around it) names nothing: screen readers never read its alt.
@@ -282,7 +307,7 @@ export function extractPageFacts(
           for (const l of open) l.imageAlt += ` ${attrs.alt}`;
         }
         if (name === "input" && BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase())) {
-          if (attrs.value !== undefined) addText(attrs.value, scope, "value");
+          if (attrs.value !== undefined) addText(attrs.value, scope, "value", placeRegion(scope));
         }
         if (name === "a" && attrs.href !== undefined) {
           open.push({
@@ -302,7 +327,7 @@ export function extractPageFacts(
         collectors.text(raw, scope);
         if (scope.invisible) return;
         for (const l of open) l.text += raw;
-        addText(raw, scope, "text");
+        addText(raw, scope, "text", regionAt(parser.endIndex));
       },
       onclosetag(name) {
         if (name === "title" && inTitle) {
@@ -325,6 +350,7 @@ export function extractPageFacts(
               moduleId: last.scope.moduleId,
               listItem: last.scope.listItem,
               pluginSlug: last.scope.pluginSlug,
+              pluginSource: last.scope.pluginSource,
             });
           }
         }

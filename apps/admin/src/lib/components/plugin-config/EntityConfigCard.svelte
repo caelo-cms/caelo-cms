@@ -13,6 +13,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import ConfigField from "./ConfigField.svelte";
   import PageRefPicker from "./PageRefPicker.svelte";
 
@@ -78,7 +79,7 @@
       <ul class="divide-y rounded-md border text-sm">
         {#each configured as c (c.id)}
           <li class="flex items-center justify-between gap-2 px-3 py-2">
-            <button type="button" class="text-left" onclick={() => choose(c.id)}>
+            <button type="button" disabled={untilHydrated()} class="text-left" onclick={() => choose(c.id)}>
               <span class="font-medium">{c.label}</span>
               <span class="block text-xs text-muted-foreground">{summary(c.values)}</span>
             </button>

@@ -9,8 +9,8 @@
  * `handleRequest` with its real identity — public_role on cms_public, and
  * an adapter that has no cms_admin pool at all — and a dispatch-only plugin
  * host. Proves that plugin writes, the declared visitor projection of
- * private storage, rate limiting, captcha, honeypot, the request log, the
- * plugin op events and the staging gate all work from cms_public alone,
+ * private storage, rate limiting, captcha, honeypot, the request log and
+ * the staging gate all work from cms_public alone,
  * that the projection follows admin writes through the outbox, and —
  * adversarially — that the public side can neither reach cms_admin nor
  * rewrite what the admin published.
@@ -72,15 +72,28 @@ const fixture = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: { notes: { id: "uuid", visitor_id: "string", message: "string" } },
-  tableKinds: { notes: "visitor-state" },
-  adminSchema: {
-    settings: { label: "string", internal_note: "string" },
-    drafts: { body: "string" },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "Visitors' notes.",
+      columns: { visitor_id: "string", message: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["visitor_id", "message"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+    settings: {
+      description: "settings.",
+      columns: { label: "string", internal_note: "string" },
+      direction: { publish: { when: "release", columns: ["label"] } },
+    },
+    drafts: {
+      description: "drafts.",
+      columns: { body: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  // Only `settings.label` crosses to the public side.
-  visitorProjection: { settings: ["label"] },
-  requestedCapabilities: ["cms_admin_schema"],
+  requestedCapabilities: [],
   // #1340 — declarations the host runs; no plugin code answers a visitor.
   publicOperations: [
     {
@@ -88,7 +101,7 @@ const fixture = definePlugin({
       kind: "write" as const,
       captcha: "none" as const,
       input: z.looseObject({}),
-      reads: ["notes"],
+      reads: [],
       writes: ["notes"],
       run: {
         action: "insert" as const,
@@ -111,33 +124,12 @@ const fixture = definePlugin({
       run: {
         action: "list" as const,
         table: "settings",
-        of: "adminSchema" as const,
         limit: 1,
         columns: ["id", "label"],
         as: "settings",
       },
     },
-    {
-      name: "vote",
-      kind: "write" as const,
-      captcha: "none" as const,
-      input: z.looseObject({}),
-      reads: ["notes"],
-      writes: ["notes"],
-      run: {
-        action: "insert" as const,
-        table: "notes",
-        values: { message: { from: "const" as const, value: "vote" } },
-        answer: {},
-      },
-    },
   ],
-  // #1155 — a visitor's vote changes what the plugin bakes into its page.
-  staticRender: async () => "",
-  bakedData: {
-    description: "Votes, baked into their page.",
-    triggers: [{ operation: "vote", pageIds: { from: "args", key: "pageId" } }],
-  },
   operations: {
     admin_only: async () => ({ secret: true }),
   },
@@ -379,23 +371,6 @@ describe("the gateway's database identity (#613, #635)", () => {
 });
 
 describe("/api/* served from cms_public alone (#635)", () => {
-  it("records the page a declared baked-data trigger names with its op event (#1155)", async () => {
-    const pageId = "11550000-0000-4000-8000-0000000000aa";
-    await expectStatus(await handleRequest(post(`/api/plugin/${SLUG}/vote`, { pageId })), 200);
-    // Not a trigger: no event at all, whatever the visitor sends (#1338).
-    await expectStatus(
-      await handleRequest(post(`/api/plugin/${SLUG}/save`, { message: "x", pageId })),
-      200,
-    );
-    const events = await asPublicAdmin(
-      async (tx) =>
-        (await tx`SELECT operation, page_id::text AS page_id FROM gateway_plugin_op_events
-                  WHERE plugin_id = ${pluginId}::uuid AND operation IN (${`${SLUG}.vote`}, ${`${SLUG}.save`})
-                  ORDER BY id DESC LIMIT 2`) as { operation: string; page_id: string | null }[],
-    );
-    expect(events).toEqual([{ operation: `${SLUG}.vote`, page_id: pageId }]);
-  });
-
   it("dispatches a visitor write and logs the request, without an op event nobody reads", async () => {
     const r = await handleRequest(post(`/api/plugin/${SLUG}/save`, { message: "hi" }));
     await expectStatus(r, 200);
@@ -412,17 +387,7 @@ describe("/api/* served from cms_public alone (#635)", () => {
         }[],
     );
     expect(logged.map((l) => l.status_code)).toContain(200);
-    const events = await asPublicAdmin(
-      async (tx) =>
-        (await tx`SELECT operation, entity_id::text AS entity_id FROM gateway_plugin_op_events
-                  WHERE plugin_id = ${pluginId}::uuid`) as {
-          operation: string;
-          entity_id: string;
-        }[],
-    );
-    // #1338 — `save` is no baked-data trigger: nobody reads an event of it,
-    // so the gateway writes none.
-    expect(events.map((e) => e.entity_id)).not.toContain(data.id);
+    expect(data.id).toMatch(/^[0-9a-f-]{36}$/);
     // Nothing of the visitor call landed in the authoring audit trail.
     const audited = await asAdmin(
       async (tx) =>
@@ -460,26 +425,24 @@ describe("/api/* served from cms_public alone (#635)", () => {
       declaring({
         action: "list",
         table: "drafts",
-        of: "adminSchema",
         limit: 1,
         columns: ["body"],
         as: "x",
       }),
-    ).toThrow("visitorProjection does not publish");
+    ).toThrow("a visitor call reads only publish tables");
     // A column of a published table that is not published itself.
     expect(
       declaring({
         action: "list",
         table: "settings",
-        of: "adminSchema",
         limit: 1,
         columns: ["internal_note"],
         as: "x",
       }),
-    ).toThrow("visitorProjection does not publish");
-    // No action writes private storage: an insert names only a public table.
+    ).toThrow("which a visitor call cannot read");
+    // No action writes the admin's tables: an insert names only a collect or both table.
     expect(declaring({ action: "insert", table: "settings", values: {}, answer: {} })).toThrow(
-      "not a table of this plugin's schema",
+      "visitors insert only into collect and both tables",
     );
   });
 
@@ -566,7 +529,6 @@ describe("/api/* served from cms_public alone (#635)", () => {
     } finally {
       await publishProjectionOnce(adminAdapter, STAGING_ADAPTER, {
         declarations: DECLARATIONS,
-        comments: false,
       });
       resetDispatchOnlyHost();
       const report = await bootstrapDispatchOnly({
@@ -713,7 +675,6 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
             header_enabled, header_name, ip_allowlist, gate_secret)
           VALUES (1, true, false, 'x', false, 'X', '[]', 'forged')`,
       sql`DELETE FROM published_projection_sections`,
-      sql`DELETE FROM published_comments`,
     ]) {
       expect(await attempt(q)).toMatch(/permission denied/);
     }
@@ -727,24 +688,8 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
     expect(rows).toEqual([]);
   });
 
-  it("cannot choose an op event's id or time: the watermark cannot be pushed past real events", async () => {
-    const forged = sql`INSERT INTO gateway_plugin_op_events (id, plugin_id, operation, input_hash, succeeded)
-      VALUES (9223372036854775807, ${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true)`;
-    expect(await attempt(forged)).toMatch(/permission denied/);
-    const backdated = sql`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded, created_at)
-      VALUES (${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true, now() - interval '1 day')`;
-    expect(await attempt(backdated)).toMatch(/permission denied/);
-    expect(
-      await attempt(sql`SELECT setval('gateway_plugin_op_events_id_seq', 9000000000)`),
-    ).toMatch(/permission denied/);
-    const legit = sql`INSERT INTO gateway_plugin_op_events (plugin_id, operation, input_hash, succeeded)
-      VALUES (${pluginId}::uuid, 't635-gw.save', ${"a".repeat(64)}, true)`;
-    expect(await attempt(legit)).toBe("ok");
-  });
-
-  it("cannot read back its own request log or op events", async () => {
+  it("cannot read back its own request log", async () => {
     expect(await attempt(sql`SELECT * FROM gateway_request_log`)).toMatch(/permission denied/);
-    expect(await attempt(sql`SELECT * FROM gateway_plugin_op_events`)).toMatch(/permission denied/);
   });
 
   it("a section the admin never published is a loud 503, not an empty answer", async () => {
@@ -763,7 +708,6 @@ describe("the public side cannot rewrite what the admin published (#635, adversa
     } finally {
       await publishProjectionOnce(adminAdapter, STAGING_ADAPTER, {
         declarations: DECLARATIONS,
-        comments: false,
       });
       invalidateGatewaySettings();
     }

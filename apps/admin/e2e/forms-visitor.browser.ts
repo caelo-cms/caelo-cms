@@ -124,9 +124,21 @@ test("a link preselects the topic; the visitor sends the form and reads the than
   await page.getByLabel("Email").fill("ada@example.org");
   await page.getByLabel("I agree to the privacy policy").check();
   await page.getByLabel("Message").fill("My order has not arrived yet.");
-  await page.getByRole("button", { name: "Send" }).click();
+  // #1864 — a slow answer, so the visitor's wait can be seen.
+  await page.route("**/api/plugin/forms/submit", async (route) => {
+    await new Promise((r) => setTimeout(r, 1500));
+    await route.continue();
+  });
+  const send = page.getByRole("button", { name: "Send" });
+  await send.click();
+  // While the message is on its way the visitor sees it: the sending text, the button busy.
+  await expect(page.getByText("Sending your message…")).toBeVisible();
+  await expect(send).toBeDisabled();
+  await expect(form).toHaveAttribute("aria-busy", "true");
 
   await expect(page.getByText("Thanks, we will answer soon.")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("Sending your message…")).toBeHidden();
+  await expect(send).toBeEnabled();
   await expect(page.getByText("Sending failed, please try again.")).toBeHidden();
   await expect(page.getByLabel("Message")).toHaveValue("");
   expect(warnings).toEqual([]);

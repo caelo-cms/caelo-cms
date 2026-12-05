@@ -520,6 +520,10 @@ export class OracleSite {
       keyFacts: summary?.keyFacts,
       siteFiles: summary?.siteFiles,
     });
+    // Epic #1893 — the page-data regions the run hands to Publish live and
+    // the plugin-data build: the ones it rendered and, for the pages it
+    // kept, its base build's, exactly as a build of every page stores them.
+    expect(await this.#regions(staged.runId)).toEqual(await this.#regions(runId));
     for (const [plugin, reads] of Object.entries(pluginReads.toJSON())) {
       const stored = state?.plugin_reads[plugin];
       for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
@@ -555,6 +559,20 @@ export class OracleSite {
       ])
         await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [ORACLE_TARGET_ID]);
     });
+  }
+
+  /** A run's page-data regions with their templates, in one order. */
+  async #regions(runId: string): Promise<Record<string, unknown>[]> {
+    return (await this.sql(
+      (tx) => tx`
+        SELECT r.plugin_id::text AS plugin_id, r.source, r.page_id::text AS page_id, r.tpl_hash,
+               r.key_value, t.source_digest, t.site_language, t.template
+        FROM deploy_runs d
+        JOIN deploy_source_regions r ON r.run_id = d.source_template_run_id
+        JOIN deploy_source_templates t ON t.run_id = r.run_id AND t.tpl_hash = r.tpl_hash
+        WHERE d.id = ${runId}::uuid
+        ORDER BY r.page_id, r.plugin_id, r.source, r.tpl_hash`,
+    )) as Record<string, unknown>[];
   }
 
   async #record(

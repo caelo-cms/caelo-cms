@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 import {
   BUILD_PLUGIN_METHODS,
   type BuildPluginServices,
+  buildRenderScope,
   decodeBuildPayload,
   encodeBuildPayload,
   remoteBuildPluginServices,
@@ -60,12 +61,6 @@ describe("remote ↔ served build plugin calls", () => {
       siteBaseUrl: "https://staging.example.com",
       pageUrlStyle: "directory",
     } as const;
-    // #1511 — and the page's language with them.
-    const renderContext = { ...urlContext, lang: "de" };
-    expect(await remote.staticRender("international-site", "p1", renderContext)).toEqual({
-      m: "staticRender",
-      args: ["international-site", "p1", renderContext],
-    } as unknown as string);
     expect(await remote.resolveListSources(["p1"], urlContext)).toEqual({
       m: "resolveListSources",
       args: [["p1"], urlContext],
@@ -80,8 +75,19 @@ describe("remote ↔ served build plugin calls", () => {
     await expect(serveBuildPluginCall("runPluginOperation", [], echo)).rejects.toThrow(
       "unknown method",
     );
-    await expect(serveBuildPluginCall("staticRender", "not-an-array", echo)).rejects.toThrow(
+    await expect(serveBuildPluginCall("resolveListSources", "not-an-array", echo)).rejects.toThrow(
       "must be an array",
     );
+  });
+});
+
+describe("a build's render scope (docs/data-imports.md)", () => {
+  it("carries the run as the pass id and shows the imported rows that run carries", () => {
+    const runId = "11111111-1111-4111-8111-111111111111";
+    expect(buildRenderScope(runId)).toEqual({
+      chatBranchId: null,
+      buildPassId: runId,
+      importView: { kind: "build", runId },
+    });
   });
 });

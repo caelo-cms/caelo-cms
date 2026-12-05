@@ -14,6 +14,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { type FieldEditorContext, termChoices } from "#lib/lists/field-context.js";
   import { effectiveQuery, KNOB_LABELS, ORDER_LABELS, setKnob } from "#lib/lists/query-knobs.js";
 
@@ -120,7 +121,7 @@
                 <input
                   type="checkbox"
                   checked={selected.includes(t.ref)}
-                  {disabled}
+                  disabled={untilHydrated(disabled)}
                   onchange={(e) => {
                     const on = (e.currentTarget as HTMLInputElement).checked;
                     set(knob, on ? [...selected, t.ref] : selected.filter((r) => r !== t.ref));
@@ -168,7 +169,7 @@
             {#each ctx.pages as p (p.id)}<option value={p.path}>{p.title}</option>{/each}
           </datalist>
         {:else if knob === "exclude_current"}
-          <input {id} type="checkbox" class="size-4" checked={q.exclude_current !== false} {disabled} onchange={(e) => set(knob, (e.currentTarget as HTMLInputElement).checked)} />
+          <input {id} type="checkbox" class="size-4" checked={q.exclude_current !== false} disabled={untilHydrated(disabled)} onchange={(e) => set(knob, (e.currentTarget as HTMLInputElement).checked)} />
         {:else if knob === "order"}
           <Select {id} value={String(q.order ?? "")} {disabled} onchange={(e: Event) => set(knob, (e.currentTarget as HTMLSelectElement).value)}>
             {#each Object.entries(ORDER_LABELS) as [value, label] (value)}<option {value}>{label}</option>{/each}

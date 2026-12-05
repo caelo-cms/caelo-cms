@@ -3,7 +3,8 @@
 
   /**
    * Epic #1644 (#1645) — one field of a plugin's generated settings form,
-   * rendered from its declaration. A map is a small table of key and value.
+   * rendered from its declaration. A map is a small table of key and value;
+   * an `emails` list is one address per line (epic #1893).
    */
 
   import { EMBEDDING_MODELS } from "@caelo-cms/shared";
@@ -14,6 +15,7 @@
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import PageRefPicker from "./PageRefPicker.svelte";
 
   interface Spec {
@@ -56,6 +58,14 @@
     spec.type === "catalogModel" ? EMBEDDING_MODELS.find((m) => m.id === value) : undefined,
   );
 
+  /** One address per line; blank lines dropped. The server checks each address. */
+  function emailsFromInput(raw: string): string[] {
+    return raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+  }
+
   function setMapKey(key: string, v: unknown): void {
     onchange({ ...mapValue, [key]: v });
   }
@@ -84,7 +94,7 @@
 
   {#snippet scalar(s: Spec, v: unknown, inputId: string, set: (x: unknown) => void)}
     {#if s.type === "bool"}
-      <input id={inputId} type="checkbox" class="size-4" checked={v === true} onchange={(e) => set((e.currentTarget as HTMLInputElement).checked)} />
+      <input id={inputId} type="checkbox" disabled={untilHydrated()} class="size-4" checked={v === true} onchange={(e) => set((e.currentTarget as HTMLInputElement).checked)} />
     {:else if s.type === "int" || s.type === "number"}
       <Input id={inputId} type="number" class="max-w-40" min={s.min} max={s.max} step={s.type === "int" ? 1 : "any"} value={v === null || v === undefined ? "" : String(v)} oninput={(e) => set(scalarFromInput(s, (e.currentTarget as HTMLInputElement).value))} />
     {:else if s.type === "enum"}
@@ -133,6 +143,9 @@
       {#each EMBEDDING_MODELS as m (m.id)}<option value={m.id}>{m.label}</option>{/each}
     </Select>
     {#if selectedModel}<p class="text-muted-foreground text-xs">{selectedModel.description} {selectedModel.licence}.</p>{/if}
+  {:else if spec.type === "emails"}
+    <Textarea id={id} rows={3} placeholder="team@example.org" value={(Array.isArray(value) ? value : []).join("\n")} oninput={(e) => onchange(emailsFromInput((e.currentTarget as HTMLTextAreaElement).value))} />
+    <p class="text-muted-foreground text-xs">One address per line.</p>
   {:else if spec.type === "pageRef"}
     <PageRefPicker {id} {label} value={(value as string | null) ?? null} onchange={(v) => onchange(v)} />
   {:else}

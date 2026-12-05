@@ -149,7 +149,7 @@ async function rowsByKeys(
  */
 export async function readOwnRowsWithGroups(
   sub: PageSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   pageIds: readonly string[],
 ): Promise<ChunkOwnRows> {
   const rows = new Map<string, Record<string, ContentFeedRow[]>>();
@@ -157,10 +157,6 @@ export async function readOwnRowsWithGroups(
   for (const id of pageIds) rows.set(id, {});
   const tables = sub.subscription.ownRows ?? [];
   if (tables.length === 0 || pageIds.length === 0) return { rows, siblings: [], together };
-  if (!query)
-    throw new Error(
-      `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-    );
   const asked = new Set(pageIds.map(lower));
   const siblings: string[] = [];
   const grouped = tables.find((t) => t.group !== undefined);
@@ -234,7 +230,7 @@ export async function readOwnRowsWithGroups(
 /** Per page, per `ownRows` table, the subscriber's rows keyed to it (and its group's rows). */
 export async function readOwnRows(
   sub: PageSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   pageIds: readonly string[],
 ): Promise<Map<string, Record<string, ContentFeedRow[]>>> {
   return (await readOwnRowsWithGroups(sub, query, pageIds)).rows;
@@ -247,16 +243,12 @@ export async function readOwnRows(
  */
 export async function readLinkedRows(
   sub: PageSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   targetIds: readonly string[],
 ): Promise<Record<string, ContentFeedRow[]>> {
   const out: Record<string, ContentFeedRow[]> = {};
   const tables = (sub.subscription.ownRows ?? []).filter((t) => t.linked);
   if (tables.length === 0) return out;
-  if (!query)
-    throw new Error(
-      `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-    );
   for (const { table, key } of tables)
     out[table] = targetIds.length > 0 ? await rowsByKeys(query, table, key, [...targetIds]) : [];
   return out;
@@ -264,8 +256,7 @@ export async function readLinkedRows(
 
 /** Rows of own tables by a column's values, for a handler's `needs`. */
 export async function readOwnRowsByValues(
-  query: HostAdminQuery | null,
-  slug: string,
+  query: HostAdminQuery,
   wanted: Readonly<
     Record<
       string,
@@ -276,10 +267,6 @@ export async function readOwnRowsByValues(
   const out: Record<string, ContentFeedRow[]> = {};
   const entries = Object.entries(wanted);
   if (entries.length === 0) return out;
-  if (!query)
-    throw new Error(
-      `plugin "${slug}" asked for its own rows, but its private storage grant (cms_admin_schema) is missing`,
-    );
   for (const [table, { column, values }] of entries)
     out[table] = await query.readByKeys<string, ContentFeedRow>(table, column, values);
   return out;
@@ -309,7 +296,7 @@ function listEntries(items: readonly ListItem[]): ContentFeedListEntry[] {
 export async function readRunInputs(
   sub: PageSubscriber,
   reader: PluginConfigReader | null,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
 ): Promise<ContentFeedRunInputs> {
   const declared = sub.plugin.definition.contentFeed?.runInputs;
   const lists: Record<string, ContentFeedList | null> = {};
@@ -435,10 +422,6 @@ export async function readRunInputs(
     }
   }
   if ((declared.ownTables ?? []).length > 0) {
-    if (!query)
-      throw new Error(
-        `plugin "${sub.plugin.slug}" reads its own tables as run inputs, but its private storage grant (cms_admin_schema) is missing`,
-      );
     // A table declared for one feed's calls is no input of the other's.
     // Each is read only up to what it may take (#1843 review, X14): a table
     // past its allowance is never read whole first.

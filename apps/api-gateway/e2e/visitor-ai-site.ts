@@ -248,7 +248,8 @@ const ASSISTANT = definePlugin({
   slug: "e2e-assistant",
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["collections", "visitor_ai"],
   requires: ["visitor-ai"],
   collections: {

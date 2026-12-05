@@ -38,6 +38,7 @@
     reviewPages,
     shipsNothingVisible,
   } from "./publish-review.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { stagingPageHref } from "#lib/staging-href.js";
   import type { QualityGate } from "./quality-status.svelte.js";
 
@@ -214,7 +215,7 @@
             <button
               type="button"
               class="min-w-0 rounded-lg bg-muted px-3 py-2 text-left hover:ring-1 hover:ring-border disabled:cursor-default disabled:opacity-60"
-              disabled={tile.n === 0}
+              disabled={untilHydrated(tile.n === 0)}
               onclick={() => jumpTo(tile.id)}
               data-testid="publish-review-tile"
             >
@@ -248,7 +249,7 @@
               {/each}
             </ul>
             {#if pages.length > 3}
-              <button type="button" class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllPages = !showAllPages)}>
+              <button type="button" disabled={untilHydrated()} class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllPages = !showAllPages)}>
                 {showAllPages ? "Show fewer" : `Show all ${pageTotal(preview)}`}
               </button>
             {/if}
@@ -271,7 +272,7 @@
               {/each}
             </ul>
             {#if siteWide.length > 3}
-              <button type="button" class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllSiteWide = !showAllSiteWide)}>
+              <button type="button" disabled={untilHydrated()} class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllSiteWide = !showAllSiteWide)}>
                 {showAllSiteWide ? "Show fewer" : `Show all ${siteWide.length}`}
               </button>
             {/if}
@@ -293,7 +294,7 @@
               {/each}
             </ul>
             {#if goingLive.length > 3}
-              <button type="button" class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllRedirects = !showAllRedirects)}>
+              <button type="button" disabled={untilHydrated()} class="text-xs text-link underline-offset-2 hover:underline" onclick={() => (showAllRedirects = !showAllRedirects)}>
                 {showAllRedirects ? "Hide the full list" : `Show all ${goingLive.length}`}
               </button>
             {/if}
@@ -318,7 +319,7 @@
             {#if data.redirects.waiting.length > 0}
               <p class="text-xs text-muted-foreground" data-testid="publish-redirects-waiting">
                 {countOf(data.redirects.waiting.length, "more waits", "more wait")} for the page they lead to and go live with the Publish live that ships it.
-                <button type="button" class="text-link underline-offset-2 hover:underline" onclick={() => (showWaiting = !showWaiting)}>{showWaiting ? "Hide" : "Show"}</button>
+                <button type="button" disabled={untilHydrated()} class="text-link underline-offset-2 hover:underline" onclick={() => (showWaiting = !showWaiting)}>{showWaiting ? "Hide" : "Show"}</button>
               </p>
               {#if showWaiting}
                 <ul class="space-y-0.5 font-mono text-xs">

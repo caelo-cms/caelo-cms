@@ -3,7 +3,7 @@
 /**
  * Test support: the little of the DOM the comments runtime touches, and a
  * parser for well-formed markup into it, so tests run the shipped
- * `runtime.js` over the real bake and the markup the skill teaches.
+ * `runtime.js` over the module template's markup.
  * Test-only: the package build excludes it (tsconfig.json).
  */
 
@@ -145,7 +145,7 @@ export class El {
 const isSpace = (c: string | undefined) => c === " " || c === "\n" || c === "\t" || c === "\r";
 
 /**
- * Parse well-formed markup (what the bake and the skill write) into
+ * Parse well-formed markup (what the module template renders) into
  * `parent`. One forward pass, character by character: no backtracking
  * regex over the markup (CodeQL js/redos).
  */

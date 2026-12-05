@@ -61,6 +61,17 @@ const moduleStateV1 = z
      *  not happen in practice but safer than rejecting on parse). */
     fields: z.array(z.unknown()).default([]),
     deletedAt: z.string().nullable(),
+    /** Epic #1893 — absent on snapshots written before it (see ModuleState). */
+    origin: z
+      .object({
+        pluginId: z.string().uuid(),
+        template: z.string(),
+        version: z.string(),
+        digest: z.string(),
+      })
+      .strict()
+      .nullable()
+      .optional(),
   })
   .strict();
 

@@ -3,7 +3,12 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PluginContext, PluginManifest } from "@caelo-cms/plugin-sdk";
+import type {
+  PluginAdminQuery,
+  PluginContext,
+  PluginContextTier1,
+  PluginManifest,
+} from "@caelo-cms/plugin-sdk";
 import { previewContext } from "./preview-context.js";
 import {
   buildIsolatedBundle,
@@ -17,20 +22,27 @@ const manifest: PluginManifest = {
   slug: "sandbox-probe",
   version: "1.0.0",
   tier: 2,
-  schema: { notes: { id: "uuid", body: "text" } },
-  tableKinds: { notes: "visitor-state" },
-  operations: ["run"],
-  hasStaticRender: false,
-};
-const context: PluginContext = {
-  query: {
-    insert: async () => ({ id: "11111111-1111-4111-8111-111111111111" }),
-    list: async () => [{ body: "host result" }],
-    update: async () => {},
-    updateMany: async () => {},
-    delete: async () => {},
-    compareAndSwap: async () => true,
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "Notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
+  operations: ["run"],
+} as PluginManifest;
+/** The plugin's own tables as the host hands them over (only the row methods these tests reach). */
+const notes = {
+  insert: async () => ({ id: "11111111-1111-4111-8111-111111111111" }),
+  list: async () => [{ body: "host result" }],
+  update: async () => {},
+  updateMany: async () => {},
+  delete: async () => {},
+  compareAndSwap: async () => true,
+} as unknown as PluginAdminQuery;
+const context: PluginContextTier1 = {
+  adminQuery: notes,
   api: { list: async () => [], get: async () => null },
   theme: { tokens: { color: "blue" } },
   visitor: { id: "visitor", publicUserId: null, ipHash: "", sessionToken: null },
@@ -45,7 +57,7 @@ const context: PluginContext = {
 function invoke(body: string, overrides: Partial<Parameters<typeof runSandbox>[0]> = {}) {
   return runSandbox({
     source: `import { definePlugin } from "@caelo-cms/plugin-sdk";
-    export default definePlugin({slug:"sandbox-probe",version:"1.0.0",tier:2,schema:{},
+    export default definePlugin({slug:"sandbox-probe",version:"1.0.0",tier:2,manifestFormat:2,tables:{},
       operations:{run:async(ctx,args)=>{${body}}}});`,
     manifest,
     operation: "run",
@@ -160,7 +172,7 @@ describe("actual Deno plugin execution", () => {
   it("brokers validated SDK calls and returns host identity/theme", async () => {
     expect(
       await invoke(
-        'const rows = await ctx.query.list("notes"); return {rows, color:ctx.theme.tokens.color, visitor:ctx.visitor.id};',
+        'const rows = await ctx.adminQuery.list("notes"); return {rows, color:ctx.theme.tokens.color, visitor:ctx.visitor.id};',
       ),
     ).toEqual({ rows: [{ body: "host result" }], color: "blue", visitor: "visitor" });
   });
@@ -213,12 +225,12 @@ describe("actual Deno plugin execution", () => {
     });
     try {
       await expect(
-        invoke('return await ctx.query.list("notes");', {
+        invoke('return await ctx.adminQuery.list("notes");', {
           timeoutMs: 250,
           context: {
             ...context,
-            query: {
-              ...context.query,
+            adminQuery: {
+              ...notes,
               list: async () => {
                 await delayed;
                 return [];
@@ -232,14 +244,14 @@ describe("actual Deno plugin execution", () => {
     }
   });
   it("validates arguments in the host", async () => {
-    await expect(invoke('return await ctx.query.delete("notes", "bad-id");')).rejects.toThrow(
+    await expect(invoke('return await ctx.adminQuery.delete("notes", "bad-id");')).rejects.toThrow(
       "SandboxOperationFailed",
     );
   });
   it("rechecks authorization before each broker call", async () => {
     let checks = 0;
     await expect(
-      invoke('return await ctx.query.list("notes");', {
+      invoke('return await ctx.adminQuery.list("notes");', {
         authorize: async () => {
           if (++checks > 1) throw new Error("permission revoked");
         },
@@ -259,19 +271,19 @@ describe("actual Deno plugin execution", () => {
           const patch = {revision: "next"};
           (side === "expected" ? expected : patch).invalid = value;
           try {
-            await ctx.query.compareAndSwap("notes", "11111111-1111-4111-8111-111111111111", expected, patch);
+            await ctx.adminQuery.compareAndSwap("notes", "11111111-1111-4111-8111-111111111111", expected, patch);
           } catch (error) { errors.push(error.message); }
         }
       }
-      const saved = await ctx.query.compareAndSwap("notes", "11111111-1111-4111-8111-111111111111",
+      const saved = await ctx.adminQuery.compareAndSwap("notes", "11111111-1111-4111-8111-111111111111",
         {revision: "base", note: null}, {revision: "next"});
       return {errors, saved};
     `,
       {
         context: {
           ...context,
-          query: {
-            ...context.query,
+          adminQuery: {
+            ...notes,
             compareAndSwap: async (...args) => {
               calls.push(args);
               return true;
@@ -311,7 +323,7 @@ describe("runtime layer without the validator in front", () => {
       {
         source: `import { definePlugin } from "@caelo-cms/plugin-sdk";
         ${topLevel}
-        export default definePlugin({slug:"sandbox-probe",version:"1.0.0",tier:2,schema:{},
+        export default definePlugin({slug:"sandbox-probe",version:"1.0.0",tier:2,manifestFormat:2,tables:{},
           operations:{run:async(ctx,args)=>{${body}}}});`,
         manifest,
         operation: "run",
@@ -374,7 +386,7 @@ describe("runtime layer without the validator in front", () => {
           "JSON.parse = () => ({ forged: true });\n" +
           "Map.prototype.get = () => undefined; String.prototype.indexOf = () => -1;\n" +
           'console.log("top-level output must not reach the protocol channel");',
-        'const rows = await ctx.query.list("notes"); return { rows, real: true };',
+        'const rows = await ctx.adminQuery.list("notes"); return { rows, real: true };',
       ),
     ).toEqual({ rows: [{ body: "host result" }], real: true });
   });
@@ -431,7 +443,7 @@ describe("host-side bundling cannot read the host filesystem", () => {
 
   it("still bundles the SDK import", async () => {
     const out = await buildIsolatedBundle(
-      'import { definePlugin } from "@caelo-cms/plugin-sdk"; export default definePlugin({slug:"x",version:"1.0.0",tier:2,schema:{},operations:{}});',
+      'import { definePlugin } from "@caelo-cms/plugin-sdk"; export default definePlugin({slug:"x",version:"1.0.0",tier:2,manifestFormat:2,tables:{},operations:{}});',
     );
     expect(out.length).toBeGreaterThan(0);
   });
@@ -466,18 +478,18 @@ it("carries updateMany through the bridge and refuses a malformed id list (#1391
   const result = await invoke(
     `
     const id = "11111111-1111-4111-8111-111111111111";
-    await ctx.query.updateMany("notes", [id], { body: "bulk" });
+    await ctx.adminQuery.updateMany("notes", [id], { body: "bulk" });
     const errors = [];
     for (const ids of [["not-a-uuid"], id, [1]]) {
-      try { await ctx.query.updateMany("notes", ids, { body: "x" }); } catch (e) { errors.push(e.message); }
+      try { await ctx.adminQuery.updateMany("notes", ids, { body: "x" }); } catch (e) { errors.push(e.message); }
     }
     return { errors: errors.length };
   `,
     {
       context: {
         ...context,
-        query: {
-          ...context.query,
+        adminQuery: {
+          ...notes,
           updateMany: async (...args) => {
             calls.push(args);
           },
@@ -489,7 +501,7 @@ it("carries updateMany through the bridge and refuses a malformed id list (#1391
   expect(calls).toEqual([["notes", ["11111111-1111-4111-8111-111111111111"], { body: "bulk" }]]);
 });
 
-it("carries adminQuery.upsert through the bridge, on private storage only, and refuses a key JSON would change (#1659)", async () => {
+it("carries adminQuery.upsert through the bridge, refuses a key JSON would change (#1659), and hands plugin code no ctx.query (#1893)", async () => {
   const calls: unknown[][] = [];
   const result = await invoke(
     `
@@ -499,13 +511,13 @@ it("carries adminQuery.upsert through the bridge, on private storage only, and r
     try { await ctx.adminQuery.upsert("notes", { body: undefined }, {}); } catch (e) { errors.push(e.message); }
     try { await ctx.adminQuery.upsert("notes", { body: { nested: 1 } }, {}); } catch (e) { errors.push("host refused"); }
     try { await ctx.adminQuery.upsert("notes", { body: "k" }, {}, { ifExists: "merge" }); } catch (e) { errors.push("host refused"); }
-    return { written, errors, publicUpsert: typeof ctx.query.upsert };
+    return { written, errors, outsideTwins: typeof ctx.query };
   `,
     {
       context: {
         ...context,
         adminQuery: {
-          ...context.query,
+          ...notes,
           upsert: async (...args: unknown[]) => {
             calls.push(args);
             return { id: "11111111-1111-4111-8111-111111111111", created: true };
@@ -521,17 +533,17 @@ it("carries adminQuery.upsert through the bridge, on private storage only, and r
       "host refused",
       "host refused",
     ],
-    publicUpsert: "undefined",
+    outsideTwins: "undefined",
   });
   expect(calls).toEqual([["notes", { body: "key" }, { body: "v" }, { ifExists: "keep" }]]);
 });
 
-it("preview denies public/private writes and cross-plugin RPC in the real sandbox", async () => {
-  const readonly = previewContext({ ...context, adminQuery: context.query });
+it("preview denies writes and cross-plugin RPC in the real sandbox", async () => {
+  const readonly = previewContext(context);
   const result = await invoke(
     `
     const denied = [];
-    for (const target of [ctx.query, ctx.adminQuery]) {
+    for (const target of [ctx.adminQuery]) {
       const id = "11111111-1111-4111-8111-111111111111";
       for (const [method, args] of [["insert", ["notes", {body:"changed"}]], ["update", ["notes", id, {body:"changed"}]], ["updateMany", ["notes", [id], {body:"changed"}]], ["delete", ["notes", id]], ["compareAndSwap", ["notes", id, {body:"old"}, {body:"changed"}]]]) {
         try { await target[method](...args); } catch (e) { denied.push(e.message); }
@@ -544,7 +556,7 @@ it("preview denies public/private writes and cross-plugin RPC in the real sandbo
     { context: readonly },
   );
   expect(result).toEqual({
-    denied: Array(12).fill("PluginPreviewReadOnly"),
+    denied: Array(7).fill("PluginPreviewReadOnly"),
     rows: [{ body: "host result" }],
   });
 });

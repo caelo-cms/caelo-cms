@@ -21,19 +21,19 @@
  * ({@link pageContentFingerprintV1}): the record compares like with like,
  * so a new formula never dates a page whose content stayed the same.
  *
- * What plugins bake into a page (`staticRender`: approved comments, a
- * language switcher) is a second fingerprint, {@link pluginRegionsDigest}.
- * A plugin renders one region per page wherever its placeholder sits, so
- * every region of the page counts. It is taken from the finished page —
- * after the build's plugin pass, and by the plugin-data build from the live
- * files it re-bakes (#1155) — so both reach the same value for the same
- * output. Its formula did not change with version 2.
+ * What plugins show on a page (approved comments, a language switcher)
+ * is a second fingerprint, {@link pluginRegionsDigest}: the page-data
+ * regions (declared plugin data, `caelo-src` markers, epic #1893), which
+ * count in the plugin fingerprint, never in the body's, because the
+ * plugin-data build changes them without a Publish live. It is taken from
+ * the finished page — by the build, and by the plugin-data build from the
+ * live files it re-renders (#1155) — so both reach the same value for the
+ * same output. Its formula did not change with version 2.
  */
 
 import { createHash } from "node:crypto";
-import { FINGERPRINT_VERSION } from "@caelo-cms/shared";
+import { FINGERPRINT_VERSION, findSourceRegions, replaceSourceRegions } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
-import { findBakeRegions } from "./bake-regions.js";
 
 /** Elements whose content is never shown as text. */
 const SKIPPED = new Set(["script", "style"]);
@@ -116,6 +116,9 @@ export interface BodyDigests {
 
 const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
 
+/** The body with every page-data region taken out, markers and all. */
+const withoutSourceRegions = (bodyHtml: string): string => replaceSourceRegions(bodyHtml, () => "");
+
 /**
  * sha256 (hex) of what a page body shows, for each formula. Taken when the
  * page is composed, so the body HTML need not be kept until the SEO pass.
@@ -124,10 +127,24 @@ const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex
  *   showed `{{page.updated_at}}` as the page row's date where the body now
  *   holds a token (#1900). The current formula reads the token, which is
  *   the same on every build, so the date never moves the fingerprint.
+ *
+ * Page-data regions are left out of both readings: they count in
+ * {@link pluginRegionsDigest}, because the plugin-data build changes them
+ * without a Publish live (epic #1893).
  */
-export function bodyContentDigests(bodyHtml: string, v1BodyHtml: string = bodyHtml): BodyDigests {
-  const v = visibleContents(bodyHtml);
-  const v1 = v1BodyHtml === bodyHtml ? v.all : visibleContents(v1BodyHtml).all;
+export function bodyContentDigests(
+  bodyHtml: string,
+  v1BodyHtml: string = bodyHtml,
+  /**
+   * False when the build knows the body holds no page-data region: it is
+   * read as it is (#1875: one pass less per page). Marker-shaped comments
+   * in it are comments, which show nothing either way.
+   */
+  regions = true,
+): BodyDigests {
+  const strip = regions ? withoutSourceRegions : (html: string) => html;
+  const v = visibleContents(strip(bodyHtml));
+  const v1 = v1BodyHtml === bodyHtml ? v.all : visibleContents(strip(v1BodyHtml)).all;
   return { current: sha256(v.withoutNavigation), v1: sha256(v1) };
 }
 
@@ -183,16 +200,16 @@ export function pageContentFingerprintV1(page: {
 }
 
 /**
- * sha256 (hex) of what the plugins baked into a finished page show: the
- * {@link visibleContent} of each plugin's region, in slug order. Null when
- * no plugin bakes into the page. The bake markers and the wrapper's
- * `data-baked-at` carry no content, so a fresh bake of the same data gives
- * the same digest.
+ * sha256 (hex) of what the page-data regions of a finished page show: the
+ * {@link visibleContent} of each region, by plugin and source in key
+ * order. Null when the page has none. The markers carry no content, so a
+ * fresh render of the same rows gives the same digest.
  */
 export function pluginRegionsDigest(pageHtml: string): string | null {
   const bySlug = new Map<string, string>();
-  for (const region of findBakeRegions(pageHtml)) {
-    if (!bySlug.has(region.slug)) bySlug.set(region.slug, visibleContent(region.text));
+  for (const region of findSourceRegions(pageHtml)) {
+    const key = `${region.slug}:${region.source}`;
+    bySlug.set(key, `${bySlug.get(key) ?? ""}${visibleContent(region.inner)}\u0001`);
   }
   if (bySlug.size === 0) return null;
   const hash = createHash("sha256");

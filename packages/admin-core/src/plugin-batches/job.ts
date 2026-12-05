@@ -31,16 +31,14 @@ import {
   loadedPlugins,
   runSandbox,
   SANDBOX_BATCH_CALL_LIMIT,
+  storedManifestOf,
   verifyDiskPlugin,
-  withoutRemovedDeclarations,
 } from "@caelo-cms/plugin-host";
 import {
   batchPlanResult,
   type PluginContext,
   type PluginContextTier1,
   type PluginDefinition,
-  type PluginManifest,
-  pluginManifest,
 } from "@caelo-cms/plugin-sdk";
 import type { PieceClaim } from "../ops/job_pieces.js";
 import { type JobReporter, SINGLE_TASK, workerOf } from "../reporting-jobs/job-reporter.js";
@@ -58,6 +56,18 @@ function handles(call: Call, prefix: string, names: readonly string[]) {
   return Object.freeze(
     Object.fromEntries(names.map((n) => [n, (...args: unknown[]) => call(`${prefix}.${n}`, args)])),
   );
+}
+
+/** Every row of a paged bulk read: `page(next)` until the host says there is no next page. */
+async function allPages(page: (next: unknown) => Promise<unknown>): Promise<unknown[]> {
+  const rows: unknown[] = [];
+  let next: unknown = null;
+  for (;;) {
+    const r = (await page(next)) as { rows: unknown[]; next: unknown };
+    rows.push(...r.rows);
+    if (r.next === null) return rows;
+    next = r.next;
+  }
 }
 
 /**
@@ -126,6 +136,28 @@ export function remoteBatchContext(order: BatchOrder, call: Call): PluginContext
                 "adminQuery.upsert",
                 options === undefined ? [table, key, values] : [table, key, values, options],
               ),
+            // Epic #1893 — the bulk reads and the collect a format-2 plugin's
+            // batch uses, paged as the sandbox pages them (sandbox-entry.ts).
+            readAll: (table: string, filter?: unknown) =>
+              allPages((after) => call("adminQuery.readAllPage", [table, filter ?? {}, after])),
+            readByKeys: (table: string, column: string, values: readonly unknown[]) =>
+              allPages((cursor) =>
+                call("adminQuery.readByKeysPage", [table, column, values, cursor]),
+              ),
+            collectNow: (table: string) => call("adminQuery.collectNow", [table]),
+            // #1843's other bulk calls, one report each as in the sandbox:
+            // a write stays one statement and one change.
+            distinct: (table: string, column: string, filter?: unknown) =>
+              call("adminQuery.distinct", [table, column, filter ?? {}]),
+            insertMany: (table: string, rows: readonly unknown[]) =>
+              call("adminQuery.insertMany", [table, rows]),
+            upsertMany: (table: string, rows: readonly unknown[], options?: unknown) =>
+              call(
+                "adminQuery.upsertMany",
+                options === undefined ? [table, rows] : [table, rows, options],
+              ),
+            deleteMany: (table: string, ids: readonly string[]) =>
+              call("adminQuery.deleteMany", [table, ids]),
           }),
         }
       : {}),
@@ -198,11 +230,11 @@ export async function runOrderedBatch(
 ): Promise<unknown> {
   if (order.tier === 2) {
     if (!order.artifact) throw new Error("an installed plugin's run carries its artifact");
-    // #1845 — the running release may still declare a field #1843 removed;
-    // it runs without it (plugin-host removed-declarations.ts).
-    const manifest = pluginManifest.parse(
-      withoutRemovedDeclarations(order.artifact.manifest),
-    ) as PluginManifest;
+    // Epic #1893 — a run ordered before this release may name an artifact
+    // of manifest format 1: it fails with the rebuild, not a parse error.
+    const stored = storedManifestOf(order.artifact.manifest);
+    if (!stored.ok) throw new Error(stored.refusal);
+    const manifest = stored.manifest;
     return runSandbox({
       source: order.artifact.source,
       manifest,

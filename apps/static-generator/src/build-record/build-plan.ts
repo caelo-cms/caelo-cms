@@ -13,6 +13,7 @@ import type { ContentStates } from "../content-states.js";
 import type { BuildLinkIndex } from "../link-index.js";
 import { faceDigest, linkDigestOf, type PageFace, setFaceOf, stableJson } from "./faces.js";
 import {
+  type ChangedKey,
   type PlanBase,
   type PlanNow,
   type PlanPoint,
@@ -164,8 +165,15 @@ export async function planBuild(
     readonly keyFacts: Readonly<Record<string, string>>;
     readonly listData: ListRenderData;
     readonly mediaSlugs: ReadonlyMap<string, string>;
-    /** Plugins whose region bakes data ({@link PlanNow.bakingPlugins}). */
-    readonly bakingPlugins: ReadonlySet<string>;
+    /** This run. */
+    readonly runId: string;
+    /**
+     * Epic #1893 — keys that changed beyond the journal: the declared
+     * sources of the imports run `runId` stamped (plugin-host
+     * `stampedImportKeys`). Asked for this run and each run of the build it
+     * continues.
+     */
+    readonly importKeysOf: (runId: string) => Promise<readonly string[]>;
     /** Whether the output can take files over from the base build. */
     readonly canKeepFrom: (runId: string) => Promise<boolean>;
   },
@@ -238,7 +246,6 @@ export async function planBuild(
     listTypeSlugs: new Map([...args.listData.listTypes.values()].map((t) => [t.id, t.def.slug])),
     pageTypeSlugs: new Map([...args.listData.pageTypes.values()].map((t) => [t.id, t.def.slug])),
     mediaSlugs: args.mediaSlugs,
-    bakingPlugins: args.bakingPlugins,
     sortsBefore: (window, pageId) => {
       const page = args.listData.pages.get(pageId);
       return (
@@ -299,6 +306,7 @@ export async function planBuild(
       const run = o < 0 ? null : runs.get(chain[o] as string);
       at = points.length;
       points.push({
+        ordinal: o,
         mark: run ? run.keysThrough : null,
         keyFacts: run ? run.keyFacts : (loaded?.base?.keyFacts ?? {}),
         changedFaces: changedSince(o),
@@ -343,7 +351,22 @@ export async function planBuild(
           keyFacts: loaded?.base?.keyFacts ?? {},
           siteFiles: loaded?.base?.siteFiles ?? {},
         };
-  const plan = await planStage({ force, base, recorded, now, changes, reader, points });
+  // Epic #1893 — changes no journal row records: the imports a run of this
+  // build stamped (or stamped undone) as it began, this one included. The
+  // builds that began from that run on show them.
+  const importKeys: ChangedKey[] = [];
+  for (const [o, runId] of [...chain, args.runId].entries())
+    for (const key of await args.importKeysOf(runId)) importKeys.push({ key, last: "0", byRun: o });
+  const plan = await planStage({
+    force,
+    base,
+    recorded,
+    now,
+    changes:
+      importKeys.length === 0 ? changes : { ...changes, keys: [...changes.keys, ...importKeys] },
+    reader,
+    points,
+  });
   return {
     plan,
     base,

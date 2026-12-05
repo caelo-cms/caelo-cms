@@ -7,8 +7,8 @@
  *   the same, however many pages and batches place it; a placement row
  *   carries the module's id and version only;
  * - the next batch's reads start while the batch before it is in its
- *   passes: its placements are asked before that batch's plugin render
- *   pass runs (`staticRenderPlugins`, once per chunk, after compose);
+ *   passes: its placements are asked before that batch's first chunk has
+ *   gone through them (the build's progress report after each chunk);
  * - batches of 3 pages, each page a chunk of its own, build the same bytes
  *   as one batch (review of PR #1948);
  * - a module a chat changes in the middle of a build renders at its new
@@ -236,7 +236,7 @@ async function recordedBuild(
   } = {},
 ): Promise<{ statements: { text: string; params: string }[]; trace: string[]; root: string }> {
   const statements: { text: string; params: string }[] = [];
-  /** Plugin calls and placement reads, in the order they were issued. */
+  /** Plugin calls, placement reads and finished chunks, in the order they happened. */
   const trace: string[] = [];
   const dialect = new PgDialect();
   const plugins = new Proxy(localBuildPluginServices, {
@@ -283,6 +283,10 @@ async function recordedBuild(
         runId: opts.runId ?? `${PFX}-run`,
         repoRoot: root,
         retainBuilds: 1,
+        // After each chunk's passes and writes.
+        onProgress: ({ pagesDone }) => {
+          if (pagesDone > 0) trace.push("chunk-done");
+        },
       });
     }),
   );
@@ -339,10 +343,10 @@ describe("#1876 S3: what a build reads per batch", () => {
     expect(definitionReads.length).toBeGreaterThan(0);
     expect(definitionReads.length).toBeLessThanOrEqual(Math.ceil(PAGES / BATCH));
     expect(definitionReads.filter((q) => q.params.includes(sharedModuleId))).toHaveLength(1);
-    // Batch 1's placements were asked for before batch 0's plugin render
-    // pass ran (it runs after the batch's pages are composed).
+    // Batch 1's placements were asked for before batch 0's first chunk
+    // was through its passes (they run after the chunk's pages are composed).
     const nextRead = trace.indexOf("placements:1");
-    const firstPasses = trace.indexOf("staticRenderPlugins", trace.indexOf("placements:0"));
+    const firstPasses = trace.indexOf("chunk-done", trace.indexOf("placements:0"));
     expect(nextRead).toBeGreaterThan(-1);
     expect(firstPasses).toBeGreaterThan(-1);
     expect(nextRead).toBeLessThan(firstPasses);

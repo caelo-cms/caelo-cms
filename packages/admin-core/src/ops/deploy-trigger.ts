@@ -57,11 +57,7 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import {
-  forgetFeedStageRun,
-  PluginRenderReads,
-  pluginHostBootstrapped,
-} from "@caelo-cms/plugin-host";
+import { forgetFeedStageRun, PluginRenderReads } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -155,7 +151,7 @@ import {
   withBuiltLinks,
 } from "../links/link-notice.js";
 import { enqueueStageBatches } from "../plugin-batches/triggers.js";
-import { loadedVisitorProjections } from "../public-projection.js";
+import { loadedReleaseProjections } from "../public-projection.js";
 import { startQualityAuditJob } from "../quality/start-audit-job.js";
 import { loadStagedChanges } from "../redirects/model.js";
 import {
@@ -172,7 +168,6 @@ import {
   hasBuildRecord,
 } from "../stage/build-record.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
-import { clearStagingInbox, loadedInboxTables } from "../stage/staging-inbox.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate } from "./content/link-integrity.js";
 
@@ -634,7 +629,7 @@ export const startTriggerOp = defineOperation({
         await freezeRelease(tx, {
           runId: input.runId,
           reason: target.env === "staging" ? "stage" : "production-build",
-          declarations: loadedVisitorProjections(),
+          declarations: loadedReleaseProjections(),
           // A plugin not running here is recorded with the run (#1008) and
           // Publish live refuses the Stage; staging shows it unpublished.
           completeness: "as-loaded",
@@ -1466,29 +1461,6 @@ async function runTrigger(
     const servedByGenerator = mirrorsIntoCurrent(publisher, target);
 
     if (stop.aborted && !servedByGenerator) return await fail(abortMessage(stop));
-
-    // #1329 — staging starts from what this Stage publishes: the test
-    // inbox (comments, votes, form submissions sent on staging) goes. Part
-    // of the Stage's success, and before the build is published: a Stage
-    // reported done serves its build from a cleared inbox, and a failure
-    // here leaves staging on the previous build.
-    if (plan.target.env === "staging") {
-      const inbox = loadedInboxTables();
-      const stagingDb = pluginHostBootstrapped()?.infra.stagingAdapter;
-      if (inbox.length > 0 && !stagingDb) {
-        return await fail(
-          "the plugin host has no staging database adapter, so the staging inbox could not be cleared and this build was not published. Check PUBLIC_STAGING_ADMIN_DATABASE_URL and the admin's boot log, then Stage again.",
-        );
-      }
-      try {
-        if (stagingDb) await clearStagingInbox(stagingDb, inbox);
-      } catch (e) {
-        return await fail(
-          `the staging inbox could not be cleared, so this build was not published: ${e instanceof Error ? e.message : String(e)}. Stage again.`,
-        );
-      }
-      timer.lap("clear-staging-inbox");
-    }
 
     // v0.2.78 — hand off to the per-provider StaticPublisher. Self-hosted
     // is a no-op (the generator already synced into current/); cloud

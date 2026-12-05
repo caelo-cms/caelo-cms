@@ -13,6 +13,7 @@
     CardHeader,
     CardTitle,
   } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -68,7 +69,7 @@
                       type="submit"
                       size="sm"
                       variant="destructive"
-                      disabled={layout.templates.length > 0}
+                      disabled={untilHydrated(layout.templates.length > 0)}
                       title={layout.templates.length > 0
                         ? "Re-point referencing templates first"
                         : "Delete layout"}

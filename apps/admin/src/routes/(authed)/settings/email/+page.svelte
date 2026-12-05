@@ -2,6 +2,7 @@
   // SPDX-License-Identifier: MPL-2.0
   import { Mail } from "lucide-svelte";
   import { enhance } from "$app/forms";
+  import GatewayMailCard from "#lib/components/GatewayMailCard.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -11,6 +12,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { Select } from "#lib/components/ui/select/index.js";
 
   let { data, form } = $props();
 
@@ -59,12 +61,12 @@
       <form method="post" action="?/save" use:enhance class="grid gap-4 max-w-xl">
         <label class="grid gap-1 text-sm">
           <span>Transport</span>
-          <select bind:value={transport} name="transport" class="rounded border px-3 py-2 text-sm">
+          <Select bind:value={transport} name="transport" class="h-auto w-auto rounded border px-3 py-2 text-sm">
             <option value="none">None (no-op stub — logs to stderr)</option>
             <option value="resend">Resend (recommended for production)</option>
             <option value="smtp">SMTP (your mail provider's server)</option>
             <option value="ses" disabled>AWS SES (not available: use SMTP with SES SMTP credentials)</option>
-          </select>
+          </Select>
         </label>
         <label class="grid gap-1 text-sm">
           <span>From address</span>
@@ -90,10 +92,10 @@
           </div>
           <label class="grid gap-1 text-sm">
             <span>Encryption</span>
-            <select bind:value={smtpEncryption} name="smtpEncryption" class="rounded border px-3 py-2 text-sm">
+            <Select bind:value={smtpEncryption} name="smtpEncryption" class="h-auto w-auto rounded border px-3 py-2 text-sm">
               <option value="tls">TLS from the start (usually port 465)</option>
               <option value="starttls">STARTTLS (usually port 587)</option>
-            </select>
+            </Select>
           </label>
           <label class="grid gap-1 text-sm">
             <span>Username</span>
@@ -139,11 +141,12 @@
 
   <Card>
     <CardHeader>
-      <CardTitle>Visitor mail caps</CardTitle>
+      <CardTitle>Mail caps</CardTitle>
       <CardDescription>
-        How many sign-up confirmations, password resets and newsletter opt-ins the site sends.
-        Mails over a cap are dropped, which protects your mail quota and your domain's sending
-        reputation from abuse.
+        How many mails the admin sends: newsletter campaigns, your team's notices and test mails.
+        Mails over a cap are not sent, which protects your mail quota and your domain's sending
+        reputation. Mails to visitors (sign-up confirmations, password resets, opt-ins) have the
+        gateway's own limits below.
       </CardDescription>
     </CardHeader>
     <CardContent>
@@ -153,12 +156,8 @@
           <Input name="perRecipientPerDay" type="number" min="1" max="100" required value={data.mailCaps.perRecipientPerDay} />
         </label>
         <label class="grid gap-1 text-sm">
-          <span>Live site, per hour</span>
+          <span>Per hour, all recipients together</span>
           <Input name="livePerHour" type="number" min="1" max="100000" required value={data.mailCaps.livePerHour} />
-        </label>
-        <label class="grid gap-1 text-sm">
-          <span>Staging site, per hour (team members only)</span>
-          <Input name="stagingPerHour" type="number" min="1" max="10000" required value={data.mailCaps.stagingPerHour} />
         </label>
         <div>
           <Button type="submit" variant="secondary">Save caps</Button>
@@ -166,6 +165,8 @@
       </form>
     </CardContent>
   </Card>
+
+  <GatewayMailCard settings={data.gatewayMail} health={data.gatewayMailHealth} />
 
   {#if data.config.transport === "resend"}
     <Card>

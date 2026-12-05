@@ -35,6 +35,7 @@ import type {
   RecordReader,
   SeenFace,
 } from "./plan.js";
+import { pickSample } from "./sample.js";
 
 /** The name of the Stage's change consumer for a target (`change_consumers.name`). */
 export function stageConsumerName(targetId: string): string {
@@ -231,29 +232,40 @@ export async function loadChanges(
   };
 }
 
+/** Kept pages a stratum lookup reads the record of (see {@link readerPages}). */
+const STRATA_CANDIDATES = 500;
+
 /**
- * Review of #1927 — per plugin, one page of the record that carries its
- * region and is among `kept` (the sample's plugin strata); by the read-key
- * index, one lookup per plugin.
+ * One page of the record per key that reads it and is among `kept` (the
+ * sample's strata: per declared source, one page that shows it). The
+ * candidates are up to {@link STRATA_CANDIDATES} kept pages at random, read
+ * by the record's primary key in one statement: a key on most pages (a
+ * layout's language switcher) would make a lookup by the read-key index
+ * gather every page that holds it. A key no candidate holds has no stratum
+ * this Stage; another Stage draws other candidates.
  */
-export async function placeholderPages(
+export async function readerPages(
   tx: TransactionRunner,
   targetId: string,
-  pluginIds: readonly string[],
+  keys: readonly ReadKey[],
   kept: ReadonlySet<string>,
 ): Promise<string[]> {
-  const out: string[] = [];
-  for (const id of pluginIds) {
-    const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id FROM stage_page_deps
-      WHERE target_id = ${targetId}::uuid AND deps @> ${textArray([`placeholder:${id}`])}
-      LIMIT 50
-    `)) as unknown as { page_id: string }[];
-    const keptHere = rows.map((r) => r.page_id).filter((p) => kept.has(p));
-    if (keptHere.length > 0)
-      out.push(keptHere[Math.floor(Math.random() * keptHere.length)] as string);
+  const wanted = [...new Set(keys)].sort();
+  if (wanted.length === 0 || kept.size === 0) return [];
+  const candidates = pickSample([...kept], STRATA_CANDIDATES);
+  const rows = (await tx.execute(sql`
+    SELECT page_id::text AS page_id,
+           ARRAY(SELECT unnest(deps) INTERSECT SELECT unnest(${textArray(wanted)})) AS hits
+    FROM stage_page_deps
+    WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(candidates)})
+  `)) as unknown as { page_id: string; hits: string[] }[];
+  const out = new Set<string>();
+  for (const key of wanted) {
+    const readers = rows.filter((r) => r.hits.includes(key)).map((r) => r.page_id);
+    const [one] = pickSample(readers, 1);
+    if (one !== undefined) out.add(one);
   }
-  return out;
+  return [...out];
 }
 
 /** The database side of the planner's {@link RecordReader}. */

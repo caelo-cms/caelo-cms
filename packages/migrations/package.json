@@ -11,6 +11,7 @@
     "./schema/cms_admin": "./src/schema/cms_admin/index.ts",
     "./schema/cms_public": "./src/schema/cms_public/index.ts",
     "./public-projection": "./src/public-projection.ts",
+    "./release-extensions": "./src/release-extensions.ts",
     "./role-audit": "./src/role-audit.ts",
     "./template-install": "./src/template-install.ts"
   },

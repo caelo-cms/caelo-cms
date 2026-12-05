@@ -54,7 +54,8 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.2.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["background_workers", "cms_admin"],
   operations: { noop: async () => ({}) },
 });
@@ -295,7 +296,8 @@ describe("#1420 — what waits for the Owner is visible and approved in one plac
       slug: SLUG,
       version: "0.3.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       requestedCapabilities: ["background_workers", "cms_admin"],
       operations: { noop: async () => ({}), added: async () => ({}) },
     });

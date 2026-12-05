@@ -58,13 +58,22 @@ const subscriber = definePlugin<PluginContextTier1>({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {},
-  adminSchema: {
-    page_rows: { id: "uuid", page_id: "uuid", family: "text", label: "text" },
-    marks: { id: "uuid", label: "text" },
+  manifestFormat: 2,
+  tables: {
+    page_rows: {
+      description: "page rows.",
+      columns: { page_id: "uuid", family: "text", label: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"], ["family"]],
+    },
+    marks: {
+      description: "marks.",
+      columns: { label: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["label"]],
+    },
   },
-  indexes: { adminSchema: { page_rows: [["page_id"], ["family"]], marks: [["label"]] } },
-  requestedCapabilities: ["page_output", "change_journal", "cms_admin", "cms_admin_schema"],
+  requestedCapabilities: ["page_output", "change_journal", "cms_admin"],
   contentFeed: {
     operation: "feed",
     subscriptions: [

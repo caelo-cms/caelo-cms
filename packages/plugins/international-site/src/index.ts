@@ -35,7 +35,6 @@
  * standalone decode consumers).
  */
 
-import { escapeHtml } from "@caelo-cms/plugin-component-kit";
 import {
   type AiWorkItem,
   type ContentFeedArgs,
@@ -45,7 +44,6 @@ import {
   type HeadEntry,
   isAiDelegated,
   type ListTypeDef,
-  type PageUrlStyle,
   type PluginAdminQuery,
   type PluginAi,
   type PluginContextTier1,
@@ -104,14 +102,9 @@ import {
 import { batchIn, onceIn, renderMemoOf } from "./render-memo.js";
 import { siteAudit } from "./site-audit.js";
 import { chunked, listAll, listWhereAnyOf, STORE_READ_MAX } from "./store-reads.js";
+import { languageLinksSource, languageSwitcherTemplate } from "./switcher.js";
+import { fillMissingLabels, labelOf, relabelLocales } from "./variant-labels.js";
 import { writeHints } from "./write-hints.js";
-
-/**
- * The serving target's page URL style core hands every render-time
- * operation (#590). Parsed, not cast: a core that stopped passing it
- * must fail here, not build URLs in a guessed style.
- */
-const renderUrlArgs = z.object({ pageUrlStyle: z.enum(["directory", "no-extension"]) });
 
 /** What core's write-hints hook passes (plugin-sdk `PluginWriteHintsArgs`). */
 const writeHintsArgs = z
@@ -138,10 +131,6 @@ const writeHintsArgs = z
   })
   .strict();
 
-function pageUrlStyleOf(args: unknown): PageUrlStyle {
-  return renderUrlArgs.parse(args).pageUrlStyle;
-}
-
 import {
   decodeLocalePrefix,
   defaultLocaleRootRedirect,
@@ -164,6 +153,12 @@ export interface PageVariantRow {
   group_id: string;
   page_id: string;
   locale_code: string;
+  /**
+   * Epic #1893 — the language's display name, shown by the language
+   * switcher (./switcher.ts). Null only on a row written before the column
+   * existed, until onActivate fills it (./variant-labels.ts).
+   */
+  label: string | null;
   translation_status: "source" | "up_to_date" | "needs_update";
   source_event_cursor: number | null;
   /**
@@ -234,7 +229,7 @@ function adminQueryOf(ctx: unknown): PluginAdminQuery {
   const q = (ctx as { adminQuery?: PluginAdminQuery }).adminQuery;
   if (!q) {
     throw new Error(
-      "international-site: ctx.adminQuery missing — the cms_admin_schema capability was not granted",
+      "international-site: ctx.adminQuery missing — this call runs outside the admin (the public gateway), where the plugin's tables are not reachable; call the operation from the admin",
     );
   }
   return q;
@@ -366,7 +361,8 @@ async function loadGroupMembers(
         missing,
       )) as PageVariantRow[];
       // In the order the variants joined the group (the source first): the
-      // order hreflang, sitemap alternates and the switcher list them in.
+      // order hreflang and sitemap alternates list them in, and the
+      // language_links source's order (./switcher.ts).
       rows.sort(
         (a, b) =>
           Date.parse(String(a.created_at)) - Date.parse(String(b.created_at)) ||
@@ -655,11 +651,12 @@ async function linkPageIntoGroup(
   if (!groupId) {
     // The anchor page starts its own group as the source variant.
     groupId = crypto.randomUUID();
-    const def = defaultLocale(reg.byCode);
+    const sourceLocale = defaultLocale(reg.byCode)?.code ?? localeCode;
     await q.insert("page_variants", {
       group_id: groupId,
       page_id: groupPageId,
-      locale_code: def?.code ?? localeCode,
+      locale_code: sourceLocale,
+      label: labelOf(reg.byCode, sourceLocale),
       translation_status: "source",
     });
   }
@@ -689,6 +686,7 @@ async function linkPageIntoGroup(
     group_id: groupId,
     page_id: pageId,
     locale_code: localeCode,
+    label: labelOf(reg.byCode, localeCode),
     translation_status: "up_to_date",
     source_hash: await currentSourceFingerprint({ cms }, sourcePageId),
   });
@@ -705,12 +703,6 @@ interface PublishedVersion {
   pageId: string;
   localeCode: string;
   isDefault: boolean;
-  /** The locale's operator-facing name ("Deutsch"), for switcher labels. */
-  displayName: string;
-}
-
-interface PublishedVariant extends PublishedVersion {
-  href: string;
 }
 
 /**
@@ -721,8 +713,9 @@ interface PublishedVariant extends PublishedVersion {
  * {@link notFoundPageId}).
  *
  * #1729 — hreflang names these by page id and core builds their URLs, so
- * this set needs none; the switcher's links take them from
- * {@link publishedVariantMatrix}.
+ * this set needs none. The language switcher is not built from it: it is
+ * the declared list source `language_links` over `page_variants`, whose
+ * page links core keeps to the pages the build ships (epic #1893).
  */
 async function publishedVersions(
   ctx: unknown,
@@ -733,66 +726,14 @@ async function publishedVersions(
   const reg = await refreshLocaleCache(q, ctx);
   const out = new Map<string, PublishedVersion[]>();
   if (reg.byCode.size === 0) return out;
-  // #1213 — one render pass asks for the same page's versions from
-  // language_links, head_contributions and the static selector: compute
-  // them once per pass, so the switcher and hreflang also read the same rows.
+  // #1213 — one render pass asks for the same pages' versions more than
+  // once (head contributions per batch of pages): compute them once per pass.
   const byPage = await batchIn<PublishedVersion[] | null>(renderMemoOf(ctx), "versions").getMany(
     pageIds,
     (missing) => computeVersions(ctx, q, cms, reg, missing),
     null,
   );
   for (const [pageId, versions] of byPage) if (versions) out.set(pageId, versions);
-  return out;
-}
-
-/**
- * #398 — {@link publishedVersions} with each version's absolute URL, for
- * the language switcher (`language_links`, `staticRender`).
- *
- * #590 — the URLs come from core (`pages.resolve_public_urls`), never
- * from this plugin: core's builder is the one that produces each page's
- * canonical, so every switcher link is byte-identical to the canonical of
- * the page it points at — trailing slash per the serving target's
- * `pageUrlStyle`, host per the locale's host strategy, canonical override
- * honoured. (It also fails loudly when the site base URL is unset, #551.)
- */
-async function publishedVariantMatrix(
-  ctx: unknown,
-  pageIds: readonly string[],
-  pageUrlStyle: PageUrlStyle,
-): Promise<Map<string, PublishedVariant[]>> {
-  const versions = await publishedVersions(ctx, pageIds);
-  const out = new Map<string, PublishedVariant[]>();
-  const linked = [...new Set([...versions.values()].flatMap((g) => g.map((v) => v.pageId)))];
-  if (linked.length === 0) return out;
-  const cms = cmsOf(ctx);
-  const urls = await batchIn<string | null>(renderMemoOf(ctx), `urls:${pageUrlStyle}`).getMany(
-    linked,
-    async (missing) => {
-      const resolved = new Map<string, string>();
-      for (const slice of chunked(missing)) {
-        const r = await cms.call<{ urls: Record<string, string> }>("pages.resolve_public_urls", {
-          pageIds: slice,
-          pageUrlStyle,
-        });
-        for (const [id, url] of Object.entries(r.urls)) resolved.set(id, url);
-      }
-      return resolved;
-    },
-    null,
-  );
-  for (const [pageId, group] of versions) {
-    out.set(
-      pageId,
-      group.map((v) => {
-        const href = urls.get(v.pageId);
-        if (href === undefined || href === null) {
-          throw new Error(`international-site: core resolved no public URL for page ${v.pageId}`);
-        }
-        return { ...v, href };
-      }),
-    );
-  }
   return out;
 }
 
@@ -840,7 +781,6 @@ async function computeVersions(
         pageId: v.page_id,
         localeCode: locale.code,
         isDefault: locale.is_default,
-        displayName: locale.display_name,
       });
     }
     if (published.length >= 2) byGroup.set(groupId, published);
@@ -1023,9 +963,10 @@ export default definePlugin<PluginContextTier1>({
   slug: "international-site",
   version: "0.2.0",
   tier: 1,
-  // No cms_public tables — visitor-facing data (the language selector)
-  // renders from published variant groups at build time (#398).
-  schema: {},
+  // Manifest format 2 (epic #1893): every table is declared once in
+  // `tables`; no cms_public tables — the language switcher is a declared
+  // list source over `page_variants`, built into each page.
+  manifestFormat: 2,
   /** #1387 — translation settings and copy; no column here is personal or secret. */
   aiReadableTables: [
     "locales",
@@ -1041,65 +982,114 @@ export default definePlugin<PluginContextTier1>({
     "translated_fields",
     "page_audit",
   ],
-  adminSchema: {
+  /**
+   * Every table is the admin's only, with a draft: a write from a chat
+   * lands on the chat's branch and goes live with its Stage and Publish
+   * live (#508). #1292 — every table grows with pages × languages (#1003),
+   * so each read has an index: `page_id` of page_variants and page_audit
+   * is a `ref:` column, which the host indexes itself; the staleness
+   * passes page `translation_status` / `locale_code` rows by id;
+   * translations are read per language by address, page or term.
+   */
+  tables: {
     locales: {
-      code: "string",
-      display_name: "string",
-      url_strategy: "enum:none,subdirectory,subdomain,domain",
-      url_host: "text",
-      is_default: "bool",
-      created_at: "timestamp",
+      description:
+        "The site's languages: code, display name, URL strategy and host, and which one is the default.",
+      columns: {
+        code: "string",
+        display_name: "string",
+        url_strategy: "enum:none,subdirectory,subdomain,domain",
+        url_host: "text",
+        is_default: "bool",
+      },
+      direction: { adminOnly: { draft: true } },
     },
     page_variants: {
-      group_id: "uuid",
-      page_id: "ref:pages:cascade",
-      locale_code: "string",
-      translation_status: "enum:source,up_to_date,needs_update",
-      // #1267 — the source content's fingerprint when the variant became
-      // up to date, so a rebuild flags exactly the changed sources.
-      source_hash: "text",
-      // Retired by #1267 (it held a domain-event id): no longer written.
-      // Still declared so the previous release's writes succeed during the
-      // roll; removed with the domain-event tables (0442's release).
-      source_event_cursor: "int",
-      created_at: "timestamp",
+      description:
+        "Which pages are language versions of each other: one row per page in a group, with its language, its language's name for the switcher and whether its translation is up to date.",
+      columns: {
+        group_id: "uuid",
+        page_id: "ref:pages:cascade",
+        locale_code: "string",
+        // Epic #1893 — the locale's display name, shown by the
+        // language_links source; kept by ./variant-labels.ts.
+        label: "string",
+        translation_status: "enum:source,up_to_date,needs_update",
+        // #1267 — the source content's fingerprint when the variant became
+        // up to date, so a rebuild flags exactly the changed sources.
+        source_hash: "text",
+        // Retired by #1267 (it held a domain-event id): no longer written.
+        // Still declared so the previous release's writes succeed during the
+        // roll; removed with the domain-event tables (0442's release).
+        source_event_cursor: "int",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [
+        ["group_id", "translation_status"],
+        ["translation_status", "id"],
+        ["locale_code", "id"],
+        // The one-time fill of rows written before `label` (onActivate).
+        ["label"],
+      ],
     },
     glossary: {
-      term: "string",
-      locale_code: "string",
-      translation: "string",
-      context: "text",
-      created_at: "timestamp",
+      description: "Terms and how each language translates them; part of every translation.",
+      columns: {
+        term: "string",
+        locale_code: "string",
+        translation: "string",
+        context: "text",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code", "term"]],
     },
     // #1449 — terms that stay as they are: in one language, or in every
     // language (`locale_code` "*"). Read by the language checks and by
     // every translation.
     neutral_terms: {
-      term: "string",
-      locale_code: "string",
-      created_at: "timestamp",
+      description:
+        "Terms that stay as they are in one language or in every language (locale_code *).",
+      columns: {
+        term: "string",
+        locale_code: "string",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code", "term"]],
     },
     style_guides: {
-      locale_code: "string",
-      body: "text",
-      created_at: "timestamp",
+      description: "Tone and style instructions applied to every translation into a language.",
+      columns: {
+        locale_code: "string",
+        body: "text",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code"]],
     },
     settings: {
-      key: "string",
-      value: "jsonb",
-      created_at: "timestamp",
+      description:
+        "Site-wide language settings by key: the default-language prefix, each language's default share image.",
+      columns: {
+        key: "string",
+        value: "jsonb",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["key"]],
     },
     // #592 — a language's version of one piece of shared chrome
     // (`layout:<layoutId>:<block>:<index>` or `instance:<id>`).
     chrome_variants: {
-      target_key: "string",
-      locale_code: "string",
-      mode: "enum:translated,independent",
-      module_id: "uuid",
-      values: "jsonb",
-      translation_status: "enum:up_to_date,needs_update",
-      source_hash: "text",
-      created_at: "timestamp",
+      description:
+        "A language's version of a piece of shared chrome (header, footer, shared content): translated or independent.",
+      columns: {
+        target_key: "string",
+        locale_code: "string",
+        mode: "enum:translated,independent",
+        module_id: "uuid",
+        values: "jsonb",
+        translation_status: "enum:up_to_date,needs_update",
+        source_hash: "text",
+      },
+      direction: { adminOnly: { draft: true } },
     },
     // Epic #1107 — list translations by value address
     // (`list/<listId>/item/<itemId>/<field>`,
@@ -1107,63 +1097,90 @@ export default definePlugin<PluginContextTier1>({
     // missing. Orphaned rows (address gone) are kept until the removal is
     // live, so an undo restores them.
     list_value_translations: {
-      locale_code: "string",
-      address: "text",
-      // #1269 — the list, instance or plugin source the address belongs to
-      // (`list:<id>`, `instance:<id>`, `source:<name>`; list-reconcile.ts),
-      // so a reconcile reads one target's rows, a removed entry's included.
-      target: "text",
-      value: "text",
-      source_hash: "text",
-      status: "enum:translated,needs_update,missing,orphaned",
-      orphaned_at: "timestamp_nullable",
-      created_at: "timestamp",
+      description:
+        "Translated list texts per language, by the address of the value (menus, footer links, local lists in shared content).",
+      columns: {
+        locale_code: "string",
+        address: "text",
+        // #1269 — the list, instance or plugin source the address belongs
+        // to (`list:<id>`, `instance:<id>`, `source:<name>`;
+        // list-reconcile.ts), so a reconcile reads one target's rows, a
+        // removed entry's included.
+        target: "text",
+        value: "text",
+        source_hash: "text",
+        status: "enum:translated,needs_update,missing,orphaned",
+        orphaned_at: "timestamp_nullable",
+      },
+      direction: { adminOnly: { draft: true } },
+      // #1269 — the draft feed's handler reads one target's rows (by target,
+      // list or page, every language) and the orphaned rows by status.
+      indexes: [["locale_code", "address"], ["target"], ["status"]],
     },
     // Entries hidden in one language by the operator (address of the entry).
     list_item_visibility: {
-      locale_code: "string",
-      address: "text",
-      hidden: "bool",
-      created_at: "timestamp",
+      description: "List entries the operator hid in one language, by the entry's address.",
+      columns: {
+        locale_code: "string",
+        address: "text",
+        hidden: "bool",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code", "address"]],
     },
     // Vocabulary entries (categories, tags) per language; the slug is
     // unique per list and language (checked on write).
     term_translations: {
-      locale_code: "string",
-      list_id: "uuid",
-      item_id: "uuid",
-      name: "text",
-      slug: "text",
-      source_hash: "text",
-      status: "enum:translated,needs_update,missing,orphaned",
-      orphaned_at: "timestamp_nullable",
-      created_at: "timestamp",
+      description:
+        "Vocabulary entries (categories, tags) per language: the translated name and slug.",
+      columns: {
+        locale_code: "string",
+        list_id: "uuid",
+        item_id: "uuid",
+        name: "text",
+        slug: "text",
+        source_hash: "text",
+        status: "enum:translated,needs_update,missing,orphaned",
+        orphaned_at: "timestamp_nullable",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code", "list_id", "item_id"], ["list_id"], ["status"]],
     },
     // #1819 — what the plugin last wrote into a language page's own fields
     // (module content, page properties): an own version is a value that
     // differs from it, and is never overwritten (./field-writes.ts).
     translated_fields: {
-      page_id: "uuid",
-      field: "text",
-      source_hash: "text",
-      written_hash: "text",
-      written_by: "enum:copy,translation,move",
-      // #1821 review — the page's value before a write under way.
-      prior_hash: "text",
-      created_at: "timestamp",
+      description:
+        "What the plugin last wrote into a language page's own fields, so a value someone set on purpose is never overwritten.",
+      columns: {
+        page_id: "uuid",
+        field: "text",
+        source_hash: "text",
+        written_hash: "text",
+        written_by: "enum:copy,translation,move",
+        // #1821 review — the page's value before a write under way.
+        prior_hash: "text",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id", "field"]],
     },
     // Page properties of a language version, as stored before #1819 (they
     // are the page's own fields since): read only by the one-time move
     // into the pages (./page-prop-move.ts) and the checks that name it.
     page_prop_translations: {
-      locale_code: "string",
-      page_id: "uuid",
-      field: "string",
-      value: "text",
-      source_hash: "text",
-      status: "enum:translated,needs_update,missing,orphaned",
-      orphaned_at: "timestamp_nullable",
-      created_at: "timestamp",
+      description:
+        "Page property translations stored before #1819, read only by their one-time move into the language pages.",
+      columns: {
+        locale_code: "string",
+        page_id: "uuid",
+        field: "string",
+        value: "text",
+        source_hash: "text",
+        status: "enum:translated,needs_update,missing,orphaned",
+        orphaned_at: "timestamp_nullable",
+      },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["locale_code", "page_id", "field"], ["page_id"], ["status"]],
     },
     // #1843 — one row per staged page: the language it was judged in, and
     // what the Stage audit's whole-site check needs of it (its links into
@@ -1172,46 +1189,23 @@ export default definePlugin<PluginContextTier1>({
     // ./feed.ts writes it from the content feed, ./site-audit.ts reads the
     // noted rows once per audit.
     page_audit: {
-      page_id: "ref:pages:cascade",
-      locale: "string",
-      noted: "bool",
-      links: "jsonb",
-      alternates: "jsonb",
-      shared: "jsonb",
-      created_at: "timestamp",
-    },
-  },
-  /**
-   * #1292 — every table grows with pages × languages (#1003). `page_id`
-   * of page_variants is a `ref:` column, which the host indexes itself;
-   * the staleness passes page `translation_status` / `locale_code` rows
-   * by id; translations are read per language by address, page or term.
-   */
-  indexes: {
-    adminSchema: {
-      page_variants: [
-        ["group_id", "translation_status"],
-        ["translation_status", "id"],
-        ["locale_code", "id"],
-      ],
-      glossary: [["locale_code", "term"]],
-      neutral_terms: [["locale_code", "term"]],
-      style_guides: [["locale_code"]],
-      settings: [["key"]],
-      // #1269 — the draft feed's handler reads one target's rows (by target,
-      // list or page, every language) and the orphaned rows by status.
-      list_value_translations: [["locale_code", "address"], ["target"], ["status"]],
-      list_item_visibility: [["locale_code", "address"]],
-      term_translations: [["locale_code", "list_id", "item_id"], ["list_id"], ["status"]],
-      page_prop_translations: [["locale_code", "page_id", "field"], ["page_id"], ["status"]],
-      translated_fields: [["page_id", "field"]],
+      description:
+        "One row per staged page: its language and what the Stage audit's whole-site check needs of it.",
+      columns: {
+        page_id: "ref:pages:cascade",
+        locale: "string",
+        noted: "bool",
+        links: "jsonb",
+        alternates: "jsonb",
+        shared: "jsonb",
+      },
+      direction: { adminOnly: { draft: true } },
       // The whole-site check reads the rows that carry notes.
-      page_audit: [["noted"]],
+      indexes: [["noted"]],
     },
   },
   requestedCapabilities: [
     "cms_admin",
-    "cms_admin_schema",
     "ai_provider",
     "chat_runner_tools",
     "background_workers",
@@ -1293,40 +1287,6 @@ export default definePlugin<PluginContextTier1>({
         };
       }
       return { annotations };
-    },
-
-    /**
-     * Resolver for the `language_links` list source. Batched over the
-     * pages of one render pass, mirroring `head_contributions` — the
-     * same published-variant matrix feeds both, so the visible switcher
-     * and the hreflang tags can never disagree about what is published.
-     * The locale code is the entry id: stable across renders.
-     */
-    language_links: async (ctx, args) => {
-      const { pageIds } = args as { pageIds: string[] };
-      const matrix = await publishedVariantMatrix(ctx, pageIds, pageUrlStyleOf(args));
-      const sources: Record<
-        string,
-        Record<string, Array<{ id: string; values: Record<string, unknown> }>>
-      > = {};
-      for (const pageId of pageIds) {
-        const variants = matrix.get(pageId);
-        sources[pageId] = {
-          // An absent group yields an empty list, not a missing one:
-          // "this page has no alternates" is data the module should be
-          // allowed to render nothing for.
-          language_links: (variants ?? []).map((v) => ({
-            id: v.localeCode,
-            values: {
-              href: { href: v.href },
-              label: v.displayName,
-              locale: v.localeCode,
-              is_current: v.pageId === pageId,
-            },
-          })),
-        };
-      }
-      return { sources };
     },
 
     /**
@@ -1932,6 +1892,14 @@ export default definePlugin<PluginContextTier1>({
         if (!keep.has(row.code)) await q.delete("locales", row.id);
       }
       const byCode = new Map(existing.map((r) => [r.code, r]));
+      // Epic #1893 — the languages whose name changes: their versions'
+      // switcher labels change with them, on this branch.
+      const renamed = locales
+        .filter((l) => {
+          const prev = byCode.get(l.code);
+          return prev !== undefined && prev.display_name !== l.displayName;
+        })
+        .map((l) => l.code);
       for (const l of locales) {
         const prev = byCode.get(l.code);
         if (prev) {
@@ -1969,7 +1937,8 @@ export default definePlugin<PluginContextTier1>({
         await cmsOf(ctx).call("redirects.create", redirect);
         rootRedirect = { fromPath: redirect.fromPath, toPath: redirect.toPath };
       }
-      await refreshLocaleCache(q, ctx);
+      const reg = await refreshLocaleCache(q, ctx);
+      await relabelLocales(q, reg.byCode, renamed);
       const prefixChanged = prefixDefault !== storedSetting.enabled;
       return {
         locales: locales.length,
@@ -2249,6 +2218,15 @@ export default definePlugin<PluginContextTier1>({
       }
       return { images };
     },
+  },
+  /**
+   * Epic #1893 — the rows written before `page_variants.label` existed get
+   * their language's name, once (./variant-labels.ts); on main, as the
+   * system. A later boot reads nothing but the empty index range.
+   */
+  onActivate: async (ctx) => {
+    const q = adminQueryOf(ctx);
+    await fillMissingLabels(q, async () => (await refreshLocaleCache(q, ctx)).byCode);
   },
   workers: [
     {
@@ -2653,52 +2631,15 @@ export default definePlugin<PluginContextTier1>({
       },
     },
   ],
-  /**
-   * #398 — the language selector. Pure build-time HTML (no client JS):
-   * a nav of links to every published variant of the page's group.
-   * Placed by dropping the plugin placeholder into a module; pages
-   * with fewer than two published variants render nothing.
-   */
-  staticRender: async (ctx, { pageId, pageUrlStyle }) => {
-    const matrix = await publishedVariantMatrix(ctx, [pageId], pageUrlStyle);
-    const variants = matrix.get(pageId);
-    if (!variants) return "";
-    const items = variants
-      .map((v) => {
-        const label = escapeHtml(v.displayName || v.localeCode);
-        const current = v.pageId === pageId ? ' aria-current="page"' : "";
-        return `<li><a href="${escapeHtml(v.href)}" hreflang="${escapeHtml(v.localeCode)}"${current}>${label}</a></li>`;
-      })
-      .join("");
-    return `<nav class="caelo-language-selector" aria-label="Language"><ul>${items}</ul></nav>`;
-  },
   contributes: ["head", "sitemap"],
   /**
-   * The visible counterpart to the hreflang links: the same published
-   * variants, as DATA for a module to iterate. `staticRender` above
-   * still ships a ready-made switcher for operators who want one
-   * without authoring markup, but a module using this source carries the
-   * site's own design and — because it resolves per page — can live in
-   * the LAYOUT and cover every page from one placement.
+   * Epic #1893 — the visible counterpart to the hreflang links: each
+   * page's language versions as data (./switcher.ts), read by core from
+   * `page_variants` and shown by the module template below. A draft table,
+   * so the switcher changes only with Publish live.
    */
-  listSources: [
-    {
-      name: "language_links",
-      label: "Language versions of this page",
-      description:
-        "Every PUBLISHED language version of the current page, including the current one. Empty when the page has fewer than two published variants — a lone language needs no switcher.",
-      node: {
-        label: "Language version",
-        fields: [
-          { name: "href", label: "Address", type: "link", required: true },
-          { name: "label", label: "Language name", type: "text", required: true },
-          { name: "locale", label: "Language code", type: "text", required: true, maxLength: 35 },
-          { name: "is_current", label: "Is this page", type: "boolean" },
-        ],
-      },
-    },
-  ],
-  listSourcesOperation: "language_links",
+  listSources: [languageLinksSource],
+  moduleTemplates: [languageSwitcherTemplate],
   /**
    * Epic #1107 — the `translate` attribute on list-type fields and page
    * properties (`ext["international-site"].translate`). Core validates
@@ -2863,7 +2804,7 @@ export default definePlugin<PluginContextTier1>({
         "5b. Translate the shared chrome too — menus, header, footer and content shared across pages: call translate_chrome({localeCode}) once per new language (translate_all_stale also covers it). Until then the preview flags 'there is no <language> version of …' and publishing refuses: pages never fall back to another language. Menu links need no work — they point at each page's same-language version, and a link whose target has no version in that language is flagged. If the operator wants a language's menu or footer to DIFFER (other items, another footer module), use set_chrome_variants; switching it back to the translated version is reattach_chrome_variant (approval-gated, it overwrites).",
         "5c. Lists follow the language automatically by address: translate_chrome also translates every list (menus, footer links, categories and tags with their slugs, local lists in shared content) and the page properties of the language's pages. A list entry whose required text is not translated yet is HIDDEN on that language's pages — never shown in the source language — and so is an entry whose link points at a page without a version in that language (intl_status.listFindings names them: create the page's variant, or hide the entry on purpose with set_list_item_visibility). For a wording the operator dictates, apply_translations with kind \"addresses\".",
         '5d. Which list fields are translated: text and rich text, unless the list type marks the field `ext: { "international-site": { translate: false } }` (SKUs, codes, brand names). When you create or change a list type with upsert_list_types_many, set that attribute in the same call for every text field whose value is the same in every language; leave it out (= translated) otherwise. Turning it off keeps existing translations but stops applying them; turning it on makes the texts "missing" until translated.',
-        '6. To offer visitors a language switcher, add a module whose HTML iterates the plugin\'s list source: `<nav>{{#language_links}}<a href="{{href}}" hreflang="{{locale}}"{{#is_current}} aria-current="page"{{/is_current}}>{{label}}</a>{{/language_links}}</nav>`. Each entry carries href (a link), label, locale and is_current (a boolean). Write the markup to match the site\'s design — you own it, the plugin only supplies the data. Because it resolves per page, placing that module in the LAYOUT gives every page a switcher from one placement. The list is empty until a page has at least two PUBLISHED variants.',
+        '6. Offer visitors a language switch: insert_module_template({ plugin: "international-site", template: "language-switcher", target: "layout", targetRef: <layout slug>, blockName: <its header block> }) once for every layout the site\'s pages use (list_layouts), so every page has it; check list_module_templates first, and if the site already has a copy, place that one with add_module instead. It lists the current page\'s published versions under their languages\' names (the display names set_locales stores) and hides itself on a page that exists in one language. Then adapt the copy to the site\'s design with update_modules_many — it is the site\'s own module. Never hand-write a switch with fixed links. The switch changes on the live site only with Publish live, like the pages it links: a new version or a renamed language shows after the next Stage and Publish live.',
       ].join("\n"),
       autoEngagementHints: {
         keywords: [
@@ -2886,8 +2827,10 @@ export default definePlugin<PluginContextTier1>({
         "You are fixing the language findings of a Stage audit on a multilingual Caelo site (rules plugin.international-site/<rule>). Every error blocks Publish live; warnings are fixed too — the target is a report without findings, never 'good enough'. Fix, Stage again, and repeat until nothing is left. What you cannot fix goes to the operator as one decision (they can accept a finding per rule in the audit).",
         "",
         "Language links:",
-        '- hardcoded-language-link / switcher-to-home: a language switch built from fixed links. Replace it in the named module (update_modules_many) with the language_links list source: `<nav>{{#language_links}}<a href="{{href}}" hreflang="{{locale}}"{{#is_current}} aria-current="page"{{/is_current}}>{{label}}</a>{{/language_links}}</nav>`. It lists exactly the published versions of the current page, so it never leads to a 404. Never link another language\'s page by a page link either: page links follow the language of the page they are on.',
-        "- switcher-missing: place such a module in the layout (add_module, target layout) — one placement covers every page.",
+        '- hardcoded-language-link / switcher-to-home: a language switch built from fixed links. Replace it with the plugin\'s switch: insert_module_template({ plugin: "international-site", template: "language-switcher", target: "layout", … }) into the layout that showed the old one (or add_module with the site\'s existing copy, list_module_templates names it), adapt the copy to the site\'s design, and remove the old module (remove_module_from). It lists exactly the published versions of the current page, so it never leads to a 404. Never link another language\'s page by a page link either: page links follow the language of the page they are on.',
+        "- switcher-missing: insert_module_template with the language-switcher template and target layout, once per layout the pages use (or add_module with the site's existing copy) — one placement covers every page of the layout.",
+        "- variant-label-stale: a language version shows no name, or an old one, in the switch. Stage again (the plugin brings the names up to date after a Stage); if it stays, report it with bug_report.",
+        '- language-switcher-outdated: a module from before the update still holds the old switch placeholder (data-caelo-plugin="international-site"), which shows nothing now. insert_module_template with the language-switcher template into the layout that showed the old module, adapt the copy to the site\'s design, then remove the old module (remove_module_from).',
         "- cross-locale-content-link: link the page itself, not the literal path of another language's page.",
         "",
         "hreflang, canonical, sitemap (the plugin writes them from the language groups):",

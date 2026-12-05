@@ -68,6 +68,12 @@ describe("the staging gateway service", () => {
     );
     expect(args).not.toContain("STAGING_GATE_SECRET");
     expect(args).not.toContain("public_role@");
+    // #1896 — its own mail key as a file at `latest`, never the live one's.
+    expect(args).toContain("CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json");
+    expect(args).toContain(
+      "/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+    );
+    expect(args).not.toContain("caelo-production-gateway-mail-key:");
     expect(args).not.toContain("MEDIA_STORAGE_URL");
     expect(args).toContain("--network=caelo-production-vpc");
     // Firebase rewrites stop at 60 s; Hosting arrives from Google's edge.
@@ -102,6 +108,10 @@ describe("the staging gateway service", () => {
       // #1654 — staging's own visitor-AI key, never the live one's.
       expect.stringMatching(
         /^secrets add-iam-policy-binding caelo-production-visitor-ai-staging-key .*secretAccessor/,
+      ),
+      // #1896 — and its own mail key, never the live one's.
+      expect.stringMatching(
+        /^secrets add-iam-policy-binding caelo-production-gateway-mail-staging-key .*secretAccessor/,
       ),
       expect.stringMatching(
         /^storage buckets add-iam-policy-binding gs:\/\/acme-caelo-production-staging .*--role=roles\/storage\.objectViewer/,

@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describeUndeclaredSections, undeclaredSectionsInMarkup } from "@caelo-cms/shared";
+import {
+  describeUndeclaredSections,
+  LIST_WINDOW_SUFFIX,
+  undeclaredSectionsInMarkup,
+} from "@caelo-cms/shared";
 import { claimedListSourceNames } from "./list-source-names.js";
 
-/** A section tag's name, as the section pass reads it (`{{#name}}`, `{{^name}}`). */
-const SECTION_OPEN_RE = /\{\{\s*[#^]\s*([a-z][a-z0-9_]*)\s*\}\}/g;
+/**
+ * A section tag's list, as the section pass reads it (`{{#name}}`,
+ * `{{^name}}`, a window `{{#name.after_10}}`).
+ */
+const SECTION_OPEN_RE = new RegExp(
+  `\\{\\{\\s*[#^]\\s*([a-z][a-z0-9_]*)(?:${LIST_WINDOW_SUFFIX})?\\s*\\}\\}`,
+  "g",
+);
 
 /**
  * #1822 (C) — the refusal for a module template with a section over no

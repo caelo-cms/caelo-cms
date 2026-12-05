@@ -10,7 +10,6 @@
  *     a fresh actor row tied via plugin_id.
  *   - tools[] → registered into pluginToolsRegistry.
  *   - workers[] → mounted in pluginWorkerScheduler.
- *   - promptContext[] → registered + renderable.
  *   - runPluginOperation dispatches to the plugin's operation handler.
  *   - ctx.cms.call works against a registered cms_admin op.
  *   - Disable + re-enable: tools/workers vanish + reappear.
@@ -29,7 +28,6 @@ import {
   bootstrap,
   loadedPlugins,
   type PluginHostInfra,
-  pluginPromptContextRegistry,
   pluginToolsRegistry,
   pluginWorkerScheduler,
   resetPluginHost,
@@ -103,7 +101,8 @@ const helloPluginDef = definePlugin({
   slug: HOST_TEST_SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: {
     greet: async (_ctx, args) => {
       const a = args as { name?: string };
@@ -128,16 +127,10 @@ const helloPluginDef = definePlugin({
       inputJsonSchema: { type: "object", properties: { name: { type: "string" } } },
     },
   ],
-  promptContext: [
-    {
-      label: "test-p115-block",
-      render: () => "# Test\nplugin renderer reached",
-    },
-  ],
 });
 
 describe("plugin-host bootstrap (testPlugins mode)", () => {
-  it("loads a Tier-1 plugin: row + actor + tools + promptContext", async () => {
+  it("loads a Tier-1 plugin: row + actor + tools", async () => {
     const report = await bootstrap({
       infra,
       pluginsRoot: "/dev/null/unused",
@@ -176,10 +169,6 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
     // Tools registered.
     expect(pluginToolsRegistry.resolve("test_p115_greet")).not.toBeNull();
     expect(pluginToolsRegistry.list()).toHaveLength(1);
-
-    // Prompt-context registered + renderable.
-    const blocks = await pluginPromptContextRegistry.renderAll();
-    expect(blocks.some((b) => b.includes("plugin renderer reached"))).toBe(true);
   });
 
   it("dispatches a plugin operation and the operation can call ctx.cms.call", async () => {
@@ -465,7 +454,7 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
 
   it("failure isolation: one bad plugin doesn't block the rest", async () => {
     const goodDef = definePlugin({ ...helloPluginDef, slug: "test-p115-good" });
-    // Bad: a table without a kind violates the manifest lint (#1332).
+    // Bad: a table without a direction violates the manifest lint.
     // Since #387 the testPlugins path runs the REAL manifest validator, so
     // this must land in `failed` — not silently load like the pre-#387
     // fast path allowed. (A plugin with no code operation is valid since
@@ -474,7 +463,8 @@ describe("plugin-host bootstrap (testPlugins mode)", () => {
       slug: "test-p115-bad",
       version: "0.1.0",
       tier: 1,
-      schema: { notes: { body: "text" } },
+      manifestFormat: 2,
+      tables: { notes: { description: "Notes.", columns: { body: "text" } } as never },
       operations: { noop: async () => ({}) },
       requestedCapabilities: [],
     });

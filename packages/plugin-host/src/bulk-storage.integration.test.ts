@@ -11,7 +11,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { definePlugin, type PluginContextTier1, type PluginManifest } from "@caelo-cms/plugin-sdk";
+import {
+  definePlugin,
+  type PluginContextTier1,
+  type PluginManifest,
+  type PluginTables,
+} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { makePluginContext } from "./capabilities.js";
@@ -22,9 +27,14 @@ import { runSandbox } from "./sandbox-runtime.js";
 const actorId = "00000000-0000-0000-0000-00000000ffff";
 const SLUG = "t1843-bulk";
 const OTHER = "t1843-bulk-other";
-const schema = {
-  items: { id: "uuid", page_id: "uuid", kind: "text", n: "int", note: "text", data: "jsonb" },
-};
+const TABLES = {
+  items: {
+    description: "Items.",
+    columns: { page_id: "uuid", kind: "text", n: "int", note: "text", data: "jsonb" },
+    direction: { adminOnly: { draft: true } },
+    indexes: [["page_id"], ["kind"]],
+  },
+} satisfies PluginTables;
 let adapter: DatabaseAdapter;
 const registry = new OperationRegistry();
 let q: HostAdminQuery;
@@ -77,10 +87,9 @@ beforeAll(async () => {
         slug,
         tier: 1,
         version: "1.0.0",
-        schema: {},
-        adminSchema: schema,
-        indexes: { adminSchema: { items: [["page_id"], ["kind"]] } },
-        requestedCapabilities: ["cms_admin_schema"],
+        manifestFormat: 2,
+        tables: TABLES,
+        requestedCapabilities: [],
         operations: { probe: async () => true },
       }),
     })),
@@ -269,16 +278,15 @@ describe("bulk storage from a sandboxed plugin (#1843)", () => {
     slug: SLUG,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: schema,
+    manifestFormat: 2,
+    tables: TABLES,
     operations: ["run"],
-    hasStaticRender: false,
   } as PluginManifest;
 
   it("reads all, by keys and distinct, and writes in bulk, through the broker", async () => {
     const value = await runSandbox({
       source: `import { definePlugin } from "@caelo-cms/plugin-sdk";
-        export default definePlugin({slug:"${SLUG}",version:"1.0.0",tier:2,schema:{},
+        export default definePlugin({slug:"${SLUG}",version:"1.0.0",tier:2,manifestFormat:2,tables:{},
           operations:{run:async(ctx,args)=>{
             const all = await ctx.adminQuery.readAll("items");
             const keyed = await ctx.adminQuery.readByKeys("items", "page_id", args.keys);

@@ -36,7 +36,7 @@ const MAX_MAPPINGS = 500;
 
 function adminQueryOf(ctx: Ctx) {
   if (!ctx.adminQuery)
-    throw new Error("seo: its private storage grant (cms_admin_schema) is missing");
+    throw new Error("seo: its own tables (`tables`) are not attached to this call");
   return ctx.adminQuery;
 }
 

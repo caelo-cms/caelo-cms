@@ -38,11 +38,15 @@ function makeNotesPlugin(slug: string, extraColumns: Record<string, string> = {}
     slug,
     version: "0.1.0",
     tier: 1,
-    schema: {},
-    adminSchema: {
-      notes: { body: "text", page_id: "ref:pages:cascade", ...extraColumns },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { body: "text", page_id: "ref:pages:cascade", ...extraColumns },
+        direction: { adminOnly: { draft: true } },
+      },
     },
-    requestedCapabilities: ["cms_admin_schema"],
+    requestedCapabilities: [],
     operations: {
       add_note: async (ctx, args) => {
         const q = (ctx as AdminCtx).adminQuery;
@@ -310,21 +314,37 @@ describe("#389 — plugin-owned cms_admin schema", () => {
     expect(cols.map((c) => c.column_name)).toContain("rating");
   });
 
-  it("ceiling: runtime-authored adminSchema and ref: in cms_public schema are rejected", async () => {
+  it("ceiling: a runtime-authored grant request and a ref: column on visitor rows are rejected", async () => {
     const tier2Def = definePlugin({
       slug: "t389-tier2-overreach",
       version: "0.1.0",
       tier: 2,
-      schema: {},
-      adminSchema: { sneaky: { body: "text" } },
+      manifestFormat: 2,
+      tables: {
+        sneaky: {
+          description: "sneaky.",
+          columns: { body: "text" },
+          direction: { adminOnly: { draft: true } },
+        },
+      },
+      requestedCapabilities: ["cms_admin"],
       operations: { noop: async () => ({}) },
     });
     const refInPublicDef = definePlugin({
       slug: "t389-ref-in-public",
       version: "0.1.0",
       tier: 1,
-      schema: { rows: { page_id: "ref:pages:cascade" } },
-      tableKinds: { rows: "visitor-state" },
+      manifestFormat: 2,
+      tables: {
+        rows: {
+          description: "Rows visitors send.",
+          columns: { page_id: "ref:pages:cascade" },
+          direction: { collect: { within: "1h" } },
+          visitors: { insert: ["page_id"] },
+          retention: { live: "30d" },
+          dailyCap: 100,
+        },
+      },
       operations: { noop: async () => ({}) },
     });
     const report = await bootstrap({
@@ -342,7 +362,7 @@ describe("#389 — plugin-owned cms_admin schema", () => {
       "manifest-tier2-cap-leak",
     );
     expect(report.failed.find((f) => f.slug === "t389-ref-in-public")?.reason).toContain(
-      "schema-shape",
+      "cannot have the ref: column",
     );
   });
 });
@@ -370,11 +390,16 @@ describe("plugin storage through named operations (§14.7, step 2)", () => {
             slug: SLUG,
             version: "0.1.0",
             tier: 1,
-            schema: {},
-            adminSchema: { settings: { label: "string" } },
-            // #1292 — `list_any` reads by label.
-            indexes: { adminSchema: { settings: [["label"]] } },
-            requestedCapabilities: ["cms_admin_schema"],
+            manifestFormat: 2,
+            tables: {
+              settings: {
+                description: "settings.",
+                columns: { label: "string" },
+                direction: { adminOnly: { draft: true } },
+                indexes: [["label"]],
+              },
+            },
+            requestedCapabilities: [],
             operations: {
               add: async (ctx, args) =>
                 (ctx as AdminCtx).adminQuery?.insert("settings", {

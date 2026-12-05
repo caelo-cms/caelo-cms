@@ -14,8 +14,11 @@
  *   `25P02 current transaction is aborted` the written batch meets next.
  *
  * The plugin answers come from a stand-in for the admin's plugin services
- * (link variants, list overlays, a static render), so each test steers
- * exactly when the next batch's answer arrives.
+ * (link variants, list overlays, public URLs), so each test steers exactly
+ * when the next batch's answer arrives. Page 1 has its canonical URL set:
+ * the SEO pass asks for its own URL once its chunk is composed (seo-pass.ts
+ * `entriesOf`), which is how a test holds batch 0's first chunk in its
+ * passes.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -58,9 +61,6 @@ const SYSTEM: ExecutionContext = {
 const PFX = `rabb-${Date.now().toString(36)}`;
 /** The plugin that answers list overlays (its error row is what the first test reads). */
 const OVERLAYS = `${PFX}-overlays`;
-/** The static-render plugin whose bake read is the written batch's statement. */
-const PROBE = `${PFX}-probe`;
-const PROBE_ID = "00000000-0000-4000-8000-000000001876";
 const PAGES = 4;
 const BATCH = 2;
 /** An entry no stored list has: the render refuses an overlay value for it. */
@@ -95,6 +95,7 @@ async function call<T>(name: string, input: unknown): Promise<T> {
 async function wipe(): Promise<void> {
   await asSystem(async (tx) => {
     await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
+    await tx`DELETE FROM pages_seo WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${PFX}%`}`;
     await tx`DELETE FROM content_instances WHERE module_id IN (SELECT id FROM modules WHERE display_name LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM modules WHERE display_name LIKE ${`${PFX}%`}`;
@@ -135,9 +136,9 @@ beforeAll(async () => {
         {
           blockName: "content",
           displayName: `${PFX} Chips ${n}`,
-          description: "A few chips and the probe plugin's spot.",
+          description: "A few chips.",
           kind: "content",
-          html: `<section><ul>{{#chips}}<li>{{text}}</li>{{/chips}}</ul><div data-caelo-plugin="${PROBE}" data-page-id="{{page.id}}"></div></section>`,
+          html: `<section><ul>{{#chips}}<li>{{text}}</li>{{/chips}}</ul></section>`,
           fields: [{ name: "chips", kind: "list", label: "Chips", listType: "texts" }],
           content: {
             source: "inline",
@@ -161,6 +162,12 @@ beforeAll(async () => {
       tx`SELECT pm.page_id::text AS page_id, pm.content_instance_id::text AS ci FROM page_modules pm WHERE pm.page_id = ANY(${pageIds}::uuid[])`,
   )) as { page_id: string; ci: string }[];
   for (const id of pageIds) chipInstances.push(placed.find((p) => p.page_id === id)?.ci ?? "");
+  // Page 1's canonical points elsewhere (see the file header).
+  await asSystem(
+    (tx) =>
+      tx`INSERT INTO pages_seo (page_id, canonical_url) VALUES (${pageIds[0]}::uuid, 'https://read-ahead.example/elsewhere')
+         ON CONFLICT (page_id) DO UPDATE SET canonical_url = EXCLUDED.canonical_url`,
+  );
   // The plugin host's infra, so a reported overlay issue writes its error row.
   const report = await bootstrap({
     infra: { adapter, registry },
@@ -191,6 +198,23 @@ function signal(): { promise: Promise<void>; resolve: () => void } {
     resolve = r;
   });
   return { promise, resolve };
+}
+
+/**
+ * The public URLs answer, held while batch 0's first chunk is in its
+ * passes: the SEO pass asks for page 1's own URL alone, after the chunk is
+ * composed. `held.done` says the hold was reached.
+ */
+function holdFirstChunk(until: Promise<void>, held: { done: boolean }) {
+  return async (
+    ...[pages, urlContext]: Parameters<BuildPluginServices["resolvePublicPageUrls"]>
+  ): Promise<Map<string, string>> => {
+    if (pages.length === 1 && pages[0]?.id === pageIds[0] && pages[0].canonicalOverride === null) {
+      held.done = true;
+      await until;
+    }
+    return localBuildPluginServices.resolvePublicPageUrls(pages, urlContext);
+  };
 }
 
 /** The admin's plugin services with some answers replaced (see the file header). */
@@ -286,6 +310,7 @@ describe("#1876 S3: a batch read ahead keeps every batch's errors its own", () =
     // while batch 0's first chunk is in its passes.
     const lateInstance = chipInstances[1] as string;
     const nextBatchAnswered = signal();
+    const held = { done: false };
     const plugins = pluginsWith({
       hasLinkResolveContributors: async () => true,
       resolveLinkVariants: async (ids: string[]) =>
@@ -310,12 +335,10 @@ describe("#1876 S3: a batch read ahead keeps every batch's errors its own", () =
           ],
         };
       },
-      staticRenderPlugins: async () => {
-        await nextBatchAnswered.promise;
-        return [];
-      },
+      resolvePublicPageUrls: holdFirstChunk(nextBatchAnswered.promise, held),
     });
     await build(plugins);
+    expect(held.done).toBe(true);
     const errors = (await asSystem(
       (tx) =>
         tx`SELECT message FROM plugin_errors WHERE plugin_slug = ${OVERLAYS} AND phase = 'render'`,
@@ -329,16 +352,11 @@ describe("#1876 S3: a batch read ahead keeps every batch's errors its own", () =
   it("fails with the read's own error when a statement of the read ahead fails", async () => {
     const readFailed = signal();
     let failedOnce = false;
+    const held = { done: false };
     const plugins = pluginsWith({
-      // A static render on every page: its bake read is a statement the
-      // written batch sends after the next batch's read failed.
-      staticRenderPlugins: async () => {
-        await readFailed.promise;
-        return [{ id: PROBE_ID, slug: PROBE, version: "1.0.0", bakesData: false }];
-      },
-      metaSignatureBatch: async () => new Map(),
-      metaSignature: async () => "sig",
-      staticRender: async () => "<p>probe</p>",
+      // Batch 0 goes on only once the next batch's read failed: what it
+      // sends after that meets the aborted transaction.
+      resolvePublicPageUrls: holdFirstChunk(readFailed.promise, held),
     });
     const failed = build(plugins, (text, params) => {
       // Batch 1's placement read: replaced by a statement Postgres refuses
@@ -357,6 +375,7 @@ describe("#1876 S3: a batch read ahead keeps every batch's errors its own", () =
       (e: unknown) => e,
     );
     expect(failedOnce).toBe(true);
+    expect(held.done).toBe(true);
     // division_by_zero, the read's own failure, not 25P02.
     expect(extractPgFields(error)?.code).toBe("22012");
   }, 120_000);

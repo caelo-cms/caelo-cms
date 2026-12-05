@@ -101,6 +101,27 @@ describe("assertInvocationConsistent", () => {
       ),
     ).not.toThrow();
   });
+
+  it("lets only an import's apply call name the import (#1893)", () => {
+    const importId = "5d1f0c3a-8b2e-4c7d-9a61-1893c0000001";
+    for (const origin of ["owner-panel", "approved", "system"] as const)
+      expect(() =>
+        assertInvocationConsistent({ origin, actorId: "a", importId }, undefined),
+      ).not.toThrow();
+    expect(() =>
+      assertInvocationConsistent(
+        { origin: "chat", actorId: "ai", chatBranchId: BRANCH, importId },
+        undefined,
+      ),
+    ).not.toThrow();
+    for (const origin of ["render", "worker"] as const)
+      expect(() =>
+        assertInvocationConsistent({ origin, actorId: "a", importId }, undefined),
+      ).toThrow("names a data import");
+    expect(() =>
+      assertInvocationConsistent({ origin: "system", actorId: "a", importId: "x" }, undefined),
+    ).toThrow("names a data import");
+  });
 });
 
 describe("ctx.invocation", () => {
@@ -115,7 +136,8 @@ describe("ctx.invocation", () => {
       definition: {
         slug: "invocation-probe",
         version: "1.0.0",
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: {},
       } as unknown as PluginDefinition<PluginContextTier1>,
     } as unknown as LoadedPlugin;

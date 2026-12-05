@@ -31,6 +31,8 @@ export {
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
 export {
+  type DeclaredMailSender,
+  type EmailTransport,
   hostInfra,
   isPluginDisabled,
   type LoadedPlugin,
@@ -44,7 +46,8 @@ export {
   servesVisitorOperations,
   syncDispatchPlugins,
 } from "./gateway-attach.js";
-export { registerGatewayOperations } from "./gateway-ops.js";
+// Epic #1893 part C — the mail framework: renderer, signed links, transports, sending.
+export * from "./mail/index.js";
 export { verifyMailUnsubscribeToken } from "./mail-link-token.js";
 export { checkShippedManifests } from "./manifest-definition.js";
 export { unpublishedRegistryError } from "./published-state.js";
@@ -54,6 +57,8 @@ export {
   publishedVisitorConfig,
   setPublishedVisitorConfigReader,
 } from "./published-visitor-config.js";
+// Epic #1893 — a site-assistant question kept as plugin data.
+export { recordVisitorQuestion, type VisitorQuestionOutcome } from "./tables/visitor-question.js";
 export {
   resolveVisitorConsentRule,
   VISITOR_CONSENT_HEADER,
@@ -61,3 +66,10 @@ export {
   type VisitorConsentRule,
   visitorConsentGranted,
 } from "./visitor-consent.js";
+// Epic #1893 — after-write work of a visitor's write (the gateway's mails).
+export {
+  registerVisitorWriteHook,
+  type VisitorWriteEvent,
+  type VisitorWriteHook,
+  visitorWriteHookNames,
+} from "./visitor-write-hooks.js";

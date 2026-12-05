@@ -7,12 +7,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
 import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
-  publicGrantTargets,
-  schemaFromSpec,
-} from "@caelo-cms/plugin-sandbox";
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
+import type { PluginTableDecl } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -71,29 +71,44 @@ afterAll(async () => {
   await adapter.close();
 });
 
+/** A collect table: its outside twin holds the columns visitors insert. */
+const log = (insert: string[]): PluginTableDecl => ({
+  description: "Consent decisions.",
+  columns: { consent_id: "uuid", visitor_id: "string" },
+  direction: { collect: { within: "1h" } },
+  visitors: { insert },
+  retention: { live: "30d" },
+  dailyCap: 100,
+});
+
+/** An admin-only table with these columns. */
+const notes = (columns: PluginTableDecl["columns"]): PluginTableDecl => ({
+  description: "Notes.",
+  columns,
+  direction: { adminOnly: { draft: true } },
+});
+
 describe("#1146 — columns a new plugin version no longer declares", () => {
-  it("cms_public: drops the column and audits the drop", async () => {
-    const v1 = schemaFromSpec({
+  it("outside twin: drops a column visitors no longer insert and audits the drop", async () => {
+    const v1 = outsideTablesFromSpec({
       target: LIVE_TARGET,
-      tableKinds: { log: "visitor-state" },
       pluginId: PLUGIN_ID,
       slug: SLUG,
-      schema: { log: { consent_id: "uuid", visitor_id: "string", created_at: "timestamp" } },
-      indexes: undefined,
+      tables: { log: log(["consent_id", "visitor_id"]) },
     });
     await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: v1.sql });
     expect(await columns(PUBLIC_URL, "log")).toContain("visitor_id");
 
-    const v2 = schemaFromSpec({
+    const v2 = outsideTablesFromSpec({
       target: LIVE_TARGET,
-      tableKinds: { log: "visitor-state" },
       pluginId: PLUGIN_ID,
       slug: SLUG,
-      schema: { log: { consent_id: "uuid", created_at: "timestamp" } },
-      indexes: undefined,
+      tables: { log: log(["consent_id"]) },
     });
     await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: v2.sql });
-    expect(await columns(PUBLIC_URL, "log")).toEqual(["consent_id", "created_at", "id"]);
+    const kept = await columns(PUBLIC_URL, "log");
+    expect(kept).not.toContain("visitor_id");
+    expect(kept).toEqual(expect.arrayContaining(["consent_id", "created_at", "id"]));
 
     const audit = (await asSystem(ADMIN_URL, (tx) =>
       tx.unsafe(`SELECT result_summary FROM audit_events
@@ -104,21 +119,21 @@ describe("#1146 — columns a new plugin version no longer declares", () => {
     ]);
   });
 
-  it("cms_admin: drops the column, keeps id and the host caelo_ columns", async () => {
-    const v1 = adminSchemaFromSpec({
+  it("admin twin: drops the column, keeps id and the host caelo_ columns", async () => {
+    const v1 = adminTablesFromSpec({
       target: ADMIN_TARGET,
       pluginId: PLUGIN_ID,
       slug: SLUG,
-      adminSchema: { notes: { body: "text", ip_hash: "string" } },
-      indexes: undefined,
+      tables: { notes: notes({ body: "text", ip_hash: "string" }) },
+      sources: [],
     });
     await adapter.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: v1.sql });
-    const v2 = adminSchemaFromSpec({
+    const v2 = adminTablesFromSpec({
       target: ADMIN_TARGET,
       pluginId: PLUGIN_ID,
       slug: SLUG,
-      adminSchema: { notes: { body: "text" } },
-      indexes: undefined,
+      tables: { notes: notes({ body: "text" }) },
+      sources: [],
     });
     await adapter.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: v2.sql });
     const cols = await columns(ADMIN_URL, "notes");

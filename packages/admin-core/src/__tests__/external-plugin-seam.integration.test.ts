@@ -54,8 +54,14 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { notes: { body: "text" } },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["read"],
   hasOnActivate: true,
   config: {
@@ -67,8 +73,8 @@ const manifest = {
       default: true,
     },
   },
-  requestedCapabilities: ["cms_admin_schema"],
-  capabilityReasons: { cms_admin_schema: "Keep the plugin's notes private" },
+  requestedCapabilities: [],
+  capabilityReasons: {},
 };
 const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
   onActivate: async (ctx) => {
@@ -227,21 +233,24 @@ it("an installed plugin's worker runs on the scheduler tick, sandboxed, with pri
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: { tallies: { label: "text" } },
-    tableKinds: { tallies: "published" },
-    adminSchema: { runs: { note: "text" } },
+    manifestFormat: 2,
+    tables: {
+      runs: {
+        description: "runs.",
+        columns: { note: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: ["tick", "read"],
     workers: [{ name: "count_runs", cron: "* * * * *", operationName: "tick" }],
-    requestedCapabilities: ["cms_admin_schema", "background_workers"],
+    requestedCapabilities: ["background_workers"],
     capabilityReasons: {
-      cms_admin_schema: "Remember each run",
       background_workers: "Count runs every minute",
     },
   };
   const workerSource = `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{
     tick: async (ctx, args) => {
       await ctx.adminQuery.insert("runs", { note: args.workerName + ":" + ctx.invocation.origin });
-      await ctx.query.insert("tallies", { label: "ran" });
       return null;
     },
     read: async (ctx) => ctx.adminQuery.list("runs"),
@@ -330,7 +339,8 @@ it("an installed plugin's list types are stored as types it owns while it runs (
       slug,
       version: "1.0.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: ["noop"],
       listTypes: [listType],
       requestedCapabilities: ["list_types"],
@@ -356,7 +366,8 @@ it("an update without list sources leaves none of the earlier version's live (li
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: ["entries"],
     listSources: [
       {
@@ -385,7 +396,8 @@ it("an update without list sources leaves none of the earlier version's live (li
       slug,
       version: "1.1.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: ["noop"],
       requestedCapabilities: [],
     },
@@ -401,12 +413,20 @@ it("an update without URL tables leaves none of the earlier version's slots clai
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: {
-      page_markets: { page_id: "uuid", market: "text" },
-      markets: { code: "text", segment: "text", host: "text" },
+    manifestFormat: 2,
+    tables: {
+      page_markets: {
+        description: "page markets.",
+        columns: { page_id: "uuid", market: "text" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["page_id"], ["market"]],
+      },
+      markets: {
+        description: "markets.",
+        columns: { code: "text", segment: "text", host: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
     },
-    indexes: { adminSchema: { page_markets: [["page_id"], ["market"]] } },
     operations: ["noop"],
     urlTables: {
       pages: { table: "page_markets", valueColumn: "market" },
@@ -418,8 +438,8 @@ it("an update without URL tables leaves none of the earlier version's slots clai
       },
     },
     urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
-    requestedCapabilities: ["cms_admin_schema", "url_slots"],
-    capabilityReasons: { cms_admin_schema: "Keep the markets", url_slots: "Market prefixes" },
+    requestedCapabilities: ["url_slots"],
+    capabilityReasons: { url_slots: "Market prefixes" },
   };
   await installExternal(
     v1,
@@ -435,8 +455,8 @@ it("an update without URL tables leaves none of the earlier version's slots clai
       version: "1.1.0",
       urlTables: undefined,
       urlContributions: undefined,
-      requestedCapabilities: ["cms_admin_schema"],
-      capabilityReasons: { cms_admin_schema: "Keep the markets" },
+      requestedCapabilities: [],
+      capabilityReasons: {},
     },
     `export default {slug:"${slug}",version:"1.1.0",tier:2,operations:{noop:async()=>null}};`,
   );
@@ -455,7 +475,8 @@ it("refuses an installed plugin's list type without its prefix at staging", asyn
         slug: "seam-noprefix",
         version: "1.0.0",
         tier: 2,
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: ["noop"],
         listTypes: [
           {

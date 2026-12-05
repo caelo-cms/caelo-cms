@@ -8,7 +8,8 @@
  *
  * 1. The keys the Stage's change consumer collected from the change journal
  *    (`stage_changed_keys`): a page's own rows, modules, content instances,
- *    lists, types, media, templates, layouts, plugin tables.
+ *    lists, types, media, templates, layouts, plugin tables, the rows of
+ *    plugins' declared sources by their keys (epic #1893).
  * 2. Every page's face compared with the one the record holds (`faces.ts`):
  *    a changed face names `entry:<page>`, its old and new language group and
  *    its old and new address.
@@ -106,6 +107,8 @@ export interface SeenFace {
  * (docs/dev/build-record.md, "Continuing a stopped build").
  */
 export interface PlanPoint {
+  /** Its run's place in the build this Stage continues; -1: the last Stage that ended. */
+  readonly ordinal: number;
   /**
    * The changed-key mark that build planned from: a key last noted after it
    * reaches its pages. Null: every key the record still holds does (the last
@@ -153,13 +156,6 @@ export interface PlanNow {
   /** Media assets by id, with their slugs as they are now. */
   readonly mediaSlugs: ReadonlyMap<string, string>;
   /**
-   * Review of #1927 — plugins whose region bakes data (`bakedData`): their
-   * region follows its signature, which the Stage compares page by page
-   * (bake-keys.ts), so a change to their data reaches no page by its
-   * `placeholder:` key.
-   */
-  readonly bakingPlugins: ReadonlySet<string>;
-  /**
    * Whether page `pageId`, as it is now, sorts before the last page a cut
    * list showed (`window`): a page that does may move into it.
    */
@@ -174,6 +170,12 @@ export interface ChangedKey<K extends string = ReadKey> {
   readonly key: K;
   /** `stage_changed_keys.last_seq`: a build whose mark is below it did not see the change. */
   readonly last: string;
+  /**
+   * Epic #1893 — a change no journal row records, made as a run of this
+   * build began (an import it stamped): the {@link PlanPoint.ordinal} of
+   * that run. The builds that began from it on saw it; `last` is unused.
+   */
+  readonly byRun?: number;
 }
 
 /** What the change consumer collected since the record. */
@@ -204,11 +206,10 @@ export type StagePlan =
     };
 
 /**
- * Why a page is in an incremental plan. `bakes`: a kept page whose baked
- * region's signature moved; `observers`: a kept page a page-output observer
- * needs again (both generate.ts).
+ * Why a page is in an incremental plan. `observers`: a kept page a
+ * page-output observer needs again (generate.ts).
  */
-export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "bakes" | "observers";
+export type PlanReason = "new" | "face" | "keys" | "pageSets" | "clock" | "observers";
 
 /** The site key parts a person recognises, for the full-build cause. */
 const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
@@ -265,11 +266,13 @@ export async function planStage(args: {
   // did not see can reach a kept page.
   const owners = new Set<number>();
   for (const rec of recorded.values()) if (rec.built) owners.add(rec.point ?? 0);
-  const unseen = (last: string, point: PlanPoint): boolean =>
-    point.mark === null || BigInt(last) > BigInt(point.mark);
-  const unseenByAny = (last: string): boolean =>
-    [...owners].some((i) => unseen(last, points[i] as PlanPoint));
-  const fullCauses = changes.fullBuild.filter((f) => unseenByAny(f.last)).map((f) => f.key);
+  const unseen = (change: ChangedKey<string>, point: PlanPoint): boolean =>
+    change.byRun !== undefined
+      ? point.ordinal < change.byRun
+      : point.mark === null || BigInt(change.last) > BigInt(point.mark);
+  const unseenByAny = (change: ChangedKey<string>): boolean =>
+    [...owners].some((i) => unseen(change, points[i] as PlanPoint));
+  const fullCauses = changes.fullBuild.filter(unseenByAny).map((f) => f.key);
   if (fullCauses.length > 0)
     return { kind: "full", cause: [...new Set(fullCauses)].sort().join("; ") };
   const publicReads = publicTableReads(base);
@@ -281,13 +284,13 @@ export async function planStage(args: {
   for (const i of [...owners].sort((a, b) => a - b)) {
     const point = points[i] as PlanPoint;
     const keys = new Set<ReadKey>();
-    for (const { key, last } of changes.keys) {
-      if (!unseen(last, point)) continue;
+    for (const change of changes.keys) {
+      if (!unseen(change, point)) continue;
+      const key = change.key;
       const pluginHit = pluginTableHit(key, base);
       if (pluginHit !== null) return { kind: "full", cause: pluginHit };
-      if (key.startsWith("pluginTable:")) continue;
-      if (key.startsWith("placeholder:") && now.bakingPlugins.has(key.slice("placeholder:".length)))
-        continue;
+      // A plugin table no render point read reaches the pages that recorded
+      // it: those whose declared sources depend on the plugin's configuration.
       keys.add(key);
       expandKey(key, now, keys);
     }
@@ -358,7 +361,6 @@ export async function planStage(args: {
     keys: 0,
     pageSets: 0,
     clock: 0,
-    bakes: 0,
     observers: 0,
   };
   const add = (pageId: string, reason: PlanReason): void => {
@@ -462,7 +464,7 @@ async function pointOfRecord(
       rec && setFace ? { digest: rec.faceDigest, linkDigest: rec.linkDigest, setFace } : null,
     );
   }
-  return { mark: null, keyFacts: base.keyFacts, changedFaces };
+  return { ordinal: -1, mark: null, keyFacts: base.keyFacts, changedFaces };
 }
 
 /**
@@ -515,8 +517,8 @@ function splitKey(key: ReadKey): [string, string] {
  * the storage broker), else null. Visitors write those tables in
  * `cms_public` and the change journal does not see them, so no key tells
  * the planner the answer changed. (A render point gets no private-files
- * handle at all, `capabilities.ts`; a baked region's visitor data is
- * compared by its bake key, generate.ts.)
+ * handle at all, `capabilities.ts`; visitor rows a declared source shows
+ * are collected into the admin and journaled there, epic #1893.)
  */
 function publicTableReads(base: PlanBase): string | null {
   const hits = Object.values(base.pluginReads)

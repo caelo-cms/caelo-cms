@@ -1,6 +1,7 @@
 <script lang="ts">
   // SPDX-License-Identifier: MPL-2.0
   import type { HTMLTextareaAttributes } from "svelte/elements";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
 
   type Props = HTMLTextareaAttributes & {
@@ -12,8 +13,15 @@
     class: className,
     value = $bindable(),
     ref = $bindable(null),
+    disabled,
     ...rest
   }: Props = $props();
+
+  // Same rule as `Input` (#1950): without a `name`, a textarea driven by its
+  // handler only works with JavaScript and stays disabled until hydration.
+  const off = $derived(
+    !rest.name && (rest.oninput || rest.onchange) ? untilHydrated(disabled) : disabled,
+  );
 </script>
 
 <textarea
@@ -23,5 +31,6 @@
     className,
   )}
   bind:value
+  disabled={off}
   {...rest}
 ></textarea>

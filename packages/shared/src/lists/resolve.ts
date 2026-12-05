@@ -171,11 +171,36 @@ export interface ListPageOptions {
    */
   readonly pagination?: { readonly page: number; readonly pageCount?: number };
   /**
+   * Epic #1893 — a build's page-data regions: for a declared source whose
+   * rows change between releases, the recorder the section pass renders
+   * the source's section through (`template-sections.ts`). Null or absent
+   * for every other name, and in the editor preview.
+   */
+  readonly sourceRegions?: (name: string) => SourceRegionRecorder | null;
+  /**
    * Epic #1872 (#1878) — where a build's render reports what it read: every
    * list, type, page and media lookup, and the filter of every scan over the
    * pages (`build-record/reads.ts`). The editor preview passes none.
    */
   readonly reads?: RenderReadSink;
+}
+
+/**
+ * Epic #1893 — renders one page-data region of a build
+ * (docs/plugin-page-data.md "Regions"). The section pass hands it the
+ * section's template with everything that is not the source's own data
+ * frozen to its value (`{{#name}}…{{/name}}`); the recorder renders it on
+ * its own, exactly as a plugin-data build renders it again from stored
+ * data, and gives back the text the page holds in its place.
+ */
+export interface SourceRegionRecorder {
+  /** The names an entry of the source answers (its fields, `id`, positions): kept in the template. */
+  readonly entryKeys: ReadonlySet<string>;
+  /**
+   * Render `template` as a region. Null when it cannot be one (the
+   * section then renders in place, as without regions).
+   */
+  render(template: string): { readonly key: string; readonly missing: readonly string[] } | null;
 }
 
 /**
@@ -272,6 +297,8 @@ export interface ListPageContext {
    * Null when no installed plugin declares the name.
    */
   pluginSource(name: string): ListFieldResolution | null;
+  /** Epic #1893 — the build's region recorder for declared source `name`, if it has regions. */
+  sourceRegion(name: string): SourceRegionRecorder | null;
   /** Overlay values this page's render refused (also the render-wide ones). */
   overlayIssues(): readonly ListOverlayIssue[];
   /** #1257 — the paginated list this render resolved, or null. */
@@ -1527,6 +1554,16 @@ function createPageContext(
               // #1729 — a value the plugin host refused stays raw and fails.
               const refused = refusedPluginValueMarker(e.values[key]);
               if (refused !== null) return { kind: "failed", marker: refused };
+              // Epic #1893 — a value checked as a date is a date here too,
+              // so `{{submitted_at.formatted}}` reads the site's date format.
+              const owned = pluginValueOf(e.values[key]);
+              if (owned?.origin.type === "date") {
+                return dateValue(
+                  typeof owned.value === "string" ? owned.value : "",
+                  valueEnv,
+                  owned.origin,
+                );
+              }
               return untypedValue(e.values[key]) ?? EMPTY_TEXT;
             }
             return positionValue(key, pos);
@@ -1821,6 +1858,8 @@ function createPageContext(
       if (opts.pluginSources?.[name] === undefined && s.dormant[name] === undefined) return null;
       return fromValue(pluginEntries(name));
     },
+    sourceRegion: (name) =>
+      opts.pluginSources?.[name] === undefined ? null : (opts.sourceRegions?.(name) ?? null),
     overlayIssues: () => [...renderIssues, ...pageIssues],
     pagination: () =>
       paged === null

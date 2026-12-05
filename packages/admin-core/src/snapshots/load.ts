@@ -10,6 +10,7 @@ import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import type { ModuleKind } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { headOverlaySql } from "../draft.js";
+import { type ModuleOriginColumns, moduleOriginOf } from "./module-origin.js";
 import type {
   ContentInstanceState,
   ModuleState,
@@ -28,9 +29,10 @@ export async function loadModuleState(
   moduleId: string,
 ): Promise<ModuleState | null> {
   const rows = (await tx.execute(sql`
-    SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at
+    SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at,
+           source_plugin_id::text AS source_plugin_id, source_template, source_version, source_digest
     FROM modules WHERE id = ${moduleId}::uuid LIMIT 1
-  `)) as unknown as {
+  `)) as unknown as (ModuleOriginColumns & {
     slug: string;
     display_name: string;
     description: string;
@@ -41,7 +43,7 @@ export async function loadModuleState(
     js: string;
     fields: unknown;
     deleted_at: string | Date | null;
-  }[];
+  })[];
   const r = rows[0];
   if (!r) return null;
   const rawFields = r.fields;
@@ -59,6 +61,7 @@ export async function loadModuleState(
     js: r.js,
     fields: Array.isArray(rawFields) ? (rawFields as unknown[]) : [],
     deletedAt: iso(r.deleted_at),
+    origin: moduleOriginOf(r),
   };
 }
 

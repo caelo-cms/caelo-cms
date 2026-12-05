@@ -152,13 +152,13 @@ const handles = (prefix, names) => {
   }
   return ObjectFreeze(out);
 };
-const QUERY_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
+const ROW_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
 // #1659 — upsert is private storage only. Its call is checked like a
 // compare-and-swap (no undefined), so options left out stay out of the call.
 const adminQueryHandle = () => {
   const out = {};
-  for (let i = 0; i < QUERY_METHODS.length; i++) {
-    const name = QUERY_METHODS[i];
+  for (let i = 0; i < ROW_METHODS.length; i++) {
+    const name = ROW_METHODS[i];
     out[name] = (...args) => rpc("adminQuery." + name, ...args);
   }
   out.upsert = (table, key, values, options) => options === undefined
@@ -192,6 +192,7 @@ const adminQueryHandle = () => {
     ? rpc("adminQuery.upsertMany", table, rows)
     : rpc("adminQuery.upsertMany", table, rows, options);
   out.deleteMany = (table, ids) => rpc("adminQuery.deleteMany", table, ids);
+  out.collectNow = (table) => rpc("adminQuery.collectNow", table);
   return ObjectFreeze(out);
 };
 // Epic #1644 — config.entities answers entry pairs (JSON has no Map), and
@@ -260,7 +261,6 @@ let buffer = "";
 const execute = async (message) => {
   if (NumberIsFinite(message.callLimit)) callLimit = message.callLimit;
   const ctx = ObjectFreeze({
-    query: handles("query", QUERY_METHODS),
     ...(message.hasAdminQuery ? { adminQuery: adminQueryHandle() } : {}),
     ...(message.hasImages ? { images: handles("images", ["describe", "get", "generate", "edit", "transform"]) } : {}),
     ...(message.hasFonts ? { fonts: handles("fonts", ["find", "inspect", "resolve", "readChunk"]) } : {}),
@@ -272,9 +272,9 @@ const execute = async (message) => {
     ...(message.hasConfig ? { config: configHandle() } : {}),
     ...(message.collections && message.collections.length > 0 ? { collections: collectionsOf(message.collections) } : {}),
     ...(message.hasChatTools ? { chatTools: ObjectFreeze({ run: (conversation, tool, input, opts) => rpc("chatTools.run", conversation, tool, input, opts || {}) }) } : {}),
-    // #1729 — no send: a runtime-installed plugin mails only its templates.
     ...(message.hasAi ? { ai: handles("ai", ["complete", "generateObject"]) } : {}),
-    ...(message.hasEmail ? { email: handles("email", ["queue", "unsubscribeLink"]) } : {}),
+    // #1735 — send takes one of the plugin's declared mails only (the host checks it).
+    ...(message.hasEmail ? { email: handles("email", ["send"]) } : {}),
     api: handles("api", ["list", "get"]),
     captcha: handles("captcha", ["requireProof"]),
     theme: ObjectFreeze(message.theme), visitor: ObjectFreeze(message.visitor),
@@ -286,7 +286,6 @@ const execute = async (message) => {
     const names = message.args.operations;
     for (let i = 0; i < names.length; i++)
       if (typeof plugin.operations?.[names[i]] !== "function") throw new ErrorCtor("SandboxOperationNotDeclared: " + names[i]);
-    if (message.args.hasStaticRender && typeof plugin.staticRender !== "function") throw new ErrorCtor("SandboxStaticRenderMissing");
     if ((message.args.hasOnActivate === true) !== (typeof plugin.onActivate === "function")) throw new ErrorCtor("SandboxOnActivateMismatch: the manifest's hasOnActivate must say whether the definition has an onActivate");
     // #1729 — each composition point the manifest announces must name an
     // operation of the definition, and the definition answers no other.
@@ -302,8 +301,7 @@ const execute = async (message) => {
     return;
   }
   let handler;
-  if (message.operation === "$staticRender") handler = plugin.staticRender;
-  else if (message.operation === "$onActivate") handler = plugin.onActivate;
+  if (message.operation === "$onActivate") handler = plugin.onActivate;
   else if (ObjectHasOwn(RESERVED, message.operation)) {
     const key = RESERVED[message.operation][0];
     handler = typeof plugin[key] === "string" && ObjectHasOwn(plugin.operations, plugin[key]) && plugin.operations[plugin[key]];

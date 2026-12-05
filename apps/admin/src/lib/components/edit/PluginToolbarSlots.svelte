@@ -18,6 +18,7 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import { Popover, PopoverContent, PopoverTrigger } from "#lib/components/ui/popover/index.js";
   import { PANEL_ICONS } from "#lib/components/plugin-panels/panel-icons.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { type EditorToolbarSlot, promptText, splitToolbarSlots } from "#lib/plugin-toolbar.js";
   import { cn } from "#lib/utils.js";
   import { askInChat } from "./ask-in-chat.js";
@@ -90,6 +91,7 @@
               {#if linked}
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   class="flex w-full items-center gap-3 rounded px-2 py-1.5 text-left text-sm hover:bg-accent"
                   title="Open this page in the editor"
                   data-testid="plugin-toolbar-entry"

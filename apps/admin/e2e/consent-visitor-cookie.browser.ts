@@ -156,6 +156,23 @@ async function decide(page: Page, control: string): Promise<void> {
   await recorded;
 }
 
+/**
+ * Withdraw consent with a banner control on a page where something the
+ * consent allowed already runs (the ratings script after functional
+ * consent): the runtime records the decision with a keepalive call and
+ * reloads the page at once (runtime.ts), so the call's answer never
+ * reaches the page. Waits for the call to go out and for the reload.
+ */
+async function withdraw(page: Page, control: string): Promise<void> {
+  const sent = page.waitForRequest((r) =>
+    r.url().endsWith("/api/plugin/consent-manager/record_consent"),
+  );
+  const reloaded = page.waitForEvent("load");
+  await page.locator(`[data-consent-banner] ${control}`).click();
+  await sent;
+  await reloaded;
+}
+
 /** Tick exactly `categories` in the banner and save, waiting for the record call. */
 async function grantOnly(page: Page, categories: string[]): Promise<void> {
   for (const key of ["functional", "analytics"]) {
@@ -281,7 +298,8 @@ for (const firebaseRewrite of [false, true]) {
 
       await page.locator("[data-consent-open]").click();
       await expect(page.locator("[data-consent-banner]")).toBeVisible();
-      await decide(page, "[data-consent-reject-all]");
+      // The ratings script runs now: the withdrawal reloads the page.
+      await withdraw(page, "[data-consent-reject-all]");
       await expect.poll(async () => await visitorCookie(context)).toBeUndefined();
     });
   });

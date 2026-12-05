@@ -2,20 +2,21 @@
 
 /**
  * Issue #634 — the visitor paths that failed for every visitor once the
- * gateway ran as `gateway_role` (#613):
- *
- *   1. comments `list_approved` — `ctx.cms.call("comment_archive.list_for_page")`
- *      hit an empty operation registry.
- *   2. comments `submit` — `ctx.captcha.requireProof` accepted only the
- *      literal "dev" token in production, so a visitor whose proof the
- *      gateway had verified was still refused.
+ * gateway ran as `gateway_role` (#613): comments `submit`, whose
+ * `ctx.captcha.requireProof` accepted only the literal "dev" token in
+ * production, so a visitor whose proof the gateway had verified was still
+ * refused.
  *
  * Drives each path through `handleRequest` exactly as production wires it
- * since #635: public_role on cms_public and no cms_admin login at all, the
- * registry from `registerGatewayOperations`, the real comments plugin
- * attached by the dispatch-only host, approved comments read from what the
- * admin publishes. The adversarial block proves only approved comments
- * cross, and the public side cannot rewrite them.
+ * since #635: public_role on cms_public and no cms_admin login at all, an
+ * operation registry with no core operation, the real comments plugin
+ * attached by the dispatch-only host.
+ *
+ * Epic #1893 — comments 2.0 (manifest format 2): a visitor's comment lands
+ * in the outside twin of the plugin's collect table, the gateway can read
+ * none back, and the admin collects it into the moderation queue. The
+ * approved comments are page data in the HTML: the visitor read
+ * `list_approved` and core's published comment set are gone (#1895).
  *
  * Core A/B testing is gone (epic #676, migration 0259): the gateway serves
  * no `/api/variant*` route and its registry holds no experiment operation.
@@ -24,6 +25,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   drainProjectionOnce,
+  registerAdminOps,
   releaseProjectionForTests,
   stagingPublicAdapter,
 } from "@caelo-cms/admin-core";
@@ -31,7 +33,8 @@ import commentsPlugin from "@caelo-cms/plugin-comments";
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
+  collectNow,
+  registerCollectOps,
   resetDispatchOnlyHost,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
@@ -66,6 +69,7 @@ const P = "t634";
 let adminAdapter: DatabaseAdapter;
 let gatewayAdapter: DatabaseAdapter;
 let pageId = "";
+let commentsId = "";
 let savedCaptcha: { provider: string; prefix: string } | null = null;
 
 async function asAdmin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
@@ -84,7 +88,6 @@ async function cleanup(): Promise<void> {
   resetPluginHost();
   resetDispatchOnlyHost();
   await asAdmin(async (tx) => {
-    await tx`DELETE FROM comment_archive WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${P}-%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${P}-%`}`;
     await tx`DELETE FROM audit_events WHERE actor_id IN (
       SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = 'comments'))`;
@@ -92,11 +95,14 @@ async function cleanup(): Promise<void> {
     await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = 'comments')`;
     await tx`DELETE FROM plugins WHERE slug = 'comments'`;
   });
-  const pub = new SQL(PUBLIC_ADMIN_URL as string);
-  try {
-    await pub.unsafe("DROP SCHEMA IF EXISTS plugin_comments CASCADE");
-  } finally {
-    await pub.end();
+  await asAdmin((tx) => tx.unsafe("DROP SCHEMA IF EXISTS plugin_comments CASCADE"));
+  for (const url of [PUBLIC_ADMIN_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    const pub = new SQL(url as string);
+    try {
+      await pub.unsafe("DROP SCHEMA IF EXISTS plugin_comments CASCADE");
+    } finally {
+      await pub.end();
+    }
   }
 }
 
@@ -177,13 +183,26 @@ beforeAll(async () => {
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
   });
+  // The admin's operations: they set the module template check the
+  // loader runs on comments' template.
+  const adminRegistry = new OperationRegistry();
+  registerAdminOps(adminRegistry);
   const adminReport = await bootstrap({
-    infra: { adapter: adminAdapter, registry: new OperationRegistry() },
+    infra: {
+      adapter: adminAdapter,
+      stagingAdapter: STAGING_ADAPTER,
+      registry: adminRegistry,
+    },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: commentsPlugin }],
   });
   expect(adminReport.failed).toEqual([]);
+  commentsId = (
+    (await asAdmin((tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'comments'`)) as {
+      id: string;
+    }[]
+  )[0]?.id as string;
   resetPluginHost();
 
   await asAdmin(async (tx) => {
@@ -204,19 +223,15 @@ beforeAll(async () => {
       VALUES (${`${P}-page`}, 'Comments page', ${tpl.id}::uuid, ${`/${P}-page`}, true)
       RETURNING id::text AS id`) as { id: string }[];
     pageId = page?.id ?? "";
-    await tx`
-      INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-      VALUES (gen_random_uuid(), ${pageId}::uuid, 'Ada', 'Lovely post', 'approved', now() - interval '1 hour'),
-             (gen_random_uuid(), ${pageId}::uuid, 'Spammer', 'buy now', 'spam', now()),
-             (gen_random_uuid(), ${pageId}::uuid, 'Troll', 'rejected text', 'rejected', now())`;
   });
-  // The migration job / admin boot publish (#635), approved comments included.
+  // The migration job / admin boot publish (#635).
   await registerTestLiveOrigin(ADMIN_URL as string);
   // #1329 — the registry follows the release: published once released.
   await releaseProjectionForTests(
     adminAdapter,
     STAGING_ADAPTER,
-    new Map([[commentsPlugin.slug, commentsPlugin.visitorProjection ?? null]]),
+    // Format 2: comments publishes no table of its own.
+    new Map([[commentsPlugin.slug, null]]),
   );
 
   // --- Gateway side: production wiring. ---
@@ -231,7 +246,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();
@@ -267,81 +281,28 @@ describe("core A/B testing is gone (epic #676)", () => {
   });
 });
 
-describe("comments list_approved through the gateway (#634)", () => {
-  it("returns the approved comments and nothing else", async () => {
+describe("comments 2.0 has no visitor read (epic #1893)", () => {
+  it("refuses the former list_approved: the approved comments are in the page's HTML", async () => {
     const r = await handleRequest(post("/api/plugin/comments/list_approved", { pageId }));
-    await expectStatus(r, 200);
-    const comments = ((await r.json()) as { data: { comments: { author_name: string }[] } }).data
-      .comments;
-    expect(comments.map((c) => c.author_name)).toEqual(["Ada"]);
-  });
-
-  it("pages a long thread with the cursor it hands out, and refuses a forged one (#1169)", async () => {
-    await asAdmin(async (tx) => {
-      await tx`
-        INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-        SELECT gen_random_uuid(), ${pageId}::uuid, 'Reader', 'A long thread', 'approved', now()
-        FROM generate_series(1, 55)`;
-    });
-    await publish();
-    interface Page {
-      data: { comments: { author_name: string }[]; nextCursor: unknown };
-    }
-    const first = await handleRequest(post("/api/plugin/comments/list_approved", { pageId }));
-    await expectStatus(first, 200);
-    const top = ((await first.json()) as Page).data;
-    expect(top.comments).toHaveLength(50);
-    expect(top.nextCursor).not.toBeNull();
-
-    const second = await handleRequest(
-      post("/api/plugin/comments/list_approved", { pageId, before: top.nextCursor }),
-    );
-    await expectStatus(second, 200);
-    const rest = ((await second.json()) as Page).data;
-    expect(rest.comments.map((c) => c.author_name).sort()).toEqual([
-      "Ada",
-      ...Array.from({ length: 5 }, () => "Reader"),
-    ]);
-    expect(rest.nextCursor).toBeNull();
-
-    const forged = await handleRequest(
-      post("/api/plugin/comments/list_approved", {
-        pageId,
-        before: { archivedAt: "'; DROP TABLE published_comments; --", id: pageId },
-      }),
-    );
-    await expectStatus(forged, 400);
-
-    await asAdmin(async (tx) => {
-      await tx`DELETE FROM comment_archive WHERE author_name = 'Reader' AND page_id = ${pageId}::uuid`;
-    });
-    await publish();
-  });
-
-  it("a moderation in the admin reaches the gateway through the outbox", async () => {
-    await asAdmin(async (tx) => {
-      await tx`
-        INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-        VALUES (gen_random_uuid(), ${pageId}::uuid, 'Grace', 'Approved later', 'approved', now())`;
-    });
-    await publish();
-    const r = await handleRequest(post("/api/plugin/comments/list_approved", { pageId }));
-    const comments = ((await r.json()) as { data: { comments: { author_name: string }[] } }).data
-      .comments;
-    // Newest approval first (#1169).
-    expect(comments.map((c) => c.author_name)).toEqual(["Grace", "Ada"]);
-    await asAdmin(async (tx) => {
-      await tx`DELETE FROM comment_archive WHERE author_name = 'Grace' AND page_id = ${pageId}::uuid`;
-    });
-    await publish();
-    const after = await handleRequest(post("/api/plugin/comments/list_approved", { pageId }));
-    expect(
-      ((await after.json()) as { data: { comments: { author_name: string }[] } }).data.comments.map(
-        (c) => c.author_name,
-      ),
-    ).toEqual(["Ada"]);
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(r.status).toBeLessThan(500);
+    expect(await r.text()).not.toContain("Lovely post");
   });
 });
+
+/** The outside twin's rows of the collect table, read as the publisher (never the gateway). */
+async function outsideComments(): Promise<Record<string, unknown>[]> {
+  const conn = new SQL(PUBLIC_ADMIN_URL as string);
+  try {
+    return (await conn.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      await tx`SELECT set_config('caelo.plugin_id', ${commentsId}, true)`;
+      return tx`SELECT * FROM plugin_comments.comments ORDER BY created_at`;
+    })) as Record<string, unknown>[];
+  } finally {
+    await conn.end();
+  }
+}
 
 describe("comments submit: ctx.captcha.requireProof follows the gateway's verdict (#634)", () => {
   it("succeeds for a visitor whose proof the gateway verified", async () => {
@@ -357,6 +318,38 @@ describe("comments submit: ctx.captcha.requireProof follows the gateway's verdic
     );
     await expectStatus(r, 200);
     expect(((await r.json()) as { data: { status: string } }).data.status).toBe("pending");
+    // Epic #1893 — outside, the row holds what the visitor wrote and nothing else.
+    const outside = await outsideComments();
+    expect(outside).toHaveLength(1);
+    expect(outside[0]).toMatchObject({
+      page_id: pageId,
+      author_name: "Grace",
+      content: "Great read",
+    });
+    expect(Object.keys(outside[0] ?? {})).not.toContain("status");
+  });
+
+  it("is collected into the admin's moderation queue as a live comment without a decision (epic #1893)", async () => {
+    const registry = new OperationRegistry();
+    registerCollectOps(registry);
+    const decl = commentsPlugin.tables?.comments;
+    if (!decl) throw new Error("comments declares no comments table");
+    const r = await collectNow(
+      { adapter: adminAdapter, stagingAdapter: STAGING_ADAPTER, registry },
+      { pluginId: commentsId, slug: "comments" },
+      "comments",
+      decl,
+      "comments",
+    );
+    expect(r.collected).toBe(1);
+    expect(await outsideComments()).toEqual([]);
+    const rows = await asAdmin(async (tx) => {
+      await tx`SELECT set_config('caelo.plugin_id', ${commentsId}, true)`;
+      return tx`SELECT author_name, content, status, environment FROM plugin_comments.comments`;
+    });
+    expect(rows).toEqual([
+      { author_name: "Grace", content: "Great read", status: null, environment: "live" },
+    ]);
   });
 
   it("refuses a submission without a proof, even with the old 'dev' token", async () => {
@@ -425,32 +418,23 @@ describe("only approved comments cross to the public side (#634, #635, adversari
     }
   }
 
-  it("sees the approved comment only, and cannot write the published set", async () => {
-    const rows = await attempt(
-      sql`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid`,
-      "plugin",
+  it("reads no comment of the plugin's collect table back and cannot set a status (epic #1893)", async () => {
+    expect(await attempt(sql`SELECT content FROM plugin_comments.comments`, "plugin")).toMatch(
+      /permission denied/,
     );
-    expect(rows).toEqual([{ author_name: "Ada" }]);
     expect(
       await attempt(
-        sql`INSERT INTO published_comments (id, public_row_id, page_id, author_name, content, submitted_at, archived_at)
-            VALUES (gen_random_uuid(), gen_random_uuid(), ${pageId}::uuid, 'x', 'y', now(), now())`,
+        sql`INSERT INTO plugin_comments.comments (page_id, author_name, content, status)
+            VALUES (${pageId}::uuid, 'x', 'y', 'approved')`,
         "plugin",
       ),
-    ).toMatch(/permission denied/);
-    expect(await attempt(sql`UPDATE published_comments SET content = 'x'`, "plugin")).toMatch(
+    ).toMatch(/permission denied|does not exist/);
+    expect(await attempt(sql`DELETE FROM plugin_comments.comments`, "plugin")).toMatch(
       /permission denied/,
     );
   });
 
   it("there is no authoring table to reach on its connection", async () => {
     expect(await attempt(sql`SELECT id FROM pages LIMIT 1`)).toMatch(/does not exist/);
-    expect(await attempt(sql`SELECT id FROM comment_archive LIMIT 1`)).toMatch(/does not exist/);
-  });
-
-  it("the registry holds only the gateway's operations — a plugin cannot reach the archive write", async () => {
-    const registry = new OperationRegistry();
-    registerGatewayOperations(registry);
-    expect([...registry.names()].sort()).toEqual(["comment_archive.list_for_page"]);
   });
 });

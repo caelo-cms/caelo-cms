@@ -719,7 +719,7 @@ async function loadPluginValues(
           if (state) return state.deletedAt ? undefined : state.values[loc.column];
         }
         // Identifiers: the schema is checked above, the table against the
-        // plugin's declared adminSchema and the identifier pattern
+        // plugin's declared tables and the identifier pattern
         // (collectPluginLinkLocations); the column is a bound parameter.
         const rowScope = branchId
           ? sql`(t."caelo_chat_branch_id" IS NULL OR t."caelo_chat_branch_id" = ${branchId}::uuid)`

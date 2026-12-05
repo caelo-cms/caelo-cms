@@ -394,7 +394,7 @@ const moduleUpdateItem = moduleUpdateSchema
   .strict()
   .refine((v) => Object.keys(v).some((k) => k !== "moduleId" && k !== "bindThemeLiterals"), {
     message:
-      "this item changes nothing: pass what to change (html, css, js, fields, displayName, description, kind or type). list_modules shows the modules; add_module creates a new one.",
+      "this item changes nothing: pass what to change (html, css, js, fields, displayName, description, kind, type or followsTemplateVersion). list_modules shows the modules; add_module creates a new one.",
   });
 const moduleUpdateInput = z.object({ items: z.array(moduleUpdateItem).min(1).max(200) }).strict();
 type ModuleUpdateInput = z.infer<typeof moduleUpdateInput>;
@@ -458,6 +458,7 @@ export const updateModulesManyTool: ToolDefinitionWithHandler<ModuleUpdateInput>
     "- KEEP METADATA FRESH: update `description` + `kind` when a module's purpose drifts (`list_modules` relies on them).",
     '- `fields` is the WHOLE list (omitted fields are dropped): read it first with `read_content` `field:"fields"` and pass every field. A field passed without `default` keeps its stored one.',
     "- Items apply independently: a failed item (not found, draft conflict, invalid field) is reported with its reason, the rest commits; nothing updated -> error. One snapshot per module.",
+    "- UPDATE OFFERED on a copy (`list_module_templates`): set `followsTemplateVersion: true` on its item once you merged the plugin's newer template in, or alone to keep the copy as it is; either clears the offer.",
     INTERNAL_LINK_CONTRACT,
   ].join("\n"),
   schema: moduleUpdateInput,
@@ -493,6 +494,12 @@ export const updateModulesManyTool: ToolDefinitionWithHandler<ModuleUpdateInput>
             bindThemeLiterals: {
               type: "boolean",
               description: MODULE_BIND_THEME_LITERALS_DESCRIPTION,
+            },
+            followsTemplateVersion: {
+              type: "boolean",
+              enum: [true],
+              description:
+                "Only `true`, only for a copy of a plugin's module template: the copy now follows the plugin's current template version (the server reads it), which clears its UPDATE OFFERED. Refused for a module that is no copy or whose plugin does not run.",
             },
           },
         },
@@ -562,8 +569,11 @@ export const updateModulesManyTool: ToolDefinitionWithHandler<ModuleUpdateInput>
       const kept = keptDefaults.get(item.moduleId);
       const keptNote =
         kept && kept.length > 0 ? ` Kept the stored default of: ${kept.join(", ")}.` : "";
+      const followNote = item.followsTemplateVersion
+        ? " It now follows its plugin's current template; the update offer is cleared."
+        : "";
       lines.push(
-        `- ${item.moduleId}: updated${keptNote}${notes}${extracted && extracted.length > 0 ? extractedFieldsHint(extracted) : ""}`,
+        `- ${item.moduleId}: updated${followNote}${keptNote}${notes}${extracted && extracted.length > 0 ? extractedFieldsHint(extracted) : ""}`,
       );
     }
     const summary = `Updated ${v.updated} of ${input.items.length} module(s) (notFound=${notFound.size}, failed=${v.failed.length}).`;

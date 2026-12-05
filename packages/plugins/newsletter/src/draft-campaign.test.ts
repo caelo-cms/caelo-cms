@@ -27,7 +27,7 @@ function harness(opts: { delegated?: boolean; aiText?: string; withAi?: boolean 
         };
   const ctx = {
     invocation: { origin: "chat", actorId: "a", aiDelegated: opts.delegated },
-    query: {
+    adminQuery: {
       insert: async (_t: string, row: Record<string, unknown>) => {
         state.inserts.push(row);
         return { id: "camp-1" };
@@ -82,6 +82,20 @@ describe("draft_campaign", () => {
     await expect(run(ctx, { ...base, bodyHtml: "   " })).rejects.toThrow();
     await expect(run(ctx, { ...base, bodyHtml: "x".repeat(100_001) })).rejects.toThrow();
     await expect(run(ctx, { ...base, bodyHtml: 7 })).rejects.toThrow();
+    expect(state.inserts).toHaveLength(0);
+  });
+
+  it("refuses a body the campaign mail would refuse, naming the rule (epic #1893)", async () => {
+    const { ctx, state } = harness({ delegated: true });
+    await expect(
+      run(ctx, { ...base, bodyHtml: "<p>Hi</p><script>alert(1)</script>" }),
+    ).rejects.toThrow(/draft_campaign: the campaign body breaks the mail HTML rules \(.*script/);
+    expect(state.inserts).toHaveLength(0);
+  });
+
+  it("refuses an AI draft that breaks the mail rules instead of saving it", async () => {
+    const { ctx, state } = harness({ aiText: "<style>p{}</style><p>Sale</p>" });
+    await expect(run(ctx, base)).rejects.toThrow("mail HTML rules");
     expect(state.inserts).toHaveLength(0);
   });
 

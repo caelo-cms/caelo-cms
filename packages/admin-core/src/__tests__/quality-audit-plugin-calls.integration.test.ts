@@ -94,7 +94,8 @@ const slowPluginAt = (version: string) =>
     slug: SLUG,
     version,
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     siteAuditOperation: "site_audit",
     operations: {
       site_audit: async () => {
@@ -127,9 +128,15 @@ const readerPlugin = definePlugin({
   slug: READER,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { notes: { body: "text" } },
-  requestedCapabilities: ["cms_admin_schema"],
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: [],
   siteAuditOperation: "site_audit",
   operations: {
     site_audit: async (ctx: unknown) => {

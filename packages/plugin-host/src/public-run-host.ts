@@ -4,46 +4,63 @@
  * #1340 (epic #763 E2-B) — the host executes a public operation's declared
  * `run` (SDK `./public-run.ts`); no plugin code answers a visitor.
  *
- * The context is the visitor call's (capabilities.ts): `ctx.query` reaches
- * only the operation's declared reads and writes on the plugin's own
- * public tables, under Postgres grants generated from the table kinds, and
- * `ctx.adminQuery` (where granted) only the admin data the plugin publishes
- * (`visitorProjection`). So a run can do no more than its declaration
- * says, and the declaration no more than the kinds allow.
+ * The context is the visitor call's (capabilities.ts, `PublicRunContext`):
+ * `ctx.query` reaches only the operation's declared reads and writes on the
+ * outside twins of the plugin's tables, under Postgres grants generated
+ * from each table's direction, and `ctx.adminQuery` only the released rows
+ * of its `publish: { when: "release" }` tables. So a run can do no more
+ * than its declaration says, and the declaration no more than the
+ * directions allow.
  *
  * A refusal the declaration words (a failed check) is a
  * `PublicOperationError` (422); anything else is a failure (500), whose
  * text the visitor never sees (public-contract.ts `visitorSafeResult`).
+ *
+ * Epic #1893 — after a visitor's write that stored a row or ran a block,
+ * the visitor-write hooks run before the answer (`visitor-write-hooks.ts`).
+ *
+ * Epic #1893 — each table's direction decides where a run reads it: a
+ * publish release table from the released rows (`ctx.adminQuery`), a
+ * publish-now or both table from its outside twin (`ctx.query`). An
+ * insert's values are checked against their declared kinds first, and a
+ * `fields` column against its released definition row, so a visitor gets a
+ * refusal instead of a database error. The blocks are
+ * `visitor-auth-tables.ts` and `opt-in-tables.ts` (which also serves the
+ * signed unsubscribe link); the mails a block names ride on the hook
+ * event.
  */
 
 import {
   isEmailAddress,
   matchesDropPattern,
-  type PluginContextTier1,
+  type PluginQuery,
+  type PluginTables,
   type PublicAnswer,
-  type PublicBlock,
   type PublicCheck,
   type PublicOperationDef,
   PublicOperationError,
   type PublicRun,
   type PublicValueRef,
+  tableDirectionKind,
 } from "@caelo-cms/plugin-sdk";
-import { COMMENT_THREAD_BLOCKS } from "./public-blocks/comment-thread.js";
-import { MAIL_BLOCKS } from "./public-blocks/mail-blocks.js";
-import { VISITOR_AUTH_BLOCKS } from "./public-blocks/visitor-auth.js";
+import { OPT_IN_TABLE_BLOCKS } from "./public-blocks/opt-in-tables.js";
+import {
+  type TablesBlockFn,
+  VISITOR_AUTH_TABLE_BLOCKS,
+} from "./public-blocks/visitor-auth-tables.js";
+import type { PublicRunContext } from "./public-run-context.js";
 import { publishedVisitorConfig } from "./published-visitor-config.js";
+import { tableValueProblem } from "./tables/definition.js";
+import {
+  type BlockMail,
+  runVisitorWriteHooks,
+  type VisitorInsertedRow,
+} from "./visitor-write-hooks.js";
 
-type BlockFn = (
-  ctx: PluginContextTier1,
-  args: unknown,
-  options: Readonly<Record<string, unknown>>,
-) => Promise<unknown>;
-
-/** Every core building block, by name (the SDK's `PUBLIC_BLOCKS`). */
-const BLOCKS: Readonly<Record<PublicBlock, BlockFn>> = {
-  ...VISITOR_AUTH_BLOCKS,
-  ...MAIL_BLOCKS,
-  ...COMMENT_THREAD_BLOCKS,
+/** Every core building block, by name. */
+const TABLE_BLOCKS: Readonly<Record<string, TablesBlockFn>> = {
+  ...VISITOR_AUTH_TABLE_BLOCKS,
+  ...OPT_IN_TABLE_BLOCKS,
 };
 
 /** Sentinel: an optional input field that is absent leaves its column out. */
@@ -58,7 +75,7 @@ function inputAt(args: unknown, field: string): unknown {
   return at;
 }
 
-function resolve(ref: PublicValueRef, args: unknown, ctx: PluginContextTier1): unknown {
+function resolve(ref: PublicValueRef, args: unknown, ctx: PublicRunContext): unknown {
   switch (ref.from) {
     case "input": {
       const v = inputAt(args, ref.field);
@@ -87,7 +104,7 @@ function resolve(ref: PublicValueRef, args: unknown, ctx: PluginContextTier1): u
 function resolveAll(
   refs: Readonly<Record<string, PublicValueRef>>,
   args: unknown,
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [column, ref] of Object.entries(refs)) {
@@ -105,14 +122,24 @@ function answerOf(answer: PublicAnswer, insertedId: string | null): Record<strin
   return out;
 }
 
-function sourceQuery(ctx: PluginContextTier1, of: "schema" | "adminSchema") {
-  if (of === "schema") return ctx.query;
-  if (!ctx.adminQuery) {
-    throw new Error(
-      "public run: a check reads published admin data, but this call has no admin data handle (the plugin needs cms_admin_schema)",
-    );
-  }
-  return ctx.adminQuery;
+/** Where a run reads a table: by its direction. */
+type Reader = (table: string) => PluginQuery;
+
+/** The reader of one call: the released rows or the outside twin, by the table's direction. */
+function readerOf(ctx: PublicRunContext, tables: PluginTables): Reader {
+  const released = (): PluginQuery => {
+    if (!ctx.adminQuery) {
+      throw new Error(
+        "public run: a check reads released admin data, but this call has no handle on it",
+      );
+    }
+    return ctx.adminQuery;
+  };
+  return (table) => {
+    const decl = tables[table];
+    if (!decl) throw new Error(`public run: "${table}" is not declared in tables`);
+    return tableDirectionKind(decl) === "publish-release" ? released() : ctx.query;
+  };
 }
 
 interface FormField {
@@ -180,7 +207,7 @@ function checkFormValue(f: FormField, v: unknown): void {
   }
 }
 
-async function runCheck(check: PublicCheck, args: unknown, ctx: PluginContextTier1): Promise<void> {
+async function runCheck(check: PublicCheck, args: unknown, read: Reader): Promise<void> {
   const value = inputAt(args, check.field);
   switch (check.check) {
     case "not-blank":
@@ -188,35 +215,51 @@ async function runCheck(check: PublicCheck, args: unknown, ctx: PluginContextTie
         throw new PublicOperationError(check.refusal);
       return;
     case "equals-row": {
-      const rows = await sourceQuery(ctx, check.source.of).list(check.source.table, { limit: 1 });
+      const rows = await read(check.source.table).list(check.source.table, { limit: 1 });
       if (!rows[0] || rows[0][check.column] !== value)
         throw new PublicOperationError(check.refusal);
       return;
     }
     case "all-in": {
       if (!Array.isArray(value)) throw new PublicOperationError(check.refusal);
-      const rows = await sourceQuery(ctx, check.source.of).list(check.source.table, {
-        limit: 1000,
-      });
+      const rows = await read(check.source.table).list(check.source.table, { limit: 1000 });
       const known = new Set(rows.map((r) => r[check.column]));
       if (!value.every((v) => known.has(v))) throw new PublicOperationError(check.refusal);
       return;
     }
-    case "form-fields": {
-      const key = inputAt(args, check.keyField);
-      const rows = await sourceQuery(ctx, check.source.of).list(check.source.table, {
-        [check.keyColumn]: key,
-        limit: 1,
-      });
-      if (!rows[0]) throw new PublicOperationError(check.missing);
-      const fields = formFieldsOf(rows[0][check.definitionColumn]);
-      const data = (value ?? {}) as Record<string, unknown>;
-      const byName = new Map(fields.map((f) => [f.name, f]));
-      for (const name of Object.keys(data))
-        if (!byName.has(name)) throw new PublicOperationError(`this form has no field "${name}"`);
-      for (const f of fields) checkFormValue(f, data[f.name]);
-      return;
-    }
+  }
+}
+
+/** Answers against their field definitions: no unknown field, each value as its field takes it. */
+function checkAnswers(fields: readonly FormField[], value: unknown): void {
+  const data = (value ?? {}) as Record<string, unknown>;
+  const byName = new Map(fields.map((f) => [f.name, f]));
+  for (const name of Object.keys(data))
+    if (!byName.has(name)) throw new PublicOperationError(`this form has no field "${name}"`);
+  for (const f of fields) checkFormValue(f, data[f.name]);
+}
+
+/**
+ * An insert's values against their declared kinds, and each `fields`
+ * column against the released definition its `rowKey` names.
+ */
+async function checkInsertValues(
+  tables: PluginTables,
+  table: string,
+  values: Readonly<Record<string, unknown>>,
+  read: Reader,
+): Promise<void> {
+  const decl = tables[table];
+  if (!decl) throw new Error(`public run: "${table}" is not declared in tables`);
+  const problem = tableValueProblem(table, decl, values);
+  if (problem) throw new PublicOperationError(problem);
+  for (const [column, spec] of Object.entries(decl.columns)) {
+    if (typeof spec === "string" || !("fields" in spec) || !(column in values)) continue;
+    const f = spec.fields;
+    const key = values[f.rowKey];
+    const rows = await read(f.table).list(f.table, { [f.key]: key, limit: 1 });
+    if (!rows[0]) throw new PublicOperationError(`${table}.${column}: this form is not published`);
+    checkAnswers(formFieldsOf(rows[0][f.definition]), values[column]);
   }
 }
 
@@ -225,50 +268,74 @@ function honeypotTripped(args: unknown, field: string): boolean {
   return typeof v === "string" && v.trim() !== "";
 }
 
+/**
+ * What a run did: its answer, and whether it wrote. `inserted` is the row
+ * an insert stored as a real submission; a honeypot row is spam and never
+ * counts as one.
+ */
+interface RunOutcome {
+  readonly answer: unknown;
+  readonly wrote: boolean;
+  readonly inserted: VisitorInsertedRow | null;
+  readonly blockMails: readonly BlockMail[];
+}
+
+const NOTHING_WRITTEN = { wrote: false, inserted: null, blockMails: [] } as const;
+
 async function runInsert(
   run: Extract<PublicRun, { action: "insert" }>,
   args: unknown,
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   pluginId: string | undefined,
-): Promise<unknown> {
+  tables: PluginTables,
+): Promise<RunOutcome> {
+  const read = readerOf(ctx, tables);
   if (run.honeypot && honeypotTripped(args, run.honeypot.field)) {
     // Same answer as a real submission: the bot learns nothing.
-    if (run.honeypot.store === "nothing") return answerOf(run.honeypot.answer, null);
+    if (run.honeypot.store === "nothing")
+      return { answer: answerOf(run.honeypot.answer, null), ...NOTHING_WRITTEN };
     const row = {
       ...resolveAll(run.values, args, ctx),
       ...resolveAll(run.honeypot.values ?? {}, args, ctx),
     };
+    await checkInsertValues(tables, run.table, row, read);
     const r = await ctx.query.insert(run.table, row);
-    return answerOf(run.honeypot.answer, r.id);
+    return { answer: answerOf(run.honeypot.answer, r.id), ...NOTHING_WRITTEN };
   }
   if (run.onlyIf && "config" in run.onlyIf) {
     // The released value; none readable here (or not released yet) stores nothing.
     const values = pluginId ? await publishedVisitorConfig(pluginId) : null;
     if ((values?.[run.onlyIf.config] ?? null) !== run.onlyIf.equals)
-      return answerOf(run.onlyIf.answer, null);
+      return { answer: answerOf(run.onlyIf.answer, null), ...NOTHING_WRITTEN };
   } else if (run.onlyIf) {
-    const rows = await sourceQuery(ctx, run.onlyIf.source.of).list(run.onlyIf.source.table, {
-      limit: 1,
-    });
+    const rows = await read(run.onlyIf.source.table).list(run.onlyIf.source.table, { limit: 1 });
     if ((rows[0]?.[run.onlyIf.column] ?? null) !== run.onlyIf.equals)
-      return answerOf(run.onlyIf.answer, null);
+      return { answer: answerOf(run.onlyIf.answer, null), ...NOTHING_WRITTEN };
   }
   if (run.drop) {
     for (const field of run.drop.fields) {
       const v = inputAt(args, field);
       if (typeof v === "string" && matchesDropPattern(v, run.drop.patterns))
-        return answerOf(run.drop.answer, null);
+        return { answer: answerOf(run.drop.answer, null), ...NOTHING_WRITTEN };
     }
   }
-  for (const check of run.checks ?? []) await runCheck(check, args, ctx);
-  const r = await ctx.query.insert(run.table, resolveAll(run.values, args, ctx));
-  return answerOf(run.answer, r.id);
+  for (const check of run.checks ?? []) await runCheck(check, args, read);
+  const values = resolveAll(run.values, args, ctx);
+  await checkInsertValues(tables, run.table, values, read);
+  const r = await ctx.query.insert(run.table, values);
+  return {
+    answer: answerOf(run.answer, r.id),
+    wrote: true,
+    inserted: { table: run.table, id: r.id, values },
+    blockMails: [],
+  };
 }
 
 async function runList(
   run: Extract<PublicRun, { action: "list" }>,
   args: unknown,
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
+  tables: PluginTables,
 ): Promise<unknown> {
   const filter: Record<string, unknown> = {
     ...resolveAll(run.where ?? {}, args, ctx),
@@ -276,33 +343,65 @@ async function runList(
   };
   if (run.orderBy) filter.orderBy = run.orderBy;
   if (run.orderDir) filter.orderDir = run.orderDir;
-  const rows = await sourceQuery(ctx, run.of ?? "schema").list(run.table, filter);
+  const rows = await readerOf(ctx, tables)(run.table).list(run.table, filter);
   return {
     [run.as]: rows.map((r) => Object.fromEntries(run.columns.map((c) => [c, r[c] ?? null]))),
   };
 }
 
+async function runOutcome(
+  run: PublicRun,
+  args: unknown,
+  ctx: PublicRunContext,
+  pluginId: string | undefined,
+  tables: PluginTables,
+): Promise<RunOutcome> {
+  switch (run.action) {
+    case "insert":
+      return runInsert(run, args, ctx, pluginId, tables);
+    case "list":
+      return { answer: await runList(run, args, ctx, tables), ...NOTHING_WRITTEN };
+    case "block": {
+      const block = TABLE_BLOCKS[run.block];
+      if (!block) throw new Error(`public run: block "${run.block}" does not exist`);
+      const blockMails: BlockMail[] = [];
+      const answer = await block(ctx, args, run.options ?? {}, blockMails);
+      return { answer, wrote: true, inserted: null, blockMails };
+    }
+  }
+}
+
 /**
  * Run a public operation's declaration for one visitor call. `args` is the
  * body after the host's contract checks (captcha, input schema).
+ *
+ * With `visitorWrite` (a visitor's call, never a system one), a `write`
+ * operation that stored a row or ran a block runs the visitor-write hooks
+ * before it answers; their failures never change the answer.
  */
 export async function runDeclaredPublicOperation(
   op: PublicOperationDef,
-  ctx: PluginContextTier1,
+  ctx: PublicRunContext,
   args: unknown,
   /** The plugin's id: an `onlyIf: { config }` switch reads its released configuration. */
-  pluginId?: string,
+  pluginId: string | undefined,
+  /** Epic #1893 — the visitor's call: which plugin the hooks are told about. */
+  visitorWrite: { readonly pluginId: string; readonly pluginSlug: string } | undefined,
+  /** Epic #1893 — the plugin's `tables`. */
+  tables: PluginTables,
 ): Promise<unknown> {
-  const run = op.run;
-  switch (run.action) {
-    case "insert":
-      return runInsert(run, args, ctx, pluginId);
-    case "list":
-      return runList(run, args, ctx);
-    case "block": {
-      const block = BLOCKS[run.block];
-      if (!block) throw new Error(`public run: no core block "${run.block}"`);
-      return block(ctx, args, run.options ?? {});
-    }
+  const outcome = await runOutcome(op.run, args, ctx, pluginId, tables);
+  if (visitorWrite && op.kind === "write" && outcome.wrote) {
+    await runVisitorWriteHooks({
+      pluginId: visitorWrite.pluginId,
+      pluginSlug: visitorWrite.pluginSlug,
+      operation: op.name,
+      inserted: outcome.inserted,
+      blockMails: outcome.blockMails,
+      args,
+      answer: outcome.answer,
+      ctx,
+    });
   }
+  return outcome.answer;
 }

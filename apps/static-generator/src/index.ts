@@ -11,14 +11,6 @@ export {
   parseAssetReferences,
   readAssetReferences,
 } from "./asset-references.js";
-// #1155 — the marked plugin bake regions a plugin-data build rewrites.
-export {
-  type BakeRegion,
-  bakeRegion,
-  findBakeRegions,
-  neutralizeBakeMarkers,
-  replaceBakeRegions,
-} from "./bake-regions.js";
 // #1877 — where a build's files go, and a bounded window of files in flight.
 export {
   type BuildFileWrite,

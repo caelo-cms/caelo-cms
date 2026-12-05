@@ -135,6 +135,23 @@ export async function withFilterOptions(
   return { ok: true, section: { ...section, filters } };
 }
 
+/**
+ * Epic #1893 — the Live/Test filter of a table whose rows carry
+ * `environment`: all rows by default, else what visitors sent the live
+ * site or the staging site.
+ */
+function environmentFilter(arg: string): NonNullable<PanelTableSection["filters"]>[number] {
+  return {
+    arg,
+    label: "Site",
+    allLabel: "Live and test",
+    options: [
+      { value: "live", label: "Live" },
+      { value: "staging", label: "Test data" },
+    ],
+  };
+}
+
 /** The URL parameter of a section's filter or cursor. */
 export function sectionParam(sectionId: string, name: string): string {
   return `${sectionId}.${name}`;
@@ -152,7 +169,11 @@ export function selectedFilters(
   url: URL,
 ): { filters: PanelFilterState[]; args: Record<string, string> } {
   const args: Record<string, string> = {};
-  const filters = (section.filters ?? []).map((f): PanelFilterState => {
+  const declared = [
+    ...(section.environments ? [environmentFilter(section.environments.arg)] : []),
+    ...(section.filters ?? []),
+  ];
+  const filters = declared.map((f): PanelFilterState => {
     const param = sectionParam(section.id, f.arg);
     const raw = url.searchParams.get(param);
     let selected: string | null = raw;
@@ -282,6 +303,7 @@ async function loadTable(
       key: primitiveValue.safeParse(key).success ? (key as PanelPrimitive) : null,
       cells: section.columns.map((c) => valueAt(row, c.key)),
       actions,
+      testData: valueAt(row, "environment") === "staging",
     });
   }
   let nextPageHref: string | null = null;

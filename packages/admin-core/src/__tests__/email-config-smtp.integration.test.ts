@@ -18,8 +18,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import {
+  type FakeSmtpServer,
+  startFakeSmtp,
+} from "../../../plugin-host/src/mail/transports/_fake-smtp-server.js";
 import { registerAdminOps } from "../register.js";
-import { type FakeSmtpServer, startFakeSmtp } from "./_fake-smtp-server.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;

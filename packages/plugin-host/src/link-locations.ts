@@ -18,7 +18,7 @@
  *     reverts with core's.
  *
  * Loud (CLAUDE.md §2): a failing hook, an ill-formed answer, or a
- * location outside the plugin's declared `adminSchema` throws — the
+ * location outside the plugin's declared `tables` throws — the
  * migration refuses rather than silently skipping a plugin's links.
  */
 
@@ -119,16 +119,16 @@ export async function collectPluginLinkLocations(
           .join("; ")}`,
       );
     }
-    const adminSchema = lp.definition.adminSchema ?? {};
     for (const loc of parsed.data.locations) {
-      const columns = adminSchema[loc.table];
+      const columns = lp.definition.tables[loc.table]?.columns;
       if (!columns) {
         throw new Error(
-          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not in its adminSchema`,
+          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not one of its tables`,
         );
       }
+      // A form or list column is an object spec, never a link column.
       const type = columns[loc.column];
-      if (type === undefined || !LINK_COLUMN_TYPES.has(type)) {
+      if (typeof type !== "string" || !LINK_COLUMN_TYPES.has(type)) {
         throw new Error(
           `link migration: plugin "${lp.slug}" named ${loc.table}.${loc.column}, which is not a declared jsonb or text column`,
         );

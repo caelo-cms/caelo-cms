@@ -39,7 +39,7 @@
  *
  * The plugin host runs in the admin, not here: every plugin answer the
  * build needs (data lists, head contributions, public URLs, content
- * variants, withheld modules, staticRender, client assets) is a call back
+ * variants, withheld modules, client assets) is a call back
  * to the admin's plugin host, so the published site gets exactly what
  * the editor preview shows (see plugin-host/build-services.ts).
  *

@@ -19,6 +19,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import { KNOB_LABELS, ORDER_LABELS } from "#lib/lists/query-knobs.js";
   import { contentModeOf, linkFieldNames, withContentMode } from "#lib/lists/type-editor.js";
@@ -78,7 +79,7 @@
     </div>
     {#if !ro}
       <div class="flex items-end">
-        <button type="button" class="rounded p-2 text-destructive hover:bg-accent" aria-label={`Remove ${node.label}`} onclick={onremove}><Trash2 class="size-4" /></button>
+        <button type="button" disabled={untilHydrated()} class="rounded p-2 text-destructive hover:bg-accent" aria-label={`Remove ${node.label}`} onclick={onremove}><Trash2 class="size-4" /></button>
       </div>
     {/if}
   </div>
@@ -124,7 +125,7 @@
         <legend class="text-sm font-medium">May contain</legend>
         {#each kinds as k (k)}
           <label class="flex items-center gap-1 text-sm">
-            <input type="checkbox" checked={node.children.allow.includes(k)} disabled={ro} onchange={(e) => toggleAllow(k, (e.currentTarget as HTMLInputElement).checked)} />
+            <input type="checkbox" checked={node.children.allow.includes(k)} disabled={untilHydrated(ro)} onchange={(e) => toggleAllow(k, (e.currentTarget as HTMLInputElement).checked)} />
             {def.nodes[k]?.label ?? k}
           </label>
         {/each}
@@ -146,7 +147,7 @@
         <legend class="text-sm font-medium">Editors may change</legend>
         {#each QUERY_KNOBS as k (k)}
           <label class="flex items-center gap-1 text-sm">
-            <input type="checkbox" checked={src.editable.includes(k)} disabled={ro} onchange={(e) => toggleKnob(k, (e.currentTarget as HTMLInputElement).checked)} />
+            <input type="checkbox" checked={src.editable.includes(k)} disabled={untilHydrated(ro)} onchange={(e) => toggleKnob(k, (e.currentTarget as HTMLInputElement).checked)} />
             {KNOB_LABELS[k]}
           </label>
         {/each}
