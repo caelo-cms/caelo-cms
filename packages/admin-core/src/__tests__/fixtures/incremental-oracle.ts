@@ -30,6 +30,9 @@ import { pinSiteLanguage } from "./site-language.js";
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL as string;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL as string;
 
+/** The oracle's page batch (`CAELO_PAGE_BATCH`): every Stage builds the small site in several. */
+export const ORACLE_PAGE_BATCH = 2;
+
 export const ORACLE_SYS: ExecutionContext = {
   actorId: "00000000-0000-0000-0000-00000000ffff",
   actorKind: "system",
@@ -98,7 +101,7 @@ export class OracleSite {
       // each in a transaction of its own and read while the batch before it
       // composes (read-ahead.ts), as a large site does: every Stage's record
       // and output prove both.
-      ["CAELO_PAGE_BATCH", "2"],
+      ["CAELO_PAGE_BATCH", String(ORACLE_PAGE_BATCH)],
       ["MEDIA_ROOT_DIR", join(site.root, "media")],
       // A page-output observer records what it received only when its
       // collection store works, as on an install; otherwise every Stage

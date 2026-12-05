@@ -27,11 +27,17 @@ import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { PRECISE_KINDS, VERDICT_CHECKS_FINGERPRINT } from "@caelo-cms/shared";
 import { isSitemapPart, loadChanges, sitemapPartIn } from "@caelo-cms/static-generator";
 import { clearPlannedKeys } from "../stage/build-record.js";
-import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
+import {
+  ORACLE_PAGE_BATCH,
+  ORACLE_SYS,
+  OracleSite,
+  type OracleStagePlan,
+} from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881-${Date.now().toString(36)}`;
 const STEPS = Number(process.env.CAELO_ORACLE_STEPS ?? "8");
 const SEED = Number(process.env.CAELO_ORACLE_SEED ?? "1881");
+const BATCH = ORACLE_PAGE_BATCH;
 
 let site: OracleSite;
 
@@ -381,7 +387,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
     const pause = await mkdtemp(join(tmpdir(), "t1883-pause-"));
     process.env.CAELO_TEST_BUILD_PAUSE = pause;
-    // Builds every page, in batches of 4; it waits after the first batch.
+    // Builds every page, in batches of BATCH; it waits after the first batch.
     const staging = site.stage({ rebuildAll: { reason: "a build to write into" } });
     try {
       while (!existsSync(join(pause, "paused"))) await Bun.sleep(25);
@@ -418,7 +424,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
 
   it("a build of every page stopped after its first batch: the next Stage continues it (#1883)", async () => {
     await site.stage();
-    // Builds every page in batches of 4 and stops once the first committed
+    // Builds every page in batches of BATCH and stops once the first committed
     // (its rows are written at the end of the second, review of #1883).
     process.env.CAELO_TEST_BUILD_STOP_AFTER = "4";
     let stopped: unknown;
@@ -444,17 +450,17 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
       (tx) => tx`SELECT count(*)::int AS n FROM stage_page_records
                  WHERE target_id = ${site.stagingTargetId}::uuid AND run_id = ${stoppedRun}::uuid AND built`,
     )) as { n: number }[];
-    expect(written[0]?.n).toBe(4);
+    expect(written[0]?.n).toBe(BATCH);
     // The next Stage builds only what the stopped one did not, keeps the
-    // four from its files (the sample check builds some of them again and
+    // batch from its files (the sample check builds some of them again and
     // finds them as recorded), and equals one build of every page.
     const next = await site.stage();
     expect(next.plan.kind).toBe("incremental");
     if (next.plan.kind === "incremental") {
       const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
       // Every page the stopped build did not write is new to this one; the
-      // four it wrote are kept (one showing the Stage's time is built again).
-      expect(next.plan.reasons.new).toBe(total - 4);
+      // batch it wrote is kept (one showing the Stage's time is built again).
+      expect(next.plan.reasons.new).toBe(total - BATCH);
       expect(next.plan.kept + next.plan.sampled).toBeGreaterThan(0);
     }
     await site.expectOracleEquals(next);
@@ -604,7 +610,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect(next.plan.kind).toBe("incremental");
     if (next.plan.kind === "incremental") {
       const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
-      expect(next.plan.reasons.new).toBe(total - 4);
+      expect(next.plan.reasons.new).toBe(total - BATCH);
     }
     await site.expectOracleEquals(next);
   }, 300_000);
@@ -628,7 +634,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect(next.plan.kind).toBe("incremental");
     if (next.plan.kind === "incremental") {
       const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
-      expect(next.plan.reasons.new).toBe(total - 4);
+      expect(next.plan.reasons.new).toBe(total - BATCH);
     }
     await site.expectOracleEquals(next);
   }, 300_000);
@@ -693,8 +699,8 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
                  GROUP BY xmin`,
     )) as { tx: string; n: number }[];
     expect(groups.length).toBeGreaterThan(1);
-    // CAELO_PAGE_BATCH=4 (the oracle's): a transaction writes one batch's rows.
-    for (const g of groups) expect(g.n).toBeLessThanOrEqual(4);
+    // CAELO_PAGE_BATCH (the oracle's): a transaction writes one batch's rows.
+    for (const g of groups) expect(g.n).toBeLessThanOrEqual(BATCH);
   }, 300_000);
 
   it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
