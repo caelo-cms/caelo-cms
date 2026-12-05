@@ -75,7 +75,7 @@
       }
     },
     "scheduler tick": {
-      "statements": 1026,
+      "statements": 1039,
       "buffers": 2080,
       "growth": "pages",
       "perPage": {
@@ -87,7 +87,7 @@
     },
     "scheduler tick with nothing due": {
       "statements": 224,
-      "buffers": 144,
+      "buffers": 148,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
