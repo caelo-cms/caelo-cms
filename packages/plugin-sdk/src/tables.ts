@@ -720,6 +720,14 @@ function checkTable(name: string, decl: PluginTableDecl, tables: PluginTables, i
           issue(["team", list, i], `team.${list} names "${c}", which columns does not declare`);
       }
     }
+    // Review of #1944 — the host never fills in a missing outside row of
+    // such a table (it may be a visitor's revocation), so a team row would
+    // never reach the gateway.
+    if ("both" in d && decl.visitors?.delete === true && (decl.team.insert ?? []).length > 0)
+      issue(
+        ["team", "insert"],
+        "visitors may delete this both table's rows, so the host never writes a row outside that is missing there (a logout must stay a logout): a team insert would never reach visitors; remove team.insert, or visitors.delete",
+      );
   }
 
   // Approved writes: the host can hold every write of the table to a

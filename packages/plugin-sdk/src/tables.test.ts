@@ -289,6 +289,30 @@ describe("checkTables", () => {
     expect(out.some((p) => p.startsWith("tables.t.team:") && p.includes("remove team"))).toBe(true);
   });
 
+  it("refuses a team insert into a both table whose visitors may delete rows (review of #1944)", () => {
+    const sessions = (team: Record<string, unknown>) => ({
+      s: {
+        description: "Sessions.",
+        columns: { token_hash: "hash", expires_at: "timestamp" },
+        direction: {
+          both: {
+            within: "1h",
+            checks: { token_hash: { until: "expires_at" }, expires_at: { until: "expires_at" } },
+          },
+        },
+        visitors: { insert: ["token_hash", "expires_at"], delete: true },
+        team,
+        retention: { live: "30d" },
+        dailyCap: 100,
+      },
+    });
+    const out = problems(sessions({ insert: ["token_hash"] }));
+    expect(
+      out.some((p) => p.startsWith("tables.s.team.insert:") && p.includes("never reach visitors")),
+    ).toBe(true);
+    expect(problems(sessions({ delete: true })).filter((p) => p.includes("team"))).toEqual([]);
+  });
+
   describe('writes: "approved"', () => {
     const recipients = {
       description: "Who gets a mail for each new message.",

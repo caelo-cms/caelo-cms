@@ -22,6 +22,12 @@
  * (`caelo_pending`) keeps the visitor's values of the checks visitors may
  * update: the collect brings them in, and the team's next change goes out
  * after it.
+ *
+ * A both table whose visitors may delete rows (`visitors.delete`: a logout,
+ * a password reset ending every session) is only ever updated outside,
+ * never filled in: an outside row that is gone may be a visitor's
+ * revocation, which no journal row reports, so neither a team change nor a
+ * rebuild may bring it back (review of #1944).
  */
 
 import {
@@ -90,6 +96,11 @@ export interface PublishedTable {
   readonly columns: Readonly<Record<string, string>>;
   /** both: the checks visitors may update, kept on a pending row. */
   readonly keepPending: readonly string[];
+  /**
+   * Whether a row missing outside is written there. False for a both table
+   * whose visitors may delete rows: a missing row may be a revocation.
+   */
+  readonly insertMissing: boolean;
 }
 
 /** The now and both tables of a declaration, as the consumer publishes them. */
@@ -107,6 +118,7 @@ export function publishedTablesOf(tables: PluginTables): PublishedTable[] {
         kind === "both"
           ? checkColumns(decl).filter((c) => (decl.visitors?.update ?? []).includes(c))
           : [],
+      insertMissing: !(kind === "both" && decl.visitors?.delete === true),
     });
   }
   return out;
@@ -124,6 +136,7 @@ const publishedTable = z
     kind: z.enum(["now", "both"]),
     columns: columnTypes,
     keepPending: z.array(tableIdent).max(64),
+    insertMissing: z.boolean(),
   })
   .strict();
 const environment = z.enum(PLUGIN_TABLE_ENVIRONMENTS);
@@ -318,6 +331,23 @@ const publishOp = defineOperation({
           ? `${col(n)} = CASE WHEN t."caelo_pending" THEN t.${col(n)} ELSE EXCLUDED.${col(n)} END`
           : `${col(n)} = EXCLUDED.${col(n)}`,
       );
+      const recordset = sql`jsonb_to_recordset((${JSON.stringify(input.rows)}::text)::jsonb) AS r(${defs})`;
+      if (!input.table.insertMissing) {
+        // Rows visitors may delete: the ones still outside take the
+        // admin's values; a missing one stays missing.
+        const done =
+          sets.length === 0
+            ? []
+            : ((await tx.execute(sql`
+                UPDATE ${t} AS t
+                   SET ${sql.raw(sets.join(", ").replaceAll("EXCLUDED.", "r."))}
+                  FROM ${recordset}
+                 WHERE t.id = r.id
+                RETURNING t.id
+              `)) as unknown as unknown[]);
+        written = done.length;
+        return ok({ written, deleted });
+      }
       const onConflict =
         sets.length > 0
           ? sql.raw(`ON CONFLICT (id) DO UPDATE SET ${sets.join(", ")}`)
@@ -325,7 +355,7 @@ const publishOp = defineOperation({
       const done = (await tx.execute(sql`
         INSERT INTO ${t} AS t (${sql.raw(target.map(col).join(", "))})
         SELECT ${sql.raw(source.join(", "))}
-          FROM jsonb_to_recordset((${JSON.stringify(input.rows)}::text)::jsonb) AS r(${defs})
+          FROM ${recordset}
         ${onConflict}
         RETURNING t.id
       `)) as unknown as unknown[];

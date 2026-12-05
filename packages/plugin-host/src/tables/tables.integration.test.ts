@@ -72,7 +72,8 @@ const TABLES = {
         },
       },
     },
-    visitors: { insert: ["account_id", "token_hash", "expires_at"] },
+    // A logout deletes the visitor's session outside (as auth's sessions).
+    visitors: { insert: ["account_id", "token_hash", "expires_at"], delete: true },
     retention: { live: "30d" },
     dailyCap: 1000,
   },
@@ -696,6 +697,48 @@ describe("publish now (#1893)", () => {
       tx.unsafe(`SELECT title FROM ${SCHEMA}.notices ORDER BY title`),
     )) as { title: string }[];
     expect(titles).toEqual([]);
+  });
+});
+
+describe("visitor deletions (review of #1944)", () => {
+  it("keeps a session a visitor deleted after its collect out, through a rebuild", async () => {
+    await visitor((tx) =>
+      tx.unsafe(
+        `INSERT INTO ${SCHEMA}.sessions (account_id, token_hash, expires_at) VALUES
+           (gen_random_uuid(), '${HASH(5)}', now() + interval '1 day')`,
+      ),
+    );
+    await drainTable({
+      registry,
+      adapter,
+      source: { environment: "live", adapter },
+      plugin: plugin(),
+      table: "sessions",
+      decl: TABLES.sessions,
+    });
+    const tokens = async () =>
+      (
+        (await outsideLive((tx) =>
+          tx.unsafe(`SELECT token_hash FROM ${SCHEMA}.sessions WHERE token_hash = '${HASH(5)}'`),
+        )) as { token_hash: string }[]
+      ).length;
+    expect(await tokens()).toBe(1);
+    // The logout: the session goes outside; the admin keeps its collected
+    // copy, and no journal row tells the admin it went.
+    await visitor((tx) =>
+      tx.unsafe(`DELETE FROM ${SCHEMA}.sessions WHERE token_hash = '${HASH(5)}'`),
+    );
+    await admin(
+      (tx) =>
+        tx`UPDATE change_consumers SET rebuild_pending = true WHERE name = ${`publish-now:${pluginId}`}`,
+    );
+    await drainPublishNow(
+      infra(),
+      { ...plugin(), tables: TABLES },
+      { deadline: Date.now() + 30_000 },
+    );
+    // The saved cookie stays dead.
+    expect(await tokens()).toBe(0);
   });
 });
 
