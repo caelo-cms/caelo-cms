@@ -26,8 +26,14 @@ import {
 } from "../page-facts-pipeline.js";
 
 describe("the digest of the facts code", () => {
-  /** A tree of modules in memory, walked like the real one. */
-  function digest(files: Record<string, string>): { digest: string; files: string[] } {
+  /**
+   * A tree of modules in memory, walked like the real one; a bare import is
+   * an installed package at the version `versions` gives.
+   */
+  function digest(
+    files: Record<string, string>,
+    versions: Record<string, string> = { htmlparser2: "12.0.0" },
+  ): { digest: string; files: string[]; packages: string[] } {
     return codeDigestOf(
       ["mem:/entry.ts"],
       (url) => {
@@ -35,11 +41,13 @@ describe("the digest of the facts code", () => {
         if (text === undefined) throw new Error(`no ${url}`);
         return text;
       },
-      (specifier) => {
+      ({ specifier }) => {
+        if (specifier.startsWith("node:")) return null;
+        if (!specifier.startsWith(".")) return { pkg: `${specifier}@${versions[specifier]}` };
         const name = specifier.replace(/^\.\//, "").replace(/\.js$/, ".ts");
         if (!(name in files))
           throw new Error(`the facts code imports ${specifier}, which is not there`);
-        return `mem:/${name}`;
+        return { file: `mem:/${name}` };
       },
     );
   }
@@ -47,7 +55,8 @@ describe("the digest of the facts code", () => {
     "entry.ts": 'import { a } from "./helper.js";\nexport const f = () => a();',
     "helper.ts":
       'import "./deep.js";\nexport function a() { return 1; }\nfunction privateHelper() { return 2; }',
-    "deep.ts": "export const d = 1;",
+    "deep.ts":
+      'import { Parser } from "htmlparser2";\nimport { createHash } from "node:crypto";\nexport const d = 1;',
     "unrelated.ts": "export const u = 1;",
   };
 
@@ -60,8 +69,15 @@ describe("the digest of the facts code", () => {
     expect(
       digest({ ...tree, "helper.ts": tree["helper.ts"].replace("return 2", "return 3") }).digest,
     ).not.toBe(base);
-    expect(digest({ ...tree, "deep.ts": "export const d = 2;" }).digest).not.toBe(base);
+    expect(
+      digest({ ...tree, "deep.ts": tree["deep.ts"].replace("d = 1", "d = 2") }).digest,
+    ).not.toBe(base);
     expect(digest({ ...tree, "unrelated.ts": "export const u = 2;" }).digest).toBe(base);
+  });
+
+  it("holds every installed package by name and version", () => {
+    expect(digest(tree).packages).toEqual(["htmlparser2@12.0.0"]);
+    expect(digest(tree, { htmlparser2: "12.0.1" }).digest).not.toBe(digest(tree).digest);
   });
 
   it("does not follow an import in a comment, a string or a type-only import", () => {
@@ -79,7 +95,9 @@ describe("the digest of the facts code", () => {
   it("walks every module of the core facts steps as this process runs them", () => {
     const pipeline = new URL("../page-facts-pipeline.ts", import.meta.url).href;
     const code = new URL("../page-facts-code.ts", import.meta.url).href;
-    const names = codeDigestOf([code, pipeline]).files.map((f) => f.split("/").pop());
+    const walked = codeDigestOf([code, pipeline]);
+    const names = walked.files.map((f) => f.split("/").pop()?.replace(/\.js$/, ".ts"));
+    expect(walked.packages).toContainEqual(expect.stringMatching(/^htmlparser2@\d/));
     for (const m of [
       "page-facts-pipeline.ts",
       "page-facts-parts.ts",
@@ -94,6 +112,9 @@ describe("the digest of the facts code", () => {
       "structure-weight-analysis.ts",
       "structured-data.ts",
       "page-facts.ts",
+      // The workspace packages the facts steps import by name, walked too.
+      "site-urls.ts",
+      "json-ld.ts",
     ]) {
       expect(names).toContain(m);
     }
