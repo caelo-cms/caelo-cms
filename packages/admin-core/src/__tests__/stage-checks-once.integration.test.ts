@@ -374,8 +374,10 @@ describe("#1873 — the checks before a Stage's build", () => {
     expect(stage.started.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining(["start.seo", "start.references", "start.plugins", "start"]),
     );
-    // …the check after the drain reads every instance, once, at most…
-    expect(stage.checkReads).toBeGreaterThanOrEqual(instances);
+    // …the check after the drain reads the instances of every live page
+    // (not the deleted page's: with index scans only those are fetched),
+    // each once at most…
+    expect(stage.checkReads).toBeGreaterThanOrEqual(instances - 1);
     expect(stage.checkReads).toBeLessThan(2 * instances);
     // …and the check moved, it was not lost: it reports the link.
     expect(stage.merged.linkWarnings).toEqual([]);

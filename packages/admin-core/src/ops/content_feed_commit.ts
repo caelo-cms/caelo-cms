@@ -465,7 +465,10 @@ export function orphanedRunsStatement() {
              AND f.page_id = (SELECT s.page_id FROM stage_page_fact_sets s
                               WHERE s.run_id = c.run_id ORDER BY s.page_id LIMIT 1)
            LIMIT 1) IS NULL
-      AND (SELECT 1 FROM stage_build_progress p WHERE p.run_ids @> ARRAY[c.run_id] LIMIT 1) IS NULL
+      AND (SELECT 1 FROM stage_build_progress p
+           WHERE p.target_id = (SELECT d.target_id FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1)
+             AND c.run_id = ANY(p.run_ids)
+           LIMIT 1) IS NULL
   `;
 }
 

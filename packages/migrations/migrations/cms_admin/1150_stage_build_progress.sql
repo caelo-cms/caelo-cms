@@ -65,10 +65,6 @@ CREATE TABLE IF NOT EXISTS stage_run_plugin_reads (
 
 -- The pages a run of the build wrote (its continuation keeps them).
 CREATE INDEX IF NOT EXISTS stage_page_records_run_idx ON stage_page_records (target_id, run_id);
--- Whether a run belongs to a build that has not ended: the feed backstop
--- at every site build's start keeps what such a run delivered (the Stage
--- that continues it takes it over).
-CREATE INDEX IF NOT EXISTS stage_build_progress_runs_idx ON stage_build_progress USING gin (run_ids);
 
 ALTER TABLE stage_build_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stage_build_progress FORCE ROW LEVEL SECURITY;
