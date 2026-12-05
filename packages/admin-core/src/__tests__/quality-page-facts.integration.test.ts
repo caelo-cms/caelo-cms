@@ -87,8 +87,8 @@ async function publishedPage(): Promise<string> {
   return page.value.pageId;
 }
 
-const PART_A = "c".repeat(64);
-const PART_B = "d".repeat(64);
+const PART_A = "c".repeat(22);
+const PART_B = "d".repeat(22);
 const wire = (pageId: string, key: string, facts: unknown, parts: string[] = []) => ({
   pageId,
   key,
@@ -168,7 +168,7 @@ describe("#1885 — kept page facts", () => {
     expect(rows).toEqual([{ digest: PART_A }, { digest: PART_B }]);
     const read = await op<{ parts: { digest: string; items: string }[] }>(
       "quality_audits.read_fact_parts",
-      { auditRunId: run.auditRunId, digests: [PART_B, "e".repeat(64)] },
+      { auditRunId: run.auditRunId, digests: [PART_B, "e".repeat(22)] },
     );
     expect(read.value?.parts).toEqual([part(PART_B, [{ only: 0 }])]);
   });

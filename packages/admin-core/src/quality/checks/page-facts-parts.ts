@@ -11,7 +11,7 @@
  * module they sit in (`PageFactsExtractor.shared`), and each such array is
  * cut into runs of items of one module (and one list, where an item names
  * the list entry it sits in), in document order. A run is a part:
- * stored once per staging target under the SHA-256 of its JSON
+ * stored once per staging target under the digest of its JSON
  * (`quality_fact_parts`), and held once in the audit's memory, every page
  * that carries it pointing at the same items.
  *
@@ -53,9 +53,13 @@ function runOf(item: unknown): string {
   return `${module}\u0000${entry}`;
 }
 
-/** The digest of a run: SHA-256 of its JSON, hex. */
+/**
+ * The digest of a run: the first 128 bits of the SHA-256 of its JSON,
+ * base64url (22 characters). Records name every run they carry, so the
+ * digest is most of a record's bytes.
+ */
 export function partDigest(items: readonly unknown[]): string {
-  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
+  return createHash("sha256").update(JSON.stringify(items)).digest("base64url").slice(0, 22);
 }
 
 /**

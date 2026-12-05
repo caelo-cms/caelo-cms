@@ -164,8 +164,8 @@ export const auditFeedFindingsSchema = z
 /** A facts key: SHA-256 hex (page-facts-pipeline.ts `factsKey`). */
 const factsKeySchema = z.string().regex(/^[0-9a-f]{64}$/);
 
-/** A part's digest: SHA-256 hex of its JSON (page-facts-parts.ts). */
-const partDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+/** A part's digest: 128 bits of the SHA-256 of its JSON, base64url (page-facts-parts.ts). */
+const partDigestSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
 
 /** #1885 — what `facts-read` carries: the pages and the key their facts must have. */
 export const auditFactsReadSchema = z

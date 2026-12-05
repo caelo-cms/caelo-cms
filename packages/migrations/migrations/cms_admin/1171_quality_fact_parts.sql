@@ -10,8 +10,9 @@
 -- names as shared are cut into runs of one module each
 -- (quality/checks/page-facts-parts.ts), and each run is a part:
 --
---   quality_fact_parts         per target and digest (SHA-256 of the run's
---                              JSON): the gzip of the run as the audit's
+--   quality_fact_parts         per target and digest (128 bits of the
+--                              SHA-256 of the run's JSON, base64url): the
+--                              gzip of the run as the audit's
 --                              job wrote it. Stored once, whatever the
 --                              number of pages carrying it.
 --   quality_page_facts.parts   the digests a page's record names, for the
@@ -33,7 +34,7 @@ CREATE INDEX IF NOT EXISTS quality_page_facts_parts_idx ON quality_page_facts US
 
 CREATE TABLE IF NOT EXISTS quality_fact_parts (
   target_id  uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
-  digest     text NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+  digest     text NOT NULL CHECK (digest ~ '^[A-Za-z0-9_-]{22}$'),
   items      bytea NOT NULL CHECK (octet_length(items) BETWEEN 1 AND 4194304),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (target_id, digest)
