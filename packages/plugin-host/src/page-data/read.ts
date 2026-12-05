@@ -41,6 +41,8 @@ import {
 import { type SQL, sql } from "drizzle-orm";
 import { type ImportView, importedRowShownSql } from "../import-rows.js";
 import { loadBranchRowStates, type PluginRowState } from "../row-snapshots.js";
+import { storageColumnType } from "../tables/definition.js";
+import { sqlTypeOf } from "../tables/sql.js";
 import { type DeclaredSourceUse, declaredFieldDef } from "./declarations.js";
 
 /** Which rows a read shows. */
@@ -350,6 +352,39 @@ async function readTableSource(
       ORDER BY ${orderSql(from.order, "src")}
       LIMIT ${limit}
     `)) as unknown as ReadRow[];
+  } else if ("group" in from.key && overlay !== null && overlay.size > 0) {
+    // Review of #1944 — a chat's preview: each page's group as the chat
+    // sees it (its own pending rows first), then the groups' rows.
+    const groups = await branchGroups(
+      tx,
+      fq,
+      from.key,
+      input.pageIds,
+      overlay,
+      sql`${live} AND ${imports}`,
+    );
+    const groupCol = ident(from.key.group);
+    const groupSpec = table.columns[from.key.group];
+    if (groupSpec === undefined)
+      throw new Error(`page data: source "${use.source.name}" groups by an undeclared column`);
+    // The group column's own type, so the join reads by its index.
+    const grpType = sql.raw(sqlTypeOf(storageColumnType(groupSpec)));
+    const me = JSON.stringify([...groups].map(([page_id, grp]) => ({ page_id, grp })));
+    rows =
+      groups.size === 0
+        ? []
+        : ((await tx.execute(sql`
+      WITH me AS (
+        SELECT m.page_id, m.grp FROM jsonb_to_recordset((${me}::text)::jsonb) AS m(page_id text, grp ${grpType})
+      ), ranked AS (
+        SELECT me.page_id, me.grp::text AS key_value, to_jsonb(src) AS row,
+               ROW_NUMBER() OVER (PARTITION BY me.page_id ORDER BY ${orderSql(from.order, "src")}) AS caelo_rn
+        FROM me JOIN ${fq} src ON src.${groupCol} = me.grp
+        WHERE ${filters} ${notOverlaid}
+      )
+      SELECT page_id, key_value, row FROM ranked WHERE caelo_rn <= ${limit}
+    `)) as unknown as ReadRow[]);
+    return withOverlay(rows, overlay, use, input.pageIds, limit, groups);
   } else if ("group" in from.key) {
     const pageCol = ident(from.key.page);
     const groupCol = ident(from.key.group);
@@ -384,6 +419,46 @@ async function readTableSource(
   return overlay === null || overlay.size === 0
     ? rows
     : withOverlay(rows, overlay, use, input.pageIds, limit);
+}
+
+/**
+ * Review of #1944 — each page's language group as a chat's preview sees
+ * it: its own row (the lowest id when it has several) among the main
+ * line's rows the branch left alone and the branch's own pending rows, so
+ * a version the chat just linked shows its group, and one it unlinked
+ * shows none.
+ */
+async function branchGroups(
+  tx: TransactionRunner,
+  fq: SQL,
+  key: { readonly page: string; readonly group: string },
+  pageIds: readonly string[],
+  overlay: ReadonlyMap<string, PluginRowState>,
+  shown: SQL,
+): Promise<Map<string, string>> {
+  const pageCol = ident(key.page);
+  const groupCol = ident(key.group);
+  const main = (await tx.execute(sql`
+    SELECT DISTINCT ON (src.${pageCol}) src.${pageCol}::text AS page_id, src.id::text AS id,
+           src.${groupCol}::text AS grp
+    FROM ${fq} src
+    WHERE src.${pageCol} = ANY(${uuidArray(pageIds)}) AND ${shown}
+      AND NOT (src.id = ANY(${uuidArray([...overlay.keys()])}))
+    ORDER BY src.${pageCol}, src.id
+  `)) as unknown as { page_id: string; id: string; grp: string | null }[];
+  const own = new Map<string, { id: string; grp: string }>();
+  const take = (pageId: string, id: string, grp: unknown) => {
+    if (typeof grp !== "string" || grp === "") return;
+    const held = own.get(pageId);
+    if (held === undefined || id < held.id) own.set(pageId, { id, grp });
+  };
+  for (const r of main) take(r.page_id, r.id, r.grp);
+  for (const [id, state] of overlay) {
+    if (state.deletedAt !== null) continue;
+    const page = state.values[key.page];
+    if (typeof page === "string" && pageIds.includes(page)) take(page, id, state.values[key.group]);
+  }
+  return new Map([...own].map(([pageId, g]) => [pageId, g.grp]));
 }
 
 /**
@@ -436,6 +511,8 @@ function withOverlay(
   use: DeclaredSourceUse,
   pageIds: readonly string[],
   limit: number,
+  /** A group key: each page's group as the branch sees it ({@link branchGroups}). */
+  pageGroups?: ReadonlyMap<string, string>,
 ): ReadRow[] {
   const from = use.source.from as Extract<PluginDeclaredSource["from"], { table: string }>;
   const added: ReadRow[] = [];
@@ -447,10 +524,8 @@ function withOverlay(
       added.push({ page_id: null, key_value: null, row });
     } else if ("group" in from.key) {
       const grp = row[from.key.group];
-      for (const r of rows) {
-        if (r.key_value !== null && String(grp) === r.key_value) {
-          added.push({ page_id: r.page_id, key_value: r.key_value, row });
-        }
+      for (const [pageId, group] of pageGroups ?? []) {
+        if (String(grp) === group) added.push({ page_id: pageId, key_value: group, row });
       }
     } else {
       const page = row[from.key.page];

@@ -492,6 +492,41 @@ describe("epic #1893 — the language switcher through Stage and Publish live", 
     expect(inChat).not.toContain("de");
   }, 120_000);
 
+  it("a chat's preview of a version the chat created lists its language group (review of #1944)", async () => {
+    // The new version's membership exists only on the chat's branch: the
+    // preview finds its group there, then the group's rows on the main line.
+    const session = await op<{ chatBranchId: string }>(SYS, "chat.create_session", {
+      isolation: "experiment",
+      title: `${PFX}preview-create`,
+    });
+    const created = await runPluginOperation({
+      invocation: {
+        origin: "chat",
+        actorId: "00000000-0000-0000-0000-000000000a1a",
+        chatBranchId: session.chatBranchId,
+      },
+      pluginSlug: "international-site",
+      operationName: "create_variant",
+      args: { sourcePageId: page.home, localeCode: "fr" },
+    });
+    if (!created.ok) throw new Error(`create_variant: ${created.error.message}`);
+    const homeFr = (created.value as { pageId: string }).pageId;
+    const sources = await resolveListSources(
+      [homeFr],
+      { chatBranchId: session.chatBranchId },
+      "directory",
+      "read",
+    );
+    const entries = (sources.get(homeFr)?.language_links ?? []) as Array<{
+      values: Record<string, unknown>;
+    }>;
+    const langs = entries
+      .map((e) => /"value":"([a-z]+)"/.exec(JSON.stringify(e.values.locale))?.[1] ?? "")
+      .sort();
+    expect(langs).toContain("en");
+    expect(langs).toContain("de");
+  }, 120_000);
+
   it("the site's 404 page is no version: nobody links it, and it lists no versions (#1305)", async () => {
     const notFound = (
       await op<{ pageId: string }>(SYS, "pages.create", {
