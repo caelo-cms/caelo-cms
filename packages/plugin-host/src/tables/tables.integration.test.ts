@@ -493,6 +493,39 @@ describe("collect (#1893)", () => {
     ]);
   });
 
+  it("lets a staging row that names a live row's id change nothing of it (review of #1944)", async () => {
+    // A compromised staging gateway forges a both row with the id of a live
+    // account and a visitor-updatable value: the admin row stays as it was.
+    const [live] = (await admin((tx) =>
+      tx.unsafe(
+        `SELECT id::text AS id, nickname, confirmed_at FROM ${SCHEMA}.accounts WHERE environment = 'live' LIMIT 1`,
+      ),
+    )) as { id: string; nickname: string; confirmed_at: unknown }[];
+    if (!live) throw new Error("no live account");
+    await outsideStaging((tx) =>
+      tx.unsafe(
+        `INSERT INTO ${SCHEMA}.accounts (id, email, email_hash, nickname, confirmed_at)
+         VALUES ('${live.id}', 'mallory@example.com', '${HASH(9)}', 'mallory', now())`,
+      ),
+    );
+    await collectBatch({
+      registry,
+      adapter,
+      source: { environment: "staging", adapter: stagingAdapter },
+      plugin: plugin(),
+      table: "accounts",
+      decl: TABLES.accounts,
+    });
+    const after = (await admin((tx) =>
+      tx.unsafe(
+        `SELECT environment, nickname, confirmed_at FROM ${SCHEMA}.accounts WHERE id = '${live.id}'`,
+      ),
+    )) as { environment: string; nickname: string; confirmed_at: unknown }[];
+    expect(after).toEqual([
+      { environment: "live", nickname: live.nickname, confirmed_at: live.confirmed_at },
+    ]);
+  });
+
   it("collects before an owner panel's read, not before a worker's", async () => {
     await visitor((tx) =>
       tx.unsafe(

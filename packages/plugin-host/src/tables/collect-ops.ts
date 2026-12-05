@@ -152,6 +152,9 @@ const storeOp = defineOperation({
         RETURNING t.id::text AS id
       `)) as unknown as { id: string }[];
       inserted = ins.map((r) => r.id);
+      // Review of #1944 — a visitor update reaches only a row of the
+      // environment it came from: public rows are untrusted (#635), and a
+      // staging row that names a live row's id must not change that row.
       if (input.kind === "both" && input.update.length > 0) {
         const keep = new Set(input.keepOnNull);
         const sets = input.update.map((c) =>
@@ -169,7 +172,8 @@ const storeOp = defineOperation({
              SET ${sql.raw(sets.join(", "))}, "caelo_collected_at" = now(),
                  "caelo_version" = t."caelo_version" + 1, "caelo_updated_at" = now()
             FROM jsonb_to_recordset((${rowsJson}::text)::jsonb) AS r(${defs})
-           WHERE t.id = r.id AND t."caelo_deleted_at" IS NULL
+           WHERE t.id = r.id AND t."environment" = ${input.environment}
+             AND t."caelo_deleted_at" IS NULL
              AND (${sql.raw(changed.join(" OR "))})
           RETURNING t.id
         `)) as unknown as unknown[];
@@ -179,7 +183,8 @@ const storeOp = defineOperation({
     let known: string[] = [];
     if (input.probe.length > 0) {
       const rows = (await tx.execute(sql`
-        SELECT id::text AS id FROM ${t} WHERE id = ANY(${uuidArray(input.probe)})
+        SELECT id::text AS id FROM ${t}
+        WHERE id = ANY(${uuidArray(input.probe)}) AND "environment" = ${input.environment}
       `)) as unknown as { id: string }[];
       known = rows.map((r) => r.id);
     }
