@@ -10,19 +10,17 @@
 
 import type { BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import {
-  type ComposeField,
-  type NestedRefValue,
-  type PageUrlStyle,
-  templateFieldsFromJson,
-} from "@caelo-cms/shared";
+import type { ComposeField, NestedRefValue, PageUrlStyle } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import {
   applyContentVariants,
   resolveBuildContentVariants,
   type VariantComposeModule,
 } from "./content-variants-pass.js";
+import type { ModuleDefinition, ModuleDefinitions } from "./module-definitions.js";
 import { type LoadedNestedModules, loadNestedModules } from "./nested-modules-pass.js";
+
+export { parseModuleFields } from "./module-definitions.js";
 
 /** One page row of the build (its HTML lives in the template / layout maps). */
 export interface PageRow {
@@ -42,12 +40,8 @@ export interface ModuleRow {
   block_name: string;
   position: number;
   module_id: string;
-  slug: string;
-  display_name: string;
-  html: string;
-  css: string;
-  js: string;
-  fields: string | null;
+  /** #1876 S3 — its module's definition, read and parsed once per build. */
+  module: ModuleDefinition;
   content_values: string | null;
   content_instance_id: string;
   sync_mode: "synced" | "unsynced";
@@ -93,25 +87,6 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
 }
 
 /**
- * Parse the jsonb `modules.fields` column as it comes back from
- * `m.fields::text` into the fields the shared template engine renders
- * with (name, kind, default, a `list` field's binding — see
- * `templateFieldsFromJson`). Returns undefined when the column is null /
- * empty / malformed — the caller treats that as "no field-default
- * substitution to do" rather than throwing, so a legacy module with a
- * NULL fields column still ships.
- */
-export function parseModuleFields(raw: string | null): ComposeField[] | undefined {
-  if (!raw) return undefined;
-  try {
-    const out = templateFieldsFromJson(JSON.parse(raw));
-    return out.length > 0 ? out : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * Parse the jsonb `content_instances.values` column. Per-placement
  * override map keyed by module field name — see
  * `renderModuleFields` in `@caelo-cms/shared/preview-compose` for
@@ -137,12 +112,12 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
     const arr = grouped.get(r.block_name) ?? [];
     arr.push({
       moduleId: r.module_id,
-      slug: r.slug,
-      displayName: r.display_name,
-      html: r.html,
-      css: r.css,
-      js: r.js,
-      fields: parseModuleFields(r.fields),
+      slug: r.module.slug,
+      displayName: r.module.displayName,
+      html: r.module.html,
+      css: r.module.css,
+      js: r.module.js,
+      fields: r.module.fields,
       contentValues: parseContentValues(r.content_values),
       ...(r.variant
         ? { sourceInstanceId: r.content_instance_id }
@@ -248,13 +223,17 @@ export async function loadBatch(args: {
   readonly pageUrlStyle: PageUrlStyle;
   /** The origin the build renders for (#650): plugin list sources link on it. */
   readonly siteBaseUrl: string;
+  /** #1876 S3 — the build's module definitions, each read once per build. */
+  readonly modules: ModuleDefinitions;
 }): Promise<LoadedBatch> {
   const { tx, plugins, batch } = args;
   const ids = batch.map((p) => p.page_id);
-  const modRows = (await tx.execute(sql`
+  // #1876 S3 — a placement carries its module's id; the module itself
+  // (HTML, CSS, JS, fields) comes from the build's definitions, read once
+  // per build instead of once per placement. The join keeps the filters.
+  const placed = (await tx.execute(sql`
     SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
-           m.id::text AS module_id,
-           m.slug, m.display_name, m.html, m.css, m.js, m.fields::text AS fields,
+           pm.module_id::text AS module_id,
            ci.values::text AS content_values,
            pm.content_instance_id::text AS content_instance_id,
            pm.sync_mode,
@@ -276,7 +255,18 @@ export async function loadBatch(args: {
       -- v0.9.0 — main-only.
       AND m.chat_branch_id IS NULL
     ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
-  `)) as unknown as ModuleRow[];
+  `)) as unknown as (Omit<ModuleRow, "module"> & { nosnippet: boolean })[];
+  await args.modules.load(
+    tx,
+    placed.map((r) => r.module_id),
+  );
+  const modRows: ModuleRow[] = placed.flatMap((r) => {
+    const module = args.modules.get(r.module_id);
+    // The join's filters held when the placement was read; a module read
+    // later in the build (another chunk's transaction) that is gone since
+    // renders nothing, as the join would have dropped it.
+    return module ? [{ ...r, module }] : [];
+  });
   const modRowsByPage = new Map<string, ModuleRow[]>();
   for (const r of modRows) {
     const list = modRowsByPage.get(r.page_id);
@@ -298,12 +288,12 @@ export async function loadBatch(args: {
         position: r.position,
         module: {
           moduleId: r.module_id,
-          slug: r.slug,
-          displayName: r.display_name,
-          html: r.html,
-          css: r.css,
-          js: r.js,
-          fields: parseModuleFields(r.fields),
+          slug: r.module.slug,
+          displayName: r.module.displayName,
+          html: r.module.html,
+          css: r.module.css,
+          js: r.module.js,
+          fields: r.module.fields,
           contentValues: parseContentValues(r.content_values),
         },
         contentInstanceId: r.content_instance_id,
@@ -347,6 +337,7 @@ export async function loadBatch(args: {
   // recursively, exactly as the editor preview does.
   const nestedModules = await loadNestedModules(
     tx,
+    args.modules,
     [...composeInputs.values()].flatMap((c) =>
       [...c.blocks, ...c.layoutBlocks].flatMap((b) => b.modules),
     ),

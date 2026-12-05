@@ -6,6 +6,7 @@ import {
   MissingMetaDescriptionRefusal,
   pagesMissingMetaDescription,
 } from "./missing-meta-descriptions.js";
+import { ModuleDefinitions } from "./module-definitions.js";
 import { PageOutputCollector, PUBLISHED_PAGES_FILTER } from "./page-output.js";
 import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "./sitemap-index.js";
 
@@ -698,6 +699,12 @@ export async function generateSite(args: {
    */
   retainBuilds?: number;
   /**
+   * #1876 — pages per batch ({@link PAGE_BATCH} unless set): the tests set
+   * a small one, so a small site is several batches and the read-ahead of
+   * the next batch shows.
+   */
+  pageBatch?: number;
+  /**
    * #1271 — how the build carries the media and fonts it references:
    * `link` (default) hard-links them into the build directory, which is
    * then the whole site (self-hosted serves it; tests read it); `reference`
@@ -1215,6 +1222,8 @@ async function buildSite(
   const pluginListNames = await args.plugins.declaredListSourceNames();
   const minifyCache = new MinifyCache();
   const bakes = new BakeStore();
+  // #1876 S3 — every module's code and fields, read once per build.
+  const moduleDefinitions = new ModuleDefinitions();
   // #1875 D2 — the checks' clean verdicts of earlier builds (check-verdicts.ts).
   const verdicts = await BuildVerdicts.open(tx);
 
@@ -1951,10 +1960,14 @@ async function buildSite(
       ];
     });
 
-  for (let at = 0; at < renderRows.length; at += PAGE_BATCH) {
-    const batch = renderRows.slice(at, at + PAGE_BATCH);
-    const loaded = await timer.measure(parts, "load-batch", () =>
-      loadBatch({
+  // #1876 S3 — a batch's reads and plugin answers (placements, content
+  // variants, nested modules, list sources and overlays) are asked for
+  // while the batch before it composes: the database and the admin answer
+  // while this process composes. One batch ahead, so at most two batches
+  // are in memory. A failure surfaces when the batch is awaited.
+  const readBatch = (batch: readonly PageRow[]) => {
+    const read = (async () => {
+      const loaded = await loadBatch({
         tx,
         plugins: args.plugins,
         batch,
@@ -1963,14 +1976,28 @@ async function buildSite(
         listModuleRefs,
         pageUrlStyle,
         siteBaseUrl: seoSettings.siteBaseUrl,
-      }),
-    );
-    // #1307 — this batch's list overlays, held only while it renders.
-    const batchOverlays = listOverlays
-      ? await timer.measure(parts, "list-overlays", () =>
-          listOverlays.forBatch(overlayBatchPages(batch, loaded)),
-        )
-      : undefined;
+        modules: moduleDefinitions,
+      });
+      // #1307 — this batch's list overlays, held only while it renders.
+      const batchOverlays = listOverlays
+        ? await listOverlays.forBatch(overlayBatchPages(batch, loaded))
+        : undefined;
+      return { loaded, batchOverlays };
+    })();
+    read.catch(() => undefined);
+    return read;
+  };
+  const batches: (readonly PageRow[])[] = [];
+  const pageBatch = args.pageBatch ?? PAGE_BATCH;
+  for (let at = 0; at < renderRows.length; at += pageBatch)
+    batches.push(renderRows.slice(at, at + pageBatch));
+  let ahead = batches[0] ? readBatch(batches[0]) : null;
+  for (const [b, batch] of batches.entries()) {
+    const reading = ahead as NonNullable<typeof ahead>;
+    // What the batch still waits for once the batch before it is written.
+    const { loaded, batchOverlays } = await timer.measure(parts, "load-batch", () => reading);
+    const next = batches[b + 1];
+    ahead = next ? readBatch(next) : null;
     const listContext = batchOverlays
       ? createListRenderContext(withListOverlays(listData, batchOverlays), listRenderOpts)
       : baseListContext;
