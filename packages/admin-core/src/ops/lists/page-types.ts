@@ -159,6 +159,7 @@ async function samplePagesOfType(
 
 export const listPageTypesOp = defineOperation({
   name: "page_types.list",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Why plugin: the `lists` read grant (docs/lists.md §9) — a translation

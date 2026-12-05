@@ -218,6 +218,7 @@ const journalSnapshot = z
 
 export const contentFeedDraftStatesOp = defineOperation({
   name: "content_feed.draft_states",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the drain reads where each subscriber stands.
   actorScope: ["system"],

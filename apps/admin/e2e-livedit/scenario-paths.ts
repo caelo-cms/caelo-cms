@@ -158,6 +158,9 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // on the CI install; the GCP job shares the protocol and preview hand-over).
       `${A}/capture/**`,
       `${A}/preview-document.ts`,
+      // #1853 — Live Edit's loads as composed reads: every scenario opens
+      // the editor through them.
+      `${A}/editor/**`,
       // What a homepage build → Stage → Publish → re-edit writes and reads.
       `${A}/ops/chat/**`,
       `${A}/ops/content/**`,

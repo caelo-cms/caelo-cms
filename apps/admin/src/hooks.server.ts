@@ -35,6 +35,7 @@ import {
   configureProviderResolver,
   createGatewayRefresher,
   createPublicProjectionPublisher,
+  drainAfterMainLineWrites,
   type EmailConfigRow,
   generateKekHex,
   getActiveProvider,
@@ -74,6 +75,7 @@ import { SESSION_COOKIE } from "#lib/server/guards.js";
 import { getQueryContext, mediaStorageSetup } from "#lib/server/query.js";
 import { releaseWhenSent } from "#lib/server/request-lifetime.js";
 import { runAdminSchedulerTick, setSchedulerProjectionPublisher } from "#lib/server/scheduler.js";
+import { recordUndeclaredReads } from "#lib/server/undeclared-reads.js";
 
 // Dev-mode KEK auto-gen. secret-box reads CAELO_SECRET_KEK lazily
 // (only at first encrypt/decrypt), so populating it before any DB
@@ -155,6 +157,9 @@ async function bootPluginHost(): Promise<void> {
   // report with the database's session list (before the plugin host, whose
   // boot is itself a heavy database user).
   installIncidentCapture({ adapter, registry });
+  // #1853 — the flow budget's profile only (an install never sets it).
+  const undeclaredReads = process.env.CAELO_UNDECLARED_READS_FILE;
+  if (undeclaredReads) recordUndeclaredReads(adapter, undeclaredReads);
   // P11.5 audit fix #3 — wire aiProvider so plugins that declare
   // `ai_provider` get a working handle. Plugin's
   // requestedCapabilities still gates which handles are actually attached
@@ -286,6 +291,9 @@ async function bootPluginHost(): Promise<void> {
   ensureChangeConsumers({ adapter, registry }).catch((e) =>
     console.error("[hooks] plugin change consumers did not start (the next tick retries)", e),
   );
+  // #1853 — Publish live, a revert and an approved write drain them at
+  // once, whatever tool calls on this instance hold their wake-ups.
+  drainAfterMainLineWrites();
   const publishMs = performance.now() - publishStarted;
   // #724 rollout E — after the plugin host, so plugins' link hooks take
   // part, and after the gateway projection, which must not wait on a

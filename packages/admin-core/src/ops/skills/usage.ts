@@ -30,6 +30,7 @@ const MAX_SLUGS = 50;
  */
 export const skillsLoadedInChatsOp = defineOperation({
   name: "skills.loaded_in_chats",
+  readOnly: true,
   // What the request names: these slugs, and the skill loads since `since`.
   readScope: "request",
   actorScope: ["human", "ai", "system"],

@@ -9,13 +9,26 @@
  * The scale gate (run.ts) measures latency under 25 concurrent clients;
  * this measures the database work behind one flow, so a statement whose
  * cost follows the site or the edit history shows by name. Before each
- * flow it resets `pg_stat_statements` and the table statistics, runs the
- * flow alone, waits for the admin to go quiet and reads: statements, rows
- * returned, buffers touched, temp bytes written, execution time, the
- * statements with the most buffers and the tables read sequentially.
+ * flow it vacuums the site's databases, resets `pg_stat_statements` and the
+ * table statistics, runs the flow alone, waits for the admin to go quiet
+ * and reads: statements, rows returned, buffers touched, temp bytes
+ * written, execution time, the statements with the most buffers and the
+ * tables read sequentially.
+ *
+ * #1853 — a flow's buffers are the blocks of the site's own tables,
+ * indexes and TOAST it read or wrote, in all three databases
+ * (`pg_statio_user_tables`), not the statements' buffers: those also count
+ * the system catalog a connection reads when it first opens a table or runs
+ * a function (a cold pooled connection cost `caelo_branch_visible` 200
+ * buffers a call, a warm one 64), so the same code measured 24 % apart from
+ * run to run. And every database is vacuumed before each flow (autovacuum is
+ * off in the job), so the dead rows earlier flows and the plugin heartbeats
+ * left do not make a later flow read more. `statementBuffers` keeps the
+ * statements' count, for reading a profile.
  *
  *   bun scripts/scale-gate/profile-flows.ts --fixture fixture.json \
- *     --base-url http://localhost:4391 --out flows.json [--baseline before.json]
+ *     --base-url http://localhost:4391 --out flows.json [--baseline before.json] \
+ *     [--undeclared-reads <the admin's CAELO_UNDECLARED_READS_FILE>]
  *
  * Needs `PG_SUPERUSER_URL` (resets and reads the statistics) and
  * `CAELO_INTERNAL_SECRET` (the tick), and `pg_stat_statements` preloaded.
@@ -28,6 +41,7 @@ import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts"
 import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
 import { CHANGE_CONSUMER_SLUGS } from "./plugins.ts";
+import { WHOLE_READ_MIN_ROWS, wholeReadsOf } from "./whole-reads.ts";
 
 /** One statement of a flow, by its normalised text. */
 export interface FlowStatement {
@@ -75,15 +89,26 @@ export interface FlowCost {
   readonly wallMs: number;
   readonly statements: number;
   readonly rows: number;
+  /**
+   * Blocks of the site's tables, indexes and TOAST the flow read or wrote,
+   * in all three databases (`pg_statio_user_tables`): its data work, without
+   * the system catalog a cold connection reads.
+   */
   readonly buffers: number;
+  /** The statements' own buffers (`pg_stat_statements`), catalog reads included. */
+  readonly statementBuffers: number;
+  /** The eight tables (with their indexes and TOAST) the flow touched the most blocks of. */
+  readonly bufferTables: Readonly<Record<string, number>>;
   readonly tempBytes: number;
   readonly execMs: number;
   /** Rows read by sequential scans, per table (the five largest). */
   readonly seqRows: Readonly<Record<string, number>>;
   /**
    * Tables the flow read whole: at least a table's worth of rows through
-   * sequential scans, for tables of {@link WHOLE_READ_MIN_ROWS} rows or
-   * more. The budget names the ones each flow may read whole.
+   * sequential scans, or an index's worth of entries through one of its
+   * indexes (#1853: a partial index read whole), for tables and indexes of
+   * {@link WHOLE_READ_MIN_ROWS} rows or more (`whole-reads.ts`). The budget
+   * names the ones each flow may read whole.
    */
   readonly wholeReads: readonly string[];
   /**
@@ -99,6 +124,12 @@ export interface FlowCost {
   readonly breakdown: FlowBreakdown;
   /** The statements sent most often (the thirty with the most calls). */
   readonly topByCalls: readonly { readonly calls: number; readonly query: string }[];
+  /**
+   * #1853 — operations of the flow whose transaction wrote nothing and that
+   * are not declared `readOnly`, from the admin's `CAELO_UNDECLARED_READS_FILE`
+   * (`--undeclared-reads`); absent without it.
+   */
+  readonly undeclaredReads?: readonly string[];
   /**
    * Statements whose planned cost is above `jit_above_cost` (100,000 by
    * default): with `jit = on` Postgres compiles each execution of them.
@@ -121,10 +152,30 @@ function arg(flag: string, fallback?: string): string {
   throw new Error(`${flag} is required`);
 }
 
+/**
+ * The superuser URL of each of the site's databases (cms_admin, cms_public,
+ * cms_public_staging): `superUrl` with the database of each admin URL.
+ */
+function siteDatabases(superUrl: string): string[] {
+  return [
+    "ADMIN_DATABASE_URL",
+    "PUBLIC_ADMIN_DATABASE_URL",
+    "PUBLIC_STAGING_ADMIN_DATABASE_URL",
+  ].map((name) => {
+    const from = process.env[name];
+    if (!from) throw new Error(`${name} is required: the profile reads each site database`);
+    const url = new URL(superUrl);
+    url.pathname = new URL(from).pathname;
+    return url.toString();
+  });
+}
+
 const BLOCK_BYTES = 8192;
 /** What starts a flow's marker statement in the server log (plan-scans.ts). */
 export const FLOW_MARKER = "caelo-flow: ";
 
+/** Tables below this many pages are rewritten compactly before the first flow. */
+const SMALL_TABLE_PAGES = 128;
 /** The plugin host renews its runtime heartbeat at a request's start once it is this old. */
 const HEARTBEAT_REFRESH_SECONDS = 30;
 /**
@@ -146,8 +197,6 @@ const FLOW_WINDOW_SECONDS = 10;
  * idle. `pg_stat_statements` counts at each statement's end, without lag.
  */
 const STATS_FLUSH_MS = 11_000;
-/** A table smaller than this is not a whole read worth a name: the planner scans it by choice. */
-const WHOLE_READ_MIN_ROWS = 1000;
 /** How long the admin is quiet before the next write of a flow that settles between its writes. */
 const STEP_QUIET_MS = 1500;
 /** A Stage that has not finished after this long fails the profile. */
@@ -163,6 +212,9 @@ async function main(): Promise<void> {
   const out = arg("--out", "");
   const baselinePath = arg("--baseline", "");
   const quietMs = Number(arg("--quiet-ms", "3000"));
+  // #1853 — the file the admin appends undeclared reads to
+  // (CAELO_UNDECLARED_READS_FILE): emptied before each flow, read after it.
+  const undeclaredFile = arg("--undeclared-reads", "");
   if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
     throw new Error(
       "profile-flows.ts resets the server's statistics as a superuser, writes through MCP and runs real Stages: point it at the seeded throwaway install and set CAELO_SCALE_GATE_THROWAWAY_DB=1",
@@ -174,6 +226,14 @@ async function main(): Promise<void> {
     throw new Error("PG_SUPERUSER_URL and CAELO_INTERNAL_SECRET are required");
   const pg = new SQL(superUrl, { max: 1 });
   await pg.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+  // #1853 — the site's three databases, as a superuser: each is vacuumed
+  // before a flow, and its table statistics are reset and read around it.
+  const databases = siteDatabases(superUrl).map((url) => new SQL(url, { max: 1 }));
+  /** Send this connection's pending statistics now, not when it next idles. */
+  const flushStats = async (db: SQL): Promise<void> => {
+    await db`SELECT pg_stat_force_next_flush()`;
+    await db`SELECT 1`;
+  };
   // The profiler's own statements (its waits, its checks, this role's) are
   // no part of any flow: only what the admin's roles sent is counted.
   const own = (await pg`SELECT oid::text AS oid FROM pg_roles WHERE rolname = current_user`) as {
@@ -309,17 +369,81 @@ async function main(): Promise<void> {
     }
   };
 
+  /** The heartbeat stays younger than its refresh age for the next flow window. */
+  const heartbeatStaysYoung = async (): Promise<boolean> => {
+    const r = (await pg`
+      SELECT extract(epoch FROM now() - max(heartbeat_at))::float8 AS age
+        FROM plugin_runtime`) as { age: number | null }[];
+    const age = r[0]?.age;
+    return (
+      age === null || age === undefined || age + FLOW_WINDOW_SECONDS < HEARTBEAT_REFRESH_SECONDS
+    );
+  };
+  /**
+   * Vacuum every site database once no other backend holds a snapshot:
+   * row versions a snapshot can still see are not removed, and a later
+   * lookup then reads the page they sit on too (one block more per read of
+   * `plugins` in one run of five).
+   */
+  const vacuumAll = async (): Promise<void> => {
+    for (const db of databases) {
+      for (let waited = 0; ; waited += 100) {
+        const r = (await db`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND backend_xmin IS NOT NULL`) as { n: number }[];
+        if ((r[0]?.n ?? 0) === 0) break;
+        if (waited >= 30_000)
+          throw new Error("a backend held a snapshot for 30 s: nothing to vacuum against");
+        await Bun.sleep(100);
+      }
+      await db.unsafe("VACUUM");
+      await flushStats(db);
+    }
+  };
+
+  /**
+   * Rewrite every table of the site's databases smaller than
+   * {@link SMALL_TABLE_PAGES} pages (`VACUUM (FULL)`: the table and its
+   * indexes rebuilt compactly), so their layout does not depend on the
+   * boot's history. Larger tables are left to the vacuum before each flow.
+   */
+  const compactSmallTables = async (): Promise<void> => {
+    for (const db of databases) {
+      const small = (await db`
+        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS t
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'r' AND c.relpersistence = 'p'
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+           AND c.relpages < ${SMALL_TABLE_PAGES}
+         ORDER BY 1`) as { t: string }[];
+      for (const r of small) await db.unsafe(`VACUUM (FULL) ${r.t}`);
+      await flushStats(db);
+    }
+  };
+
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
     // Everything before the flow has sent its table statistics, so none
     // of it is counted after the reset.
     await quiet(STATS_FLUSH_MS);
-    await settleHeartbeat();
+    // No dead rows of earlier flows or heartbeats left to read (autovacuum
+    // is off in the job): vacuumed last, after the heartbeat's own request,
+    // and checked again in case the vacuum took up the heartbeat's window.
+    for (let attempt = 0; ; attempt += 1) {
+      await settleHeartbeat();
+      await vacuumAll();
+      if (await heartbeatStaysYoung()) break;
+      if (attempt === 3)
+        throw new Error("the vacuum keeps outlasting the plugin heartbeat's window");
+    }
+    await flushStats(pg);
     await pg`SELECT pg_stat_statements_reset()`;
     // The reset is not the admin's doing: the wait after the flow starts
     // from the admin's own last statement.
     seenCalls = 0;
-    await pg`SELECT pg_stat_reset()`;
+    for (const db of databases) await db`SELECT pg_stat_reset()`;
+    if (undeclaredFile) await Bun.write(undeclaredFile, "");
     // A marker in the server log: with auto_explain on, plan-scans.ts
     // reads which flow each logged plan belongs to from it.
     await pg.unsafe(`SELECT '${FLOW_MARKER}${name.replace(/'/g, "")}' AS flow`);
@@ -341,6 +465,19 @@ async function main(): Promise<void> {
              COALESCE(sum(temp_blks_written) FILTER (WHERE toplevel), 0)::bigint AS temp,
              COALESCE(sum(total_exec_time) FILTER (WHERE toplevel), 0)::float8 AS ms
         FROM pg_stat_statements WHERE userid <> ${ownRole}`) as Record<string, string | number>[];
+    // Per table, with its indexes and TOAST, in every site database.
+    const blocksByTable = new Map<string, number>();
+    for (const db of databases) {
+      const rows = (await db`
+        SELECT current_database() || ':' || schemaname || '.' || relname AS t,
+               (COALESCE(heap_blks_hit, 0) + COALESCE(heap_blks_read, 0)
+                + COALESCE(idx_blks_hit, 0) + COALESCE(idx_blks_read, 0)
+                + COALESCE(toast_blks_hit, 0) + COALESCE(toast_blks_read, 0)
+                + COALESCE(tidx_blks_hit, 0) + COALESCE(tidx_blks_read, 0))::bigint AS b
+          FROM pg_statio_user_tables`) as { t: string; b: string }[];
+      for (const r of rows) if (Number(r.b) > 0) blocksByTable.set(r.t, Number(r.b));
+    }
+    const dataBuffers = [...blocksByTable.values()].reduce((sum, b) => sum + b, 0);
     const top = (await pg`
       SELECT calls::bigint AS calls, rows::bigint AS rows,
              (shared_blks_hit + shared_blks_read)::bigint AS buffers,
@@ -385,13 +522,21 @@ async function main(): Promise<void> {
       n: string;
     }[];
     const seq = seqAll.slice(0, 5);
-    const wholeReads = seqAll
-      .filter((r) => {
-        const rows = tableRows.get(r.t) ?? 0;
-        return rows >= WHOLE_READ_MIN_ROWS && Number(r.n) >= rows;
-      })
-      .map((r) => r.t.replace(/^public\./, ""))
-      .sort();
+    const indexReads = (await pg`
+      SELECT s.schemaname || '.' || s.relname AS t, s.indexrelname AS i,
+             s.idx_tup_read::bigint AS n, c.reltuples::bigint AS entries
+        FROM pg_stat_user_indexes s JOIN pg_class c ON c.oid = s.indexrelid
+       WHERE s.idx_tup_read > 0`) as { t: string; i: string; n: string; entries: string }[];
+    const wholeReads = wholeReadsOf(
+      seqAll.map((r) => ({ table: r.t, rows: Number(r.n) })),
+      tableRows,
+      indexReads.map((r) => ({
+        table: r.t,
+        index: r.i,
+        entriesRead: Number(r.n),
+        entries: Number(r.entries),
+      })),
+    );
     const wholeReadStatements: Record<
       string,
       { calls: number; rows: number; buffers: number; query: string }[]
@@ -432,6 +577,13 @@ async function main(): Promise<void> {
       }
     }
     overJit.sort((a, b) => b.cost - a.cost);
+    const undeclaredReads = undeclaredFile
+      ? [
+          ...new Set(
+            (await Bun.file(undeclaredFile).text()).split("\n").filter((l) => l.length > 0),
+          ),
+        ].sort()
+      : undefined;
     const t = total[0] ?? {};
     const k = kinds[0] ?? {};
     flows[name] = {
@@ -446,6 +598,7 @@ async function main(): Promise<void> {
         nested: Number(k.nested ?? 0),
       },
       topByCalls: byCalls.map((c) => ({ calls: Number(c.calls), query: c.query })),
+      ...(undeclaredReads ? { undeclaredReads } : {}),
       jit: {
         statements: overJit.length,
         calls: overJit.reduce((sum, o) => sum + o.calls, 0),
@@ -459,7 +612,11 @@ async function main(): Promise<void> {
       wallMs,
       statements: Number(t.statements ?? 0),
       rows: Number(t.rows ?? 0),
-      buffers: Number(t.buffers ?? 0),
+      buffers: dataBuffers,
+      statementBuffers: Number(t.buffers ?? 0),
+      bufferTables: Object.fromEntries(
+        [...blocksByTable.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      ),
       tempBytes: Number(t.temp ?? 0) * BLOCK_BYTES,
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
@@ -477,9 +634,11 @@ async function main(): Promise<void> {
     };
     const f = flows[name];
     console.log(
-      `[flow] ${name}: ${f?.statements} statements, ${f?.rows} rows, ${f?.buffers} buffers, ` +
+      `[flow] ${name}: ${f?.statements} statements, ${f?.rows} rows, ${f?.buffers} buffers ` +
+        `(${f?.statementBuffers} by the statements), ` +
         `${f?.tempBytes} temp bytes, ${f?.execMs} ms in the database, ${wallMs} ms wall, ` +
-        `${f?.jit.statements} statements planned above the JIT threshold (${f?.jit.calls} calls)${note ? ` — ${note}` : ""}`,
+        `${f?.jit.statements} statements planned above the JIT threshold (${f?.jit.calls} calls)` +
+        `${f?.undeclaredReads?.length ? `, undeclared reads: ${f.undeclaredReads.join(", ")}` : ""}${note ? ` — ${note}` : ""}`,
     );
   };
 
@@ -500,6 +659,13 @@ async function main(): Promise<void> {
   if (!opened.ok) throw new Error(`MCP session: HTTP ${opened.status} ${await opened.text()}`);
   chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
   await tool("list_plugins", {});
+  // Small tables rewritten compactly once, before the first flow: how many
+  // times the boot rewrote a small table's rows (every plugin load updates
+  // its `plugins` row) decides how many pages and index levels a lookup
+  // walks, and one run of seven read `plugins` at 4 blocks a lookup where
+  // the others read 2. The flows themselves do not write those tables.
+  await quiet(STATS_FLUSH_MS);
+  await compactSmallTables();
   await settleDraftPasses();
 
   await flow("editor page load (3 pages)", async () => {
@@ -538,12 +704,10 @@ async function main(): Promise<void> {
     await context.text();
     await tool("list_pages", { limit: 50 });
     await tool("inspect_page_render", { pageId: page(4).id });
-    // Not in the flow: `list_content_instances`. The tool reads every
-    // instance of the site with its usage and ranks them in memory
-    // (#1269), and on the 3,620-page fixture (168,000 instances) that
-    // outlasts the transaction's idle timeout on a CI runner (81 s): the
-    // call fails. The rows-read gate holds its growth with a ceiling until
-    // the list is bounded; here it would be a flow that cannot pass.
+    // One page of the content library, as an agent asks before it mints a
+    // shared instance. It read every instance of the site before and failed
+    // on the 3,620-page fixture (#1853); a page reads what it returns.
+    await tool("list_content_instances", {});
     await tool("list_lists", {});
     return undefined;
   });
@@ -771,6 +935,7 @@ async function main(): Promise<void> {
   console.log(lines.join("\n"));
   if (out) await Bun.write(out, JSON.stringify(flows, null, 2));
   await pg.end();
+  for (const db of databases) await db.end();
   // A failed step makes its flow cheaper: the profile is written for the
   // record and the run fails.
   const failed = Object.entries(flows).filter(([, f]) => f.note?.startsWith("failed"));

@@ -54,8 +54,13 @@ export interface ScanFinding {
   /** Normalised filter: constants and parameters as `?`, RLS terms dropped. */
   readonly filter: string;
   readonly kind: "filter" | "fk";
-  /** `index`: a whole index walked for its order, the filter checked per row. */
-  readonly scan: "seq" | "index";
+  /**
+   * `index`: a whole index walked for its order, the filter checked per row
+   * (advisory). `bitmap`: a Bitmap Heap Scan over a Bitmap Index Scan with
+   * no Index Cond (a partial index read whole, #1853): a whole read like a
+   * Seq Scan, gated.
+   */
+  readonly scan: "seq" | "index" | "bitmap";
   readonly sample: string;
 }
 
@@ -90,11 +95,17 @@ export function isRiStatement(query: string): boolean {
 }
 
 /**
- * A scan node that reads its whole relation: a Seq Scan, or an Index (Only)
- * Scan used only for its order (no Index Cond — checked by the caller).
+ * A scan node that may read its whole relation: a Seq Scan; an Index (Only)
+ * Scan used only for its order (no Index Cond: checked by the caller); a
+ * Bitmap Heap Scan whose Bitmap Index Scan has no Index Cond and whose
+ * Recheck Cond is only live-row terms (#1853: a partial index on
+ * `deleted_at IS NULL` read whole, the filter only on the heap scan; a
+ * selective partial predicate is an index serving the filter).
+ * Groups: 1 `Seq`, 2 `Bitmap`, 3 the index, 4 the relation, 5 its alias.
  */
 const FULL_SCAN =
-  /(?:(Seq) Scan on|Index (?:Only )?Scan (?:Backward )?using \S+ on) (\S+)(?: (?!\()(\S+))?/;
+  /(?:(Seq) Scan on|(Bitmap) Heap Scan on|Index (?:Only )?Scan (?:Backward )?using (\S+) on) (\S+)(?: (?!\()(\S+))?/;
+const BITMAP_INDEX_SCAN = /Bitmap Index Scan on (\S+)/;
 
 /** What the gate reads from the catalogs after the run, per schema-qualified relation. */
 export interface Catalog {
@@ -142,39 +153,91 @@ function scansOf(entry: PlanEntry, catalog: Catalog): ScanFinding[] {
     const line = lines[i] ?? "";
     const scan = line.match(FULL_SCAN);
     if (!scan) continue;
-    const relation = scan[2] ?? "";
-    const alias = scan[3] ?? relation.split(".").pop() ?? "";
+    const isBitmap = scan[2] === "Bitmap";
+    const isIndexWalk = scan[1] !== "Seq" && !isBitmap;
+    const relation = scan[4] ?? "";
+    const alias = scan[5] ?? relation.split(".").pop() ?? "";
     const indent = line.search(/\S/);
     let raw = "";
+    let recheck = "";
     let indexCond = false;
-    for (let j = i + 1; j < lines.length; j++) {
+    let j = i + 1;
+    for (; j < lines.length; j++) {
       const next = lines[j] ?? "";
       if (next.search(/\S/) <= indent || CHILD_NODE.test(next)) break;
       const filter = next.match(/^\s*Filter: (.*)$/);
       if (filter) raw = filter[1] ?? "";
+      const cond = next.match(/^\s*Recheck Cond: (.*)$/);
+      if (cond) recheck = cond[1] ?? "";
       if (/^\s*Index Cond: /.test(next)) indexCond = true;
     }
-    if (indexCond || relation.startsWith("pg_catalog.")) continue;
+    let wholeIndex: string | null = null;
+    if (isBitmap) {
+      // Its Bitmap Index Scans: whole when one of them has no Index Cond.
+      for (let k = j; k < lines.length; k++) {
+        const child = lines[k] ?? "";
+        if (child.search(/\S/) <= indent) break;
+        const bitmap = child.match(BITMAP_INDEX_SCAN);
+        if (!bitmap) continue;
+        const childIndent = child.search(/\S/);
+        let childCond = false;
+        for (let m = k + 1; m < lines.length; m++) {
+          const prop = lines[m] ?? "";
+          if (prop.search(/\S/) <= childIndent || CHILD_NODE.test(prop)) break;
+          if (/^\s*Index Cond: /.test(prop)) childCond = true;
+        }
+        if (!childCond) wholeIndex = bitmap[1] ?? "";
+      }
+      if (wholeIndex === null) continue;
+      // The Recheck Cond is the part of the query's filter the partial
+      // index's predicate implies. A selective one (a status, an error
+      // flag) is served by that index, as by an Index Cond: the read takes
+      // only the rows it names. Only one of live-row and branch terms alone
+      // (`deleted_at IS NULL`) selects nearly every row: a whole read.
+      const recheckOwn = [alias, relation.split(".").pop() ?? ""];
+      const recheckTerms = normaliseFilter(
+        recheck,
+        recheckOwn,
+        policyTermsOf(catalog.policies.get(relation) ?? [], recheckOwn),
+      );
+      if (recheckTerms !== "") continue;
+      // The query's own filter: the recheck (the partial predicate the
+      // index stood in for) and the heap filter, as one conjunction.
+      raw = [recheck, raw]
+        .filter((part) => part !== "")
+        .flatMap((part) => splitTop(part, " AND "))
+        .map((term) => `(${term})`)
+        .join(" AND ");
+    } else if (indexCond) continue;
+    if (relation.startsWith("pg_catalog.")) continue;
     const ownNames = [alias, relation.split(".").pop() ?? ""];
     const filter = normaliseFilter(
       raw,
       ownNames,
       policyTermsOf(catalog.policies.get(relation) ?? [], ownNames),
     );
+    // No filter of its own (a list of every row): not an unindexed filter,
+    // as for a Seq Scan; the flow budget's whole-read rule measures it.
     if (filter === "") continue;
     // A whole-index walk where another index leads with a filter column is
     // a cost tie on a near-empty test table, not a missing index: with
     // rows, the planner takes the lookup (seq scans have no such tie —
     // `enable_seqscan=off` prices them out).
-    const isIndexWalk = scan[1] !== "Seq";
-    const leading = catalog.leadingColumns.get(relation) ?? [];
-    if (isIndexWalk && filterColumns(filter).some((c) => leading.includes(c))) continue;
+    const leading = catalog.leadingColumns.get(relation);
+    if ((isIndexWalk || isBitmap) && filterColumns(filter).some((c) => (leading ?? []).includes(c)))
+      continue;
+    // A bitmap read can be the same tie: on a near-empty table the planner
+    // may read a partial live-row index whole rather than the index on the
+    // filter's column. Without the table's indexes in the catalog dump (a
+    // plugin schema the tests dropped before it) that cannot be told from
+    // a missing index, so the finding is advisory, like an index walk.
+    const tieUnknown = isBitmap && leading === undefined;
     out.push({
       op: entry.holder,
       relation,
       filter,
       kind,
-      scan: isIndexWalk ? "index" : "seq",
+      scan: isIndexWalk || tieUnknown ? "index" : isBitmap ? "bitmap" : "seq",
       sample: entry.query.slice(0, 200),
     });
   }
@@ -518,9 +581,9 @@ export function renderReport(verdict: GateVerdict, entries: number): string {
   }
   if (verdict.advisory.length > 0) {
     out.push(
-      `<details><summary>${verdict.advisory.length} whole-index walks with a filter (advisory, not gated)</summary>`,
+      `<details><summary>${verdict.advisory.length} whole-index walks, or bitmap reads of a table the catalog dump lacks, with a filter (advisory, not gated)</summary>`,
       "",
-      "The planner walked a whole index for its order and filtered each row. On a near-empty test table that can be a cost tie with the lookup it takes on real data, so these do not fail the gate; one on a growing table is worth a look.",
+      "The planner walked a whole index for its order, or read a partial live-row index whole as a bitmap, and filtered each row. On a near-empty test table that can be a cost tie with the lookup it takes on real data, so these do not fail the gate; one on a growing table is worth a look.",
       "",
     );
     for (const a of verdict.advisory) out.push(...findingLines(a));
