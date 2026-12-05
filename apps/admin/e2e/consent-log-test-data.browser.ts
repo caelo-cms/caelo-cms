@@ -13,7 +13,7 @@
 
 import { readFileSync } from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket, runBunInline } from "./helpers.js";
+import { clearLoginRateBucket, openActivatedPluginPage, runBunInline } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -110,8 +110,12 @@ test("a staging decision is test data in the consent log, the filter and the exp
   page,
 }) => {
   await login(page);
-  await page.goto(PANEL_URL);
-  await expect(page.getByRole("heading", { name: "Consent", exact: true })).toBeVisible();
+  // The admin loads the plugin once it sees the activation.
+  await openActivatedPluginPage(
+    page,
+    PANEL_URL,
+    page.getByRole("heading", { name: "Consent", exact: true }),
+  );
 
   const log = page.getByTestId("panel-section-log");
   const rows = log.getByTestId("panel-row");
