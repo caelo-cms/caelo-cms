@@ -119,8 +119,16 @@ export function gcsStagingStorage(
 
 // ─── a directory (self-hosted) ─────────────────────────────────────────
 
-/** Staging storage in a local directory (mounted read-only). */
-export function directoryStagingStorage(root: string): StagingStorage {
+/**
+ * Staging storage in a local directory (mounted read-only).
+ *
+ * @param resolve - `realpath`; a test passes one that names a file by
+ *   another of its links, as macOS may.
+ */
+export function directoryStagingStorage(
+  root: string,
+  resolve: (path: string) => Promise<string> = realpath,
+): StagingStorage {
   // #1885 — the directory is resolved, the file's own name is not: on macOS
   // `realpath` of a file with several hard links (the `current/` mirror
   // links every file of a build, #1877) may name another of its links, and
@@ -130,9 +138,9 @@ export function directoryStagingStorage(root: string): StagingStorage {
   const resolveInside = async (key: string): Promise<string | null> => {
     assertKey(key);
     try {
-      const base = await realpath(root);
+      const base = await resolve(root);
       const path = join(base, key);
-      const dir = await realpath(dirname(path));
+      const dir = await resolve(dirname(path));
       if (dir !== base && !dir.startsWith(base + sep)) return null;
       const file = join(dir, basename(path));
       return (await lstat(file)).isFile() ? file : null;

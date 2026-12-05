@@ -405,4 +405,37 @@ describe("#1885 — a build file with another hard link is the build's", () => {
     expect(await fileInsideBuild(build, "leak.txt")).toBeNull();
     expect(await fileInsideBuild(build, "alias.html")).toBeNull();
   });
+
+  it("refuses a symlinked directory that leads out of the build", async () => {
+    mkdirSync(join(dir, "elsewhere"), { recursive: true });
+    writeFileSync(join(dir, "elsewhere", "index.html"), "secret");
+    symlinkSync(join(dir, "elsewhere"), join(dir, "builds", "r1", "away"));
+    expect(await fileInsideBuild(join(dir, "builds", "r1"), "away/index.html")).toBeNull();
+  });
+
+  it("refuses a sibling build whose name starts with the build's (r1 against r10)", async () => {
+    mkdirSync(join(dir, "builds", "r10"), { recursive: true });
+    writeFileSync(join(dir, "builds", "r10", "index.html"), "another build");
+    symlinkSync(join(dir, "builds", "r10"), join(dir, "builds", "r1", "next"));
+    expect(await fileInsideBuild(join(dir, "builds", "r1"), "next/index.html")).toBeNull();
+  });
+
+  it("answers a failed read with a 500 that names no path of the server", async () => {
+    const failing = await serveStagedBuild({
+      async read() {
+        throw new Error(
+          `EMFILE: too many open files, open '${join(dir, "builds", "r1", "index.html")}'`,
+        );
+      },
+    });
+    try {
+      const res = await fetch(`${failing.baseUrl}/`);
+      expect(res.status).toBe(500);
+      const body = await res.text();
+      expect(body).toContain("staged origin error");
+      expect(body).not.toContain(dir);
+    } finally {
+      await failing.close();
+    }
+  });
 });

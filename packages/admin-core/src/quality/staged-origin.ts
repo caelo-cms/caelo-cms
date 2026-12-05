@@ -124,7 +124,8 @@ export function localBuildSource(buildDir: string): StagedFileSource {
   };
   // #1885 — only a file that is not there is absent: any other failure
   // (too many open files on a busy machine) throws, and the origin answers
-  // 500 naming it, instead of a 404 that reads as a page the build lacks.
+  // 500 (its log names the cause), instead of a 404 that reads as a page
+  // the build lacks.
   const absent = (e: unknown) => {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return null;
@@ -373,8 +374,13 @@ export async function serveStagedBuild(
   };
   const listener = (req: OriginRequest, res: OriginResponse) => {
     handle(req, res).catch((e: unknown) => {
+      // The detail (a file system error names the server's paths) goes to
+      // the log; the answer only says the origin failed, not a page missing.
+      console.error(
+        `[staged-origin] ${req.method ?? "?"} ${req.url ?? "?"} failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(`staged origin error: ${e instanceof Error ? e.message : String(e)}`);
+      res.end("staged origin error: the file could not be read (the audit's log names the cause)");
     });
   };
   const plain = await listenOnLoopback(createServer(listener));
