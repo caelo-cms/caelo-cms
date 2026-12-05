@@ -62,6 +62,7 @@ export function pageDataReadKeys(
     const use = uses.get(name);
     if (use === undefined) continue;
     out.add(readKey.pluginSource(use.pluginId, name));
+    for (const linked of read.linked.get(pageId)?.get(name) ?? []) out.add(readKey.target(linked));
     if (needsConfig(use)) out.add(pluginTableKey(use.pluginId, CONFIG_TABLE));
     const from = use.source.from;
     if (!("table" in from) || from.key === "site") continue;
@@ -70,7 +71,6 @@ export function pageDataReadKeys(
     if ("group" in from.key && typeof group === "string")
       out.add(readKey.pluginSourceKey(use.pluginId, name, "group", group));
   }
-  for (const linked of read.linked.get(pageId) ?? []) out.add(readKey.target(linked));
   return [...out].sort();
 }
 

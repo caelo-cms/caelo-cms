@@ -78,12 +78,13 @@ export interface DeclaredSourcesRead {
    */
   readonly keys: Map<string, Record<string, string | null>>;
   /**
-   * page id → the pages its entries link (`pageLink` fields), shown or
-   * dropped because the render does not ship them: what a build's record
-   * names, so a linked page whose address or status changes reaches the
-   * page (docs/dev/build-record.md).
+   * page id → source name → the pages its entries link (`pageLink`
+   * fields), shown or dropped because the render does not ship them: what
+   * a build's record names for the sources the page shows, so a linked
+   * page whose address or status changes reaches the page
+   * (docs/dev/build-record.md).
    */
-  readonly linked: Map<string, Set<string>>;
+  readonly linked: Map<string, Map<string, Set<string>>>;
 }
 
 /** What one read needs. */
@@ -186,7 +187,7 @@ export async function readDeclaredSources(
 ): Promise<DeclaredSourcesRead> {
   const entries = new Map<string, Record<string, PluginSourceEntry[]>>();
   const keys = new Map<string, Record<string, string | null>>();
-  const linkedBy = new Map<string, Set<string>>();
+  const linkedBy = new Map<string, Map<string, Set<string>>>();
   const cut: PageDataCut[] = [];
   for (const pageId of input.pageIds) {
     entries.set(pageId, {});
@@ -202,9 +203,12 @@ export async function readDeclaredSources(
   ): void => {
     for (const f of Object.values(use.source.fields)) {
       if (!("pageLink" in f)) continue;
-      const into = linkedBy.get(pageId) ?? new Set<string>();
+      const bySource = linkedBy.get(pageId) ?? new Map<string, Set<string>>();
+      const into = bySource.get(use.source.name) ?? new Set<string>();
       pushUuid(into, row[f.pageLink]);
-      if (into.size > 0) linkedBy.set(pageId, into);
+      if (into.size === 0) continue;
+      bySource.set(use.source.name, into);
+      linkedBy.set(pageId, bySource);
     }
   };
 
