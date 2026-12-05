@@ -19,11 +19,6 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
     label: "Site content",
     allows: "Read and change your pages, modules and other content through Caelo's own operations.",
   },
-  cms_admin_schema: {
-    label: "Private data storage",
-    allows:
-      "Keep its own tables in the authoring database. Visitors reach only the fields it declares for them.",
-  },
   ai_provider: {
     label: "AI calls",
     allows: "Call your AI provider. These calls count towards your AI spend.",
@@ -42,7 +37,8 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
   },
   email: {
     label: "Sending email",
-    allows: "Send email through the mail transport you configured.",
+    allows:
+      "Send the mails it declares, to the people each one names. It cannot send other text or mail other addresses.",
   },
   head_contributions: {
     label: "Page head and sitemap",

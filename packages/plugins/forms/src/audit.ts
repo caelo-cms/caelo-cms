@@ -17,14 +17,8 @@
  */
 
 import type { PluginAuditFinding } from "@caelo-cms/plugin-sdk";
-import {
-  type ExtractedForm,
-  extractForms,
-  type FormFieldDef,
-  fieldDifferences,
-  sameFields,
-} from "./contract.js";
-import { carriesForm } from "./write-hints.js";
+import { type ExtractedForm, extractForms, fieldDifferences, sameFields } from "./contract.js";
+import { carriesForm, type RegisteredForm } from "./write-hints.js";
 
 /** A module as `modules.list` returns it (the fields read here). */
 export interface AuditModule {
@@ -34,9 +28,8 @@ export interface AuditModule {
 }
 
 /** A registered definition. */
-export interface AuditDefinition {
+export interface AuditDefinition extends RegisteredForm {
   readonly slug: string;
-  readonly fields: readonly FormFieldDef[];
 }
 
 const SAVE_HINT =
@@ -53,7 +46,7 @@ export function formFindings(
   definitions: readonly AuditDefinition[],
 ): PluginAuditFinding[] {
   const findings: PluginAuditFinding[] = [];
-  const registered = new Map(definitions.map((d) => [d.slug, d.fields]));
+  const registered = new Map(definitions.map((d) => [d.slug, d]));
   const shown = new Map<string, { module: AuditModule; form: ExtractedForm }>();
 
   for (const module of modules) {
@@ -91,11 +84,18 @@ export function formFindings(
           message: `Form not registered: ${where} is not registered, so the site refuses every message sent through it.`,
           fix: { tool: "save_forms", hint: `${SAVE_HINT}: moduleIds ["${module.id}"]` },
         });
-      } else if (!sameFields(form.fields, known)) {
+      } else if (!sameFields(form.fields, known.fields)) {
         findings.push({
           rule: "form-fields-differ",
           severity: "error",
-          message: `Form fields changed: ${where} no longer matches its registered fields (${fieldDifferences(form.fields, known).join("; ")}), so the site refuses what visitors send.`,
+          message: `Form fields changed: ${where} no longer matches its registered fields (${fieldDifferences(form.fields, known.fields).join("; ")}), so the site refuses what visitors send.`,
+          fix: { tool: "save_forms", hint: `${SAVE_HINT}: moduleIds ["${module.id}"]` },
+        });
+      } else if (form.mailAnswers !== known.mailAnswers) {
+        findings.push({
+          rule: "form-mail-differs",
+          severity: "error",
+          message: `Form mail setting changed: ${where} says ${form.mailAnswers ? `the team's mails carry the answers` : `the team's mails only announce a message`}, but the registered form says otherwise, so the mails would not do what the markup says.`,
           fix: { tool: "save_forms", hint: `${SAVE_HINT}: moduleIds ["${module.id}"]` },
         });
       }

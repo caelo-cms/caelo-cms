@@ -25,8 +25,8 @@ describe("#1420 — what a plugin release changes", () => {
   });
 
   it("compares maps by key and treats a field that appears as added entries", () => {
-    expect(describeManifestChanges({}, { tableKinds: { comments: "inbox" } })).toEqual([
-      { area: "Who can reach its tables", added: ["comments"], removed: [], changed: [] },
+    expect(describeManifestChanges({}, { mails: { notify: { description: "x" } } })).toEqual([
+      { area: "Mails it sends, and to whom", added: ["notify"], removed: [], changed: [] },
     ]);
   });
 
@@ -64,6 +64,45 @@ describe("#1420 — what a plugin release changes", () => {
     ).toEqual([
       { area: "Permissions it asks for", added: [], removed: ["ai_provider"], changed: [] },
     ]);
+  });
+
+  it('names the tables that start or stop needing a person\'s approval (writes: "approved")', () => {
+    const recipients = {
+      description: "Who gets the mails.",
+      columns: { form_slug: "string" },
+      direction: { adminOnly: { draft: false } },
+    };
+    const gated = { ...recipients, writes: "approved" };
+    expect(
+      describeManifestChanges(
+        { tables: { recipients, inbox: gated } },
+        { tables: { recipients: gated, inbox: recipients } },
+      ),
+    ).toEqual([
+      {
+        area: "Its data tables, and which rows visitors send or see",
+        added: [],
+        removed: [],
+        changed: ["inbox", "recipients"],
+      },
+      {
+        area: "Tables only a person's approval changes",
+        // The plugin may now change inbox on its own: the Owner reads it.
+        added: ["recipients"],
+        removed: ["inbox"],
+        changed: [],
+      },
+    ]);
+    // A new plugin's approval tables read as added; nothing else moves it.
+    expect(describeManifestChanges({}, { tables: { recipients: gated } })).toContainEqual({
+      area: "Tables only a person's approval changes",
+      added: ["recipients"],
+      removed: [],
+      changed: [],
+    });
+    expect(
+      describeManifestChanges({ tables: { recipients: gated } }, { tables: { recipients: gated } }),
+    ).toEqual([]);
   });
 
   it("#1894: names a field this Caelo version cannot describe instead of leaving it out", () => {

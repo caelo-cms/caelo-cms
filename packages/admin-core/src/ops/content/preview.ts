@@ -375,7 +375,7 @@ async function renderPreview(
   // Plugin list sources for THIS page: the editor preview must show the
   // same thing the deploy will, including the loud marker when a plugin
   // whose source a module iterates has been switched off.
-  const resolvedSources = await resolveListSources([pageId], renderScope, pageUrlStyle);
+  const resolvedSources = await resolveListSources([pageId], renderScope, pageUrlStyle, "read");
   // #592 — content variants: which chrome and which shared content this
   // page shows (e.g. the footer in the page's language). Same keys and
   // payload as the static generator's pass.

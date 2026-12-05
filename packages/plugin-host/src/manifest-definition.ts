@@ -46,9 +46,8 @@ export function publicOperationFromManifest(op: PublicOperationManifest): Public
 
 /**
  * The definition of a plugin built from its manifest alone: the data the
- * gateway serves from (schema, table kinds, published admin columns,
- * public and collection operations, consent and mail declarations) and an
- * empty `operations`.
+ * gateway serves from (format, tables, public and collection operations,
+ * consent and mail declarations) and an empty `operations`.
  */
 export function declarativeDefinition(manifest: PluginManifest): PluginDefinition<PluginContext> {
   const m = manifest;
@@ -56,11 +55,10 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     slug: m.slug,
     version: m.version,
     tier: m.tier,
-    schema: m.schema,
-    ...(m.adminSchema ? { adminSchema: m.adminSchema } : {}),
-    ...(m.indexes ? { indexes: m.indexes } : {}),
-    ...(m.tableKinds ? { tableKinds: m.tableKinds } : {}),
-    ...(m.visitorProjection ? { visitorProjection: m.visitorProjection } : {}),
+    // Epic #1893 — the plugin's visitor operations run on its `tables`
+    // (their blocks, doors and daily caps).
+    manifestFormat: m.manifestFormat,
+    tables: m.tables,
     requestedCapabilities: m.requestedCapabilities,
     operations: Object.freeze({}),
     ...(m.publicOperations
@@ -70,10 +68,10 @@ export function declarativeDefinition(manifest: PluginManifest): PluginDefinitio
     ...(m.requiresPlugins ? { requiresPlugins: m.requiresPlugins } : {}),
     ...(m.consentPurposes ? { consentPurposes: m.consentPurposes } : {}),
     ...(m.consentProvider ? { consentProvider: m.consentProvider } : {}),
-    ...(m.mailTemplates ? { mailTemplates: m.mailTemplates } : {}),
     ...(m.mailUnsubscribe ? { mailUnsubscribe: m.mailUnsubscribe } : {}),
-    // #1155 — which visitor operations mark a page's baked output stale.
-    ...(m.bakedData ? { bakedData: m.bakedData } : {}),
+    // Epic #1893 part C — the mails the gateway sends on a visitor's write
+    // and for a block (a shipped and an installed plugin alike).
+    ...(m.mails ? { mails: m.mails } : {}),
     ...(m.collections ? { collections: m.collections } : {}),
     ...(m.collectionOperations ? { collectionOperations: m.collectionOperations } : {}),
     // #1654 — the gateway runs a declared conversation with core code; its

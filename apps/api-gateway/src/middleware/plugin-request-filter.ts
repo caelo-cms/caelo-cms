@@ -21,7 +21,7 @@
  *     non-browser client has no business on these routes.
  */
 
-/** `/api/plugin/<slug>/<operation>`, bounded like `gateway_plugin_op_events.operation`. */
+/** `/api/plugin/<slug>/<operation>`, with a plugin slug's and an operation name's bounds. */
 export const PLUGIN_PATH_RE = /^\/api\/plugin\/([a-z][a-z0-9-]{0,63})\/([a-z_][a-z0-9_]{0,119})$/;
 
 /** Why a plugin request was refused before dispatch. */

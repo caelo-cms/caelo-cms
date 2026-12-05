@@ -35,6 +35,7 @@ interface Visit {
   root: El;
   warnings: unknown[][];
   submits: Record<string, unknown>[];
+  whileSending: { state: string | null; busyHidden: boolean | undefined; busy: string | null }[];
   inserted: Record<string, unknown>[];
   headers: Record<string, string>[];
   form: () => El;
@@ -52,6 +53,8 @@ async function visit(
     /** The definition the gateway holds; default: what save_forms reads from the skill's markup. */
     registered?: unknown;
     consentDecision?: string;
+    /** The clock the runtime reads (`Date.now`); default: the real one. */
+    now?: () => number;
   } = {},
 ): Promise<Visit> {
   const markup = opts.markup ?? skillMarkup();
@@ -63,13 +66,13 @@ async function visit(
   const inserted: Record<string, unknown>[] = [];
   const ctx = {
     invocation: { origin: "visitor", actorId: "v" },
-    adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+    adminQuery: indexCheckedQuery(plugin, "tables", {
       list: async (_t: string, filter: { slug?: string }) =>
         definition && filter.slug === "enquiry"
           ? [{ slug: "enquiry", schema_json: definition }]
           : [],
     }),
-    query: indexCheckedQuery(plugin, "schema", {
+    query: indexCheckedQuery(plugin, "tables", {
       insert: async (_t: string, row: Record<string, unknown>) => {
         inserted.push(row);
         return { id: "44444444-4444-4444-8444-444444444444" };
@@ -78,6 +81,12 @@ async function visit(
   } as unknown as PluginContextTier1;
 
   const submits: Record<string, unknown>[] = [];
+  /** What the visitor saw while the message was on its way. */
+  const whileSending: {
+    state: string | null;
+    busyHidden: boolean | undefined;
+    busy: string | null;
+  }[] = [];
   const headers: Record<string, string>[] = [];
   const warnings: unknown[][] = [];
   const captcha = opts.captcha ?? { target: "0" };
@@ -98,10 +107,23 @@ async function visit(
     expect(init.method).toBe("POST");
     const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
     submits.push(body);
+    const status = root.querySelector("[data-form-status]");
+    whileSending.push({
+      state: status?.getAttribute("data-state") ?? null,
+      busyHidden: root.querySelector("[data-form-busy]")?.hidden,
+      busy: root.querySelector("form[data-caelo-form]")?.getAttribute("aria-busy") ?? null,
+    });
     // The gateway removes its own proof field before the operation sees the body.
     const { _caelo_captcha: _proof, ...args } = body;
     try {
-      const data = await runDeclaredPublicOperation(declared, ctx, declared.input.parse(args));
+      const data = await runDeclaredPublicOperation(
+        declared,
+        ctx,
+        declared.input.parse(args),
+        undefined,
+        undefined,
+        plugin.tables,
+      );
       return { json: async () => ({ ok: true, data }) };
     } catch (e) {
       return {
@@ -122,11 +144,12 @@ async function visit(
       : {}),
   };
   const assets = plugin.clientFiles as Record<string, string>;
-  new Function("document", "window", "fetch", "console", assets["runtime.js"] as string)(
+  new Function("document", "window", "fetch", "console", "Date", assets["runtime.js"] as string)(
     doc,
     win,
     fetchStub,
     { warn: (...args: unknown[]) => warnings.push(args) },
+    { now: opts.now ?? (() => Date.now()) },
   );
   const settle = async () => {
     for (let i = 0; i < 40; i += 1) await new Promise((r) => setTimeout(r, 0));
@@ -142,6 +165,7 @@ async function visit(
     root,
     warnings,
     submits,
+    whileSending,
     inserted,
     headers,
     form: () => one("form[data-caelo-form]"),
@@ -191,11 +215,14 @@ describe("forms runtime", () => {
           enquiry_type: "sales",
           message: "Do you ship to Austria?",
         },
-        status: "new",
       },
     ]);
+    // #1864 — while it was on its way the visitor saw it: busy, the sending text shown.
+    expect(v.whileSending).toEqual([{ state: "sending", busyHidden: false, busy: "true" }]);
     expect(v.status().getAttribute("data-state")).toBe("sent");
     expect(v.root.querySelector("[data-form-sent]")?.hidden).toBe(false);
+    expect(v.root.querySelector("[data-form-busy]")?.hidden).toBe(true);
+    expect(v.form().getAttribute("aria-busy")).toBeNull();
     // Every call carries the visitor's consent decision (other plugins' visitor ids depend on it).
     expect(v.headers.every((h) => h["x-caelo-consent"] === "functional=1")).toBe(true);
     // The form is empty again for the next message.
@@ -219,6 +246,20 @@ describe("forms runtime", () => {
     expect(v.root.querySelector("[data-form-error]")?.hidden).toBe(false);
     expect(v.root.querySelector("[data-form-sent]")?.hidden).toBe(true);
     expect(String(v.warnings[0]?.[0])).toContain("was not sent");
+  });
+
+  it("gives up on a proof of work past the time limit and shows the error (#1864)", async () => {
+    // Every reading of the clock is 31 s later than the one before.
+    let t = 0;
+    const v = await visit({ captcha: { target: "00000000" }, now: () => (t += 31_000) });
+    fill(v);
+    await v.submit();
+    expect(v.submits).toEqual([]);
+    expect(v.status().getAttribute("data-state")).toBe("error");
+    expect(v.root.querySelector("[data-form-error]")?.hidden).toBe(false);
+    expect(v.root.querySelector("[data-form-busy]")?.hidden).toBe(true);
+    expect(v.form().getAttribute("aria-busy")).toBeNull();
+    expect(String(v.warnings[0]?.[0])).toContain("took longer than 30 s");
   });
 
   it("sends nothing while the browser finds a field invalid", async () => {
@@ -256,11 +297,12 @@ describe("forms runtime", () => {
     const fetchStub = () => {
       throw new Error("no call on a page without a form");
     };
-    new Function("document", "window", "fetch", "console", assets["runtime.js"] as string)(
+    new Function("document", "window", "fetch", "console", "Date", assets["runtime.js"] as string)(
       fakeDocument(root, []),
       { location: { search: "" } },
       fetchStub,
       console,
+      Date,
     );
   });
 });

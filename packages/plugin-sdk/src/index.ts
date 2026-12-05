@@ -12,8 +12,8 @@
  *                    with the full set of handles (cms, ai, email,
  *                    tools, workers).
  * - Tier 2 (user)  — runs in a Deno subprocess with --no-read --no-write
- *                    --no-net. Receives `PluginContext` only — the locked
- *                    base shape limited to its own cms_public schema.
+ *                    --no-net. Receives the base `PluginContext` plus the
+ *                    handles its Owner granted for its exact artifact.
  *
  * The validator (in @caelo-cms/plugin-sandbox) walks plugin source and
  * rejects forbidden patterns BEFORE the runtime ever loads the plugin.
@@ -26,13 +26,7 @@
  * module and ONLY this module — the validator enforces it.
  */
 
-import type {
-  FontMetadata,
-  FontRef,
-  PageUrlStyle,
-  RenderImportView,
-  RobotsRules,
-} from "@caelo-cms/shared";
+import type { FontMetadata, FontRef, RenderImportView, RobotsRules } from "@caelo-cms/shared";
 // The list model only (Zod underneath): the SDK is bundled into the
 // plugin sandbox with everything it imports at runtime.
 import {
@@ -99,25 +93,46 @@ import {
   type PluginImports,
   pluginImportKind,
 } from "./imports.js";
-import { checkPluginIndexes, type PluginIndexes, pluginIndexes } from "./indexes.js";
+import { keyedUnion } from "./keyed-union.js";
 import {
-  checkMailTemplates,
+  checkMailUnsubscribe,
   mailUnsubscribeLink,
-  type PluginMailTemplates,
   type PluginMailUnsubscribe,
-  pluginMailTemplates,
-} from "./mail-templates.js";
+} from "./mail-links.js";
+import {
+  checkMails,
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
+  MAIL_MAX_DAILY_SENDS,
+  type PluginMails,
+  pluginMails,
+} from "./mails.js";
+import {
+  checkDeclaredSources,
+  checkModuleTemplates,
+  codeListSources,
+  declaredListSource,
+  MODULE_TEMPLATE_LIMITS,
+  type PluginDeclaredSource,
+  type PluginModuleTemplate,
+  pluginModuleTemplate,
+} from "./page-data.js";
 import type { HeadingLevel } from "./page-output.js";
 import {
   checkPublicSurface,
   type PluginRequirement,
-  type PluginTableKinds,
   type PublicOperationDef,
   pluginRequirement,
-  pluginTableKinds,
   publicOperationManifest,
   publicOperationManifestOf,
 } from "./public-surface.js";
+import {
+  checkTables,
+  MANIFEST_FORMAT,
+  manifestFormatRefusal,
+  type PluginTables,
+  pluginTables,
+} from "./tables.js";
 
 /**
  * Epic #1107 — the list model a plugin plans with (`docs/lists.md`): the
@@ -165,12 +180,16 @@ export * from "./client-assets.js";
 export * from "./editor-toolbar.js";
 export * from "./head-contributions.js";
 export * from "./index-coverage.js";
-export * from "./indexes.js";
-export * from "./mail-templates.js";
+export * from "./mail-links.js";
+export * from "./mails.js";
+export * from "./outdated-modules.js";
+export * from "./page-data.js";
 export * from "./public-run.js";
+export * from "./public-run-tables.js";
 export * from "./public-surface.js";
 export * from "./sitemap-entries.js";
 export * from "./structured-data.js";
+export * from "./tables.js";
 export * from "./url-tables.js";
 export * from "./visitor-auth.js";
 
@@ -185,82 +204,50 @@ export { z };
 // Zod schemas — the wire format the validator + host both consume.
 // ---------------------------------------------------------------------------
 
-/** Per-column type. Matches the SQL emitter's vocabulary. */
-export const pluginColumnType = z.enum([
-  "uuid",
-  "string",
-  "text",
-  "int",
-  "bool",
-  "timestamp",
-  "timestamp_nullable",
-  "jsonb",
-]);
-
-export type PluginColumnType = z.infer<typeof pluginColumnType>;
-
-/**
- * Per-column declaration. A primitive type, an enum:value,value, or —
- * in `adminSchema` ONLY (#389) — a foreign key onto an allowlisted core
- * table: `ref:<table>` / `ref:<table>:cascade` (uuid REFERENCES
- * <table>(id), ON DELETE CASCADE with the suffix). The validator rejects
- * `ref:` columns in the cms_public `schema` (cross-database FKs are
- * impossible) and outside the allowlist.
- */
-export const pluginColumnSpec = z
-  .string()
-  .refine(
-    (v) => v.startsWith("enum:") || v.startsWith("ref:") || pluginColumnType.safeParse(v).success,
-    {
-      message:
-        "must be one of uuid|string|text|int|bool|timestamp|jsonb, enum:a,b,c, or ref:<core-table>[:cascade]",
-    },
-  );
-
-/** Per-table column map. */
-export const pluginTableSchema = z.record(z.string(), pluginColumnSpec);
-
-export type PluginTableSchema = z.infer<typeof pluginTableSchema>;
-
-export const pluginSchemaMap = z.record(z.string(), pluginTableSchema);
-
-export type PluginSchemaMap = z.infer<typeof pluginSchemaMap>;
-
 /** Capability requests. Every capability is runtime-enforced; the release
  *  signature determines origin and execution path. External access requires
  *  individual installation receipts and a host broker: which capabilities
  *  have one is `EXTERNAL_CAPABILITY_STATUS` (#1729), and a runtime-installed
  *  plugin requesting any other is refused at staging and approval.
  *  Declarations never grant access. */
-export const pluginCapability = z.enum([
-  "cms_admin",
-  "cms_admin_schema",
-  "ai_provider",
-  "chat_runner_tools",
-  "background_workers",
-  "change_journal",
-  "email",
-  "head_contributions",
-  "url_slots",
-  "client_assets",
-  "list_sources",
-  "list_types",
-  "list_resolve",
-  "companion_skills",
-  "font_assets",
-  "private_files",
-  "image_generation",
-  "site_media_read",
-  "content_variants",
-  "link_resolve",
-  "consent_provider",
-  "page_output",
-  "collections",
-  "batch_jobs",
-  "visitor_ai",
-  "structured_data",
-  "sitemap_entries",
-]);
+export const pluginCapability = z.enum(
+  [
+    "cms_admin",
+    "ai_provider",
+    "chat_runner_tools",
+    "background_workers",
+    "change_journal",
+    "email",
+    "head_contributions",
+    "url_slots",
+    "client_assets",
+    "list_sources",
+    "list_types",
+    "list_resolve",
+    "companion_skills",
+    "font_assets",
+    "private_files",
+    "image_generation",
+    "site_media_read",
+    "content_variants",
+    "link_resolve",
+    "consent_provider",
+    "page_output",
+    "collections",
+    "batch_jobs",
+    "visitor_ai",
+    "structured_data",
+    "sitemap_entries",
+  ],
+  {
+    // Epic #1893 — the one capability a release removed, refused with its
+    // next step wherever a capability is named.
+    error: (issue) =>
+      issue.input === "cms_admin_schema"
+        ? "cms_admin_schema was removed (#1895): a plugin's own tables need no grant (they are declared in `tables`, docs/plugin-tables.md); remove it"
+        : undefined,
+  },
+);
 
 export type PluginCapability = z.infer<typeof pluginCapability>;
 
@@ -324,17 +311,16 @@ export const pluginWorkerSpec = z.object({
   /** Operation name to dispatch on tick. Must exist in `operations`. */
   operationName: z.string().min(1).max(120),
   /**
-   * #1333 — which public databases the worker's `ctx.query` works on.
-   * `"live"` (the default): cms_public only. `"each"`: the host runs the
-   * worker once per public database, live first, then the staging site's
-   * (cms_public_staging), each run's `ctx.query` bound to that one
-   * database and nothing else attached. For derived published rows a
-   * plugin recomputes from its own inbox (rating averages from votes):
-   * each environment's result comes from its own visitors only, so
-   * staging test data never reaches live, and nothing crosses into
-   * cms_admin.
+   * Removed (#1895): a worker reads the collected rows of both environments
+   * in the admin, each row with its `environment`. Declared only so a
+   * manifest that still names it is refused with that next step.
    */
-  publicDatabases: z.enum(["live", "each"]).optional(),
+  publicDatabases: z
+    .never({
+      error:
+        "publicDatabases was removed (#1895): a worker reads the rows visitors sent in both environments in the admin, each with its environment column (docs/plugin-tables.md); remove it",
+    })
+    .optional(),
 });
 
 export type PluginWorkerSpec = z.infer<typeof pluginWorkerSpec>;
@@ -519,6 +505,22 @@ export const pluginListSourceSpec = z
   });
 
 export type PluginListSourceSpec = z.infer<typeof pluginListSourceSpec>;
+
+/**
+ * Epic #1893 — one entry of `listSources`: answered by code
+ * (`listSourcesOperation`, an entry with `node`) or read by the build
+ * from the plugin's tables or configuration (an entry with `from`, see
+ * `./page-data.ts`). `codeListSources` and `declaredListSources` split
+ * them.
+ */
+export const pluginListSourceEntry = keyedUnion(
+  [pluginListSourceSpec, declaredListSource],
+  ["node", "from"],
+  "{ name, label, description, node } (answered by listSourcesOperation) or { name, label, description, from, fields } (read from data)",
+);
+
+/** One entry of `listSources`. */
+export type PluginListSourceEntry = PluginListSourceSpec | PluginDeclaredSource;
 
 /**
  * Epic #1107 — the JSON Schema subset a plugin declares for its
@@ -789,7 +791,7 @@ const storageIdentifier = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 /**
  * #1269, #1729 — what a link-resolve answer is computed from, as manifest
  * data (see `PluginDefinition.linkResolveReads`). The validator checks that
- * every table is one of the plugin's `adminSchema` tables and every column
+ * every table is one of the plugin's `tables` and every column
  * one of theirs; `tables` may be empty for an answer that depends on the
  * page ids alone.
  */
@@ -821,7 +823,7 @@ export type LinkResolveReads = z.infer<typeof linkResolveReadsSchema>;
  */
 export const pluginLinkLocation = z
   .object({
-    /** A table declared in the plugin's `adminSchema`. */
+    /** A table declared in the plugin's `tables`. */
     table: z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/),
     rowId: z.string().uuid(),
     /** A `jsonb` or `text` column declared on that table. */
@@ -890,14 +892,21 @@ export interface PluginAuditUrl {
   readonly path: string | null;
 }
 
-/** Where a fact sits on the page: the module, list entry and baked plugin output around it. */
+/** Where a fact sits on the page: the module, list entry and plugin page data around it. */
 export interface PluginAuditPlace {
   /** The module root it sits in (`data-caelo-module-id`), if any. */
   readonly moduleId: string | null;
   /** The list entry it sits in (`data-caelo-list-item`), if any. */
   readonly listItem: string | null;
-  /** Baked plugin output it sits in (`data-caelo-plugin`), if any. */
+  /**
+   * The plugin whose page data it sits in: a page-data region
+   * (`<!--caelo-src:…-->`), where its module shows the plugin's declared
+   * source (approved comments, a rating); null outside every region. The
+   * module's template writes the markup, the plugin's rows the values.
+   */
   readonly pluginSlug: string | null;
+  /** That region's declared source (`approved_comments`), null outside every region. */
+  readonly pluginSource: string | null;
 }
 
 /** #1755 — one `h1`–`h6` of the body, in document order. */
@@ -1049,8 +1058,10 @@ export interface PluginAuditPageFacts {
     readonly moduleId: string | null;
     /** The list entry it sits in (`data-caelo-list-item`), if any. */
     readonly listItem: string | null;
-    /** Baked plugin output it sits in (`data-caelo-plugin`), if any. */
+    /** The plugin whose page data it sits in, as {@link PluginAuditPlace.pluginSlug}. */
     readonly pluginSlug: string | null;
+    /** That region's declared source. */
+    readonly pluginSource: string | null;
   })[];
   /**
    * The visible text of the body, one entry per text run (and per
@@ -1062,7 +1073,10 @@ export interface PluginAuditPageFacts {
     readonly text: string;
     readonly moduleId: string | null;
     readonly listItem: string | null;
+    /** The plugin whose page data the run sits in, as {@link PluginAuditPlace.pluginSlug}. */
     readonly pluginSlug: string | null;
+    /** That region's declared source. */
+    readonly pluginSource: string | null;
     /**
      * `text` for a text run, else the attribute (`alt`, `placeholder`, …);
      * `literal` for either inside `code`, `pre`, `kbd`, `samp`, `var` or
@@ -1311,42 +1325,7 @@ export interface DeclaredConsentPurpose {
   }>;
 }
 
-/**
- * #1155 — where a baked-data trigger finds the pages it changed: a key of
- * the operation's arguments or of its result, holding one page id or a
- * list of them.
- */
-export const bakedDataPageIds = z
-  .object({
-    from: z.enum(["args", "result"]),
-    key: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
-  })
-  .strict();
-
-/** One operation whose success changes what `staticRender` bakes. */
-export const bakedDataTrigger = z
-  .object({
-    operation: z.string().min(1).max(120),
-    pageIds: bakedDataPageIds,
-  })
-  .strict();
-
-/**
- * #1155 — see `PluginDefinition.bakedData`. Data only, no capability: it
- * asks the host to refresh this plugin's own bakes, nothing else.
- */
-export const pluginBakedData = z
-  .object({
-    /** What is baked, in a sentence the Owner and the AI read. */
-    description: z.string().trim().min(1).max(300),
-    triggers: z.array(bakedDataTrigger).min(1).max(20),
-  })
-  .strict();
-
-/** A plugin's baked-data declaration (`PluginDefinition.bakedData`). */
-export type PluginBakedData = z.infer<typeof pluginBakedData>;
-
-export const pluginManifest = z
+const manifestBody = z
   .object({
     // ≤ 55: the plugin's schema is `plugin_<slug>`, and Postgres silently
     // truncates identifiers past 63 bytes — two long slugs sharing a
@@ -1362,15 +1341,51 @@ export const pluginManifest = z
       .max(40)
       .regex(/^\d+\.\d+\.\d+(-[a-z0-9.]+)?$/, "must be semver"),
     tier: z.union([z.literal(1), z.literal(2)]),
-    schema: pluginSchemaMap,
-    /** The plugin's own authoring-DB schema,
-     *  provisioned as `plugin_<slug>` in cms_admin (FORCE RLS, scoped to
-     *  the plugin's id). Same declarative table spec as `schema`; `ref:`
-     *  columns may FK onto allowlisted core tables. Requires the
-     *  `cms_admin_schema` capability. */
-    adminSchema: pluginSchemaMap.optional(),
-    /** #1292 — see `PluginDefinition.indexes`. */
-    indexes: pluginIndexes.optional(),
+    /**
+     * Epic #1893 — `2`: the plugin declares its tables in `tables`
+     * (docs/plugin-tables.md). A manifest without it is format 1, refused
+     * before any field is read ({@link pluginManifest}).
+     */
+    manifestFormat: z.literal(MANIFEST_FORMAT),
+    /** Epic #1893 — see `PluginDefinition.tables`. */
+    tables: pluginTables,
+    /** Epic #1893 — see `PluginDefinition.moduleTemplates`. */
+    moduleTemplates: z.array(pluginModuleTemplate).max(MODULE_TEMPLATE_LIMITS.perPlugin).optional(),
+    /** Epic #1893 — see `PluginDefinition.mails`. Needs `requires: ["email"]` and the `email` capability. */
+    mails: pluginMails.optional(),
+    /**
+     * Removed (#1895): a plugin declares each table once in `tables`.
+     * Declared only so a manifest that still names it is refused with that
+     * next step.
+     */
+    schema: z
+      .never({
+        error:
+          "schema was removed (#1895): declare each table once in `tables`; its direction decides what exists outside the admin (docs/plugin-tables.md)",
+      })
+      .optional(),
+    /**
+     * Removed (#1895): the admin tables are the plugin's `tables`.
+     * Declared only so a manifest that still names it is refused with that
+     * next step.
+     */
+    adminSchema: z
+      .never({
+        error:
+          "adminSchema was removed (#1895): declare each table once in `tables` (docs/plugin-tables.md)",
+      })
+      .optional(),
+    /**
+     * Removed (#1895): a table declares its own indexes (`tables.<name>.indexes`).
+     * Declared only so a manifest that still names it is refused with that
+     * next step.
+     */
+    indexes: z
+      .never({
+        error:
+          "indexes was removed (#1895): declare a table's indexes on the table (tables.<name>.indexes, docs/plugin-tables.md)",
+      })
+      .optional(),
     /** #1387 — see `PluginDefinition.aiReadableTables`. */
     aiReadableTables: z
       .array(z.string().regex(/^[a-z_][a-z0-9_]*$/))
@@ -1381,7 +1396,17 @@ export const pluginManifest = z
     // declarations (`publicOperations[].run`) needs no code operation.
     operations: z.array(z.string().min(1).max(120)).max(200),
     component: pluginComponent.optional(),
-    hasStaticRender: z.boolean().default(false),
+    /**
+     * Removed (#1895): a plugin's data reaches pages as a declared list
+     * source over its tables, shown by a module template. Declared only so
+     * a manifest that still names it is refused with that next step.
+     */
+    hasStaticRender: z
+      .never({
+        error:
+          "hasStaticRender was removed (#1895): declare a list source over a table (listSources[].from) and ship a module template that shows it (moduleTemplates, docs/plugin-page-data.md); drop staticRender, metaSignature and metaSignatureBatch from the definition",
+      })
+      .optional(),
     /**
      * #1729 — the plugin's definition has an `onActivate` (create-time
      * defaults, run on main whenever the host brings the plugin up). Only a
@@ -1395,29 +1420,42 @@ export const pluginManifest = z
      *  operation with its input JSON Schema, captcha, rate limit and the
      *  tables it reads and writes. */
     publicOperations: z.array(publicOperationManifest).max(32).optional(),
-    /** See `PluginDefinition.tableKinds` (#1332): one kind per `schema`
-     *  table; the database grants visitors exactly what it allows. */
-    tableKinds: pluginTableKinds.optional(),
+    /**
+     * Removed (#1895): a table's `direction` decides what visitors may do with it.
+     * Declared only so a manifest that still names it is refused with that
+     * next step.
+     */
+    tableKinds: z
+      .never({
+        error:
+          "tableKinds was removed (#1895): a table's direction in `tables` decides what visitors may do with it (docs/plugin-tables.md)",
+      })
+      .optional(),
     /** See `PluginDefinition.requires` (#1332). */
     requires: z.array(pluginRequirement).max(4).optional(),
-    /** See `PluginDefinition.mailTemplates` (#1337). */
-    mailTemplates: pluginMailTemplates.optional(),
+    /**
+     * Removed (#1896): a plugin declares its mails in `mails` and sends
+     * them with `ctx.email.send({ mail, … })`. Declared only so a manifest
+     * that still names it is refused with that next step.
+     */
+    mailTemplates: z
+      .never({
+        error:
+          "mailTemplates was removed (#1896): declare each mail in `mails` (manifest format 2, docs/plugin-tables.md); the host sends a mail declared on an insert or an operation by itself, and code sends one declared on: { send: true } with ctx.email.send({ mail, … })",
+      })
+      .optional(),
     /** See `PluginDefinition.mailUnsubscribe` (#1432). */
     mailUnsubscribe: mailUnsubscribeLink.optional(),
-    /** See `PluginDefinition.visitorProjection` (#635). Each table must be
-     *  in `adminSchema` and each column declared on it. */
+    /**
+     * Removed (#1895): a table publishes its columns with the release through its direction (`publish: { when: "release", columns }`).
+     * Declared only so a manifest that still names it is refused with that
+     * next step.
+     */
     visitorProjection: z
-      .record(
-        z.string().regex(/^[a-z_][a-z0-9_]*$/),
-        z
-          .array(
-            z
-              .string()
-              .regex(/^[a-z_][a-z0-9_]*$/)
-              .refine((c) => !c.startsWith("caelo_"), "caelo_ columns are host-owned"),
-          )
-          .max(64),
-      )
+      .never({
+        error:
+          'visitorProjection was removed (#1895): publish a table\'s columns with its direction { publish: { when: "release", columns } } (docs/plugin-tables.md)',
+      })
       .optional(),
     /** See `PluginDefinition.clientFiles` (#1729): the JS and CSS the
      *  plugin puts on every page, reviewed byte for byte with the artifact.
@@ -1526,6 +1564,11 @@ export const pluginManifest = z
               .max(100)
               .optional(),
             maxDailyCostMicrocents: z.number().int().positive().optional(),
+            /** Epic #1893 part C (#1735) — `email`: how many declared mails
+             *  the plugin may send from the admin in any 24 hours. Required
+             *  with `mails`; shown on the approval card, kept in the
+             *  receipt (docs/dev/mail.md). */
+            maxDailySends: z.number().int().positive().max(MAIL_MAX_DAILY_SENDS).optional(),
             /** #1729 — `client_assets`: the third-party origins the client
              *  files may reach, per CSP kind. Shown on the approval card;
              *  the site's CSP allows nothing else of the plugin. */
@@ -1559,7 +1602,7 @@ export const pluginManifest = z
      * site it lives on. Names are claimed site-wide, like URL slots.
      * Requires the `list_sources` capability.
      */
-    listSources: z.array(pluginListSourceSpec).max(20).optional(),
+    listSources: z.array(pluginListSourceEntry).max(20).optional(),
     /**
      * Epic #1107 — list types this plugin ships. They become stored list
      * types owned by the plugin, available exactly while the plugin runs
@@ -1585,8 +1628,17 @@ export const pluginManifest = z
     consentPurposes: z.array(pluginConsentPurpose).max(20).optional(),
     /** See `PluginDefinition.consentProvider` (#1340). */
     consentProvider: pluginConsentProvider.optional(),
-    /** See `PluginDefinition.bakedData` (#1155). */
-    bakedData: pluginBakedData.optional(),
+    /**
+     * Removed (#1895): the plugin-data build re-renders a declared list
+     * source's regions when its rows change. Declared only so a manifest
+     * that still names it is refused with that next step.
+     */
+    bakedData: z
+      .never({
+        error:
+          "bakedData was removed (#1895): declare the data as a list source over a table (listSources[].from); the plugin-data build re-renders its page regions when the rows change (docs/plugin-page-data.md)",
+      })
+      .optional(),
     /** See `PluginDefinition.config` (#1645). */
     config: pluginConfigSchema.optional(),
     /** See `PluginDefinition.entityConfig` (#1645). */
@@ -1616,7 +1668,7 @@ export const pluginManifest = z
           'pageOutputObserver was removed (#1843): subscribe to the staged pages in contentFeed (feed: "stage", items: "pages", details: ["output"]) and answer your rows or search entries from that handler; its full pass replaces the observer\'s catch-up',
       })
       .optional(),
-    /** See `PluginDefinition.renderOwnRows` (#1843). Needs `cms_admin_schema`. */
+    /** See `PluginDefinition.renderOwnRows` (#1843). */
     renderOwnRows: renderOwnRowsManifest.optional(),
     /** See `PluginDefinition.batchOperations` (#1646). Needs the `batch_jobs` capability. */
     batchOperations: z.array(pluginBatchOperation).max(MAX_BATCH_OPERATIONS).optional(),
@@ -1627,18 +1679,21 @@ export const pluginManifest = z
   .superRefine((m, ctx) => {
     const issueAt = (path: readonly (string | number)[], message: string) =>
       ctx.addIssue({ code: "custom", path: [...path], message });
-    for (const [zone, map] of [
-      ["schema", m.schema],
-      ["adminSchema", m.adminSchema ?? {}],
-    ] as const) {
-      for (const table of Object.keys(map)) {
-        if (table.startsWith("caelo_"))
-          issueAt(
-            [zone, table],
-            `table names starting with "caelo_" are the host's (configuration tables): rename "${table}"`,
-          );
-      }
+    checkTables(m, issueAt);
+    checkDeclaredSources(m, issueAt);
+    checkModuleTemplates(m, issueAt);
+    checkMails(m, issueAt);
+    for (const [capability, constraint] of Object.entries(m.capabilityConstraints ?? {})) {
+      if (constraint?.maxDailySends !== undefined && capability !== "email")
+        issueAt(
+          ["capabilityConstraints", capability, "maxDailySends"],
+          "a daily mail cap limits `email` only",
+        );
     }
+    // Run references name the plugin's tables and their declared columns.
+    const own: Readonly<Record<string, Readonly<Record<string, unknown>>>> = Object.fromEntries(
+      Object.entries(m.tables).map(([t, d]) => [t, d.columns]),
+    );
     checkConfig(m.config, m.entityConfig, issueAt);
     checkCollections(m.collections, m.config, issueAt);
     checkCollectionOperations(
@@ -1667,29 +1722,40 @@ export const pluginManifest = z
     // #1843 — own rows and run inputs name the plugin's own tables, and an
     // own-row key a declared column of it.
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
-      for (const [j, own] of (sub.ownRows ?? []).entries()) {
-        const table = m.adminSchema?.[own.table];
+      for (const [j, rows] of (sub.ownRows ?? []).entries()) {
+        const table = own[rows.table];
         if (!table)
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "table"],
-            `contentFeed ownRows names "${own.table}", which adminSchema does not declare`,
+            `contentFeed ownRows names "${rows.table}", which tables does not declare`,
           );
-        else if (!(own.key in table))
+        else if (!(rows.key in table))
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "key"],
-            `contentFeed ownRows keys "${own.table}" by "${own.key}", which adminSchema.${own.table} does not declare`,
+            `contentFeed ownRows keys "${rows.table}" by "${rows.key}", which tables.${rows.table} does not declare`,
           );
-        else if (own.group !== undefined && !(own.group in table))
+        else if (rows.group !== undefined && !(rows.group in table))
           issueAt(
             ["contentFeed", "subscriptions", i, "ownRows", j, "group"],
-            `contentFeed ownRows groups "${own.table}" by "${own.group}", which adminSchema.${own.table} does not declare`,
+            `contentFeed ownRows groups "${rows.table}" by "${rows.group}", which tables.${rows.table} does not declare`,
+          );
+        // Epic #1893 — the end of a draft pass deletes the rows of a gone
+        // item through the feed, which a table of approved writes refuses.
+        else if (
+          sub.feed === "draft" &&
+          rows.keepWhenGone !== true &&
+          m.tables[rows.table]?.writes === "approved"
+        )
+          issueAt(
+            ["contentFeed", "subscriptions", i, "ownRows", j, "table"],
+            `contentFeed ownRows names "${rows.table}", which changes only with a person's approval (writes: "approved"), but a draft pass removes its rows of a gone item on its own: add keepWhenGone: true and remove them in an approved call`,
           );
       }
     }
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
       for (const [j, gone] of (sub.goneFrom ?? []).entries()) {
         const path = ["contentFeed", "subscriptions", i, "goneFrom", j];
-        const table = m.adminSchema?.[gone.table];
+        const table = own[gone.table];
         if (sub.feed !== "draft" || sub.items === "ownRows")
           issueAt(
             path,
@@ -1698,28 +1764,28 @@ export const pluginManifest = z
         else if (!table)
           issueAt(
             path,
-            `contentFeed goneFrom names "${gone.table}", which adminSchema does not declare`,
+            `contentFeed goneFrom names "${gone.table}", which tables does not declare`,
           );
         else if (!(gone.column in table))
           issueAt(
             path,
-            `contentFeed goneFrom reads "${gone.table}.${gone.column}", which adminSchema.${gone.table} does not declare`,
+            `contentFeed goneFrom reads "${gone.table}.${gone.column}", which tables.${gone.table} does not declare`,
           );
       }
     }
     for (const [i, sub] of (m.contentFeed?.subscriptions ?? []).entries()) {
       for (const [j, t] of (sub.tables ?? []).entries())
-        if (!m.adminSchema?.[t])
+        if (!own[t])
           issueAt(
             ["contentFeed", "subscriptions", i, "tables", j],
-            `contentFeed subscribes to rows of "${t}", which adminSchema does not declare`,
+            `contentFeed subscribes to rows of "${t}", which tables does not declare`,
           );
     }
     for (const { table: t } of runInputTables(m.contentFeed)) {
-      if (!m.adminSchema?.[t])
+      if (!own[t])
         issueAt(
           ["contentFeed", "runInputs", "ownTables"],
-          `contentFeed runInputs.ownTables names "${t}", which adminSchema does not declare`,
+          `contentFeed runInputs.ownTables names "${t}", which tables does not declare`,
         );
     }
     // A draft subscription reads core content from the change journal: the
@@ -1741,19 +1807,19 @@ export const pluginManifest = z
     // point the plugin answers.
     for (const [point, spec] of Object.entries(m.renderOwnRows ?? {})) {
       const answers =
-        point === "deferrals" ? m.hasDeferrals === true : (m.listSources ?? []).length > 0;
+        point === "deferrals" ? m.hasDeferrals === true : codeListSources(m.listSources).length > 0;
       if (!answers)
         issueAt(
           ["renderOwnRows", point],
           `renderOwnRows.${point} names a render point the plugin does not answer`,
         );
       const column = (table: string, col: string, path: (string | number)[]) => {
-        const t = m.adminSchema?.[table];
-        if (!t) issueAt(path, `renderOwnRows names "${table}", which adminSchema does not declare`);
+        const t = own[table];
+        if (!t) issueAt(path, `renderOwnRows names "${table}", which tables does not declare`);
         else if (col !== "id" && !(col in t))
           issueAt(
             path,
-            `renderOwnRows names "${table}.${col}", which adminSchema.${table} does not declare`,
+            `renderOwnRows names "${table}.${col}", which tables.${table} does not declare`,
           );
       };
       for (const [j, b] of (spec?.byItem ?? []).entries())
@@ -1780,20 +1846,17 @@ export const pluginManifest = z
     const importKinds = (m.imports ?? []).map((k) => k.kind);
     if (new Set(importKinds).size !== importKinds.length)
       issueAt(["imports"], "an import kind is declared twice");
-    checkPluginIndexes(m, (path, message) =>
-      ctx.addIssue({ code: "custom", path: ["indexes", ...path], message }),
-    );
     for (const [i, table] of (m.aiReadableTables ?? []).entries()) {
-      if (!m.adminSchema?.[table]) {
+      if (!own[table]) {
         ctx.addIssue({
           code: "custom",
           path: ["aiReadableTables", i],
-          message: `aiReadableTables names "${table}", which adminSchema does not declare`,
+          message: `aiReadableTables names "${table}", which tables does not declare`,
         });
       }
     }
     checkPublicSurface(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
-    checkMailTemplates(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
+    checkMailUnsubscribe(m, (path, message) => ctx.addIssue({ code: "custom", path, message }));
     checkAdminPanels(m.adminPanels ?? [], m.operations, (path, message) =>
       ctx.addIssue({ code: "custom", path: ["adminPanels", ...path], message }),
     );
@@ -1821,11 +1884,13 @@ export const pluginManifest = z
     const purposeKeys = new Set<string>();
     if (m.consentProvider) {
       const { table, column } = m.consentProvider.policyVersion;
-      if (!(m.visitorProjection?.[table] ?? []).includes(column))
+      const direction = m.tables[table]?.direction;
+      const published = direction && "publish" in direction ? direction.publish.columns : [];
+      if (!published.includes(column))
         ctx.addIssue({
           code: "custom",
           path: ["consentProvider", "policyVersion"],
-          message: `the consent rule reads "${table}.${column}", which visitorProjection does not publish`,
+          message: `the consent rule reads "${table}.${column}", which tables.${table} does not publish (direction.publish.columns)`,
         });
     }
     for (const [i, p] of (m.consentPurposes ?? []).entries()) {
@@ -1890,29 +1955,6 @@ export const pluginManifest = z
         message: `siteAuditOperation "${m.siteAuditOperation}" is not one of the plugin's operations`,
       });
     }
-    // #1155 — a plugin-data build refreshes `staticRender` output, so a
-    // declaration without one bakes nothing, and a trigger must be an
-    // operation the plugin has.
-    if (m.bakedData) {
-      if (!m.hasStaticRender) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["bakedData"],
-          message: "bakedData needs a staticRender: it declares when that output goes stale",
-        });
-      }
-      // #1340 — a trigger may be a public operation too (a visitor's vote).
-      const triggerable = [...m.operations, ...(m.publicOperations ?? []).map((o) => o.name)];
-      for (const [i, t] of m.bakedData.triggers.entries()) {
-        if (!triggerable.includes(t.operation)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["bakedData", "triggers", i, "operation"],
-            message: `bakedData trigger "${t.operation}" is not one of the plugin's operations`,
-          });
-        }
-      }
-    }
     if (m.writeHintsOperation !== undefined && !m.operations.includes(m.writeHintsOperation)) {
       ctx.addIssue({
         code: "custom",
@@ -1945,28 +1987,17 @@ export const pluginManifest = z
         message: "writeHintsKinds names a kind twice",
       });
     }
-    // #635 — the projection can only name what private storage declares.
-    for (const [table, columns] of Object.entries(m.visitorProjection ?? {})) {
-      const declared = m.adminSchema?.[table];
-      if (!declared) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["visitorProjection", table],
-          message: `visitorProjection names table "${table}", which is not in adminSchema`,
-        });
-        continue;
-      }
-      for (const c of columns) {
-        if (c !== "id" && !(c in declared)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["visitorProjection", table],
-            message: `visitorProjection names column "${c}", which adminSchema.${table} does not declare`,
-          });
-        }
-      }
-    }
   });
+
+/**
+ * The manifest schema. The format is checked before anything else: a
+ * manifest of format 1 (no `manifestFormat: 2`) gets one issue naming the
+ * rebuild, never one per field it still declares (epic #1893).
+ */
+export const pluginManifest = z
+  .object({ manifestFormat: z.literal(MANIFEST_FORMAT, { error: manifestFormatRefusal }) })
+  .loose()
+  .pipe(manifestBody);
 
 export type PluginManifest = z.infer<typeof pluginManifest>;
 
@@ -1976,8 +2007,10 @@ export type PluginManifest = z.infer<typeof pluginManifest>;
 // ---------------------------------------------------------------------------
 
 /**
- * Locked query handle — both tiers. Limited to ops over the plugin's
- * declared cms_public.<slug>.<table> schema. The host enforces that
+ * The row operations of a plugin's storage handle. `ctx.adminQuery`
+ * (the plugin's `tables` in the admin) extends it; on the API gateway,
+ * core's declared runs and blocks reach a table's outside twin through the
+ * same surface (no plugin code runs there). The host enforces that
  * `table` is declared in the plugin's manifest before dispatching.
  *
  * Filter shape (P12):
@@ -1991,9 +2024,9 @@ export type PluginManifest = z.infer<typeof pluginManifest>;
  *
  * Indexes (#1292): a read that filters, orders or takes `since`/`before`
  * is refused unless one of the columns it uses leads an index — declared
- * in the manifest's `indexes` (see `PluginDefinition.indexes`), or
- * automatic (`id`; `ref:` columns in private storage). `since`/`before`
- * use `created_at`, so a table paged by time declares
+ * on the table (`tables.<name>.indexes`), or automatic (`id`, `ref:`
+ * columns, `(environment, created_at)` on a table with an environment).
+ * `since`/`before` use `created_at`, so a table paged by time declares
  * `[["created_at"]]` (or `[filter column, "created_at"]`). A read with
  * only a `limit` needs no index.
  *
@@ -2063,11 +2096,8 @@ export interface PluginQuery {
    * on several rows: 10,000 single updates cost minutes of database time,
    * the same rows in ten calls seconds.
    *
-   * On `ctx.adminQuery` (private rows) the call is one change: one
-   * snapshot for all rows, one undo step, and from a chat it lands on the
-   * chat's branch like `update`. On `ctx.query` (public, visitor data) it
-   * writes the live rows directly, with no snapshot or undo, like `update`
-   * there.
+   * The call is one change: one snapshot for all rows, one undo step,
+   * and from a chat it lands on the chat's branch like `update`.
    *
    * @example
    * ```ts
@@ -2101,14 +2131,14 @@ export interface PluginQuery {
 }
 
 /**
- * #389 — typed access to the plugin's OWN cms_admin schema
- * (`plugin_<slug>`), masked by the `cms_admin_schema` capability.
- * Identical surface to `PluginQuery`; the host routes it through the
- * admin pool with the plugin's actor + plugin id session vars so the
- * per-plugin RLS policy scopes every row. Direct writes to core tables
- * stay impossible — this handle only reaches tables the plugin declared
- * in `adminSchema` (FKs to core tables are declared as `ref:` columns,
- * enforced by Postgres, never written through this handle).
+ * Typed access to the plugin's own `tables`, their admin twins in its
+ * cms_admin schema (`plugin_<slug>`), which every plugin holds without a
+ * grant (epic #1893). The host routes it through the admin pool with the
+ * plugin's actor + plugin id session vars so the per-plugin RLS policy
+ * scopes every row. Direct writes to core tables stay impossible — this
+ * handle only reaches the plugin's declared tables (FKs to core tables
+ * are declared as `ref:` columns, enforced by Postgres, never written
+ * through this handle).
  */
 export interface PluginAdminQuery extends PluginQuery {
   /**
@@ -2239,6 +2269,16 @@ export interface PluginAdminQuery extends PluginQuery {
    * main one statement and one change; from a chat each row as `delete`.
    */
   deleteMany<TableName extends string>(table: TableName, ids: readonly string[]): Promise<void>;
+  /**
+   * Epic #1893 — move every row visitors wrote into a `collect` or `both`
+   * table's outside twin into its admin table now, from the live and the
+   * staging database (docs/plugin-tables.md). Reads already collect one
+   * batch first when an owner panel, a chat or an approved call reads;
+   * call this before work that must see every row, such as a campaign
+   * batch that must not mail a visitor who just unsubscribed. Refused for
+   * a table of another direction.
+   */
+  collectNow<TableName extends string>(table: TableName): Promise<{ readonly collected: number }>;
 }
 
 /** #1843 — most rows (or distinct values) one bulk read returns. */
@@ -2435,55 +2475,44 @@ export interface PluginCaptcha {
 }
 
 /**
- * Outbound email, for a plugin granted `email`. Configurable transport
- * (SMTP or Resend, or none); the host's /settings/email page
- * configures which transport is live.
+ * Outbound email, for a plugin granted `email`: its declared `mails`,
+ * sent by the admin through the transport configured at Settings → Email.
+ * The gateway has no `ctx.email`: it sends a visitor write's mails itself,
+ * and no plugin code runs there (docs/dev/mail.md).
  *
  * #1729 — a mail goes out only from a call someone decided on: a worker or
- * system call, the Owner panel, an approved tool call, or a visitor's own
- * request. `queue` and `send` throw on a render, a content-feed call, a
- * batch job and a chat call. A runtime-installed plugin's handle has `queue`
- * and `unsubscribeLink` only: in its sandbox `ctx.email.send` is undefined.
+ * system call, the Owner panel or an approved tool call. `send` throws on
+ * a render, a content-feed call, a batch job and a chat call.
  */
 export interface PluginEmail {
   /**
-   * Send a mail now. Admin side only (a campaign the Owner approved, sent
-   * by a worker); a visitor call has no transport and throws: it queues.
-   * Not available to runtime-installed plugins yet (#1735, a capped send
-   * for every plugin): they queue their `mailTemplates`.
+   * Epic #1893 part C (#1735) — send one of the plugin's declared `mails`
+   * (format 2), the same for a shipped and a runtime-installed plugin
+   * (through the sandbox). The plugin names the mail and its data; the
+   * framework renders the reviewed template (or the site's version of it)
+   * in the site's frame under the mail HTML rules and sends it within the
+   * per-recipient, site-wide and the plugin's own daily cap
+   * (`capabilityConstraints.email.maxDailySends`). Only from a worker, the
+   * Owner panel, an approved tool call or a system call; a render, a
+   * content-feed call, a batch or a chat throws. A team mail takes no
+   * `to`; a recipient mail needs one, and with `mailUnsubscribe` also
+   * `unsubscribeRecipientId`: the host signs that recipient's unsubscribe
+   * link and sends the RFC 8058 headers. Resolves with how many mails left
+   * and why the others did not (`skipped`, `notes`); a capped or failed
+   * mail never throws (the ledger records it). See `./mails.ts` and
+   * docs/dev/mail.md.
+   *
+   * @example
+   * // A worker sends the approved campaign to one subscriber.
+   * const r = await ctx.email.send({
+   *   mail: "campaign",
+   *   to: subscriber.email,
+   *   values: { subject: run.subject, body: run.html },
+   *   unsubscribeRecipientId: subscriber.id,
+   * });
+   * if (r.sent === 0) console.warn(r.notes?.join("; "));
    */
-  send(args: {
-    to: string;
-    subject: string;
-    html: string;
-    replyTo?: string;
-    /**
-     * #1432 — this recipient's `unsubscribeLink`. The host sends it as the
-     * mail's `List-Unsubscribe` and `List-Unsubscribe-Post` headers
-     * (RFC 8058); the footer link in `html` stays the plugin's.
-     */
-    unsubscribeUrl?: string;
-  }): Promise<{ messageId: string }>;
-  /**
-   * #1432 — the absolute unsubscribe link of one recipient of a mail sent
-   * with `send`: the live site's host, the gateway's mail-link page and a
-   * token the host signs for this plugin, its `mailUnsubscribe` operation
-   * and `recipientId` (a UUID the operation can find the recipient by,
-   * returned by `mailUnsubscribeRecipient`). The token does not expire.
-   * Admin side only. Throws when the site has no base URL, so ask for the
-   * links before claiming a batch: a mail without one must not go out.
-   */
-  unsubscribeLink(args: { recipientId: string }): Promise<string>;
-  /**
-   * #1337 — queue one of the plugin's `mailTemplates` for `to`, with an
-   * optional token for its link. Works on both sides: the row lands in the
-   * outbox of the public database the call runs against, and the admin
-   * delivers it on its next scheduler tick, within its per-recipient and
-   * site-wide caps. Resolves once the row is stored, not when the mail is
-   * sent; the caller learns nothing about delivery (so a visitor learns
-   * nothing about an address either).
-   */
-  queue(args: { template: string; to: string; token?: string }): Promise<void>;
+  send(args: DeclaredMailSend): Promise<DeclaredMailSendResult>;
 }
 
 /**
@@ -2571,9 +2600,9 @@ export type PluginInvocationOrigin =
   | "visitor"
   | "system"
   /** #1843 — core calls the plugin's content-feed handler, or reads for
-   *  it ({@link PluginInvocation.feed} says which feed): it never writes a
-   *  public table, which visitors would see before Publish live, and it
-   *  reads no core content itself. A stage-feed call (at a Stage or in its
+   *  it ({@link PluginInvocation.feed} says which feed): it never writes
+   *  what visitors would see before Publish live, and it reads no core
+   *  content itself. A stage-feed call (at a Stage or in its
    *  full pass) may write its collections and private storage on main; a
    *  draft-feed call writes private storage on the change's line and no
    *  collection. */
@@ -2638,11 +2667,12 @@ export interface PluginInvocation {
   readonly siteBaseUrl?: string;
   /**
    * Set for origin `render` by a build: which imported rows the render may
-   * show (docs/data-imports.md). `build`: what that run's build carries (a
-   * Stage, an Owner's production build), bound to the run so a later
-   * Stage's imports never reach an earlier build; `live`: what the live
-   * release shows (a plugin-data build). Core operations the plugin calls
-   * read it from the call; a plugin never chooses it.
+   * show (docs/data-imports.md): what that run's build carries (a Stage, an
+   * Owner's production build), bound to the run so a later Stage's imports
+   * never reach an earlier build. The plugin-data build calls no plugin: it
+   * renders the live release's rows with core's page-data reader. Core
+   * operations the plugin calls read it from the call; a plugin never
+   * chooses it.
    */
   readonly importView?: RenderImportView;
   /**
@@ -2664,6 +2694,14 @@ export interface PluginInvocation {
   readonly stageRunId?: string;
   /** #1646 — set for origin `batch`: the run the call belongs to. */
   readonly batchRunId?: string;
+  /**
+   * Epic #1893 — set by core, and only on a data import's `apply` call:
+   * the import the call writes rows for (docs/data-imports.md). The call's
+   * writes to the plugin's `tables` (manifest format 2) are inserts on the
+   * main line stamped with the import, which the import's release then
+   * shows to visitors; a plugin never chooses it.
+   */
+  readonly importId?: string;
 }
 
 /** Prefix of the error the host throws when a plugin calls `ctx.ai` or
@@ -2710,7 +2748,6 @@ export function isAiDelegated(ctx: { readonly invocation: PluginInvocation }): b
 
 /** What every plugin receives. Granted handles extend it (PluginContextTier1). */
 export interface PluginContext {
-  readonly query: PluginQuery;
   readonly api: PluginApi;
   readonly theme: PluginTheme;
   readonly visitor: PluginVisitor;
@@ -2938,7 +2975,7 @@ export type { FontMetadata, FontRef, PageUrlStyle, RobotsRules } from "@caelo-cm
 
 export interface PluginContextTier1 extends PluginContext {
   readonly fonts?: PluginFonts;
-  /** #389 — attached when the manifest holds `cms_admin_schema`. */
+  /** Epic #1893 — the plugin's own `tables` (their admin twins), on the admin side. */
   readonly adminQuery?: PluginAdminQuery;
   readonly privateFiles?: PluginPrivateFiles;
   readonly images?: PluginImages;
@@ -2949,16 +2986,6 @@ export interface PluginContextTier1 extends PluginContext {
   readonly email?: PluginEmail;
   /** Attached when the manifest holds (and the Owner granted) `consent_provider`. */
   readonly consentPurposes?: PluginConsentPurposes;
-}
-
-/** Tier 1 only — declarative prompt-context renderer. Each entry on
- *  `PluginDefinition.promptContext[]` is invoked by the chat-runner
- *  every turn; non-empty output is folded into the system-prompt
- *  volatile chunks. Failure of one renderer doesn't affect others. */
-export interface PluginPromptContextSpec<C extends PluginContext = PluginContext> {
-  /** Stable label per (plugin, renderer). Used for ordering + audit logs. */
-  readonly label: string;
-  readonly render: (ctx: C) => Promise<string> | string;
 }
 
 /** Frontend mount context — same shape both tiers. */
@@ -2980,11 +3007,34 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
   readonly slug: string;
   readonly version: string;
   readonly tier: 1 | 2;
-  readonly schema: PluginSchemaMap;
-  /** #389 — see `pluginManifest.adminSchema`. */
-  readonly adminSchema?: PluginSchemaMap;
   /**
-   * #1387 — the `adminSchema` tables whose values the host may show the AI
+   * Epic #1893 — the manifest format, `2`: the plugin declares its tables
+   * in `tables` (docs/plugin-tables.md). The host refuses any other.
+   */
+  readonly manifestFormat: typeof MANIFEST_FORMAT;
+  /**
+   * Epic #1893 — every table of the plugin, declared once: its columns,
+   * who may write which column, its indexes and its direction (`collect`,
+   * `both`, `publish`, `adminOnly`). The host builds the admin table and,
+   * where the direction needs one, the transit table in each public
+   * database. `{}` for a plugin that keeps no rows. See `./tables.ts`.
+   */
+  readonly tables: PluginTables;
+  /**
+   * Epic #1893 — modules the plugin ships for the AI to copy into the
+   * site and adapt (`insert_module_template`); at most ten. The copy
+   * belongs to the site. See `./page-data.ts`.
+   */
+  readonly moduleTemplates?: ReadonlyArray<PluginModuleTemplate>;
+  /**
+   * Epic #1893 — the mails the plugin sends, each with its trigger,
+   * recipient and default template; the framework sends them inside the
+   * site's mail frame. Needs `requires: ["email"]` and the `email`
+   * capability. See `./mails.ts`.
+   */
+  readonly mails?: PluginMails;
+  /**
+   * #1387 — the tables whose values the host may show the AI
    * when a chat re-reads a row another chat changed (`get_plugin_draft_rows`).
    * List a table only when every column is fine for the AI to read: a table
    * left out stays hidden, and the AI sees only who changed which row and
@@ -2995,61 +3045,10 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * aiReadableTables: ["glossary", "style_guides"],
    */
   readonly aiReadableTables?: ReadonlyArray<string>;
-  /**
-   * #1292 — the indexes the plugin's reads need, per zone and table
-   * (`indexes.schema` for `schema`, `indexes.adminSchema` for
-   * `adminSchema`). `id`, `ref:` columns and the host's branch column are
-   * indexed automatically; a `list()` that filters, orders or ranges by
-   * columns none of which leads an index is refused. Emitted on every
-   * load; an index a new version drops is dropped. See `./indexes.ts`.
-   *
-   * @example
-   * ```ts
-   * indexes: {
-   *   adminSchema: { page_variants: [["group_id", "translation_status"]] },
-   *   schema: { subscribers: [{ columns: ["email_hash"], unique: true }] },
-   * }
-   * ```
-   */
-  readonly indexes?: PluginIndexes;
   readonly operations: Readonly<Record<string, PluginOperation<C>>>;
   readonly component?: PluginComponent & {
     readonly mounted?: (host: HTMLElement, ctx: PluginFrontendContext) => Promise<void> | void;
   };
-  /**
-   * Build-time HTML for a `<div data-caelo-plugin>` placeholder.
-   * `pageUrlStyle` is the serving target's page URL style; a plugin that
-   * links to pages gets their URLs from core (`pages.resolve_public_urls`
-   * with this style) instead of building them (#590).
-   *
-   * `lang` is the page's document language (`<html lang>`, BCP 47: the
-   * site language, or the page's locale where a plugin such as
-   * international-site assigns one). Format what the output shows for
-   * the page's readers with it — dates through `Intl.DateTimeFormat(lang,
-   * …)` — so crawlers read the same text visitors do (#1511). Interface
-   * copy (labels, buttons) belongs in the module around the placeholder,
-   * as `{{site_text.<key>}}`, not in this output: the output is plugin
-   * data, re-rendered by plugin-data builds (#1155) that never touch the
-   * page's modules.
-   *
-   * @example
-   * ```ts
-   * staticRender: async (ctx, { pageId, lang }) => {
-   *   const day = new Intl.DateTimeFormat(lang, { dateStyle: "long", timeZone: "UTC" });
-   *   const rows = await ctx.query.list<"entries", { text: string; at: string }>("entries", {
-   *     page_id: pageId,
-   *     limit: 50,
-   *   });
-   *   return rows
-   *     .map((r) => `<p><time datetime="${r.at}">${day.format(new Date(r.at))}</time></p>`)
-   *     .join("");
-   * },
-   * ```
-   */
-  readonly staticRender?: (
-    ctx: C,
-    args: { pageId: string; pageUrlStyle: PageUrlStyle; lang: string },
-  ) => Promise<string> | string;
   /**
    * #1729 — the plugin's channel to the browser: JS and CSS files on every
    * page, reviewed with the artifact (decision Q4 B, one plugin model).
@@ -3090,30 +3089,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * (`add_tracking_tag`). Any other plugin names its origins in its grant.
    */
   readonly buildDataOperation?: string;
-  /**
-   * P13 audit fix #4 — optional cheap signature of the plugin's data
-   * for this page. Folded into the static_bakes
-   * cache key so the bake refreshes when plugin data changes even
-   * though the page itself didn't change. Recommended shape:
-   *   `${count}:${max(updated_at).toISOString()}` — one COUNT/MAX query.
-   * Plugins that omit this miss the data-change cache bust (the bake
-   * stays valid until plugin.version bumps or the page changes).
-   *
-   * Prefer `metaSignatureBatch` when shipping a plugin that runs on
-   * sites with many pages — that variant lets the static-generator
-   * fold N per-page lookups into one query.
-   */
-  readonly metaSignature?: (ctx: C, args: { pageId: string }) => Promise<string> | string;
-  /**
-   * P13 perf-pass — batch variant of `metaSignature`. Called once per
-   * build with the full pageId list; returns a Map keyed by pageId.
-   * The plugin-pass prefers this when present so a 1000-page site does
-   * ONE SQL roundtrip instead of 1000.
-   */
-  readonly metaSignatureBatch?: (
-    ctx: C,
-    args: { pageIds: ReadonlyArray<string> },
-  ) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>;
   /** Grants this plugin asks for; each is approved by the Owner (§14.5). */
   readonly requestedCapabilities?: ReadonlyArray<PluginCapability>;
   /**
@@ -3149,7 +3124,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
   /**
    * #1340 — the consent provider's rule as data, so core computes it in
    * the gateway without plugin code: where the current policy version is
-   * (a column of a published admin table, `visitorProjection`), and the
+   * (a published column of a `publish: { when: "release" }` table), and the
    * order of its categories from loosest to strictest (a purpose several
    * plugins declare under different categories takes the strictest). Only
    * the consent provider (`consent-manager`) declares it.
@@ -3173,17 +3148,14 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *  (needs the `chat_runner_tools` grant). Each dispatches to the named
    *  operation. */
   readonly tools?: ReadonlyArray<PluginToolSpec>;
-  /** Tier 1 only. Plugin-emitted system-prompt blocks rendered every
-   *  turn. */
-  readonly promptContext?: ReadonlyArray<PluginPromptContextSpec<C>>;
   /** #390 — pure URL-slot contributions (release-signed only). Each
    *  entry's slot must also be claimed in the manifest. */
   readonly urlContributions?: ReadonlyArray<UrlContributionDef>;
   /**
    * #1729 (decision Q7 A) — the `host` and `path-prefix` slots as data
    * instead of code: a `pages` table naming each shaped page's value and a
-   * `values` table naming each value's segment or host, both in
-   * `adminSchema` (url-tables.ts). The host reads them itself while it
+   * `values` table naming each value's segment or host, both
+   * `adminOnly: { draft: true }` tables (url-tables.ts). The host reads them itself while it
    * composes addresses, on the composing writer's branch, and builds the
    * encode/decode pair; the plugin's code never runs on the URL path.
    * Writes to them are refused except from an Owner-approved call.
@@ -3242,8 +3214,12 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    *   }),
    */
   readonly contributionsOperation?: string;
-  /** See `pluginManifest.listSources`; resolved by `listSourcesOperation`. */
-  readonly listSources?: ReadonlyArray<PluginListSourceSpec>;
+  /**
+   * See `pluginManifest.listSources`. An entry with `node` is answered by
+   * `listSourcesOperation`; an entry with `from` is read by the build from
+   * the plugin's `tables` or configuration (epic #1893, `./page-data.ts`).
+   */
+  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
   /** See `pluginManifest.listTypes`. */
   readonly listTypes?: ReadonlyArray<ListTypeDef>;
   /** See `pluginManifest.listExt`. */
@@ -3271,8 +3247,8 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * the host validates the body against `input` before the handler
    * runs, refuses a write without a proof-of-work bound to
    * `<slug>.<name>` unless the entry says `captcha: "none"`, applies
-   * `rateLimit`, and lets `ctx.query` touch only the `reads` / `writes`
-   * tables. A handler that refuses the visitor throws a
+   * `rateLimit`, and lets the declared `run` touch only the `reads` /
+   * `writes` tables. A handler that refuses the visitor throws a
    * `PublicOperationError` (answered `Rejected`); any other error is a
    * failure. Visitors get only the error kind and a request id.
    *
@@ -3285,54 +3261,21 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly publicOperations?: ReadonlyArray<PublicOperationDef>;
   /**
-   * #1332 — the kind of each `schema` table (published, inbox,
-   * visitor-state, private); required for every table. The visitor role's
-   * database grants are generated from it, so a compromised gateway can
-   * do no more than the kind allows. See `./public-surface.ts`.
-   *
-   * @example
-   *   tableKinds: { comments: "inbox", comment_settings: "published" }
-   */
-  readonly tableKinds?: PluginTableKinds;
-  /**
    * #1332 — host services the plugin cannot work without. `"email"`: the
    * plugin sends mail, so activating it without a configured mail
    * transport fails with the setup step (CLAUDE.md §2, no fallbacks).
    */
   readonly requires?: ReadonlyArray<PluginRequirement>;
   /**
-   * #1337 — the mails the plugin may queue with `ctx.email.queue`: subject,
-   * paragraphs and an optional confirmation link, all plain text. An
-   * outbox row names a template, a recipient and a token, nothing else;
-   * the admin renders and sends it. Needs `requires: ["email"]` and the
-   * `email` capability. See `./mail-templates.ts`.
-   */
-  readonly mailTemplates?: PluginMailTemplates;
-  /**
-   * #1432 — the unsubscribe link of the mail this plugin sends itself with
-   * `ctx.email.send`: a public write operation whose only required input
-   * is `token`. The host signs the token per recipient
-   * (`ctx.email.unsubscribeLink`) and accepts the operation only with a
-   * token it signed; a mail client's one-click POST (RFC 8058) reaches it
-   * without a proof-of-work, on that signature. See `./mail-templates.ts`.
+   * #1432 — the unsubscribe link of the plugin's mails to a list's
+   * recipients (`mails` with `to: { recipient: true }`, sent with
+   * `ctx.email.send`): a public write operation whose only required input
+   * is `token`. The host signs the token per recipient (the send's
+   * `unsubscribeRecipientId`) and accepts the operation only with a token
+   * it signed; a mail client's one-click POST (RFC 8058) reaches it
+   * without a proof-of-work, on that signature. See `./mail-links.ts`.
    */
   readonly mailUnsubscribe?: PluginMailUnsubscribe;
-  /**
-   * The visitor-readable projection of this plugin's private storage
-   * (`adminSchema`): table → the columns the API gateway may read (`id`
-   * is always included). Issue #635 — the gateway has no cms_admin login,
-   * so the admin PUBLISHES exactly these columns of the main-line rows
-   * into cms_public, and in the gateway `ctx.adminQuery` is a read-only
-   * handle over that projection. Anything not declared here is
-   * unreachable from a visitor request.
-   *
-   * Keep it minimal: every declared column is readable by the public
-   * side. Release-signed only (it projects `adminSchema`).
-   *
-   * @example
-   *   visitorProjection: { settings: ["policy_version"], categories: ["key", "position"] }
-   */
-  readonly visitorProjection?: Readonly<Record<string, ReadonlyArray<string>>>;
   /**
    * The I/O half of module deferrals: an operation in `operations`
    * taking `{moduleIds: string[], modules: DeferralCandidate[]}` (every
@@ -3468,7 +3411,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
   readonly sitemapEntriesOperation?: string;
   /**
    * #1269 — what the `linkResolveOperation` answer is computed from: the
-   * plugin's own private tables (`adminSchema`) and, optionally, the
+   * plugin's own tables (`tables`) and, optionally, the
    * columns of them that matter. When declared, core keeps the answer per
    * render scope and asks again only for pages it has not asked about, or
    * after a journaled change to these tables (an update counts only when
@@ -3638,35 +3581,6 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    */
   readonly editorToolbar?: ReadonlyArray<PluginEditorToolbarItem>;
   /**
-   * #1155 — this plugin's `staticRender` bakes visitor data (comments,
-   * ratings, …) into pages, and these operations change it. CMS_REQUIREMENTS
-   * §6.1: an approved item is served at once by the Web Component's delta
-   * fetch; the host then batches the pages the triggers name and runs ONE
-   * plugin-data build per tick, which re-renders only this plugin's bake
-   * regions in the files of the build that is live, so the HTML carries the
-   * item and the delta feed's `since` moves past it. Nothing but those
-   * regions changes: no draft, staged or unpublished edit goes live.
-   *
-   * A trigger is an operation in `operations`. After it succeeds, the host
-   * reads the page id(s) from `pageIds` — a key of the arguments (`args`) or
-   * of the result (`result`) holding a page id or a list of them. For an
-   * operation in `publicOperations` (a visitor call), the gateway records
-   * the one page id with its op event and the admin treats it as an
-   * untrusted hint: it counts only for a declared trigger of an active
-   * plugin and a page that exists. A region is refreshed only while the
-   * running plugin version is the one that rendered it.
-   *
-   * @example
-   *   bakedData: {
-   *     description: "Approved comments, baked into the page they belong to.",
-   *     triggers: [
-   *       { operation: "moderate", pageIds: { from: "result", key: "pageId" } },
-   *       { operation: "bulk_moderate", pageIds: { from: "result", key: "pageIds" } },
-   *     ],
-   *   },
-   */
-  readonly bakedData?: PluginBakedData;
-  /**
    * #1645 — what can be configured, as a schema: the host stores it on the
    * branch-aware plugin storage, seeds the defaults at activation, validates
    * every write, freezes it with the Stage and generates the settings form
@@ -3717,7 +3631,7 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * items, whole small tables, distinct values. Caelo reads them once per
    * chunk on the render's branch and passes them as `args.ownRows` and
    * `args.distinct` ({@link RenderOwnRows}), so a render hook reads none
-   * of its tables itself. Needs the `cms_admin_schema` grant.
+   * of its tables itself.
    */
   readonly renderOwnRows?: RenderOwnRowsManifest;
   /** #1646 — operations that run in a job container, in the sandbox, with the plugin's grants. Needs the `batch_jobs` grant. */
@@ -3748,28 +3662,28 @@ export function definePlugin<C extends PluginContext = PluginContext>(
  * derive the manifest from the built definition through this function,
  * so what gets signed is exactly what gets verified and persisted
  * (issue #387: three hand-kept copies had already drifted on optional
- * fields). Function bodies (operations, staticRender, …) never enter
+ * fields). Function bodies (operations, onActivate, …) never enter
  * the manifest — only their names/flags do.
  */
 export function manifestFromDefinition(def: {
   readonly slug: string;
   readonly version: string;
   readonly tier: 1 | 2;
-  readonly schema: PluginSchemaMap;
-  readonly adminSchema?: PluginSchemaMap;
+  readonly manifestFormat: typeof MANIFEST_FORMAT;
+  readonly tables: PluginTables;
+  readonly moduleTemplates?: ReadonlyArray<PluginModuleTemplate>;
+  readonly mails?: PluginMails;
   readonly aiReadableTables?: ReadonlyArray<string>;
-  readonly indexes?: PluginIndexes;
   readonly urlContributions?: ReadonlyArray<{ readonly slot: UrlSlot }>;
   readonly urlTables?: PluginUrlTables;
   readonly contributes?: ReadonlyArray<ContributionKind>;
-  readonly listSources?: ReadonlyArray<PluginListSourceSpec>;
+  readonly listSources?: ReadonlyArray<PluginListSourceEntry>;
   readonly listTypes?: ReadonlyArray<ListTypeDef>;
   readonly listExt?: PluginListExt;
   readonly listResolveOperation?: string;
   readonly skills?: ReadonlyArray<PluginSkillSpec>;
   readonly operations: Readonly<Record<string, unknown>>;
   readonly component?: PluginComponent;
-  readonly staticRender?: unknown;
   readonly clientFiles?: PluginClientFiles;
   readonly buildDataOperation?: string;
   readonly deferralsOperation?: string;
@@ -3794,17 +3708,13 @@ export function manifestFromDefinition(def: {
   readonly workers?: ReadonlyArray<PluginWorkerSpec>;
   readonly tools?: ReadonlyArray<PluginToolSpec>;
   readonly publicOperations?: ReadonlyArray<PublicOperationDef>;
-  readonly tableKinds?: PluginTableKinds;
   readonly requires?: ReadonlyArray<PluginRequirement>;
-  readonly mailTemplates?: PluginMailTemplates;
   readonly mailUnsubscribe?: PluginMailUnsubscribe;
-  readonly visitorProjection?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly adminPanels?: ReadonlyArray<PluginAdminPanel>;
   readonly editorToolbar?: ReadonlyArray<PluginEditorToolbarItem>;
   readonly requiresPlugins?: ReadonlyArray<string>;
   readonly consentPurposes?: ReadonlyArray<PluginConsentPurpose>;
   readonly consentProvider?: PluginConsentProvider;
-  readonly bakedData?: PluginBakedData;
   readonly config?: Readonly<Record<string, ConfigFieldInput>>;
   readonly entityConfig?: Partial<
     Record<ConfigEntityKind, Readonly<Record<string, ConfigFieldInput>>>
@@ -3822,37 +3732,26 @@ export function manifestFromDefinition(def: {
     slug: def.slug,
     version: def.version,
     tier: def.tier,
-    schema: def.schema,
-    ...(def.adminSchema ? { adminSchema: def.adminSchema } : {}),
+    manifestFormat: def.manifestFormat,
+    tables: structuredClone(def.tables),
+    ...(def.moduleTemplates && def.moduleTemplates.length > 0
+      ? { moduleTemplates: structuredClone(def.moduleTemplates) }
+      : {}),
+    ...(def.mails && Object.keys(def.mails).length > 0
+      ? { mails: structuredClone(def.mails) }
+      : {}),
     ...(def.aiReadableTables && def.aiReadableTables.length > 0
       ? { aiReadableTables: [...def.aiReadableTables] }
-      : {}),
-    ...(def.indexes && (def.indexes.schema || def.indexes.adminSchema)
-      ? { indexes: def.indexes }
       : {}),
     operations: Object.keys(def.operations),
     component: def.component
       ? { tag: def.component.tag, shadowMode: def.component.shadowMode ?? "open" }
       : undefined,
-    hasStaticRender: Boolean(def.staticRender),
     ...(def.publicOperations && def.publicOperations.length > 0
       ? { publicOperations: def.publicOperations.map(publicOperationManifestOf) }
       : {}),
-    ...(def.tableKinds && Object.keys(def.tableKinds).length > 0
-      ? { tableKinds: { ...def.tableKinds } }
-      : {}),
     ...(def.requires && def.requires.length > 0 ? { requires: [...def.requires] } : {}),
-    ...(def.mailTemplates && Object.keys(def.mailTemplates).length > 0
-      ? { mailTemplates: structuredClone(def.mailTemplates) }
-      : {}),
     ...(def.mailUnsubscribe ? { mailUnsubscribe: { ...def.mailUnsubscribe } } : {}),
-    ...(def.visitorProjection && Object.keys(def.visitorProjection).length > 0
-      ? {
-          visitorProjection: Object.fromEntries(
-            Object.entries(def.visitorProjection).map(([t, cols]) => [t, [...cols]]),
-          ),
-        }
-      : {}),
     ...(def.clientFiles && Object.keys(def.clientFiles).length > 0
       ? { clientFiles: { ...def.clientFiles } }
       : {}),
@@ -3925,17 +3824,6 @@ export function manifestFromDefinition(def: {
           consentProvider: {
             policyVersion: { ...def.consentProvider.policyVersion },
             strictness: [...def.consentProvider.strictness],
-          },
-        }
-      : {}),
-    ...(def.bakedData
-      ? {
-          bakedData: {
-            description: def.bakedData.description,
-            triggers: def.bakedData.triggers.map((t) => ({
-              operation: t.operation,
-              pageIds: { ...t.pageIds },
-            })),
           },
         }
       : {}),

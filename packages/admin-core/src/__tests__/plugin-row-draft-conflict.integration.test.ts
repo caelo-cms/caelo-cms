@@ -79,11 +79,22 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { notes: { label: "string" }, recipients: { email: "string" } },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { label: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["label"]],
+    },
+    recipients: {
+      description: "recipients.",
+      columns: { email: "string" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   aiReadableTables: ["notes"],
-  indexes: { adminSchema: { notes: [["label"]] } },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin"],
+  requestedCapabilities: ["cms_admin"],
   operations: {
     seed: async (ctx, args) => q(ctx).insert("notes", { label: (args as { label: string }).label }),
     rename: async (ctx, args) => {
@@ -436,7 +447,7 @@ describe("draft conflict on a plugin row (#1387)", () => {
       aiReadableTables: ["nope"],
     });
     expect(r.success).toBe(false);
-    expect(JSON.stringify(r.error?.issues)).toContain("adminSchema does not declare");
+    expect(JSON.stringify(r.error?.issues)).toContain("which tables does not declare");
   });
 
   it("shows nothing of a plugin that is not running, and clears nothing", async () => {

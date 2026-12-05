@@ -37,7 +37,15 @@ plugin rows. A list or page query that scanned pages records its predicate
 and window instead of every page it saw (`page-set.ts`): a page entering or
 leaving the set, or sorting into a cut window, reaches the reader; a page the
 set never matched does not. Plugin render points report the tables and core
-operations they read (`packages/plugin-host/src/render-reads.ts`); a core
+operations they read (`packages/plugin-host/src/render-reads.ts`). A
+plugin's declared page data (epic #1893, [plugin-page-data.md](../plugin-page-data.md))
+is read by core, never by plugin code, so its keys are exact
+(`packages/plugin-host/src/page-data/stage-keys.ts`): per source the page
+shows, `pluginSource:<plugin>/<source>` and the key its rows were read by
+(`pluginSourceKey:…/page:<page>`, and `…/group:<group>` for a language
+group), the plugin's settings when the source depends on them
+(`pluginTable:<plugin>/caelo_config`), and every page its entries link
+(`target:`); a core
 operation the planner cannot map to read keys (`core-op-reads.ts`) makes any
 change build every page.
 
@@ -80,22 +88,26 @@ each named test checks that its mutation wrote the kind.
 | `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `media`, `media_variant`, `media_crop`, `site_defaults` | every page, the kind named | — (not yet proven) |
 | `theme`, `font` | every page (the site key moves) | site key unit test |
 | `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
-| `plugin_row`, `plugin_storage`, `plugin_file` | the pages carrying the plugin's region (`placeholder:<plugin>`); every page when a per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (a reworded consent category on a privacy page) |
+| `plugin_row`, `plugin_storage`, `plugin_file` | a row of a declared source's table: the pages that show it, by the key the row holds now (the drain reads the changed rows' key columns, `declaredSourceChangeKeys`); every page that shows the source when the row's earlier key is unknown (a row deleted for good, a changed key column) or the source is keyed by site; every page when a per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (an approved comment, an imported comment, an approved popular query; a reworded consent category on a privacy page) |
 | `redirect`, `pending_redirect`, `static_file`, `site_settings` | none: site files every Stage writes | oracle (files compared) |
 
 Beyond the journal:
 
-- **Plugin regions of data the journal does not see** (`bakedData`:
-  comments, site search; visitor rows, stamped imports) follow the plugin's
-  signature (`metaSignature`), as the bake cache does in every build. A
-  page's entries keep the digest of each such signature (`bakes`); a Stage
-  asks the plugins for the signatures now, at its start (after the run
-  stamped its imports), and builds the kept pages whose signature moved
-  (`bake-keys.ts`, reason `bakes`). A kept region so shows the data of the
-  Stage's start, as Publish live's rewind of the plugin-data build assumes.
-  What such a region's render reads is not noted as a read of every page.
-  Proof: the plugin oracle's approved comment, imported comment and
-  approved popular query.
+- **Imports a Stage stamps** (docs/data-imports.md): a run that stamps an
+  import, or its undo, shows its rows from then on, or no longer, though no
+  row changed since the last Stage. The generator reads the keys of the
+  stamped imports' rows in their plugin's declared sources
+  (`stampedImportKeys`) and plans from them with the journal's keys. Proof:
+  the plugin oracle's imported comment.
+- **Page-data regions of kept pages** stay with the run: a Stage copies the
+  base build's regions and templates of the pages it keeps into its own run
+  (`page-data-regions.ts`), so Publish live hands the plugin-data build every
+  region its files carry, and a kept page's entries name the media its
+  regions' templates name. Visitor rows are collected into the admin and
+  journaled there (docs/plugin-tables.md), so a kept region shows the data of
+  the Stage's start, as Publish live's rewind of the plugin-data build
+  assumes. Proof: the oracle compares the run's regions with those of a
+  build of every page.
 - **A plugin's public tables** (`ctx.query`), which visitors write and the
   journal does not see: while a per-page render point read one, every Stage
   builds every page and names it. A render point gets no private-files
@@ -195,9 +207,10 @@ shows it.
 
 ## Not yet
 
-- A plugin's render points say which pages their data reaches (#1880); until
-  then a change to data a plugin's page output read builds every page
-  (international-site's language links read the shared content).
+- A plugin's code render points say which pages their data reaches (#1880);
+  until then a change to data a plugin's page output read builds every page
+  (international-site's head and link variants read the shared content).
+  Declared page data is followed by its keys already (epic #1893).
 - The whole-site reads outside the page loop (#1882): the reference check, the
   missing-description gate and the render fingerprint still read the site.
 - The resumable full build with a transaction per chunk (#1883) and the

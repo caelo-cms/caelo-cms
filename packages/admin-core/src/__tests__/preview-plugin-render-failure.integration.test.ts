@@ -144,7 +144,8 @@ beforeAll(async () => {
           slug: PLUGIN,
           version: "0.1.0",
           tier: 1,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           requestedCapabilities: ["link_resolve", "head_contributions", "list_sources"],
           linkResolveOperation: "link_resolve",
           linkResolveReads: { tables: [] },
@@ -225,7 +226,7 @@ describe("#1087 — a failing plugin degrades the preview instead of aborting it
   it("builds (no failure sink) still fail loudly on the same plugin", async () => {
     const pages = [pageId];
     await expect(resolveLinkVariants(pages, MAIN_RENDER)).rejects.toThrow(/link_resolve failed/);
-    await expect(resolveListSources(pages, MAIN_RENDER, "directory")).rejects.toThrow(
+    await expect(resolveListSources(pages, MAIN_RENDER, "directory", "skip")).rejects.toThrow(
       /language_links failed/,
     );
     await expect(

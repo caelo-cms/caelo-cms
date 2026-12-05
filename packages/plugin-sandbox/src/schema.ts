@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * @caelo-cms/plugin-sandbox/schema — schema-from-spec SQL emitter.
+ * @caelo-cms/plugin-sandbox/schema — the shared rules of plugin schema DDL.
  *
- * Translates a plugin's declared `schema` map into CREATE TABLE
- * statements scoped to a slug-prefixed schema in cms_public:
+ * Every plugin schema (`plugin_<slug>`, in cms_admin and in each public
+ * database) is built from these: identifiers quoted and length-checked,
+ * FORCE row security with the per-plugin policy on `caelo.plugin_id`,
+ * grants only to the roles a database's target names, columns a version
+ * stops declaring dropped, host-made indexes a version stops needing
+ * dropped. The plugin's own tables are emitted by `tables-schema.ts`
+ * (manifest format 2, docs/plugin-tables.md); this file also emits the
+ * host's own tables in a plugin's admin schema ({@link hostTablesFromSpec}:
+ * the plugin's configuration and mail template overrides).
  *
- *   slug = "comments"  →  schema name "plugin_comments"
- *
- * Every emitted table gets:
- *   - id uuid primary key default gen_random_uuid() (if not declared)
- *   - FORCE ROW LEVEL SECURITY
- *   - A per-plugin policy matching current_setting('caelo.plugin_id')
- *   - the visitor role's privileges its declared kind allows, and no more
- *     (#1332, {@link publicTableGrants}); the admin role keeps all four
- *
- * Per-column types map to Postgres types:
+ * Column types map to Postgres types:
  *   uuid       → uuid
  *   string     → text
  *   text       → text
@@ -24,20 +22,9 @@
  *   timestamp  → timestamptz default now()
  *   jsonb      → jsonb
  *   enum:a,b,c → text CHECK (col IN ('a','b','c'))
- *
  */
 
 import { createHash } from "node:crypto";
-import {
-  automaticIndexColumns,
-  type NormalizedPluginIndex,
-  normalizePluginIndexes,
-  type PluginIndexMap,
-  type PluginSchemaMap,
-  type PluginStorageZone,
-  type PluginTableKind,
-  type PluginTableKinds,
-} from "@caelo-cms/plugin-sdk";
 import type { RoleNames } from "@caelo-cms/shared";
 
 export interface EmittedSchema {
@@ -49,98 +36,15 @@ export interface EmittedSchema {
 
 const PLUGIN_UUID_RE = /^[0-9a-f-]{36}$/i;
 
-function assertValidPluginId(pluginId: string, caller: string): void {
+/**
+ * Refuse a plugin id that is not a UUID: it is spliced into the RLS policy.
+ *
+ * @throws naming `caller` when `pluginId` is not a UUID.
+ */
+export function assertValidPluginId(pluginId: string, caller: string): void {
   if (!PLUGIN_UUID_RE.test(pluginId)) {
     throw new Error(`${caller}: plugin id "${pluginId}" is not a valid UUID`);
   }
-}
-
-export function schemaFromSpec(opts: {
-  pluginId: string;
-  slug: string;
-  schema: PluginSchemaMap;
-  /**
-   * #1292 — the manifest's `indexes.schema`. Required (pass `undefined`
-   * for none): the emitter drops every host index a table no longer
-   * declares, so a caller that forgot it would drop the plugin's indexes.
-   */
-  indexes: PluginIndexMap | undefined;
-  /**
-   * #1332 — the manifest's `tableKinds`. Required (pass `undefined` only
-   * for a plugin without tables): every table's visitor GRANTs come from
-   * its kind, and a table without one is refused, never granted a default.
-   */
-  tableKinds: PluginTableKinds | undefined;
-  /**
-   * Which public database the GRANTs are for, and the install's roles
-   * there ({@link publicGrantTargets}, #1329, #1689). Required: on a
-   * Postgres server several installs share, a default would grant one
-   * install's plugin tables to another install's roles.
-   */
-  target: PublicGrantTarget;
-}): EmittedSchema {
-  assertValidPluginId(opts.pluginId, "schemaFromSpec");
-  assertIndexedTablesDeclared(opts.indexes, opts.schema, "schema");
-  const target = opts.target;
-  const schemaName = `plugin_${opts.slug.replace(/-/g, "_")}`;
-  const stmts: string[] = [];
-
-  stmts.push(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schemaName)};`);
-  for (const role of [target.visitorRole, target.adminRole]) {
-    stmts.push(grantStatement(target, "USAGE", `SCHEMA ${quoteIdent(schemaName)}`, role));
-  }
-
-  for (const [tableName, columns] of Object.entries(opts.schema)) {
-    const kind = opts.tableKinds?.[tableName];
-    if (!kind) {
-      throw new Error(
-        `schemaFromSpec: table "${tableName}" of plugin "${opts.slug}" has no kind — declare it in tableKinds (published, inbox, visitor-state or private)`,
-      );
-    }
-    stmts.push(emitCreateTable(schemaName, tableName, columns, opts.pluginId));
-    const fqTable = `${quoteIdent(schemaName)}.${quoteIdent(tableName)}`;
-    stmts.push(publicTableGrants(fqTable, kind, target).join("\n"));
-    stmts.push(
-      emitIndexes(schemaName, tableName, columns, "schema", opts.indexes?.[tableName] ?? []),
-    );
-  }
-
-  return { schemaName, sql: stmts.join("\n\n") };
-}
-
-function emitCreateTable(
-  schemaName: string,
-  tableName: string,
-  columns: Record<string, string>,
-  pluginId: string,
-): string {
-  const colDefs: string[] = [];
-  let hasId = false;
-  for (const [colName, spec] of Object.entries(columns)) {
-    assertNotHostColumn(colName, tableName);
-    if (colName === "id") hasId = true;
-    colDefs.push(emitColumnDef(colName, spec));
-  }
-  if (!hasId) {
-    colDefs.unshift(`id uuid PRIMARY KEY DEFAULT gen_random_uuid()`);
-  }
-  const fqTable = `${quoteIdent(schemaName)}.${quoteIdent(tableName)}`;
-  const policyName = `${schemaName}_${tableName}_plugin_scope`;
-  return [
-    `CREATE TABLE IF NOT EXISTS ${fqTable} (`,
-    `  ${colDefs.join(",\n  ")}`,
-    `);`,
-    ...Object.entries(columns)
-      .filter(([name]) => name !== "id")
-      .map(
-        ([name, spec]) =>
-          `ALTER TABLE ${fqTable} ADD COLUMN IF NOT EXISTS ${emitColumnDef(name, spec)};`,
-      ),
-    dropUndeclaredColumns(schemaName, tableName, Object.keys(columns)),
-    `ALTER TABLE ${fqTable} ENABLE ROW LEVEL SECURITY;`,
-    `ALTER TABLE ${fqTable} FORCE  ROW LEVEL SECURITY;`,
-    pluginScopePolicy(fqTable, policyName, pluginId),
-  ].join("\n");
 }
 
 /**
@@ -246,50 +150,6 @@ function roleIdent(role: string): string {
 }
 
 /**
- * #1332 (E10) — what the visitor role may do with a table of each kind.
- * Enforced by Postgres, because the boundary assumes the gateway is
- * compromised (docs/dev/public-admin-boundary.md): a host check alone
- * would not hold against a gateway that runs other code.
- */
-export const VISITOR_TABLE_PRIVILEGES: Readonly<Record<PluginTableKind, readonly string[]>> = {
-  published: ["SELECT"],
-  inbox: ["INSERT"],
-  "visitor-state": ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  private: [],
-};
-
-/**
- * The privilege statements of one public plugin table. Everything the
- * visitor role held is revoked first, so a kind that narrows (or a table
- * provisioned before kinds existed, with all four) takes effect on the
- * next load; then the kind's privileges are granted. The admin role keeps
- * all four in every kind: it moderates the inbox and writes the published
- * rows through the plugin's own operations.
- *
- * The admin role writes published tables because the admin is what
- * publishes them: a plugin's own operations in the admin (a form
- * definition) and its workers, which run once per public database when
- * they declare `publicDatabases: "each"` (#1333: the rating averages,
- * recomputed from each database's own votes).
- *
- * @param fqTable the quoted `schema.table`
- */
-export function publicTableGrants(
-  fqTable: string,
-  kind: PluginTableKind,
-  target: PublicGrantTarget,
-): string[] {
-  const visitor = VISITOR_TABLE_PRIVILEGES[kind];
-  return [
-    revokeStatement(target, fqTable, target.visitorRole),
-    ...(visitor.length > 0
-      ? [grantStatement(target, visitor.join(", "), fqTable, target.visitorRole)]
-      : []),
-    grantStatement(target, "SELECT, INSERT, UPDATE, DELETE", fqTable, target.adminRole),
-  ];
-}
-
-/**
  * The policy that scopes a plugin table to its plugin: only a session
  * whose `caelo.plugin_id` is this plugin's id sees or writes a row.
  *
@@ -302,7 +162,7 @@ export function publicTableGrants(
  * to a NullTest the planner estimates at 99.5 %, with the same truth
  * table (a missing setting matches nothing).
  */
-function pluginScopePolicy(fqTable: string, policyName: string, pluginId: string): string {
+export function pluginScopePolicy(fqTable: string, policyName: string, pluginId: string): string {
   const scope = `caelo_setting_is('caelo.plugin_id', '${pluginId}')`;
   return [
     `DROP POLICY IF EXISTS ${quoteIdent(policyName)} ON ${fqTable};`,
@@ -330,7 +190,11 @@ export const DROPPED_COLUMNS_SETTING = "caelo.plugin_dropped_columns";
  * dropped column is recorded in {@link DROPPED_COLUMNS_SETTING} for the
  * audit row.
  */
-function dropUndeclaredColumns(schemaName: string, tableName: string, declared: string[]): string {
+export function dropUndeclaredColumns(
+  schemaName: string,
+  tableName: string,
+  declared: string[],
+): string {
   const keep = [...new Set(["id", ...declared])].map((c) => `'${quoteIdent(c).slice(1, -1)}'`);
   const schema = `'${quoteIdent(schemaName).slice(1, -1)}'`;
   const table = `'${quoteIdent(tableName).slice(1, -1)}'`;
@@ -398,68 +262,36 @@ export function pluginIndexName(
   return `${PLUGIN_INDEX_PREFIX}${readable}_${digest}`;
 }
 
-/** Every table `indexes` names must be one the zone declares. */
-function assertIndexedTablesDeclared(
-  indexes: PluginIndexMap | undefined,
-  tables: PluginSchemaMap,
-  zone: PluginStorageZone,
-): void {
-  for (const table of Object.keys(indexes ?? {})) {
-    if (!(table in tables)) {
-      throw new Error(
-        `plugin schema: indexes.${zone} names table "${table}", which ${zone} does not declare`,
-      );
-    }
-  }
-}
-
 /**
- * #1292 — the indexes of one plugin table: the declared ones and, in
- * private storage, the automatic ones (each `ref:` column, which a core
- * delete cascades by; the host's branch column, which a chat's publish
- * and discard select by). Then every `caelo_ix_` index of the table that
- * is not in this set is dropped — a new version that stops declaring an
- * index loses it, like #1146 drops undeclared columns.
- *
- * The manifest validator already refused bad declarations
- * (`checkPluginIndexes`); the checks here keep the DDL safe on their own.
+ * The indexes of one host table in a plugin's admin schema: the declared
+ * ones (main-line rows only, like every host read of the zone) and the
+ * branch column's, which a chat's publish and discard select by. Every
+ * other `caelo_ix_` index of the table is dropped.
  */
-function emitIndexes(
+function emitHostIndexes(
   schemaName: string,
   tableName: string,
-  columns: Readonly<Record<string, string>>,
-  zone: PluginStorageZone,
-  specs: Parameters<typeof normalizePluginIndexes>[0],
+  columns: HostTableColumns,
+  specs: HostTableIndexes[string] | undefined,
 ): string {
   const fqTable = `${quoteIdent(schemaName)}.${quoteIdent(tableName)}`;
   const out: EmittedIndex[] = [];
-  const add = (
-    cols: readonly string[],
-    unique: boolean,
-    predicate: string,
-    method: "btree" | "hash" = "btree",
-  ) => {
-    const name = pluginIndexName(tableName, cols, unique, predicate, method);
-    const where = predicate === "" ? "" : ` WHERE ${predicate}`;
-    const using = method === "hash" ? " USING hash" : "";
+  const add = (cols: readonly string[], predicate: string) => {
+    const name = pluginIndexName(tableName, cols, false, predicate);
     out.push({
       name,
-      sql: `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(name)} ON ${fqTable}${using} (${cols.map(quoteIdent).join(", ")})${where};`,
+      sql: `CREATE INDEX IF NOT EXISTS ${quoteIdent(name)} ON ${fqTable} (${cols.map(quoteIdent).join(", ")}) WHERE ${predicate};`,
     });
   };
-  for (const index of normalizePluginIndexes(specs)) {
-    assertIndexable(zone, tableName, columns, index);
-    add(
-      index.columns,
-      index.unique,
-      zone === "adminSchema" ? PRIVATE_LIVE_ROW_PREDICATE : "",
-      index.method,
-    );
+  for (const index of specs ?? []) {
+    for (const c of index.columns)
+      if (!(c in columns) || columns[c] === "jsonb")
+        throw new Error(
+          `plugin schema: the host table ${tableName} cannot index "${c}" — only its declared, non-jsonb columns`,
+        );
+    add(index.columns, PRIVATE_LIVE_ROW_PREDICATE);
   }
-  if (zone === "adminSchema") {
-    for (const ref of automaticIndexColumns(zone, columns)) add([ref], false, "");
-    add(["caelo_chat_branch_id"], false, `"caelo_chat_branch_id" IS NOT NULL`);
-  }
+  add(["caelo_chat_branch_id"], `"caelo_chat_branch_id" IS NOT NULL`);
   const keep = out.map((ix) => `'${ix.name}'`);
   return [
     ...out.map((ix) => ix.sql),
@@ -481,32 +313,13 @@ function emitIndexes(
   ].join("\n");
 }
 
-function assertIndexable(
-  zone: PluginStorageZone,
-  table: string,
-  columns: Readonly<Record<string, string>>,
-  index: NormalizedPluginIndex,
-): void {
-  for (const c of index.columns) {
-    if (c.startsWith("caelo_") || (c !== "id" && !(c in columns)) || columns[c] === "jsonb") {
-      throw new Error(
-        `plugin schema: indexes.${zone}.${table} cannot index "${c}" — only declared, non-jsonb columns (and id after one of them)`,
-      );
-    }
-  }
-  if (index.method === "hash" && (index.columns.length !== 1 || index.unique)) {
-    throw new Error(
-      `plugin schema: indexes.${zone}.${table}: a hash index is one column and not unique`,
-    );
-  }
-  if (index.unique && zone === "adminSchema") {
-    throw new Error(
-      `plugin schema: indexes.adminSchema.${table}: unique indexes are cms_public only`,
-    );
-  }
-}
-
-function emitColumnDef(name: string, spec: string): string {
+/**
+ * The column definition of a base column type (see the file comment for
+ * the mapping); `tables-schema.ts` builds on it.
+ *
+ * @throws for a type this emitter does not know.
+ */
+export function emitColumnDef(name: string, spec: string): string {
   const ident = quoteIdent(name);
   if (spec.startsWith("enum:")) {
     const values = spec
@@ -537,7 +350,7 @@ function emitColumnDef(name: string, spec: string): string {
     case "jsonb":
       return `${ident} jsonb`;
     default:
-      throw new Error(`schemaFromSpec: unknown column type "${spec}" for column "${name}"`);
+      throw new Error(`plugin schema: unknown column type "${spec}" for column "${name}"`);
   }
 }
 
@@ -545,11 +358,11 @@ function emitColumnDef(name: string, spec: string): string {
 export type PluginSchemaDatabase = "cms_admin" | "cms_public" | "cms_public_staging";
 
 /**
- * The revocation half of {@link publicTableGrants}, held to the same role
- * set as {@link grantStatement}: the emitters never touch the privileges
- * of a role they may not grant to.
+ * A REVOKE of every privilege, held to the same role set as
+ * {@link grantStatement}: the emitters never touch the privileges of a
+ * role they may not grant to.
  */
-function revokeStatement(target: PublicGrantTarget, object: string, role: string): string {
+export function revokeStatement(target: PublicGrantTarget, object: string, role: string): string {
   const grantees = targetGrantees(target);
   if (!grantees.has(role)) {
     throw new Error(
@@ -618,27 +431,29 @@ export function grantStatement(
 
 /** Defensive identifier quoting. Plugin slugs + table names are
  *  already validated against `[a-z][a-z0-9-_]*` by the manifest +
- *  source schemas, so this is belt-and-suspenders. */
-function quoteIdent(s: string): string {
+ *  source schemas, so this is belt-and-suspenders.
+ *
+ * @throws for anything but a lower-case identifier of at most 63 bytes. */
+export function quoteIdent(s: string): string {
   if (!/^[a-z_][a-z0-9_]*$/.test(s)) {
-    throw new Error(`schemaFromSpec: refusing to quote identifier "${s}"`);
+    throw new Error(`plugin schema: refusing to quote identifier "${s}"`);
   }
   // Postgres truncates identifiers past 63 bytes without an error, so two
   // distinct long names would address the same schema, table or policy.
   if (s.length > 63) {
     throw new Error(
-      `schemaFromSpec: identifier "${s}" is longer than Postgres' 63-byte limit — shorten the plugin slug or table name`,
+      `plugin schema: identifier "${s}" is longer than Postgres' 63-byte limit — shorten the plugin slug or table name`,
     );
   }
   return `"${s}"`;
 }
 
 // ---------------------------------------------------------------------------
-// #389 — cms_admin plugin schema emitter.
+// #389 — cms_admin plugin schema: core references and the host's tables.
 // ---------------------------------------------------------------------------
 
 /**
- * Core tables a plugin adminSchema `ref:` column may FK onto. Kept
+ * Core tables a plugin table's `ref:` column may FK onto. Kept
  * deliberately short: the FK is the plugin's read-consistency anchor
  * into core (ON DELETE CASCADE cleans plugin rows when the core row
  * dies), never a write path. Extending this list is a reviewed core
@@ -651,54 +466,43 @@ export const ADMIN_REF_ALLOWLIST: ReadonlySet<string> = new Set([
   "media_assets",
 ]);
 
-/**
- * Emit the DDL for a release-signed plugin's OWN cms_admin schema
- * (`plugin_<slug>`), per epic #380 decision 3. Differences from the
- * cms_public emitter above:
- *   - grants go to admin_role ONLY (public_role never sees cms_admin);
- *   - `ref:<table>[:cascade]` columns become uuid FKs onto allowlisted
- *     core tables;
- *   - columns are additionally emitted as `ADD COLUMN IF NOT EXISTS`
- *     so a version bump with NEW columns evolves an existing table, and
- *     columns it no longer declares are dropped (#1146; both emitters).
- * Same per-plugin RLS shape: FORCE + policy on caelo.plugin_id.
- */
 /** Host-owned columns every private-zone plugin table carries. */
-const PRIVATE_HOST_COLUMN_DEFS = [
+export const PRIVATE_HOST_COLUMN_DEFS = [
   "caelo_chat_branch_id uuid NULL",
   "caelo_deleted_at timestamptz NULL",
   "caelo_version integer NOT NULL DEFAULT 1",
   "caelo_updated_at timestamptz NOT NULL DEFAULT now()",
 ] as const;
 
-/** `caelo_` columns belong to the host; a manifest declaring one is rejected. */
-function assertNotHostColumn(column: string, table: string): void {
-  if (column.startsWith("caelo_")) {
-    throw new Error(
-      `plugin schema: column "${column}" on table "${table}" uses the reserved "caelo_" prefix — rename it; those columns are host-owned`,
-    );
-  }
-}
+/** Column name → column type, in the base vocabulary (see the file comment). */
+export type HostTableColumns = Readonly<Record<string, string>>;
 
-export function adminSchemaFromSpec(opts: {
+/** The host's own tables in a plugin's admin schema, by name. */
+export type HostTables = Readonly<Record<string, HostTableColumns>>;
+
+/** Host table → the column lists the host reads it by. */
+export type HostTableIndexes = Readonly<
+  Record<string, ReadonlyArray<{ readonly columns: readonly string[] }>>
+>;
+
+/**
+ * The DDL of the host's own tables in a plugin's cms_admin schema
+ * (`plugin_<slug>`): the plugin's configuration and the site's mail
+ * template overrides (plugin-host `plugin-config.ts`). Branch-aware like
+ * the plugin's tables with a draft (docs/branch-aware-plugin-storage.md),
+ * FORCE row security with the per-plugin policy, grants to the admin role
+ * only. Columns a version stops declaring are dropped (#1146).
+ */
+export function hostTablesFromSpec(opts: {
   pluginId: string;
   slug: string;
-  adminSchema: PluginSchemaMap;
-  /**
-   * Issue #635 — the tables of the plugin's declared `visitorProjection`.
-   * Each gets a statement trigger that marks the plugin's projection
-   * section stale in `public_projection_outbox` (cms_admin migration
-   * 0281), so the admin republishes it into cms_public after any write —
-   * an op, a branch publish, a revert. Tables not named lose the trigger.
-   */
-  projectedTables?: ReadonlyArray<string>;
-  /** #1292 — the manifest's `indexes.adminSchema`; see {@link schemaFromSpec}. */
-  indexes: PluginIndexMap | undefined;
-  /** #1689 — the install's admin role ({@link adminGrantTarget}); required, like {@link schemaFromSpec}'s. */
+  tables: HostTables;
+  /** Required (pass `{}` for none): the emitter drops every host index a table no longer declares. */
+  indexes: HostTableIndexes;
+  /** #1689 — the install's admin role ({@link adminGrantTarget}). */
   target: AdminGrantTarget;
 }): EmittedSchema {
-  assertValidPluginId(opts.pluginId, "adminSchemaFromSpec");
-  assertIndexedTablesDeclared(opts.indexes, opts.adminSchema, "adminSchema");
+  assertValidPluginId(opts.pluginId, "hostTablesFromSpec");
   const target = opts.target;
   const schemaName = `plugin_${opts.slug.replace(/-/g, "_")}`;
   const stmts: string[] = [];
@@ -706,15 +510,14 @@ export function adminSchemaFromSpec(opts: {
   stmts.push(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schemaName)};`);
   stmts.push(grantStatement(target, "USAGE", `SCHEMA ${quoteIdent(schemaName)}`, target.adminRole));
 
-  for (const [tableName, columns] of Object.entries(opts.adminSchema)) {
+  for (const [tableName, columns] of Object.entries(opts.tables)) {
     const fqTable = `${quoteIdent(schemaName)}.${quoteIdent(tableName)}`;
     const colDefs: string[] = [];
     const evolveStmts: string[] = [];
     let hasId = false;
     for (const [colName, spec] of Object.entries(columns)) {
-      assertNotHostColumn(colName, tableName);
       if (colName === "id") hasId = true;
-      const def = emitAdminColumnDef(colName, spec);
+      const def = emitColumnDef(colName, spec);
       colDefs.push(def);
       if (colName !== "id") {
         evolveStmts.push(`ALTER TABLE ${fqTable} ADD COLUMN IF NOT EXISTS ${def};`);
@@ -723,9 +526,6 @@ export function adminSchemaFromSpec(opts: {
     if (!hasId) {
       colDefs.unshift(`id uuid PRIMARY KEY DEFAULT gen_random_uuid()`);
     }
-    // Host-owned branch + history columns (docs/branch-aware-plugin-
-    // storage.md). Only the storage operations write them; a plugin can
-    // neither declare, read nor write a caelo_ column.
     for (const def of PRIVATE_HOST_COLUMN_DEFS) {
       colDefs.push(def);
       evolveStmts.push(`ALTER TABLE ${fqTable} ADD COLUMN IF NOT EXISTS ${def};`);
@@ -736,21 +536,16 @@ export function adminSchemaFromSpec(opts: {
         `CREATE TABLE IF NOT EXISTS ${fqTable} (`,
         `  ${colDefs.join(",\n  ")}`,
         `);`,
-        // Additive evolution: no-ops on a fresh table, adds newly
-        // declared columns on an existing one.
         ...evolveStmts,
         dropUndeclaredColumns(schemaName, tableName, Object.keys(columns)),
         `ALTER TABLE ${fqTable} ENABLE ROW LEVEL SECURITY;`,
         `ALTER TABLE ${fqTable} FORCE  ROW LEVEL SECURITY;`,
         pluginScopePolicy(fqTable, policyName, opts.pluginId),
         grantStatement(target, "SELECT, INSERT, UPDATE, DELETE", fqTable, target.adminRole),
-        emitIndexes(schemaName, tableName, columns, "adminSchema", opts.indexes?.[tableName] ?? []),
+        emitHostIndexes(schemaName, tableName, columns, opts.indexes[tableName]),
       ].join("\n"),
     );
   }
-
-  stmts.push(revokeFormerGatewayGrants(schemaName, target.formerGatewayRole));
-  stmts.push(projectionTriggers(schemaName, opts.pluginId, opts.adminSchema, opts.projectedTables));
 
   return { schemaName, sql: stmts.join("\n\n") };
 }
@@ -761,7 +556,7 @@ export function adminSchemaFromSpec(opts: {
  * storage read (plugin-host `privateList`) selects exactly these and a
  * column a plugin update dropped from its spec never comes back.
  */
-export function privateReadColumns(columns: Readonly<Record<string, string>>): string[] {
+export function privateReadColumns(columns: Readonly<Record<string, unknown>>): string[] {
   return [
     ...new Set([
       "id",
@@ -772,14 +567,14 @@ export function privateReadColumns(columns: Readonly<Record<string, string>>): s
 }
 
 /**
- * Issue #635 — the API gateway has no cms_admin login; it reads only the
- * `visitorProjection` the admin publishes into cms_public. A database from
+ * Issue #635 — the API gateway has no cms_admin login; it reads only what
+ * the admin publishes into cms_public. A database from
  * before still has the former `gateway_role` (until bootstrap.sh / the
  * self-hosted role setup drops it) with SELECT grants on this schema:
  * revoke them on every provisioning. Guarded on the role existing; the
  * install's own former login (#1689), never another install's.
  */
-function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string): string {
+export function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string): string {
   const schema = quoteIdent(schemaName);
   const role = roleIdent(formerGatewayRole);
   return [
@@ -802,23 +597,23 @@ function revokeFormerGatewayGrants(schemaName: string, formerGatewayRole: string
  * trigger function existing, so a database older than migration 0281
  * still provisions.
  */
-function projectionTriggers(
+export function projectionTriggers(
   schemaName: string,
   pluginId: string,
-  adminSchema: PluginSchemaMap,
-  projectedTables: ReadonlyArray<string> | undefined,
+  tables: Readonly<Record<string, unknown>>,
+  projectedTables: ReadonlyArray<string>,
 ): string {
-  if (!/^[0-9a-f-]{36}$/i.test(pluginId)) {
-    throw new Error(`adminSchemaFromSpec: plugin id "${pluginId}" is not a UUID`);
-  }
-  const projected = new Set(projectedTables ?? []);
+  assertValidPluginId(pluginId, "projectionTriggers");
+  const projected = new Set(projectedTables);
   for (const t of projected) {
-    if (!(t in adminSchema)) {
-      throw new Error(`adminSchemaFromSpec: projected table "${t}" is not in adminSchema`);
+    if (!(t in tables)) {
+      throw new Error(
+        `projectionTriggers: projected table "${t}" is not one of the plugin's tables`,
+      );
     }
   }
   const schema = quoteIdent(schemaName);
-  const lines = Object.keys(adminSchema).flatMap((t) => {
+  const lines = Object.keys(tables).flatMap((t) => {
     const fq = `${schema}.${quoteIdent(t)}`;
     const drop = `    DROP TRIGGER IF EXISTS caelo_projection ON ${fq};`;
     if (!projected.has(t)) return [drop];
@@ -839,17 +634,24 @@ function projectionTriggers(
   ].join("\n");
 }
 
-function emitAdminColumnDef(name: string, spec: string): string {
+/**
+ * The cms_admin column definition of a base type: a `ref:` column becomes
+ * a uuid FK onto an allowlisted core table, everything else as in
+ * {@link emitColumnDef}.
+ *
+ * @throws for a ref target outside {@link ADMIN_REF_ALLOWLIST} or an unknown action.
+ */
+export function emitAdminColumnDef(name: string, spec: string): string {
   if (spec.startsWith("ref:")) {
     const [, table, action] = spec.split(":");
     if (!table || !ADMIN_REF_ALLOWLIST.has(table)) {
       throw new Error(
-        `adminSchemaFromSpec: ref target "${table ?? ""}" is not in the core-table allowlist (${[...ADMIN_REF_ALLOWLIST].join(", ")})`,
+        `plugin schema: ref target "${table ?? ""}" is not in the core-table allowlist (${[...ADMIN_REF_ALLOWLIST].join(", ")})`,
       );
     }
     if (action !== undefined && action !== "cascade") {
       throw new Error(
-        `adminSchemaFromSpec: unknown ref action "${action}" for column "${name}" (only "cascade")`,
+        `plugin schema: unknown ref action "${action}" for column "${name}" (only "cascade")`,
       );
     }
     const onDelete = action === "cascade" ? " ON DELETE CASCADE" : "";

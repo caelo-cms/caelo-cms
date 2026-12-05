@@ -20,7 +20,7 @@
  *   - Reference to Deno.* (any property access).
  *   - Dynamic import() calls.
  *   - Template/string literals containing SQL *statements* (SELECT…FROM,
- *     INSERT INTO, DROP TABLE, …) — plugins go through query.* helpers.
+ *     INSERT INTO, DROP TABLE, …) — plugins go through adminQuery.* helpers.
  *   - eval / Function / new Function, by any reference (`(0, eval)(…)`,
  *     `const e = eval`), and calling a `.constructor` (the
  *     function-constructor escape), including constant-folded computed
@@ -131,8 +131,8 @@ function workerScheduleFailures(m: PluginManifest): ValidationFailure[] {
  * #1729 — a link resolver declares what its answer is computed from
  * (`linkResolveReads`), for every plugin: core keeps the answer per render
  * scope and asks only about what changed, so a preview stays O(request)
- * (CLAUDE.md §2). Every table must be one of the plugin's `adminSchema`
- * tables and every column one of theirs, or core would watch the journal
+ * (CLAUDE.md §2). Every table must be one of the plugin's own `tables`
+ * and every column one of theirs, or core would watch the journal
  * for changes that can never happen and serve the answer stale.
  */
 function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
@@ -150,19 +150,18 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
   if (!reads) {
     return [
       fail(
-        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `adminSchema` tables (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
+        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `tables` entries (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
       ),
     ];
   }
   const out: ValidationFailure[] = [];
-  const admin = m.adminSchema ?? {};
   const declared = new Set<string>();
   for (const table of reads.tables) {
-    const columns = admin[table];
+    const columns = m.tables[table]?.columns;
     if (!columns) {
       out.push(
         fail(
-          `linkResolveReads.tables: "${table}" is not one of the plugin's adminSchema tables (${Object.keys(admin).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
+          `linkResolveReads.tables: "${table}" is not one of the plugin's tables (${Object.keys(m.tables).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
         ),
       );
       continue;
@@ -178,7 +177,7 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
       );
   }
   for (const [table, column] of Object.entries(reads.pageColumns ?? {})) {
-    if (!reads.tables.includes(table) || !admin[table]?.[column])
+    if (!reads.tables.includes(table) || m.tables[table]?.columns[column] === undefined)
       out.push(
         fail(
           `linkResolveReads.pageColumns: "${table}.${column}" must be a column of a table listed in \`linkResolveReads.tables\` that holds the page id a row answers for.`,
@@ -199,7 +198,6 @@ export type ValidationFailureKind =
   | "manifest-tier-mismatch"
   | "manifest-tier2-cap-leak"
   | "manifest-cap-missing"
-  | "schema-shape"
   | "forbidden-import"
   | "forbidden-call"
   | "forbidden-deno-access"
@@ -270,19 +268,6 @@ export function validateManifest(
   // exactly the slots they fill and have the indexes the host reads by.
   for (const hint of urlTablesProblems(m)) failures.push({ kind: "url-tables", hint });
 
-  // #389 — `ref:` FK columns are an adminSchema-only vocabulary:
-  // cms_public tables cannot FK across databases into cms_admin.
-  for (const [table, cols] of Object.entries(m.schema)) {
-    for (const [col, spec] of Object.entries(cols)) {
-      if (typeof spec === "string" && spec.startsWith("ref:")) {
-        failures.push({
-          kind: "schema-shape",
-          hint: `schema.${table}.${col}: \`ref:\` columns are only valid in \`adminSchema\` (cms_public cannot FK into cms_admin). Store the id as a plain \`uuid\` column instead.`,
-        });
-      }
-    }
-  }
-
   // #388 — every capability is enforced, starting at the manifest:
   // declaring tools[] / workers[] without holding the matching
   // capability is a validation failure, not a silently-honoured extra.
@@ -292,12 +277,6 @@ export function validateManifest(
       failures.push({
         kind: "manifest-cap-missing",
         hint: "image_generation requires private_files for private results and references; request and approve both capabilities.",
-      });
-    }
-    if (m.adminSchema && Object.keys(m.adminSchema).length > 0 && !caps.has("cms_admin_schema")) {
-      failures.push({
-        kind: "manifest-cap-missing",
-        hint: "manifest declares `adminSchema` but does not request the `cms_admin_schema` capability. Add it to `requestedCapabilities` (or drop the adminSchema).",
       });
     }
     if (m.contributes && m.contributes.length > 0 && !caps.has("head_contributions")) {
@@ -392,8 +371,6 @@ export function validateManifest(
           : externalCapabilityHint("url_slots", "urlContributions"),
       );
     } else if (m.urlTables) leak(externalCapabilityHint("url_slots", "urlTables"));
-    if (m.adminSchema && Object.keys(m.adminSchema).length > 0)
-      leak(externalCapabilityHint("cms_admin_schema", "adminSchema"));
     if (m.workers && m.workers.length > 0)
       leak(externalCapabilityHint("background_workers", "workers"));
     if (m.tools && m.tools.length > 0) leak(externalCapabilityHint("chat_runner_tools", "tools"));
@@ -686,7 +663,7 @@ export function validateClientScript(opts: {
  * SQL *statements* flagged inside template literals + string literals.
  * Matches statement shapes (keyword + its mandatory companion), not lone
  * keywords: a lone `INSERT`/`DELETE`/`SELECT` word appears in legitimate
- * plugin strings (operation names like "comment_archive.insert", tool
+ * plugin strings (operation names like "plugin_storage.insert", tool
  * descriptions like "Delete a comment") and cannot execute as SQL anyway
  * — issue #387 root-caused the gateway marking every shipped plugin
  * `failed` partly on this false positive. A payload that WOULD execute
@@ -839,7 +816,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: "{ Deno }",
               location: locOf(prop),
-              hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+              hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
             });
             return;
           }
@@ -859,7 +836,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `{ ${keyName} }`,
               location: locOf(prop),
-              hint: `${keyName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+              hint: `${keyName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
             });
             return;
           }
@@ -936,7 +913,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `${objName}.Deno`,
               location: locOf(node),
-              hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+              hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
             });
             return;
           }
@@ -956,7 +933,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `${objName}.${propName}`,
               location: locOf(node),
-              hint: `${objName}.${propName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+              hint: `${objName}.${propName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
             });
             return;
           }
@@ -995,7 +972,7 @@ export function validateSource(opts: {
             nodeType: type,
             snippet: calleeName,
             location: locOf(node),
-            hint: `${calleeName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+            hint: `${calleeName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
           });
           return;
         }
@@ -1101,7 +1078,7 @@ export function validateSource(opts: {
           nodeType: type,
           snippet: "Deno",
           location: locOf(node),
-          hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+          hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
         });
         return;
       }
@@ -1117,7 +1094,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: raw.slice(0, 80),
               location: locOf(node),
-              hint: "Template literals containing SQL statements are not allowed. Use ctx.query.insert/list/update/delete instead of raw SQL.",
+              hint: "Template literals containing SQL statements are not allowed. Use ctx.adminQuery.insert/list/update/delete instead of raw SQL.",
             });
             return;
           }
@@ -1131,7 +1108,7 @@ export function validateSource(opts: {
             nodeType: type,
             snippet: v.slice(0, 80),
             location: locOf(node),
-            hint: "String literals containing SQL statements are not allowed. Use ctx.query.* helpers.",
+            hint: "String literals containing SQL statements are not allowed. Use ctx.adminQuery.* helpers.",
           });
           return;
         }
@@ -1196,7 +1173,7 @@ export function validatePlugin(opts: {
 
 /** Storage and core reads a call names by its method (`ctx.adminQuery.list`, `ctx.cms.call`, …). */
 const FETCHES = new Set(["list", "readAll", "readByKeys", "distinct", "get", "getMany", "call"]);
-const FETCH_HANDLES = new Set(["adminQuery", "cms", "query", "pages", "anchors"]);
+const FETCH_HANDLES = new Set(["adminQuery", "cms", "pages", "anchors"]);
 const LOOPS = new Set([
   "ForStatement",
   "ForOfStatement",

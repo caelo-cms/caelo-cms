@@ -8,6 +8,7 @@ import { recordAudit } from "../../audit.js";
 import {
   emitSnapshot,
   loadModuleState,
+  moduleOriginSet,
   parseAndUpgradeModuleState,
   SnapshotSchemaError,
 } from "../../snapshots/index.js";
@@ -67,7 +68,7 @@ export const revertModuleOp = defineOperation({
         html = ${target.html},
         css = ${target.css},
         js = ${target.js},
-        deleted_at = ${target.deletedAt},
+        deleted_at = ${target.deletedAt},${moduleOriginSet(target.origin)}
         updated_at = now()
       WHERE id = ${input.moduleId}::uuid
     `);

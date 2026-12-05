@@ -229,8 +229,8 @@ describe("#395 — international-site URL contributions on the generic engine", 
     const preiseId = await seedPage("t395-preise");
     await sqlAsPlugin(async (tx) => {
       await tx.unsafe(
-        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status)
-         VALUES (gen_random_uuid(), '${pricingId}', 'en', 'source')`,
+        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status, label)
+         VALUES (gen_random_uuid(), '${pricingId}', 'en', 'source', 'English')`,
       );
     });
     // Link both variants under ONE group id.
@@ -241,8 +241,8 @@ describe("#395 — international-site URL contributions on the generic engine", 
       const id = g[0]?.group_id;
       if (!id) throw new Error("no group");
       await tx.unsafe(
-        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status)
-         VALUES ('${id}', '${preiseId}', 'de', 'up_to_date')`,
+        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status, label)
+         VALUES ('${id}', '${preiseId}', 'de', 'up_to_date', 'Deutsch')`,
       );
       return id;
     });
@@ -299,15 +299,15 @@ describe("#395 — international-site URL contributions on the generic engine", 
       // Grouped WITH the designated home; that grouping is the whole
       // signal. A group of its own would leave it an ordinary page.
       await tx.unsafe(
-        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status)
-         VALUES (gen_random_uuid(), '${homeId}', 'en', 'source')`,
+        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status, label)
+         VALUES (gen_random_uuid(), '${homeId}', 'en', 'source', 'English')`,
       );
       const grp = (await tx.unsafe(
         `SELECT group_id::text AS group_id FROM "plugin_international_site"."page_variants" WHERE page_id = '${homeId}'`,
       )) as { group_id: string }[];
       await tx.unsafe(
-        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status)
-         VALUES ('${grp[0]?.group_id}', '${deHomeId}', 'de', 'up_to_date')`,
+        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status, label)
+         VALUES ('${grp[0]?.group_id}', '${deHomeId}', 'de', 'up_to_date', 'Deutsch')`,
       );
     });
     const move2 = await execute(registry, adapter, SYS_CTX, "url_migrations.propose_migrate", {});
@@ -389,8 +389,8 @@ describe("#395 — international-site URL contributions on the generic engine", 
         `INSERT INTO "plugin_international_site"."locales" (code, display_name, url_strategy, url_host, is_default) VALUES ('fr', 'Français', 'subdomain', NULL, false)`,
       );
       await tx.unsafe(
-        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status)
-         VALUES (gen_random_uuid(), '${brokenId}', 'fr', 'up_to_date')`,
+        `INSERT INTO "plugin_international_site"."page_variants" (group_id, page_id, locale_code, translation_status, label)
+         VALUES (gen_random_uuid(), '${brokenId}', 'fr', 'up_to_date', 'Français')`,
       );
     });
     const proposed = await execute(

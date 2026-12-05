@@ -452,16 +452,16 @@ async function main(): Promise<void> {
           JOIN pages en ON en.slug = 'news-' || i
           JOIN pages de ON de.slug = 'nachricht-' || i)
         INSERT INTO plugin_international_site.page_variants
-          (group_id, page_id, locale_code, translation_status, created_at)
-        SELECT g, en, 'en', 'source', now() - interval '1 second' FROM pairs
+          (group_id, page_id, locale_code, translation_status, label, created_at)
+        SELECT g, en, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
         UNION ALL
-        SELECT g, de, 'de', 'up_to_date', now() FROM pairs`);
+        SELECT g, de, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`);
     });
     step(`pages: ${sources} en + ${variants} de`);
 
-    // --- Plugin components on pages the editors open (#1390), placed the
-    // way add_plugin_to_page places them: one placeholder module per page
-    // and plugin (the placeholder names its page), the placements in bulk.
+    // --- Plugin components on pages the editors open (#1390): one
+    // placeholder module per page and plugin (the placeholder names its
+    // page), the placements in bulk.
     const editorPages = (await asSystem(
       (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
                  WHERE slug ~ '^news-[0-9]+$' ORDER BY substring(slug from 6)::int LIMIT 500`,
@@ -495,8 +495,31 @@ async function main(): Promise<void> {
         SELECT p.page_id, 'content', 3, p.module_id, p.ci_id, 'unsynced'
         FROM p WHERE EXISTS (SELECT 1 FROM ci WHERE ci.id = p.ci_id)`);
     });
+    // Epic #1893 — comments and ratings show their page data through a
+    // module copied from the plugin's template (no component placeholder):
+    // one copy each, placed in one call on pages the editors open.
+    const templateCopies: ReadonlyArray<readonly [string, string]> = [
+      ["comments", "comment-section"],
+      ["ratings", "page-rating"],
+    ];
+    for (const [k, [plugin, template]] of templateCopies.entries()) {
+      const pageIds = [
+        ...new Set(
+          Array.from({ length: COMPONENT_PAGES_PER_PLUGIN }, (_, j) => {
+            const slot = (COMPONENT_PLUGIN_SLUGS.length + k) * COMPONENT_PAGES_PER_PLUGIN + j;
+            return editorPages[(slot * 7) % editorPages.length]?.id;
+          }).filter((id): id is string => id !== undefined),
+        ),
+      ];
+      await op(SYS, "modules.insert_from_plugin_template", {
+        plugin,
+        template,
+        displayName: `${plugin} section`,
+        place: { target: { kind: "pages", pageIds }, blockName: "content", position: "bottom" },
+      });
+    }
     // Ratings on a tenth of the English pages, three each: the ratings
-    // worker's aggregation has rows to read (visitor data, cms_public).
+    // worker's recount has visitor rows to collect (the outside twin).
     const ratingsRows = (await asSystem(
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
     )) as unknown as { id: string }[];
@@ -510,12 +533,14 @@ async function main(): Promise<void> {
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
       await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
-        SELECT p.id, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
+        SELECT p.id::uuid, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
         FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[],
                     ARRAY['${rated.map((p) => p.slug).join("','")}']::text[]) AS p(id, slug),
              generate_series(1, 3) v`);
     });
-    step(`plugin data: ${placeholders.length} component placements, ${rated.length * 3} ratings`);
+    step(
+      `plugin data: ${placeholders.length} component placements, ${templateCopies.length} template copies, ${rated.length * 3} ratings`,
+    );
 
     // --- Chats: twenty open chats on the shared draft, one per editor.
     const chats: string[] = [];
@@ -586,18 +611,13 @@ async function main(): Promise<void> {
       });
       const pluginIds = (await asSystem(
         (tx) => tx`SELECT slug, id::text AS id FROM plugins
-                   WHERE slug IN ('site-search', 'consent-manager', 'international-site')`,
+                   WHERE slug IN ('consent-manager', 'international-site')`,
       )) as unknown as { slug: string; id: string }[];
       const pluginIdOf = (slug: string): string => {
         const id = pluginIds.find((p) => p.slug === slug)?.id;
         if (!id) throw new Error(`searchVIU shape: plugin ${slug} is not active`);
         return id;
       };
-      const moduleCount = (
-        (await asSystem(
-          (tx) => tx`SELECT count(*)::int AS n FROM modules WHERE deleted_at IS NULL`,
-        )) as unknown as { n: number }[]
-      )[0]?.n;
       const seeded = await asSystem(async (tx) => {
         // Loaded without change-journal rows, like the history below.
         await tx.unsafe("SET CONSTRAINTS ALL IMMEDIATE");
@@ -619,30 +639,25 @@ async function main(): Promise<void> {
           chats,
           draftBranchId,
           isolatedBranchId: isolated.chatBranchId,
-          // searchVIU's mix: two thirds site-search's module report (few
-          // rows, rewritten at every Stage), then consent-manager's hosts
-          // per instance and international-site's translations.
+          // searchVIU's mix of draft plugin rows: consent-manager's hosts per
+          // instance and international-site's translations, in the ratio
+          // they had there (23 : 12). Site-search's module report, two
+          // thirds of it then, has no draft since manifest format 2 (epic
+          // #1893): a Stage rewrites it without row snapshots.
           pluginTables: [
             {
               pluginId: pluginIdOf("consent-manager"),
               schema: "plugin_consent_manager",
               table: "value_hosts",
               rows: Math.max(50, Math.round(13.9 * n)),
-              share: 23,
-            },
-            {
-              pluginId: pluginIdOf("site-search"),
-              schema: "plugin_site_search",
-              table: "module_counting",
-              rows: Math.max(20, moduleCount ?? 20),
-              share: 65,
+              share: 66,
             },
             {
               pluginId: pluginIdOf("international-site"),
               schema: "plugin_international_site",
               table: "page_prop_translations",
               rows: Math.max(20, Math.round(1.3 * n)),
-              share: 12,
+              share: 34,
             },
           ],
         });

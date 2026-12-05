@@ -245,6 +245,29 @@ export class MediaPass {
   async rewritePages<P extends { html: string; pageSlug: string; mediaRefs?: MediaRef[] }>(
     pages: P[],
   ): Promise<UnresolvedMediaRef<P>[]> {
+    return this.#rewrite(pages, true);
+  }
+
+  /**
+   * Epic #1893 — the same rewrite for the stored templates of page-data
+   * regions (`page-data-regions.ts`), without the preload a page gets in
+   * its `<head>`: the plugin-data build renders a region again from its
+   * template and publishes no file of its own, so the template must name
+   * the files this build publishes, including an image no row showed yet.
+   * `pageSlug` names the page a failure is reported on. Each template's
+   * refs are noted in its `mediaRefs` as a page's are (#1879): a Stage that
+   * keeps the pages showing a region publishes them again.
+   */
+  async rewriteTemplates<T extends { html: string; pageSlug: string; mediaRefs?: MediaRef[] }>(
+    templates: T[],
+  ): Promise<UnresolvedMediaRef<T>[]> {
+    return this.#rewrite(templates, false);
+  }
+
+  async #rewrite<P extends { html: string; pageSlug: string; mediaRefs?: MediaRef[] }>(
+    pages: P[],
+    lcpPreload: boolean,
+  ): Promise<UnresolvedMediaRef<P>[]> {
     // 1. Every (ref, variant) the batch references. `ref` is a slug (current
     //    embeds) or a legacy uuid id; the two never collide since the ref
     //    string IS the map key. #1879 — each page keeps its own refs: the
@@ -357,7 +380,7 @@ export class MediaPass {
           (this.#variantsByRef.get(ref) ?? []).find((v) => v.variant === variant)?.format ?? "webp",
       });
       p.html = rewriteCatchAllMediaUrls(p.html, this.#published);
-      p.html = injectLcpPreload(p.html, this.#variantsByRef, this.#published);
+      if (lcpPreload) p.html = injectLcpPreload(p.html, this.#variantsByRef, this.#published);
     }
     return unresolved;
   }

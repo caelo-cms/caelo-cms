@@ -19,10 +19,16 @@
  *   - adds the spam trap field (kept off-screen by `runtime.css`) and
  *     shows the form, which the module ships `hidden` so a page without
  *     JavaScript shows no form that cannot send;
- *   - on submit: lets the browser check the fields, solves the gateway's
- *     proof-of-work for `forms.submit` (`<challenge>|forms.submit|<nonce>`),
- *     sends `{formSlug, pageId, data}` to `/api/plugin/forms/submit` and
- *     shows exactly one of the two messages.
+ *   - on submit: lets the browser check the fields, shows that the message
+ *     is on its way (the button disabled and marked busy, `aria-busy`,
+ *     `data-state="sending"` and the module's optional `[data-form-busy]`
+ *     text, #1864), solves the gateway's proof-of-work for `forms.submit`
+ *     (`<challenge>|forms.submit|<nonce>`), sends `{formSlug, pageId,
+ *     data}` to `/api/plugin/forms/submit` and shows exactly one of the
+ *     two outcome messages. Sending gives up after {@link SEND_LIMIT_MS}
+ *     (a proof of work set too hard for a phone, a gateway that does not
+ *     answer) and shows the error message, so a visitor never waits at a
+ *     button that seems dead.
  *
  * Visitor input never reaches the DOM: the runtime only reads values and
  * toggles `hidden`. It starts at DOMContentLoaded and sends the visitor's
@@ -35,14 +41,19 @@ import { HONEYPOT_FIELD_NAME } from "@caelo-cms/plugin-component-kit";
 import { FORMS_CONTRACT as C } from "./contract.js";
 import { RUNTIME_LOGIC } from "./runtime-logic.js";
 
+/** How long one send may take, proof of work included, before the form shows its error. */
+export const SEND_LIMIT_MS = 30_000;
+
 /**
  * Behaviour CSS only, the look is the module's: the spam trap stays out
- * of sight, and `hidden` hides the form and the messages even when the
- * site styles them with a `display` of its own.
+ * of sight, `hidden` hides the form and the messages even when the site
+ * styles them with a `display` of its own, and a busy button shows that
+ * the message is on its way even in a module without a busy text.
  */
 export const RUNTIME_CSS =
   `form[${C.form}] input[name="${HONEYPOT_FIELD_NAME}"]{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;opacity:0}` +
-  `form[${C.form}][hidden],form[${C.form}] [${C.sent}][hidden],form[${C.form}] [${C.error}][hidden]{display:none}`;
+  `form[${C.form}][hidden],form[${C.form}] [${C.busy}][hidden],form[${C.form}] [${C.sent}][hidden],form[${C.form}] [${C.error}][hidden]{display:none}` +
+  `form[${C.form}][aria-busy="true"] [type="submit"]{cursor:progress;opacity:.6}`;
 
 const LOGIC = RUNTIME_LOGIC.map((f) => f.toString()).join("\n");
 
@@ -53,6 +64,7 @@ export const FORMS_RUNTIME_JS = `(function () {
   if (forms.length === 0) return;
 
   var HONEYPOT = ${JSON.stringify(HONEYPOT_FIELD_NAME)};
+  var SEND_LIMIT_MS = ${SEND_LIMIT_MS};
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 ${LOGIC}
 
@@ -77,23 +89,25 @@ ${LOGIC}
 
   // The gateway's proof-of-work, bound to forms.submit (#1332). 204 = the
   // Owner turned the captcha off: no proof.
-  function proof() {
+  function proof(deadline) {
     return fetch("/api/captcha/challenge", { credentials: "same-origin", headers: headers(false) })
       .then(function (res) {
         if (res.status === 204) return null;
         if (!res.ok) throw new Error("captcha challenge " + res.status);
         return res.json().then(function (env) {
           if (!env.ok || !env.data) throw new Error("captcha challenge malformed");
-          return solve(env.data.challenge, env.data.target);
+          return solve(env.data.challenge, env.data.target, deadline);
         });
       });
   }
 
-  function solve(challenge, target) {
+  function solve(challenge, target, deadline) {
     var enc = new TextEncoder();
     var n = 0;
     function next() {
       if (n > 5000000) throw new Error("proof-of-work exceeded its budget");
+      if (n % 256 === 0 && Date.now() > deadline)
+        throw new Error("proof-of-work for target " + target + " took longer than " + SEND_LIMIT_MS / 1000 + " s: lower the captcha's proof-of-work target prefix");
       var nonce = n.toString(16);
       n += 1;
       return crypto.subtle
@@ -155,6 +169,8 @@ ${LOGIC}
     var pageId = form.getAttribute("${C.pageId}") || "";
     var submit = form.querySelector('[type="submit"]');
     var status = form.querySelector("[${C.status}]");
+    // Optional: the module's "sending" text (#1864).
+    var busy = status ? status.querySelector("[${C.busy}]") : null;
     var sent = status ? status.querySelector("[${C.sent}]") : null;
     var failed = status ? status.querySelector("[${C.error}]") : null;
     var missing = [];
@@ -190,20 +206,22 @@ ${LOGIC}
     if (!status.getAttribute("aria-live")) status.setAttribute("aria-live", "polite");
     sent.hidden = true;
     failed.hidden = true;
+    if (busy) busy.hidden = true;
     prefill(form);
     form.hidden = false;
 
     function announce(state) {
-      if (state) status.setAttribute("data-state", state);
-      else status.removeAttribute("data-state");
+      status.setAttribute("data-state", state);
+      if (busy) busy.hidden = state !== "sending";
       sent.hidden = state !== "sent";
       failed.hidden = state !== "error";
     }
 
     function send() {
+      var deadline = Date.now() + SEND_LIMIT_MS;
       submit.disabled = true;
       form.setAttribute("aria-busy", "true");
-      announce(null);
+      announce("sending");
       var controls = fieldsOf(form).map(function (el) {
         return {
           name: el.getAttribute("name") || "",
@@ -215,14 +233,19 @@ ${LOGIC}
       var trapField = form.querySelector('[name="' + HONEYPOT + '"]');
       var body = { formSlug: slug, pageId: pageId, data: formDataOf(controls) };
       body[HONEYPOT] = trapField ? trapField.value : "";
-      proof()
+      var abort = typeof AbortController === "function" ? new AbortController() : null;
+      var timer = null;
+      proof(deadline)
         .then(function (p) {
           if (p) body._caelo_captcha = p;
+          // What is left of the limit bounds the request too.
+          if (abort) timer = setTimeout(function () { abort.abort(); }, Math.max(0, deadline - Date.now()));
           return fetch("/api/plugin/forms/submit", {
             method: "POST",
             headers: headers(true),
             credentials: "same-origin",
             body: JSON.stringify(body),
+            signal: abort ? abort.signal : undefined,
           });
         })
         .then(function (res) { return res.json(); })
@@ -239,6 +262,7 @@ ${LOGIC}
           announce("error");
         })
         .then(function () {
+          if (timer !== null) clearTimeout(timer);
           submit.disabled = false;
           form.removeAttribute("aria-busy");
         });

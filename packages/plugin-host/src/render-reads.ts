@@ -4,8 +4,8 @@
  * Epic #1872 step B (#1878) — what a build's per-page plugin calls read.
  *
  * A Stage keeps a page's files only while nothing it showed has changed. A
- * plugin's per-page answer (a list source, content variants, structured
- * data, a baked region, …) depends on the plugin's own data, which the
+ * plugin's per-page answer (a code list source, content variants,
+ * structured data, …) depends on the plugin's own data, which the
  * build record cannot name page by page until plugins declare what each
  * render point reads (#1880). So the host notes, for every per-page render
  * call of a build, which of the plugin's own tables it read and which core

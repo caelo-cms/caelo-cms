@@ -64,17 +64,6 @@ export type SenderDomainStatus =
     }
   | { readonly found: false; readonly domain: string };
 
-/** The domain of a from-address (`Name <a@b.c>` and `a@b.c` both give `b.c`). */
-export function senderDomainOf(fromAddress: string): string {
-  // `[^<>]`, not `[^>]`: a class that also takes `<` reads on to the end of
-  // the text from every `<` no `>` follows, which is quadratic in its length.
-  const bare = fromAddress.match(/<([^<>]+)>/)?.[1] ?? fromAddress;
-  return bare
-    .slice(bare.lastIndexOf("@") + 1)
-    .trim()
-    .toLowerCase();
-}
-
 /** A provider answer the caller should show as is (no key, no record). */
 export class SenderDomainError extends Error {
   override readonly name = "SenderDomainError";

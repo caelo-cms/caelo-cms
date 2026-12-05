@@ -24,6 +24,10 @@
  * The markup, in full (see {@link FORMS_CONTRACT}):
  *
  *   form[data-caelo-form="<slug>"][data-page-id="{{page.id}}"][hidden]
+ *       [data-form-mail="answers"]        optional: the team's mail about a
+ *                                         new message carries the answers
+ *                                         ("notice", or no attribute: it
+ *                                         only says a message arrived)
  *     input / select / textarea [name]    the fields; `required`, the input
  *                                         `type` and each `<option value>` /
  *                                         radio `value` are what the site
@@ -32,6 +36,8 @@
  *                                         of the page's address
  *     [type="submit"]                     the button
  *     [data-form-status]                  the live region of the outcome
+ *       [data-form-busy]   hidden         optional: shown while the message
+ *                                         is being sent (#1864)
  *       [data-form-sent]   hidden         shown after a message was sent
  *       [data-form-error]  hidden         shown when sending failed
  *
@@ -50,9 +56,14 @@ export const FORMS_CONTRACT = {
   pageId: "data-page-id",
   prefill: "data-form-prefill",
   status: "data-form-status",
+  busy: "data-form-busy",
   sent: "data-form-sent",
   error: "data-form-error",
+  mail: "data-form-mail",
 } as const;
+
+/** What `data-form-mail` may say: the mail carries the answers, or only a notice. */
+export const FORM_MAIL_VALUES = ["answers", "notice"] as const;
 
 /** Most fields one form declares (and one submission carries). */
 export const MAX_FIELDS = 50;
@@ -86,7 +97,7 @@ export type FormFieldType =
 
 /**
  * One field of a stored definition (`schema_json.fields`), the shape the
- * host's `form-fields` check reads. `label` is the field's name: the
+ * host's check of a `fields` column reads. `label` is the field's name: the
  * visible label is a site text the module renders, and the inbox shows
  * submissions by field name.
  */
@@ -103,6 +114,8 @@ export interface FormFieldDef {
 export interface ExtractedForm {
   readonly slug: string;
   readonly fields: readonly FormFieldDef[];
+  /** Whether the team's mail about a new message carries the answers (`data-form-mail`). */
+  readonly mailAnswers: boolean;
   /**
    * What keeps the form from working as written, each sentence naming
    * the fix. A form with problems is never registered.
@@ -269,6 +282,12 @@ function readForm(open: Tag, body: Tag[], inner: string, closeTag: Tag | undefin
   if (!closeTag || closeTag.closing === false) {
     problems.push(`Close ${label} with </form> before any other <form>: forms cannot be nested.`);
   }
+  const mail = open.attrs.get(FORMS_CONTRACT.mail);
+  if (mail !== undefined && !(FORM_MAIL_VALUES as readonly string[]).includes(mail)) {
+    problems.push(
+      `Set ${FORMS_CONTRACT.mail} on ${label} to "answers" (the team's mail carries what the visitor sent) or "notice" (it only says a message arrived); "${mail}" is neither.`,
+    );
+  }
   if (/\{\{\s*[#^>/]/.test(inner)) {
     problems.push(
       `Write the fields of ${label} in the module itself: no {{#…}}, {{^…}} or {{>…}} inside the <form>, because what visitors may send is read from this markup.`,
@@ -382,7 +401,7 @@ function readForm(open: Tag, body: Tag[], inner: string, closeTag: Tag | undefin
   if (fields.length > MAX_FIELDS) {
     problems.push(`Keep ${label} to at most ${MAX_FIELDS} fields; it has ${fields.length}.`);
   }
-  return { slug, fields, problems };
+  return { slug, fields, mailAnswers: mail === "answers", problems };
 }
 
 function addChoice(draft: Draft, value: string, problems: string[]): void {

@@ -4,7 +4,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { INFRA_CONTRACT_VERSION } from "./infra-contract.js";
-import { isInfraContractPath } from "./release-contract.js";
+import { isInfraContractPath, RELEASE_MIN_FROM_VERSION } from "./release-contract.js";
 import {
   assessAutoInstall,
   channelForVersion,
@@ -418,6 +418,13 @@ describe("release-contract", () => {
     expect(isInfraContractPath("packages/provisioning/src/stack-converge.test.ts")).toBe(false);
     expect(isInfraContractPath("packages/provisioning/stacks/gcp/README.md")).toBe(false);
     expect(isInfraContractPath("packages/provisioning/src/cli.ts")).toBe(false);
+  });
+
+  it("installs only from the release with the plugin pre-approval (epic #1893, #1894)", () => {
+    // Every shipped plugin's manifest changes with manifest format 2; an
+    // install below 0.12.25 cannot approve them before the update and would
+    // stop those plugins on the live site.
+    expect(RELEASE_MIN_FROM_VERSION).toBe("0.12.25");
   });
 
   it("keeps INFRA_CONTRACT_VERSION a literal the release scripts can read from a past tag", () => {

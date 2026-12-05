@@ -27,8 +27,9 @@ for every plugin, so nothing here writes a `<meta>` or `<link>`.
 **Structured data (#1753, #1756, #1761).** Each page type maps to one
 schema.org type (`set_schema_mappings_many`; `get_schema_mapping` shows the
 mapping, every type's roles and what each page type offers). A mapping is a
-row of the plugin's private storage, so one set in a chat is a draft of that
-chat until Publish live. Roles read the page record: its title, description,
+row of one of the plugin's `tables` (admin-only, with a draft; manifest
+format 2, [`docs/plugin-tables.md`](../../../docs/plugin-tables.md)), so one
+set in a chat is a draft of that chat until Publish live. Roles read the page record: its title, description,
 share image and dates, and its page-type properties (`prop:<name>`).
 `structured_data` answers the nodes per page; core joins them into the
 page's one graph ([`docs/dev/structured-data.md`](../../../docs/dev/structured-data.md)).

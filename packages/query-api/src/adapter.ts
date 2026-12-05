@@ -234,7 +234,7 @@ export interface TransactionOptions {
  * (live-release-lock.ts, deploy.promote). {@link MIN_BUN_VERSION} guards it.
  *
  * #1772 — why not shorter, to hand an idle connection's memory back to the
- * database sooner (a warm cms_admin connection holds 26–59 MB of it). A
+ * database sooner (a warm cms_admin connection holds 26–65 MB of it). A
  * pool does not shrink to what its load needs: every transaction reserves
  * the NEXT connection of the pool, opening one until the pool is at its cap
  * (pool-guard.integration.test.ts pins it), so a pool is at its cap
@@ -1580,10 +1580,11 @@ export class DatabaseAdapter {
   }
 
   /**
-   * Provision a plugin's cms_public schema by running emitted DDL
-   * (CREATE SCHEMA / CREATE TABLE / RLS) inside one transaction. The
-   * SQL is produced by `@caelo-cms/plugin-sandbox/schema.schemaFromSpec`,
-   * which is itself fed from the plugin's validated manifest.
+   * Provision a plugin's schema in a public database (the outside twins of
+   * its tables) by running emitted DDL (CREATE SCHEMA / CREATE TABLE / RLS)
+   * inside one transaction. The SQL is produced by
+   * `@caelo-cms/plugin-sandbox/tables-schema.outsideTablesFromSpec`, which
+   * is itself fed from the plugin's validated manifest.
    *
    * Runs as `system` actor so RLS doesn't gate DDL grants. Idempotent
    * (every CREATE uses IF NOT EXISTS); safe to retry on partial failure.
@@ -1646,14 +1647,13 @@ export class DatabaseAdapter {
    * cms_public DDL succeeded — without this, the cms_public side
    * would leak (`plugin_<slug>` schema exists with no owning row).
    *
-   * Validates the schemaName against the same regex schemaFromSpec
-   * uses — accepts only `plugin_<slug>` shapes (lowercase + underscores)
+   * Validates the schemaName against the same regex the emitters use — accepts only `plugin_<slug>` shapes (lowercase + underscores)
    * to keep the DROP boundary watertight.
    */
   /**
-   * #389 — provision a release-signed plugin's OWN cms_admin schema
-   * (`plugin_<slug>`) from DDL emitted by
-   * `plugin-sandbox/schema.adminSchemaFromSpec`. Same trust reasoning as
+   * #389 — provision a plugin's OWN cms_admin schema (`plugin_<slug>`)
+   * from DDL emitted by `plugin-sandbox` (`hostTablesFromSpec`, then
+   * `adminTablesFromSpec`). Same trust reasoning as
    * the cms_public variant above: identifiers are regex-validated at
    * emission, the plugin id is a cms_admin UUID, all statements are
    * IF-NOT-EXISTS/ADD-IF-NOT-EXISTS guarded (idempotent + additive

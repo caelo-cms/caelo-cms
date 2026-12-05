@@ -311,4 +311,13 @@ describe("assertNoPluginMarkers (#605)", () => {
       ),
     ).toThrow(/2 page\(s\).*"home": consent_categories.*"about": language_links/);
   });
+
+  it("a window of a plugin list that survived is that list's marker (#1893)", () => {
+    expect(() =>
+      assertNoPluginMarkers(
+        [{ pageSlug: "home", html: "{{#language_links.after_3}}more{{/language_links.after_3}}" }],
+        lists,
+      ),
+    ).toThrow(/"home": language_links/);
+  });
 });

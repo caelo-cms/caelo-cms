@@ -21,14 +21,28 @@
  * public gateway on every provider (LB URL map / Firebase rewrite / Caddy
  * `handle /api/*`, CLAUDE.md §11.B Tier 3) — forms, plugin operations, the
  * captcha. Plugin PAGES are ordinary pages of the build and are checked.
+ *
+ * Plugin data reaches a page only through page-data regions (epic #1893,
+ * docs/plugin-page-data.md): a section of a module that shows a plugin's
+ * declared source, between `<!--caelo-src:…-->` markers. A URL there is
+ * attributed to its region, so the fix can name the plugin's rows. The
+ * `data-caelo-plugin` attribute marks no plugin output: the build stamps
+ * it on plugin client assets, and an old module may still hold a
+ * placeholder carrying it, which is the module's own markup.
  */
 
 import { pathKey, resolveLink, type SiteHosts } from "@caelo-cms/plugin-host";
-import { extractMediaUrlPaths } from "@caelo-cms/shared";
+import { extractMediaUrlPaths, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 
 /** A reference to a page (navigation, canonical, hreflang) or to a file. */
 export type LinkKind = "page" | "asset";
+
+/** The page-data region a URL sits in: the plugin and its declared source. */
+export interface LinkRegion {
+  readonly slug: string;
+  readonly source: string;
+}
 
 /** One URL-carrying attribute of a staged page. */
 export interface ExtractedLink {
@@ -41,8 +55,12 @@ export interface ExtractedLink {
   readonly navigational: boolean;
   /** The module root (`data-caelo-module-id`) it sits in, if any. */
   readonly moduleId: string | null;
-  /** The plugin output (`data-caelo-plugin`) it sits in, if any. */
-  readonly pluginSlug: string | null;
+  /**
+   * The page-data region (`<!--caelo-src:…-->`) it sits in, if any. Its
+   * module renders the region's rows; the plugin-data build renders them
+   * again from the plugin's live rows between releases.
+   */
+  readonly region: LinkRegion | null;
   /**
    * The list entry (`data-caelo-list-item`, epic #1107) it sits in, if
    * any — the innermost one inside its module (a nested module root
@@ -96,7 +114,6 @@ const SRCSET_TAGS = new Set(["img", "source"]);
 
 interface Scope {
   readonly moduleId: string | null;
-  readonly pluginSlug: string | null;
   readonly listItem: string | null;
 }
 
@@ -112,8 +129,10 @@ export function extractLinks(html: string): ExtractedPage {
   const stack: Scope[] = [];
   let baseHref: string | null = null;
   let truncated = false;
-  const top = (): Scope =>
-    stack[stack.length - 1] ?? { moduleId: null, pluginSlug: null, listItem: null };
+  const top = (): Scope => stack[stack.length - 1] ?? { moduleId: null, listItem: null };
+  // The shared grammar's regions, as the page facts plugins read attribute them.
+  const regionAt = sourceRegionLookup(html);
+  let region: LinkRegion | null = null;
   const add = (raw: string | undefined, where: string, kind: LinkKind, nav: boolean) => {
     if (raw === undefined) return;
     if (links.length >= MAX_LINKS_PER_PAGE) {
@@ -127,21 +146,21 @@ export function extractLinks(html: string): ExtractedPage {
       kind,
       navigational: nav,
       moduleId: scope.moduleId,
-      pluginSlug: scope.pluginSlug,
+      region,
       listItem: scope.listItem,
     });
   };
-  const parser = new Parser(
+  const parser: Parser = new Parser(
     {
       onopentag(name, attrs) {
         const parent = top();
         const moduleId = attrs["data-caelo-module-id"];
-        const pluginSlug = attrs["data-caelo-plugin"];
+        const r = regionAt(parser.startIndex);
+        region = r === null ? null : { slug: r.slug, source: r.source };
         // Scopes push BEFORE the element's own attributes are read: a
         // module root's own href belongs to that module.
         stack.push({
           moduleId: moduleId ?? parent.moduleId,
-          pluginSlug: pluginSlug ?? parent.pluginSlug,
           listItem:
             attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
         });
@@ -239,8 +258,8 @@ export {
  * HTML with shared `extractMediaUrlPaths`, so the URL counts only when its
  * spelling as written matches that pattern for the same path: a relative
  * `_caelo/media/x` resolves to `/_caelo/media/x` but the pass never saw it.
- * It holds only outside baked plugin output: the build splices that in
- * after the media pass, so the caller keeps a media URL there.
+ * It holds in page-data regions too: they are part of the composed page
+ * the media pass reads.
  *
  * @param raw the attribute value as the page carries it.
  * @param path the path it resolves to ({@link SameSiteUrl.requestPath}).

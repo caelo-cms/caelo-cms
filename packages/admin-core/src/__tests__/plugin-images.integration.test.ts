@@ -175,7 +175,8 @@ beforeAll(async () => {
       slug,
       version: "1.0.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: ["run", "preview"],
       // Only the first plugin asks for (and gets) site media (#530).
       requestedCapabilities: [

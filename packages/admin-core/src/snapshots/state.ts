@@ -23,6 +23,19 @@ import type {
 
 export type StateSchemaVersion = 1;
 
+/**
+ * Epic #1893 — the plugin module template a module was copied from
+ * (`modules.source_*`, migration 1051). It decides whether the library
+ * offers an update and whether the Stage's `plugin-module-contract` check
+ * asks the plugin about the copy, so every snapshot carries it.
+ */
+export interface ModuleOrigin {
+  readonly pluginId: string;
+  readonly template: string;
+  readonly version: string;
+  readonly digest: string;
+}
+
 export interface ModuleState {
   readonly schemaVersion: StateSchemaVersion;
   readonly slug: string;
@@ -47,6 +60,13 @@ export interface ModuleState {
   /** v0.4.0 — module field schema (captured for snapshot-restore). */
   readonly fields: unknown[];
   readonly deletedAt: string | null;
+  /**
+   * Epic #1893 — the template the module is a copy of; null for a module
+   * the site wrote itself. `undefined` only on snapshots written before
+   * it was captured: a merge or revert of one leaves the live columns as
+   * they are.
+   */
+  readonly origin?: ModuleOrigin | null;
 }
 
 /**
@@ -250,6 +270,11 @@ export interface ThemeState {
     readonly favicon: string | null;
     readonly socialShare: string | null;
   };
+  /**
+   * Epic #1893 part C — the mail frame, in the snapshots of a write that
+   * set it (`mail_design.set_frame`); absent in every other theme write.
+   */
+  readonly mailFrame?: string | null;
   readonly deletedAt: string | null;
 }
 

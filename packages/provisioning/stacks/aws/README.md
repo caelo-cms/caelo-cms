@@ -7,7 +7,7 @@ Pulumi stack provisioning Caelo on AWS managed services. Implements the shared `
 | Concern | AWS resource |
 |---|---|
 | Managed Postgres | RDS Postgres 16 Multi-AZ + automated backups + encryption (`db.t4g.small` default) |
-| Connection budget | `max_connections` pinned by a parameter group (`maxConnections`, default 100); the pool sizes and task counts the instance class's connections and memory hold are exported as `poolBudgetEnvOut` and `scaleOutOut` for the task definitions (#749). At the default `db.t4g.small` (2 GiB): 4 admin and 10 gateway tasks, cms_admin 5, admin cms_public 4, gateway 2 per task (docs/dev/connection-budget.md) |
+| Connection budget | `max_connections` pinned by a parameter group (`maxConnections`, default 100); the pool sizes and task counts the instance class's connections and memory hold are exported as `poolBudgetEnvOut` and `scaleOutOut` for the task definitions (#749). At the default `db.t4g.small` (2 GiB): 4 admin and 10 gateway tasks, cms_admin 4 (its memory's limit since a pooled connection counts 37 MB), admin cms_public 4, gateway 2 per task (docs/dev/connection-budget.md) |
 | Blob storage | Two S3 buckets (`caelo-<env>-media` + `caelo-<env>-static`) |
 | CDN | CloudFront distribution with two origins (S3 static + S3 media); static files are served as files, no edge compute on the request path |
 | Container runtime | ECS Fargate cluster + four services (admin / gateway / orchestrator / runner) |

@@ -24,7 +24,6 @@ import {
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
   syncDispatchPlugins,
@@ -64,8 +63,17 @@ function release(version: string, extra: Record<string, () => Promise<object>> =
     slug: SLUG,
     version,
     tier: 1,
-    schema: { pings: { id: "uuid", pinged_at: "timestamp" } },
-    tableKinds: { pings: "visitor-state" },
+    manifestFormat: 2,
+    tables: {
+      pings: {
+        description: "One row per ping.",
+        columns: { pinged_at: "timestamp" },
+        direction: { collect: { within: "1h" } },
+        visitors: { insert: ["pinged_at"] },
+        retention: { live: "30d" },
+        dailyCap: 1000,
+      },
+    },
     requestedCapabilities: version === "1.0.0" ? [] : ["list_types"],
     publicOperations: [
       {
@@ -73,7 +81,7 @@ function release(version: string, extra: Record<string, () => Promise<object>> =
         kind: "write" as const,
         captcha: "none" as const,
         input: z.looseObject({}),
-        reads: ["pings"],
+        reads: [],
         writes: ["pings"],
         run: {
           action: "insert" as const,
@@ -268,7 +276,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   gatewayRegistry = new OperationRegistry();
-  registerGatewayOperations(gatewayRegistry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();
@@ -327,7 +334,9 @@ describe("#1894 — the gateway runs a release the Owner approved before the upd
     );
     expect((approved as unknown as { d: string }[])[0]?.d).toBe(digestOf(UPDATED));
     await drainProjectionOnce(adminAdapter, STAGING_ADAPTER);
-    await syncDispatchPlugins({ force: true });
+    // The admin's load took this process's host infra: the gateway that runs
+    // the update attaches again on its own identity, where visitor rows live.
+    await gatewayRuns(UPDATED);
     await expectServed();
     // A gateway the update has not rolled yet still runs the release before.
     expect(await publishedDigests()).toContain(digestOf(INSTALLED));

@@ -233,8 +233,6 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "#1550: every write of the live redirects, per address (release, take-over, Go live now, rollback); a rollback reads it, nothing is derived from it",
   operator_access_sync_runs: LOG,
   link_migration_runs: LOG,
-  comment_archive:
-    "visitor comments copied from cms_public: untrusted visitor data, nothing is derived from it",
 
   chat_sessions:
     "conversation metadata; what a chat changed is journaled through its snapshots, its run state reaches editors as the `agents` topic",
@@ -275,12 +273,15 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   ai_budgets: "Owner AI budgets; read per call, nothing is derived from it",
   ai_pricing: "Owner AI pricing; read per call, nothing is derived from it",
   email_config: "Owner email configuration; read per send",
-  mail_delivery_caps:
-    "#1337: the Owner's delivery caps of the public mail outboxes; read per drain",
+  mail_delivery_caps: "#1337: the Owner's caps on the mails the admin sends; read per send",
+  plugin_mail_caps:
+    "#1735: the Owner's lower daily mail cap per plugin; read per send, nothing is derived from it",
   visitor_ai_settings:
     "#1654: the Owner's visitor-AI settings; read per call, and published to the gateways by its projection trigger",
   public_mail_deliveries:
-    "#1337: the ledger of mails the admin sent from the public mail outboxes; only counted for the delivery caps",
+    "#1337, #1896: the ledger of the mails the admin sent; only counted for the delivery caps",
+  gateway_mail_config:
+    "#1896: the Owner's gateway mail settings; read per send by the gateways through the settings section, nothing is derived from it",
   telemetry_settings: "the install's telemetry consent",
   staging_access:
     "staging access settings, synced to the hosting provider on save (docs/dev/redirects-and-settings-sync.md)",
@@ -299,7 +300,11 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   gateway_refresh_state: RUNTIME,
   redirect_changes:
     "which transactions changed redirects, folded by the redirect sync; the journaled redirects table is the source",
-  static_bakes: "derived build output of plugin-baked regions",
+  // Epic #1893 part B — page data regions (migration 1050).
+  deploy_source_templates:
+    "build output like deploy_runs: the frozen region templates a run's files carry, written by its build",
+  deploy_source_regions:
+    "build output like deploy_runs: where a run's files carry page data regions, written by its build",
   check_verdicts:
     "#1875 D2: clean verdicts of two pure build checks, keyed by the fingerprint of their input; no entity state, read and written only by the build",
   collection_changes:
@@ -385,6 +390,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived (synchronous, #1269): the search words of each pending page state of the draft head, maintained by triggers on draft_pending_entities; rebuilt by pages.rebuild_search_words",
   page_snapshot_refs:
     "derived (synchronous, #1269): the ids each page snapshot state's terms reference, maintained by triggers on the journaled page_snapshots; rebuilt by content_instances.rebuild_refs",
+  plugin_collect_state:
+    "epic #1893: where each plugin table's collect stands (last drain, backlog, errors), rewritten by every collect run and read by plugin health; nothing derives from it",
+  plugin_legacy_rows:
+    "epic #1893: rows core kept for a plugin before manifest format 2, drained once into the plugin's admin twin by the loader (the twin's insert is journaled)",
   plugin_data_build_state: RUNTIME,
   plugin_data_stale_pages: "derived: which pages' baked plugin regions are stale",
   plugin_runtime: RUNTIME,
@@ -396,7 +405,7 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "the bytes of plugin_private_files rows, journaled through the file row",
   public_projection_outbox: "the outbox of the cms_public projection, drained by its publisher",
   projection_releases:
-    "#1329: the frozen release state of a deploy run, written once by the deploy ops and read only by the projection publisher",
+    "#1329: the frozen release state of a deploy run, written once by the deploy ops (and amended only by the format-2 legacy step, which carries rows that were live already, #1893) and read only by the projection publisher",
   projection_release_pointers:
     "#1329: which frozen release each public database serves, moved by the deploy ops; a move marks the projection's outbox",
   platform_update_agent: RUNTIME,

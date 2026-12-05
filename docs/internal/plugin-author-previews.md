@@ -8,9 +8,9 @@ The host knows no books, pages or revisions. Domain rendering belongs to the
 plugin; preview data can identify an immutable plugin-owned record.
 
 Only authenticated authors with `content.write` can load a preview. External
-plugins still need their exact installation receipts, including
-`cms_admin_schema` for private storage. The host grants only public/private
-storage `list` calls during preview execution. Writes, API calls, captcha,
+plugins still need their exact installation receipts; their own tables need
+none (epic #1893). The host grants only storage `list` calls during preview
+execution. Writes, API calls, captcha,
 providers and other elevated handles are unavailable. An existing write tool
 cannot be invoked through GET.
 

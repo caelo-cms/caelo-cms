@@ -52,14 +52,18 @@ export function writeHintContributors(): string[] {
  * hint are left out of the result.
  *
  * @param chatBranchId the branch the AI wrote on (null = main).
+ * @param only epic #1893 — ask only this plugin (the Stage's
+ *   `plugin-module-contract` check asks the plugin a copy came from).
  */
 export async function collectPluginWriteHints(
   writes: readonly PluginWrite[],
   chatBranchId: string | null,
+  only?: string,
 ): Promise<PluginWriteHintsResult[]> {
   if (writes.length === 0) return [];
   const out: PluginWriteHintsResult[] = [];
   for (const slug of writeHintContributors()) {
+    if (only !== undefined && slug !== only) continue;
     const lp = loadedPlugins.all().find((p) => p.slug === slug);
     const operationName = lp?.definition.writeHintsOperation;
     if (typeof operationName !== "string") continue;

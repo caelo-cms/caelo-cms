@@ -76,25 +76,20 @@ export function needsOf(slug: string, answer: FeedAnswer): FeedNeeds | null | st
  */
 export async function storeAnswer(
   plugin: LoadedPlugin,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   runId: string | null,
   answer: FeedAnswer,
 ): Promise<void> {
   const rows = Object.entries(answer.rows ?? {});
-  if (rows.length > 0 && !query)
-    throw new Error(
-      `plugin "${plugin.slug}" answered own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-    );
   if (runId !== null && rows.length > 0) await recordStageRows(plugin, runId, answer.rows ?? {});
   for (const [table, write] of runId === null ? rows : []) {
-    const q = query as HostAdminQuery;
     const deletes = write.delete ?? [];
     const byId = deletes.length > 0 && deletes.every((k) => Object.keys(k).join() === "id");
     if (byId) {
       // Rows the handler was given name themselves by id: no read.
       const ids = [...new Set(deletes.map((k) => String(k.id)))];
       for (let i = 0; i < ids.length; i += BULK_WRITE_MAX)
-        await q.deleteMany(table, ids.slice(i, i + BULK_WRITE_MAX));
+        await query.deleteMany(table, ids.slice(i, i + BULK_WRITE_MAX));
     } else if (deletes.length > 0) {
       // A key names its rows: read them by the key's first column, once.
       const columns = Object.keys(deletes[0] ?? {});
@@ -106,18 +101,18 @@ export async function storeAnswer(
         throw new Error(
           `plugin "${plugin.slug}": every delete of its table "${table}" names the same key columns`,
         );
-      const candidates = await q.readByKeys<string, ContentFeedRow>(table, first, [
+      const candidates = await query.readByKeys<string, ContentFeedRow>(table, first, [
         ...new Set(deletes.map((k) => k[first] as string | number | boolean)),
       ]);
       const ids = [
         ...new Set(deletes.flatMap((k) => matching(candidates, k).map((r) => String(r.id)))),
       ];
       for (let i = 0; i < ids.length; i += BULK_WRITE_MAX)
-        await q.deleteMany(table, ids.slice(i, i + BULK_WRITE_MAX));
+        await query.deleteMany(table, ids.slice(i, i + BULK_WRITE_MAX));
     }
     const upserts = write.upsert ?? [];
     for (let i = 0; i < upserts.length; i += BULK_WRITE_MAX)
-      await q.upsertMany(
+      await query.upsertMany(
         table,
         upserts.slice(i, i + BULK_WRITE_MAX).map((u) => ({ key: u.key, values: u.values })),
       );
