@@ -657,6 +657,12 @@ jobs:
       - name: Fetch the embedding models (semantic search tests, #1650)
         uses: ./.github/actions/embedding-models
 
+      - name: Install Playwright chromium
+        # The layout check's integration test renders the staged homepage in
+        # the bundled Chromium (#1906); the gate checks the audit's reads.
+        # Every shard: the split by file size may move that file.
+        uses: ./.github/actions/playwright-chromium
+
       - name: This shard's integration files
         run: |
           git ls-files '*.integration.test.ts' \
