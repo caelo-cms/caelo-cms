@@ -1527,7 +1527,7 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       // the flag is named, not a larger tier.
       const buffers = await refusalFor({ max_connections: "100", shared_buffers: "256MB" });
       expect(buffers).toContain(
-        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro, 614 MB) sets its shared_buffers flag to 256 MB. After shared_buffers (256 MB) and the headroom for the server itself (154 MB), 204 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 276 MB (36 MB for each of the admin's 4 pooled connections). With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag. Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
+        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro, 614 MB) sets its shared_buffers flag to 256 MB. After shared_buffers (256 MB) and the headroom for the server itself (154 MB), 204 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 280 MB (37 MB for each of the admin's 4 pooled connections). With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag. Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
       );
       expect(buffers).not.toContain("machine type with at least");
     });
