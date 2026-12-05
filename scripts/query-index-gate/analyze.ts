@@ -550,7 +550,8 @@ export function unitePlanLogs(logs: readonly string[]): PlanEntry[] {
   const out: PlanEntry[] = [];
   for (const log of logs) {
     for (const entry of parsePlanLog(log)) {
-      const key = `${entry.holder}\n${entry.lines.join("\n")}`;
+      // The whole entry: holder, statement (the RI classification reads it), plan.
+      const key = `${entry.holder}\n${entry.query}\n${entry.lines.join("\n")}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(entry);
