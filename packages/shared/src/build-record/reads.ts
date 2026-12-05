@@ -132,6 +132,21 @@ export class RenderReads implements RenderReadSink {
     }
   }
 
+  /**
+   * #1875 D3 — run `fn` with every tee set aside: its reads are this
+   * render's own and reach no capture. A kept chrome render answers the
+   * page's flags this way: what that read depends on the page, and the
+   * page a render is handed to reads its own (`chrome-renders.ts`).
+   */
+  untee<T>(fn: () => T): T {
+    const tees = this.#tees.splice(0);
+    try {
+      return fn();
+    } finally {
+      this.#tees.unshift(...tees);
+    }
+  }
+
   /** Take every read of `other` (a kept chrome render's) as this render's own. */
   absorb(other: RenderReads): void {
     for (const k of other.#keys) this.key(k);
@@ -152,6 +167,24 @@ export class RenderReads implements RenderReadSink {
   /** Whether the render showed the run's start time. */
   readsClock(): boolean {
     return this.#clock;
+  }
+}
+
+/**
+ * #1875 D3 — a sink whose reads go where it is pointed, or nowhere: the
+ * list view a kept chrome render's questions are asked of records into the
+ * attempt that asks them (`chrome-renders.ts`).
+ */
+export class SwitchedReads implements RenderReadSink {
+  into: RenderReads | null = null;
+  key(key: ReadKey): void {
+    this.into?.key(key);
+  }
+  pageSet(predicate: PageSetPredicate): void {
+    this.into?.pageSet(predicate);
+  }
+  clock(): void {
+    this.into?.clock();
   }
 }
 

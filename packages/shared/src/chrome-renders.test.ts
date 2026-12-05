@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { SwitchedReads } from "./build-record/reads.js";
 import { ChromeRenders } from "./chrome-renders.js";
 import type { LinkPageVariant } from "./link-refs.js";
 import { fixtureData, fixtureLinkIndex, LIST, PAGE } from "./lists/list-fixtures.test.js";
@@ -116,6 +117,30 @@ function inputFor(pageId: string) {
       ],
     },
   });
+  const sources = {
+    language_links: [
+      {
+        id: `${pageId}-en`,
+        plugin: "international-site",
+        values: { href: `/en/${pageId.slice(-2)}/`, locale: "en", label: "English" },
+      },
+      {
+        id: `${pageId}-de`,
+        plugin: "international-site",
+        values: { href: `/de/${pageId.slice(-2)}/`, locale: "de", label: "Deutsch" },
+      },
+    ],
+  };
+  // #1875 D3 — the page as a kept variant's questions are asked of it.
+  const answersView = () => {
+    const reads = new SwitchedReads();
+    const resolver = links.forPage(pageId, reads);
+    return {
+      resolver,
+      reads,
+      lists: context.forPage(pageId, { linkResolver: resolver, pluginSources: sources, reads }),
+    };
+  };
   const layoutBlocks: ComposeLayoutBlock[] = [
     { blockName: "header", modules: [menu, crumbs, switcher] },
     { blockName: "footer", modules: [variant === "de" ? footerDe : footer] },
@@ -146,15 +171,17 @@ function inputFor(pageId: string) {
     lists,
     linkResolver,
   };
-  return { input, linkResolver, lists, variant };
+  return { input, linkResolver, lists, variant, answersView };
 }
 
 /** What a composed page is: its output and what its render left on the page's link record and list view. */
 function composeAll(chrome: ChromeRenders | null) {
   return PAGES.map((pageId) => {
-    const { input, linkResolver, lists, variant } = inputFor(pageId);
+    const { input, linkResolver, lists, variant, answersView } = inputFor(pageId);
     const { bodyEndInContent, ...out } = composePageWithLayout(
-      chrome === null ? input : { ...input, chrome: { renders: chrome, variant: String(variant) } },
+      chrome === null
+        ? input
+        : { ...input, chrome: { renders: chrome, variant: String(variant), answersView } },
     );
     return {
       // The answer, not the function that works it out (#1929 review).

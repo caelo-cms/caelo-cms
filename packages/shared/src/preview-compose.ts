@@ -27,7 +27,12 @@
 
 import { BASE_TECHNICAL_CSS } from "./base-css.js";
 import type { RenderReads } from "./build-record/reads.js";
-import type { ChromeRender, ChromeRenderInputs, ChromeRenders } from "./chrome-renders.js";
+import type {
+  AnswersView,
+  ChromeRender,
+  ChromeRenderInputs,
+  ChromeRenders,
+} from "./chrome-renders.js";
 import type { ModuleFieldKind } from "./content.js";
 import { findInteractionIds, interactionAssets } from "./interactions.js";
 import { type LinkResolver, resolveLinkRefsInHtml } from "./link-refs.js";
@@ -998,7 +1003,12 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * renders as on an earlier page of the same variant gets that render.
    * Absent: every layout module renders for this page (the editor preview).
    */
-  readonly chrome?: { readonly renders: ChromeRenders; readonly variant: string };
+  readonly chrome?: {
+    readonly renders: ChromeRenders;
+    readonly variant: string;
+    /** #1875 D3 — the page's list view for asking a variant's questions again (`ChromeRenderInputs.answersView`). */
+    readonly answersView?: () => AnswersView;
+  };
   /**
    * Epic #1872 (#1878) — the page's build record. The page's list view and
    * resolvers write into it; a layout module render kept across pages
@@ -1256,6 +1266,7 @@ function composePageWithLayoutOnce(
               lists: input.lists,
               linkResolver: input.linkResolver,
               ...(input.reads ? { reads: input.reads } : {}),
+              ...(chrome.answersView ? { answersView: chrome.answersView } : {}),
             },
             (reads: ChromeRenderInputs) =>
               renderModuleFields(

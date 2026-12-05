@@ -102,6 +102,7 @@ import {
   type SiteSecurityPolicy,
   STATIC_FILES_MANIFEST_FILE,
   type StaticFileContentType,
+  SwitchedReads,
   servableRedirectTargetIssue,
   setPageUpdatedDates,
   siteFeedLink,
@@ -1544,7 +1545,29 @@ async function buildSite(
           markBodyEnd: true,
           // #1875 — the layout's header, footer and menus render once per
           // batch and variant where they read nothing of the page.
-          chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
+          chrome: {
+            renders: chromeRenders,
+            variant: chromeVariant(page.page_id),
+            // #1875 D3 — the page as a kept variant's questions are asked
+            // of it, fresh for each attempt: its own list view, resolver and
+            // read sink (asking leaves nothing on the page's record; the
+            // matching attempt's resolutions and reads become the page's).
+            answersView: () => {
+              const answerReads = new SwitchedReads();
+              const resolver = linkIndex.forPage(page.page_id, answerReads);
+              return {
+                resolver,
+                reads: answerReads,
+                lists: listContext.forPage(page.page_id, {
+                  linkResolver: resolver,
+                  pluginSources: loaded.sources.get(page.page_id) ?? {},
+                  pageUrlStyle,
+                  ...(pagination ? { pagination } : {}),
+                  reads: answerReads,
+                }),
+              };
+            },
+          },
           ...(reads ? { reads } : {}),
         });
         return { composed, lists, linkResolver };
