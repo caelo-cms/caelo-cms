@@ -49,9 +49,11 @@ import {
 } from "@caelo-cms/shared";
 import type { DeployTarget, MissingMetaDescriptions } from "@caelo-cms/static-generator";
 import { z } from "zod";
+import { describeError } from "../ai/tools/_describe-error.js";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
 import { buildRecordSummarySchema } from "../stage/build-record.js";
+import { GracefulBuildStop, type GracefulStopKind, gracefulStopOf } from "./build-stop.js";
 import { keepsFromRunsOf, takeBuildFile } from "./build-upload-intake.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
@@ -256,7 +258,8 @@ interface SubprocessKeep {
 interface SubprocessCheckpoint {
   kind: "checkpoint";
   id: number;
-  runId: string;
+  /** The build's last checkpoint: every file, not only the chunks' before. */
+  final: boolean;
 }
 /**
  * #1271 — a streamed file as the upload takes it: its bytes, decoded from
@@ -344,6 +347,11 @@ export interface GeneratorRunArgs {
    */
   readonly signal?: AbortSignal;
   /**
+   * Review of #1883 — ends the generator at once (its lease is lost), also
+   * while it ends its chunk after a graceful stop on {@link signal}.
+   */
+  readonly killSignal?: AbortSignal;
+  /**
    * Epic #1872 (#1878) — a Stage of a target with a build record: the
    * generator plans from the record (see generateSite's `record`), and what
    * the plugins' per-page calls read is noted in `pluginReads` for it.
@@ -414,7 +422,12 @@ export type GeneratorOutcome =
        * #1883 — the build stopped between two chunks: what it built is
        * committed with its record, and the next Stage continues it.
        */
-      readonly stopped?: { readonly pagesDone: number; readonly pagesTotal: number };
+      readonly stopped?: {
+        readonly pagesDone: number;
+        readonly pagesTotal: number;
+        /** Why: the request limit, or the operator's Stop (deploy/build-stop.ts). */
+        readonly kind: GracefulStopKind;
+      };
       /** #1882 — pages the Stage builds have no meta description (a refusal). */
       readonly missingSeo?: MissingMetaDescriptions;
     };
@@ -477,6 +490,7 @@ async function runGeneratorProcess(
     // no progress write can land after the run's final update.
     const finish = (r: GeneratorOutcome): void => {
       args.signal?.removeEventListener("abort", onAbort);
+      args.killSignal?.removeEventListener("abort", onKill);
       void progress.flush().then(() => respond(r));
     };
     const child = spawn("bun", ["run", args.cliPath], {
@@ -484,13 +498,23 @@ async function runGeneratorProcess(
       env: generatorEnv(process.env),
     });
     let aborted: string | null = null;
+    let stopKind: GracefulStopKind | null = null;
     let killLater: ReturnType<typeof setTimeout> | null = null;
     function onAbort(): void {
       aborted = abortMessage(args.signal);
-      // #1883 — the build stops between two chunks, keeping what it built
-      // for the next Stage: it says it is stopping at once, and one that
-      // does not (an older or hung generator) or does not end within the
-      // grace is killed.
+      stopKind = gracefulStopOf(args.signal?.reason);
+      // Review of #1883 — a lost lease or carrier ends the build at once:
+      // another build may already run, or nothing would record this one.
+      if (stopKind === null) {
+        child.kill("SIGTERM");
+        return;
+      }
+      const reason = args.signal?.reason;
+      if (reason instanceof GracefulBuildStop) reason.onKill(() => child.kill("SIGTERM"));
+      // #1883 — the request limit and the operator's Stop let the build
+      // stop between two chunks, keeping what it built for the next Stage:
+      // it says it is stopping at once, and one that does not (an older or
+      // hung generator) or does not end within the grace is killed.
       if (!child.stdin.destroyed) child.stdin.write(`${encodeBuildPayload({ kind: "stop" })}\n`);
       killLater = setTimeout(() => child.kill("SIGTERM"), STOP_ACK_MS);
     }
@@ -504,6 +528,14 @@ async function runGeneratorProcess(
     // after that cannot undo the publication, so its `done` counts.
     let serving = false;
     args.signal?.addEventListener("abort", onAbort, { once: true });
+    // Review of #1883 — a lost lease ends the build at once, also while it
+    // ends its chunk after a graceful stop.
+    const onKill = (): void => {
+      aborted ??= abortMessage(args.killSignal);
+      child.kill("SIGTERM");
+    };
+    if (args.killSignal?.aborted) onKill();
+    else args.killSignal?.addEventListener("abort", onKill, { once: true });
     const stderrChunks: Buffer[] = [];
     let finalEvent: GeneratorDone | SubprocessError | null = null;
 
@@ -541,10 +573,31 @@ async function runGeneratorProcess(
     // run's): plugins share what they read across the build's points and
     // page batches. #1878 — a Stage notes what the per-page calls read.
     const services = localBuildPluginServicesFor(args.runId, args.record?.pluginReads);
+    // Review of #1883 — what the plugin calls read is stored before the call
+    // that read something new is answered, so every page the run commits has
+    // its reads stored for a Stage that continues the run.
+    let storedReads = "{}";
+    const storeNewReads = async (): Promise<void> => {
+      const reads = args.record?.pluginReads.toJSON();
+      if (reads === undefined) return;
+      const json = JSON.stringify(reads);
+      if (json === storedReads) return;
+      const r = await execute(
+        registry,
+        adapter,
+        systemContextOf(ctx),
+        "stage_build.note_run_plugin_reads",
+        { runId: args.runId, pluginReads: reads },
+      );
+      if (!r.ok)
+        throw new Error(`could not store what the plugin calls read: ${describeError(r.error)}`);
+      storedReads = json;
+    };
     const answerPluginCall = async (call: SubprocessPluginCall): Promise<void> => {
       let reply: Record<string, unknown>;
       try {
         const value = await channel(() => serveBuildPluginCall(call.method, call.args, services));
+        await storeNewReads();
         reply = { kind: "plugin-result", id: call.id, ok: true, value };
       } catch (e) {
         reply = {
@@ -628,7 +681,7 @@ async function runGeneratorProcess(
         // generator commits the chunk's record.
         void (async () => {
           try {
-            await args.upload?.checkpoint?.(ev.runId);
+            await args.upload?.checkpoint?.({ final: ev.final === true });
             ackFile(ev.id, null);
           } catch (e) {
             ackFile(ev.id, e);
@@ -673,13 +726,21 @@ async function runGeneratorProcess(
         finish({
           ok: false,
           message: stopped?.success
-            ? `${aborted}. ${stopped.data.pagesDone} of ${stopped.data.pagesTotal} pages were built; the next Stage continues from there`
+            ? `${aborted}. ${stopped.data.pagesDone} of the ${stopped.data.pagesTotal} pages it planned were built`
             : aborted,
           stderr,
-          ...(stopped?.success ? { stopped: stopped.data } : {}),
+          ...(stopped?.success
+            ? { stopped: { ...stopped.data, kind: stopKind ?? "operator" } }
+            : {}),
         });
       } else if (stopped?.success && finalEvent?.kind === "error") {
-        finish({ ok: false, message: finalEvent.message, stderr, stopped: stopped.data });
+        // A test stop (`CAELO_TEST_BUILD_STOP_AFTER`) asks like the limit.
+        finish({
+          ok: false,
+          message: finalEvent.message,
+          stderr,
+          stopped: { ...stopped.data, kind: "request-limit" },
+        });
       } else if (finalEvent && finalEvent.kind === "done") {
         finish({ ok: true, result: finalEvent });
       } else if (finalEvent && finalEvent.kind === "error") {

@@ -67,12 +67,13 @@ export interface BuildOutput {
   /** Take `relPath` over, byte for byte, from the build of run `runId`. */
   keep?(relPath: string, runId: string): Promise<void>;
   /**
-   * #1883 — every file written so far is at its destination and recorded
-   * there for run `runId` (a provider slot's checkpoint): the build commits
-   * a chunk's record only after this, so a stopped build's record never
-   * names a file its destination may lack.
+   * #1883 — at a chunk's end: the files of the chunks before it are at
+   * their destination and recorded there (a provider slot's checkpoint),
+   * while the chunk's own files upload on; `final`: every file. The build
+   * commits a chunk's record one chunk later (or at the final one), so a
+   * stopped build's record never names a file its destination may lack.
    */
-  checkpoint?(runId: string): Promise<void>;
+  checkpoint?(final: boolean): Promise<void>;
 }
 
 /**
@@ -235,7 +236,7 @@ export interface StreamedKeep {
 export interface StreamedCheckpoint {
   readonly kind: "checkpoint";
   readonly id: number;
-  readonly runId: string;
+  readonly final: boolean;
 }
 
 /** A file event sent to the admin, and its answer. */
@@ -318,13 +319,16 @@ export class StreamOutput implements BuildOutput {
     this.#send({ kind: "keep", id, relPath, runId });
   }
 
-  /** #1883 — every file sent is taken, then the admin records them in the slot. */
-  async checkpoint(runId: string): Promise<void> {
+  /**
+   * #1883 — every file sent is taken (the pipe's window, not the upload's),
+   * then the admin records the earlier chunks' files in the slot.
+   */
+  async checkpoint(final: boolean): Promise<void> {
     await this.flush();
     const id = ++this.#nextId;
     await new Promise<void>((resolve, reject) => {
       this.#checkpoints.set(id, { resolve, reject });
-      this.#send({ kind: "checkpoint", id, runId });
+      this.#send({ kind: "checkpoint", id, final });
     });
   }
 

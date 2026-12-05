@@ -24,6 +24,7 @@
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { describeError } from "../ai/tools/_describe-error.js";
+import { GracefulBuildStop } from "../deploy/build-stop.js";
 import {
   ActionRefusal,
   type ActionRequest,
@@ -176,12 +177,18 @@ async function withLimits(
   work: (signal: AbortSignal) => Promise<BuildOutcome>,
 ): Promise<BuildOutcome> {
   const stop = new AbortController();
-  const carrierGone = (): void =>
+  const carrierGone = (): void => {
+    // Review of #1883 — a build already ending its chunk ends at once.
+    if (stop.signal.reason instanceof GracefulBuildStop) {
+      stop.signal.reason.kill();
+      return;
+    }
     stop.abort(
       new Error(
         "its build carrier job stopped: the request that carried the build ended before the build did",
       ),
     );
+  };
   if (requestSignal?.aborted) carrierGone();
   requestSignal?.addEventListener("abort", carrierGone, { once: true });
   const limit =
@@ -190,7 +197,8 @@ async function withLimits(
       : setTimeout(
           () =>
             stop.abort(
-              new Error(
+              new GracefulBuildStop(
+                "request-limit",
                 `it ran ${formatSeconds(order.maxRunSeconds ?? 0)}, the longest a build may run here: the admin's requests end after ${formatSeconds(ADMIN_REQUEST_LIMIT_SECONDS)} (Cloud Run's request limit), and a build cut off there would end half-way`,
               ),
             ),

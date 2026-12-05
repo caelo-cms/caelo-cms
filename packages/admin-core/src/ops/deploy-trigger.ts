@@ -98,6 +98,7 @@ import {
   removeUploadedBuild,
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
+import type { GracefulStopKind } from "../deploy/build-stop.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -1056,6 +1057,35 @@ async function drainForStage(
   };
 }
 
+/**
+ * Review of #1883 — what a stopped build answers. Only a Stage the request
+ * limit stopped asks to be staged again: an operator's Stop was a person's
+ * decision, and a production build continues nothing (it builds every page
+ * again when a person runs it).
+ */
+function stoppedAnswer(
+  env: string,
+  kind: GracefulStopKind,
+  message: string,
+): { readonly message: string; readonly nextAction?: { tool: string; reason: string } } {
+  if (env !== "staging")
+    return {
+      message: `${message}. Nothing was published: a production build that stops leaves the live site as it is, and the next one builds every page again.`,
+    };
+  if (kind === "operator")
+    return {
+      message: `${message}. Stopped by the operator; what it built is kept, and the next Stage continues from it.`,
+    };
+  return {
+    message: `${message}. It reached the longest a build may run here; what it built is kept, and the next Stage continues from it.`,
+    nextAction: {
+      tool: "stage_changes",
+      reason:
+        "Stage again: the next Stage continues this build from the pages it built, it does not start over.",
+    },
+  };
+}
+
 /** The body of deploy.trigger (see the module comment). */
 async function runTrigger(
   ctx: ExecutionContext,
@@ -1119,6 +1149,8 @@ async function runTrigger(
     stored: string,
     reply: string = stored,
     refusal = false,
+    /** Review of #1883 — a clean stop: its content-feed deliveries wait for the Stage that continues it. */
+    opts: { readonly stopped?: boolean } = {},
   ): Promise<Result<TriggerOutput, QueryError>> => {
     // A given-up upload serves nothing (no-op once publishStaging finished
     // it). #1877 — given up BEFORE the run records its failure, which
@@ -1133,7 +1165,8 @@ async function runTrigger(
     // Unrecorded, the run's lease lapses and the next run marks it failed.
     if (!r.ok) console.error("[deploy] could not record the failed run", { runId, error: r.error });
     // #1647 — a failed Stage delivered no page output: its pages go again next time.
-    if (plan.target.env === "staging") await afterFailedStage({ adapter, registry }, sys, runId);
+    if (plan.target.env === "staging")
+      await afterFailedStage({ adapter, registry }, sys, runId, { stopped: opts.stopped === true });
     logRunTimings(runKind, runId, timer, { status: "failed" }, { message: stored, refusal });
     return err({
       kind: "HandlerError",
@@ -1260,6 +1293,7 @@ async function runTrigger(
         mediaDelivery: mediaDeliveryFor(builder),
         ...(upload ? { upload } : {}),
         signal: stop,
+        killSignal: heartbeat.lost,
         ...(plan.target.env === "staging"
           ? { record: { targetId: plan.target.id, force, pluginReads, keysThrough } }
           : {}),
@@ -1368,16 +1402,13 @@ async function runTrigger(
       // #1883 — stopped between two chunks (its request's limit, or a
       // Stop): what it built is kept, and the next Stage continues it.
       if (subprocess.stopped) {
-        await fail(subprocess.message);
+        const answer = stoppedAnswer(plan.target.env, subprocess.stopped.kind, subprocess.message);
+        await fail(answer.message, answer.message, false, { stopped: true });
         return err({
           kind: "HandlerError",
           operation: "deploy.trigger",
-          message: subprocess.message,
-          nextAction: {
-            tool: "stage_changes",
-            reason:
-              "Stage again: the next Stage continues this build from the pages it built, it does not start over.",
-          },
+          message: answer.message,
+          ...(answer.nextAction ? { nextAction: answer.nextAction } : {}),
         });
       }
       const tail = subprocess.stderr ? `\n${subprocess.stderr.slice(-500)}` : "";

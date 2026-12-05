@@ -33,6 +33,7 @@ import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
 import {
   type DeliveredPage,
   type FeedStageFinish,
+  feedStageAdopt,
   feedStageDeliver,
   feedStageFinish,
   feedStageNeeds,
@@ -191,6 +192,12 @@ export interface BuildPluginServices {
   resolveAgentFiles(): Promise<SiteAgentFiles>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
   hasFeedSubscribers(): Promise<boolean>;
+  /**
+   * Review of #1883 — the build continues the stopped runs `from`: it takes
+   * over what they delivered (and drops what other unfinished Stages of the
+   * target left pending). Once, before the first offer.
+   */
+  feedStageAdopt(runId: string, targetId: string, from: string[]): Promise<void>;
   /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
   feedStageNeeds(
     runId: string,
@@ -310,6 +317,7 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
       })) ?? "",
     resolveAgentFiles: () => resolveAgentFiles(),
     hasFeedSubscribers: async () => hasStageFeedSubscribers(),
+    feedStageAdopt: (runId, targetId, from) => feedStageAdopt(runId, targetId, from),
     feedStageNeeds: (runId, pages, publishedPageCount) =>
       feedStageNeeds(runId, pages, publishedPageCount),
     feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
@@ -425,6 +433,7 @@ export const BUILD_PLUGIN_METHODS = [
   "staticRender",
   "resolveAgentFiles",
   "hasFeedSubscribers",
+  "feedStageAdopt",
   "feedStageNeeds",
   "feedStageDeliver",
   "feedStageFinish",

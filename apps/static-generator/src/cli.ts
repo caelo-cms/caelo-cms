@@ -221,8 +221,9 @@ async function main(): Promise<void> {
         const built = await generateSite({
           tx: chunks.tx,
           chunkBoundary: async () => {
-            await chunks.next();
+            // Tests pause before a transaction commits (CAELO_TEST_BUILD_PAUSE).
             await pauseForTest(chunks.count);
+            await chunks.next();
           },
           // Tests stop after a given transaction (CAELO_TEST_BUILD_STOP_AFTER).
           shouldStop: () =>
@@ -290,16 +291,19 @@ async function main(): Promise<void> {
 
 /**
  * #1883 — tests only: with `CAELO_TEST_BUILD_PAUSE=<dir>`, the build stops
- * once, after its first page batch committed (its third transaction
- * opened), writes `<dir>/paused` and goes on when `<dir>/resume` exists, so
- * a test can write to the site in the middle of a build.
+ * once, before its transaction number `CAELO_TEST_BUILD_PAUSE_AT` commits
+ * (2 when unset: the end of its first page batch), writes its pid to
+ * `<dir>/paused` and goes on when `<dir>/resume` exists, so a test can write
+ * to the site in the middle of a build, or kill it mid-transaction (3: the
+ * end of the second batch, which wrote the first batch's record rows).
  */
 let pausedForTest = false;
-async function pauseForTest(transactions: number): Promise<void> {
+async function pauseForTest(transaction: number): Promise<void> {
   const dir = process.env.CAELO_TEST_BUILD_PAUSE;
-  if (!dir || pausedForTest || transactions < 3) return;
+  if (!dir || pausedForTest) return;
+  if (transaction !== Number(process.env.CAELO_TEST_BUILD_PAUSE_AT ?? "2")) return;
   pausedForTest = true;
-  await Bun.write(join(dir, "paused"), "");
+  await Bun.write(join(dir, "paused"), String(process.pid));
   while (!(await Bun.file(join(dir, "resume")).exists())) await Bun.sleep(25);
 }
 

@@ -400,11 +400,12 @@ export interface BuildUpload {
    */
   keep?(relPath: string, runId?: string): Promise<void>;
   /**
-   * #1883 — wait for the files taken so far and record them in the slot,
-   * after each chunk of the build: should the Stage stop, the next one
-   * keeps them.
+   * #1883 — at each chunk's end of the build: record in the slot the files
+   * of the chunks before it (their writes done), while the chunk's own
+   * writes run on; `final` records every file. Should the Stage stop, the
+   * next one keeps what was recorded.
    */
-  checkpoint?(runId: string): Promise<void>;
+  checkpoint?(opts: { readonly final: boolean }): Promise<void>;
 }
 
 /** Input of {@link StaticPublisher.syncRedirects}. */

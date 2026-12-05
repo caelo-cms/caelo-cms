@@ -227,9 +227,7 @@ export class BuildStopped extends Error {
     readonly pagesDone: number,
     readonly pagesTotal: number,
   ) {
-    super(
-      `${pagesDone} of ${pagesTotal} pages were built before the build stopped; the next Stage continues from there`,
-    );
+    super(`${pagesDone} of the ${pagesTotal} pages it planned were built before the build stopped`);
   }
 }
 
@@ -1377,18 +1375,28 @@ async function buildSite(
   const plan = buildPlan?.plan ?? null;
   // #1883 — what this build plans, before it builds a page: should it stop,
   // the next Stage continues from it (its runs, its site key, its pages).
-  const progressRuns = [...(buildPlan?.continuing?.runIds ?? []), runId]
-    .filter((r, i, all) => all.indexOf(r) === i)
-    .slice(-100);
-  const fullProgress = plan?.kind === "full" || (buildPlan?.continuing?.fullBuild ?? false);
+  // Review of #1883 — a build of every page starts a new lineage: nothing
+  // an earlier run of it wrote is kept, so its mark and facts are this
+  // run's. A continuing incremental build keeps the first run's.
+  const lineage = plan?.kind === "full" ? null : (buildPlan?.continuing ?? null);
+  const progressRuns = [...(lineage?.runIds ?? []), runId];
+  const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
     await writeProgress(tx, recording.targetId, {
       runIds: progressRuns,
       siteKey: siteKey.key,
-      keysThrough: buildPlan.throughSeq,
+      keysThrough: lineage ? lineage.keysThrough : buildPlan.throughSeq,
+      keyFacts: lineage ? lineage.keyFacts : keyFacts,
       fullBuild: fullProgress,
       pages: plan.kind === "incremental" ? [...plan.render] : [],
     });
+  }
+  // Review of #1883 — what the stopped runs it continues delivered to the
+  // content feed is this build's (it keeps their pages without offering
+  // them as new); what other unfinished Stages left is dropped. Only a
+  // build the feed serves (a plugin subscribes) left or takes over any.
+  if (pageOutput && recording !== null && buildPlan !== null && plan !== null) {
+    await args.plugins.feedStageAdopt(runId, recording.targetId, [...(lineage?.adopted ?? [])]);
   }
   // #1881 — the sample check: a few pages the plan keeps are built again
   // and must come out as their record says (build-record/sample.ts).
@@ -1497,6 +1505,12 @@ async function buildSite(
    * build that stops keeps the record of every page it wrote.
    */
   const pendingRows: RecordRow[] = [];
+  /**
+   * Review of #1883 — the rows of the chunk before, committed at the end of
+   * this one: by then their files are recorded at the destination, while
+   * this chunk's files upload on behind the build.
+   */
+  let heldRows: RecordRow[] = [];
   const recordWrite = {
     runId,
     targetId: recording?.targetId ?? "",
@@ -1504,33 +1518,49 @@ async function buildSite(
     // run on every row it writes: when it ends, only its runs' rows stay.
     fullBuild: fullProgress,
   };
-  const flushRecord = async (): Promise<void> => {
-    if (recording === null || pendingRows.length === 0) return;
-    await writeRecordRows(tx, recordWrite, pendingRows.splice(0));
+  const writeRows = async (rows: RecordRow[]): Promise<void> => {
+    if (recording === null || rows.length === 0) return;
+    await writeRecordRows(tx, recordWrite, rows);
   };
   const recordRow = async (row: RecordRow): Promise<void> => {
     if (recording === null) return;
     pendingRows.push(row);
-    if (pendingRows.length >= 500) await flushRecord();
   };
+  /** Rendered pages whose record is committed: what a stopped build built. */
+  let pagesCommitted = 0;
+  let pagesRenderedAtLastEnd = 0;
   /**
-   * #1883 — end the chunk: its files at their destination (a provider slot
-   * records them), then its record rows, then its transaction; then stop if
-   * asked. A stopped build's record so never names a file its destination
-   * lacks.
+   * #1883 — end the chunk: the files of the chunks before it recorded at
+   * their destination (a provider slot checkpoints them), then the record
+   * rows of the chunk before, then its transaction; then stop if asked. A
+   * stopped build's record so never names a file its destination lacks, and
+   * the upload never waits for the chunk that just ended (review of #1883).
+   * The `final` end records every file and writes every row.
    */
-  const chunkEnd = async (): Promise<void> => {
+  const chunkEnd = async (opts: { readonly final?: boolean } = {}): Promise<void> => {
     if (recording !== null) {
       await output.flush();
-      if ("checkpoint" in output) await output.checkpoint?.(runId);
+      if ("checkpoint" in output) await output.checkpoint?.(opts.final === true);
     }
-    await flushRecord();
+    await bakes.flush(tx);
+    if (opts.final) {
+      await writeRows([...heldRows, ...pendingRows.splice(0)]);
+      heldRows = [];
+      pagesCommitted = pagesRendered;
+    } else {
+      await writeRows(heldRows);
+      heldRows = pendingRows.splice(0);
+      pagesCommitted = pagesRenderedAtLastEnd;
+    }
+    pagesRenderedAtLastEnd = pagesRendered;
     await args.chunkBoundary?.();
-    if (args.shouldStop?.()) throw new BuildStopped(pagesDone, pageRows.length);
+    if (args.shouldStop?.()) throw new BuildStopped(pagesCommitted, renderRows.length);
   };
 
   const parts = new Map<string, PartTiming>();
   let pagesDone = 0;
+  /** Review of #1883 — the pages the plan renders that were rendered (a stop says N of M). */
+  let pagesRendered = 0;
   /** #1883 — the page batches the build rendered (one transaction each). */
   let batches = 0;
   /** #1875 D2 — pages composed (a build of every page may prune stored verdicts). */
@@ -1741,6 +1771,7 @@ async function buildSite(
   const finishChunk = async (chunk: PageChunk): Promise<void> => {
     const { pages, bakeTargets, paginatedOverviews } = chunk;
     pagesDone += chunk.pageCount;
+    pagesRendered += chunk.pageCount;
     // A render failure anywhere fails the build: the remaining pages are
     // still composed, so the error names every failure, but nothing more
     // is written. A staging build writes on and reports them (#1604).
@@ -2207,8 +2238,10 @@ async function buildSite(
         if (!buildPlan.faces.has(pageId)) await recordRow({ pageId, removed: true });
       }
     }
-    await flushRecord();
   }
+  // Every file of a page is recorded at its destination, and every row is
+  // written: the rest of the build writes site files, which no row names.
+  if (recording !== null) await chunkEnd({ final: true });
   timer.lap("record");
 
   const pageOutputFinish = pageOutput ? await pageOutput.finish() : null;

@@ -667,12 +667,12 @@ class GcsBuildUpload implements BuildUpload {
     }
     this.#paths.add(relPath);
     if (runId === undefined || runId === this.#slot.servedRunId) await this.#slot.keep(relPath);
-    else await this.#slot.keepTaken(relPath);
+    else await this.#slot.keepTaken(relPath, runId);
   }
 
-  async checkpoint(runId: string): Promise<void> {
+  async checkpoint(opts: { readonly final: boolean }): Promise<void> {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
-    await this.#slot.checkpoint(runId);
+    await this.#slot.checkpoint(opts);
   }
 
   async put(file: BuildUploadFile): Promise<void> {
@@ -692,13 +692,17 @@ class GcsBuildUpload implements BuildUpload {
     // copies a file whose type alone changed, #1461).
     const type = file.contentType ?? contentTypeFor(file.relPath);
     const crc32c = crc32cBase64(body);
-    await this.#slot.take(file.relPath, { type, hash: crc32c }, (destination) =>
-      destination.save(body, {
-        contentType: type,
-        resumable: false,
-        validation: false,
-        metadata: { cacheControl: "no-store", crc32c },
-      }),
+    await this.#slot.take(
+      file.relPath,
+      { type, hash: crc32c },
+      (destination) =>
+        destination.save(body, {
+          contentType: type,
+          resumable: false,
+          validation: false,
+          metadata: { cacheControl: "no-store", crc32c },
+        }),
+      this.#runId,
     );
   }
 

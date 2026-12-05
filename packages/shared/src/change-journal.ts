@@ -321,6 +321,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "build state of a Stage (#1883): the runs of a build that has not ended, which the next Stage continues",
   stage_build_progress_pages:
     "build state of a Stage (#1883): the pages an unfinished incremental build planned",
+  stage_run_plugin_reads:
+    "build state of a Stage (#1883): what a run's plugin calls read, for the Stage that continues it",
   collection_release_changes:
     "build state of a Stage (#1648): which changes each collection release is built from",
   collection_releases:

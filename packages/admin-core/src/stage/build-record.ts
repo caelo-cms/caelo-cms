@@ -48,7 +48,7 @@ import {
   ok,
   STAGE_CLASSES,
 } from "@caelo-cms/shared";
-import { stageConsumerName } from "@caelo-cms/static-generator";
+import { loadRunPluginReads, mergeReads, stageConsumerName } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonbParam } from "../sql-helpers.js";
@@ -300,14 +300,19 @@ export async function applyBuildRecord(
 ): Promise<void> {
   const { runId, summary } = args;
   const target = summary.targetId;
-  const full = summary.plan.kind === "full";
-  let pluginReads = args.pluginReads;
-  if (!full) {
+  // Review of #1883 — the pages this build kept from the stopped runs it
+  // continued read what those runs' plugin calls read.
+  const lineage = await loadRunPluginReads(tx, summary.progress.runIds);
+  let pluginReads = mergeReads([lineage, args.pluginReads]);
+  if (summary.plan.kind !== "full" && !summary.progress.fullBuild) {
     const base = (await tx.execute(sql`
       SELECT plugin_reads FROM stage_build_state WHERE target_id = ${target}::uuid
     `)) as unknown as { plugin_reads: typeof pluginReads }[];
-    pluginReads = mergePluginReads(base[0]?.plugin_reads ?? {}, args.pluginReads);
+    pluginReads = mergeReads([base[0]?.plugin_reads ?? {}, pluginReads]);
   }
+  await tx.execute(sql`
+    DELETE FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(summary.progress.runIds)})
+  `);
   // #1883 — the generator wrote the rows and the run's page changes chunk
   // by chunk. A build of every page leaves no other page's row: only the
   // rows of its runs (the stopped ones it continued, and itself) stay.
@@ -323,6 +328,7 @@ export async function applyBuildRecord(
       WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
     `);
   }
+  await foldLineagePageChanges(tx, summary.progress.runIds);
   // The build ended: nothing is left to continue.
   await clearBuildProgress(tx, target);
   await tx.execute(sql`
@@ -341,6 +347,95 @@ export async function applyBuildRecord(
     UPDATE deploy_runs SET build_plan = ${jsonbParam(summary.plan)} WHERE id = ${runId}::uuid
   `);
   if (summary.throughSeq !== null) await clearPlannedKeys(tx, target, summary.throughSeq);
+}
+
+/**
+ * Review of #1883 — note what a run's plugin calls read so far. The admin
+ * calls it before it answers the plugin call that read something new, so
+ * every page the run commits has its reads stored: a Stage that continues
+ * the run plans with them ({@link applyBuildRecord} merges them at the end).
+ */
+export const noteRunPluginReadsOp = defineOperation({
+  name: "stage_build.note_run_plugin_reads",
+  readScope: "request",
+  // Why system-only: the build's own bookkeeping, written by the admin that serves its plugin calls.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      runId: z.string().uuid(),
+      pluginReads: z.record(
+        z.string().uuid(),
+        z
+          .object({
+            slug: z.string().min(1).max(100),
+            tables: z.array(z.string().min(1).max(200)).max(1000),
+            coreOps: z.array(z.string().min(1).max(200)).max(1000),
+          })
+          .strict(),
+      ),
+    })
+    .strict(),
+  output: z.object({}),
+  handler: async (_ctx, input, tx) => {
+    await tx.execute(sql`
+      INSERT INTO stage_run_plugin_reads (run_id, plugin_reads)
+      VALUES (${input.runId}::uuid, ${jsonbParam(input.pluginReads)})
+      ON CONFLICT (run_id) DO UPDATE SET plugin_reads = EXCLUDED.plugin_reads
+    `);
+    return ok({});
+  },
+});
+
+/**
+ * Review of #1883 — the page changes of a build that ran in several Stages
+ * (stopped runs and the one that ended it, `runIds` oldest first), as the
+ * last run's: each run recorded its changes against the record as it found
+ * it, so a page an earlier run built reads "same" in a later one although
+ * it changed against the build staging served. Folded per page, oldest
+ * first: present before the first run unless that one added it, present
+ * now unless the last one removed it; changed when any run changed, added
+ * or removed it in between. The earlier runs' rows go: they were Stages
+ * that did not end.
+ */
+async function foldLineagePageChanges(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<void> {
+  if (runIds.length < 2) return;
+  const last = runIds[runIds.length - 1] as string;
+  const folded = (await tx.execute(sql`
+    WITH seq AS (
+      SELECT p.page_id, p.change, p.output_hash, o.ord
+      FROM stage_run_pages p
+      JOIN unnest(${uuidArray(runIds)}::uuid[]) WITH ORDINALITY AS o(run_id, ord) ON o.run_id = p.run_id
+    ), agg AS (
+      SELECT page_id,
+             (array_agg(change ORDER BY ord))[1] <> 'added' AS had,
+             (array_agg(change ORDER BY ord DESC))[1] <> 'removed' AS has,
+             (array_agg(output_hash ORDER BY ord DESC))[1] AS output_hash,
+             bool_or(change IN ('changed', 'added', 'removed')) AS changed,
+             bool_or(change = 'moved') AS moved
+      FROM seq GROUP BY page_id
+    )
+    SELECT page_id::text AS page_id,
+           CASE WHEN had AND NOT has THEN 'removed'
+                WHEN NOT had AND has THEN 'added'
+                WHEN changed THEN 'changed'
+                WHEN moved THEN 'moved'
+                ELSE 'same' END AS change,
+           CASE WHEN has THEN output_hash END AS output_hash
+    FROM agg WHERE had OR has
+  `)) as unknown as { page_id: string; change: string; output_hash: string | null }[];
+  await tx.execute(sql`DELETE FROM stage_run_pages WHERE run_id = ANY(${uuidArray(runIds)})`);
+  for (let at = 0; at < folded.length; at += 5000) {
+    await tx.execute(sql`
+      INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
+      SELECT ${last}::uuid, x.page_id, x.change, x.output_hash
+      FROM jsonb_to_recordset(${jsonbParam(folded.slice(at, at + 5000))})
+        AS x(page_id uuid, change text, output_hash text)
+    `);
+  }
 }
 
 /** True when the staging target has a build record a Stage plans from. */
@@ -392,22 +487,3 @@ export const discardStageRunRecordOp = defineOperation({
     return ok({});
   },
 });
-
-/** The union of two builds' plugin reads (an incremental Stage adds to its base's). */
-export function mergePluginReads(
-  base: Record<string, { slug: string; tables: string[]; coreOps: string[] }>,
-  now: Record<string, { slug: string; tables: string[]; coreOps: string[] }>,
-): Record<string, { slug: string; tables: string[]; coreOps: string[] }> {
-  const out: Record<string, { slug: string; tables: string[]; coreOps: string[] }> = { ...base };
-  for (const [id, r] of Object.entries(now)) {
-    const b = out[id];
-    out[id] = b
-      ? {
-          slug: r.slug,
-          tables: [...new Set([...b.tables, ...r.tables])].sort(),
-          coreOps: [...new Set([...b.coreOps, ...r.coreOps])].sort(),
-        }
-      : r;
-  }
-  return out;
-}

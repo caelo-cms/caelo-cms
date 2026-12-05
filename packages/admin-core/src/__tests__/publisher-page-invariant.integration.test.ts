@@ -345,7 +345,8 @@ async function stageThatStops(h: Harness, targetId: string): Promise<void> {
       generateSite({
         tx: chunks.tx,
         chunkBoundary: () => chunks.next(),
-        shouldStop: () => chunks.count >= 3,
+        // Once the first batch's rows committed (with the second batch's end).
+        shouldStop: () => chunks.count >= 4,
         plugins: localBuildPluginServices,
         target: STAGING,
         runId,

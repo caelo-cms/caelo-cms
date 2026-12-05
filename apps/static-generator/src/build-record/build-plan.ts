@@ -24,6 +24,8 @@ import {
   loadChanges,
   loadProgress,
   loadRecordBase,
+  loadRunPluginReads,
+  mergeReads,
   progressRemainder,
   recordReader,
 } from "./record-io.js";
@@ -121,6 +123,9 @@ export interface BuildPlan {
   readonly continuing: (BuildProgress & { readonly adopted: readonly string[] }) | null;
 }
 
+/** Runs one build may span (the progress row's `run_ids` holds at most 100). */
+const MAX_LINEAGE_RUNS = 99;
+
 /** Plan a Stage of `targetId`. */
 export async function planBuild(
   tx: TransactionRunner,
@@ -145,14 +150,23 @@ export async function planBuild(
   // #1883 — a build of this target that stopped before it ended: under the
   // same site key this Stage continues it, under another it builds every
   // page (what the stopped build wrote was rendered under other settings).
+  // Review of #1883 — a Stage forced to build every page (asked for, or
+  // its changes unknown) continues nothing. A base it cannot plan from
+  // (no Stage ended yet, a fact missing, a plugin that did not run) only
+  // stops an incremental build from continuing: a build of every page
+  // does not depend on the base.
   const progress = await loadProgress(tx, args.targetId);
-  let force = args.force ?? loaded?.unusable ?? null;
+  let force = args.force;
+  const baseForce = loaded?.base ? loaded.unusable : null;
   let continuing: BuildProgress | null = null;
   if (progress !== null && force === null) {
-    if (progress.siteKey !== args.siteKey.key)
+    if (progress.runIds.length >= MAX_LINEAGE_RUNS)
+      force = `the build stopped ${progress.runIds.length} times in a row; this Stage builds every page anew`;
+    else if (progress.siteKey !== args.siteKey.key)
       force = "the last Stage stopped before it ended, under other site settings";
-    else continuing = progress;
+    else if (progress.fullBuild || (loaded?.base && baseForce === null)) continuing = progress;
   }
+  if (force === null && continuing === null) force = baseForce;
   const changes = await loadChanges(
     tx,
     args.targetId,
@@ -211,26 +225,26 @@ export async function planBuild(
     );
   }
   const keepsBase = continuing === null || !continuing.fullBuild;
-  if (
-    force === null &&
-    keepsBase &&
-    loaded !== null &&
-    !(await args.canKeepFrom(loaded.base.runId))
-  ) {
+  if (force === null && keepsBase && loaded?.base && !(await args.canKeepFrom(loaded.base.runId))) {
     force = `the files of the last Stage (build ${loaded.base.runId}) are no longer where this build could keep them from`;
   }
   // Continuing, the record is of the stopped build's site key, which is the
   // one now; a stopped first build has no earlier one to keep pages from.
+  // Review of #1883 — the pages kept from the stopped runs read what their
+  // plugin calls read; a build of every page keeps no other page, so the
+  // base's reads and facts count only for an incremental one.
+  const lineageReads = await loadRunPluginReads(tx, adopted);
+  const oldBase = continuing !== null && !continuing.fullBuild ? (loaded?.base ?? null) : null;
   const base: PlanBase | null =
     continuing === null
       ? (loaded?.base ?? null)
       : {
-          runId: loaded?.base.runId ?? (continuing.runIds[0] as string),
+          runId: loaded?.base?.runId ?? (continuing.runIds[0] as string),
           siteKey: now.siteKey,
           siteKeyParts: now.siteKeyParts,
-          pluginReads: loaded?.base.pluginReads ?? {},
-          keyFacts: loaded?.base.keyFacts ?? {},
-          siteFiles: loaded?.base.siteFiles ?? {},
+          pluginReads: oldBase ? mergeReads([oldBase.pluginReads, lineageReads]) : lineageReads,
+          keyFacts: oldBase ? oldBase.keyFacts : continuing.keyFacts,
+          siteFiles: loaded?.base?.siteFiles ?? {},
         };
   let plan = await planStage({
     force,

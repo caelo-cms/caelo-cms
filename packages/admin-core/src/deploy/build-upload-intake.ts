@@ -70,9 +70,9 @@ export function uploadOutput(
         }
         await upload.keep(relPath, runId);
       }),
-    // #1883 — the files taken so far, recorded in the slot after each chunk.
-    checkpoint: async (runId) => {
-      await upload.checkpoint?.(runId);
+    // #1883 — the files of the chunks before, recorded in the slot after each chunk.
+    checkpoint: async (final) => {
+      await upload.checkpoint?.({ final });
     },
   };
 }

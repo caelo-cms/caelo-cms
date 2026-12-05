@@ -50,12 +50,18 @@ function withoutPlugins(runId: string, found: boolean, problems: unknown): strin
   return `the last Stage (build ${runId}) was built while ${slugs.join(", ")} did not run, so its pages lack what ${slugs.length === 1 ? "that plugin renders" : "those plugins render"} (#1008)`;
 }
 
-/** The record's state and per-page digests, or null when the target has none. */
+/**
+ * The record's state and per-page digests, or null when the target has
+ * neither. Review of #1883 — a target whose first Stage stopped has rows
+ * and no state yet: its rows are returned with a null base, so the Stage
+ * that continues that build keeps what it built.
+ */
 export async function loadRecordBase(
   tx: TransactionRunner,
   targetId: string,
 ): Promise<{
-  base: PlanBase;
+  /** The last Stage that ended; null when none has (a stopped first build's rows only). */
+  base: PlanBase | null;
   recorded: Map<string, RecordedPage>;
   /** Review of #1927 — why the record cannot be planned from (a missing fact); null: it can. */
   unusable: string | null;
@@ -75,7 +81,6 @@ export async function loadRecordBase(
     plugin_problems: unknown;
   }[];
   const s = state[0];
-  if (!s) return null;
   const rows = (await tx.execute(sql`
     SELECT page_id::text AS page_id, face_digest, link_digest, built, run_id::text AS run_id
     FROM stage_page_records WHERE target_id = ${targetId}::uuid
@@ -86,6 +91,14 @@ export async function loadRecordBase(
     built: boolean;
     run_id: string;
   }[];
+  if (!s && rows.length === 0) return null;
+  const recorded = new Map(
+    rows.map((r) => [
+      r.page_id,
+      { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built, runId: r.run_id },
+    ]),
+  );
+  if (!s) return { base: null, recorded, unusable: null };
   return {
     base: {
       runId: s.base_run_id,
@@ -101,18 +114,45 @@ export async function loadRecordBase(
       s.build_facts.keyFacts === undefined || s.build_facts.siteFiles === undefined
         ? "the build record lacks the facts of its build (key facts, site files)"
         : withoutPlugins(s.base_run_id, s.run_found, s.plugin_problems),
-    recorded: new Map(
-      rows.map((r) => [
-        r.page_id,
-        {
-          faceDigest: r.face_digest,
-          linkDigest: r.link_digest,
-          built: r.built,
-          runId: r.run_id,
-        },
-      ]),
-    ),
+    recorded,
   };
+}
+
+/**
+ * Review of #1883 — what the plugins' per-page calls of `runIds` read
+ * (`stage_run_plugin_reads`), merged: a Stage that continues those runs
+ * keeps their pages, so it plans with what those pages read.
+ */
+export async function loadRunPluginReads(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<PlanBase["pluginReads"]> {
+  if (runIds.length === 0) return {};
+  const rows = (await tx.execute(sql`
+    SELECT plugin_reads FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(runIds)})
+  `)) as unknown as { plugin_reads: PlanBase["pluginReads"] }[];
+  return mergeReads(rows.map((r) => r.plugin_reads));
+}
+
+/** Plugin reads merged: per plugin, the union of its tables and core operations. */
+export function mergeReads(all: readonly PlanBase["pluginReads"][]): PlanBase["pluginReads"] {
+  const out: Record<string, { slug: string; tables: Set<string>; coreOps: Set<string> }> = {};
+  for (const reads of all) {
+    for (const [id, r] of Object.entries(reads)) {
+      const into = out[id] ?? { slug: r.slug, tables: new Set(), coreOps: new Set() };
+      for (const t of r.tables) into.tables.add(t);
+      for (const o of r.coreOps) into.coreOps.add(o);
+      out[id] = into;
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(out)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([id, r]) => [
+        id,
+        { slug: r.slug, tables: [...r.tables].sort(), coreOps: [...r.coreOps].sort() },
+      ]),
+  );
 }
 
 /** What the Stage's change consumer collected for the target, and up to which mark. */
@@ -349,8 +389,15 @@ export interface BuildProgress {
   /** Its runs, oldest first: the stopped ones and the one continuing them. */
   readonly runIds: readonly string[];
   readonly siteKey: string;
+  /**
+   * The changed-key mark the build's FIRST run planned from (review of
+   * #1883): a run that continues it plans every key noted after it, so a
+   * change to a page an earlier run built reaches that page.
+   */
   readonly keysThrough: string | null;
   readonly fullBuild: boolean;
+  /** The key facts the first run planned with: a build of every page compares them with now. */
+  readonly keyFacts: Readonly<Record<string, string>>;
 }
 
 /** The target's unfinished build, or null. */
@@ -359,13 +406,15 @@ export async function loadProgress(
   targetId: string,
 ): Promise<BuildProgress | null> {
   const rows = (await tx.execute(sql`
-    SELECT run_ids::text[] AS run_ids, site_key, keys_through::text AS keys_through, full_build
+    SELECT run_ids::text[] AS run_ids, site_key, keys_through::text AS keys_through, full_build,
+           key_facts
     FROM stage_build_progress WHERE target_id = ${targetId}::uuid
   `)) as unknown as {
     run_ids: string[];
     site_key: string;
     keys_through: string | null;
     full_build: boolean;
+    key_facts: Record<string, string>;
   }[];
   const p = rows[0];
   return p
@@ -374,6 +423,7 @@ export async function loadProgress(
         siteKey: p.site_key,
         keysThrough: p.keys_through,
         fullBuild: p.full_build,
+        keyFacts: p.key_facts,
       }
     : null;
 }
@@ -381,7 +431,9 @@ export async function loadProgress(
 /**
  * #1883 — record what this build plans, before it builds a page: the next
  * Stage continues from it should this one stop. An incremental build
- * lists its pages; a build of every page needs no list.
+ * lists its pages; a build of every page needs no list. The caller passes
+ * the lineage's first mark and key facts when it continues a build, its
+ * own when it starts one (review of #1883).
  */
 export async function writeProgress(
   tx: TransactionRunner,
@@ -389,14 +441,15 @@ export async function writeProgress(
   progress: BuildProgress & { readonly pages: readonly string[] },
 ): Promise<void> {
   await tx.execute(sql`
-    INSERT INTO stage_build_progress AS p (target_id, run_ids, site_key, keys_through, full_build)
+    INSERT INTO stage_build_progress AS p
+      (target_id, run_ids, site_key, keys_through, full_build, key_facts)
     VALUES (${targetId}::uuid, ${uuidArray(progress.runIds)}, ${progress.siteKey},
             ${progress.keysThrough === null ? sql`NULL` : sql`${progress.keysThrough}::bigint`},
-            ${progress.fullBuild})
+            ${progress.fullBuild}, (${JSON.stringify(progress.keyFacts)}::text)::jsonb)
     ON CONFLICT (target_id) DO UPDATE SET
       run_ids = EXCLUDED.run_ids, site_key = EXCLUDED.site_key,
       keys_through = EXCLUDED.keys_through, full_build = EXCLUDED.full_build,
-      started_at = clock_timestamp()
+      key_facts = EXCLUDED.key_facts, started_at = clock_timestamp()
   `);
   await tx.execute(sql`DELETE FROM stage_build_progress_pages WHERE target_id = ${targetId}::uuid`);
   if (progress.fullBuild) return;

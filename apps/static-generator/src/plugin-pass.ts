@@ -142,14 +142,25 @@ async function loadBakes(
  * The fresh bakes of one build. #1271 — two builds at once (a Stage and an
  * Owner's production build) must upsert `static_bakes` rows in one order,
  * or they wait for each other's locks in opposite orders and deadlock.
- * #1883 — a build commits once per chunk, so each chunk's bakes are
- * upserted in that chunk's transaction, sorted: the locks last as long as
- * the chunk, and every build takes them in the same order.
+ * #1883 — a build commits once per chunk. Review of #1883: a chunk renders
+ * its pages in several passes, so the bakes are collected and upserted
+ * once per chunk, sorted, right before it commits: the locks last as long
+ * as the end of the chunk, and every build takes them in one order.
  */
 export class BakeStore {
-  /** Upsert one chunk's fresh bakes into `static_bakes`, in one fixed order. */
-  async add(tx: TransactionRunner, bakes: readonly FreshBake[]): Promise<void> {
-    const sorted = [...bakes].sort((a, b) =>
+  #pending: FreshBake[] = [];
+
+  /** Collect one pass's fresh bakes for the chunk. */
+  add(bakes: readonly FreshBake[]): void {
+    for (const b of bakes) this.#pending.push(b);
+  }
+
+  /** Upsert the chunk's fresh bakes into `static_bakes`, in one fixed order. */
+  async flush(tx: TransactionRunner): Promise<void> {
+    // The last bake of a page wins, as the passes' upserts did.
+    const byKey = new Map(this.#pending.map((b) => [bakeKey(b.plugin_id, b.page_id), b]));
+    this.#pending = [];
+    const sorted = [...byKey.values()].sort((a, b) =>
       a.plugin_id === b.plugin_id
         ? a.page_id < b.page_id
           ? -1
@@ -359,7 +370,7 @@ export async function runPluginRenderPass(args: {
     }
   }
 
-  await args.bakes.add(tx, fresh);
+  args.bakes.add(fresh);
   const placed = new Map<string, PlacedRegions>();
   for (const plugin of activePlugins) {
     for (const pageId of placedPages.get(plugin.slug) ?? []) {
