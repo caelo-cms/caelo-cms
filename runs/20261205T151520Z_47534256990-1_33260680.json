@@ -1,0 +1,1 @@
+{"totalMicrocents" : 33260680, "calls" : 1, "inputTokens" : 490915, "outputTokens" : 8013, "cachedTokens" : 402353, "unpricedCalls" : 0, "byModel" : [{"model":"claude-sonnet-5-5","calls":1,"microcents":33260680}]}
