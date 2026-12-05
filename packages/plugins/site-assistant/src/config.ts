@@ -9,7 +9,7 @@
  * (docs/dev/visitor-ai.md). What visitors are told to do when the
  * assistant cannot help is the site's promise (a reply time, a phone
  * line), so it needs the Owner's click (CLAUDE.md §11.A); so does keeping
- * visitors' questions for the gap report.
+ * visitors' ratings for the gap report, and keeping the questions they ask.
  *
  * The interface texts (button, greeting, disclosure, privacy link) are
  * not here: they are the site's own markup, written by the AI into the
@@ -26,6 +26,9 @@ export const LIST_TYPES = {
 
 /** The conversation's name in the gateway's URL (`/api/plugin/site-assistant/ask`). */
 export const CONVERSATION = "ask";
+
+/** The declared config source the widget and the cards read the feedback switch from. */
+export const SETTINGS_SOURCE = "assistant_settings";
 
 /** The plugin's configuration schema. */
 export const SITE_ASSISTANT_CONFIG: Readonly<Record<string, ConfigFieldInput>> = {
@@ -96,7 +99,29 @@ export const SITE_ASSISTANT_CONFIG: Readonly<Record<string, ConfigFieldInput>> =
         gate: "approval",
         default: false,
         // Published with the release: the feedback inbox stores only while
-        // the released value is on (`onlyIf: { config }`).
+        // the released value is on (`onlyIf: { config }`), and the pages
+        // show the rating buttons from the same release (the
+        // `assistant_settings` source).
+        visitorVisible: true,
+      },
+    },
+  },
+  questions: {
+    type: "group",
+    label: "Questions",
+    description:
+      'What visitors ask the assistant, kept so the site can answer what they want to know (the panel "Questions to the assistant").',
+    fields: {
+      enabled: {
+        type: "bool",
+        label: "Keep visitors' questions",
+        description:
+          "Keeps each question visitors ask, with its language (no answer, no conversation, no address, no visitor id, no cookie); a question that looks like it holds an e-mail address, a phone number or a long number is not kept. Kept 30 days. On by default; off: nothing is stored. Mention it on the privacy page.",
+        effect: "none",
+        gate: "approval",
+        default: true,
+        // Published with the release: the gateway stores a question only
+        // while the released value is on (`aiChatOperations[].questions`).
         visitorVisible: true,
       },
     },

@@ -258,6 +258,11 @@ function watchPageReads(lists: ListPageContext, read: () => void): ListPageConte
       read();
       return lists.pluginSource(name);
     },
+    // Epic #1893 — a page-data region's markers name the page.
+    sourceRegion(name) {
+      read();
+      return lists.sourceRegion(name);
+    },
     overlayIssues() {
       read();
       return lists.overlayIssues();

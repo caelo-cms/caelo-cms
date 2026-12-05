@@ -51,7 +51,7 @@ const SOURCES = [
  * drives throws the host's error instead of answering.
  */
 function store(rows: readonly Record<string, unknown>[]): PluginAdminQuery {
-  return indexCheckedQuery(plugin, "adminSchema", {
+  return indexCheckedQuery(plugin, "tables", {
     list: async (_table: string, filter: Record<string, unknown> = {}) =>
       rows.filter((r) => filter.locale_code === undefined || r.locale_code === filter.locale_code),
   }) as unknown as PluginAdminQuery;
@@ -65,7 +65,7 @@ describe("#1323 — plugin texts a translation keeps as they are", () => {
     // Before the fix this read went out by address alone, and the host
     // refused it: Stage's audit errored and Publish live stayed blocked.
     const filters: Record<string, unknown>[] = [];
-    const q = indexCheckedQuery(plugin, "adminSchema", {
+    const q = indexCheckedQuery(plugin, "tables", {
       list: async (_table: string, filter: Record<string, unknown> = {}) => {
         filters.push(filter);
         return [];

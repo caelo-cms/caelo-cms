@@ -112,7 +112,7 @@ describe("the Stage's journal classification (#1878)", () => {
         parentId: null,
         pluginId: parent,
       }),
-    ).toEqual({ keys: [pluginTableKey(parent, "threads"), `placeholder:${parent}`] });
+    ).toEqual({ keys: [pluginTableKey(parent, "threads")] });
     expect(
       changeKeys({
         table: "plugin_row_snapshots",

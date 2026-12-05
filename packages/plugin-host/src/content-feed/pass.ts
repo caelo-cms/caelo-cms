@@ -45,7 +45,6 @@ import {
   feedConfigReader,
   feedDigestOf,
   feedHash,
-  hasGrantedCapability,
   placementThresholdsOf,
   stableJson,
   stagePageSubscribers,
@@ -167,9 +166,7 @@ export async function runContentFeedPasses(opts: {
       reader,
       digest: await feedDigestOf(sub.plugin, reader),
       steps: await placementThresholdsOf(sub, reader),
-      query: hasGrantedCapability(sub.plugin, "cms_admin_schema")
-        ? feedAdminQuery(sub.plugin, null)
-        : null,
+      query: feedAdminQuery(sub.plugin, null),
     });
   }
   const ensured = await op<{

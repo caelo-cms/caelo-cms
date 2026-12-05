@@ -6,7 +6,6 @@ import { withPluginModuleHints } from "./_plugin-write-hints.js";
 import { placementTargets } from "./_repeated-value-guard.js";
 import { activatePluginTool } from "./activate-plugin.js";
 import { addModuleTool } from "./add-module.js";
-import { addPluginToPageTool } from "./add-plugin-to-page.js";
 import { autofillPageSeoManyTool } from "./autofill-page-seo.js";
 import { bootstrapSiteScaffoldTool } from "./bootstrap-site-scaffold.js";
 import { bugReportTool } from "./bug-report.js";
@@ -101,6 +100,7 @@ import {
 } from "./import-run-actions.js";
 import { addImportPageNotesTool, getImportRunReportTool } from "./import-run-report.js";
 import { importThemeTool } from "./import-theme.js";
+import { insertModuleTemplateTool } from "./insert-module-template.js";
 import { inspectBuiltPageTool } from "./inspect-built-page.js";
 import { inspectDesignDraftTool } from "./inspect-design-draft.js";
 import { inspectExternalPageTool } from "./inspect-external-page.js";
@@ -110,6 +110,7 @@ import { listContentInstancesTool } from "./list-content-instances.js";
 import { listImportPagesTool } from "./list-import-pages.js";
 import { listLayoutsTool } from "./list-layouts.js";
 import { listMissingMediaTool } from "./list-missing-media.js";
+import { listModuleTemplatesTool } from "./list-module-templates.js";
 import { listModulesTool } from "./list-modules.js";
 import { listPageAssetsTool } from "./list-page-assets.js";
 import { listPagesTool } from "./list-pages.js";
@@ -133,6 +134,15 @@ import {
 } from "./list-type-tools.js";
 import { loadSkillTool } from "./load-skill.js";
 import { logPageEditTool } from "./log-page-edit.js";
+import {
+  getGatewayMailTool,
+  getMailDesignTool,
+  previewMailTool,
+  proposeSetGatewayMailTool,
+  sendTestMailTool,
+  setMailFrameTool,
+  setMailTemplatesManyTool,
+} from "./mail-design.js";
 import { mapExternalPageTypesTool } from "./map-external-page-types.js";
 import { checkRunBudgetTool, setMigrationBudgetTool } from "./migration-budget.js";
 import { moveModuleTool } from "./move-module.js";
@@ -474,7 +484,9 @@ export function createDefaultToolRegistry(): ToolRegistry {
   // v0.2.16 — place a plugin's output on a page (synthetic placeholder
   // module). Tier-1 plugins go live at next deploy; Tier-2 stubs reject
   // with a clear "execution runtime pending" message.
-  registry.register(addPluginToPageTool);
+  // Epic #1893 — ready-made modules plugins ship, copied into the library.
+  registry.register(listModuleTemplatesTool);
+  registry.register(insertModuleTemplateTool);
   registry.register(createTemplateTool);
   // Explicit, URL-driven media import: the AI names the exact source-site
   // asset URLs (from inspect_external_page's image inventory) to pull into
@@ -652,6 +664,14 @@ export function createDefaultToolRegistry(): ToolRegistry {
   registry.register(proposeSetPluginAiCostCapTool);
   registry.register(proposeSetMailCapsTool);
   registry.register(getMailCapsTool);
+  // Epic #1893 part C — the site's mail design and the gateways' mail settings.
+  registry.register(getMailDesignTool);
+  registry.register(setMailFrameTool);
+  registry.register(setMailTemplatesManyTool);
+  registry.register(previewMailTool);
+  registry.register(sendTestMailTool);
+  registry.register(getGatewayMailTool);
+  registry.register(proposeSetGatewayMailTool);
   // #1654 — the visitor AI: settings through the owner-settings gate.
   registry.register(proposeSetVisitorAiTool);
   registry.register(getVisitorAiTool);

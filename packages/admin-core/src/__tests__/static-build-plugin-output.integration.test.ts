@@ -14,8 +14,8 @@
  *
  * With international-site and consent-manager active, the production
  * build must carry: hreflang + x-default and the per-language document
- * language (head contributions), the language switcher (data list AND
- * staticRender), the consent categories (data list), the consent runtime
+ * language (head contributions), the language switcher (international-site's
+ * declared source, epic #1893), the consent categories (data list), the consent runtime
  * (client assets) and the withheld YouTube embed (module deferral). And a
  * build that would still ship a raw plugin data-list marker fails loudly.
  */
@@ -25,7 +25,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap,
@@ -95,9 +94,6 @@ async function cleanup(): Promise<void> {
   const ourModules = `SELECT id FROM modules WHERE slug LIKE '${PFX}%' OR slug = 'consent-placeholder'`;
   await sqlSystem(async (tx) => {
     // Site data first: plugin actors wrote some of it (variants, redirects).
-    await tx.unsafe(
-      `DELETE FROM comment_archive WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE '${PFX}%')`,
-    );
     await tx.unsafe("DELETE FROM quality_audit_runs");
     await tx.unsafe("DELETE FROM deploy_runs");
     await tx.unsafe(
@@ -113,11 +109,8 @@ async function cleanup(): Promise<void> {
       `DELETE FROM template_blocks WHERE template_id IN (SELECT id FROM templates WHERE slug LIKE '${PFX}%')`,
     );
     await tx.unsafe(`DELETE FROM templates WHERE slug LIKE '${PFX}%'`);
-    for (const slug of ["international-site", "consent-manager", "comments"]) {
+    for (const slug of ["international-site", "consent-manager"]) {
       await tx.unsafe(`DROP SCHEMA IF EXISTS "plugin_${slug.replace("-", "_")}" CASCADE`);
-      await tx.unsafe(
-        `DELETE FROM static_bakes WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = '${slug}')`,
-      );
       await tx.unsafe(`DELETE FROM pending_redirects WHERE actor_id IN (${pluginActors(slug)})`);
       await tx.unsafe(`DELETE FROM redirects WHERE created_by IN (${pluginActors(slug)})`);
       await tx.unsafe(`DELETE FROM audit_events WHERE actor_id IN (${pluginActors(slug)})`);
@@ -130,7 +123,7 @@ async function cleanup(): Promise<void> {
   });
   for (const url of [PUBLIC_URL, STAGING_URL] as string[]) {
     await sqlSystem(async (tx) => {
-      for (const slug of ["international_site", "consent_manager", "comments"]) {
+      for (const slug of ["international_site", "consent_manager"]) {
         await tx.unsafe(`DROP SCHEMA IF EXISTS "plugin_${slug}" CASCADE`);
       }
     }, url);
@@ -166,10 +159,6 @@ async function module(slug: string, html: string, fields: unknown[] = []): Promi
     })
   ).moduleId;
 }
-
-/** The language-switcher placeholder staticRender fills, one per page. */
-const switcherPlaceholder = (pageId: string) =>
-  `<div data-caelo-plugin="international-site" data-page-id="${pageId}"><!-- loads here --></div>`;
 
 function published(rel: string): string {
   const file = join(testRoot, "output", "production", "current", rel);
@@ -211,16 +200,12 @@ beforeAll(async () => {
   });
 
   const report = await bootstrap({
-    // A Stage clears the plugins' staging inbox, so the host needs the
-    // staging database like the admin's (#1329).
+    // Every load provisions the plugins' tables in the staging database
+    // too, so the host needs it like the admin's (#1329).
     infra: { adapter, registry, stagingAdapter, lockPluginRow },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [
-      { definition: intlPlugin },
-      { definition: consentPlugin },
-      { definition: commentsPlugin },
-    ],
+    testPlugins: [{ definition: intlPlugin }, { definition: consentPlugin }],
   });
   if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
 
@@ -276,33 +261,12 @@ beforeAll(async () => {
       templateId,
     })
   ).pageId;
-  // #1511 — ONE comments module for every page: `{{page.id}}` names the
-  // rendering page, so each page (and each language version copied from it)
-  // bakes its own thread.
-  const comments = await module(
-    `${PFX}comments`,
-    '<section data-comments><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div></section>',
-  );
   for (const pageId of [homeId, aboutId]) {
-    const placeholder = await module(
-      `${PFX}switch-${pageId.slice(0, 8)}`,
-      switcherPlaceholder(pageId),
-    );
     await op(SYS, "pages.set_modules", {
       pageId,
-      blocks: [
-        { blockName: "content", moduleIds: [switcherList, placeholder, banner, video, comments] },
-      ],
+      blocks: [{ blockName: "content", moduleIds: [switcherList, banner, video] }],
     });
   }
-  // #1169 — a thread longer than the bake on one page, a short one on the other.
-  await sqlSystem(async (tx) => {
-    await tx`
-      INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-      SELECT gen_random_uuid(), ${aboutId}::uuid, 'Reader ' || n, 'Thread', 'approved', now()
-      FROM generate_series(1, 60) n`;
-  });
-
   await pluginOp("international-site", "set_locales", {
     locales: [
       { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
@@ -325,12 +289,6 @@ beforeAll(async () => {
   for (const pageId of [homeId, aboutId, homeDeId, aboutDeId]) {
     await op(SYS, "pages.set_status", { pageId, status: "published" });
   }
-  // #1511 — the German version's own thread, dated in German.
-  await sqlSystem(async (tx) => {
-    await tx`
-      INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-      VALUES (gen_random_uuid(), ${aboutDeId}::uuid, 'Leserin', 'Danke', 'approved', '2026-03-05T10:00:00Z')`;
-  });
   // Builds refuse published pages without a meta description.
   await op(SYS, "pages_seo.autofill_many", {
     items: [homeId, aboutId, homeDeId, aboutDeId].map((pageId) => ({
@@ -369,50 +327,6 @@ afterAll(async () => {
   await stagingAdapter.close();
 });
 
-describe("a comment thread on the published page (#1169)", () => {
-  it("bakes the window with its count and links the client before the consent runtime", () => {
-    const html = published("t605-about/index.html");
-    expect([...html.matchAll(/<article /g)]).toHaveLength(50);
-    expect(html).toMatch(/<div data-comment-thread data-cursor="[^"]+" data-total="60">/);
-    // #1511 — dates in the page's language (the site language here), as text crawlers read.
-    expect(html).toMatch(/<time datetime="[^"]+">[A-Z][a-z]+ \d{1,2}, \d{4}<\/time>/);
-    expect(html).toMatch(/data-caelo-plugin="comments"[^>]*data-baked-at="/);
-
-    // Both deferred, comments first: why its client waits for DOMContentLoaded.
-    const scripts = [...html.matchAll(/<script defer src="([^"]+)" data-caelo-plugin="([^"]+)"/g)];
-    const slugs = scripts.map((m) => m[2]);
-    expect(slugs.indexOf("comments")).toBeGreaterThanOrEqual(0);
-    expect(slugs.indexOf("comments")).toBeLessThan(slugs.indexOf("consent-manager"));
-  });
-
-  it("publishes the client it links, and it asks the visitor feed", () => {
-    const html = published("t605-about/index.html");
-    const src = /<script defer src="\/([^"]+)" data-caelo-plugin="comments"/.exec(html)?.[1];
-    if (!src) throw new Error("no comments script linked");
-    const client = published(src);
-    expect(client).toContain('"/api/plugin/comments/"');
-    expect(client).toContain('"list_approved"');
-  });
-
-  it("one shared module bakes each page's own thread, dated in that page's language (#1511)", () => {
-    const de = published(`de/${PFX}ueber-uns/index.html`);
-    expect(de).toMatch(/<html[^>]* lang="de"/);
-    expect(de).toContain(`data-caelo-plugin="comments" data-page-id="${aboutDeId}"`);
-    expect(de).toContain('<span class="comment-author">Leserin</span>');
-    expect(de).toContain('<time datetime="2026-03-05T10:00:00.000Z">5. März 2026</time>');
-    // The English page's comments stay on the English page.
-    expect(de).not.toContain("Reader 1<");
-    expect(published("t605-about/index.html")).not.toContain("Leserin");
-    // No placeholder is left unbaked, and no template text reaches visitors.
-    expect(de).not.toContain("{{page.id}}");
-  });
-
-  it("links the client on a page without comments too, where it stops at once", () => {
-    const home = published("index.html");
-    expect(home).toContain('data-caelo-plugin="comments"');
-  });
-});
-
 describe("#605 — the published site carries every plugin's output", () => {
   it("hreflang alternates, x-default and the page language (head contributions)", async () => {
     const de = published(`de/${PFX}ueber-uns/index.html`);
@@ -426,26 +340,13 @@ describe("#605 — the published site carries every plugin's output", () => {
     expect(sitemap).toContain(`hreflang="de"`);
   });
 
-  it("the language switcher: the data list and the staticRender placeholder", () => {
+  it("the language switcher: international-site's declared source (epic #1893)", () => {
     const about = published(`${PFX}about/index.html`);
-    expect(about).toContain(`<a href="${BASE}/de/${PFX}ueber-uns/" hreflang="de">Deutsch</a>`);
-    expect(about).toContain('<nav class="caelo-language-selector" aria-label="Language">');
-    expect(about).toContain(`href="${BASE}/de/${PFX}ueber-uns/" hreflang="de"`);
-  });
-
-  it("#1220 — the bake cache is written over the build's own transaction", async () => {
-    // The generator's build transaction is on the long-transaction
-    // allowlist only: a bake-cache read or write in a transaction of its
-    // own would be a nested checkout and fail the builds above.
-    const rows = (await sqlSystem(
-      (tx) => tx`
-        SELECT b.rendered_html FROM static_bakes b JOIN plugins p ON p.id = b.plugin_id
-        WHERE p.slug = 'international-site'
-      `,
-    )) as unknown as { rendered_html: string }[];
-    expect(rows.some((r) => r.rendered_html.includes('class="caelo-language-selector"'))).toBe(
-      true,
-    );
+    // Core's page links: the canonical's path, on whatever host serves it.
+    expect(about).toContain(`<a href="/de/${PFX}ueber-uns/" hreflang="de">Deutsch</a>`);
+    expect(about).toContain(`<a href="/${PFX}about/" hreflang="en">English</a>`);
+    // No plugin code renders it: the page carries no plugin placeholder.
+    expect(about).not.toContain('data-caelo-plugin="international-site"');
   });
 
   it("the consent banner's categories, runtime and withheld embed", () => {

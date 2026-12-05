@@ -19,6 +19,9 @@
  *           <p data-field="snippet"></p></li>   (optional: data-field="section", url)
  *     </template>
  *     <button data-caelo-search-more hidden>Mehr</button>
+ *     <!-- page data (the "search-results" module template) -->
+ *     <span data-caelo-search-counting hidden></span>  (only while counting is on)
+ *     <ul data-caelo-search-popular hidden><li data-lang="de">…</li></ul>
  *   </div>
  *
  * The field is a combobox (ARIA 1.2): arrow keys move through the
@@ -28,7 +31,8 @@
  * query into the field on Back) also drops the suggestion still to come,
  * so none opens over a page the visitor did not type into. An empty field
  * offers the start questions and, when the operator turned them on, the approved
- * popular queries the results page carries. Focus warms the gateway up
+ * popular queries the results page carries (rendered entries, read as text;
+ * the script never builds them from fetched data). Focus warms the gateway up
  * (one uncached call for the current release key, answered once the
  * release, its index and its query model are loaded, so a cold instance
  * warms while the visitor types); every later search names that release,
@@ -41,7 +45,9 @@
  * (`same-origin`). A submitted search and a click on a result are
  * counted only when the operator turned popular suggestions on, after the
  * gateway's proof of work, in the background; nothing is sent while the
- * visitor types.
+ * visitor types. The results page says whether: its counting marker is
+ * rendered only while popular suggestions are on in the release that page
+ * belongs to, and the gateway checks the same released switch again.
  *
  * #1707 — `data-caelo-search-mode="hash"` on the form keeps the query out
  * of the page's address: a submit opens `/suche/#q=…` (runtime-logic.ts),
@@ -150,7 +156,7 @@ const MAIN = String.raw`
 
   // ---- counting (only when the operator turned popular suggestions on) ----
   function counting() {
-    return document.querySelector('[data-caelo-search-popular][data-counting="on"]') !== null;
+    return document.querySelector("[data-caelo-search-counting]") !== null;
   }
 
   function hex(buf) {
@@ -345,8 +351,9 @@ const MAIN = String.raw`
     return close;
   }
 
-  // The approved popular queries: baked into the results page (live minutes
-  // after an approval, without a Stage) and read once per tab.
+  // The approved popular queries: page data of the results page (an
+  // approval reaches it with the next Stage and Publish live), read once
+  // per tab.
   var popularCache = null;
   function popularQueries(form) {
     var own = document.querySelector("[data-caelo-search-popular]");
@@ -365,14 +372,16 @@ const MAIN = String.raw`
     return popularCache;
   }
 
+  // The rendered entries of the visitor's language, most searched first,
+  // as text.
   function readPopular(el) {
-    try {
-      var data = JSON.parse(el.getAttribute("data-queries") || "{}");
-      var mine = data[lang().split("-")[0]] || [];
-      return mine.filter(function (t) { return typeof t === "string"; }).slice(0, 5);
-    } catch (e) {
-      return [];
-    }
+    var mine = lang().split("-")[0];
+    var out = [];
+    Array.prototype.forEach.call(el.querySelectorAll("li[data-lang]"), function (li) {
+      var t = (li.textContent || "").trim();
+      if (out.length < 5 && t && li.getAttribute("data-lang") === mine) out.push(t);
+    });
+    return out;
   }
 
   // ---- the results page ----

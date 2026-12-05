@@ -12,7 +12,9 @@
  * changes since are drained again and matched against the page's recorded
  * read keys, as the planner would match them, widened wherever the planner
  * reaches readers through the state it compares rather than through a key
- * (faces, page sets, a plugin region's core reads).
+ * (faces, page sets). A plugin's declared page data names its keys exactly
+ * (epic #1893): a page that shows a source holds `pluginSource:` and the
+ * keys its rows were read by.
  */
 
 import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
@@ -79,15 +81,7 @@ export function pagesReachedBy(
   const reached = new Set<string>();
   for (const p of pages) {
     const hit =
-      (anyPage && p.pageSets) ||
-      p.deps.some(
-        (d) =>
-          exact.has(d) ||
-          derived.has(kindOf(d)) ||
-          // A plugin region's answer may read core data of any kind
-          // (`ctx.cms.call`), which the record holds per plugin, not per page.
-          d.startsWith("placeholder:"),
-      );
+      (anyPage && p.pageSets) || p.deps.some((d) => exact.has(d) || derived.has(kindOf(d)));
     if (hit) reached.add(p.pageId);
   }
   return reached;

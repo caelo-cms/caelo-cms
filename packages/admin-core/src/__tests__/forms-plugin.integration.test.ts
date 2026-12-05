@@ -1,125 +1,136 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * P12 PR2.2 / #1829 — the forms plugin against real Postgres, admin side.
+ * #1829, epic #1893 — the forms plugin on the admin, against real
+ * Postgres, through the real loader:
  *
- * Validates:
- *   - A form module's fields are registered with `save_forms` (a module
- *     written through `modules.create`, read back through the plugin's
- *     `modules.list` grant, stored with `upsert` in private storage under
- *     the real index check), and `submit` holds data to them.
- *   - Admin lists submissions; mark_read / archive / set_submission_status
- *     flip status.
- *   - Cross-plugin RLS: a second plugin sharing schema shape can't read forms data.
+ *   - the legacy step moves a format-1 install: the registered forms stay
+ *     in the admin (`forms` gains `mail_answers`), and the old public
+ *     inbox's messages move into the admin as the live site's, with their
+ *     date and the status the team set, before the inbox is altered in place;
+ *   - `save_forms` reads a form module through the plugin's `modules.list`
+ *     grant and stores its fields and mail setting in the `forms` table;
+ *     a change of the module replaces them on the next save;
+ *   - another plugin with a table of the same name sees none of it;
+ *   - who gets the mails (`form_notifications`, declared `writes:
+ *     "approved"`) changes only in an approved call or on the admin page:
+ *     the host refuses a chat, a worker and the plugin's own system call,
+ *     with the gated tool and the page as the next step.
  *
- * The visitor's way in, through the gateway and the released projection,
- * is `apps/api-gateway/src/forms-submit.integration.test.ts`.
+ * The visitor's way in (gateway, release, mails, the staging site) is
+ * `apps/api-gateway/src/forms-submit.integration.test.ts`.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import formsPlugin from "@caelo-cms/plugin-forms";
 import {
   bootstrap as bootstrapPluginHost,
+  loadedPlugins,
+  releaseManifestDigest,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
-import { definePlugin } from "@caelo-cms/plugin-sdk";
+import {
+  definePlugin,
+  manifestFromDefinition,
+  type PluginContextTier1,
+  type PluginInvocation,
+  type PluginTables,
+} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { sql } from "drizzle-orm";
+import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
+import { rewindAdminTableToFormatOne, rewindToFormatOne } from "./fixtures/format-one-table.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
-if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+const STAGING_URL = process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_URL || !STAGING_URL) throw new Error("DB URLs required");
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 const SYSTEM_CTX = { actorId: SYSTEM_ACTOR_ID, actorKind: "system" as const, requestId: "forms" };
-const SYS = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
+const SYS = { origin: "system" as const, actorId: SYSTEM_ACTOR_ID };
+/** A human Owner: the panel acts for them (their permissions are checked). */
+const OWNER_ID = "6f0e1893-0d1a-4f00-8a00-000000001829";
+const OWNER = { origin: "owner-panel" as const, actorId: OWNER_ID };
+const SLUG = "forms";
+const OTHER = "test-p12-other";
+const SCHEMA = "plugin_forms";
 const FORM_SLUG = "test-p12-contact";
 const MODULE_PREFIX = "test-p12-forms";
 const PAGE_ID = "00000000-0000-4000-8000-000000000001";
-/** #1332 / #1829 — a form module the submissions below fit (each field optional). */
+const OLD_ID = "5d1f0c3a-8b2e-4c7d-9a61-182900000001";
 const FORM_HTML =
-  `<form data-caelo-form="${FORM_SLUG}" data-page-id="{{page.id}}" hidden>` +
-  '<input name="x"><input name="n"><input name="secret"><input type="email" name="email">' +
+  `<form data-caelo-form="${FORM_SLUG}" data-page-id="{{page.id}}" data-form-mail="answers" hidden>` +
+  '<input name="x"><input type="email" name="email">' +
   '<select name="topic"><option value="">-</option><option value="sales">-</option></select>' +
   '<textarea name="message"></textarea><button type="submit"></button>' +
   "<p data-form-status><span data-form-sent hidden></span><span data-form-error hidden></span></p></form>";
 
+const STAGING_ADAPTER = stagingPublicAdapter(STAGING_URL);
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
 
+async function as<T>(url: string, fn: (tx: SQL) => Promise<T>, pluginId?: string): Promise<T> {
+  const conn = new SQL(url);
+  try {
+    return (await conn.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      if (pluginId) await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+      return fn(tx as unknown as SQL);
+    })) as T;
+  } finally {
+    await conn.end();
+  }
+}
+
 async function wipe(): Promise<void> {
   resetPluginHost();
-  const adminSql = new SQL(ADMIN_URL);
-  try {
-    await adminSql.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      // v0.2.16 — clear plugin-emitted audit rows before the actor.
-      await tx`DELETE FROM audit_events WHERE actor_id IN (
-        SELECT id FROM actors WHERE plugin_id IN (
-          SELECT id FROM plugins WHERE slug IN ('forms', 'test-p12-other')
-        )
-      )`;
-      await tx`DELETE FROM site_snapshots WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ('forms', 'test-p12-other')))`;
-      await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ('forms', 'test-p12-other'))`;
-      await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ('forms', 'test-p12-other'))`;
-      await tx`DELETE FROM plugins WHERE slug IN ('forms', 'test-p12-other')`;
-      await tx`DELETE FROM modules WHERE slug LIKE ${`${MODULE_PREFIX}%`}`;
-      // The registered forms live in the plugin's private schema.
-      await tx.unsafe("DROP SCHEMA IF EXISTS plugin_forms CASCADE");
-    });
-  } finally {
-    await adminSql.end();
-  }
-  const pub = new SQL(PUBLIC_URL);
-  try {
-    await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_forms CASCADE`);
-    await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_test_p12_other CASCADE`);
-  } finally {
-    await pub.end();
-  }
-}
-
-async function provisionSchemaFor(
-  slug: string,
-  schema: Record<string, Record<string, string>>,
-  indexes?: Parameters<typeof schemaFromSpec>[0]["indexes"],
-): Promise<void> {
-  const id = await adapter.withAdminTransaction(
-    { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "p" },
-    async (tx) => {
-      const rows = (await tx.execute(
-        sql`SELECT id::text AS id FROM plugins WHERE slug = ${slug}`,
-      )) as unknown as { id: string }[];
-      return rows[0]?.id;
-    },
-  );
-  if (!id) throw new Error(`provisionSchemaFor: no plugin row for ${slug}`);
-  const emitted = schemaFromSpec({
-    target: LIVE_TARGET,
-    tableKinds: Object.fromEntries(Object.keys(schema).map((t) => [t, "visitor-state" as const])),
-    pluginId: id,
-    slug,
-    schema,
-    indexes,
+  const slugs = [SLUG, OTHER];
+  await as(ADMIN_URL as string, async (tx) => {
+    await tx`DELETE FROM plugin_collect_state WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ${tx(slugs)})`;
+    await tx`DELETE FROM audit_events WHERE actor_id IN (
+      SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ${tx(slugs)}))`;
+    await tx`DELETE FROM site_snapshots WHERE actor_id IN (
+      SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ${tx(slugs)}))`;
+    await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ${tx(slugs)})`;
+    await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug IN ${tx(slugs)})`;
+    await tx`DELETE FROM plugin_schema_provisions WHERE schema_name IN (${SCHEMA}, 'plugin_test_p12_other')`;
+    await tx`DELETE FROM plugins WHERE slug IN ${tx(slugs)}`;
+    await tx`DELETE FROM modules WHERE slug LIKE ${`${MODULE_PREFIX}%`}`;
+    await tx`DELETE FROM user_roles WHERE user_id = ${OWNER_ID}::uuid`;
+    await tx`DELETE FROM users WHERE id = ${OWNER_ID}::uuid`;
+    await tx`DELETE FROM audit_events WHERE actor_id = ${OWNER_ID}::uuid`;
+    await tx`DELETE FROM actors WHERE id = ${OWNER_ID}::uuid`;
   });
-  await adapter.provisionPluginPublicSchema({ pluginId: id, sql: emitted.sql });
+  for (const url of [ADMIN_URL, PUBLIC_URL, STAGING_URL])
+    await as(url as string, async (tx) => {
+      await tx.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+      await tx.unsafe(`DROP SCHEMA IF EXISTS "plugin_test_p12_other" CASCADE`);
+    });
 }
 
-async function bootstrapForms(): Promise<void> {
-  await bootstrapPluginHost({
-    infra: { adapter, registry },
+async function boot(...definitions: { slug: string }[]): Promise<void> {
+  resetPluginHost();
+  const report = await bootstrapPluginHost({
+    infra: { adapter, stagingAdapter: STAGING_ADAPTER, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: formsPlugin }],
+    testPlugins: definitions.map((definition) => ({ definition: definition as never })),
   });
-  await provisionSchemaFor("forms", formsPlugin.schema, formsPlugin.indexes?.schema);
+  expect(report.failed).toEqual([]);
+}
+
+async function op(
+  invocation: PluginInvocation,
+  operationName: string,
+  args: unknown,
+  pluginSlug = SLUG,
+): Promise<unknown> {
+  const r = await runPluginOperation({ invocation, pluginSlug, operationName, args });
+  if (!r.ok) throw new Error(`${operationName}: ${r.error.message}`);
+  return r.value;
 }
 
 /** The AI's two steps: write the form module, then register its fields. */
@@ -131,307 +142,279 @@ async function registerForm(html = FORM_HTML): Promise<string> {
   });
   if (!created.ok) throw new Error(`modules.create: ${JSON.stringify(created.error)}`);
   const moduleId = (created.value as { moduleId: string }).moduleId;
-  const saved = await runPluginOperation({
-    invocation: SYS,
-    pluginSlug: "forms",
-    operationName: "save_forms",
-    args: { moduleIds: [moduleId] },
-  });
-  if (!saved.ok) throw new Error(`save_forms: ${saved.error.message}`);
+  await op(SYS, "save_forms", { moduleIds: [moduleId] });
   return moduleId;
 }
 
+/**
+ * What a format-1 install of forms 2.1.0 held, built by SQL (format-1
+ * plugins no longer load): one registered form in its private storage,
+ * without `mail_answers`, and one message in the old public inbox of the
+ * live site, which the team had marked read. 2.1.0 asked for no
+ * capability the update keeps, and the Owner had approved its manifest.
+ */
+async function seedFormatOne(): Promise<void> {
+  await boot(formsPlugin);
+  const pluginId = loadedPlugins.bySlug(SLUG)?.pluginId ?? "";
+  resetPluginHost();
+  await rewindToFormatOne({
+    slug: SLUG,
+    pluginId,
+    table: "form_submissions",
+    columns: `form_slug text, page_id text, data jsonb,
+      status text CHECK (status IN ('new', 'read', 'archived', 'spam')),
+      submitted_at timestamptz NOT NULL DEFAULT now()`,
+    rows: {
+      live: [
+        {
+          id: OLD_ID,
+          form_slug: FORM_SLUG,
+          page_id: PAGE_ID,
+          data: { message: "From the old inbox." },
+          status: "read",
+          submitted_at: "2026-10-01T12:00:00Z",
+        },
+      ],
+      staging: [],
+    },
+  });
+  const fields = [{ name: "message", label: "message", type: "textarea", required: true }];
+  await rewindAdminTableToFormatOne({
+    slug: SLUG,
+    pluginId,
+    table: "forms",
+    drop: ["mail_answers", "caelo_import_id"],
+    rows: [
+      {
+        id: crypto.randomUUID(),
+        slug: FORM_SLUG,
+        schema_json: { fields },
+        module_id: "5d1f0c3a-8b2e-4c7d-9a61-182900000002",
+      },
+    ],
+  });
+  await as(ADMIN_URL as string, async (tx) => {
+    await tx`UPDATE plugins SET version = '2.1.0', approved_capabilities = '{}',
+      approved_manifest_digest = ${"0".repeat(64)} WHERE slug = ${SLUG}`;
+  });
+}
+
+/**
+ * The Owner approves what the new version asks for (it adds `email` for
+ * the team's mails): a changed manifest is a new artifact (#1332).
+ */
+async function approveFormatTwo(): Promise<void> {
+  const manifest = manifestFromDefinition(formsPlugin);
+  await as(ADMIN_URL as string, async (tx) => {
+    await tx`UPDATE plugins SET status = 'active',
+      approved_capabilities = ARRAY(SELECT jsonb_array_elements_text(
+        (${JSON.stringify(manifest.requestedCapabilities ?? [])}::text)::jsonb)),
+      approved_manifest_digest = ${releaseManifestDigest(manifest)}
+      WHERE slug = ${SLUG}`;
+  });
+}
+
 beforeAll(async () => {
-  await wipe();
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   registry = new OperationRegistry();
   // modules.create / modules.list: the form module and the plugin's read of it.
   registerAdminOps(registry);
-});
-
-afterEach(async () => {
   await wipe();
+  await as(ADMIN_URL as string, async (tx) => {
+    await tx`INSERT INTO actors (id, kind, display_name) VALUES (${OWNER_ID}::uuid, 'human', 'Owner')`;
+    await tx`INSERT INTO users (id, email, password_hash)
+             VALUES (${OWNER_ID}::uuid, 'owner@forms.test', 'test-only')`;
+    await tx`INSERT INTO user_roles (user_id, role_id) SELECT ${OWNER_ID}::uuid, id FROM roles WHERE name = 'owner'`;
+  });
 });
 
 afterAll(async () => {
+  await wipe();
   await adapter.close();
+  await STAGING_ADAPTER.close();
 });
 
-// Stale-comment fix (#387): these ops do NOT spawn Deno subprocesses —
-// Tier-1 plugins run in-process and the Tier-2 Deno runtime is a stub
-// (Tier2RuntimePending). The raised budget is still needed for the real
-// reason: under the full `bun test --isolate` run the many parallel
-// real-Postgres fixtures contend for CPU/connections and the default 30s
-// per-test budget can be exceeded even though these tests finish quickly
-// in isolation.
+// Under the full `bun test --isolate` run the many real-Postgres fixtures
+// contend for CPU and connections; these finish quickly alone.
 setDefaultTimeout(120_000);
 
-describe("Forms plugin (P12 PR2, #1829)", () => {
-  it("save_forms registers the module's fields; submit holds data to them; list_submissions shows it", async () => {
-    await bootstrapForms();
-    const moduleId = await registerForm();
-
-    const listed = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "list_forms",
-      args: {},
-    });
-    if (!listed.ok) throw new Error(listed.error.message);
-    expect(listed.value).toMatchObject({
-      forms: [
-        {
-          slug: FORM_SLUG,
-          moduleId,
-          fields: [
-            "x (text)",
-            "n (text)",
-            "secret (text)",
-            "email (email)",
-            "topic (select: sales)",
-            "message (textarea)",
-          ],
-        },
+describe("forms on the admin (#1829, epic #1893)", () => {
+  it("moves a format-1 install: the forms stay registered, the old inbox moves in as the live site's, with its date and status", async () => {
+    await seedFormatOne();
+    // The new version waits for the Owner's approval; nothing of it runs before.
+    await boot(formsPlugin);
+    expect(loadedPlugins.bySlug(SLUG)).toBeUndefined();
+    await approveFormatTwo();
+    await boot(formsPlugin);
+    const listed = (await op(OWNER, "list_forms", {})) as {
+      forms: { slug: string; mail: string; fields: string[] }[];
+    };
+    expect(listed.forms).toEqual([
+      expect.objectContaining({
+        slug: FORM_SLUG,
+        // Saved before forms had a mail setting: the answers stay in Caelo.
+        mail: "notice",
+        fields: ["message (textarea, required)"],
+      }),
+    ]);
+    // The message sent on 1 October and marked read stays so.
+    const inbox = (await op(OWNER, "list_submissions", {})) as {
+      submissions: {
+        id: string;
+        form_slug: string;
+        page_id: string;
+        environment: string;
+        data: unknown;
+        status: string;
+        created_at: string;
+      }[];
+    };
+    expect(
+      inbox.submissions.map((s) => [
+        s.id,
+        s.form_slug,
+        s.page_id,
+        s.environment,
+        s.data,
+        s.status,
+        new Date(s.created_at).toISOString(),
+      ]),
+    ).toEqual([
+      [
+        OLD_ID,
+        FORM_SLUG,
+        PAGE_ID,
+        "live",
+        { message: "From the old inbox." },
+        "read",
+        "2026-10-01T12:00:00.000Z",
       ],
-    });
-
-    const ok = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: FORM_SLUG,
-        pageId: PAGE_ID,
-        data: { email: "alice@example.com", message: "hello!", topic: "sales" },
-      },
-    });
-    expect(ok.ok).toBe(true);
-    // A choice the form does not offer is refused, as on the gateway.
-    const offMenu = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { topic: "press" } },
-    });
-    expect(offMenu.ok).toBe(false);
-
-    const list = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { formSlug: FORM_SLUG },
-    });
-    if (!list.ok) throw new Error(list.error.message);
-    const submissions = (
-      list.value as {
-        submissions: Array<{ form_slug: string; status: string; page_id: string; data: object }>;
-      }
-    ).submissions;
-    expect(submissions).toHaveLength(1);
-    expect(submissions[0]).toMatchObject({
-      form_slug: FORM_SLUG,
-      status: "new",
-      page_id: PAGE_ID,
-      data: { email: "alice@example.com", message: "hello!", topic: "sales" },
-    });
-    // Nothing identifies the visitor on a submission (no column, no value).
-    expect(submissions[0]).not.toHaveProperty("visitor_id");
+    ]);
+    // Nothing waits outside any more, and a second load moves nothing twice.
+    const left = await as(PUBLIC_URL as string, (tx) =>
+      tx.unsafe(`SELECT count(*)::int AS n FROM "${SCHEMA}".form_submissions`),
+    );
+    expect(left).toEqual([{ n: 0 }]);
+    await boot(formsPlugin);
+    const again = (await op(OWNER, "list_submissions", {})) as { submissions: unknown[] };
+    expect(again.submissions).toHaveLength(1);
   });
 
-  it("save_forms after a change of the module replaces the registered fields", async () => {
-    await bootstrapForms();
+  it("save_forms stores the module's fields and mail setting, and a later save replaces them", async () => {
     const moduleId = await registerForm();
+    const listed = (await op(SYS, "list_forms", {})) as {
+      forms: { slug: string; moduleId: string; mail: string; fields: string[] }[];
+    };
+    expect(listed.forms).toEqual([
+      expect.objectContaining({
+        slug: FORM_SLUG,
+        moduleId,
+        mail: "answers",
+        fields: ["x (text)", "email (email)", "topic (select: sales)", "message (textarea)"],
+      }),
+    ]);
     const changed = await execute(registry, adapter, SYSTEM_CTX, "modules.update", {
       moduleId,
-      html: FORM_HTML.replace('<input name="secret">', '<input type="tel" name="phone" required>'),
+      html: FORM_HTML.replace(' data-form-mail="answers"', "").replace(
+        '<input name="x">',
+        '<input type="tel" name="phone" required>',
+      ),
     });
     if (!changed.ok) throw new Error(JSON.stringify(changed.error));
-    const saved = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "save_forms",
-      args: { moduleIds: [moduleId] },
+    expect(await op(SYS, "save_forms", { moduleIds: [moduleId] })).toMatchObject({
+      saved: [{ slug: FORM_SLUG, created: false, mail: "notice" }],
     });
-    if (!saved.ok) throw new Error(saved.error.message);
-    expect(saved.value).toMatchObject({ saved: [{ slug: FORM_SLUG, created: false }] });
-    const refused = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { secret: "x" } },
-    });
-    expect(refused.ok).toBe(false);
+    const after = (await op(SYS, "list_forms", {})) as { forms: { fields: string[] }[] };
+    expect(after.forms[0]?.fields[0]).toBe("phone (tel, required)");
   });
 
-  it("submit refuses an unregistered form slug, naming no slug", async () => {
-    await bootstrapForms();
-    const r = await runPluginOperation({
-      invocation: SYS,
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: { formSlug: "no-such-form", pageId: PAGE_ID, data: { x: "1" } },
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error.message).toContain("this form does not exist");
-    expect(r.error.message).not.toContain("no-such-form");
-  });
-
-  it("mark_read + archive flip status correctly", async () => {
-    await bootstrapForms();
-    await registerForm();
-    const sub = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { x: 1 } },
-    });
-    if (!sub.ok) throw new Error("submit failed");
-    const id = (sub.value as { submissionId: string }).submissionId;
-
-    const r1 = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "mark_read",
-      args: { submissionId: id },
-    });
-    expect(r1.ok).toBe(true);
-    const after1 = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: {},
-    });
-    if (!after1.ok) return;
-    expect(
-      (after1.value as { submissions: Array<{ status: string }> }).submissions[0]?.status,
-    ).toBe("read");
-
-    const r2 = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "archive",
-      args: { submissionId: id },
-    });
-    expect(r2.ok).toBe(true);
-    const after2 = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { status: "archived" },
-    });
-    if (!after2.ok) return;
-    expect(
-      (after2.value as { submissions: Array<{ status: string }> }).submissions[0]?.status,
-    ).toBe("archived");
-  });
-
-  it("set_submission_status (the AI tool's op) changes many rows and validates input", async () => {
-    await bootstrapForms();
-    const sys = { origin: "system" as const, actorId: "00000000-0000-0000-0000-000000000000" };
-    await registerForm();
-    const ids: string[] = [];
-    for (const n of [1, 2]) {
-      const sub = await runPluginOperation({
-        invocation: sys,
-        pluginSlug: "forms",
-        operationName: "submit",
-        args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { n } },
-      });
-      if (!sub.ok) throw new Error("submit failed");
-      ids.push((sub.value as { submissionId: string }).submissionId);
-    }
-    const r = await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "forms",
-      operationName: "set_submission_status",
-      args: { submissionIds: ids, status: "archived" },
-    });
-    expect(r.ok).toBe(true);
-    const archived = await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { status: "archived" },
-    });
-    if (!archived.ok) throw new Error("list failed");
-    expect((archived.value as { submissions: unknown[] }).submissions).toHaveLength(2);
-
-    const bad = await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "forms",
-      operationName: "set_submission_status",
-      args: { submissionIds: ids, status: "deleted" },
-    });
-    expect(bad.ok).toBe(false);
-
-    // One unknown id refuses the whole batch: nothing moves to `read`.
-    const partial = await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "forms",
-      operationName: "set_submission_status",
-      args: { submissionIds: [...ids, crypto.randomUUID()], status: "read" },
-    });
-    expect(partial.ok).toBe(false);
-    const read = await runPluginOperation({
-      invocation: sys,
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { status: "read" },
-    });
-    if (!read.ok) throw new Error("list failed");
-    expect((read.value as { submissions: unknown[] }).submissions).toHaveLength(0);
-  });
-
-  it("cross-plugin isolation: another plugin can't read forms data", async () => {
-    const otherPlugin = definePlugin({
-      slug: "test-p12-other",
+  it("another plugin with a table of the same name sees none of it", async () => {
+    const tables: PluginTables = {
+      form_submissions: {
+        description: "Same name, another plugin.",
+        columns: { form_slug: "string", data: "jsonb" },
+        direction: { adminOnly: { draft: false } },
+        team: { insert: ["form_slug", "data"] },
+        indexes: [["form_slug"]],
+      },
+    };
+    const other = definePlugin<PluginContextTier1>({
+      slug: OTHER,
       version: "1.0.0",
       tier: 1,
-      schema: {
-        // Same shape, different schema — RLS should still isolate.
-        form_submissions: {
-          id: "uuid",
-          form_slug: "string",
-          page_id: "string",
-          locale: "string",
-          data: "jsonb",
-          status: "enum:new,read,archived,spam",
-          submitted_at: "timestamp",
-        },
-      },
-      tableKinds: { form_submissions: "visitor-state" },
+      manifestFormat: 2,
+      tables,
       operations: {
-        peek: async (ctx) => ctx.query.list("form_submissions", { limit: 100 }),
+        peek: async (ctx) =>
+          (ctx.adminQuery as NonNullable<typeof ctx.adminQuery>).list("form_submissions", {
+            limit: 100,
+          }),
       },
     });
-    await bootstrapPluginHost({
-      infra: { adapter, registry },
-      pluginsRoot: "/dev/null/unused",
-      systemActorId: SYSTEM_ACTOR_ID,
-      testPlugins: [{ definition: formsPlugin }, { definition: otherPlugin }],
-    });
-    await provisionSchemaFor("forms", formsPlugin.schema, formsPlugin.indexes?.schema);
-    await provisionSchemaFor("test-p12-other", otherPlugin.schema);
+    await boot(formsPlugin, other);
+    expect(
+      ((await op(OWNER, "list_submissions", {})) as { submissions: unknown[] }).submissions,
+    ).toHaveLength(1);
+    expect(await op(SYS, "peek", {}, OTHER)).toEqual([]);
+  });
 
-    // Forms plugin: create + submit one row.
-    await registerForm();
-    await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: { formSlug: FORM_SLUG, pageId: PAGE_ID, data: { secret: "value" } },
-    });
+  it("who gets the mails changes only in an approved call or on the admin page: the host refuses the rest", async () => {
+    const set = { items: [{ formSlug: FORM_SLUG, addresses: ["team@forms.test"] }] };
+    const notifications = async () =>
+      ((await op(OWNER, "list_form_notifications", {})) as { notifications: unknown[] })
+        .notifications;
+    // forms itself checks no origin (epic #1893): `form_notifications` is
+    // declared writes: "approved", and the host's storage handle refuses.
+    for (const origin of ["chat", "worker", "system"] as const) {
+      const r = await runPluginOperation({
+        // A chat acts for the Owner, who holds the tool's settings.write;
+        // the refusal comes before anything reads the chat's branch.
+        invocation:
+          origin === "chat"
+            ? {
+                origin,
+                actorId: OWNER_ID,
+                operatorActorId: OWNER_ID,
+                chatBranchId: crypto.randomUUID(),
+              }
+            : { origin, actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: SLUG,
+        operationName: "set_form_notifications",
+        args: set,
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error.message).toContain(
+          `"form_notifications" of plugin "forms" changes only with a person's decision`,
+        );
+        // The next step: the gated tool, and the panel by its title and address.
+        expect(r.error.message).toContain("Call set_form_notifications:");
+        expect(r.error.message).toContain('"Form submissions" (/plugins/forms/submissions)');
+        expect(r.error.message).toEndWith("Nothing was changed.");
+      }
+    }
+    expect(await notifications()).toEqual([]);
 
-    // Other plugin reading its own form_submissions table sees nothing.
-    const peek = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "test-p12-other",
-      operationName: "peek",
-      args: {},
+    await op({ origin: "approved", actorId: OWNER_ID }, "set_form_notifications", set);
+    expect(await notifications()).toEqual([
+      { formSlug: FORM_SLUG, addresses: ["team@forms.test"] },
+    ]);
+    await op(OWNER, "set_form_notifications_panel", {
+      formSlug: FORM_SLUG,
+      addresses: "desk@forms.test, team@forms.test",
     });
-    expect(peek.ok).toBe(true);
-    if (!peek.ok) return;
-    expect((peek.value as unknown[]).length).toBe(0);
+    expect(await notifications()).toEqual([
+      { formSlug: FORM_SLUG, addresses: ["desk@forms.test", "team@forms.test"] },
+    ]);
+    // A worker cannot stop them either; the Owner's row action can.
+    const stop = await runPluginOperation({
+      invocation: { origin: "worker", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: SLUG,
+      operationName: "clear_form_notifications",
+      args: { formSlug: FORM_SLUG },
+    });
+    expect(stop.ok).toBe(false);
+    await op(OWNER, "clear_form_notifications", { formSlug: FORM_SLUG });
+    expect(await notifications()).toEqual([]);
   });
 });

@@ -7,9 +7,15 @@
  * The log itself is personal data — when a browser decided, under which
  * id. So the AI never reads its rows: the statistics below return counts
  * only, and the raw export is the Owner's, through the admin panel.
+ *
+ * Epic #1893 — the rows are read from the admin twin of `consent_log`
+ * (manifest format 2): the gateway writes a decision into the public
+ * database and the admin collects it within the hour. Every row carries
+ * `environment`: `staging` rows are decisions made on the staging site,
+ * test data the statistics never count.
  */
 
-import type { PluginQuery } from "@caelo-cms/plugin-sdk";
+import type { PluginAdminQuery } from "@caelo-cms/plugin-sdk";
 import { z } from "@caelo-cms/plugin-sdk";
 import type { CategoryRow } from "./categories.js";
 import { describeIssues } from "./tags.js";
@@ -46,9 +52,10 @@ export function describeConsentLog(retentionDays: number) {
     ],
     retentionDays,
     storage:
-      "In this site's own public database (cms_public, table plugin_consent_manager.consent_log) on the site's hosting — not sent to Caelo or any third party.",
+      "In this site's own databases on the site's hosting — not sent to Caelo or any third party. A decision is written to the public database and moved within the hour into the admin database (table plugin_consent_manager.consent_log), where only the Owner can read it.",
     deletion: [
       `Automatically after ${retentionDays} days by the daily retention job.`,
+      "Decisions made on the staging (test) site are test data and are deleted after 7 days.",
       "All records at once when the consent plugin is uninstalled (export first in the admin's consent panel — there is no recovery).",
     ],
     privacyPolicyText: `When you make a choice in our cookie banner, we store a record of it as proof of your consent: the date and time, the categories you accepted, the version of our consent policy and a random consent identifier that is also kept in the consent cookie in your browser, so that later changes to your choice can be matched to it. The record contains no IP address and no browser details. The record is kept on our own hosting for ${retentionDays} days and then deleted automatically. The legal basis is our legal obligation to be able to demonstrate consent (Art. 7(1) and Art. 6(1)(c) GDPR). You can change or withdraw your choice at any time through the cookie settings link on every page.`,
@@ -56,6 +63,9 @@ export function describeConsentLog(retentionDays: number) {
 }
 
 const statsArgs = z.object({ days: z.number().int().min(1).max(3650).optional() }).strict();
+
+/** Where a decision was made: the live site, or the staging site (test data). */
+const environment = z.enum(["live", "staging"]);
 
 /** A logged row as far as the statistics read it; anything else is not counted. */
 const loggedDecision = z.object({
@@ -79,10 +89,11 @@ const share = (n: number, total: number) => (total === 0 ? 0 : Math.round((n / t
  *
  * "Accept all" means every optional category the banner offers now was
  * granted; "reject all" means none was. The log has no count query, so
- * it is paged by `created_at` like the retention job does.
+ * it is paged by `created_at` like the retention job does. Only live
+ * decisions count: staging ones are the team's own test clicks.
  */
 export async function consentStats(
-  query: PluginQuery,
+  query: PluginAdminQuery,
   args: unknown,
   categories: ReadonlyArray<CategoryRow>,
   offered: ReadonlySet<string>,
@@ -103,6 +114,7 @@ export async function consentStats(
   let since = from.toISOString();
   for (;;) {
     const page = await query.list("consent_log", {
+      environment: "live",
       since,
       limit: PAGE,
       orderBy: "created_at",
@@ -111,7 +123,7 @@ export async function consentStats(
     let fresh = 0;
     let last: string | null = null;
     for (const raw of page) {
-      // cms_public rows are visitor-written (#635): only a row of the
+      // Collected rows stay visitor-written (#635): only a row of the
       // declared shape is counted.
       const row = loggedDecision.safeParse(raw);
       if (!row.success) {
@@ -193,7 +205,7 @@ export async function consentStats(
 
 /**
  * One CSV cell of the consent export. The rows are visitor-written
- * cms_public data (#635), and the file is meant to be opened in a
+ * data (#635), and the file is meant to be opened in a
  * spreadsheet: every cell is quoted with its quotes doubled, and a value a
  * spreadsheet would run as a formula (=, +, -, @, tab, CR) is prefixed with
  * an apostrophe so it stays text.
@@ -208,8 +220,13 @@ const logPageArgs = z
   .object({
     before: z.string().datetime().optional(),
     limit: z.number().int().min(1).max(500).optional(),
+    /** The panel's Live/Test filter; absent = both. */
+    environment: environment.optional(),
   })
   .strict();
+
+/** `export_log`'s arguments: the panel's site filter, nothing else. */
+const exportArgs = z.object({ environment: environment.optional() }).strict();
 
 /** A logged decision as the Owner sees it. */
 const loggedRecord = z.object({
@@ -218,11 +235,14 @@ const loggedRecord = z.object({
   granted: z.array(z.string()),
   policy_version: z.number().int(),
   created_at: z.union([z.date(), z.string()]),
+  environment,
 });
 
 /** One decision, ready to show or export. */
 export interface ConsentRecord {
   readonly id: string;
+  /** `staging`: made on the staging site, test data. */
+  readonly environment: "live" | "staging";
   readonly recordedAt: string;
   readonly consentId: string;
   readonly policyVersion: number;
@@ -241,11 +261,12 @@ const millis = (at: Date | string) => new Date(at).getTime();
  * therefore cut before such a millisecond, and the cursor (`nextBefore`)
  * excludes exactly the milliseconds already shown.
  */
-export async function consentLogPage(query: PluginQuery, args: unknown) {
+export async function consentLogPage(query: PluginAdminQuery, args: unknown) {
   const parsed = logPageArgs.safeParse(args ?? {});
   if (!parsed.success) throw new Error(describeIssues("list_log", parsed.error));
   const limit = parsed.data.limit ?? 50;
   const raw = await query.list("consent_log", {
+    ...(parsed.data.environment ? { environment: parsed.data.environment } : {}),
     ...(parsed.data.before ? { before: parsed.data.before } : {}),
     limit: limit + 1,
     orderBy: "created_at",
@@ -254,7 +275,7 @@ export async function consentLogPage(query: PluginQuery, args: unknown) {
   const rows: ConsentRecord[] = [];
   let unreadable = 0;
   for (const r of raw) {
-    // cms_public rows are visitor-written (#635): shown only in the
+    // Collected rows stay visitor-written (#635): shown only in the
     // declared shape, and a row that does not fit is counted, not shown.
     const row = loggedRecord.safeParse(r);
     if (!row.success) {
@@ -263,6 +284,7 @@ export async function consentLogPage(query: PluginQuery, args: unknown) {
     }
     rows.push({
       id: row.data.id,
+      environment: row.data.environment,
       recordedAt: new Date(row.data.created_at).toISOString(),
       // Records written before the consent id existed carry none.
       consentId: row.data.consent_id ?? "",
@@ -299,17 +321,25 @@ const MAX_EXPORT_ROWS = 200_000;
 
 /**
  * The whole log as CSV, newest first — the evidence a DPO or an authority
- * asks for. Only the Owner reaches it (the admin panel's download).
+ * asks for. Only the Owner reaches it (the admin panel's download). Each
+ * line says where the decision was made: `staging` lines are test data
+ * from the staging site, not visitors' consent.
  */
-export async function consentLogCsv(query: PluginQuery) {
-  const lines = ["recorded_at,consent_id,policy_version,granted"];
+export async function consentLogCsv(query: PluginAdminQuery, rawArgs: unknown = {}) {
+  // The panel's download carries the filter its table shows (Live / Test data).
+  const args = exportArgs.parse(rawArgs ?? {});
+  const lines = ["recorded_at,environment,consent_id,policy_version,granted"];
   let before: string | undefined;
   let count = 0;
   for (;;) {
-    const page = await consentLogPage(query, { limit: 500, ...(before ? { before } : {}) });
+    const page = await consentLogPage(query, {
+      limit: 500,
+      ...(args.environment ? { environment: args.environment } : {}),
+      ...(before ? { before } : {}),
+    });
     for (const r of page.rows) {
       lines.push(
-        [r.recordedAt, r.consentId, String(r.policyVersion), r.granted.join(" ")]
+        [r.recordedAt, r.environment, r.consentId, String(r.policyVersion), r.granted.join(" ")]
           .map(csvCell)
           .join(","),
       );

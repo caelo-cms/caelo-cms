@@ -115,7 +115,11 @@ export function pageExclusion(
 /** Text sources that count: visible text, code and image descriptions. */
 const COUNTED_SOURCES = new Set(["text", "literal", "alt"]);
 
-/** Whether one text run can count at all (before its module's weighting). */
+/**
+ * Whether one text run can count at all (before its module's weighting).
+ * A plugin's page data (approved comments, a rating: a page-data region,
+ * `pluginSlug`) is the visitors' or the plugin's words, not the page's.
+ */
 export function textMayCount(t: PageOutputFacts["texts"][number]): boolean {
   return (
     t.pluginSlug === null &&

@@ -10,12 +10,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { adminGrantTarget, publicGrantTargets } from "@caelo-cms/plugin-sandbox";
 import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
-  publicGrantTargets,
-  schemaFromSpec,
-} from "@caelo-cms/plugin-sandbox";
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
+import type { PluginTableDecl, PluginTables } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -62,10 +62,18 @@ async function tablesIn(url: string): Promise<string[]> {
   }
 }
 
-const schema = {
-  locales: { code: "text", display_name: "text", is_default: "bool" },
-  glossary: { term: "text", translation: "text" },
+/** A publish-now table of these columns: it has an admin and an outside twin. */
+const publishedNow = (columns: Record<string, "text" | "bool">): PluginTableDecl => ({
+  description: "Published at once.",
+  columns,
+  direction: { publish: { when: "now", columns: Object.keys(columns) } },
+});
+const TABLES: PluginTables = {
+  locales: publishedNow({ code: "text", display_name: "text", is_default: "bool" }),
+  glossary: publishedNow({ term: "text", translation: "text" }),
 };
+const outsideSql = (tables: PluginTables = TABLES) =>
+  outsideTablesFromSpec({ target: LIVE_TARGET, pluginId: PLUGIN_ID, slug: SLUG, tables }).sql;
 
 beforeAll(async () => {
   adapters = Array.from(
@@ -81,15 +89,8 @@ afterAll(async () => {
 });
 
 describe("#1008 — concurrent plugin schema provisioning", () => {
-  it("cms_public: every instance succeeds and one schema results", async () => {
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(Object.keys(schema).map((t) => [t, "visitor-state" as const])),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema,
-      indexes: undefined,
-    });
+  it("outside twins: every instance succeeds and one schema results", async () => {
+    const emitted = { sql: outsideSql() };
     const results = await Promise.allSettled(
       adapters.map((a) => a.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql })),
     );
@@ -97,13 +98,13 @@ describe("#1008 — concurrent plugin schema provisioning", () => {
     expect(await tablesIn(PUBLIC_URL)).toEqual(["glossary", "locales"]);
   });
 
-  it("cms_admin: every instance succeeds and one schema results", async () => {
-    const emitted = adminSchemaFromSpec({
+  it("admin twins: every instance succeeds and one schema results", async () => {
+    const emitted = adminTablesFromSpec({
       target: ADMIN_TARGET,
       pluginId: PLUGIN_ID,
       slug: SLUG,
-      adminSchema: schema,
-      indexes: undefined,
+      tables: TABLES,
+      sources: [],
     });
     const results = await Promise.allSettled(
       adapters.map((a) => a.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: emitted.sql })),
@@ -113,14 +114,7 @@ describe("#1008 — concurrent plugin schema provisioning", () => {
   });
 
   it("re-provisioning the same SQL skips the DDL (no ACCESS EXCLUSIVE on a live table)", async () => {
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(Object.keys(schema).map((t) => [t, "visitor-state" as const])),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema,
-      indexes: undefined,
-    });
+    const emitted = { sql: outsideSql() };
     const first = adapters[0];
     if (!first) throw new Error("no adapter");
     // A concurrent reader holding a row lock-free SELECT open would block
@@ -146,18 +140,9 @@ describe("#1008 — concurrent plugin schema provisioning", () => {
   });
 
   it("a changed spec re-runs the DDL (additive evolution still applies)", async () => {
-    const evolved = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: {
-        locales: "visitor-state",
-        glossary: "visitor-state",
-        style_guides: "visitor-state",
-      },
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema: { ...schema, style_guides: { body: "text" } },
-      indexes: undefined,
-    });
+    const evolved = {
+      sql: outsideSql({ ...TABLES, style_guides: publishedNow({ body: "text" }) }),
+    };
     const first = adapters[0];
     if (!first) throw new Error("no adapter");
     await first.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: evolved.sql });
@@ -165,14 +150,7 @@ describe("#1008 — concurrent plugin schema provisioning", () => {
   });
 
   it("a dropped schema is re-created even when its digest was recorded", async () => {
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(Object.keys(schema).map((t) => [t, "visitor-state" as const])),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema,
-      indexes: undefined,
-    });
+    const emitted = { sql: outsideSql() };
     const first = adapters[0];
     if (!first) throw new Error("no adapter");
     await first.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });

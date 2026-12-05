@@ -125,7 +125,8 @@ describe("#394 — international-site skeleton on the foundation", () => {
       slug: "t394-rival",
       version: "0.1.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { noop: async () => ({}) },
       requestedCapabilities: ["url_slots"],
       urlContributions: [

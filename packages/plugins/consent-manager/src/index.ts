@@ -20,20 +20,23 @@
  * attributes, and a `consent_categories` list source (#447) the banner
  * module iterates. The AI writes the markup.
  *
- * ## Where the pieces live
+ * ## Where the pieces live (manifest format 2, ./tables.ts)
  *
- *   cms_admin  plugin_consent_manager.categories  — the four categories
- *              plugin_consent_manager.settings    — policy version, retention
- *   cms_public plugin_consent_manager.consent_log — proof of consent
+ *   categories, settings   — released with Publish live: the gateway checks
+ *                            a decision against them
+ *   module_guards, value_hosts, tags — the editors' draft
+ *   consent_log            — proof of consent: the gateway writes it into
+ *                            the public database, the admin collects it
  *
- * Consent records are the evidence half of the obligation, so they live
- * in cms_public where the gateway can write them on a visitor request,
- * and they outlive deactivation (uninstall drops the schema — export
+ * Consent records are the evidence half of the obligation. The gateway
+ * writes them on a visitor request; the admin collects them within the
+ * hour, and they outlive deactivation (uninstall drops the schema — export
  * first; see `export_log`). They are personal data, so the AI sees them
  * only as counts (`consent_stats`); the rows are the Owner's.
  */
 
 import {
+  BULK_WRITE_MAX,
   type ContentFeedCall,
   definePlugin,
   type ModuleDeferralSpec,
@@ -76,6 +79,7 @@ import {
   type SettingsRow,
   settingsOf,
 } from "./storage.js";
+import { CONSENT_TABLES } from "./tables.js";
 import { addTag, bakeTags, listTags, removeTag, updateTagsMany } from "./tag-ops.js";
 import { describeIssues, type TagRow } from "./tags.js";
 import { CONSENT_TOOLS } from "./tools.js";
@@ -300,10 +304,9 @@ async function seedDefaults(q: PluginAdminQuery): Promise<void> {
 
 export default definePlugin<PluginContextTier1>({
   slug: SLUG,
-  version: "0.3.0",
+  version: "0.4.0",
   tier: 1,
   requestedCapabilities: [
-    "cms_admin_schema",
     "chat_runner_tools",
     "cms_admin",
     "change_journal",
@@ -318,107 +321,16 @@ export default definePlugin<PluginContextTier1>({
     "client_assets",
   ],
 
-  /** Proof of consent. Written by the gateway on a visitor request. */
-  schema: {
-    consent_log: {
-      /** Random, from the consent cookie itself; see `describeConsentLog`. */
-      consent_id: "uuid",
-      granted: "jsonb",
-      policy_version: "int",
-      created_at: "timestamp",
-    },
-  },
+  manifestFormat: 2,
+  /**
+   * Epic #1893 — every table once, with its direction
+   * (docs/plugin-tables.md). The names are the format-1 names, so the
+   * loader's legacy step finds the rows an install already holds.
+   */
+  tables: CONSENT_TABLES,
 
   /** #1387 — the site's cookie declaration; no column here is personal or secret. */
   aiReadableTables: ["categories", "settings", "module_guards", "tags"],
-  adminSchema: {
-    categories: {
-      key: "string",
-      display_name: "string",
-      description: "text",
-      required: "bool",
-      position: "int",
-      created_at: "timestamp",
-    },
-    settings: {
-      policy_version: "int",
-      retention_days: "int",
-      placeholder_module_slug: "string",
-      /** Last change to the cookie declaration; the date the privacy page shows. */
-      declaration_updated_at: "timestamp",
-      /**
-       * #1269 — when `value_hosts` was first filled on main. Unused since
-       * #1843 (the content feed's full pass fills them); kept, as a column
-       * of an installed schema is never dropped by a release.
-       */
-      value_hosts_filled_at: "timestamp_nullable",
-      created_at: "timestamp",
-    },
-    /**
-     * One verdict per module that reaches a third party. `pending`
-     * means the scanner found a host nobody has ruled on yet — and a
-     * pending module is WITHHELD, because "we have not decided" and
-     * "it is fine" must not render the same.
-     */
-    module_guards: {
-      module_id: "ref:modules:cascade",
-      category_key: "string",
-      detected_hosts: "jsonb",
-      status: "enum:pending,gated,allowed",
-      decided_by: "string",
-      created_at: "timestamp",
-    },
-    /**
-     * #1269 — the third-party hosts in content values: one row per
-     * instance, key and host (value-hosts.ts), so a verdict reads no
-     * instance. An instance without an external URL has no row.
-     */
-    value_hosts: {
-      module_id: "uuid",
-      instance_id: "uuid",
-      key: "string",
-      host: "string",
-      created_at: "timestamp",
-    },
-    tags: {
-      name: "string",
-      vendor: "string",
-      category_key: "string",
-      script_src: "text",
-      inline_snippet: "text",
-      position: "enum:head,body_end",
-      /** Required for `necessary`; the audit trail for claiming a tag
-       *  may run before anyone is asked. */
-      justification: "text",
-      enabled: "bool",
-      /** Validated vendor ids (`{measurementId}`) a known vendor's code is built from. */
-      config: "jsonb",
-      /** `[{name, pattern?, lifetime, purpose}]` — declared, and deleted on withdrawal. */
-      cookies: "jsonb",
-      /** Recipient, seat, purpose, legal basis, third country, transfer basis, privacy URL. */
-      vendor_info: "jsonb",
-      /** Where it runs: path globs, page ids, template ids, locales. */
-      scope: "jsonb",
-      updated_at: "timestamp",
-      created_at: "timestamp",
-    },
-  },
-
-  /**
-   * #1292 — the consent log is paged and swept by time; guards are read
-   * by module (a `ref:` column, indexed by the host), by verdict and
-   * category, and paged by creation time; tags by name and category.
-   */
-  indexes: {
-    schema: { consent_log: [["created_at"]] },
-    adminSchema: {
-      settings: [["created_at"]],
-      categories: [["position"], ["created_at"]],
-      module_guards: [["status", "category_key"], ["created_at"]],
-      value_hosts: [["instance_id"], ["module_id"]],
-      tags: [["name"], ["category_key", "enabled"]],
-    },
-  },
 
   /** Only the record itself. Everything else is the Owner's. */
   publicOperations: [
@@ -450,7 +362,7 @@ export default definePlugin<PluginContextTier1>({
           {
             check: "equals-row",
             field: "policyVersion",
-            source: { table: "settings", of: "adminSchema" },
+            source: { table: "settings" },
             column: "policy_version",
             refusal:
               "record_consent: the policy version is not the current one; the visitor must be asked again",
@@ -458,7 +370,7 @@ export default definePlugin<PluginContextTier1>({
           {
             check: "all-in",
             field: "granted",
-            source: { table: "categories", of: "adminSchema" },
+            source: { table: "categories" },
             column: "key",
             refusal: "record_consent: unknown consent categories",
           },
@@ -476,21 +388,6 @@ export default definePlugin<PluginContextTier1>({
     policyVersion: { table: "settings", column: "policy_version" },
     strictness: ["functional", "analytics", "marketing"],
   },
-  /** #1332 — the proof of consent is an inbox: visitors write it, only the admin reads it. */
-  tableKinds: { consent_log: "inbox" },
-
-  /**
-   * What the API gateway may read of the private storage (#635): the
-   * current policy version (the consent rule + `record_consent`'s version
-   * check) and the category keys (`record_consent` rejects unknown ones).
-   * The gateway has no cms_admin login; the admin publishes exactly these
-   * columns into cms_public. Tags, guards and descriptions stay private.
-   */
-  visitorProjection: {
-    settings: ["policy_version"],
-    categories: ["key", "position"],
-  },
-
   /**
    * The banner iterates this instead of receiving markup from the
    * plugin, so it looks like the site it lives on. Placing that module
@@ -977,7 +874,7 @@ export default definePlugin<PluginContextTier1>({
     /** How visitors decide, in aggregate (#1131) — counts only, never a record. */
     consent_stats: async (ctx, args) => {
       const { categories, used } = await offeredCategories(ctx);
-      return consentStats(ctx.query, args, categories, used);
+      return consentStats(adminQueryOf(ctx), args, categories, used);
     },
 
     /**
@@ -994,10 +891,10 @@ export default definePlugin<PluginContextTier1>({
      * No AI tool reaches it: the rows are personal data, so only the
      * Owner exports them, from the admin panel.
      */
-    export_log: async (ctx) => consentLogCsv(ctx.query),
+    export_log: async (ctx, args) => consentLogCsv(adminQueryOf(ctx), args),
 
     /** One newest-first page of the log for the Owner's consent panel. */
-    list_log: async (ctx, args) => consentLogPage(ctx.query, args),
+    list_log: async (ctx, args) => consentLogPage(adminQueryOf(ctx), args),
 
     /** The settings the Owner edits in the consent panel. */
     get_settings: async (ctx) => {
@@ -1035,14 +932,15 @@ export default definePlugin<PluginContextTier1>({
       // Oldest first, a batch at a time, until the oldest remaining
       // record is inside the window. A single capped pass per day never
       // caught up on a site recording more decisions than the cap.
-      const batch = 1000;
+      // Both environments: staging records go after 7 days anyway.
+      const batch = BULK_WRITE_MAX;
       let deleted = 0;
       for (;;) {
-        const oldest = (await ctx.query.list("consent_log", {
-          limit: batch,
-          orderBy: "created_at",
-          orderDir: "asc",
-        })) as unknown as Array<{ id: string; created_at: string | Date }>;
+        const oldest = await q.list<string, { id: string; created_at: string | Date }>(
+          "consent_log",
+          { limit: batch, orderBy: "created_at", orderDir: "asc" },
+        );
+        const expired: string[] = [];
         let reachedWindow = false;
         for (const row of oldest) {
           // Compare instants, not strings. The driver hands back a Date
@@ -1057,9 +955,10 @@ export default definePlugin<PluginContextTier1>({
             reachedWindow = true;
             break;
           }
-          await ctx.query.delete("consent_log", row.id);
-          deleted += 1;
+          expired.push(row.id);
         }
+        if (expired.length > 0) await q.deleteMany("consent_log", expired);
+        deleted += expired.length;
         if (reachedWindow || oldest.length < batch) break;
       }
       return { deleted, cutoff: new Date(cutoff).toISOString() };
@@ -1117,10 +1016,12 @@ export default definePlugin<PluginContextTier1>({
           id: "log",
           title: "Consent log",
           description:
-            "Every decision, newest first: the proof of consent an authority or a data protection officer asks for.",
+            "Every decision, newest first: the proof of consent an authority or a data protection officer asks for. Decisions made on the staging site are test data and are deleted after 7 days.",
           operation: "list_log",
           rowsKey: "rows",
           rowKey: "id",
+          // Decisions made on the staging site show as test data (#1857).
+          environments: { arg: "environment" },
           emptyMessage: "No decisions recorded yet.",
           columns: [
             { key: "recordedAt", label: "Recorded", format: "datetime" },

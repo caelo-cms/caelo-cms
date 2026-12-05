@@ -241,9 +241,15 @@ export const SITE_SEARCH_CONFIG: Readonly<Record<string, ConfigFieldInput>> = {
     type: "bool",
     label: "Suggest what visitors search for",
     description:
-      "Counts submitted searches (text, language, day and number of results; no address, no visitor id, no cookie) and offers queries asked often (5 times on 3 days within 30 days, with results) once they are approved. Off: nothing is counted.",
+      "Counts submitted searches (text, language, day and number of results; no address, no visitor id, no cookie) and offers queries asked often (5 times on 3 days within 30 days, with results) once they are approved. Off: nothing is counted. A change reaches the staging site with the next Stage and the live site with the next Publish live.",
+    // Nothing the observer reads: the results page shows the switch through
+    // its page data, which every Stage builds anyway.
     effect: "none",
     gate: "approval",
+    // The gateway's `record` reads the released value (onlyIf), so counting
+    // starts and stops with the release each site serves.
+    scope: "release",
+    visitorVisible: true,
     default: false,
   },
   popular_moderation: {

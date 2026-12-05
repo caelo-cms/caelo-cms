@@ -11,18 +11,33 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { manifestFromDefinition, type PluginDefinition } from "@caelo-cms/plugin-sdk";
+import {
+  manifestFromDefinition,
+  type PluginDefinition,
+  type PluginTables,
+} from "@caelo-cms/plugin-sdk";
 import { validateManifest } from "./index.js";
+
+/** One admin table with a draft, as a language plugin's variants are. */
+function variants(columns: Record<string, string>): PluginTables {
+  return {
+    variants: {
+      description: "Which page is which language's version.",
+      columns: columns as PluginTables[string]["columns"],
+      direction: { adminOnly: { draft: true } },
+    },
+  };
+}
 
 function resolver(extra: Record<string, unknown>) {
   return {
     slug: "reads-check",
     version: "0.0.1",
     tier: 2,
-    schema: {},
-    adminSchema: { variants: { page_id: "uuid", variant: "text", group_id: "text" } },
+    manifestFormat: 2,
+    tables: variants({ page_id: "uuid", variant: "text", group_id: "text" }),
     operations: ["resolve"],
-    requestedCapabilities: ["link_resolve", "cms_admin_schema"],
+    requestedCapabilities: ["link_resolve"],
     hasLinkResolve: true,
     ...extra,
   };
@@ -69,7 +84,7 @@ describe("linkResolveReads (#1729)", () => {
       }),
     );
     expect(hints).toHaveLength(4);
-    expect(hints[0]).toContain('"pages" is not one of the plugin\'s adminSchema tables (variants)');
+    expect(hints[0]).toContain('"pages" is not one of the plugin\'s tables (variants)');
     expect(hints[1]).toContain('"title" is not a column');
     expect(hints[2]).toContain('"variants.page"');
     expect(hints[3]).toContain('"pages.id"');
@@ -87,9 +102,9 @@ describe("linkResolveReads (#1729)", () => {
       slug: "reads-shipped",
       version: "0.0.1",
       tier: 1,
-      schema: {},
-      adminSchema: { variants: { page_id: "uuid" } },
-      requestedCapabilities: ["link_resolve", "cms_admin_schema"],
+      manifestFormat: 2,
+      tables: variants({ page_id: "uuid" }),
+      requestedCapabilities: ["link_resolve"],
       linkResolveOperation: "resolve",
       operations: { resolve: async () => ({ pages: {} }) },
     };

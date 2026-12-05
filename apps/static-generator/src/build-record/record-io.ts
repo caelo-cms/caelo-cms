@@ -140,21 +140,21 @@ export async function loadChanges(
 }
 
 /**
- * Review of #1927 — per plugin, one page of the record that carries its
- * region and is among `kept` (the sample's plugin strata); by the read-key
- * index, one lookup per plugin.
+ * One page of the record per key that reads it and is among `kept` (the
+ * sample's strata: per declared source, one page that shows it), by the
+ * read-key index, one lookup per key.
  */
-export async function placeholderPages(
+export async function readerPages(
   tx: TransactionRunner,
   targetId: string,
-  pluginIds: readonly string[],
+  keys: readonly ReadKey[],
   kept: ReadonlySet<string>,
 ): Promise<string[]> {
   const out: string[] = [];
-  for (const id of pluginIds) {
+  for (const key of [...new Set(keys)].sort()) {
     const rows = (await tx.execute(sql`
       SELECT page_id::text AS page_id FROM stage_page_deps
-      WHERE target_id = ${targetId}::uuid AND deps @> ${textArray([`placeholder:${id}`])}
+      WHERE target_id = ${targetId}::uuid AND deps @> ${textArray([key])}
       LIMIT 50
     `)) as unknown as { page_id: string }[];
     const keptHere = rows.map((r) => r.page_id).filter((p) => kept.has(p));

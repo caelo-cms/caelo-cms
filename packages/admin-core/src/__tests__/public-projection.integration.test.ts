@@ -8,9 +8,10 @@
  *     writer's own transaction (cms_admin migration 0281's triggers);
  *   - a drain republishes exactly those sections from the source of truth
  *     and consumes the outbox;
- *   - only the declared columns cross (site_settings: four, comments:
- *     approved only), and a plugin that stops being active loses its
- *     projected rows;
+ *   - only the declared columns cross (site_settings: four), and a plugin
+ *     that stops being active loses its projected rows;
+ *   - #1895 — a `comments` outbox row (the retired comment archive's
+ *     triggers) is consumed without publishing anything;
  *   - a publish never reads the published tables back: rows the public
  *     side forged there are simply replaced.
  */
@@ -63,37 +64,14 @@ async function outboxSections(): Promise<string[]> {
   return rows.map((r) => r.section);
 }
 
-let pageId = "";
-
 beforeAll(async () => {
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
   staging = stagingPublicAdapter(STAGING_URL);
-  pageId = await admin(async (tx) => {
-    // A seeded template exactly one page type lists, so the page-type
-    // trigger can default it. "LIMIT 1" alone picked whatever template the
-    // plan reached first, and under the query index gate (#1293) that was
-    // sometimes one of two page types' templates.
-    const [tpl] = (await tx`
-      SELECT t.id::text AS id FROM templates t
-       WHERE t.deleted_at IS NULL
-         AND (SELECT count(*) FROM page_types pt
-               WHERE pt.deleted_at IS NULL AND pt.chat_branch_id IS NULL
-                 AND pt.definition->'templates' ? t.id::text) = 1
-       ORDER BY t.slug LIMIT 1`) as { id: string }[];
-    const [page] = (await tx`
-      INSERT INTO pages (slug, title, template_id, current_path, page_type_confirmed)
-      VALUES (${`${P}-page`}, 'P', ${tpl?.id}::uuid, ${`/${P}-page`}, true) RETURNING id::text AS id`) as {
-      id: string;
-    }[];
-    return page?.id ?? "";
-  });
   await publishProjectionOnce(adapter, staging, { declarations: new Map() });
 });
 
 afterAll(async () => {
   await admin(async (tx) => {
-    await tx`DELETE FROM comment_archive WHERE page_id = ${pageId}::uuid`;
-    await tx`DELETE FROM pages WHERE id = ${pageId}::uuid`;
     await tx`DELETE FROM plugin_rate_limit_overrides WHERE plugin_slug = ${P}`;
   });
   await adapter.close();
@@ -137,29 +115,18 @@ describe("drain (#635)", () => {
     expect(rows).toEqual([{ per_visitor_max: 9 }]);
   });
 
-  it("publishes approved comments only, one by one as moderation changes them", async () => {
-    await admin(async (tx) => {
-      await tx`
-        INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-        VALUES (gen_random_uuid(), ${pageId}::uuid, 'Ada', 'yes', 'approved', now()),
-               (gen_random_uuid(), ${pageId}::uuid, 'Spam', 'no', 'spam', now())`;
-    });
-    const report = await drainProjectionOnce(adapter, staging);
-    expect(report.comments).toBe(2);
-    const published = (await pub(
-      async (tx) =>
-        await tx`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid`,
-    )) as { author_name: string }[];
-    expect(published).toEqual([{ author_name: "Ada" }]);
-
-    await admin(async (tx) => {
-      await tx`UPDATE comment_archive SET status = 'rejected' WHERE page_id = ${pageId}::uuid AND author_name = 'Ada'`;
-    });
-    await drainProjectionOnce(adapter, staging);
-    const after = (await pub(
-      async (tx) => await tx`SELECT 1 FROM published_comments WHERE page_id = ${pageId}::uuid`,
-    )) as unknown[];
-    expect(after).toEqual([]);
+  it("takes no comments row any more: the section went with core's comment archive (1076, #1895)", async () => {
+    let refused = "";
+    try {
+      await admin(async (tx) => {
+        await tx`INSERT INTO public_projection_outbox (section, entity_id)
+                 VALUES ('comments', gen_random_uuid())`;
+      });
+    } catch (e) {
+      refused = String(e);
+    }
+    expect(refused).toContain("public_projection_outbox_section_check");
+    expect(await outboxSections()).toEqual([]);
   });
 
   it("publishes only the gateway columns of site_settings, plus the live origins (#1326)", async () => {
@@ -179,6 +146,15 @@ describe("drain (#635)", () => {
       "live_origins",
       // #1432 — held in cms_admin; a one-way copy for checking mail links.
       "mail_link_key",
+      // #1896 — the environment's mail settings (cms_public 1067): sender,
+      // SMTP server, caps and the address its mails link to. Never the
+      // sending key, which the gateway reads from its own file.
+      "mail_from",
+      "mail_smtp",
+      "mail_per_recipient_per_day",
+      "mail_site_per_hour",
+      "mail_team_per_hour",
+      "mail_site_url",
     ]);
   });
 });
@@ -188,7 +164,7 @@ describe("one way only (#635, adversarial)", () => {
     await pub(async (tx) => {
       await tx`INSERT INTO published_rate_limits VALUES ('forged', 'op', 100000, 1)`;
     });
-    await publishProjectionOnce(adapter, staging, { declarations: new Map(), comments: false });
+    await publishProjectionOnce(adapter, staging, { declarations: new Map() });
     const forged = (await pub(
       async (tx) => await tx`SELECT 1 FROM published_rate_limits WHERE plugin_slug = 'forged'`,
     )) as unknown[];
@@ -350,7 +326,7 @@ describe("the plugins section (#635 review)", () => {
       await admin(async (tx) => {
         await tx`DELETE FROM plugins WHERE id = ${pluginId}::uuid`;
       });
-      await publishProjectionOnce(adapter, staging, { declarations: new Map(), comments: false });
+      await publishProjectionOnce(adapter, staging, { declarations: new Map() });
     }
   });
 });
@@ -786,70 +762,6 @@ describe("no admin transaction is open while the public databases are written (#
     };
     return { real, slow, reachedWrite, resume: () => resume() };
   }
-
-  async function addComment(author: string, status: string): Promise<void> {
-    await admin(async (tx) => {
-      await tx`
-        INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-        VALUES (gen_random_uuid(), ${pageId}::uuid, ${author}, 'c', ${status}, now())`;
-    });
-  }
-  async function setStatus(author: string, status: string): Promise<void> {
-    await admin(async (tx) => {
-      await tx`UPDATE comment_archive SET status = ${status} WHERE page_id = ${pageId}::uuid AND author_name = ${author}`;
-    });
-  }
-  async function publishedAuthors(url: string): Promise<string[]> {
-    const rows = (await onDb(
-      url,
-      async (tx) =>
-        await tx`SELECT author_name FROM published_comments WHERE page_id = ${pageId}::uuid ORDER BY author_name`,
-    )) as { author_name: string }[];
-    return rows.map((r) => r.author_name);
-  }
-
-  it("comments are versioned one by one: a newer publish of other comments keeps an older one's", async () => {
-    await addComment("Older", "approved");
-    const a = stalledPublisher();
-    const older = drainPublicProjection(a.slow);
-    await a.reachedWrite;
-    // A newer publish carries a different comment only: A's row is not in
-    // its batch (as when A's batch ended at the 5,000-row limit and B's
-    // started after it).
-    await addComment("Newer", "approved");
-    await admin(async (tx) => {
-      await tx`DELETE FROM public_projection_outbox
-               WHERE section = 'comments'
-                 AND entity_id IN (SELECT id FROM comment_archive
-                                   WHERE page_id = ${pageId}::uuid AND author_name = 'Older')`;
-    });
-    await drainPublicProjection(a.real, { lockWait: { waitMs: 5_000 } });
-    a.resume();
-    await older;
-    for (const url of [PUBLIC_URL as string, STAGING_URL as string]) {
-      expect(await publishedAuthors(url)).toEqual(["Newer", "Older"]);
-    }
-    expect(await outboxSections()).toEqual([]);
-  });
-
-  it("an older read does not bring back a comment a newer publish took down", async () => {
-    await addComment("Moderated", "approved");
-    await drainPublicProjection(projectionDatabases(adapter, staging));
-    await setStatus("Moderated", "spam");
-    const a = stalledPublisher();
-    // A reads the spam verdict... then the comment is approved again and
-    // rejected once more, each published by a newer read.
-    await setStatus("Moderated", "approved");
-    const older = drainPublicProjection(a.slow);
-    await a.reachedWrite;
-    await setStatus("Moderated", "rejected");
-    await drainPublicProjection(a.real, { lockWait: { waitMs: 5_000 } });
-    a.resume();
-    await older;
-    for (const url of [PUBLIC_URL as string, STAGING_URL as string]) {
-      expect(await publishedAuthors(url)).not.toContain("Moderated");
-    }
-  });
 
   it("a unit a previous-release publisher wrote after this read is left alone, and stays queued", async () => {
     await setRateLimit(61);

@@ -3,6 +3,7 @@
   import { Layers } from "lucide-svelte";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -64,7 +65,25 @@
                     {m.slug}
                   </a>
                 </TableCell>
-                <TableCell>{m.displayName}</TableCell>
+                <TableCell>
+                  {m.displayName}
+                  {@const origin = data.origins[m.id]}
+                  {#if origin}
+                    <Badge variant="secondary" class="ml-2" title={`Copied from the template "${origin.template}"`}>
+                      From {origin.plugin}
+                    </Badge>
+                    {#if origin.updateOffered}
+                      <Badge
+                        variant="outline"
+                        class="ml-1"
+                        data-testid="module-update-offered"
+                        title="The plugin now ships another version of this template. Your copy is not changed; ask the AI to compare and adapt it."
+                      >
+                        Update offered
+                      </Badge>
+                    {/if}
+                  {/if}
+                </TableCell>
                 <TableCell class="text-muted-foreground">{m.updatedAt.slice(0, 10)}</TableCell>
               </TableRow>
             {/each}

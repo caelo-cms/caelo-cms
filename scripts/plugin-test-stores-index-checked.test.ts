@@ -18,6 +18,8 @@
  *   third argument of `indexCheckedQuery(…)`;
  * - an assignment to `<something>.list`, which would replace a checked
  *   `list` after the fact.
+ * A `list` whose value is a string is a format-2 table's list column
+ * (`{ list: "email", max: 5 }`, docs/plugin-tables.md), not a store.
  * A fake that is not a store (another handle with a `list`), or a store
  * wrapped where it is handed out, is allowed with a reason below.
  */
@@ -34,10 +36,6 @@ const PLUGINS = resolve(REPO_ROOT, "packages/plugins");
 const ALLOWED: Record<string, string> = {
   "packages/plugins/consent-manager/src/render-hooks.test.ts: { list: async () => [] }":
     "the visitor's consent purposes (ctx.consentPurposes), not a store",
-  "packages/plugins/newsletter/src/send-runs.test.ts: {":
-    "FakeStore.handle(): every handle it gives out is wrapped where the harness hands it to the plugin (query, adminQuery)",
-  "packages/plugins/newsletter/src/send-runs.test.ts: {\n      ...admin,":
-    "overrides list() of a handle wrapped in indexCheckedQuery and delegates to it",
 };
 
 function testFiles(dir: string, out: string[] = []): string[] {
@@ -53,11 +51,11 @@ function testFiles(dir: string, out: string[] = []): string[] {
 const isListName = (name: ts.PropertyName | undefined): boolean =>
   name !== undefined && (ts.isIdentifier(name) || ts.isStringLiteral(name)) && name.text === "list";
 
-/** Does this object literal define a `list` member? */
+/** Does this object literal define a `list` member (not a list column's element type)? */
 function definesList(node: ts.ObjectLiteralExpression): boolean {
   return node.properties.some(
     (p) =>
-      (ts.isPropertyAssignment(p) ||
+      ((ts.isPropertyAssignment(p) && !ts.isStringLiteralLike(p.initializer)) ||
         ts.isMethodDeclaration(p) ||
         ts.isShorthandPropertyAssignment(p)) &&
       isListName(p.name),
@@ -126,15 +124,21 @@ describe("#1536 — shipped plugins' test stores apply the host's read rule", ()
     expect(uncheckedStores("q.list = async () => rows;")).toEqual(["q.list = async () => rows"]);
   });
 
+  it("does not take a format-2 list column for a store", () => {
+    expect(
+      uncheckedStores('const t = { columns: { addresses: { list: "email", max: 5 } } };'),
+    ).toEqual([]);
+  });
+
   it("accepts a store handed to indexCheckedQuery, also through a cast", () => {
     expect(
       uncheckedStores(
-        'const q = indexCheckedQuery(plugin, "adminSchema", {\n  list: async () => rows,\n});',
+        'const q = indexCheckedQuery(plugin, "tables", {\n  list: async () => rows,\n});',
       ),
     ).toEqual([]);
     expect(
       uncheckedStores(
-        'const q = indexCheckedQuery(plugin, "schema", { list: async () => rows } as unknown as Q);',
+        'const q = indexCheckedQuery(plugin, "outside", { list: async () => rows } as unknown as Q);',
       ),
     ).toEqual([]);
     // A call to list() is a read, not a definition.

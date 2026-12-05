@@ -40,6 +40,7 @@ import { mergeBranchRedirectChanges } from "../../redirects/lifecycle.js";
 import { applyPageSeoState } from "../../seo/page-seo.js";
 import {
   emitSnapshot,
+  moduleOriginSet,
   parseAndUpgradeListState,
   parseAndUpgradeListTypeState,
   parseAndUpgradeModuleState,
@@ -945,7 +946,7 @@ export async function mergeWindowToMain(
             css = ${e.state.css},
             js = ${e.state.js},
             fields = ${JSON.stringify(e.state.fields)}::text::jsonb,
-            deleted_at = ${e.state.deletedAt ? sql`now()` : sql`NULL`},
+            deleted_at = ${e.state.deletedAt ? sql`now()` : sql`NULL`},${moduleOriginSet(e.state.origin)}
             chat_branch_id = NULL,
             updated_at = now()
         WHERE id = ${e.entityId}::uuid

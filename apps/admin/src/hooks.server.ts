@@ -29,13 +29,12 @@ import { resolve as resolvePath } from "node:path";
 import {
   assertDurableMediaRoot,
   bootstrapPluginBatchTriggers,
-  buildEmailTransport,
   configureMcpBridge,
   configurePluginUninstallFinalizer,
   configureProviderResolver,
+  createAdminMailSender,
   createGatewayRefresher,
   createPublicProjectionPublisher,
-  type EmailConfigRow,
   generateKekHex,
   getActiveProvider,
   getMediaStorage,
@@ -56,14 +55,14 @@ import {
 } from "@caelo-cms/admin-core";
 import {
   bootstrap as bootstrapPluginHost,
-  dropPluginPublicSchemas,
-  type EmailTransport,
+  dropPluginOutsideSchemas,
   ensureChangeConsumers,
   ensureDevSignedManifests,
   holdRuntimeHeartbeat,
   hostInstanceId,
   type AIProvider as PluginHostAIProvider,
   pluginHostRequestStart,
+  registerOperationHook,
 } from "@caelo-cms/plugin-host";
 import { execute, withBranchVisibilityScope } from "@caelo-cms/query-api";
 import { type ExecutionContext, servableRedirectTargetIssue } from "@caelo-cms/shared";
@@ -164,21 +163,6 @@ async function bootPluginHost(): Promise<void> {
   // model); it throws when nothing is configured so plugin authors can
   // decide whether to surface or fail soft.
   const aiProvider: PluginHostAIProvider | undefined = makePluginTextProvider();
-  // #1337 — the transport behind an admin-side ctx.email.send (an approved
-  // newsletter campaign), built from email_config on every send so a
-  // configuration change takes effect without a restart. Without one the
-  // send fails with the setup step (the address never reaches a log).
-  const emailTransport = {
-    send: async (args: Parameters<EmailTransport["send"]>[0]) => {
-      const r = await execute(registry, adapter, SYSTEM_CTX, "email_config.get", {});
-      if (!r.ok) throw new Error(`email_config.get: ${JSON.stringify(r.error)}`);
-      const transport = buildEmailTransport((r.value as { config: EmailConfigRow }).config);
-      if (!transport) {
-        throw new Error("no mail transport is set up — configure one at Settings → Email");
-      }
-      return transport.send(args);
-    },
-  };
   // Resolve packages/plugins by walking up from cwd — import.meta.url
   // is useless here because the built SvelteKit output relocates this
   // module to build/server/chunks/, while dev serves it from src/.
@@ -202,9 +186,13 @@ async function bootPluginHost(): Promise<void> {
   configurePluginUninstallFinalizer({
     // #1329 — in both public databases.
     dropPublicSchema: (schemaName) =>
-      dropPluginPublicSchemas({ adapter, stagingAdapter }, schemaName),
+      dropPluginOutsideSchemas({ adapter, stagingAdapter }, schemaName),
     dropAdminSchema: (schemaName) => adapter.dropPluginAdminSchema({ schemaName }),
   });
+  // Epic #1893 part C — the declared mails the admin sends itself (a
+  // plugin's ctx.email.send({ mail }), the mails of an admin operation).
+  const declaredMail = createAdminMailSender({ registry, adapter });
+  registerOperationHook("mail", declaredMail.hook);
   const pluginsStarted = performance.now();
   const report = await bootstrapPluginHost({
     infra: {
@@ -217,8 +205,7 @@ async function bootPluginHost(): Promise<void> {
       imageProvider: makePluginImageProvider({ adapter, registry }),
       // #530 — originals of site media for plugins granted site_media_read.
       siteMediaBytes: (storageKey: string) => getMediaStorage().get(storageKey),
-      emailTransport,
-      // #1432 — the host and signing key of unsubscribe links, from cms_admin.
+      // #1432 — the key unsubscribe links are signed with, from cms_admin.
       mailLinks: async () => {
         const r = await execute(
           registry,
@@ -228,9 +215,11 @@ async function bootPluginHost(): Promise<void> {
           {},
         );
         if (!r.ok) throw new Error(`mail link config: ${JSON.stringify(r.error)}`);
-        return r.value as { origin: string | null; key: string | null };
+        // The admin's links open on the live site.
+        return { key: (r.value as { key: string | null }).key, environment: "live" };
       },
       lockPluginRow,
+      mailSender: declaredMail.sender,
     },
     pluginsRoot,
     systemActorId: SYSTEM_CTX.actorId,

@@ -50,10 +50,16 @@ function feedPlugin(
     slug,
     version: "0.1.0",
     tier: 1,
-    schema: {},
-    adminSchema: { page_index: { page_id: "text", title: "text" } },
-    indexes: { adminSchema: { page_index: [["page_id"]] } },
-    requestedCapabilities: ["cms_admin_schema", "page_output", ...extra],
+    manifestFormat: 2,
+    tables: {
+      page_index: {
+        description: "page index.",
+        columns: { page_id: "text", title: "text" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["page_id"]],
+      },
+    },
+    requestedCapabilities: ["page_output", ...extra],
     contentFeed: {
       operation: "feed",
       subscriptions: [
@@ -237,10 +243,16 @@ describe("#1843 — the measurement before activation", () => {
         slug,
         version: "0.1.0",
         tier: 1,
-        schema: {},
-        adminSchema: { verdicts: { module_id: "uuid", hosts: "int" } },
-        indexes: { adminSchema: { verdicts: [["module_id"]] } },
-        requestedCapabilities: ["cms_admin_schema", "cms_admin", "change_journal"],
+        manifestFormat: 2,
+        tables: {
+          verdicts: {
+            description: "verdicts.",
+            columns: { module_id: "uuid", hosts: "int" },
+            direction: { adminOnly: { draft: true } },
+            indexes: [["module_id"]],
+          },
+        },
+        requestedCapabilities: ["cms_admin", "change_journal"],
         contentFeed: {
           operation: "feed",
           subscriptions: [

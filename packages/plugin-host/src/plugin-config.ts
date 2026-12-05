@@ -35,6 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
+import type { HostTableIndexes, HostTables } from "@caelo-cms/plugin-sandbox/schema";
 import {
   applyConfigPatch,
   type ConfigEntityKind,
@@ -45,10 +46,9 @@ import {
   configValueSchema,
   entityConfigSchema,
   entityConfigValue,
+  MAX_EMAILS_LEAF_ADDRESSES,
   type PluginConfigSchema,
   type PluginEntityConfigSchema,
-  type PluginIndexMap,
-  type PluginSchemaMap,
   patchedLeaves,
   pluginConfigSchema,
   pluginEntityConfigSchema,
@@ -61,6 +61,7 @@ import {
   type TransactionRunner,
 } from "@caelo-cms/query-api";
 import { EMBEDDING_MODELS, type ExecutionContext, ok } from "@caelo-cms/shared";
+import { MAIL_TEMPLATES_TABLE } from "@caelo-cms/shared/mail-release";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -74,6 +75,8 @@ import {
 export const CONFIG_TABLE = "caelo_config";
 /** Host-owned table of the per-entity configuration rows. */
 export const ENTITY_CONFIG_TABLE = "caelo_entity_config";
+/** Host-owned table of the site's mail template overrides (shared mail-release.ts). */
+export { MAIL_TEMPLATES_TABLE };
 
 const CONFIG_COLUMNS = {
   id: "uuid",
@@ -86,6 +89,13 @@ const ENTITY_COLUMNS = {
   entity_id: "text",
   values: "jsonb",
 } as const;
+
+/**
+ * Epic #1893 part C — the site's template overrides of a plugin's declared
+ * mails: one row per mail (`hostRowId("mail:<name>")`), `template` `{}`
+ * while the plugin's default applies. Branch-aware like the configuration.
+ */
+export const MAIL_TEMPLATE_COLUMNS = { id: "uuid", mail: "text", template: "jsonb" } as const;
 
 /** The namespace of the host's deterministic row ids (a random v4, fixed forever). */
 const NAMESPACE = "3d8e1f52-7c4b-4a3e-9b1d-5f2c6a7e8d90";
@@ -115,6 +125,8 @@ export interface ConfigDeclaration {
   readonly slug: string;
   readonly config?: unknown;
   readonly entityConfig?: unknown;
+  /** Epic #1893 part C — declared mails add the site's template overrides (mail/templates-store.ts). */
+  readonly mails?: unknown;
 }
 
 /** The parsed configuration schemas of a plugin (defaults filled in). */
@@ -131,10 +143,10 @@ export function parsedConfigOf(def: ConfigDeclaration): ParsedConfig {
   };
 }
 
-/** The host tables a plugin's admin schema gains for its configuration. */
+/** The host tables a plugin's admin schema gains for its configuration and its mails. */
 export function hostConfigTables(def: ConfigDeclaration): {
-  tables: PluginSchemaMap;
-  indexes: PluginIndexMap;
+  tables: HostTables;
+  indexes: HostTableIndexes;
 } {
   const tables: Record<string, Record<string, string>> = {};
   const indexes: Record<string, { columns: string[] }[]> = {};
@@ -143,21 +155,9 @@ export function hostConfigTables(def: ConfigDeclaration): {
     tables[ENTITY_CONFIG_TABLE] = { ...ENTITY_COLUMNS };
     indexes[ENTITY_CONFIG_TABLE] = [{ columns: ["entity_kind"] }];
   }
+  if (def.mails && typeof def.mails === "object" && Object.keys(def.mails).length > 0)
+    tables[MAIL_TEMPLATES_TABLE] = { ...MAIL_TEMPLATE_COLUMNS };
   return { tables, indexes };
-}
-
-/** The plugin's admin schema with the host tables added, for provisioning. */
-export function withHostConfigTables(
-  def: ConfigDeclaration,
-  adminSchema: PluginSchemaMap | undefined,
-  indexes: PluginIndexMap | undefined,
-): { adminSchema: PluginSchemaMap; indexes: PluginIndexMap | undefined } {
-  const host = hostConfigTables(def);
-  if (Object.keys(host.tables).length === 0) return { adminSchema: adminSchema ?? {}, indexes };
-  return {
-    adminSchema: { ...(adminSchema ?? {}), ...host.tables },
-    indexes: { ...(indexes ?? {}), ...host.indexes },
-  };
 }
 
 function schemaName(slug: string): string {
@@ -882,6 +882,8 @@ function allowedOf(field: ConfigLeaf["field"]): string {
     case "catalogModel":
       // #1650 — the ids, so the AI picks without a round-trip.
       return `an embedding model of the core catalog (${EMBEDDING_MODELS.map((m) => `${m.id}: ${m.label}`).join("; ")}), or null to search by words only`;
+    case "emails":
+      return `a list of at most ${MAX_EMAILS_LEAF_ADDRESSES} distinct e-mail addresses, [] for none`;
     case "map":
       return `per ${field.keys === "pageType" ? "page type slug" : field.keys === "language" ? "language tag" : "module id"}: ${allowedOf(field.value as ConfigLeaf["field"])}`;
   }

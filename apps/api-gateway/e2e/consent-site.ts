@@ -46,7 +46,6 @@ import {
   bootstrap,
   bootstrapDispatchOnly,
   localBuildPluginServices,
-  registerGatewayOperations,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
@@ -306,7 +305,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
   });
   await gatewayAdapter.verifyRoles();
   const gatewayRegistry = new OperationRegistry();
-  registerGatewayOperations(gatewayRegistry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   const gatewayReport = await bootstrapDispatchOnly({
@@ -395,9 +393,7 @@ try {
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
   });
-  await publishProjectionOnce(publisher, STAGING_ADAPTER, { comments: false }).finally(() =>
-    publisher.close(),
-  );
+  await publishProjectionOnce(publisher, STAGING_ADAPTER).finally(() => publisher.close());
   invalidateGatewaySettings();
 } catch (e) {
   server.stop(true);

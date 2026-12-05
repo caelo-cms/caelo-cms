@@ -7,9 +7,9 @@
  * Until default deny landed, every operation a plugin declared was
  * reachable by anyone through `POST /api/plugin/<slug>/<op>` — with the
  * plugin's full granted capabilities. Since #1332 a public operation is a
- * declared object, and dispatch enforces it before the handler runs: the
- * captcha it requires, its input schema, and the tables `ctx.query` may
- * touch. What a visitor reads of a failure is only what the handler worded
+ * declared object, and dispatch enforces it before the run: the captcha
+ * it requires, its input schema, and the tables the run may touch (epic
+ * #1893: the outside twins, on the gateway's public_role host). What a visitor reads of a failure is only what the handler worded
  * for them.
  *
  * The checks live in `runPluginOperation` rather than at the gateway
@@ -19,16 +19,18 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { registerAdminOps } from "@caelo-cms/admin-core";
-import { definePlugin, type PublicOperationDef, z } from "@caelo-cms/plugin-sdk";
+import { definePlugin, type PluginTables, type PublicOperationDef, z } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import fc from "fast-check";
+import { setHostInfra } from "./dispatch.js";
 import { bootstrap, type PluginHostInfra, resetPluginHost, runPluginOperation } from "./index.js";
 import { GENERIC_VISITOR_FAILURE } from "./public-contract.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
-if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
+const VISITOR_URL = process.env.PUBLIC_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_URL || !VISITOR_URL) throw new Error("DB URLs required");
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 const SLUG = "test-public-ops";
@@ -42,6 +44,7 @@ const VISITOR = {
 const NO_PROOF = { ...VISITOR, captcha: { enforced: true, proofVerified: false } };
 
 let adapter: DatabaseAdapter;
+let gateway: DatabaseAdapter;
 let infra: PluginHostInfra;
 
 async function wipe(): Promise<void> {
@@ -61,18 +64,32 @@ async function wipe(): Promise<void> {
   } finally {
     await sql.end();
   }
-  // What a run stored goes with the plugin.
-  const pub = new SQL(PUBLIC_URL as string);
-  try {
-    await pub.unsafe('DROP SCHEMA IF EXISTS "plugin_test_public_ops" CASCADE');
-  } finally {
-    await pub.end();
+  // What a run stored goes with the plugin, and its tables are provisioned anew.
+  for (const url of [ADMIN_URL, PUBLIC_URL] as string[]) {
+    const db = new SQL(url);
+    try {
+      await db.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe('DROP SCHEMA IF EXISTS "plugin_test_public_ops" CASCADE');
+        await tx.unsafe('DROP SCHEMA IF EXISTS "plugin_test_public_ops_code" CASCADE');
+        await tx.unsafe(
+          "DELETE FROM plugin_schema_provisions WHERE schema_name LIKE 'plugin_test_public_ops%'",
+        );
+      });
+    } finally {
+      await db.end();
+    }
   }
 }
 
 beforeAll(async () => {
   await wipe();
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
+  gateway = new DatabaseAdapter({
+    adminDatabaseUrl: null,
+    publicDatabaseUrl: VISITOR_URL,
+    expectedRoles: { admin: null, public: ["public_role"] },
+  });
   const registry = new OperationRegistry();
   registerAdminOps(registry);
   infra = { adapter, registry };
@@ -84,6 +101,7 @@ afterEach(async () => {
 
 afterAll(async () => {
   await adapter.close();
+  await gateway.close();
 });
 
 const noteInput = z.object({ text: z.string().min(1).max(100), stars: z.number().int() }).strict();
@@ -114,16 +132,30 @@ async function storedNotes(): Promise<{ text: string; stars: number }[]> {
   }
 }
 
+/** What visitors send (collected) and what the team publishes at once. */
+const TABLES = {
+  notes: {
+    description: "What visitors send.",
+    columns: { text: "string", stars: "int" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["text", "stars"] },
+    retention: { live: "30d" },
+    dailyCap: 1000,
+  },
+  secrets: {
+    description: "What the team publishes.",
+    columns: { value: "string" },
+    direction: { publish: { when: "now", columns: ["value"] } },
+  },
+} satisfies PluginTables;
+
 async function load(publicOperations?: PublicOperationDef[]): Promise<void> {
   const def = definePlugin({
     slug: SLUG,
     version: "0.1.0",
     tier: 1,
-    schema: {
-      notes: { text: "string", stars: "int" },
-      secrets: { value: "string" },
-    },
-    tableKinds: { notes: "visitor-state", secrets: "visitor-state" },
+    manifestFormat: 2,
+    tables: TABLES,
     ...(publicOperations ? { publicOperations } : {}),
     // #1340 — only admin-side code: no code answers a visitor.
     operations: { moderate: async () => ({ moderated: true }) },
@@ -163,14 +195,20 @@ const open = (name: string, extra: Partial<PublicOperationDef> = {}): PublicOper
   ...extra,
 });
 
-function call(operationName: string, args: unknown, visitorContext = VISITOR) {
-  return runPluginOperation({
-    invocation: { origin: "visitor", actorId: "visitor" },
-    pluginSlug: SLUG,
-    operationName,
-    args,
-    visitorContext,
-  });
+/** A visitor call as the gateway makes it, on its public_role host. */
+async function call(operationName: string, args: unknown, visitorContext = VISITOR) {
+  setHostInfra({ adapter: gateway, registry: infra.registry });
+  try {
+    return await runPluginOperation({
+      invocation: { origin: "visitor", actorId: "visitor" },
+      pluginSlug: SLUG,
+      operationName,
+      args,
+      visitorContext,
+    });
+  } finally {
+    setHostInfra(infra);
+  }
 }
 
 describe("visitor-facing dispatch", () => {
@@ -219,8 +257,8 @@ describe("visitor-facing dispatch", () => {
       slug: `${SLUG}-code`,
       version: "0.1.0",
       tier: 1,
-      schema: { notes: { text: "string", stars: "int" } },
-      tableKinds: { notes: "visitor-state" },
+      manifestFormat: 2,
+      tables: TABLES,
       publicOperations: [open("submit")],
       operations: { submit: async () => ({}) },
     });

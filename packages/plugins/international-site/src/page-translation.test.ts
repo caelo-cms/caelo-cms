@@ -260,7 +260,7 @@ describe("writePageTranslation", () => {
       statuses,
       ledger,
       deps: {
-        q: indexCheckedQuery(plugin, "adminSchema", {
+        q: indexCheckedQuery(plugin, "tables", {
           list: async (_t: string, filter: { anyOf: { page_id: string[] } }) =>
             filter.anyOf.page_id.flatMap((page_id) => {
               const locale_code = opts.languages?.[page_id];

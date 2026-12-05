@@ -65,7 +65,8 @@ const installed = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["cms_admin"],
   operations: { noop: async () => ({}) },
 });
@@ -74,7 +75,8 @@ const offeredRelease = definePlugin({
   slug: SLUG,
   version: "1.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["background_workers", "cms_admin"],
   operations: { noop: async () => ({}), added: async () => ({}) },
 });
@@ -83,7 +85,8 @@ const otherBuild = definePlugin({
   slug: SLUG,
   version: "1.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["background_workers", "cms_admin"],
   operations: { noop: async () => ({}), added: async () => ({}), unseen: async () => ({}) },
 });
@@ -93,10 +96,16 @@ const offeredFed = definePlugin({
   slug: SLUG,
   version: "1.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { page_index: { page_id: "text", title: "text" } },
-  indexes: { adminSchema: { page_index: [["page_id"]] } },
-  requestedCapabilities: ["cms_admin", "cms_admin_schema", "page_output"],
+  manifestFormat: 2,
+  tables: {
+    page_index: {
+      description: "page index.",
+      columns: { page_id: "text", title: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"]],
+    },
+  },
+  requestedCapabilities: ["cms_admin", "page_output"],
   contentFeed: {
     operation: "feed",
     subscriptions: [

@@ -4,8 +4,9 @@
  * Section pass of the template engine (`template-engine.ts`): every
  * `{{#name}}…{{/name}}` and `{{^name}}…{{/name}}`, list iteration with
  * entry scopes, `{{>recurse}}`, `{{>f}}` for an entry's embedded module,
- * dot access, a module `link` field's `{{f.href}}` and `{{page.*}}`
- * (epic #1107, `docs/lists.md` §8).
+ * dot access, a module `link` field's `{{f.href}}`, `{{page.*}}`
+ * (epic #1107, `docs/lists.md` §8) and windows over a list
+ * (`{{#L.first_N}}`, `{{#L.after_N}}`, epic #1893, `lists/windows.ts`).
  *
  * The template is tokenized ONCE and sections are matched with one stack
  * per name, so a children loop may repeat inside itself
@@ -25,6 +26,7 @@
 import { PAGE_KEY_TYPES, pageKeyUnknownMarker, pagePathUnknownMarker } from "./lists/page-paths.js";
 import {
   contextualPluginValue,
+  type PlaceholderContext,
   type PluginValueOrigin,
   pluginValueOf,
   pluginValueRefusedMarker,
@@ -37,6 +39,7 @@ import {
   plainValue,
 } from "./lists/resolve-values.js";
 import type { ScopeEntry, ScopeValue } from "./lists/scope.js";
+import { type ListWindow, listWindowOf, windowEntries } from "./lists/windows.js";
 import { pairSections } from "./section-pairs.js";
 import { placeholderContextAt, sectionTagsInMarkup } from "./template-contexts.js";
 import type { PlacedPluginValue } from "./template-verification.js";
@@ -192,6 +195,18 @@ interface RenderState {
   readonly dotPlugin?: PluginValueOrigin;
   /** The field the conditional over {@link dot} reads (#1748, named in a failure). */
   readonly dotField?: string;
+  /**
+   * Epic #1893 — the windows open around this point (`{{#L.after_N}}`):
+   * list name → the window's entries, and the depth of the entry chain the
+   * window opened at. Inside it `{{#L}}` iterates those entries.
+   */
+  readonly windows?: ReadonlyMap<string, WindowBinding>;
+}
+
+/** One open window ({@link RenderState.windows}). */
+interface WindowBinding {
+  readonly entries: readonly ScopeEntry[];
+  readonly depth: number;
 }
 
 /**
@@ -745,13 +760,24 @@ class SectionRenderer {
 
   private section(t: Token, block: Frame["block"], source: string, st: RenderState): string {
     const inverted = t.sigil === "^";
+    // Inside a window over this list, the list is the window's entries.
+    const windowed = this.windowed(t.name, st);
+    if (windowed !== null) {
+      if (inverted) return windowed.length === 0 ? this.body(block, st, null) : "";
+      return this.iterate(windowed, t.name, block, st);
+    }
+    const window = listWindowOf(t.name);
+    if (window !== null) {
+      const rendered = this.windowSection(window, inverted, block, source, st, t.start);
+      if (rendered !== null) return rendered;
+    }
     const v = this.lookup(t.name, st) ?? (t.name.includes(".") ? this.linkPath(t.name) : undefined);
     if (v !== undefined) {
       if ("missing" in v) return this.raw(source, this.unknownPath(t.name, st, v));
       return this.scopeSection(v, t.name, inverted, block, source, st);
     }
     if (t.name.includes(".")) return this.raw(source, this.notDeclared(t.name, st));
-    return this.moduleSection(t.name, inverted, block, source, st);
+    return this.moduleSection(t.name, inverted, block, source, st, t.start);
   }
 
   /** A section over a value found in the entry chain or `page`. */
@@ -786,6 +812,7 @@ class SectionRenderer {
     block: Frame["block"],
     source: string,
     st: RenderState,
+    openStart: number,
   ): string {
     const env = this.env;
     const field = env.fields.get(name);
@@ -796,6 +823,8 @@ class SectionRenderer {
       const plugin = env.lists?.pluginSource(name) ?? null;
       if (plugin !== null) {
         if (!plugin.ok) return this.raw(source, plugin.marker);
+        const region = this.regionSection(name, block, source, st, openStart);
+        if (region !== null) return region;
         if (inverted) return plugin.entries.length === 0 ? this.body(block, st, null) : "";
         return this.iterate(plugin.entries, name, block, st);
       }
@@ -807,18 +836,7 @@ class SectionRenderer {
       return env.renderModuleList(name, field);
     }
     if (field.kind === "list") {
-      if (!env.lists) return this.raw(source, `list-context-unavailable:${name}`);
-      const spec: ListFieldSpec = {
-        name: field.name,
-        listType: field.listType ?? "",
-        ...(field.bind !== undefined ? { bind: field.bind } : {}),
-        ...(field.list !== undefined ? { list: field.list } : {}),
-        ...(field.source !== undefined ? { source: field.source } : {}),
-        ...(field.default !== undefined ? { default: field.default } : {}),
-        ...(field.paginate !== undefined ? { paginate: field.paginate } : {}),
-      };
-      const value = Object.hasOwn(env.values, name) ? env.values[name] : undefined;
-      const res = env.lists.resolveField(spec, value, env.holder);
+      const res = this.resolveListField(name, field);
       if (!res.ok) return this.raw(source, res.marker);
       if (inverted) return res.entries.length === 0 ? this.body(block, st, null) : "";
       return this.iterate(res.entries, name, block, st);
@@ -845,6 +863,198 @@ class SectionRenderer {
     return this.body(block, st, dot, dotPlugin, name.toLowerCase());
   }
 
+  /** The entries of the module's `list` field `name`, resolved with its placement value. */
+  private resolveListField(
+    name: string,
+    field: SectionField,
+  ): { ok: true; entries: readonly ScopeEntry[] } | { ok: false; marker: string } {
+    const env = this.env;
+    if (!env.lists) return { ok: false, marker: `list-context-unavailable:${name}` };
+    const spec: ListFieldSpec = {
+      name: field.name,
+      listType: field.listType ?? "",
+      ...(field.bind !== undefined ? { bind: field.bind } : {}),
+      ...(field.list !== undefined ? { list: field.list } : {}),
+      ...(field.source !== undefined ? { source: field.source } : {}),
+      ...(field.default !== undefined ? { default: field.default } : {}),
+      ...(field.paginate !== undefined ? { paginate: field.paginate } : {}),
+    };
+    const value = Object.hasOwn(env.values, name) ? env.values[name] : undefined;
+    return env.lists.resolveField(spec, value, env.holder);
+  }
+
+  // ── Windows ──
+
+  /**
+   * The entries a window open around this point gives list `name`, or
+   * null when none does. An entry entered after the window opened answers
+   * its own keys first (a children list of the same name).
+   */
+  private windowed(name: string, st: RenderState): readonly ScopeEntry[] | null {
+    const w = st.windows?.get(name);
+    if (w === undefined) return null;
+    const head = (name.split(".")[0] as string).toLowerCase();
+    for (let k = st.chain.length - 1; k >= w.depth; k -= 1) {
+      if (st.chain[k]?.entry.get(head) !== undefined) return null;
+    }
+    return w.entries;
+  }
+
+  /**
+   * The whole list a window section `{{#L.after_N}}` cuts, as the section
+   * `{{#L}}` would iterate it here: an open window's, a list in the entry
+   * chain or `page`, a module `list` field, a plugin's list source. Null
+   * when `L` is no list (the name is then read as any dotted section is),
+   * a marker when the list fails.
+   */
+  private windowBase(
+    list: string,
+    st: RenderState,
+  ):
+    | { readonly entries: readonly ScopeEntry[]; readonly pluginSource: boolean }
+    | { readonly marker: string }
+    | null {
+    const bound = this.windowed(list, st);
+    if (bound !== null) return { entries: bound, pluginSource: false };
+    const v = this.lookup(list, st);
+    if (v !== undefined) {
+      if ("missing" in v) return null;
+      if (v.kind === "list") return { entries: v.entries, pluginSource: false };
+      return v.kind === "failed" ? { marker: v.marker } : null;
+    }
+    if (list.includes(".")) return null;
+    const field = this.env.fields.get(list);
+    if (field !== undefined) {
+      if (field.kind !== "list") return null;
+      const res = this.resolveListField(list, field);
+      return res.ok ? { entries: res.entries, pluginSource: false } : { marker: res.marker };
+    }
+    const plugin = this.env.lists?.pluginSource(list) ?? null;
+    if (plugin === null) return null;
+    return plugin.ok ? { entries: plugin.entries, pluginSource: true } : { marker: plugin.marker };
+  }
+
+  /**
+   * Epic #1893 — `{{#L.first_N}}` / `{{#L.after_N}}` (`lists/windows.ts`):
+   * the body once when the window holds entries (`{{^…}}`: when it holds
+   * none), with `{{#L}}` iterating the window inside. A window over a
+   * plugin's declared source at the top of the module becomes a page-data
+   * region like the source's own section. Null when `L` is no list.
+   */
+  private windowSection(
+    window: ListWindow,
+    inverted: boolean,
+    block: Frame["block"],
+    source: string,
+    st: RenderState,
+    openStart: number,
+  ): string | null {
+    const base = this.windowBase(window.list, st);
+    if (base === null) return null;
+    if ("marker" in base) return this.raw(source, base.marker);
+    if (base.pluginSource) {
+      const region = this.regionSection(window.list, block, source, st, openStart);
+      if (region !== null) return region;
+    }
+    const entries = windowEntries(base.entries, window);
+    if (entries.length > 0 === inverted) return "";
+    const windows = new Map(st.windows ?? []);
+    windows.set(window.list, { entries, depth: st.chain.length });
+    return this.range(block.from, block.to, block.textFrom, block.textTo, { ...st, windows });
+  }
+
+  /**
+   * Epic #1893 — a declared source's section as a page-data region
+   * (docs/plugin-page-data.md "Regions"): only at the top of the module
+   * (not inside another list's entry), only in element content, and only
+   * when everything in it that is not the source's own data can be frozen
+   * to its value now — a page property or site text, a module field's
+   * text. The recorder renders that frozen section on its own, as the
+   * plugin-data build renders it again later; null renders the section in
+   * place, as without regions.
+   */
+  private regionSection(
+    name: string,
+    block: Frame["block"],
+    source: string,
+    st: RenderState,
+    openStart: number,
+  ): string | null {
+    if (st.chain.length > 0 || st.dot !== null || this.pluginOnly) return null;
+    // Inside a window the section is part of the window's region, if any.
+    if (st.windows !== undefined && st.windows.size > 0) return null;
+    if (this.env.refusePluginValues !== undefined) return null;
+    const recorder = this.env.lists?.sourceRegion(name) ?? null;
+    if (recorder === null) return null;
+    const context = sectionContextAt(this.html, openStart, block.textTo);
+    if (context.kind !== "text" || !context.markup) return null;
+    const frozen = this.frozenSection(block, source, openStart, name, recorder.entryKeys, st);
+    if (frozen === null) return null;
+    const out = recorder.render(frozen.template);
+    if (out === null) return null;
+    for (const v of frozen.coreValues) this.coreValue(v.start, v.value, v.field);
+    this.env.missing.push(...out.missing);
+    return this.env.mkSentinel(out.key);
+  }
+
+  /**
+   * The section `source` with every tag that is not an entry key replaced
+   * by its value, or null when one cannot be frozen (a section or partial
+   * over something else, a plugin's value, a list, a value that holds
+   * template syntax or an internal reference). A section over the region's
+   * own source `name` (or a window of it) stays: the region's render reads
+   * the same entries.
+   */
+  private frozenSection(
+    block: Frame["block"],
+    source: string,
+    openStart: number,
+    name: string,
+    entryKeys: ReadonlySet<string>,
+    st: RenderState,
+  ): {
+    readonly template: string;
+    readonly coreValues: readonly { start: number; value: string; field: string }[];
+  } | null {
+    let template = this.html.slice(openStart, block.textFrom);
+    let cursor = block.textFrom;
+    let kept = 0;
+    const coreValues: { start: number; value: string; field: string }[] = [];
+    for (let i = block.from; i < block.to; i++) {
+      const t = this.tokens[i] as Token;
+      template += this.html.slice(cursor, t.start);
+      cursor = t.end;
+      const head = (t.name.split(".")[0] as string).toLowerCase();
+      const ownSection =
+        (t.sigil === "#" || t.sigil === "^" || t.sigil === "/") &&
+        (listWindowOf(t.name)?.list ?? t.name) === name;
+      if (entryKeys.has(head) || ownSection) {
+        template += this.html.slice(t.start, t.end);
+        kept += 1;
+        continue;
+      }
+      if (t.sigil !== "" && t.sigil !== "&") return null;
+      let value: string | null = null;
+      if (isContextHead(t.name)) {
+        const v = this.lookup(t.name, st);
+        if (v !== undefined && !("missing" in v) && v.kind === "text" && v.plugin === undefined) {
+          value = v.text;
+        }
+      } else if (!t.name.includes(".") && this.modulePluginValue(t.name) === null) {
+        value = this.env.moduleText?.(t.name.toLowerCase()) ?? null;
+      }
+      if (value === null || !freezable(value)) return null;
+      coreValues.push({ start: t.start, value, field: t.name.toLowerCase() });
+      template += value;
+    }
+    template += this.html.slice(cursor, openStart + source.length);
+    // Every `{{` left is the section's own or an entry key's: nothing else
+    // (a `{{.}}`, a stray tag) may reach the standalone render.
+    if ((template.match(/\{\{/g) ?? []).length !== kept + 2) return null;
+    if (/caelo(?::|-src)/.test(template)) return null;
+    return { template, coreValues };
+  }
+
   private body(
     block: Frame["block"],
     st: RenderState,
@@ -857,6 +1067,7 @@ class SectionRenderer {
       dot,
       ...(dot !== null && dotPlugin ? { dotPlugin } : {}),
       ...(dot !== null && dotField !== undefined ? { dotField } : {}),
+      ...(st.windows !== undefined ? { windows: st.windows } : {}),
     });
   }
 
@@ -876,11 +1087,40 @@ class SectionRenderer {
       const rendered = this.range(block.from, block.to, block.textFrom, block.textTo, {
         chain,
         dot: null,
+        ...(st.windows !== undefined ? { windows: st.windows } : {}),
       });
       out += entry.itemAttr === null ? rendered : stampListItem(rendered, entry.itemAttr);
     }
     return out;
   }
+}
+
+/**
+ * Epic #1893 — where a section stands: the context a value tag would have
+ * at its open tag. The contexts are worked out for value tags only, so the
+ * section's two tags are read as value tags of the same length (their
+ * sigil replaced by a letter).
+ */
+function sectionContextAt(html: string, openStart: number, closeStart: number): PlaceholderContext {
+  const sigilAt = (at: number): number => {
+    let i = at + 2;
+    while (html[i] === " " || html[i] === "\t" || html[i] === "\n") i += 1;
+    return i;
+  };
+  const a = sigilAt(openStart);
+  const b = sigilAt(closeStart);
+  const probe = `${html.slice(0, a)}x${html.slice(a + 1, b)}x${html.slice(b + 1)}`;
+  return placeholderContextAt(probe, openStart);
+}
+
+/**
+ * Epic #1893 — whether text can stand frozen in a region's stored
+ * template: no template syntax (it would be read as tags later), no
+ * internal reference (the re-render has no link resolver) and nothing
+ * shaped like a region marker.
+ */
+function freezable(text: string): boolean {
+  return !text.includes("{{") && !text.includes("}}") && !/caelo(?::|-src)/.test(text);
 }
 
 /**
@@ -953,6 +1193,9 @@ export function fieldPathProblems(
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i] as Token;
     const close = pairs.get(i);
+    // A window over a list renders its body once, at the module's level:
+    // its tags read the module, and its `{{#L}}` opens the entries.
+    if (close !== undefined && windowOverList(t.name, byName)) continue;
     if (close !== undefined) {
       // A section over no field of this module (a plugin list source,
       // `page.terms.*`) opens entries too.
@@ -978,6 +1221,21 @@ export function fieldPathProblems(
 
 /** The field kinds whose section opens entries, with keys of their own. */
 const ENTRY_SCOPE_KINDS: ReadonlySet<string> = new Set(["list", "module-list"]);
+
+/**
+ * Epic #1893 — whether section `name` is a window (`{{#L.after_N}}`) over
+ * something that may be a list: a `list` field, a name no field declares
+ * (a plugin's list source) or `page.*`. A window over any other field is
+ * a path that field cannot answer.
+ */
+function windowOverList(name: string, kinds: ReadonlyMap<string, string>): boolean {
+  const window = listWindowOf(name.toLowerCase());
+  if (window === null) return false;
+  if (isContextHead(window.list)) return true;
+  if (window.list.includes(".")) return false;
+  const kind = kinds.get(window.list);
+  return kind === undefined || kind === "list";
+}
 
 /** A value tag inside a list's section, at the depth of entries it reads ({@link sectionEntryTags}). */
 export interface EntryValueTag extends ModuleValueTag {
@@ -1033,6 +1291,42 @@ export function sectionEntryTags(
   return { tags, recurse };
 }
 
+/**
+ * Epic #1893 — how many times `html` writes an entry of list `name`, at
+ * most: a `{{#name}}` loop writes every entry, one inside a window
+ * (`{{#name.after_N}}`, `lists/windows.ts`) only the window's, so a
+ * `first_10` and an `after_10` together write each entry once. The write
+ * hint for a list rendered twice reads it (the Stage counts the page).
+ */
+export function listRenderCount(html: string, name: string): number {
+  const tokens = tokenize(html);
+  const pairs = matchSections(tokens);
+  const lower = name.toLowerCase();
+  // The windows the walk is inside, each with the entries it covers: [from, to).
+  const open: { readonly close: number; readonly from: number; readonly to: number }[] = [];
+  const ranges: (readonly [number, number])[] = [];
+  for (const [i, t] of tokens.entries()) {
+    while (open.length > 0 && i > (open[open.length - 1] as { close: number }).close) open.pop();
+    const close = pairs.get(i);
+    if (close === undefined || t.sigil !== "#") continue;
+    const outer = open[open.length - 1] ?? { from: 0, to: Number.POSITIVE_INFINITY };
+    const window = listWindowOf(t.name.toLowerCase());
+    if (window !== null && window.list === lower) {
+      const from = window.part === "first" ? outer.from : outer.from + window.count;
+      const to = window.part === "first" ? Math.min(outer.to, outer.from + window.count) : outer.to;
+      open.push({ close, from, to: Math.max(from, to) });
+    } else if (t.name.toLowerCase() === lower) {
+      ranges.push([outer.from, outer.to]);
+    }
+  }
+  const points = new Set(ranges.map(([from]) => from));
+  let most = 0;
+  for (const p of points) {
+    most = Math.max(most, ranges.filter(([from, to]) => from <= p && p < to).length);
+  }
+  return most;
+}
+
 /** #1748 — every `{{<head>.…}}` value tag of `html` (`site_text`, `page`), wherever it stands. */
 export function contextValueTags(html: string, head: "page" | "site_text"): ModuleValueTag[] {
   return tokenize(html)
@@ -1066,6 +1360,7 @@ export function moduleValueTags(
   if (tokens.length === 0) return [];
   const pairs = matchSections(tokens);
   const kindOf = (name: string) => (fields.get(name) ?? fields.get(name.toLowerCase()))?.kind;
+  const kindsByName = new Map([...fields].map(([n, f]) => [n.toLowerCase(), f.kind]));
   const out: ModuleValueTag[] = [];
   // The close token of every entry section the walk is inside, and of the
   // scalar conditionals (`{{#body}}…{{/body}}`), whose `{{.}}` and
@@ -1082,6 +1377,8 @@ export function moduleValueTags(
       conditionals.pop();
     }
     const close = pairs.get(i);
+    // A window renders its body once with the module's fields; its `{{#L}}` opens the entries.
+    if (close !== undefined && windowOverList(t.name, kindsByName)) continue;
     if (close !== undefined) {
       // An inverted section renders its body without entries: module fields.
       const kind = kindOf((t.name.split(".")[0] as string).toLowerCase());
@@ -1148,6 +1445,12 @@ export function undeclaredSectionsInMarkup(
     const close = pairs.get(i);
     if (close === undefined) continue;
     const name = t.name.toLowerCase();
+    // A window over a list field or a source is declared with its list;
+    // its body is the module's (its `{{#L}}` is checked as the list's).
+    const window = listWindowOf(name);
+    if (window !== null && (byName.get(window.list) === "list" || listSources.has(window.list))) {
+      continue;
+    }
     const head = name.split(".")[0] as string;
     const kind = byName.get(head);
     const source = kind === undefined && !name.includes(".") && listSources.has(name);

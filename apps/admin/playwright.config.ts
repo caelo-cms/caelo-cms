@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
 
 /**
@@ -53,6 +55,7 @@ export default defineConfig({
         "**/site-search-visitor.browser.ts",
         "**/site-assistant-visitor.browser.ts",
         "**/forms-visitor.browser.ts",
+        "**/comments-ratings-visitor.browser.ts",
         "**/consent-visitor-cookie.browser.ts",
         ...WORKFLOW_CHIP_SPECS,
       ],
@@ -92,6 +95,13 @@ export default defineConfig({
       testMatch: "**/forms-visitor.browser.ts",
       dependencies: ["site-assistant-visitor"],
     },
+    // Epic #1893 — the comments and ratings site releases the plugin
+    // registry too: after the forms site, alone.
+    {
+      name: "comments-ratings-visitor",
+      testMatch: "**/comments-ratings-visitor.browser.ts",
+      dependencies: ["forms-visitor"],
+    },
     // A new chat offers the workflow chips of the plugins activated most
     // recently, three at most. A spec that asserts a chip of the plugin it
     // just activated lost it whenever a parallel spec activated a plugin
@@ -100,11 +110,12 @@ export default defineConfig({
     // #1812 — the consent site's fixture builds the whole site (a build is
     // never partial), the pages other specs leave included; next to `main`
     // it would build their pages mid-change. After the others, it builds a
-    // database nothing else writes. Like the forms site above.
+    // database nothing else writes. Like the forms and the comments sites
+    // above.
     {
       name: "consent-visitor",
       testMatch: "**/consent-visitor-cookie.browser.ts",
-      dependencies: ["forms-visitor"],
+      dependencies: ["comments-ratings-visitor"],
     },
     {
       name: "workflow-chips",
@@ -203,6 +214,11 @@ export default defineConfig({
       // (lib/server/google-iap.ts). Test-only, ignored when
       // NODE_ENV=production.
       CAELO_E2E_GOOGLE_IAP: "1",
+      // Epic #1893 part C — Settings → Email stores the gateways' mail keys
+      // in these files, as on a self-hosted install
+      // (settings-email-gateway-mail.browser.ts reads them back).
+      CAELO_GATEWAY_MAIL_KEY_FILE: join(tmpdir(), "caelo-e2e-gateway-mail-live.json"),
+      CAELO_GATEWAY_MAIL_STAGING_KEY_FILE: join(tmpdir(), "caelo-e2e-gateway-mail-staging.json"),
     },
   },
 });

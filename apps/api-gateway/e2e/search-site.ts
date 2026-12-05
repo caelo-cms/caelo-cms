@@ -15,6 +15,12 @@
  * (`data-caelo-search-mode="hash"`, no `name` on the field), and
  * `/__test/requests` lists every page request the server saw, so a test
  * proves the query never reached it.
+ *
+ * Epic #1893 — the results pages carry what the build renders from the
+ * plugin's page data (the shipped "search-results" template): `/suche/`
+ * as with counting off (no marker, no popular query), `/suche-popular/`
+ * as with counting on and two approved queries, one per language; the
+ * field on `/start-popular/` searches there.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -252,6 +258,9 @@ const FORM = `<form data-caelo-search action="/suche/" role="search">
   <button type="submit">Suchen</button>
 </form>`;
 
+/** Epic #1893 — the field of a site whose results page offers popular queries. */
+const POPULAR_FORM = FORM.replace('action="/suche/"', 'action="/suche-popular/"');
+
 /** #1707 — the same form in hash mode: the query travels in the fragment only. */
 const HASH_FORM = `<form data-caelo-search data-caelo-search-mode="hash" action="/suche-hash/" role="search">
   <input type="search" data-caelo-search-input aria-label="Suche">
@@ -267,17 +276,31 @@ function page(body: string, form = FORM): Response {
 /** Every page request the server answered, as path and query (#1707). */
 const pageRequests: string[] = [];
 
-const RESULTS = `<main><section data-caelo-search-results>
+/**
+ * The results section as a Stage renders it from the page data: the
+ * counting marker and the approved popular queries in `extra`.
+ */
+const results = (extra: string) => `<main><section data-caelo-search-results>
   <p data-caelo-search-summary></p>
   <ol data-caelo-search-list></ol>
   <template data-caelo-search-hit><li><a data-field="link"><span data-field="title"></span></a><p data-field="snippet"></p></li></template>
   <button type="button" data-caelo-search-more hidden>Mehr</button>
-</section>
-<div data-caelo-plugin="site-search" data-page-id="x"><div data-caelo-search-popular data-counting="off" data-queries="{}" hidden></div></div></main>`;
+  ${extra}
+</section></main>`;
+
+/** Counting off: no marker, no popular query. */
+const RESULTS = results("<ul data-caelo-search-popular hidden></ul>");
+
+/** Counting on, one approved query per language. */
+const RESULTS_POPULAR = results(
+  '<span data-caelo-search-counting hidden></span><ul data-caelo-search-popular hidden><li data-lang="de">Preise Agentur</li><li data-lang="en">Agency prices</li></ul>',
+);
 
 function routes(pathname: string): Response {
   if (pathname === "/__test/requests") return Response.json(pageRequests);
   if (pathname === "/suche/") return page(RESULTS);
+  if (pathname === "/suche-popular/") return page(RESULTS_POPULAR, POPULAR_FORM);
+  if (pathname === "/start-popular/") return page("<main><h1>Start</h1></main>", POPULAR_FORM);
   if (pathname === "/suche-hash/")
     return page(`<a href="#main">Zum Inhalt</a>${RESULTS}`, HASH_FORM);
   if (pathname === "/start-hash/") return page("<main><h1>Start</h1></main>", HASH_FORM);
