@@ -9,11 +9,11 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { mediaOfPath, pixelDimension } from "@caelo-cms/plugin-host";
 import { AUDIT_FACT_LIMITS } from "@caelo-cms/plugin-sdk";
 import type { StagedPage } from "../check.js";
 import { siteHostsOf } from "../links-analysis.js";
 import { extractPageFacts } from "../page-facts.js";
-import { mediaOfPath, pixelDimension } from "../page-facts-collectors.js";
 
 const HOSTS = siteHostsOf(["http://s.test", "https://example.com"]);
 const HERO = "11111111-1111-4111-8111-111111111111";

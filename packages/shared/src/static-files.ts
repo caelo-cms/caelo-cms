@@ -105,6 +105,9 @@ const RESERVED_ROOT_FILES: ReadonlySet<string> = new Set([
   "cdn_manifest.json",
 ]);
 
+/** #1879 — the sitemap's parts, which the index names (`sitemap-pages[-<h>|-<hh>].xml`). */
+const SITEMAP_PART_FILE = /^sitemap-pages(?:-[0-9a-f]{1,2})?\.xml$/;
+
 /**
  * `/.well-known/` names the platform answers itself: remote MCP's OAuth
  * metadata (the load balancer routes `oauth-*` to the MCP-Auth-Proxy on gcp,
@@ -136,7 +139,10 @@ export function staticFilePathIssue(path: string): string | null {
   if (first.toLowerCase() === "api" || first.startsWith("_")) {
     return `"/${first}" is reserved for the site's own files and services; choose another folder`;
   }
-  if (segments.length === 1 && RESERVED_ROOT_FILES.has(first.toLowerCase())) {
+  if (
+    segments.length === 1 &&
+    (RESERVED_ROOT_FILES.has(first.toLowerCase()) || SITEMAP_PART_FILE.test(first.toLowerCase()))
+  ) {
     // #1706 — robots.txt has rules of its own: name where they are set.
     return first.toLowerCase() === "robots.txt"
       ? `"${path}" is written by every build from the site's robots.txt rules; change those instead (propose_set_site_seo robotsRules, or Settings → SEO)`

@@ -81,6 +81,8 @@ export type ComposeBlock = {
     fields?: ComposeField[];
     contentValues?: Record<string, unknown>;
     contentInstanceId?: string;
+    /** Review of #1927 — the instance a content variant replaced (a read, see preview-compose). */
+    sourceInstanceId?: string;
     nosnippet?: boolean;
   }[];
 };
@@ -142,7 +144,9 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
       js: r.js,
       fields: parseModuleFields(r.fields),
       contentValues: parseContentValues(r.content_values),
-      ...(r.variant ? {} : { contentInstanceId: r.content_instance_id }),
+      ...(r.variant
+        ? { sourceInstanceId: r.content_instance_id }
+        : { contentInstanceId: r.content_instance_id }),
       ...(r.nosnippet ? { nosnippet: true } : {}),
     });
     grouped.set(r.block_name, arr);

@@ -253,10 +253,17 @@ function walkStrings(value: unknown, visit: (s: string) => void): void {
     for (const v of Object.values(value)) walkStrings(v, visit);
 }
 
-/** A module field as the content-variants check reads it. */
+/**
+ * A module field as the content-variants point hands it over and its
+ * check reads it. A `list` field names its list type and binding (#1843),
+ * so a plugin reads a layout module's local list without asking core for
+ * the site's shared content first.
+ */
 export interface ContentVariantField {
   readonly name: string;
   readonly kind?: string;
+  readonly listType?: string;
+  readonly bind?: "local" | "shared" | "source";
 }
 
 /**

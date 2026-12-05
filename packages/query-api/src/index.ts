@@ -40,6 +40,11 @@ export { recordAudit, recordAuditFromCtx, SYSTEM_ACTOR_ID } from "./audit.js";
 /** #1392 — one branch-visibility memory per HTTP request (the admin opens it). */
 export { withBranchVisibilityScope } from "./branch-access.js";
 export {
+  currentCancellation,
+  OperationCancelledError,
+  withCancellation,
+} from "./cancellation.js";
+export {
   beginConsumerRebuild,
   type ChangeBatch,
   checkJournalMark,
@@ -51,6 +56,7 @@ export {
   consumerCursorContinuous,
   consumerRebuildCursor,
   consumerRebuildPending,
+  consumerRebuildState,
   currentJournalCursor,
   dropConsumers,
   executeWithCustomPlan,
@@ -62,11 +68,15 @@ export {
   type JournalCheck,
   type JournalFilter,
   type JournalMark,
+  journalHeadSql,
+  journalHorizonSql,
+  journalSeenBy,
   pollChanges,
   readChanges,
   registerConsumer,
   releaseConsumer,
   saveConsumerRebuildCursor,
+  snapshotCoversJournal,
   snapshotFollows,
   textArray,
   uuidArray,

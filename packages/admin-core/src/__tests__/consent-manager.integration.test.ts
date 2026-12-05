@@ -16,17 +16,33 @@ import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import {
   bootstrap,
   collectBuildAssets,
+  drainChangeConsumers,
   loadedPlugins,
   MAIN_RENDER,
+  type PluginClientAsset,
+  renderInvocation,
   resetPluginHost,
   resolveListSources,
+  resolveModuleDeferrals,
   resolveVisitorConsentRule,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { type ExecutionContext, pluginValueOf } from "@caelo-cms/shared";
+import { describeFeedWait, type ExecutionContext, pluginValueOf } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
+import { holdForFeed } from "../quality/feed-hold.js";
 import { registerAdminOps } from "../register.js";
+
+/**
+ * The build's consent data block as plain JSON text: the block escapes
+ * `<`, `/`, quotes and more so it stays inert in the page (#1929 review);
+ * parsed and written again, it reads as the value it carries.
+ */
+function plainData(assets: ReadonlyArray<PluginClientAsset>): string {
+  const data = assets.find((a) => a.kind === "data")?.content;
+  return data === undefined ? "" : JSON.stringify(JSON.parse(data));
+}
 
 /** Entries with their plugin values unwrapped (#1729: checked values stay the plugin's until they land). */
 function plainEntries<T extends { id: string; values: Readonly<Record<string, unknown>> }>(
@@ -142,6 +158,28 @@ async function call(operationName: string, args: unknown = {}) {
   });
 }
 
+/**
+ * What an instance woken by the journal does: the draft feed's drain, which
+ * runs the plugin's full pass first (#1843) and then its batches.
+ */
+async function drain(): Promise<void> {
+  const reports = await drainChangeConsumers({ adapter, registry });
+  for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+}
+
+/** The reason the render gate withholds a module for, as a render's chunk sees it (or undefined). */
+async function withheldFor(candidate: {
+  moduleId: string;
+  html: string;
+  css: string;
+  js: string;
+  fields: unknown[];
+  contentValues: unknown[];
+}): Promise<string | undefined> {
+  const resolved = await resolveModuleDeferrals([candidate as never], MAIN_RENDER);
+  return resolved.get(candidate.moduleId)?.reason;
+}
+
 async function policyVersion(): Promise<number> {
   const r = await call("consent_status");
   if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -228,6 +266,8 @@ beforeAll(async () => {
     testPlugins: [{ definition: consentPlugin }],
   });
   if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
+  // The content feed's full pass judges the modules the site already has.
+  await drain();
   pluginId = await sqlSystem(async (tx) => {
     const rows = (await tx.unsafe(
       `SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`,
@@ -390,7 +430,7 @@ describe("#451 — consent-manager", () => {
     expect(js?.content).not.toContain('"key":"functional"');
     expect(js?.content).not.toContain('"key":"analytics"');
     expect(js?.content).toContain('"policyVersion":1');
-    expect(js?.content).toContain("/api/plugin/consent-manager/record_consent");
+    expect(plainData(assets)).toContain("/api/plugin/consent-manager/record_consent");
     // Hidden before first paint, revealed by the runtime — the other
     // way round flashes the banner for everyone who already answered.
     expect(css?.content).toContain("[data-consent-banner]{display:none}");
@@ -500,7 +540,7 @@ describe("#451 — consent-manager", () => {
     expect(v.policyVersion).toBe(versionBefore + 1);
 
     const assets = await collectBuildAssets(MAIN_RENDER);
-    const js = assets.find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(assets);
     expect(js).toContain("googletagmanager.com/gtag/js?id=G-T451ABC");
     // Its cookies ride along so a withdrawal can delete them (#1136).
     expect(js).toContain('{"name":"_ga_","prefix":true}');
@@ -554,8 +594,7 @@ describe("#451 — consent-manager", () => {
     });
     if (!scoped.ok) throw new Error(JSON.stringify(scoped.error));
     expect(await policyVersion()).toBe(v0 + 1);
-    const js =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(await collectBuildAssets(MAIN_RENDER));
     // The page id is resolved to its path at build time (#1138).
     expect(js).toContain('"include":["/t451-page"]');
     expect(js).toContain('"locales":["de"]');
@@ -566,8 +605,7 @@ describe("#451 — consent-manager", () => {
       tags: [{ name: "GA4", scope: { templateIds: [templateId] } }],
     });
     if (!byTemplate.ok) throw new Error(JSON.stringify(byTemplate.error));
-    const js2 =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js2 = plainData(await collectBuildAssets(MAIN_RENDER));
     expect(js2).toContain('"include":["/t451-page"]');
 
     // An unknown page is refused at the call, not silently ignored.
@@ -646,8 +684,7 @@ describe("#451 — consent-manager", () => {
       if (!tag) throw new Error(`${NAME} is not listed`);
       return tag;
     };
-    const runtimeJs = async () =>
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const runtimeJs = async () => plainData(await collectBuildAssets(MAIN_RENDER));
 
     // The listing says what runs: the old code, shown, with the next step.
     const before = await listed();
@@ -745,14 +782,12 @@ describe("#451 — consent-manager", () => {
     if (!removed.ok) throw new Error(JSON.stringify(removed.error));
     // Removing only narrows what runs: nobody is asked again.
     expect(await policyVersion()).toBe(versionBefore);
-    const js =
-      (await collectBuildAssets(MAIN_RENDER)).find((a) => a.kind === "data")?.content ?? "";
+    const js = plainData(await collectBuildAssets(MAIN_RENDER));
     expect(js).not.toContain("googletagmanager.com");
   });
 
   it("withholds a module that reaches YouTube, and leaves a plain one alone", async () => {
-    const scan = await call("scan_modules");
-    if (!scan.ok) throw new Error(JSON.stringify(scan.error));
+    await drain();
 
     const listed = await call("list_embeds");
     if (!listed.ok) throw new Error(JSON.stringify(listed.error));
@@ -822,12 +857,7 @@ describe("#451 — consent-manager", () => {
     // Before any scan: the render-time gate judges the content itself.
     // Review of #456 — this module used to ship ungated until the
     // 5-minute cron scan had written a verdict for it.
-    const unscanned = await call("consent_deferrals", { modules: [unknownCandidate] });
-    if (!unscanned.ok) throw new Error(JSON.stringify(unscanned.error));
-    expect(
-      (unscanned.value as { deferrals: Record<string, { reason: string }> }).deferrals[unknownId]
-        ?.reason,
-    ).toBe("unclassified");
+    expect(await withheldFor(unknownCandidate)).toBe("unclassified");
 
     // No scan has recorded a verdict yet: list_embeds is read-only and
     // still reports what the gate does, and classify_embed records the
@@ -839,22 +869,14 @@ describe("#451 — consent-manager", () => {
     ).embeds.find((e) => e.moduleId === unknownId);
     expect(row?.status).toBe("pending");
 
-    const deferrals = await call("consent_deferrals", { modules: [unknownCandidate] });
-    if (!deferrals.ok) throw new Error(JSON.stringify(deferrals.error));
-    const d = (deferrals.value as { deferrals: Record<string, { reason: string }> }).deferrals;
     // Withheld, and the reason says WHY it is withheld — an editor
     // seeing "unclassified" knows there is a decision to make, which
     // "marketing" would have hidden.
-    expect(d[unknownId]?.reason).toBe("unclassified");
+    expect(await withheldFor(unknownCandidate)).toBe("unclassified");
 
     const decided = await call("classify_embed", { moduleId: unknownId, category: "functional" });
     if (!decided.ok) throw new Error(JSON.stringify(decided.error));
-    const after = await call("consent_deferrals", { modules: [unknownCandidate] });
-    if (!after.ok) throw new Error(JSON.stringify(after.error));
-    expect(
-      (after.value as { deferrals: Record<string, { reason: string }> }).deferrals[unknownId]
-        ?.reason,
-    ).toBe("functional");
+    expect(await withheldFor(unknownCandidate)).toBe("functional");
 
     // Rendering for everyone is not a classification: neither the old
     // `allow` flag nor a category every visitor is in gets past
@@ -877,20 +899,122 @@ describe("#451 — consent-manager", () => {
     expect(otherHosts.ok).toBe(false);
     const otherSlug = await call("allow_embed", { ...allowArgs, moduleSlug: "t451-video" });
     expect(otherSlug.ok).toBe(false);
-    const stillGated = await call("consent_deferrals", { modules: [unknownCandidate] });
-    if (!stillGated.ok) throw new Error(JSON.stringify(stillGated.error));
-    expect(
-      (stillGated.value as { deferrals: Record<string, { reason: string }> }).deferrals[unknownId]
-        ?.reason,
-    ).toBe("functional");
+    expect(await withheldFor(unknownCandidate)).toBe("functional");
 
     const allowed = await call("allow_embed", allowArgs);
     if (!allowed.ok) throw new Error(JSON.stringify(allowed.error));
-    const finally_ = await call("consent_deferrals", { modules: [unknownCandidate] });
-    if (!finally_.ok) throw new Error(JSON.stringify(finally_.error));
-    expect(
-      (finally_.value as { deferrals: Record<string, unknown> }).deferrals[unknownId],
-    ).toBeUndefined();
+    expect(await withheldFor(unknownCandidate)).toBeUndefined();
+  });
+
+  it("names an embed nobody ruled on in the Stage audit's one whole-site call, from the stored verdicts (#1843)", async () => {
+    const mod = await execute(registry, adapter, SYS_CTX, "modules.create", {
+      slug: "t451-pending",
+      displayName: "Pending embed",
+      html: '<iframe src="https://player.unknown-vendor.example/v"></iframe>',
+      css: "",
+      js: "",
+      fields: [],
+    });
+    if (!mod.ok) throw new Error(JSON.stringify(mod.error));
+    const id = (mod.value as { moduleId: string }).moduleId;
+    // The draft feed hands the new module over; its verdict is pending.
+    await drain();
+    const audit = async () => {
+      const r = await runPluginOperation({
+        invocation: renderInvocation(MAIN_RENDER),
+        pluginSlug: "consent-manager",
+        operationName: "site_audit",
+        args: { pages: [], runId: crypto.randomUUID(), pageUrlStyle: "directory" },
+      });
+      if (!r.ok) throw new Error(JSON.stringify(r.error));
+      return (r.value as { findings: { rule: string; message: string }[] }).findings;
+    };
+    const findings = await audit();
+    expect(findings.filter((f) => f.message.includes("t451-pending"))).toEqual([
+      expect.objectContaining({ rule: "embed-not-reviewed" }),
+    ]);
+    // Ruled on: the finding is gone.
+    const decided = await call("classify_embed", { moduleId: id, category: "marketing" });
+    if (!decided.ok) throw new Error(JSON.stringify(decided.error));
+    expect((await audit()).some((f) => f.message.includes("t451-pending"))).toBe(false);
+  });
+
+  it("the Stage audit waits for consent's draft feed, then names the unreviewed embed (#1845 review, X4)", async () => {
+    await drain();
+    const [plugin] = await sqlSystem(
+      async (tx) =>
+        (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'`) as {
+          id: string;
+        }[],
+    );
+    const pluginId = plugin?.id as string;
+    // Its draft pass is due (a new version, say) when a chat adds an embed
+    // nobody ruled on and Stages.
+    const asked = await execute(registry, adapter, SYS_CTX, "content_feed.draft_step", {
+      kind: "request",
+      pluginId,
+    });
+    if (!asked.ok) throw new Error(JSON.stringify(asked.error));
+    const mod = await execute(registry, adapter, SYS_CTX, "modules.create", {
+      slug: "t451-x4-pending",
+      displayName: "Pending embed during the pass",
+      html: '<iframe src="https://player.x4-vendor.example/v"></iframe>',
+      css: "",
+      js: "",
+      fields: [],
+    });
+    if (!mod.ok) throw new Error(JSON.stringify(mod.error));
+    const { deployRunId, auditRunId } = await sqlSystem(async (tx) => {
+      const [run] =
+        (await tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
+        SELECT t.id, ${SYS_CTX.actorId}::uuid, 'succeeded', now(), now() FROM deploy_targets t
+        WHERE t.name = 'staging' RETURNING id::text AS id`) as { id: string }[];
+      const [audit] =
+        (await tx`INSERT INTO quality_audit_runs (deploy_run_id, requested_by, status, classification)
+        VALUES (${run?.id}::uuid, ${SYS_CTX.actorId}::uuid, 'queued',
+                '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb)
+        RETURNING id::text AS id`) as { id: string }[];
+      return { deployRunId: run?.id as string, auditRunId: audit?.id as string };
+    });
+    try {
+      // The audit holds, and says for whom.
+      const held = await holdForFeed({ adapter, registry }, [auditRunId]);
+      expect(describeFeedWait(held.get(auditRunId) ?? [])).toContain("consent-manager");
+      // Its whole-site call refuses while the feed has not caught up.
+      const site = qualityAuditJobKind.actions["plugin-findings"];
+      if (!site) throw new Error("the audit answers no plugin-findings report");
+      const ask = () =>
+        site.handle(
+          { adapter, registry },
+          auditRunId,
+          {
+            slug: "consent-manager",
+            label: "site",
+            args: { pages: [], pageUrlStyle: "directory" },
+          },
+          { helperId: null, attempt: 1 },
+        );
+      await expect(ask()).rejects.toThrow("consent-manager");
+      // The feed takes in the change and ends its pass: the audit starts,
+      // and names the embed.
+      await drain();
+      await drain();
+      expect((await holdForFeed({ adapter, registry }, [auditRunId])).size).toBe(0);
+      await sqlSystem(
+        (tx) =>
+          tx`UPDATE quality_audit_runs SET status = 'running', started_at = now() WHERE id = ${auditRunId}::uuid`,
+      );
+      const answer = (await ask()).value as { findings: { rule: string; message: string }[] };
+      expect(answer.findings.filter((f) => f.message.includes("t451-x4-pending"))).toEqual([
+        expect.objectContaining({ rule: "embed-not-reviewed" }),
+      ]);
+    } finally {
+      await sqlSystem(async (tx) => {
+        await tx`DELETE FROM quality_audit_plugin_calls WHERE audit_run_id = ${auditRunId}::uuid`;
+        await tx`DELETE FROM quality_audit_runs WHERE id = ${auditRunId}::uuid`;
+        await tx`DELETE FROM deploy_runs WHERE id = ${deployRunId}::uuid`;
+      });
+    }
   });
 
   it("resolves the category list for a module in the LAYOUT", async () => {

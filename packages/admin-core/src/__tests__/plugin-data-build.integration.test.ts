@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootstrap,
+  noteRunsWithout,
   resetPluginHost,
   resetPluginHostSync,
   runPluginOperation,
@@ -44,6 +45,7 @@ import {
   BUILD_INTERNAL_FILES,
   findBakeRegions,
   replaceBakeRegions,
+  sitemapPartIn,
 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { setDeployBridge } from "../ops/deploy.js";
@@ -519,8 +521,9 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
       base_run_id: published.id,
       build_id: firstPluginRun,
       page_count: 1,
-      // The page, and the sitemap and feed entries of it (search-engine-feed.md).
-      file_count: 3,
+      // The page, and the sitemap and feed entries of it (search-engine-feed.md):
+      // #1879 — the sitemap part that holds it and the index's date of that part.
+      file_count: 4,
     });
 
     const live = await filesUnder(join(productionDir(), "current"));
@@ -540,7 +543,9 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
     // docs/dev/search-engine-feed.md — the two files that speak for the
     // live record move with the page whose baked content changed, and only
     // its entries do.
-    const searchFiles = new Set(["sitemap.xml", "feed.xml"]);
+    // #1879 — of the sitemap, the index and the part that holds the page.
+    const homePart = sitemapPartIn(base.get("sitemap.xml")?.toString("utf8") ?? "", homeId) ?? "";
+    const searchFiles = new Set(["sitemap.xml", homePart, "feed.xml"]);
     for (const [path, body] of base) {
       if (BUILD_INTERNAL_FILES.has(path)) continue;
       if (path === homePath || redirectFiles.has(path) || searchFiles.has(path)) continue;
@@ -553,12 +558,17 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
     expect(homeVersion).toMatchObject({ kind: "changed", run_id: firstPluginRun });
     const changedAt = homeVersion?.changed_at.toISOString() ?? "";
     const stripLastmod = (xml: string) => xml.replace(/<lastmod>[^<]*<\/lastmod>/g, "");
-    const baseSitemap = base.get("sitemap.xml")?.toString("utf8") ?? "";
-    const liveSitemap = live.get("sitemap.xml")?.toString("utf8") ?? "";
+    const baseSitemap = base.get(homePart)?.toString("utf8") ?? "";
+    const liveSitemap = live.get(homePart)?.toString("utf8") ?? "";
     expect(stripLastmod(liveSitemap)).toBe(stripLastmod(baseSitemap));
     expect(liveSitemap).toContain(
       `<loc>${homeVersion?.url}</loc>\n    <lastmod>${changedAt}</lastmod>`,
     );
+    const liveIndex = live.get("sitemap.xml")?.toString("utf8") ?? "";
+    expect(stripLastmod(liveIndex)).toBe(
+      stripLastmod(base.get("sitemap.xml")?.toString("utf8") ?? ""),
+    );
+    expect(liveIndex).toContain(`/${homePart}</loc>\n    <lastmod>${changedAt}</lastmod>`);
     const liveFeed = live.get("feed.xml")?.toString("utf8") ?? "";
     expect(liveFeed).toContain(`<id>urn:uuid:${homeId}</id>`);
     expect(liveFeed).toContain(`<updated>${changedAt}</updated>`);
@@ -788,6 +798,20 @@ describe("#1155 — plugin data reaches the HTML without publishing anything els
       });
     }
     expect((await tick()).outcome).toBe("built");
+  });
+
+  it("#1845 review — a plugin that runs without part of its release keeps baking its data", async () => {
+    await approve("eleventh entry");
+    // Its release declares a field #1843 removed: its render points run,
+    // Publish live waits for its new version; its approved data goes live.
+    noteRunsWithout(PLUGIN, ["auditFindingsOperation"]);
+    try {
+      const baked = await tick();
+      expect(baked.outcome).toBe("built");
+      expect(await pendingMarks()).toBe(0);
+    } finally {
+      noteRunsWithout(PLUGIN, []);
+    }
   });
 
   it("a region another plugin version rendered is left for the next Publish live", async () => {

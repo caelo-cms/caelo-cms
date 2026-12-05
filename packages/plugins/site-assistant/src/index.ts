@@ -26,9 +26,9 @@ import {
   type AiChatTool,
   definePlugin,
   type PluginAuditFinding,
-  type PluginAuditFindingsArgs,
   type PluginBatchArgs,
   type PluginContextTier1,
+  type PluginSiteAuditArgs,
   z,
 } from "@caelo-cms/plugin-sdk";
 import {
@@ -307,7 +307,7 @@ const ANSWER = { recorded: true } as const;
 
 export default definePlugin({
   slug: "site-assistant",
-  version: "1.0.0",
+  version: "1.1.0",
   tier: 1,
   requestedCapabilities: [
     "visitor_ai",
@@ -411,7 +411,9 @@ export default definePlugin({
     },
   ],
   workers: [{ name: "prune", cron: "23 4 * * *", operationName: "prune_feedback" }],
-  auditFindingsOperation: "audit",
+  // #1843 — its Stage-audit checks span the whole site (test queries
+  // against the Stage's index): one call per audit.
+  siteAuditOperation: "audit",
   skills: SITE_ASSISTANT_SKILLS,
   clientFiles: { "runtime.js": RUNTIME_JS },
   operations: {
@@ -583,7 +585,7 @@ export default definePlugin({
     },
 
     audit: async (ctx, args) => {
-      const a = args as PluginAuditFindingsArgs;
+      const a = args as PluginSiteAuditArgs;
       if (!a.runId) return { findings: [] };
       return { findings: await auditFindings(ctx as Ctx, a.runId) };
     },

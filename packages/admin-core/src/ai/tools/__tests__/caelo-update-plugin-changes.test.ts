@@ -16,6 +16,7 @@ const forms: OfferedPluginChange = {
   ],
   changes: [{ area: "Internal operations", added: ["export"], removed: ["old"], changed: [] }],
   unchangedSummary: null,
+  costPerPage: [],
   state: "needs_approval",
   problem: null,
 };

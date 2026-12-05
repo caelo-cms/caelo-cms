@@ -39,7 +39,7 @@
 
 ARG BUN_VERSION=1.4.5
 
-FROM node:26.11.1-bookworm-slim AS node
+FROM node:26.14.0-bookworm-slim AS node
 
 # ---------------------------------------------------------------------------
 # Builder — always the build host's architecture (no Bun under QEMU).
@@ -106,7 +106,11 @@ RUN mkdir -p /opt/caelo-ops/packages/shared /opt/caelo-ops/packages/provisioning
 # ---------------------------------------------------------------------------
 # Runtime — one per target architecture.
 # ---------------------------------------------------------------------------
-FROM oven/bun:${BUN_VERSION}-slim AS runtime
+# Written out and pinned by digest rather than built from BUN_VERSION, so
+# Dependabot's docker entry can bump it and the packages the upgrade below
+# starts from are the same on every build. Its tag stays BUN_VERSION + "-slim"
+# (scripts/admin-ops-images.test.ts).
+FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runtime
 
 ARG TARGETARCH
 
@@ -135,11 +139,39 @@ ARG GCLOUD_SHA256_ARM64=c159f1ac99700bf147c11293bb97ac548a06a3dc82d71fab9d042d7b
 # Node 26 the binary links libatomic.so.1, installed below.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
+# Every Debian package of this stage comes from one snapshot.debian.org
+# timestamp: the base's packages are upgraded to it, and the packages below
+# install from it. The base image is built from an older snapshot, so without
+# the upgrade the image kept the libssl3t64, libzstd1 and zlib1g that Debian
+# has since fixed, and the Trivy gate in release-images.yml blocks those. A
+# rebuild installs the same versions; to take newer Debian fixes, move
+# DEBIAN_SNAPSHOT (the same value as apps/admin/Dockerfile,
+# scripts/admin-ops-images.test.ts). The snapshot's Release files expire,
+# hence Check-Valid-Until: no; the archive signature is still checked.
+ARG DEBIAN_SNAPSHOT=20261204T081500Z
+
 # python3: gcloud's runtime (the .deb declares python3 >= 3.10).
 # ca-certificates + curl: the verified downloads below; curl is removed
 # again afterwards.
 RUN set -eu && \
+    printf '%s\n' \
+      'Types: deb' \
+      "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" \
+      'Suites: trixie trixie-updates' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      '' \
+      'Types: deb' \
+      "URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}" \
+      'Suites: trixie-security' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      > /etc/apt/sources.list.d/debian.sources && \
+    echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
     apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     apt-get install -y --no-install-recommends ca-certificates curl python3 libatomic1 && \
     case "${TARGETARCH}" in \
       amd64) PULUMI_ARCH=x64;   PULUMI_SHA="${PULUMI_SHA256_AMD64}"; COSIGN_SHA="${COSIGN_SHA256_AMD64}"; GCLOUD_DEB="${GCLOUD_DEB_AMD64}"; GCLOUD_SHA="${GCLOUD_SHA256_AMD64}" ;; \

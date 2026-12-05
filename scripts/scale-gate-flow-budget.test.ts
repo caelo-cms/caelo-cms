@@ -121,6 +121,30 @@ describe("flow budget (#1853)", () => {
     ).toEqual([]);
   });
 
+  it("keeps a whole read's reason only while its table is listed", () => {
+    const why = (wholeReadsWhy: Record<string, string>): FlowBudgets => ({
+      ...budgets,
+      flows: {
+        ...budgets.flows,
+        "editor load": {
+          ...(budgets.flows["editor load"] as FlowBudgets["flows"][string]),
+          wholeReadsWhy,
+        },
+      },
+    });
+    const withReason = why({ page_types: "FIXME(#1) the whole-site ask" });
+    expect(checkFlowBudgets(withReason, small, large).failures).toEqual([]);
+    expect(
+      recordFlowBudgets(withReason, [100, 1000], [{ small, large }]).flows["editor load"]
+        ?.wholeReadsWhy,
+    ).toEqual({
+      page_types: "FIXME(#1) the whole-site ask",
+    });
+    expect(checkFlowBudgets(why({ modules: "gone" }), small, large).failures).toEqual([
+      "editor load: wholeReadsWhy names modules, which its wholeReads no longer list: remove the reason",
+    ]);
+  });
+
   it("holds a page-rebuilding flow to its growth per added page, from above and from below", () => {
     expect(check({}, { stage: { statements: 11_000, buffers: 120_000 } })).toEqual([
       "stage: 11000 statements at 1000 pages, budget 2000 + 2 per added page",

@@ -24,7 +24,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { type ExecutionContext, PAGE_BODY_END } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 
@@ -143,11 +143,13 @@ describe("#449 — plugin client assets reach both render surfaces", () => {
     const assets = await collectBuildAssets(MAIN_RENDER);
     expect(assets.map((a) => a.content).sort()).toEqual([RUNTIME_CSS, RUNTIME_JS].sort());
 
+    // The composer marks the layout's own body end (#1929 review).
     const linked = injectPluginAssets(
-      "<html><head><title>x</title></head><body>b</body></html>",
+      `<html><head><title>x</title></head><body>b${PAGE_BODY_END}</body></html>`,
       assets,
       "linked",
-    );
+      { mark: PAGE_BODY_END, inContent: true },
+    ).html;
     for (const a of assets) {
       expect(a.relPath).toMatch(/^_caelo\/plugin\/t449-consent\/runtime\.[0-9a-f]{12}\.(js|css)$/);
     }

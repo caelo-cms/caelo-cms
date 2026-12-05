@@ -23,6 +23,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
 import { EXTERNAL_OPS, registerExternalPluginOps } from "./external-ops.js";
 import { isPublicSideHost, readPublishedApprovalState } from "./published-state.js";
+import { withoutRemovedDeclarations } from "./removed-declarations.js";
 
 export interface ExternalApproval {
   readonly artifactDigest: string;
@@ -95,7 +96,9 @@ export async function readExternalApproval(opts: {
   infra: PluginHostInfra;
   systemActorId: string;
 }): Promise<ExternalApproval> {
-  const manifest = pluginManifest.parse(opts.manifest);
+  // #1845 — an approved release that still declares a field #1843 removed
+  // runs without it (removed-declarations.ts).
+  const manifest = pluginManifest.parse(withoutRemovedDeclarations(opts.manifest));
   const state = await approvalState(opts.infra, opts.systemActorId, opts.pluginId);
   if (!state.active || state.artifactDigest === null) {
     throw new Error(

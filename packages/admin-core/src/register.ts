@@ -127,6 +127,7 @@ import {
   releaseChatTurnLeaseOp,
   renewChatTurnLeaseOp,
 } from "./ops/chat/turn-leases.js";
+import { rebuildCheckVerdictsOp } from "./ops/check-verdicts.js";
 import { buildPageOp } from "./ops/content/build-page.js";
 import {
   listModulePeersOp,
@@ -181,6 +182,7 @@ import {
   updateModulesManyOp,
 } from "./ops/content/modules.js";
 import { setNotFoundPageOp } from "./ops/content/not-found-page.js";
+import { listPagesModuleContentOp } from "./ops/content/page-content-bulk.js";
 import {
   getPageModuleContentOp,
   listPageModuleContentOp,
@@ -238,6 +240,7 @@ import {
   proposeUrlMigrationOp,
   rejectUrlMigrationOp,
 } from "./ops/content/url_migrations.js";
+import { CONTENT_FEED_OPS } from "./ops/content_feed.js";
 import { issueCredentialOp, listCredentialHandoffsOp } from "./ops/credential_handoffs.js";
 import { DATA_IMPORT_OPS } from "./ops/data-import-ops.js";
 import {
@@ -462,7 +465,6 @@ import {
 } from "./ops/owner_settings_staging.js";
 import { anyBootstrapTokenIssuedOp, insertBootstrapTokenOp } from "./ops/owner-bootstrap-tokens.js";
 import { appendPageLogOp, listPageLogOp } from "./ops/page_log.js";
-import { PAGE_OUTPUT_OPS } from "./ops/page_output.js";
 import { listPendingProposalsAcrossDomainsOp } from "./ops/pending_proposals.js";
 import { appliedAdminMigrationsOp, appliedPublicMigrationsOp } from "./ops/platform_health.js";
 import { platformUpdatesAgentStatusOp } from "./ops/platform-update-agent.js";
@@ -514,8 +516,10 @@ import {
   finalizePluginInstallationOp,
   getApprovedPluginInstallationOp,
   listPluginInstallationsOp,
+  recordInstallationCostOp,
   revokePluginCapabilityOp,
   stagePluginInstallationOp,
+  stagePluginInstallationVersionOp,
 } from "./ops/plugins/installations.js";
 import { listPluginPendingActionsOp, rejectPluginProposalOp } from "./ops/plugins/pending_queue.js";
 import {
@@ -548,6 +552,7 @@ import {
 } from "./ops/provisioning_outputs.js";
 import { revokeAcceptancesOp } from "./ops/quality/admin.js";
 import { classifyStageOp } from "./ops/quality/classify_stage.js";
+import { setAuditFeedWaitOp } from "./ops/quality/feed-wait.js";
 import {
   ackChatNotificationOp,
   chatStatusOp,
@@ -577,7 +582,6 @@ import {
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
-import { stagedPagesOp } from "./ops/quality/staged-pages.js";
 import { redirectSyncStatusOp, syncRedirectsProviderOp } from "./ops/redirect_sync.js";
 import {
   createRedirectOp,
@@ -853,6 +857,12 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import {
+  discardStageRunRecordOp,
+  drainAllStageChangesOp,
+  drainStageChangesOp,
+} from "./stage/build-record.js";
+import { laterChangesReachOp } from "./stage/later-changes.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -860,7 +870,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(inspectFontOp);
   registry.register(resolveFontOp);
   registry.register(readFontOp);
-  registry.register(stagePluginInstallationOp(registry));
+  registry.register(stagePluginInstallationOp);
+  registry.register(stagePluginInstallationVersionOp(registry));
+  registry.register(recordInstallationCostOp);
   registry.register(approvePluginInstallationOp(registry));
   registry.register(getApprovedPluginInstallationOp);
   registry.register(finalizePluginInstallationOp(registry));
@@ -966,6 +978,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // 0284 (#802) — the page the static build ships as /404.html.
   registry.register(setNotFoundPageOp);
   registry.register(listPageModuleContentOp);
+  registry.register(listPagesModuleContentOp);
   registry.register(refreshCurrentPathOp);
   registry.register(movePagesManyOp);
   registry.register(planPageMovesOp);
@@ -1028,13 +1041,13 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(claimAuditOp);
   registry.register(auditReferenceCheckOp);
   // #1721 — the pages a plugin's Stage-audit batch names, by the audit run.
-  registry.register(stagedPagesOp);
   // #1839 — each plugin call of a running audit at most once at a time.
   registry.register(claimPluginCallOp);
   registry.register(renewPluginCallOp);
   registry.register(finishPluginCallOp);
   registry.register(recordedPluginCallOp);
   registry.register(sweepUnstartedAuditsOp);
+  registry.register(setAuditFeedWaitOp);
   registry.register(recordAuditResultOp);
   registry.register(listAuditsOp);
   registry.register(getAuditOp);
@@ -1468,8 +1481,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(executePluginConfigProposalOp);
   registry.register(rejectPluginConfigProposalOp);
   registry.register(listPendingPluginConfigProposalsOp);
-  // Epic #1644 (#1647) — page output delivered to plugin observers at a Stage.
-  for (const op of PAGE_OUTPUT_OPS) registry.register(op as never);
+  // #1843 — the content feed's bookkeeping (Stage deliveries, full passes, status).
+  for (const op of CONTENT_FEED_OPS) registry.register(op as never);
   for (const op of AI_LEDGER_OPS) registry.register(op as never);
   for (const op of PLUGIN_BATCH_OPS) registry.register(op as never);
   for (const op of COLLECTION_GC_OPS) registry.register(op as never);
@@ -1661,6 +1674,11 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // by the WHERE clause; doesn't grant cross-actor cancel rights.
   registry.register(cancelProposalOp);
   registry.register(collectJournalGarbageOp);
+  // #1878 — the Stage's change consumer (the build record's input).
+  registry.register(drainStageChangesOp);
+  registry.register(laterChangesReachOp);
+  registry.register(drainAllStageChangesOp);
+  registry.register(discardStageRunRecordOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.
@@ -1697,6 +1715,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listDigestTargetsOp);
   registry.register(storeDigestsOp);
   registry.register(rebuildMediaDigestsOp);
+  registry.register(rebuildCheckVerdictsOp);
   registry.register(mediaListMissingFilesOp);
   // P7 optimizations — focal-point/crops, processing status, alt proposals.
   registry.register(setFocalPointOp);

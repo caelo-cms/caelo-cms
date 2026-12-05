@@ -32,6 +32,7 @@ import {
   execute,
   joinHeldTransaction,
   type OperationRegistry,
+  withCancellation,
 } from "@caelo-cms/query-api";
 import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
@@ -50,6 +51,7 @@ import {
   unpublishedRegistryError,
 } from "./published-state.js";
 import type { PluginRenderFailure } from "./render-failures.js";
+import { invocationReads, type PluginRenderReads, trackInvocationReads } from "./render-reads.js";
 import { recordPluginError } from "./runtime-health.js";
 import {
   SANDBOX_ANSWER_BYTES,
@@ -351,6 +353,13 @@ export interface RunPluginOperationOpts {
    * checked against the same number by the point. Default: one line (1 MB).
    */
   readonly maxAnswerBytes?: number;
+  /**
+   * #1843 — the caller's cancellation: when it aborts (the request ended,
+   * the Stage was stopped, the audit was superseded), the plugin's running
+   * SQL is cancelled down to the statement and it starts no new
+   * transaction (query-api cancellation.ts). The call then fails.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -373,21 +382,37 @@ export function assertInvocationConsistent(
   if (invocation.origin === "chat" && !invocation.chatBranchId) {
     throw new Error("PluginInvocationInvalid: a chat invocation needs the chat's branch");
   }
-  if (invocation.origin === "observer" && !invocation.stageRunId) {
-    throw new Error("PluginInvocationInvalid: an observer invocation needs its Stage's run id");
+  // #1843 — a feed call says which feed it belongs to, and nothing else
+  // does: what its handles allow depends on it (a draft call writes no
+  // collection), so a feed call without it is refused, never guessed.
+  if ((invocation.origin === "feed") !== (invocation.feed !== undefined)) {
+    throw new Error(
+      invocation.origin === "feed"
+        ? 'PluginInvocationInvalid: a content-feed call names its feed ("stage" or "draft")'
+        : `PluginInvocationInvalid: origin "${invocation.origin}" names a content feed; only a content-feed call does`,
+    );
+  }
+  // #1843 — a Stage's run binds collection writes to that Stage's index;
+  // only a stage-feed call a Stage's build makes may name one.
+  if (invocation.stageRunId && invocation.feed !== "stage") {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}"${invocation.feed ? ` (the ${invocation.feed} feed)` : ""} names a Stage run; only a stage-feed call of a Stage's build does`,
+    );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
     throw new Error(
       "PluginInvocationInvalid: a batch invocation names its run (batchRunId) and no Stage run: its collection writes go to the next Stage",
     );
   }
-  // A branch is allowed for a chat, a branch preview render, and an
-  // approved action whose approver cannot publish (it stays in the chat).
+  // A branch is allowed for a chat, a branch preview render, an approved
+  // action whose approver cannot publish (it stays in the chat), and a
+  // draft-feed call about changes on that branch (#1843; never a Stage's).
   if (
     invocation.chatBranchId &&
     invocation.origin !== "chat" &&
     invocation.origin !== "render" &&
-    invocation.origin !== "approved"
+    invocation.origin !== "approved" &&
+    invocation.feed !== "draft"
   ) {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}" cannot carry a chat branch`,
@@ -510,11 +535,19 @@ export interface RenderScope {
    * pass as `invocation.renderId`, so a plugin can read its data once per
    * pass instead of once per composition point. Set it only on a scope
    * that lives for exactly one pass (the editor preview creates one per
-   * render, a build one per build for its per-batch `list-resolve`
-   * calls, #1307); a long-lived scope such as {@link MAIN_RENDER} leaves
-   * it out, because a plugin would then reuse reads across passes.
+   * render); a long-lived scope such as {@link MAIN_RENDER} leaves it out,
+   * because a plugin would then reuse reads across passes. A build names
+   * its pass with {@link buildPassId} instead: a render with a `renderId`
+   * has the preview's time budget (`sandboxKindOf`).
    */
   readonly renderId?: string;
+  /**
+   * #1843 — one id per build, handed to every plugin call of it as
+   * `invocation.buildPassId` (its render points and page batches), so a
+   * plugin reads what does not depend on the page batch once per build.
+   * `localBuildPluginServicesFor` sets it.
+   */
+  readonly buildPassId?: string;
   /**
    * #650 — the public origin a static build renders for (see
    * `PluginInvocation.siteBaseUrl`). Unset outside a build: core then
@@ -527,21 +560,42 @@ export interface RenderScope {
    * build. Unset outside a build.
    */
   readonly importView?: RenderImportView;
+  /**
+   * Epic #1872 (#1878) — a build's per-page render call: what the plugin's
+   * code reads under it is noted here (render-reads.ts). Unset elsewhere.
+   */
+  readonly reads?: PluginRenderReads;
 }
 
 /** A render of the deployed site / live state: no branch. */
 export const MAIN_RENDER: RenderScope = Object.freeze({ chatBranchId: null });
 
+/**
+ * `scope` as a pass of its own: a plugin's per-pass memo starts empty for
+ * the calls made under it. The pass keeps its kind — an editor preview's
+ * gets a new `renderId`, any other render (a build, a Stage audit, a link
+ * migration) a new `buildPassId` — because the kind decides the time a
+ * runtime-installed plugin has for the call (`sandboxKindOf`): a build's
+ * call under a `renderId` had the preview's 5 s (#1843).
+ */
+export function ownPass(scope: RenderScope): RenderScope {
+  const id = crypto.randomUUID();
+  return scope.renderId ? { ...scope, renderId: id } : { ...scope, buildPassId: id };
+}
+
 /** The invocation a render-time plugin call runs under. */
 export function renderInvocation(scope: RenderScope): PluginInvocation {
-  return {
+  const invocation: PluginInvocation = {
     origin: "render",
     actorId: hostSystemActorId(),
     ...(scope.chatBranchId ? { chatBranchId: scope.chatBranchId } : {}),
     ...(scope.renderId ? { renderId: scope.renderId } : {}),
+    ...(scope.buildPassId ? { buildPassId: scope.buildPassId } : {}),
     ...(scope.siteBaseUrl ? { siteBaseUrl: scope.siteBaseUrl } : {}),
     ...(scope.importView ? { importView: scope.importView } : {}),
   };
+  if (scope.reads) trackInvocationReads(invocation, scope.reads);
+  return invocation;
 }
 
 /**
@@ -621,6 +675,8 @@ async function runPluginOperationNow(
       },
     };
   }
+  // #1878 — a build's per-page call: the plugin's answer is part of pages.
+  invocationReads(opts.invocation)?.answered(plugin.pluginId, plugin.slug);
   // #1254 — a sandboxed (Tier-2) plugin answers over a subprocess round
   // trip; run at render time inside a held transaction, it would keep the
   // holder idle in transaction for as long as the sandbox takes. Its render
@@ -865,10 +921,9 @@ async function runPluginOperationNow(
     ctx = Object.assign({}, ctx, marked);
   }
   try {
-    const value = await handler(
-      opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext),
-      args,
-    );
+    // #1843 — every transaction the handler's calls open stops with the caller.
+    const handlerCtx = opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext);
+    const value = await withCancellation(opts.signal, async () => handler(handlerCtx, args));
     if (opts.readOnlyPreview) return { ok: true, value };
     // #1212 — a render call only reads (its storage writes are refused,
     // capabilities.ts), and the preview makes several per view of a page:
@@ -1155,6 +1210,7 @@ export async function runPluginStaticRender(opts: {
   if (!plugin) return null;
   const render = plugin.definition.staticRender;
   if (typeof render !== "function") return null;
+  invocationReads(opts.invocation)?.answered(plugin.pluginId, plugin.slug);
   if (!cachedInfra || !makeContext) {
     throw new Error("plugin host not bootstrapped");
   }

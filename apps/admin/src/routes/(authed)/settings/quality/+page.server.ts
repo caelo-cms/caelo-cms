@@ -11,6 +11,7 @@
 
 import { describeError } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
+import type { FeedWaitText } from "@caelo-cms/shared";
 import { fail } from "@sveltejs/kit";
 import type { AcceptanceRow } from "#lib/quality-acceptance-groups.js";
 import { assertCsrfToken } from "#lib/server/csrf.js";
@@ -117,6 +118,8 @@ interface AuditRun {
   finishedAt: string | null;
   fixRound: number;
   publishOverride: { by: string; reason: string; at: string } | null;
+  /** #1843 — the content-feed plugins a queued audit waits for. */
+  feedWait: FeedWaitText[] | null;
 }
 
 interface AuditDetail {

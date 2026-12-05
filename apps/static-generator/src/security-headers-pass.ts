@@ -52,7 +52,33 @@ interface BlockerPages {
 
 const URL_IN_CSS_RE = /url\(\s*['"]?((?:https?:)?\/\/[^'")\s]+)/gi;
 const IMPORT_IN_CSS_RE = /@import\s+(?:url\(\s*)?['"]?((?:https?:)?\/\/[^'")\s;]+)/gi;
-const FONT_FACE_RE = /@font-face\s*\{[^}]*\}/gi;
+const FONT_FACE_OPEN_RE = /@font-face\s*\{/gi;
+
+/**
+ * The `@font-face { … }` blocks of `css` and the CSS around them. A block
+ * ends at its first `}`: a font face nests nothing.
+ *
+ * The `}` is found by index, not by a pattern over the whole block: such a
+ * pattern reads on to the end of the sheet from every `@font-face {` that
+ * is never closed, which is quadratic in the sheet's size.
+ */
+function splitFontFaces(css: string): { readonly faces: readonly string[]; readonly rest: string } {
+  const faces: string[] = [];
+  const around: string[] = [];
+  let cursor = 0;
+  FONT_FACE_OPEN_RE.lastIndex = 0;
+  for (let open = FONT_FACE_OPEN_RE.exec(css); open !== null; open = FONT_FACE_OPEN_RE.exec(css)) {
+    const close = css.indexOf("}", FONT_FACE_OPEN_RE.lastIndex);
+    // No `}` after this block's `{` means none after a later block's either.
+    if (close === -1) break;
+    faces.push(css.slice(open.index, close + 1));
+    around.push(css.slice(cursor, open.index));
+    cursor = close + 1;
+    FONT_FACE_OPEN_RE.lastIndex = cursor;
+  }
+  around.push(css.slice(cursor));
+  return { faces, rest: around.join("") };
+}
 
 const EXECUTABLE_SCRIPT_TYPES: ReadonlySet<string> = new Set([
   "",
@@ -64,6 +90,21 @@ const EXECUTABLE_SCRIPT_TYPES: ReadonlySet<string> = new Set([
 /** `sha256` CSP source of an inline script's exact text. */
 export function inlineScriptHash(body: string): string {
   return `'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`;
+}
+
+/**
+ * Epic #1872 (#1879) — what one page adds to the site's CSP, as the build
+ * record keeps it: a Stage that keeps the page's file merges these facts
+ * instead of reading the page again.
+ */
+export interface CspPageFacts {
+  /** Origins by source kind. */
+  readonly o: Readonly<Record<string, readonly string[]>>;
+  readonly obj: readonly string[];
+  readonly h: readonly string[];
+  readonly ob: readonly string[];
+  /** Blockers: kind and detail (the page is the one the facts belong to). */
+  readonly b: readonly { readonly k: CspBlocker["kind"]; readonly d: string }[];
 }
 
 /** Scans the pages of one build. */
@@ -117,11 +158,13 @@ export class CspScanner {
   #css(css: string): void {
     if (!css.includes("url(") && !css.includes("@import")) return;
     for (const m of css.matchAll(IMPORT_IN_CSS_RE)) this.#source("style", m[1]);
-    for (const face of css.matchAll(FONT_FACE_RE)) {
-      for (const m of face[0].matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
+    const { faces, rest } = splitFontFaces(css);
+    for (const face of faces) {
+      for (const m of face.matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
     }
-    const rest = css.replace(FONT_FACE_RE, "").replace(IMPORT_IN_CSS_RE, "");
-    for (const m of rest.matchAll(URL_IN_CSS_RE)) this.#source("img", m[1]);
+    for (const m of rest.replace(IMPORT_IN_CSS_RE, "").matchAll(URL_IN_CSS_RE)) {
+      this.#source("img", m[1]);
+    }
   }
 
   #blocker(kind: CspBlocker["kind"], detail: string, page: string): void {
@@ -277,6 +320,36 @@ export class CspScanner {
     }
     const type = (el.attribs.type ?? "").trim().toLowerCase();
     if (EXECUTABLE_SCRIPT_TYPES.has(type)) this.#noteInlineScript(el.text);
+  }
+
+  /** What this scanner saw, as one page's facts (the scanner scanned one page). */
+  pageFacts(): CspPageFacts {
+    const o: Record<string, string[]> = {};
+    for (const [kind, set] of this.#origins) o[kind] = [...set].sort();
+    return {
+      o,
+      obj: [...this.#objects].sort(),
+      h: [...this.#hashes].sort(),
+      ob: [...this.#originBound],
+      b: [...this.#blockers.values()].map((b) => ({ k: b.kind, d: b.detail })),
+    };
+  }
+
+  /**
+   * Take in one page's facts ({@link pageFacts}), as if this scanner had read
+   * the page at `path`. A build merges every page's facts in path order, so
+   * the capped lists are the same whichever pages it rendered.
+   */
+  mergePage(facts: CspPageFacts, path: string): void {
+    for (const [kind, origins] of Object.entries(facts.o)) {
+      for (const origin of origins) this.#note(kind as CspSourceKind, origin);
+    }
+    for (const origin of facts.obj) this.#objects.add(origin);
+    for (const hash of facts.h) this.#hashes.add(hash);
+    for (const body of facts.ob) {
+      if (this.#originBound.size < MAX_ORIGIN_BOUND_SCRIPTS) this.#originBound.add(body);
+    }
+    for (const b of facts.b) this.#blocker(b.k, b.d, path);
   }
 
   /** Take in what a plugin says its client code reaches. */

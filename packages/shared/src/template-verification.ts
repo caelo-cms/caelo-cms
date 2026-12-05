@@ -81,6 +81,7 @@ import {
   type ValuePlace,
   valuePlaceOf,
 } from "./template-contexts.js";
+import { forgetOnNewStore, verdictStore } from "./verdict-store.js";
 
 type Element = DefaultTreeAdapterTypes.Element;
 type Attribute = Element["attrs"][number];
@@ -755,6 +756,7 @@ export function verifyPlacedValues(env: {
 /** How many rendered parts' ends {@link renderedEndsInContent} keeps: the chrome every page repeats. */
 const RENDERED_END_CACHE_SIZE = 256;
 const renderedEnds = new Map<string, boolean>();
+forgetOnNewStore(() => renderedEnds.clear());
 
 /**
  * #1822 — whether a part's rendered HTML (a placed module's render) ends in
@@ -774,7 +776,12 @@ export function renderedEndsInContent(html: string): boolean {
     renderedEnds.set(html, hit);
     return hit;
   }
-  const ends = verifyRenderedPlaces(html, []).endsInContent;
+  // #1875 D2 — a render the build's stored verdicts know ends in content
+  // (`verdict-store.ts`): the verdict reads nothing but the HTML.
+  const store = verdictStore();
+  const known = store?.knownClean("rendered-end", html) === true;
+  const ends = known || verifyRenderedPlaces(html, []).endsInContent;
+  if (!known && ends && store !== null) store.clean("rendered-end", html);
   renderedEnds.set(html, ends);
   if (renderedEnds.size > RENDERED_END_CACHE_SIZE) {
     const oldest = renderedEnds.keys().next().value;

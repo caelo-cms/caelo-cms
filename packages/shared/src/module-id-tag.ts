@@ -37,9 +37,9 @@ export function tagModuleId(html: string, moduleId: string): string {
 
 /**
  * Epic #1644 — the content instance a placement shows, on its root next to
- * the module id, for page-output observers only: two placements of one
+ * the module id, for the content feed only: two placements of one
  * design with different content are two blocks to an index. The generator
- * stamps it when an observer reads the page and strips it
+ * stamps it when the feed reads the page and strips it
  * ({@link stripContentInstances}) before the file is written, so the
  * published HTML never carries it.
  */

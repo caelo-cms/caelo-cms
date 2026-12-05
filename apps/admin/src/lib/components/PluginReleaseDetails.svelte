@@ -7,7 +7,8 @@
    * release declares differently. One rendering for both places a release
    * is approved — a stopped plugin (PluginApprovalDialog) and a release
    * offered on Settings → Updates before it is installed — so the Owner
-   * reads the same thing in both.
+   * reads the same thing in both, including what it reads per page as CI
+   * measured the release (#1845).
    */
 
   import type { ReleaseApproval } from "#lib/plugin-approvals.svelte.js";
@@ -61,4 +62,11 @@
   </div>
 {:else if release.unchangedSummary !== null}
   <p class="text-xs text-muted-foreground">{release.unchangedSummary}</p>
+{/if}
+
+{#if release.costPerPage.length > 0}
+  <div data-testid="{testidPrefix}-cost-{release.slug}">
+    <p class="text-xs font-medium text-muted-foreground">What it reads per page</p>
+    {#each release.costPerPage as line (line)}<p class="text-xs">{line}</p>{/each}
+  </div>
 {/if}

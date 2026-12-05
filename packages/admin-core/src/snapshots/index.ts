@@ -13,6 +13,7 @@ export {
   loadModuleState,
   loadModuleStateWithBranchOverlay,
   loadPageLayoutState,
+  loadPageLayoutStatesWithBranchOverlay,
   loadPageLayoutStateWithBranchOverlay,
   loadPageState,
   loadPageStateWithBranchOverlay,

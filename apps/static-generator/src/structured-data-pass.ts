@@ -37,6 +37,7 @@ import {
   type NewsSitemapEntry,
   type PageUrlStyle,
   propertyTermRefs,
+  readKey,
   renderNewsSitemap,
   renderVideoSitemap,
   type VideoSitemapEntry,
@@ -68,6 +69,12 @@ export interface BatchStructuredData {
   readonly refused: ReadonlyMap<string, readonly string[]>;
   /** The published URL of every library image the parts and entries name; null = not publishable. */
   readonly mediaUrl: (assetId: string) => string | null;
+  /**
+   * Review of #1927 — per page, what the plugins were handed of other rows
+   * for it: the pages it names (an author, a reviewer) and the page types
+   * of it and of them, as read keys.
+   */
+  readonly readsOf: ReadonlyMap<string, readonly string[]>;
 }
 
 /** The structured-data side of the SEO pass. */
@@ -77,6 +84,7 @@ export interface StructuredDataPass {
 
 interface RecordRow {
   id: string;
+  page_type_id: string;
   current_path: string;
   title: string;
   short_title: string;
@@ -121,6 +129,12 @@ interface ListItemRow {
 interface PageTerms {
   readonly tags: Map<string, StructuredDataTerm[]>;
   readonly props: Map<string, StructuredDataTerm[]>;
+  /**
+   * The lists each page's terms are read from, found or not (review of
+   * #1927: a renamed term changes the JSON-LD — seo's `knowsAbout` — though
+   * the page's HTML may not show it, so the page reads the list).
+   */
+  readonly lists: Map<string, Set<string>>;
 }
 
 /**
@@ -130,7 +144,7 @@ interface PageTerms {
  * both.
  */
 async function termsOf(tx: TransactionRunner, rows: readonly RecordRow[]): Promise<PageTerms> {
-  const out: PageTerms = { tags: new Map(), props: new Map() };
+  const out: PageTerms = { tags: new Map(), props: new Map(), lists: new Map() };
   if (rows.length === 0) return out;
   const tagRows = (await tx.execute(sql`
     SELECT t.page_id::text AS page_id, t.list_id::text AS list_id, t.item_id::text AS item_id
@@ -144,6 +158,11 @@ async function termsOf(tx: TransactionRunner, rows: readonly RecordRow[]): Promi
       item_id: t.itemId,
     })),
   );
+  for (const r of [...tagRows, ...propRows]) {
+    const lists = out.lists.get(r.page_id) ?? new Set<string>();
+    lists.add(r.list_id);
+    out.lists.set(r.page_id, lists);
+  }
   const listIds = [...new Set([...tagRows, ...propRows].map((r) => r.list_id))];
   if (listIds.length === 0) return out;
   const lists = (await tx.execute(sql`
@@ -192,7 +211,8 @@ async function recordRows(
 ): Promise<RecordRow[]> {
   if (pageIds.length === 0) return [];
   return (await tx.execute(sql`
-    SELECT p.id::text AS id, p.current_path, p.title, p.short_title, p.properties,
+    SELECT p.id::text AS id, pt.id::text AS page_type_id, p.current_path, p.title,
+           p.short_title, p.properties,
            p.first_published_at, pt.slug AS page_type, pt.definition->'properties' AS type_properties
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
@@ -220,7 +240,8 @@ function pageTypesOf(rows: readonly RecordRow[]): StructuredDataArgs["pageTypes"
 }
 
 /** Every `$caeloMedia` id a part names. */
-function mediaIn(value: unknown, out: Set<string>): void {
+/** Every library image a structured-data answer names, by asset id. */
+export function mediaIn(value: unknown, out: Set<string>): void {
   if (Array.isArray(value)) for (const v of value) mediaIn(v, out);
   else if (typeof value === "object" && value !== null) {
     const id = (value as Record<string, unknown>)[MEDIA_PLACEHOLDER_KEY];
@@ -294,7 +315,24 @@ export async function prepareStructuredDataPass(args: {
         ...new Set(pages.flatMap((p) => namedPageIds(p.properties, p.terms))),
       ].filter((id) => !byId.has(id));
       const relatedRows = await recordRows(args.tx, relatedIds, true);
+      const typeOf = new Map([...rows, ...relatedRows].map((r) => [r.id, r.page_type_id]));
       const relatedTerms = await termsOf(args.tx, relatedRows);
+      const listsOf = (id: string) => terms.lists.get(id) ?? relatedTerms.lists.get(id) ?? [];
+      const readsOf = new Map<string, string[]>();
+      for (const p of pages) {
+        if (!byId.has(p.pageId)) continue;
+        const named = namedPageIds(p.properties, p.terms);
+        // The page's terms and those of the pages it names are in its graph.
+        const lists = new Set([p.pageId, ...named].flatMap((id) => [...listsOf(id)]));
+        readsOf.set(p.pageId, [
+          ...named.map((id) => readKey.entry(id)),
+          ...[p.pageId, ...named].flatMap((id) => {
+            const type = typeOf.get(id);
+            return type === undefined ? [] : [readKey.pageType(type)];
+          }),
+          ...[...lists].map((id) => readKey.list(id)),
+        ]);
+      }
       const related = relatedRows.map((r) => toRecord(r, undefined, relatedTerms));
       const input: StructuredDataArgs = {
         pages,
@@ -333,6 +371,7 @@ export async function prepareStructuredDataPass(args: {
         sitemap,
         refused,
         mediaUrl: (id) => mediaUrls.get(id) ?? null,
+        readsOf,
       };
     },
   };
@@ -372,6 +411,11 @@ export interface ExtraSitemapPage {
 }
 
 /** The news and video sitemaps of one build, collected batch by batch. */
+/** #1761 — one page's entry of the news sitemap, as the build record keeps it. */
+export type NewsEntryFacts = NewsSitemapEntry;
+/** #1761 — one page's entry of the video sitemap, as the build record keeps it. */
+export type VideoEntryFacts = VideoSitemapEntry;
+
 export class ExtraSitemaps {
   readonly #news: NewsSitemapEntry[] = [];
   readonly #videos: VideoSitemapEntry[] = [];
@@ -379,16 +423,23 @@ export class ExtraSitemaps {
   /** @param siteName the publication's name (`sitemap-entries` refuses news without one). */
   constructor(private readonly siteName: string | null) {}
 
-  /** Add one page's entries. */
-  add(b: FailurePage, page: ExtraSitemapPage): void {
+  /**
+   * One page's entries (#1879: the build record keeps them, and the files
+   * are assembled from every built page's entries with {@link add}).
+   */
+  entriesOf(
+    b: FailurePage,
+    page: ExtraSitemapPage,
+  ): { news?: NewsEntryFacts; video?: VideoEntryFacts } {
+    const out: { news?: NewsEntryFacts; video?: VideoEntryFacts } = {};
     if (page.news && this.siteName !== null) {
-      this.#news.push({
+      out.news = {
         loc: page.loc,
         title: page.news.title,
         publicationName: this.siteName,
         language: page.language,
         publicationDate: page.publishedAt,
-      });
+      };
     }
     const videos: VideoSitemapVideo[] = [];
     for (const v of page.videos ?? []) {
@@ -410,18 +461,29 @@ export class ExtraSitemaps {
         publicationDate: page.publishedAt,
       });
     }
-    if (videos.length > 0) this.#videos.push({ loc: page.loc, videos });
+    if (videos.length > 0) out.video = { loc: page.loc, videos };
+    return out;
+  }
+
+  /** Add one page's entries ({@link entriesOf}). */
+  add(entries: { readonly news?: NewsEntryFacts; readonly video?: VideoEntryFacts }): void {
+    if (entries.news) this.#news.push(entries.news);
+    if (entries.video) this.#videos.push(entries.video);
   }
 
   /** Write the sitemaps that have entries; returns their files. */
   async write(write: (relPath: string, content: string) => Promise<void>): Promise<string[]> {
     const files: string[] = [];
+    // By address: the build record hands kept pages' entries in another
+    // order than a build of every page renders them (#1879).
+    const byLoc = (a: { loc: string }, b: { loc: string }) =>
+      a.loc < b.loc ? -1 : a.loc > b.loc ? 1 : 0;
     if (this.#news.length > 0) {
-      await write(SITEMAP_KIND_FILES.news, renderNewsSitemap(this.#news));
+      await write(SITEMAP_KIND_FILES.news, renderNewsSitemap([...this.#news].sort(byLoc)));
       files.push(SITEMAP_KIND_FILES.news);
     }
     if (this.#videos.length > 0) {
-      await write(SITEMAP_KIND_FILES.video, renderVideoSitemap(this.#videos));
+      await write(SITEMAP_KIND_FILES.video, renderVideoSitemap([...this.#videos].sort(byLoc)));
       files.push(SITEMAP_KIND_FILES.video);
     }
     return files;

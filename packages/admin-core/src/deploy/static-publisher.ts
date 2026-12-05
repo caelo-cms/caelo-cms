@@ -378,6 +378,20 @@ export interface BuildUpload {
   describe(references: AssetReferences): void;
   /** Give the upload up (the build failed); nothing it took is served. */
   abort(): Promise<void>;
+  /**
+   * Epic #1872 (#1881) — the run whose files this upload can take over
+   * unread ({@link keep}): the build staging serves now, which an
+   * incremental Stage plans from. Null or absent: none (a Stage then builds
+   * every page).
+   */
+  readonly keepsFrom?: string | null;
+  /**
+   * Take `relPath` over from the build {@link keepsFrom} names, byte for
+   * byte, without its bytes passing the admin: a server-side copy in the
+   * staging bucket (nothing when the slot holds it already), and the
+   * provider's own hash where it addresses files by one.
+   */
+  keep?(relPath: string): Promise<void>;
 }
 
 /** Input of {@link StaticPublisher.syncRedirects}. */

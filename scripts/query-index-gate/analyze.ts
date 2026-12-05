@@ -59,7 +59,7 @@ export interface ScanFinding {
   readonly sample: string;
 }
 
-const TAG = /^@@caelo\/(.*?)@@ /;
+const TAG = /^@@caelo\/(.*?)(?:#[0-9a-f]{8})?@@ /;
 
 /** Split the filtered log into its plan entries. */
 export function parsePlanLog(text: string): PlanEntry[] {

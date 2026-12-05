@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { pluginAuditFindings } from "@caelo-cms/plugin-sdk";
+import { pluginSiteAuditAnswer } from "@caelo-cms/plugin-sdk";
 import { unreviewedEmbedFindings, type WithheldEmbed } from "./audit.js";
 
 const embed = (over: Partial<WithheldEmbed>): WithheldEmbed => ({
@@ -22,7 +22,7 @@ describe("unreviewedEmbedFindings", () => {
     expect(findings[0]?.message).toContain("every page is missing it");
     expect(findings[0]?.fix?.tool).toBe("classify_external_embed");
     // Core validates the answer; a finding it would reject fails the audit.
-    expect(pluginAuditFindings.safeParse({ findings }).success).toBe(true);
+    expect(pluginSiteAuditAnswer.safeParse({ findings }).success).toBe(true);
   });
 
   it("leaves gated modules alone: their consent placeholder is the intended state", () => {
@@ -36,6 +36,6 @@ describe("unreviewedEmbedFindings", () => {
     );
     const [finding] = unreviewedEmbedFindings([embed({ hosts })]);
     expect(finding?.message).toContain("and 192 more");
-    expect(pluginAuditFindings.safeParse({ findings: [finding] }).success).toBe(true);
+    expect(pluginSiteAuditAnswer.safeParse({ findings: [finding] }).success).toBe(true);
   });
 });

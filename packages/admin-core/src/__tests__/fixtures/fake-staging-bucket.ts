@@ -15,6 +15,8 @@ export interface FakeStagingBucket {
   readonly bucket: Bucket;
   readonly objects: Map<string, Buffer>;
   readonly writes: string[];
+  /** #1881 — server-side copies into the slot (kept files), by destination. */
+  readonly copies: string[];
   /** #1877 — the options of every write (`save` or a write stream), in order. */
   readonly writeOptions: Record<string, unknown>[];
   /** #1877 — `getFiles` calls: a listing of the slot. */
@@ -63,6 +65,7 @@ export function fakeStagingBucket(
   const generations = new Map<string, number>();
   let generation = 0;
   const writes: string[] = [];
+  const copies: string[] = [];
   const stored = (name: string, body: Buffer) => {
     objects.set(name, body);
     generations.set(name, ++generation);
@@ -88,6 +91,16 @@ export function fakeStagingBucket(
           throw Object.assign(new Error(`No such object: ${name}`), { code: 404 });
         }
         return [{ generation: String(generations.get(name)) }];
+      },
+      /** #1881 — a server-side copy (a kept file): counted as a copy, not a write. */
+      async copy(destination: File) {
+        const body = objects.get(name);
+        if (!body) throw Object.assign(new Error(`No such object: ${name}`), { code: 404 });
+        await asWrite(() => {
+          copies.push(destination.name);
+          stored(destination.name, Buffer.from(body));
+        });
+        return [destination];
       },
       async save(body: string | Buffer | Uint8Array, options: Record<string, unknown> = {}) {
         opts.onSave?.(name, body);
@@ -130,5 +143,5 @@ export function fakeStagingBucket(
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes, writeOptions, listings, peak, faults };
+  return { bucket, objects, writes, copies, writeOptions, listings, peak, faults };
 }

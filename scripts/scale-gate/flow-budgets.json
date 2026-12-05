@@ -2,90 +2,105 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 845,
-      "buffers": 8474,
+      "statements": 1085,
+      "buffers": 7877,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.09
     },
     "notifications and open changes (the editor's side panels)": {
-      "statements": 37,
-      "buffers": 344,
+      "statements": 42,
+      "buffers": 148,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.07
+      "bufferNoise": 0.44
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1362,
-      "buffers": 3457,
+      "statements": 1191,
+      "buffers": 1884,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
-        "buffers": 0.5
+        "buffers": 0.9
       },
       "noise": 0.01,
-      "bufferNoise": 0.02,
+      "bufferNoise": 0.19,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
         "large": ["page_terms", "pages", "pages_seo", "plugin_international_site.page_variants"]
+      },
+      "wholeReadsWhy": {
+        "plugin_international_site.page_variants": "FIXME(#1269) the first render resolves links for every page of the site (preview.ts resolveLinkPartition), so international-site reads every variant row; main reads the same 2,172 rows at 3,620 pages (run 47068596030, by index). #1845 only moved the planner to a cheaper sequential scan (79 instead of 1,539 buffers for 1,172 rows). Remove when the preview stops resolving links for every page."
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1315,
-      "buffers": 3209,
+      "statements": 1144,
+      "buffers": 1720,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.23
     },
     "agent reads (context, page list, one page)": {
-      "statements": 699,
-      "buffers": 3411,
+      "statements": 613,
+      "buffers": 1921,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.03
+      "bufferNoise": 0.19,
+      "wholeReads": {
+        "small": [],
+        "large": ["page_terms", "pages"]
+      }
     },
     "agent edit turn (3 content writes, 1 page write)": {
-      "statements": 831,
-      "buffers": 5300,
+      "statements": 855,
+      "buffers": 5903,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.08,
+      "wholeReads": {
+        "small": [],
+        "large": ["page_terms", "pages"]
+      }
     },
     "agent translation step (create_variant + content)": {
-      "statements": 2954,
-      "buffers": 48239,
+      "statements": 4919,
+      "buffers": 48315,
       "growth": "flat",
-      "noise": 0.01,
-      "bufferNoise": 0.03
+      "noise": 0.18,
+      "bufferNoise": 0.04,
+      "wholeReads": {
+        "small": [],
+        "large": ["page_terms", "pages"]
+      }
     },
     "scheduler tick": {
-      "statements": 997,
-      "buffers": 1982,
+      "statements": 1026,
+      "buffers": 2080,
       "growth": "pages",
       "perPage": {
         "statements": 0.28,
         "buffers": 0.4
       },
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.08
     },
     "scheduler tick with nothing due": {
-      "statements": 237,
-      "buffers": 346,
+      "statements": 224,
+      "buffers": 144,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.03
+      "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 7064,
-      "buffers": 107127,
+      "statements": 2472,
+      "buffers": 82791,
       "growth": "pages",
       "perPage": {
-        "statements": 12.29,
-        "buffers": 252.1
+        "statements": 0.98,
+        "buffers": 303.2
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -105,19 +120,22 @@
           "pages_seo",
           "plugin_international_site.page_variants"
         ]
+      },
+      "wholeReadsWhy": {
+        "plugin_international_site.page_variants": "A Stage renders every page, so international-site reads every variant row; main reads the same 2,172 rows at 3,620 pages (run 47068596030, by index). #1845 only moved the planner to a cheaper sequential scan."
       }
     },
     "Stage (one page changed)": {
-      "statements": 2433,
-      "buffers": 22866,
+      "statements": 1583,
+      "buffers": 23911,
       "growth": "flat",
       "perPage": {
-        "statements": 2.61,
-        "buffers": 80.9
+        "statements": 0.04,
+        "buffers": 44.2
       },
-      "noise": 0.01,
-      "bufferNoise": 0.02,
-      "notFlat": "FIXME(#1003) the staging build renders every page, whatever the Stage changed",
+      "noise": 0.06,
+      "bufferNoise": 0.04,
+      "notFlat": "FIXME(#1882) statements are flat (#1881); the Stage still reads the whole site outside the page loop (list data, link index, faces, reference check, render fingerprint)",
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
         "large": [
@@ -128,17 +146,20 @@
           "pages_seo",
           "plugin_international_site.page_variants"
         ]
+      },
+      "wholeReadsWhy": {
+        "plugin_international_site.page_variants": "FIXME(#1003) the staging build renders every page, so international-site reads every variant row; main reads the same 2,172 rows at 3,620 pages (run 47068596030, by index). #1845 only moved the planner to a cheaper sequential scan."
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 2402,
-      "buffers": 32638,
+      "statements": 1656,
+      "buffers": 61909,
       "growth": "pages",
       "perPage": {
-        "statements": 2.64,
-        "buffers": 110
+        "statements": 0.97,
+        "buffers": 188.7
       },
-      "noise": 0.01,
+      "noise": 0.03,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
@@ -150,14 +171,17 @@
           "pages_seo",
           "plugin_international_site.page_variants"
         ]
+      },
+      "wholeReadsWhy": {
+        "plugin_international_site.page_variants": "A Stage renders every page, so international-site reads every variant row; main reads the same 2,172 rows at 3,620 pages (run 47068596030, by index). #1845 only moved the planner to a cheaper sequential scan."
       }
     },
     "undo (this chat's one unstaged change)": {
       "statements": 129,
-      "buffers": 1450,
+      "buffers": 1631,
       "growth": "flat",
-      "noise": 0.01,
-      "bufferNoise": 0.05
+      "noise": 0.05,
+      "bufferNoise": 0.16
     }
   }
 }

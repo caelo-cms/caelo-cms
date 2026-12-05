@@ -6,10 +6,9 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { indexCheckedQuery, type PluginAdminQuery } from "@caelo-cms/plugin-sdk";
+import type { PluginAdminQuery } from "@caelo-cms/plugin-sdk";
 import type { CategoryRow } from "./categories.js";
-import { usedCategoryKeys, vendorEntries } from "./declaration.js";
-import consentPlugin from "./index.js";
+import { enabledTagCategories, usedCategoryKeys, vendorEntries } from "./declaration.js";
 import { resolveTagColumns, type TagRow } from "./tags.js";
 
 const CATEGORIES: CategoryRow[] = ["necessary", "functional", "analytics", "marketing"].map(
@@ -23,16 +22,11 @@ const CATEGORIES: CategoryRow[] = ["necessary", "functional", "analytics", "mark
   }),
 );
 
-/** Answers `list` by equality on the filter's columns, like the host does. */
+/** Answers `readAll` with a table's rows, like the host does. */
 function fakeQuery(tables: Record<string, Array<Record<string, unknown>>>): PluginAdminQuery {
-  return indexCheckedQuery(consentPlugin, "adminSchema", {
-    list: async (table: string, filter: Record<string, unknown> = {}) => {
-      const rows = (tables[table] ?? []).filter((r) =>
-        Object.entries(filter).every(([k, v]) => k === "limit" || r[k] === v),
-      );
-      return rows.slice(0, Number(filter.limit ?? 100)) as never;
-    },
-  }) as unknown as PluginAdminQuery;
+  return {
+    readAll: async (table: string) => tables[table] ?? [],
+  } as unknown as PluginAdminQuery;
 }
 
 function tag(
@@ -52,18 +46,18 @@ describe("usedCategoryKeys (#1129)", () => {
   it("counts enabled tags, withheld embeds and other plugins' purposes, nothing else", async () => {
     const ga = tag("GA4", { vendor: "google-analytics", config: { measurementId: "G-ABC123" } });
     const off = tag("Pixel", { vendor: "meta-pixel", config: { pixelId: "1234567" } }, false);
-    const q = fakeQuery({ tags: [ga, off] as unknown as Array<Record<string, unknown>> });
-    expect([...(await usedCategoryKeys(q, CATEGORIES, [], new Set()))].sort()).toEqual([
-      "analytics",
-    ]);
+    // #1843 — the tags' categories in one read, however many tags.
+    const tagged = await enabledTagCategories(
+      fakeQuery({ tags: [ga, off] as unknown as Array<Record<string, unknown>> }),
+    );
+    expect([...usedCategoryKeys([], new Set(), tagged)].sort()).toEqual(["analytics"]);
     const purposes = [
       { pluginSlug: "comments", key: "visitor", category: "functional", purpose: "x", cookies: [] },
     ];
-    expect(
-      [
-        ...(await usedCategoryKeys(fakeQuery({}), CATEGORIES, purposes, new Set(["marketing"]))),
-      ].sort(),
-    ).toEqual(["functional", "marketing"]);
+    expect([...usedCategoryKeys(purposes, new Set(["marketing"]), new Set())].sort()).toEqual([
+      "functional",
+      "marketing",
+    ]);
   });
 });
 

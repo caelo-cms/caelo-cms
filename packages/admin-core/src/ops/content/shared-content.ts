@@ -109,6 +109,63 @@ async function withBranchedModules<
   return out;
 }
 
+/** SQL predicate: the row under `alias` is main's or the branch's own. */
+function visibleTo(branchId: string | null, alias: string) {
+  return branchId
+    ? sql`(${sql.raw(alias)}.chat_branch_id IS NULL OR ${sql.raw(alias)}.chat_branch_id = ${branchId}::uuid)`
+    : sql`${sql.raw(alias)}.chat_branch_id IS NULL`;
+}
+
+/**
+ * Every placement of a module in a site layout as `branchId` shows them,
+ * `index` counting the modules of an area that render (a deleted module
+ * has none): what a locale variant of layout chrome is keyed by. Layouts
+ * are site chrome, so this reads a few rows on a site of any size.
+ */
+export async function loadLayoutPlacements(tx: Tx, branchId: string | null) {
+  const layoutRows = await withBranchedModules(
+    tx,
+    branchId,
+    (await tx.execute(sql`
+      SELECT lm.layout_id::text AS layout_id, l.slug AS layout_slug, lm.block_name,
+             m.id::text AS module_id, m.slug AS module_slug, m.display_name AS module_name,
+             m.fields
+      FROM (${effectiveLayoutModulesSql(branchId)}) lm
+      JOIN layouts l ON l.id = lm.layout_id
+      JOIN modules m ON m.id = lm.module_id
+      WHERE m.deleted_at IS NULL AND ${visibleTo(branchId, "m")}
+      ORDER BY lm.layout_id, lm.block_name ASC, lm.position ASC
+    `)) as unknown as {
+      layout_id: string;
+      layout_slug: string;
+      block_name: string;
+      module_id: string;
+      module_slug: string;
+      module_name: string;
+      fields: unknown;
+    }[],
+  );
+  const indexOf = new Map<string, number>();
+  const layoutPlacements = layoutRows.map((r) => {
+    const blockKey = `${r.layout_id}|${r.block_name}`;
+    const index = indexOf.get(blockKey) ?? 0;
+    indexOf.set(blockKey, index + 1);
+    const fields = parseFields(r.fields);
+    return {
+      layoutId: r.layout_id,
+      layoutSlug: r.layout_slug,
+      blockName: r.block_name,
+      index,
+      moduleId: r.module_id,
+      moduleSlug: r.module_slug,
+      moduleName: r.module_name,
+      fields,
+      values: defaultsOf(fields),
+    };
+  });
+  return layoutPlacements;
+}
+
 export const listSharedContentOp = defineOperation({
   name: "pages.list_shared_content",
   readOnly: true,
@@ -145,11 +202,18 @@ export const listSharedContentOp = defineOperation({
        * `listInstances` then comes back empty.
        */
       onPageIds: z.array(z.string().uuid()).min(1).max(1000).optional(),
+      /**
+       * #1843 — only `layoutPlacements`: the site's layout chrome, a few
+       * rows whatever the number of pages (a content-feed run input).
+       */
+      layoutOnly: z.literal(true).optional(),
     })
     .strict()
-    .refine((i) => [i.listInstanceIds, i.listPageIds, i.onPageIds].filter(Boolean).length <= 1, {
-      message: "pass at most one of listInstanceIds, listPageIds and onPageIds",
-    }),
+    .refine(
+      (i) =>
+        [i.listInstanceIds, i.listPageIds, i.onPageIds, i.layoutOnly].filter(Boolean).length <= 1,
+      { message: "pass at most one of listInstanceIds, listPageIds, onPageIds and layoutOnly" },
+    ),
   output: z.object({
     layoutPlacements: z.array(
       z.object({
@@ -190,10 +254,14 @@ export const listSharedContentOp = defineOperation({
   }),
   handler: async (ctx, input, tx) => {
     const branchId = ctx.chatBranchId ?? null;
-    const visible = (alias: string) =>
-      branchId
-        ? sql`(${sql.raw(alias)}.chat_branch_id IS NULL OR ${sql.raw(alias)}.chat_branch_id = ${branchId}::uuid)`
-        : sql`${sql.raw(alias)}.chat_branch_id IS NULL`;
+    const visible = (alias: string) => visibleTo(branchId, alias);
+    if (input.layoutOnly) {
+      return ok({
+        layoutPlacements: await loadLayoutPlacements(tx, branchId),
+        sharedInstances: [],
+        listInstances: [],
+      });
+    }
     if (input.listInstanceIds || input.listPageIds) {
       return ok({
         layoutPlacements: [],
@@ -213,46 +281,7 @@ export const listSharedContentOp = defineOperation({
     const onPages = input.onPageIds
       ? sql`AND pm.page_id = ANY(${uuidArray(input.onPageIds)})`
       : sql``;
-    const layoutRows = await withBranchedModules(
-      tx,
-      branchId,
-      (await tx.execute(sql`
-        SELECT lm.layout_id::text AS layout_id, l.slug AS layout_slug, lm.block_name,
-               m.id::text AS module_id, m.slug AS module_slug, m.display_name AS module_name,
-               m.fields
-        FROM (${effectiveLayoutModulesSql(branchId)}) lm
-        JOIN layouts l ON l.id = lm.layout_id
-        JOIN modules m ON m.id = lm.module_id
-        WHERE m.deleted_at IS NULL AND ${visible("m")}
-        ORDER BY lm.layout_id, lm.block_name ASC, lm.position ASC
-      `)) as unknown as {
-        layout_id: string;
-        layout_slug: string;
-        block_name: string;
-        module_id: string;
-        module_slug: string;
-        module_name: string;
-        fields: unknown;
-      }[],
-    );
-    const indexOf = new Map<string, number>();
-    const layoutPlacements = layoutRows.map((r) => {
-      const blockKey = `${r.layout_id}|${r.block_name}`;
-      const index = indexOf.get(blockKey) ?? 0;
-      indexOf.set(blockKey, index + 1);
-      const fields = parseFields(r.fields);
-      return {
-        layoutId: r.layout_id,
-        layoutSlug: r.layout_slug,
-        blockName: r.block_name,
-        index,
-        moduleId: r.module_id,
-        moduleSlug: r.module_slug,
-        moduleName: r.module_name,
-        fields,
-        values: defaultsOf(fields),
-      };
-    });
+    const layoutPlacements = await loadLayoutPlacements(tx, branchId);
 
     // #1882 — the synced placements through their partial index (1111),
     // grouped by instance on the narrow rows; each instance's values and

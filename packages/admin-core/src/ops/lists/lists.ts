@@ -138,6 +138,11 @@ export const listListsOp = withHumanisedLinks(
          * write and read only the entries; `lists.get` counts one list.
          */
         includeItems: z.boolean().optional(),
+        /**
+         * Only these lists (#1843: the draft feed reads the lists a batch
+         * names, not every list of the site with its entries).
+         */
+        ids: z.array(z.string().uuid()).max(1000).optional(),
       })
       .strict(),
     output: z.object({ lists: z.array(listSummarySchema) }),
@@ -146,7 +151,14 @@ export const listListsOp = withHumanisedLinks(
       const types = await listTypesBySlug(tx, branchId);
       const typeById = new Map([...types.values()].map((t) => [t.id, t.def]));
       const q = input.query?.toLowerCase();
-      const lists = (await loadListEntities(tx, "list", branchId)).filter((l) => {
+      const lists = (
+        await loadListEntities(
+          tx,
+          "list",
+          branchId,
+          input.ids !== undefined ? { ids: input.ids } : {},
+        )
+      ).filter((l) => {
         const def = typeById.get(l.state.listTypeId);
         if (!def) return false;
         if (input.type !== undefined && def.slug !== input.type) return false;

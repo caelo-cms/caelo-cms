@@ -15,7 +15,7 @@
  * applies it through `plugins.execute_proposal`.
  */
 
-import { unapprovedCapabilities } from "@caelo-cms/plugin-host";
+import { unapprovedCapabilities, waitingReleaseCost } from "@caelo-cms/plugin-host";
 import {
   PLUGIN_CAPABILITY_INFO,
   type PluginManifest,
@@ -77,6 +77,12 @@ export const releaseApproval = z.object({
    * lists no change, in the Owner's words; null otherwise.
    */
   unchangedSummary: z.string().nullable(),
+  /**
+   * #1843 (decision 5), #1845 — what the release's content-feed handlers
+   * read per page, in the Owner's words, as CI measured exactly this
+   * release (nothing of it runs to tell); empty without a content feed.
+   */
+  costPerPage: z.array(z.string()),
 });
 export type ReleaseApproval = z.infer<typeof releaseApproval>;
 
@@ -127,6 +133,8 @@ export interface ReleaseUnderReview {
   readonly approvedCapabilities: readonly string[] | null;
   /** The manifest approved now; null: never recorded, so the change is unknown. */
   readonly approvedManifest: unknown;
+  /** What it reads per page as CI measured this release (plugin-host cost-measure); empty without a content feed. */
+  readonly costPerPage: readonly string[];
 }
 
 /**
@@ -193,6 +201,7 @@ export function describeReleaseForApproval(release: ReleaseUnderReview): Release
     }),
     changes,
     unchangedSummary: unchangedSummary(release, unapproved.length, changes),
+    costPerPage: [...release.costPerPage],
   };
 }
 
@@ -210,6 +219,8 @@ function toReleaseApproval(row: WaitingRow): ReleaseApproval | null {
     manifestDigest,
     approvedCapabilities: row.approved_capabilities,
     approvedManifest: row.approved_manifest_json,
+    // The image's feed-cost.json, read when the loader held the release back.
+    costPerPage: waitingReleaseCost(row.slug, row.version, manifestDigest) ?? [],
   });
 }
 
@@ -401,6 +412,7 @@ function describeRelease(release: ReleaseApproval): string {
     }
   }
   if (release.unchangedSummary !== null) lines.push("", release.unchangedSummary);
+  if (release.costPerPage.length > 0) lines.push("", ...release.costPerPage);
   return lines.join("\n");
 }
 
@@ -440,6 +452,7 @@ export const proposeApproveReleaseOp = defineOperation({
           ? "unknown: the approved version was not recorded"
           : release.changes.map((c) => c.area),
       effect: `"${input.slug}" runs again, with these permissions.`,
+      costPerPage: release.costPerPage,
     };
     const chatSessionId = await resolveChatSessionId(tx, ctx.chatBranchId, ctx.chatTaskId);
     let inserted: { id: string }[];

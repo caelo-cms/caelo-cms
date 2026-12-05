@@ -15,7 +15,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -35,6 +35,7 @@ import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 /** A checked value without its plugin wrapper (#1729: values stay the plugin's until they land). */
 const plain = (v: unknown): unknown => pluginValueOf(v)?.value ?? v;
@@ -245,7 +246,7 @@ describe("#590 — canonical, sitemap, hreflang and switcher share one URL build
         expect(hreflangsOf(html)).toEqual(allAlternates);
       }
 
-      const sitemap = readFileSync(join(buildDir, "sitemap.xml"), "utf8");
+      const sitemap = (await wholeSitemap(buildDir)) ?? "";
       for (const p of pages) {
         const loc = expected[p.locale] as string;
         const entry = sitemap.split("<url>").find((block) => block.includes(`<loc>${loc}</loc>`));

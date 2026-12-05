@@ -20,8 +20,7 @@
  *
  * Only the preview's own operations count. The plugin host keeps running
  * while a preview renders: international-site's `locale-cache-refresh`
- * worker ticks at every full minute (two store reads) and its
- * `source-hash-backfill` worker at second 30. A counter that took every
+ * worker ticks at every full minute (two store reads). A counter that took every
  * operation in a time window charged a tick to whichever preview it
  * overlapped (CI run 41608208651: 16 calls instead of 14). The count
  * follows the preview's async context instead, so background work is

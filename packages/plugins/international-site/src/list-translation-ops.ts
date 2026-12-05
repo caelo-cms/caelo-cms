@@ -715,21 +715,3 @@ export function listStatus(
     state.index,
   );
 }
-
-/**
- * Start of the newest succeeded production build, or null (deploy.list_runs).
- * A plugin-data build (#1155) republishes the live build with fresher
- * plugin data only, so it never makes a removal live and is skipped.
- */
-export async function lastLiveBuildAt(deps: ChromeDeps): Promise<string | null> {
-  const r = await deps.cms.call<{
-    runs: { env: string; status: string; startedAt: string }[];
-  }>("deploy.list_runs", { limit: 50, buildKind: "site" });
-  const live = r.runs.filter((x) => x.env === "production" && x.status === "succeeded");
-  return live.length > 0
-    ? (live
-        .map((x) => x.startedAt)
-        .sort()
-        .at(-1) ?? null)
-    : null;
-}

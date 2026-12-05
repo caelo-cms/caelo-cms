@@ -18,12 +18,12 @@
  */
 
 import {
+  type ContentFeedArgs,
   definePlugin,
-  type PageOutputObserverArgs,
   type PluginAuditFinding,
-  type PluginAuditFindingsArgs,
   type PluginBatchArgs,
   type PluginContextTier1,
+  type PluginSiteAuditArgs,
   z,
 } from "@caelo-cms/plugin-sdk";
 import {
@@ -41,7 +41,7 @@ import {
   queryKey,
   type SearchEvent,
 } from "./learn.js";
-import { type ModuleReportRow, observe } from "./observe.js";
+import { type ModuleReportRow, observe, PROFILE_LISTS } from "./observe.js";
 import { linkedPageId } from "./profile.js";
 import { moduleReportWrites, type StoredModuleRow } from "./report.js";
 import { RUNTIME_CSS, RUNTIME_JS } from "./runtime.js";
@@ -139,6 +139,13 @@ async function writeReport(
 }
 
 /** The approved popular queries per language, newest decisions first. */
+/** What the popular-queries region shows: whether it counts, and the approved queries. */
+async function popularSignature(ctx: Ctx): Promise<string> {
+  const values = (await ctx.config?.get()) ?? {};
+  const queries = values.popular_suggestions === true ? await approvedPopular(ctx) : {};
+  return JSON.stringify([values.popular_suggestions === true, queries]);
+}
+
 async function approvedPopular(ctx: Ctx): Promise<Record<string, string[]>> {
   const rows = await adminQueryOf(ctx).list<"popular_queries", { text: string; lang: string }>(
     "popular_queries",
@@ -237,7 +244,7 @@ const AUDIT_INDEX_WAIT_MS = 45_000;
 
 export default definePlugin({
   slug: "site-search",
-  version: "1.0.0",
+  version: "1.1.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin",
@@ -431,9 +438,21 @@ export default definePlugin({
       passages: "sections",
     },
   ],
-  pageOutputObserver: {
+  // #1843 — every staged page with the plugin's settings for it and its
+  // modules; the profile's lists are read once per run. The handler answers
+  // the collection entries, and core stores them.
+  contentFeed: {
     operation: "observe",
-    placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        details: ["output", "settings"],
+        placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
+      },
+    ],
+    runInputs: { lists: Object.values(PROFILE_LISTS) },
   },
   batchOperations: [
     {
@@ -457,22 +476,28 @@ export default definePlugin({
       { operation: "decide_popular", pageIds: { from: "result", key: "pageIds" } },
     ],
   },
-  auditFindingsOperation: "audit",
+  // #1843 — its Stage-audit checks span the whole site (test queries
+  // against the Stage's index): one call per audit.
+  siteAuditOperation: "audit",
   skills: SITE_SEARCH_SKILLS,
   clientFiles: { "runtime.js": RUNTIME_JS, "runtime.css": RUNTIME_CSS },
   operations: {
     observe: async (ctx, args) => {
-      const a = args as PageOutputObserverArgs;
+      const a = args as ContentFeedArgs;
+      // A full pass belongs to no Stage: its report rows name the pass.
+      const reportRun = a.runId ?? a.pass?.id;
+      if (!reportRun)
+        throw new Error("site-search: a feed call names neither its Stage nor its pass");
       const r = await observe(ctx as Ctx, a);
       const values = a.final ? await ctx.config?.get() : undefined;
       await writeReport(
         ctx as Ctx,
-        a.runId,
+        reportRun,
         r.modules,
         a.final ? r.notes : null,
         a.final ? values?.popular_suggestions === true : null,
       );
-      return { indexed: r.indexed, excluded: r.excluded, anchors: r.anchors };
+      return r.answer;
     },
 
     learn: async (ctx, args) => {
@@ -687,7 +712,7 @@ export default definePlugin({
     },
 
     audit: async (ctx, args) => {
-      const a = args as PluginAuditFindingsArgs;
+      const a = args as PluginSiteAuditArgs;
       const c = ctx as Ctx;
       const tests = await testQueries(c);
       if (tests.length === 0 || !a.runId) return { findings: [] };
@@ -772,10 +797,15 @@ export default definePlugin({
     const queries = counting ? await approvedPopular(c) : {};
     return `<div data-caelo-search-popular data-counting="${counting ? "on" : "off"}" data-queries="${escapeAttr(JSON.stringify(queries))}" hidden></div>`;
   },
-  metaSignature: async (ctx) => {
-    const values = (await ctx.config?.get()) ?? {};
-    const queries = values.popular_suggestions === true ? await approvedPopular(ctx as Ctx) : {};
-    return JSON.stringify([values.popular_suggestions === true, queries]);
+  metaSignature: async (ctx) => popularSignature(ctx as Ctx),
+  /**
+   * Epic #1872 — the same signature for every page in one call: the region
+   * shows the site's popular queries, whatever the page. A Stage compares
+   * it for every page that carries the region.
+   */
+  metaSignatureBatch: async (ctx, args) => {
+    const signature = await popularSignature(ctx as Ctx);
+    return new Map(args.pageIds.map((id) => [id, signature]));
   },
   tools: [
     {

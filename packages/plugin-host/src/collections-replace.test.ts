@@ -63,7 +63,8 @@ describe("collection replace()", () => {
   it("keeps a replacement document whose source is in a later removal chunk", async () => {
     const { infra, keys, store } = capture();
     const collections = makePluginCollections(PLUGIN, infra, {
-      origin: "observer",
+      origin: "feed",
+      feed: "stage",
       actorId: PLUGIN.pluginActorId,
       stageRunId: "00000000-0000-4000-8000-0000000c0113",
     });
@@ -79,7 +80,8 @@ describe("collection replace()", () => {
   it("up to 1000 values stay one change", async () => {
     const { infra, keys } = capture();
     const collections = makePluginCollections(PLUGIN, infra, {
-      origin: "observer",
+      origin: "feed",
+      feed: "stage",
       actorId: PLUGIN.pluginActorId,
       stageRunId: "00000000-0000-4000-8000-0000000c0113",
     });

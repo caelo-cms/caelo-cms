@@ -76,6 +76,15 @@ export const ReleasePluginSchema = z.object({
   version: z.string().min(1).max(40),
   manifestDigest: z.string().regex(PLUGIN_MANIFEST_DIGEST, "expected 64 hex"),
   manifest: z.record(z.string(), z.unknown()),
+  /**
+   * #1843 (decision 5), #1845 — for a plugin with a content feed: what its
+   * handlers read per page, as CI measured this release (the plugin's
+   * `feed-cost.json`, plugin-host cost-measure/shipped.ts). An open
+   * record: the admin checks it against the manifest when it shows it on
+   * the approval card. Optional, so a reader without it and a release
+   * without it read as before.
+   */
+  feedCost: z.record(z.string(), z.unknown()).optional(),
 });
 export type ReleasePlugin = z.infer<typeof ReleasePluginSchema>;
 

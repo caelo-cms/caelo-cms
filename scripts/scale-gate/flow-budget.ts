@@ -126,6 +126,12 @@ export interface FlowBudget {
    * that is not listed fails the check by name.
    */
   readonly wholeReads?: { readonly small: readonly string[]; readonly large: readonly string[] };
+  /**
+   * Per table of `wholeReads` that needs one, why the flow may read it
+   * whole and what ends that (a decision, kept by `--record`). A reason for
+   * a table neither list names any more fails the check, so it is removed.
+   */
+  readonly wholeReadsWhy?: Readonly<Record<string, string>>;
 }
 
 /** The recorded budgets of a pair of sizes. */
@@ -217,6 +223,12 @@ export function checkFlowBudgets(
       );
     }
     // 2. Whole-table reads: none the budget does not name.
+    for (const table of Object.keys(budget.wholeReadsWhy ?? {})) {
+      if (!budget.wholeReads?.small.includes(table) && !budget.wholeReads?.large.includes(table))
+        failures.push(
+          `${name}: wholeReadsWhy names ${table}, which its wholeReads no longer list: remove the reason`,
+        );
+    }
     for (const [size, flow, allowed] of [
       [pagesSmall, s, budget.wholeReads?.small ?? []],
       [pagesLarge, l, budget.wholeReads?.large ?? []],
@@ -333,7 +345,7 @@ function noiseOf(measured: number, floor: number): number {
  * statements, 2 % for buffers). So the bar is the highest count seen plus
  * the whole spread seen, and a flow that repeats exactly is held exactly.
  * With one pair the noise is kept from `previous`. What a flow may grow
- * with (`growth`) and its `notFlat` reason are decisions, kept from
+ * with (`growth`), its `notFlat` reason and its `wholeReadsWhy` are decisions, kept from
  * `previous`; a flow new to the file starts flat.
  */
 export function recordFlowBudgets(
@@ -396,6 +408,7 @@ export function recordFlowBudgets(
       ...(wholeSmall.length + wholeLarge.length > 0
         ? { wholeReads: { small: wholeSmall, large: wholeLarge } }
         : {}),
+      ...(was?.wholeReadsWhy ? { wholeReadsWhy: was.wholeReadsWhy } : {}),
     };
   }
   return { pages, flows };

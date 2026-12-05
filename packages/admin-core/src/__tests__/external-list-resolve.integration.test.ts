@@ -26,6 +26,7 @@ import { join } from "node:path";
 import {
   bootstrap,
   createPluginRenderFailureSink,
+  localBuildPluginServices,
   MAIN_RENDER,
   resetPluginHost,
   resolveListOverlays,
@@ -211,6 +212,19 @@ describe("#1729 — a runtime-installed plugin translates lists", () => {
     await expect(resolveListOverlays(["huge"], MAIN_RENDER)).rejects.toThrow(
       /SandboxAnswerTooLarge/,
     );
+  }, 60_000);
+
+  it("#1843: a build's call has the build's budget, not the preview's", async () => {
+    // A build hands its list-resolve calls one pass id (#1307). As a
+    // `renderId` that made them look like an editor preview, so a
+    // runtime-installed plugin had 5 s for a page batch instead of 60 s.
+    // The plugin's "slow" answer takes 8 s.
+    const r = await localBuildPluginServices.resolveListOverlays(
+      ["slow", "de"],
+      { listIds: [], contentInstanceIds: [], pageIds: [] },
+      crypto.randomUUID(),
+    );
+    expect(r.plugins.map((p) => p.slug)).toEqual([SLUG]);
   }, 60_000);
 
   it("stops a plugin past its preview budget and renders the stored values", async () => {

@@ -242,13 +242,19 @@ export class MediaPass {
    *   empty under `unresolved: "refuse"`, which throws on the first batch
    *   that has one.
    */
-  async rewritePages<P extends { html: string; pageSlug: string }>(
+  async rewritePages<P extends { html: string; pageSlug: string; mediaRefs?: MediaRef[] }>(
     pages: P[],
   ): Promise<UnresolvedMediaRef<P>[]> {
     // 1. Every (ref, variant) the batch references. `ref` is a slug (current
     //    embeds) or a legacy uuid id; the two never collide since the ref
-    //    string IS the map key.
-    const pageRefs: MediaRef[][] = pages.map((p) => extractMediaRefs(p.html));
+    //    string IS the map key. #1879 — each page keeps its own refs: the
+    //    build record names them, so a Stage that keeps the page publishes
+    //    them again without reading the page.
+    const pageRefs: MediaRef[][] = pages.map((p) => {
+      const refs = extractMediaRefs(p.html);
+      p.mediaRefs = refs;
+      return refs;
+    });
     const refs = new Map<string, { isSlug: boolean; variants: Set<string> }>();
     for (const r of pageRefs.flat()) {
       const entry = refs.get(r.ref) ?? { isSlug: r.isSlug, variants: new Set<string>() };
@@ -354,6 +360,24 @@ export class MediaPass {
       p.html = injectLcpPreload(p.html, this.#variantsByRef, this.#published);
     }
     return unresolved;
+  }
+
+  /**
+   * Epic #1872 (#1881) — the media of pages a Stage keeps: resolved and
+   * published exactly as when those pages were rendered (every variant of
+   * each asset, its reference or hard link, its CDN entry), so the build
+   * carries the files a build of every page would carry. No HTML changes.
+   */
+  async retain(refs: readonly { readonly ref: string; readonly isSlug: boolean }[]): Promise<void> {
+    const fresh = new Map<string, { isSlug: boolean }>();
+    for (const r of refs) if (!this.#resolved.has(r.ref)) fresh.set(r.ref, { isSlug: r.isSlug });
+    await this.#resolve([...fresh]);
+  }
+
+  /** The asset a resolved reference names, or null (unresolved, or not met yet). */
+  assetIdOf(ref: string): string | null {
+    const first = this.#resolved.get(ref)?.variants.values().next();
+    return first && !first.done ? first.value.asset_id : null;
   }
 
   /**

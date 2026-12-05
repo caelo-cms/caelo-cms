@@ -18,7 +18,7 @@
  * see answers 404.
  */
 
-import { pluginsNotRunningHere } from "@caelo-cms/plugin-host";
+import { pluginsNotRunningHere, pluginsRunningWithout } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { error } from "@sveltejs/kit";
 import { injectEditOverlay } from "#lib/server/edit-overlay.js";
@@ -59,7 +59,11 @@ export const GET: RequestHandler = async ({ params, url, locals, cookies }) => {
   const html = injectEditOverlay(
     withPluginProblemsBanner(
       composed.html,
-      previewPluginProblems(pluginsNotRunningHere(), composed.pluginFailures),
+      previewPluginProblems(
+        pluginsNotRunningHere(),
+        composed.pluginFailures,
+        pluginsRunningWithout(),
+      ),
     ),
   );
 

@@ -80,7 +80,7 @@ The audit itself is the same code as before (`quality/audit-run.ts`), now fed by
 |---|---|
 | `start` | `quality_audits.claim`: the run to audit (its pages, the staged slot), or "stop" when a newer Stage superseded it |
 | `source` | one read of a findings check: modules, layouts, the page index, redirects, the site's URLs, link issues |
-| `plugin-findings` | one call of an active plugin's `auditFindingsOperation` (the batching runs in the job, `collectPluginFindings`, up to 4 batch calls at once; on a batch call with only its own pages the admin adds the audit run as `auditRunId`, #1721). Each call of an audit runs at most once at a time and its answer is recorded for the audit's later reports (`quality/plugin-call-ledger.ts`, #1839); a call another admin instance runs is answered `runningElsewhere` with the seconds to wait |
+| `plugin-findings` | an active plugin's one whole-site call of the audit (`siteAuditOperation`, label `site`, #1843; its page findings are read with `feed-findings`, never called). Each call of an audit runs at most once at a time and its answer is recorded for the audit's later reports (`quality/plugin-call-ledger.ts`, #1839); a call another admin instance runs is answered `runningElsewhere` with the seconds to wait |
 | `plugin-findings-recorded` | what the admin knows of one plugin call (by its label and the digest of its arguments): its recorded answer, `running` with the seconds to wait, or `unknown`. A later attempt asks this first, and a job waits on it while the call runs elsewhere, so a batch's facts are not uploaded again (#1839) |
 | `result` | `quality_audits.record_result` |
 

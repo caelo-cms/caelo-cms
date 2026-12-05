@@ -26,6 +26,7 @@ import {
   AWAITING_CAPABILITY_APPROVAL,
   bootstrap,
   loadedPlugins,
+  measureShippedRelease,
   resetPluginHost,
 } from "@caelo-cms/plugin-host";
 import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
@@ -85,6 +86,29 @@ const otherBuild = definePlugin({
   schema: {},
   requestedCapabilities: ["background_workers", "cms_admin"],
   operations: { noop: async () => ({}), added: async () => ({}), unseen: async () => ({}) },
+});
+
+/** #1845 — the update's release with a content feed: its card shows what it reads per page. */
+const offeredFed = definePlugin({
+  slug: SLUG,
+  version: "1.1.0",
+  tier: 1,
+  schema: {},
+  adminSchema: { page_index: { page_id: "text", title: "text" } },
+  indexes: { adminSchema: { page_index: [["page_id"]] } },
+  requestedCapabilities: ["cms_admin", "cms_admin_schema", "page_output"],
+  contentFeed: {
+    operation: "feed",
+    subscriptions: [
+      {
+        name: "pages",
+        feed: "stage",
+        items: "pages",
+        ownRows: [{ table: "page_index", key: "page_id" }],
+      },
+    ],
+  },
+  operations: { noop: async () => ({}), feed: async () => undefined },
 });
 
 /** A release manifest's entry for a definition, as scripts/release-plugins.ts builds it. */
@@ -373,6 +397,23 @@ describe("#1894 — only the Owner approves, the exact manifest on screen", () =
     });
     expect(message(half)).toContain("there is nothing to approve");
     expect(await preapprovals()).toEqual([]);
+  });
+
+  it("#1845: shows what the offered release reads per page, as CI measured it, from the release's own entry", async () => {
+    // As scripts/release-plugins.ts builds it: the plugin's feed-cost.json
+    // rides in the signed release manifest. Nothing of the release runs here.
+    const measured = await measureShippedRelease(asDef(offeredFed));
+    await installedAndOffered([{ ...entryOf(asDef(offeredFed)), feedCost: measured ?? undefined }]);
+    const [change] = (await offeredNow()).plugins;
+    expect(change?.costPerPage[0]).toBe(
+      "Measured before activation: what it reads per page does not grow with the site.",
+    );
+    expect(change?.costPerPage[1]).toContain("feed (pages)");
+    // A release entry without its measurement says so, as the card of a waiting release does.
+    await installedAndOffered([entryOf(asDef(offeredFed))]);
+    expect((await offeredNow()).plugins[0]?.costPerPage[0]).toContain(
+      "Not measured: the release names no measurement of it",
+    );
   });
 
   it("records the Owner's approval for the release, version and digest, audited", async () => {

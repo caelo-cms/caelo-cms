@@ -46,31 +46,31 @@ export async function consentPurposesOf(
 }
 
 /**
- * The category keys something is pinned to.
+ * The category keys something is pinned to: a declared purpose, an embed
+ * a stored verdict withholds behind the category, or an enabled tag.
  *
  * @param embedCategories the categories withheld embeds wait for, from
- *   the stored verdicts. Those are rewritten on the write that adds an
- *   embed (`module_changes`, the change consumer, #1267), not only by the
- *   5-minute scan, so a
- *   banner built right after an embed was added offers the category its
- *   placeholder asks for.
+ *   the stored verdicts, which the draft feed rewrites on the write that
+ *   adds an embed (feed.ts), so a banner built right after an embed was
+ *   added offers the category its placeholder asks for.
+ * @param tagCategories the categories of the enabled tags.
  */
-export async function usedCategoryKeys(
-  q: PluginAdminQuery,
-  categories: ReadonlyArray<CategoryRow>,
+export function usedCategoryKeys(
   purposes: ReadonlyArray<DeclaredConsentPurpose>,
   embedCategories: ReadonlySet<string>,
-): Promise<Set<string>> {
-  const used = new Set([...purposes.map((p) => p.category), ...embedCategories]);
-  for (const c of categories) {
-    if (c.required || used.has(c.key)) continue;
-    // `limit: 1` asks "is there any", which stays cheap however many
-    // tags a site has.
-    if ((await q.list("tags", { category_key: c.key, enabled: true, limit: 1 })).length > 0) {
-      used.add(c.key);
-    }
-  }
-  return used;
+  tagCategories: ReadonlySet<string>,
+): Set<string> {
+  return new Set([...purposes.map((p) => p.category), ...embedCategories, ...tagCategories]);
+}
+
+/**
+ * The categories of the enabled tags, in one read however many tags and
+ * categories a site has (a site has a handful of tags; the registry is
+ * what the banner and the declaration show whole).
+ */
+export async function enabledTagCategories(q: PluginAdminQuery): Promise<Set<string>> {
+  const tags = await q.readAll<string, { category_key: string; enabled: boolean }>("tags");
+  return new Set(tags.filter((t) => t.enabled).map((t) => t.category_key));
 }
 
 /** One row of the cookie declaration, as the `consent_vendors` list source carries it. */

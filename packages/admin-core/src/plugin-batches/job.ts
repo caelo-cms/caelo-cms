@@ -32,6 +32,7 @@ import {
   runSandbox,
   SANDBOX_BATCH_CALL_LIMIT,
   verifyDiskPlugin,
+  withoutRemovedDeclarations,
 } from "@caelo-cms/plugin-host";
 import {
   batchPlanResult,
@@ -197,7 +198,11 @@ export async function runOrderedBatch(
 ): Promise<unknown> {
   if (order.tier === 2) {
     if (!order.artifact) throw new Error("an installed plugin's run carries its artifact");
-    const manifest = pluginManifest.parse(order.artifact.manifest) as PluginManifest;
+    // #1845 — the running release may still declare a field #1843 removed;
+    // it runs without it (plugin-host removed-declarations.ts).
+    const manifest = pluginManifest.parse(
+      withoutRemovedDeclarations(order.artifact.manifest),
+    ) as PluginManifest;
     return runSandbox({
       source: order.artifact.source,
       manifest,

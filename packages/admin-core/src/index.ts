@@ -309,7 +309,6 @@ export {
 } from "./preview-document.js";
 export * from "./public-projection.js";
 // #1359 — a queued quality audit's job (the audit runs in it, not in the admin).
-export { collectPluginFindings } from "./quality/checks/plugin-findings.js";
 export { startQualityAuditJob } from "./quality/start-audit-job.js";
 export * from "./rate-limit.js";
 // #1157 — the live redirects on the hosting: the boot refresh of a stale live release.

@@ -44,6 +44,7 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import { type ExecutionContext, PhaseTimer } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { Parser } from "htmlparser2";
+import { storeVerdicts } from "./check-verdicts.js";
 import { generateSite } from "./generate.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -61,8 +62,31 @@ const SYSTEM: ExecutionContext = {
  * c4844a3e9). Lower it when a change removes passes; a change that adds
  * one must remove another. CI runs the branch merged with main, so record
  * it on a branch that has main merged in.
+ *
+ * 71 since #1875 D2 and the #1929 review, counted on a Stage after
+ * another (the steady state): the build hashes the page's rich text once to
+ * look its stored verdict up (`Hash#update`, counted for Bun's hasher too)
+ * instead of parsing it, and the page's body is cut from the template's own
+ * structure (`templateBodyRegion`) instead of two regex scans and a copy of
+ * the rendered page. The 73 before counted a build whose rich text this test
+ * process had just checked when the page was written, so the check's
+ * in-process memo answered it; a Stage's own generator process has no such
+ * memo and parsed it, six passes more (79).
+ *
+ * 72 with the third #1929 review: the plugin scripts and data go at the
+ * composer's mark of the layout's own body end, and only where every part
+ * of the page ends in content there. Inserting the mark is one pass (this
+ * page has no module script to share the insertion with), reading each
+ * part's end is one stored-verdict lookup (a hash of the module's render),
+ * and the search for the page's last `</body>` (two regex scans) became one
+ * search for the mark.
+ *
+ * 59 with #1845 (merged into #1929 at fc59474c9): a Stage no plugin
+ * subscribes to has no content feed, so the page-output pass (three
+ * hashes, two serialisations, a parse) and the placement stamps it needed
+ * (put on in compose, stripped in compose and before the write) are gone.
  */
-const PAGE_PASS_BUDGET = 73;
+const PAGE_PASS_BUDGET = 59;
 
 const PFX = `ppass-${Date.now().toString(36)}`;
 /**
@@ -337,6 +361,8 @@ async function countPagePasses(
   wrap(RegExp.prototype, "test", "RegExp#test");
   wrap(Parser.prototype, "write", "htmlparser2.write");
   wrap(Object.getPrototypeOf(createHash("sha256")) as object, "update", "Hash#update");
+  // #1875 D2 — the key of a check's stored verdict (check-verdicts.ts).
+  wrap(Bun.CryptoHasher.prototype, "update", "Hash#update");
   wrap(TextEncoder.prototype, "encode", "TextEncoder#encode");
   wrap(JSON, "stringify", "JSON.stringify", true);
   try {
@@ -373,25 +399,32 @@ describe("complete passes over a page (#1875)", () => {
     if (!home.ok) throw new Error(`set_home_page: ${JSON.stringify(home.error)}`);
 
     const root = mkdtempSync(join(tmpdir(), "caelo-page-passes-"));
+    const stage = (runId: string) =>
+      adapter.withAdminTransaction(SYSTEM, (tx) =>
+        generateSite({
+          publishAt: new Date().toISOString(),
+          tx,
+          plugins: knownPlugin,
+          target: {
+            id: "00000000-0000-0000-0000-0000000000a9",
+            name: "staging",
+            env: "staging",
+            outDir: "out",
+            baseUrl: "https://passes.example",
+            robotsDefault: "noindex",
+          },
+          runId,
+          repoRoot: root,
+        }),
+      );
     try {
+      // #1875 D2 — a Stage after another: what the first one checked is
+      // stored (check-verdicts.ts), as on every Stage but a site's first.
+      const first = await stage(`${PFX}-first`);
+      // As the generator does after its build (check-verdicts.ts).
+      await storeVerdicts((fn) => adapter.withAdminTransaction(SYSTEM, fn), first.verdicts);
       const { counts, where } = await countPagePasses(async () => {
-        await adapter.withAdminTransaction(SYSTEM, (tx) =>
-          generateSite({
-            publishAt: new Date().toISOString(),
-            tx,
-            plugins: knownPlugin,
-            target: {
-              id: "00000000-0000-0000-0000-0000000000a9",
-              name: "staging",
-              env: "staging",
-              outDir: "out",
-              baseUrl: "https://passes.example",
-              robotsDefault: "noindex",
-            },
-            runId: `${PFX}-run`,
-            repoRoot: root,
-          }),
-        );
+        await stage(`${PFX}-run`);
       });
       const total = [...counts.values()].reduce((a, b) => a + b, 0);
       console.log(

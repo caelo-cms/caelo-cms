@@ -212,7 +212,7 @@ describe("#1729 — a runtime-installed plugin gives pages their own chrome", ()
     );
   }, 60_000);
 
-  it("refuses every variant value on a page a list-embedded module leaves open", async () => {
+  it("keeps the variant values before a list-embedded module that leaves the page open (#1875 D1)", async () => {
     const { templateId } = pages;
     const { moduleId: open } = (await flow.call("modules.create", {
       slug: `${PFX}-open`,
@@ -270,12 +270,11 @@ describe("#1729 — a runtime-installed plugin gives pages their own chrome", ()
     );
     const preview = await flow.preview(pageId);
     expect(preview.html).toContain("<noscript>Bitte JS aktivieren");
-    // The chrome's translated prose no longer renders: the page reads
-    // otherwise after the open <noscript>.
-    expect(preview.html).not.toContain("Willkommen");
-    expect(preview.missingSlots).toContain(
-      `plugin-value-refused:${SLUG}.content-variants.layout:chrome:0/intro:context-open-markup`,
-    );
+    // The chrome stands before the open <noscript>, which moves only what
+    // follows it: its translated prose renders, nothing is refused for it
+    // (the page's later values would be; page-reading-order.test.ts).
+    expect(preview.html).toContain("<p>Willkommen <strong>hier</strong></p>");
+    expect(preview.missingSlots.filter((m) => m.endsWith(":context-open-markup"))).toEqual([]);
   }, 120_000);
 
   const placement = (key: string, scope: "layout" | "page"): ContentVariantPlacement => ({

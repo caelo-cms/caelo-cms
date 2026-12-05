@@ -34,31 +34,32 @@
  */
 
 import {
+  type ContentFeedCall,
   definePlugin,
   type ModuleDeferralSpec,
   type PluginAdminQuery,
   type PluginContextTier1,
+  type RenderOwnRows,
+  renderDistinctKey,
   VISITOR_CONSENT_HEADER,
   z,
 } from "@caelo-cms/plugin-sdk";
 import { unreviewedEmbedFindings } from "./audit.js";
-import { DEFAULT_CATEGORIES } from "./categories.js";
+import { type CategoryRow, DEFAULT_CATEGORIES } from "./categories.js";
 import { consentLogCsv, consentLogPage, consentStats, describeConsentLog } from "./consent-log.js";
 import { tagCspSources } from "./csp-sources.js";
 import {
   CONSENT_VENDOR_FIELDS,
   consentPurposesOf,
+  enabledTagCategories,
   usedCategoryKeys,
   vendorEntries,
 } from "./declaration.js";
+import { judgeDraft } from "./feed.js";
 import {
   classifyHosts,
   type EmbedScan,
   gatedCategoryKeys,
-  guardsByModule,
-  rejudgeAll,
-  rejudgeChanged,
-  rejudgeUnfilledOnBranch,
   scanEmbeds,
   verdictFor,
 } from "./guards.js";
@@ -70,7 +71,9 @@ import {
   adminQueryOf,
   bumpPolicyVersion,
   categoriesOf,
+  cmsOf,
   type GuardRow,
+  type SettingsRow,
   settingsOf,
 } from "./storage.js";
 import { addTag, bakeTags, listTags, removeTag, updateTagsMany } from "./tag-ops.js";
@@ -159,6 +162,12 @@ async function recordEmbedVerdict(
   else await q.insert("module_guards", { module_id: scan.moduleId, ...fields });
 }
 
+/** A render call's own rows (`renderOwnRows`), as the host passes them. */
+const ownRowsArgs = {
+  ownRows: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))),
+  distinct: z.record(z.string(), z.array(z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+};
+
 const deferralsArgs = z.object({
   modules: z.array(
     z.object({
@@ -170,23 +179,33 @@ const deferralsArgs = z.object({
       contentValues: z.array(z.unknown()),
     }),
   ),
+  ...ownRowsArgs,
 });
 
-/** What the host passes the change consumer (`PluginChangesArgs`, #1267). */
-const moduleChangesArgs = z.object({
-  chatBranchId: z.string().uuid().nullable(),
-  changes: z
-    .array(
-      z.object({
-        kind: z.string(),
-        op: z.enum(["insert", "update", "delete", "truncate"]),
-        rowId: z.string(),
-        parentId: z.string().nullable(),
-      }),
-    )
-    .min(1)
-    .max(500),
-});
+const listSourcesArgs = z.object({ pageIds: z.array(z.string()), ...ownRowsArgs });
+
+/** The key of the gated categories in a list-sources call's `distinct`. */
+const GATED = renderDistinctKey({ table: "module_guards", column: "category_key" });
+
+/**
+ * The one settings row and the categories in display order, from a render
+ * call's own rows. Missing means activation did not seed them
+ * (`onActivate`), as {@link settingsOf} and {@link categoriesOf} say.
+ */
+function seededFrom(own: RenderOwnRows["ownRows"]): {
+  settings: SettingsRow;
+  categories: CategoryRow[];
+} {
+  const settings = (own.settings ?? [])[0] as unknown as SettingsRow | undefined;
+  if (!settings)
+    throw new Error("consent-manager: settings row missing — onActivate has not seeded it");
+  const categories = [...((own.categories ?? []) as unknown as CategoryRow[])].sort(
+    (a, b) => a.position - b.position,
+  );
+  if (categories.length === 0)
+    throw new Error("consent-manager: no categories — onActivate has not seeded them");
+  return { settings, categories };
+}
 
 /** A module the render-time gate withholds now, and why. */
 interface Withheld {
@@ -212,19 +231,18 @@ async function withheldModules(ctx: PluginContextTier1): Promise<Withheld[]> {
 /**
  * The categories the banner offers: required ones plus everything
  * something uses — a tag, a plugin's declared purpose, or a module a
- * stored verdict withholds behind it.
- *
- * Reads verdicts, not modules (#1214): this runs on every render, and
- * the verdicts are kept current by `module_changes` on each write.
+ * stored verdict withholds behind it. Three reads however many categories,
+ * tags or guards: the categories, and one distinct read each of the gated
+ * and the tagged categories. Reads verdicts, not modules (#1214).
  */
 async function offeredCategories(ctx: PluginContextTier1) {
   const q = adminQueryOf(ctx);
   const categories = await categoriesOf(q);
-  const gated = await gatedCategoryKeys(
-    q,
-    categories.filter((c) => !c.required).map((c) => c.key),
+  const used = usedCategoryKeys(
+    await consentPurposesOf(ctx),
+    await gatedCategoryKeys(q),
+    await enabledTagCategories(q),
   );
-  const used = await usedCategoryKeys(q, categories, await consentPurposesOf(ctx), gated);
   return { categories, used };
 }
 
@@ -241,14 +259,13 @@ const DEFAULT_PLACEHOLDER_SLUG = "consent-placeholder";
  * one category per key (the oldest of each), so its next build passes the
  * duplicate-id check of list sources.
  */
-async function seedDefaults(q: PluginAdminQuery): Promise<{ firstActivation: boolean }> {
+async function seedDefaults(q: PluginAdminQuery): Promise<void> {
   const settings = await q.list<string, { id: string }>("settings", {
     orderBy: "created_at",
     orderDir: "asc",
     limit: 1000,
   });
-  const firstActivation = settings.length === 0;
-  if (firstActivation) {
+  if (settings.length === 0) {
     await q.insert("settings", {
       policy_version: 1,
       retention_days: 365,
@@ -272,25 +289,27 @@ async function seedDefaults(q: PluginAdminQuery): Promise<{ firstActivation: boo
         position: c.position,
       });
     }
-    return { firstActivation };
+    return;
   }
   const seen = new Set<string>();
   for (const c of categories) {
     if (seen.has(c.key)) await q.delete("categories", c.id);
     else seen.add(c.key);
   }
-  return { firstActivation };
 }
 
 export default definePlugin<PluginContextTier1>({
   slug: SLUG,
-  version: "0.2.0",
+  version: "0.3.0",
   tier: 1,
   requestedCapabilities: [
     "cms_admin_schema",
     "chat_runner_tools",
     "cms_admin",
     "change_journal",
+    // #1843 — the content feed: module and content changes with their
+    // content and this plugin's rows, instead of reading them itself.
+    "page_output",
     "background_workers",
     "list_sources",
     "consent_provider",
@@ -327,7 +346,11 @@ export default definePlugin<PluginContextTier1>({
       placeholder_module_slug: "string",
       /** Last change to the cookie declaration; the date the privacy page shows. */
       declaration_updated_at: "timestamp",
-      /** #1269 — when `value_hosts` was first filled on main (value-hosts.ts). */
+      /**
+       * #1269 — when `value_hosts` was first filled on main. Unused since
+       * #1843 (the content feed's full pass fills them); kept, as a column
+       * of an installed schema is never dropped by a release.
+       */
       value_hosts_filled_at: "timestamp_nullable",
       created_at: "timestamp",
     },
@@ -511,25 +534,74 @@ export default definePlugin<PluginContextTier1>({
 
   /**
    * Which modules core must withhold (#450). A module whose third-party
-   * host has no verdict yet is withheld too — see `scan_modules`.
+   * host has no verdict yet is withheld too — see feed.ts and `consent_deferrals`.
    */
   deferralsOperation: "consent_deferrals",
   /** What a verdict names (#1729): reviewed markup, filled with escaped text. */
   deferralPlaceholders: DEFERRAL_PLACEHOLDERS,
 
-  /** A pending module blocks Publish live — see `audit_findings`. */
-  auditFindingsOperation: "audit_findings",
+  /**
+   * #1843 — the render hooks read nothing themselves: their rows come with
+   * each chunk. Deferrals get the verdicts of the chunk's modules and the
+   * settings and categories (placeholder, labels); the banner's lists the
+   * categories, settings and tags, and the gated categories in one
+   * distinct read.
+   */
+  renderOwnRows: {
+    deferrals: {
+      byItem: [{ table: "module_guards", key: "module_id" }],
+      tables: ["settings", "categories"],
+    },
+    listSources: {
+      tables: ["categories", "settings", "tags"],
+      distinct: [{ table: "module_guards", column: "category_key", where: { status: "gated" } }],
+    },
+  },
 
   /**
    * Keeps each module's verdict current after the write that changed it,
-   * on that write's branch (#1214, now from the change journal, #1267).
+   * on that write's branch (#1214, #1267), from the content feed's draft
+   * feed (#1843): each module and content-instance change comes with its
+   * content and this plugin's rows for it (feed.ts). Its full pass judges
+   * every module of main on activation and with a new version.
    */
-  changeConsumer: {
-    operationName: "module_changes",
-    rebuildOperationName: "scan_modules",
-    kinds: ["module", "content_instance"],
-    lines: "all",
+  contentFeed: {
+    operation: "consent_feed",
+    subscriptions: [
+      {
+        name: "modules",
+        feed: "draft",
+        items: "modules",
+        // A chat's embed is judged on its branch, before its Stage.
+        lines: "all",
+        ownRows: [
+          { table: "module_guards", key: "module_id" },
+          { table: "value_hosts", key: "module_id" },
+        ],
+      },
+      {
+        name: "shared_content",
+        feed: "draft",
+        items: "sharedContent",
+        lines: "all",
+        ownRows: [{ table: "value_hosts", key: "instance_id" }],
+        // An instance deleted while the plugin did not follow (inactive,
+        // or its cursor behind the journal) comes at the end of a full
+        // pass as its deletion would have: its hosts go and its module is
+        // judged again (Codex on #1845). Without it the pass judged the
+        // module with the gone instance's hosts and then only removed them.
+        goneFrom: [{ table: "value_hosts", column: "instance_id" }],
+      },
+    ],
   },
+
+  /**
+   * A pending module blocks Publish live: one whole-site call per Stage
+   * audit (`site_audit`). A withheld module leaves nothing in a built page
+   * that a page finding could point at, and one decision resolves it on
+   * every page it is placed on.
+   */
+  siteAuditOperation: "site_audit",
 
   workers: [
     // No scheduled embed scan (#1269): the change consumer judges every
@@ -539,14 +611,11 @@ export default definePlugin<PluginContextTier1>({
     { name: "consent-log-retention", cron: "17 3 * * *", operationName: "prune_log" },
   ],
 
+  // The modules a site already has were written before anyone could tell
+  // this plugin about them: the content feed's full pass judges them all
+  // after activation, and the draft feed keeps them current after that.
   onActivate: async (ctx) => {
-    const { firstActivation } = await seedDefaults(adminQueryOf(ctx));
-    // The modules a site already has were written before anyone could
-    // tell this plugin about them: judge them all once, so the render
-    // hooks (which read verdicts only) see them from the first preview.
-    // Not on every boot — that would rescan the whole site on each cold
-    // start; the change consumer keeps them current after this.
-    if (firstActivation) await rejudgeAll(ctx);
+    await seedDefaults(adminQueryOf(ctx));
   },
 
   /**
@@ -594,10 +663,16 @@ export default definePlugin<PluginContextTier1>({
      * gateway itself resolved.
      */
     consent_data_lists: async (ctx, args) => {
-      const { pageIds } = args as { pageIds: string[] };
-      const q = adminQueryOf(ctx);
+      // Its rows come with the call (renderOwnRows.listSources): no read here.
+      const { pageIds, ownRows, distinct } = listSourcesArgs.parse(args);
       const purposes = await consentPurposesOf(ctx);
-      const { categories, used } = await offeredCategories(ctx);
+      const { settings, categories } = seededFrom(ownRows);
+      const tags = (ownRows.tags ?? []) as unknown as TagRow[];
+      const used = usedCategoryKeys(
+        purposes,
+        new Set((distinct[GATED] ?? []).filter((k): k is string => typeof k === "string")),
+        new Set(tags.filter((t) => t.enabled).map((t) => t.category_key)),
+      );
       // Only real choices (#1129): the required categories, told rather
       // than asked, plus the ones something on the site is pinned to.
       // The category key is the entry id: stable across renders, and the
@@ -614,13 +689,7 @@ export default definePlugin<PluginContextTier1>({
             used: used.has(c.key),
           },
         }));
-      const tags = (await q.list("tags", { limit: 200 })) as unknown as TagRow[];
-      const vendors = vendorEntries({
-        categories,
-        tags,
-        purposes,
-        settings: await settingsOf(q),
-      });
+      const vendors = vendorEntries({ categories, tags, purposes, settings });
       // The same lists on every page: the banner is site chrome, and a
       // per-page answer would invite placing it per page.
       const sources: Record<string, Record<string, unknown[]>> = {};
@@ -748,22 +817,20 @@ export default definePlugin<PluginContextTier1>({
      * exists to hold back. But the visitor cannot answer that question,
      * so a pending module is omitted from the built page altogether; the
      * editor preview shows a notice in its place, and the Stage audit
-     * blocks Publish live until it is resolved (`audit_findings`).
+     * blocks Publish live until it is resolved (`site_audit`).
      */
-    consent_deferrals: async (ctx, args) => {
-      const { modules } = deferralsArgs.parse(args);
-      const q = adminQueryOf(ctx);
-      const settings = await settingsOf(q);
-      const labelOf = new Map((await categoriesOf(q)).map((c) => [c.key, c.display_name]));
+    consent_deferrals: async (_ctx, args) => {
+      // The chunk's verdicts, settings and categories come with the call
+      // (renderOwnRows.deferrals): read once per chunk by the host (#1843).
+      const { modules, ownRows } = deferralsArgs.parse(args);
+      const { settings, categories } = seededFrom(ownRows);
+      const labelOf = new Map(categories.map((c) => [c.key, c.display_name]));
       const deferrals: Record<string, ModuleDeferralSpec> = {};
       const reaching = modules
         .map((m) => ({ moduleId: m.moduleId, hosts: moduleHosts(m) }))
         .filter((m) => m.hosts.length > 0);
-      // One read for the whole pass, by id (#1214) — never a capped list
-      // of every guard, which would drop the verdicts past the cap.
-      const guards = await guardsByModule(
-        q,
-        reaching.map((m) => m.moduleId),
+      const guards = new Map(
+        ((ownRows.module_guards ?? []) as unknown as GuardRow[]).map((g) => [g.module_id, g]),
       );
       for (const { moduleId, hosts } of reaching) {
         const reason = deferralReason(hosts, guards.get(moduleId), classifyHosts);
@@ -787,36 +854,51 @@ export default definePlugin<PluginContextTier1>({
       return { deferrals };
     },
 
-    /** The Stage-audit contribution: see ./audit.ts. Read-only, main line. */
-    audit_findings: async (ctx) => ({
-      findings: unreviewedEmbedFindings(
-        (await withheldModules(ctx)).map(({ scan, reason }) => ({ ...scan, reason })),
-      ),
-    }),
-
     /**
-     * The change consumer's rebuild (#1267): every instance's value
-     * hosts and every module's verdict, from source.
+     * The Stage audit's whole-site call (./audit.ts): one read of the
+     * pending verdicts the draft feed keeps current, and the modules they
+     * name. Read-only, main line.
      */
-    scan_modules: async (ctx) => rejudgeAll(ctx),
-
-    /**
-     * The change consumer (#1267): committed module and content-instance
-     * changes, one branch per call, in that branch's scope — on a chat's
-     * branch the rewritten guards stay on that branch and publish with it.
-     * #1269 — only the changed instances and their modules are read.
-     */
-    module_changes: async (ctx, args) => {
-      const { chatBranchId, changes } = moduleChangesArgs.parse(args);
-      const settings = await settingsOf(adminQueryOf(ctx));
-      // Until the stored value hosts are filled (main's first batch after
-      // the upgrade) or after a truncate, everything is rejudged on main.
-      // A branch never fills (#1625): it stores its own changed instances'
-      // hosts and judges from the instances, so it holds no copy of main's.
-      if (!settings.value_hosts_filled_at || changes.some((c) => c.op === "truncate")) {
-        return chatBranchId === null ? rejudgeAll(ctx) : rejudgeUnfilledOnBranch(ctx, changes);
+    site_audit: async (ctx) => {
+      const pending = await adminQueryOf(ctx).readAll<string, GuardRow>("module_guards", {
+        status: "pending",
+      });
+      if (pending.length === 0) return { findings: [] };
+      const ids = [...new Set(pending.map((g) => g.module_id))];
+      const modules: { id: string; slug: string; kind: string }[] = [];
+      for (let i = 0; i < ids.length; i += 1000) {
+        const r = await cmsOf(ctx).call<{ modules: { id: string; slug: string; kind: string }[] }>(
+          "modules.list",
+          { moduleIds: ids.slice(i, i + 1000) },
+        );
+        modules.push(...r.modules);
       }
-      return rejudgeChanged(ctx, changes);
+      const byId = new Map(pending.map((g) => [g.module_id, g]));
+      return {
+        findings: unreviewedEmbedFindings(
+          modules.map((m) => ({
+            moduleId: m.id,
+            moduleSlug: m.slug,
+            siteChrome: m.kind === "chrome",
+            hosts: byId.get(m.id)?.detected_hosts ?? [],
+            reason: "unclassified",
+          })),
+        ),
+      };
+    },
+
+    /**
+     * The content feed (feed.ts): module and content-instance changes on
+     * their branch, and the full pass on main, with this plugin's rows for
+     * them; the answer is the verdicts and value hosts to store there.
+     */
+    consent_feed: async (_ctx, args) => {
+      const call = args as ContentFeedCall;
+      if (call.feed !== "draft")
+        throw new Error(
+          `consent_feed: the consent-manager subscribes to the draft feed only, not "${call.feed}"`,
+        );
+      return judgeDraft(call);
     },
 
     // Read-only: reports the verdict every module would get now, stored

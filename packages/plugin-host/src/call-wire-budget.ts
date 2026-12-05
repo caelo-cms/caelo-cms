@@ -3,17 +3,10 @@
 /**
  * What one call's arguments may take on the way to a plugin, and how they
  * are measured (epic #1751). A sandboxed plugin receives a call as ONE
- * message of at most `SANDBOX_MESSAGE_BYTES` (sandbox-protocol.ts); the
- * calls core cuts by size measure against the same budget:
- *
- * - the Stage audit's fact batches (audit-fact-wire.ts), whose facts may be
- *   shortened, the cut named in `truncatedFacts`;
- * - the structured-data and sitemap-entries calls (composition-calls.ts),
- *   whose page records are never shortened: a record that does not fit is
- *   refused as `record-too-large`.
- *
- * The cutting stays with each caller, because what may be cut differs; the
- * budget and the measure are one.
+ * message of at most `SANDBOX_MESSAGE_BYTES` (sandbox-protocol.ts). The
+ * structured-data and sitemap-entries calls (composition-calls.ts) measure
+ * against this budget: their page records are never shortened, and a
+ * record that does not fit is refused as `record-too-large`.
  */
 
 import { SANDBOX_MESSAGE_BYTES } from "./sandbox-protocol.js";

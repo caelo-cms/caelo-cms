@@ -357,7 +357,10 @@ describe("P6 deploy.trigger", () => {
     process.env.CAELO_SKIP_STAGING_SERVE_CHECK = "1";
     try {
       const built = await tools.dispatch("deploy_staging", {}, AI, { adapter, registry });
-      expect(built.ok).toBe(true);
+      expect({ ok: built.ok, content: built.ok ? "" : built.content }).toEqual({
+        ok: true,
+        content: "",
+      });
       expect(built.content).toContain('Staging "staging" rebuilt');
       const out = built.value as { runId: string; pageCount: number };
       expect(out.pageCount).toBeGreaterThanOrEqual(1);
@@ -486,7 +489,7 @@ describe("P6 deploy.trigger", () => {
       expect(timed.status).toBe("failed");
       // #1873 — the checks before the build come first (`start`); #1330 — a
       // Stage then takes the staging publish slot before anything else.
-      expect(timed.phases).toEqual(["start", "lock-wait", "prepare", "generator"]);
+      expect(timed.phases).toEqual(["start", "lock-wait", "record-drain", "prepare", "generator"]);
       expect(timed.spanCoversSteps).toBe(true);
     } finally {
       delete process.env.CAELO_GENERATOR_CLI;

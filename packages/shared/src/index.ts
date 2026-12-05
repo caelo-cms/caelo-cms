@@ -10,6 +10,7 @@ export * from "./base-css.js";
 export * from "./body-cap.js";
 export * from "./bug-intake.js";
 export * from "./build-page.js";
+export * from "./build-record/index.js";
 export * from "./cap-failures.js";
 export * from "./change-journal.js";
 export * from "./chrome-renders.js";
@@ -33,6 +34,7 @@ export * from "./document-language.js";
 export * from "./edit-markers.js";
 export * from "./embedding-models.js";
 export * from "./escaped-line-breaks.js";
+export * from "./feed-wait.js";
 export * from "./font-assets.js";
 export * from "./font-axis-policy.js";
 export * from "./font-usage.js";
@@ -143,6 +145,7 @@ export * from "./themes-errors.js";
 export * from "./untrusted-tool-result.js";
 export * from "./url.js";
 export * from "./uuid-diagnose.js";
+export * from "./verdict-store.js";
 export {
   CAELO_VERSION,
   CALEO_VERSION,

@@ -716,7 +716,17 @@ export const actions: Actions = {
     // Content → Changes (issue #620). #1574 — it runs inside the request a
     // carrier job holds open: a closed tab does not stop it, and this
     // request waits for it as before.
-    const staged = await carryStage({ adapter, registry }, locals.ctx, selection.chatSessionIds);
+    // #1881 — "Build everything again": every page, not only what the changes reach.
+    const rebuildAll =
+      form.get("rebuildAll") === "1"
+        ? { rebuildAll: { reason: "the operator chose Build everything again" } }
+        : {};
+    const staged = await carryStage(
+      { adapter, registry },
+      locals.ctx,
+      selection.chatSessionIds,
+      rebuildAll,
+    );
     if (!staged.ok) return fail(500, { error: staged.error.message });
     const described = await describeStagedBuild(locals.ctx, staged.value, pageId || null);
     return {

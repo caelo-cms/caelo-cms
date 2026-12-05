@@ -23,7 +23,7 @@ function preview(pages: {
   removed?: string[];
 }): PublishPreview {
   return {
-    staged: { runId: "s", startedAt: "2026-11-17T10:00:00Z", finishedAt: null },
+    staged: { runId: "s", startedAt: "2026-11-17T10:00:00Z", finishedAt: null, built: null },
     live: { runId: "l", finishedAt: null, stagedRunId: "x" },
     liveMatchesStaging: false,
     notice: null,

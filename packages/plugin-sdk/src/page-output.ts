@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Page output for build observers (epic #1644, R1, issue #1647).
- *
- * With the `page_output` grant, a plugin declares one observer operation.
- * At every Stage, core calls it with the facts of the pages whose output
- * changed since the plugin last saw them, in batches of up to 200, and once
- * more at the end with the pages that are gone and the modules whose
- * placement count changed. Facts are read from the staged HTML exactly as
- * Publish live ships it; observers never see a chat branch.
- *
- * In an observer call a plugin may write only to its collections and its
- * private storage: never to a `published` table, which visitors would see
- * before Publish live.
+ * Page output (epic #1644, R1, issue #1647): what core reads from one
+ * staged page, exactly as Publish live ships it. The content feed hands it
+ * to the plugins that subscribe to a page's `output` (content-feed.ts,
+ * #1843).
  */
-
-import { z } from "zod";
 
 /** Where a module sits in a page's composition. */
 export const PAGE_OUTPUT_ZONES = ["layout", "template", "page"] as const;
@@ -60,7 +50,7 @@ const HEADING_TAG = /^h([1-6])$/;
 
 /**
  * The level of a heading element, or null for any other element. One rule
- * for every fact core reads from a page: the observer's
+ * for every fact core reads from a page: the feed's
  * {@link PageOutputText.heading} and the audit's `PluginAuditHeading.level`.
  *
  * @param tag the element name, lower-case (as an HTML parser reports it).
@@ -159,7 +149,7 @@ export interface PageOutputFacts {
   /**
    * The page carries a module a plugin withholds (`data-caelo-deferred`) or
    * a baked plugin region: some visitors see different text. Core has no
-   * login-protected pages; withheld content is what an observer can tell.
+   * login-protected pages; withheld content is what a plugin can tell.
    */
   readonly hasDeferredContent: boolean;
   /** Text past 200,000 characters or links past 2,000 were left out of these facts. */
@@ -171,52 +161,12 @@ export interface PageOutputFacts {
   readonly outputHash: string;
 }
 
-/** A module whose placement count changed since the plugin's last Stage. */
+/** A module whose placement count changed since the plugin last received the site. */
 export interface PlacementChange {
   readonly moduleId: string;
   readonly before: number;
   readonly after: number;
 }
-
-/** What an observer operation is called with. */
-export interface PageOutputObserverArgs {
-  /** The Stage's deploy run. */
-  readonly runId: string;
-  /** Changed or new pages (empty on the final call). */
-  readonly pages: readonly PageOutputFacts[];
-  /** Pages the plugin saw before that this Stage no longer ships (final call only). */
-  readonly removed: readonly string[];
-  /** Placement counts that changed (final call only). */
-  readonly placementChanges: readonly PlacementChange[];
-  /** True on the last call of this Stage. */
-  readonly final: boolean;
-  /** Published pages in this Stage, for "more than half of all pages" rules. */
-  readonly publishedPageCount: number;
-}
-
-/** Manifest form. */
-export const pageOutputObserverManifest = z
-  .object({
-    /** The operation core calls; it must be in `operations`. */
-    operation: z.string().min(1).max(120),
-    /**
-     * Placement steps: the plugin treats a module by how many pages it is
-     * on (a footer on every page counts differently from a block on three).
-     * The thresholds are int fields of the plugin's configuration, by path;
-     * a module whose placement count crosses one (or, with `halfFrom`, comes
-     * to be on more than half of all pages while on at least `halfFrom`)
-     * makes the same Stage deliver every page it is on again. A count that
-     * moves within a step re-delivers nothing.
-     */
-    placementSteps: z
-      .object({
-        thresholds: z.array(z.string().min(1).max(200)).min(1).max(4),
-        halfFrom: z.number().int().min(2).max(100_000).optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
 
 /**
  * The step of a module on `count` of `pages` published pages under
@@ -233,7 +183,3 @@ export function placementStep(
   const i = thresholds.findIndex((t) => count <= t);
   return i === -1 ? thresholds.length : i;
 }
-export type PageOutputObserverManifest = z.infer<typeof pageOutputObserverManifest>;
-
-/** Pages per observer call. */
-export const PAGE_OUTPUT_BATCH = 200;

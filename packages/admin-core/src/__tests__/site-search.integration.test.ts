@@ -34,6 +34,7 @@ import {
   resetCollectionStores,
   resetPluginHost,
   resetPluginHostSync,
+  runContentFeedPasses,
   runPluginOperation,
   runPluginStaticRender,
   syncPluginHost,
@@ -42,14 +43,16 @@ import siteSearch from "@caelo-cms/plugin-site-search";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { collectionGateProblem } from "../collections/promote.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import type { BatchRun } from "../plugin-batches/ops.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
-import { setInProcessJobLauncher } from "../reporting-jobs/launcher.js";
+import { setInProcessJobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { clearStagedPageStore } from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -118,8 +121,10 @@ async function wipe(): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM collection_changes`;
     await tx`DELETE FROM collection_releases`;
-    await tx`DELETE FROM plugin_page_observations`;
-    await tx`DELETE FROM plugin_page_observers`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
+    await clearStagedPageStore(tx);
+    await tx`DELETE FROM stage_page_store`;
     await tx`DELETE FROM plugin_module_counts`;
     await tx`DELETE FROM plugin_batch_runs`;
     await tx`DELETE FROM quality_audit_runs`;
@@ -265,7 +270,48 @@ async function seed(): Promise<void> {
     });
 }
 
+/**
+ * A Stage as an operator sees it after the scheduler tick ran: a plugin
+ * whose settings moved is caught up by its full pass first (#1843), and
+ * the Stage indexes what the pass wrote. Before the first Stage the pass
+ * waits for one to read the pages.
+ */
 async function stage(): Promise<string> {
+  const pass = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(pass.failed).toEqual({});
+  if (pass.waitingForStage) {
+    // #1843 — the plugin was not caught up when this Stage was built: its
+    // index waits for the full pass, which delivers into it, and this
+    // Stage's index is built then: no second Stage.
+    const runId = await build({ catchingUp: true });
+    await catchUpInto(runId);
+    return runId;
+  }
+  return build();
+}
+
+/** The tick's content-feed task: the passes, then the index of the Stage that waited for them. */
+async function catchUpInto(runId: string): Promise<void> {
+  const after = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(after.failed).toEqual({});
+  expect(after.indexRuns).toEqual([runId]);
+  for (const id of after.indexRuns)
+    await startReportingJob({ adapter, registry }, "collection_index", id);
+  await indexed(runId);
+}
+
+/** Waits until the run's index job built every collection; throws on a failed one. */
+async function indexed(runId: string): Promise<void> {
+  for (let i = 0; i < 1200; i++) {
+    const s = await ok<{ collections: { state: string }[] }>("collections.run_state", { runId });
+    if (s.collections.length > 0 && s.collections.every((c) => c.state === "ready")) return;
+    if (s.collections.some((c) => c.state === "failed")) throw new Error(JSON.stringify(s));
+    await Bun.sleep(50);
+  }
+  throw new Error("the index job did not finish");
+}
+
+async function build(opts: { readonly catchingUp?: boolean } = {}): Promise<string> {
   const staged = await ok<{ runId: string }>("deploy.trigger", {
     targetName: "staging",
     repoRoot: root,
@@ -275,10 +321,17 @@ async function stage(): Promise<string> {
              VALUES (${staged.runId}::uuid, ${SYSTEM_ACTOR_ID}::uuid, 'passed', '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`;
   });
   for (let i = 0; i < 1200; i++) {
-    const s = await ok<{ collections: { state: string }[] }>("collections.run_state", {
-      runId: staged.runId,
-    });
+    const s = await ok<{ collections: { state: string; error?: string | null }[] }>(
+      "collections.run_state",
+      {
+        runId: staged.runId,
+      },
+    );
     if (s.collections.length > 0 && s.collections.every((c) => c.state !== "pending")) {
+      if (opts.catchingUp) {
+        expect(s.collections.every((c) => c.state === "waiting")).toBe(true);
+        return staged.runId;
+      }
       if (s.collections.some((c) => c.state === "failed")) throw new Error(JSON.stringify(s));
       return staged.runId;
     }
@@ -606,5 +659,38 @@ describe("the site search (#1651)", () => {
     await stage();
     // Reduced on all 11 of its pages (the preview shows ten).
     expect((await preview("Sonderaktion")).length).toBe(10);
+  });
+
+  it("a Stage built while the plugin re-reads every page waits for it; a newer one supersedes it (#1843)", async () => {
+    // New settings: the plugin's full pass is due, and a Stage built now
+    // delivers it nothing (it is not caught up).
+    await ok("plugin_config.update", {
+      pluginSlug: SLUG,
+      patch: { counting: { full_max: 3, reduced_max: 30 } },
+    });
+    const older = await build({ catchingUp: true });
+    // Publish live says whom the index waits for, with the pass's progress.
+    const said = await adapter.withAdminTransaction(HUMAN, (tx) =>
+      collectionGateProblem(tx, older),
+    );
+    expect(said).toMatch(
+      /waits for site-search is re-checking \d+ pages for its new settings, 0 done/,
+    );
+    // A newer Stage while it waits: the newer one waits too, the older one
+    // is superseded (only the newest Stage's index takes the pass's writes).
+    const newer = await build({ catchingUp: true });
+    const old = await ok<{ collections: { state: string; error: string | null }[] }>(
+      "collections.run_state",
+      { runId: older },
+    );
+    expect(old.collections.every((c) => c.state === "failed")).toBe(true);
+    expect(old.collections[0]?.error).toContain(`superseded: a newer Stage (run ${newer})`);
+    // The pass ends on the tick: the newer Stage's index is built from what
+    // it delivered, without a second Stage.
+    await catchUpInto(newer);
+    expect(
+      await adapter.withAdminTransaction(HUMAN, (tx) => collectionGateProblem(tx, newer)),
+    ).toBeNull();
+    expect((await preview("Sonderaktion")).length).toBeGreaterThan(0);
   });
 });

@@ -16,20 +16,33 @@ import { SEO_WRITE_HINT_RULES, type SeoWriteHintRule } from "./hints/index.js";
 import { ALT_TEXT_HINT_RULE } from "./rules/alt-text-hints.js";
 import { CRAWLER_POLICY_AUDIT_RULE, CRAWLER_POLICY_HINT_RULE } from "./rules/crawler-operations.js";
 import { DUPLICATES_AUDIT_RULE } from "./rules/duplicates.js";
-import { PAGE_AUDIT_RULE } from "./rules/pages-check.js";
+import { pagesAuditRule } from "./rules/pages-check.js";
 import { SEO_TEXT_HINT_RULE } from "./rules/seo-text-hints.js";
-import { STRUCTURED_DATA_AUDIT_RULE } from "./schema/data-rules.js";
+import { AUTHOR_REFS_TABLE, structuredDataAuditRule } from "./schema/data-rules.js";
 import { TOPIC_BACKLINK_RULES } from "./topics/backlink-rule.js";
 import { TOPIC_LINK_HINTS } from "./topics/link-hints.js";
+import { indexedPagesAt, noindexPages } from "./topics/page-index.js";
 
-/** The Stage audit's rule families, in report order. */
+/**
+ * The Stage audit's rule families, in report order. Their whole-site parts
+ * read the plugin's page index (topics/) and author table (schema/), which
+ * only this root may join (#1843).
+ */
 export const AUDIT_RULES: readonly SeoAuditRule[] = [
   ...SEO_AUDIT_RULES,
   TOPIC_BACKLINK_RULES,
   CRAWLER_POLICY_AUDIT_RULE,
   DUPLICATES_AUDIT_RULE,
-  PAGE_AUDIT_RULE,
-  STRUCTURED_DATA_AUDIT_RULE,
+  pagesAuditRule(noindexPages),
+  structuredDataAuditRule({
+    authorPaths: async (ctx) => {
+      if (!ctx.adminQuery)
+        throw new Error("seo: its private storage grant (cms_admin_schema) is missing");
+      const values = await ctx.adminQuery.distinct(AUTHOR_REFS_TABLE, "author_path");
+      return values.filter((v): v is string => typeof v === "string");
+    },
+    pagesAt: indexedPagesAt,
+  }),
 ];
 
 /** The write hint families, in the order their sentences are shown. */

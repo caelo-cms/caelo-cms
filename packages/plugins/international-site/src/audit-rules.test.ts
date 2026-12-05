@@ -13,13 +13,32 @@ import type { PluginAuditFinding, PluginAuditPageFacts } from "@caelo-cms/plugin
 import {
   type AuditState,
   BuildModel,
-  FACT_BATCH_PAGES,
-  factBatchesOf,
+  groupFindings,
   hreflangProblem,
-  pageFindings,
+  hreflangTargetBroken,
+  languageLinks,
   siteFindings,
 } from "./audit-rules.js";
 import type { LocaleRow, PageVariantRow } from "./index.js";
+
+/**
+ * Every page rule over `facts`, on a model that knows the whole build:
+ * what the content-feed handler answers per language group
+ * (`groupFindings`) and what the whole-site check adds from each page's
+ * links and alternates (#1843).
+ */
+function pageFindings(
+  model: BuildModel,
+  facts: readonly PluginAuditPageFacts[],
+): PluginAuditFinding[] {
+  const group = groupFindings(model, facts);
+  return facts.flatMap((f) => [
+    ...(group.byPage.get(f.pageId) ?? []),
+    ...(group.shared.get(f.pageId) ?? []),
+    ...hreflangTargetBroken(model, f.pageId, group.alternates.get(f.pageId) ?? []),
+    ...languageLinks(model, f),
+  ]);
+}
 
 const FOOTER = "11111111-1111-4111-8111-111111111111";
 const HERO = "22222222-2222-4222-8222-222222222222";
@@ -203,7 +222,7 @@ describe("language links", () => {
 
   it("a content link into the other language is a warning when this language has the page", () => {
     const model = new BuildModel(state());
-    // A fact batch holds whole language groups (factBatchesOf).
+    // A content-feed call holds whole language groups.
     const found = pageFindings(model, [
       facts(HOME_DE, "/", "de"),
       facts(HOME_EN, "/en", "en", {
@@ -648,6 +667,48 @@ describe("content in the right language", () => {
     expect(rules).toContainEqual(["glossary-violation", PRICES_EN]);
     expect(rules).toContainEqual(["locale-format", PRICES_EN]);
   });
+
+  it("#1843: finds the same terms in a glossary of 20,000 as trying every term would, in the glossary's order", () => {
+    const entry = (n: number, term: string, translation: string) => ({
+      id: `g${String(n).padStart(6, "0")}`,
+      term,
+      locale_code: "en",
+      translation,
+      context: null,
+    });
+    const glossary = [
+      // Terms no page uses, around the ones the page breaks.
+      ...Array.from({ length: 10_000 }, (_, i) => entry(i, `filler ${i}`, `Füller ${i}`)),
+      entry(10_000, "Checkout", "Basket"),
+      entry(10_001, "unique selling point", "USP"),
+      entry(10_002, ".NET", "dotnet"),
+      entry(10_003, "STRASSE", "street"),
+      // Used as the glossary says, part of a longer word, or the page's own word translated.
+      entry(10_004, "price", "price tag"),
+      entry(10_005, "check", "tick"),
+      entry(10_006, "Kasse", "till"),
+      ...Array.from({ length: 10_000 }, (_, i) => entry(20_000 + i, `more ${i}`, `mehr ${i}`)),
+    ];
+    const texts = [
+      t("Go to checkout"),
+      t("Our Unique Selling Point: built on .NET"),
+      t("Hauptstrasse 5 and Strasse 7, with a price tag"),
+      t("Kasse or till"),
+    ];
+    const model = new BuildModel(state({ glossary }));
+    const started = performance.now();
+    const found = pageFindings(model, [
+      facts(PRICES_DE, "/preise", "de"),
+      facts(PRICES_EN, "/en/pricing", "en", { texts }),
+    ]).filter((f) => f.rule === "glossary-violation");
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(found).toHaveLength(1);
+    // "check" is no word of the page, "price" comes with its translation,
+    // "Kasse" too; the others in the order of the glossary.
+    expect(found[0]?.message).toBe(
+      'Glossary not followed: the English version uses "Checkout" where the glossary says "Basket", "unique selling point" where the glossary says "USP", ".NET" where the glossary says "dotnet", "STRASSE" where the glossary says "street".',
+    );
+  });
 });
 
 describe("site rules and fact batches", () => {
@@ -682,17 +743,5 @@ describe("site rules and fact batches", () => {
         .filter((f) => f.rule === "coverage" || f.rule === "locale-empty")
         .every((f) => f.severity !== "error"),
     ).toBe(true);
-  });
-
-  it("keeps each language group in one batch and fills batches up", () => {
-    const many = Array.from({ length: FACT_BATCH_PAGES + 20 }, (_, i) => ({
-      pageId: id(100 + i),
-      path: `/p${i}`,
-    }));
-    const model = new BuildModel(state({ stagedPages: [...state().stagedPages, ...many] }));
-    const batches = factBatchesOf(model);
-    expect(batches[0]?.slice(0, 4)).toEqual([HOME_DE, HOME_EN, PRICES_DE, PRICES_EN]);
-    expect(batches.every((b) => b.length <= FACT_BATCH_PAGES)).toBe(true);
-    expect(batches.flat()).toHaveLength(model.state.stagedPages.length);
   });
 });

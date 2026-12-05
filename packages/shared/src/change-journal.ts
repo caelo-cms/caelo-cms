@@ -300,26 +300,63 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   redirect_changes:
     "which transactions changed redirects, folded by the redirect sync; the journaled redirects table is the source",
   static_bakes: "derived build output of plugin-baked regions",
+  check_verdicts:
+    "#1875 D2: clean verdicts of two pure build checks, keyed by the fingerprint of their input; no entity state, read and written only by the build",
   collection_changes:
     "plugin collection writes waiting for an index (#1648): the indexing job consumes them, nothing reads them as state",
   stage_output_commits:
     "build state of a Stage (#1647): which Stages' page output counts, in build order",
+  stage_build_state:
+    "derived build record of a Stage (#1878): rebuilt by every full build; the journal is its source",
+  stage_page_records:
+    "derived build record of a Stage (#1878): rebuilt by every full build; the journal is its source",
+  stage_page_records_pending:
+    "a running Stage's rows of the build record (#1878), applied when it finishes",
+  stage_page_deps:
+    "derived build record of a Stage (#1878): each built page's read keys; rebuilt by every full build",
+  stage_changed_keys:
+    "the Stage's change consumer's output (#1878): what changed since the record, drained from the journal",
+  stage_run_pages: "build state of a Stage (#1878): which pages a run built or removed",
   collection_release_changes:
     "build state of a Stage (#1648): which changes each collection release is built from",
   collection_releases:
     "build state of a Stage like deploy_runs (#1648): which collection release each run produced; the projection publishes the pointed run's",
   plugin_page_observations:
-    "derived from Stage output (#1647): the hashes an observer last received; losing it only re-sends pages at the next Stage",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_page_observation_pending:
-    "a running Stage's observer deliveries (#1647), committed or dropped with the run",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_module_counts:
-    "derived from Stage output (#1647): the placement counts an observer last received",
+    "derived from Stage output (#1647, #1843): the placement counts a feed subscriber last received",
   plugin_module_count_pending:
-    "a running Stage's placement counts (#1647), committed or dropped with the run",
+    "a running Stage's placement counts (#1647, #1843), committed or dropped with the run",
   plugin_page_observers:
-    "derived from Stage output (#1647): the digest an observer last saw every page under; losing it only re-sends every page at the next Stage",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
   plugin_page_observer_pending:
-    "a running Stage's observer digests (#1647), committed or dropped with the run",
+    "retired by the content feed (#1843): nothing reads or writes it; a contract release drops it",
+  plugin_feed_states:
+    "derived (#1843): the digest a feed subscriber received every page under and its full pass's cursor; losing it only runs the pass again",
+  plugin_feed_deliveries:
+    "derived from Stage output (#1843): the hashes a feed subscriber last received; losing it only re-sends pages",
+  plugin_feed_delivery_pending:
+    "a running Stage's feed deliveries (#1843), committed or dropped with the run",
+  stage_page_facts:
+    "derived from Stage output (#1843): each page's facts as the last Stage read them; a Stage refills what is missing",
+  stage_page_store:
+    "derived from Stage output (#1843): whether a Stage filled the staged page store, its page and placement counts",
+  plugin_feed_findings:
+    "derived from Stage output (#1843): each feed subscriber's audit findings per staged page, replaced when the page comes again; losing it only makes the audit wait for a full pass",
+  plugin_feed_findings_pending:
+    "a running Stage's feed findings (#1843), committed or dropped with the run",
+  stage_page_store_pending:
+    "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
+  stage_page_fact_sets:
+    "each Stage's page facts (#1843): the staged page store names a committed Stage's sets, a failed Stage's go with the run; derived from the build",
+  plugin_feed_rows_pending:
+    "a running Stage's feed answer rows (#1843): applied as the plugin, through its storage operations (journaled there), at the Stage's commit, or dropped with the run",
+  plugin_feed_run_plugins:
+    "a running Stage's view of its feed plugins at its start (#1843): what its commit checks before it counts their deliveries; dropped with the run",
+  plugin_draft_feed_states:
+    "derived (#1843): the digest a draft-feed subscriber received every draft item under and its full pass's progress; losing it only runs the pass again",
   plugin_batch_runs:
     "the run log of plugin batch operations (#1646): queued, running and how each ended; read by its list op, nothing is derived from it",
   content_instance_refs:

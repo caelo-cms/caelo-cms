@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { ChangeConsumerHolds } from "./change-consumers.js";
+import { ChangeConsumerHolds } from "./change-consumer-loop.js";
 
 describe("ChangeConsumerHolds (#1853)", () => {
   it("runs a wake-up at once when no hold is open", () => {

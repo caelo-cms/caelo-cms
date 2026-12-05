@@ -74,7 +74,7 @@ const running = new Map<string, Promise<unknown>>();
  * while the audit ran, whose answers (its batch list first) the old
  * release's must not stand in for.
  *
- * @param release the plugin's release identity (plugin-host `auditFindingsRelease`).
+ * @param release the plugin's release identity (plugin-host `siteAuditRelease`).
  */
 export function pluginCallKey(label: string, release: string, args: unknown): string {
   return pluginCallKeyOf(label, release, pluginCallDigest(args));
@@ -157,7 +157,7 @@ export interface PluginCallRef {
   readonly auditRunId: string;
   readonly slug: string;
   readonly label: string;
-  /** The plugin's release identity (plugin-host `auditFindingsRelease`). */
+  /** The plugin's release identity (plugin-host `siteAuditRelease`). */
   readonly release: string;
   /** The arguments as the job sent them (before the admin adds its own). */
   readonly args: unknown;
@@ -174,14 +174,17 @@ export interface PluginCallOptions {
  * ran already: join it on this process, answer {@link RunningElsewhere}
  * when another process runs it, or return its recorded answer.
  *
- * @param call runs the plugin and returns its validated answer.
+ * @param call runs the plugin and returns its validated answer. Its signal
+ *   aborts when the call's claim is gone (#1843: the audit ended — a newer
+ *   Stage superseded it — or another process took the call over): the
+ *   plugin's running SQL is cancelled then, down to the statement.
  * @throws ActionStop when the audit is no longer running.
  * @throws whatever `call` throws (nothing is recorded then).
  */
 export function pluginCallOnce<T>(
   deps: AdminJobDeps,
   ref: PluginCallRef,
-  call: () => Promise<T>,
+  call: (signal: AbortSignal) => Promise<T>,
   options: PluginCallOptions = {},
 ): Promise<T | RunningElsewhere> {
   const callKey = pluginCallKey(ref.label, ref.release, ref.args);
@@ -226,10 +229,13 @@ export function pluginCallOnce<T>(
 async function runClaimed<T>(
   deps: AdminJobDeps,
   target: { auditRunId: string; pluginSlug: string; callKey: string; runner: string },
-  call: () => Promise<T>,
+  call: (signal: AbortSignal) => Promise<T>,
   renewMs: number,
 ): Promise<T> {
   const started = Date.now();
+  // #1843 — aborted when a renewal finds the claim gone: nobody will take
+  // this answer any more, so the plugin's SQL stops instead of running on.
+  const abandoned = new AbortController();
   let renewing: Promise<unknown> | null = null;
   const renewal = setInterval(() => {
     if (Date.now() - started > MAX_RENEW_MS) {
@@ -237,10 +243,18 @@ async function runClaimed<T>(
       return;
     }
     if (renewing !== null) return;
-    renewing = op(deps, "quality_audits.renew_plugin_call", {
+    renewing = op<{ renewed: boolean }>(deps, "quality_audits.renew_plugin_call", {
       ...target,
       leaseSeconds: PLUGIN_CALL_LEASE_SECONDS,
     })
+      .then(({ renewed }) => {
+        if (!renewed)
+          abandoned.abort(
+            new Error(
+              "the audit ended (a newer Stage superseded it) or another process took the call over",
+            ),
+          );
+      })
       .catch((e: unknown) =>
         console.error(
           `[quality-audit] could not renew the claim of ${target.pluginSlug} (${target.callKey.split("@")[0]}):`,
@@ -257,12 +271,16 @@ async function runClaimed<T>(
   try {
     let answer: T;
     try {
-      answer = await call();
+      answer = await call(abandoned.signal);
     } catch (e) {
       await finish(deps, target, null);
       throw e;
     }
-    await finish(deps, target, answer);
+    // #1843 — an audit that ended while the plugin ran (a newer Stage
+    // superseded it) needs the answer no more: its job stops here instead
+    // of running the rest of the audit.
+    const endedAs = await finish(deps, target, answer);
+    if (endedAs !== null) throw ended(endedAs);
     return answer;
   } finally {
     clearInterval(renewal);
@@ -273,18 +291,27 @@ async function runClaimed<T>(
  * Record the answer (or drop the claim of a failed call). A record that
  * fails costs only the reuse: this report still gets its answer, and the
  * claim frees itself when its lease runs out.
+ *
+ * @returns the audit's status when it is no longer running, else null.
  */
 async function finish(
   deps: AdminJobDeps,
   target: { auditRunId: string; pluginSlug: string; callKey: string; runner: string },
   answer: unknown,
-): Promise<void> {
-  await op(deps, "quality_audits.finish_plugin_call", { ...target, answer }).catch((e: unknown) =>
+): Promise<string | null> {
+  try {
+    const r = await op<{ endedAs: string | null }>(deps, "quality_audits.finish_plugin_call", {
+      ...target,
+      answer,
+    });
+    return r.endedAs;
+  } catch (e) {
     console.error(
       `[quality-audit] could not record the answer of ${target.pluginSlug} (${target.callKey.split("@")[0]}):`,
       e instanceof Error ? e.message : e,
-    ),
-  );
+    );
+    return null;
+  }
 }
 
 /** How many plugin calls this process runs now (tests). */
