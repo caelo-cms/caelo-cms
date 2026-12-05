@@ -102,7 +102,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "88171829620a0a817df3056f63a1d74f6230adaf018791c904efb89b5943517d";
+  "2b7b97507a77c18b6c9d8a87db902dfceb6b70b0da5090eddd067c60f2399664";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -560,9 +560,16 @@ async function reachOf(
   }
   if (state.paths !== scope.lookup.digests.paths) reached.add("lookup:path");
   if (state.hosts !== scope.lookup.digests.hosts) reached.add("lookup:host");
+  // Two index reads, not one OR (which reads every row of the target): the
+  // readers of the reached keys by the keys' index, the pages of an import
+  // by its partial index (third review of #1926, the flow budget's link
+  // check on the draft).
   const readers = (await tx.execute(sql`
     SELECT page_id::text AS page_id FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND (keys && ${textArray([...reached])} OR pending_import)
+    WHERE target_id = ${targetId}::uuid AND keys && ${textArray([...reached])}
+    UNION
+    SELECT page_id::text AS page_id FROM stage_reference_pages
+    WHERE target_id = ${targetId}::uuid AND pending_import
   `)) as unknown as { page_id: string }[];
   return { pages: new Set([...changedPages, ...readers.map((r) => r.page_id)]) };
 }
