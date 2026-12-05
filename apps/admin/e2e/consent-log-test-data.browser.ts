@@ -47,7 +47,11 @@ const SEED = `
   const report = await bootstrap({ infra: { adapter, registry, stagingAdapter: staging }, pluginsRoot: "/dev/null/unused",
     systemActorId: "00000000-0000-0000-0000-00000000ffff", testPlugins: [{ definition: consentPlugin }] });
   if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
-  const [{ id: pluginId }] = await admin\`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'\`;
+  const pluginId = await admin.begin(async (tx) => {
+    await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+    const [row] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'\`;
+    return row.id;
+  });
   for (const [url, consentId, granted] of [
     [env.PUBLIC_DATABASE_URL, env.LIVE_ID, ["necessary", "analytics"]],
     [env.PUBLIC_STAGING_DATABASE_URL, env.STAGING_ID, ["necessary", "marketing"]],

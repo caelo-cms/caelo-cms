@@ -14,7 +14,7 @@
  */
 
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket, runBunInline } from "./helpers.js";
+import { clearLoginRateBucket, openActivatedPluginPage, runBunInline } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -118,9 +118,12 @@ async function login(page: Page): Promise<void> {
 
 test("the queue shows live and test comments apart; the team approves one", async ({ page }) => {
   await login(page);
-  // The first request after the activation loads the plugin (and its tables).
-  await page.goto("/plugins/comments/moderation");
-  await expect(page.getByRole("heading", { name: "Comments" })).toBeVisible();
+  // The admin loads the plugin (and its tables) once it sees the activation.
+  await openActivatedPluginPage(
+    page,
+    "/plugins/comments/moderation",
+    page.getByRole("heading", { name: "Comments" }),
+  );
 
   visitorComments("live", LIVE_COMMENT);
   visitorComments("staging", TEST_COMMENT);

@@ -15,7 +15,7 @@
  */
 
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket, runBunInline } from "./helpers.js";
+import { clearLoginRateBucket, openActivatedPluginPage, runBunInline } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -122,9 +122,12 @@ async function login(page: Page): Promise<void> {
 
 test("the inbox shows live and test messages apart; the team marks one read", async ({ page }) => {
   await login(page);
-  // The first request after the activation loads the plugin (and its tables).
-  await page.goto("/plugins/forms/submissions");
-  await expect(page.getByRole("heading", { name: "Form submissions" })).toBeVisible();
+  // The admin loads the plugin (and its tables) once it sees the activation.
+  await openActivatedPluginPage(
+    page,
+    "/plugins/forms/submissions",
+    page.getByRole("heading", { name: "Form submissions" }),
+  );
 
   visitorSends("live", LIVE_MESSAGE);
   visitorSends("staging", TEST_MESSAGE);

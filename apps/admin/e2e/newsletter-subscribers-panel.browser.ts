@@ -29,7 +29,12 @@ function onPlugin(databases: string, body: string, env: Record<string, string> =
     `
     import { SQL } from "bun";
     const admin = new SQL(process.env.ADMIN_DATABASE_URL);
-    const [row] = await admin\`SELECT id::text AS id FROM plugins WHERE slug = 'newsletter'\`;
+    // RLS shows the plugin rows to an actor only.
+    const row = await admin.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      const [found] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'newsletter'\`;
+      return found;
+    });
     await admin.end();
     if (!row) throw new Error("the newsletter has no row");
     for (const url of ${databases}) {
@@ -117,17 +122,22 @@ test.beforeAll(async ({ browser }) => {
 });
 
 test.afterAll(async ({ browser }) => {
-  const page = await browser.newPage();
-  await login(page);
-  await turnOff(page, "newsletter");
-  await page.close();
-  onPlugin(
-    "[process.env.ADMIN_DATABASE_URL]",
-    `await tx\`DELETE FROM plugin_newsletter.subscribers
-              WHERE email IN (\${process.env.CONFIRMED}, \${process.env.PENDING}, \${process.env.TEST})\`;`,
-    { CONFIRMED, PENDING, TEST },
-  );
-  setEmail("none");
+  // The mail transport goes back even when a step here fails: later specs
+  // (password reset, automatic updates) assert an install without one.
+  try {
+    const page = await browser.newPage();
+    await login(page);
+    await turnOff(page, "newsletter");
+    await page.close();
+    onPlugin(
+      "[process.env.ADMIN_DATABASE_URL]",
+      `await tx\`DELETE FROM plugin_newsletter.subscribers
+                WHERE email IN (\${process.env.CONFIRMED}, \${process.env.PENDING}, \${process.env.TEST})\`;`,
+      { CONFIRMED, PENDING, TEST },
+    );
+  } finally {
+    setEmail("none");
+  }
 });
 
 test("the Subscribers panel collects sign-ups, unsubscribes and deletes", async ({ page }) => {
