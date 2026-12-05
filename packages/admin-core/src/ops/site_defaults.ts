@@ -71,6 +71,7 @@ function parseDesignBrief(raw: unknown): DesignBrief | null {
 
 export const getSiteDefaultsOp = defineOperation({
   name: "site_defaults.get",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Plugin actors read it to find the designated home page: a URL

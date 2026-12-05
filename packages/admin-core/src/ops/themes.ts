@@ -319,6 +319,7 @@ export const getThemeOp = defineOperation({
 
 export const getActiveThemeOp = defineOperation({
   name: "themes.get_active",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",

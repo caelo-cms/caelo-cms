@@ -74,6 +74,7 @@ const countsSchema = z.object({
 
 export const getBugForwardingOp = defineOperation({
   name: "bug_forwarding.get",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",

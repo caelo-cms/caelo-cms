@@ -23,7 +23,13 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
+import {
+  bootstrap,
+  resetPluginHost,
+  runPluginOperation,
+  startChangeConsumers,
+  withChangeConsumersHeld,
+} from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
@@ -517,4 +523,69 @@ describe("#1240 — a language version linking pages without a version in that l
     expect(reports[0]?.n).toBe(0);
     expect(staged.linkNotice).not.toBeNull();
   }, 120_000);
+});
+
+describe("#1853 — a Stage while another tool call on the instance holds the change consumers", () => {
+  it("drains them after its merge: international-site's staleness is current for its audit", async () => {
+    const loop = await startChangeConsumers({ adapter, registry });
+    let release = () => {};
+    // Another agent's tool call, open for the whole Stage.
+    const otherCall = withChangeConsumersHeld(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const variantStatus = async () =>
+      sqlSystem(async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', (SELECT id::text FROM plugins WHERE slug = 'international-site'), true)`;
+        const rows = (await tx`
+          SELECT translation_status FROM plugin_international_site.page_variants
+           WHERE page_id = ${ids.enHome}::uuid`) as { translation_status: string }[];
+        return rows[0]?.translation_status;
+      });
+    try {
+      await loop.drain();
+      // The English home page is a translation of the German one, up to
+      // date with a source the German page no longer matches once renamed.
+      await sqlSystem(async (tx) => {
+        await tx`SELECT set_config('caelo.plugin_id', (SELECT id::text FROM plugins WHERE slug = 'international-site'), true)`;
+        await tx`UPDATE plugin_international_site.page_variants
+                    SET translation_status = 'up_to_date', source_hash = 't1853-basis'
+                  WHERE page_id = ${ids.enHome}::uuid`;
+      });
+      expect(await variantStatus()).toBe("up_to_date");
+      const chat = await execute(registry, adapter, OWNER, "chat.create_session", {
+        title: "t1853 rename the home page",
+      });
+      if (!chat.ok) throw new Error(JSON.stringify(chat.error));
+      const { chatSessionId, chatBranchId } = chat.value as {
+        chatSessionId: string;
+        chatBranchId: string;
+      };
+      const ai: ExecutionContext = {
+        actorId: OWNER_ID,
+        actorKind: "ai",
+        requestId: "t1853-stage",
+        chatBranchId,
+        chatTaskId: chatSessionId,
+      };
+      const renamed = await execute(registry, adapter, ai, "pages.update", {
+        pageId: ids.deHome,
+        title: "Startseite (neu)",
+      });
+      if (!renamed.ok) throw new Error(JSON.stringify(renamed.error));
+      // On the draft: the main-line consumer has nothing to mark yet.
+      expect(await variantStatus()).toBe("up_to_date");
+      const staged = await stageChatSessions({ registry, adapter }, OWNER, [chatSessionId]);
+      if (!staged.ok) throw new Error(staged.error.message);
+      // The other call still holds the wake-ups: only the Stage's own drain
+      // after its merge, before its build, can have marked it.
+      expect(await variantStatus()).toBe("needs_update");
+    } finally {
+      release();
+      await otherCall;
+      await loop.stop();
+    }
+  }, 180_000);
 });

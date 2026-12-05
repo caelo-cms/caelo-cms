@@ -11,6 +11,7 @@ export {
   resolveThemeFonts,
 } from "@caelo-cms/static-generator";
 export * from "./ai/chat-runner.js";
+export { drainAfterMainLineWrites, drainsAfterCommit } from "./ai/consumer-hold.js";
 // issue #298 — the calls×context import cost model + calibration helpers.
 export * from "./ai/import-cost-model.js";
 export * from "./ai/model-catalog.js";
@@ -109,6 +110,9 @@ export {
   describeUnpublishedLinks,
   type UnpublishedLinkTarget,
 } from "./deploy/unpublished-links.js";
+export * from "./editor/active-page.js";
+export * from "./editor/editor-reads.js";
+export * from "./editor/plugin-workflows.js";
 // Epic #1893 part C — the declared mails the admin sends itself.
 export {
   ADMIN_MAIL_SEND_BOUND_MS,

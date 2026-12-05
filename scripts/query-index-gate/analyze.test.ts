@@ -93,6 +93,108 @@ describe("query index gate analyzer (#1293)", () => {
     expect(withIndex.some((f) => f.relation === "public.chat_sessions")).toBe(false);
   });
 
+  it("#1853: reads a bitmap scan of a partial index without an Index Cond as a whole read, gated", () => {
+    const policy =
+      "(NULLIF(current_setting('caelo.actor_kind'::text, true), ''::text) IS NOT NULL)";
+    const plan = (holder: string, scan: string[]) =>
+      [
+        `@@caelo/${holder}@@ LOG:  plan:`,
+        "\tQuery Text: SELECT r.id FROM content_instances r WHERE r.deleted_at IS NULL AND r.values::text ~* 'font|--'",
+        ...scan,
+        "@@END",
+      ].join("\n");
+    // The font-text rebuild (#1918) as head plans it: the partial shared-first
+    // index (#1853) stands in for `deleted_at IS NULL`, so its Bitmap Index
+    // Scan has no Index Cond, and the filter shows only on the heap scan.
+    const bitmap = parsePlanLog(
+      plan("themes.rebuild_content_font_texts", [
+        "\tBitmap Heap Scan on public.content_instances r",
+        "\t  Recheck Cond: (r.deleted_at IS NULL)",
+        `\t  Filter: (${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+        "\t  ->  Bitmap Index Scan on content_instances_shared_first_idx",
+      ]),
+    );
+    // The same read as main planned it, before the index.
+    const seq = parsePlanLog(
+      plan("themes.rebuild_content_font_texts", [
+        "\tSeq Scan on public.content_instances r",
+        `\t  Filter: ((r.deleted_at IS NULL) AND ${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+      ]),
+    );
+    // The core table is in the catalog dump; no index leads with a filter column.
+    const catalog = {
+      policies: new Map(),
+      leadingColumns: new Map([["public.content_instances", ["id", "module_id"]]]),
+    };
+    const found = distinctFindings(bitmap, catalog);
+    expect(found.map((f) => [f.relation, f.filter, f.scan])).toEqual([
+      ["public.content_instances", '(deleted_at IS NULL) AND (("values")~* ?)', "bitmap"],
+    ]);
+    // The same finding, so one allowlist entry holds for either plan.
+    expect(distinctFindings(seq, catalog).map((f) => f.filter)).toEqual([found[0]?.filter]);
+    // Gated like a Seq Scan, not advisory like an index walk.
+    expect(evaluate(found, []).violations.map((f) => f.relation)).toEqual([
+      "public.content_instances",
+    ]);
+    const restored = ALLOWED.filter(
+      (r) => r.table === "public.content_instances" && r.op === "themes.rebuild_content_font_texts",
+    );
+    expect(evaluate(found, restored).violations).toEqual([]);
+    // With an Index Cond the bitmap is a lookup: nothing to report.
+    const lookup = parsePlanLog(
+      plan("content_instances.get", [
+        "\tBitmap Heap Scan on public.content_instances r",
+        "\t  Recheck Cond: (r.id = $1)",
+        `\t  Filter: (${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+        "\t  ->  Bitmap Index Scan on content_instances_pkey",
+        "\t        Index Cond: (r.id = $1)",
+      ]),
+    );
+    expect(distinctFindings(lookup, catalog)).toEqual([]);
+    // A selective partial index (#1918's synced placements) serves its
+    // predicate without an Index Cond: an indexed read, not a whole one.
+    const selective = parsePlanLog(
+      plan("pages.list_shared_content", [
+        "\tBitmap Heap Scan on public.page_modules pm",
+        "\t  Recheck Cond: (pm.sync_mode = 'synced'::text)",
+        `\t  Filter: ${policy}`,
+        "\t  ->  Bitmap Index Scan on page_modules_synced_idx",
+      ]),
+    );
+    expect(distinctFindings(selective, catalog)).toEqual([]);
+  });
+
+  it("#1853: a whole read without a filter is no finding; a bitmap tie on an uncatalogued table is advisory", () => {
+    // `count(*) … WHERE deleted_at IS NULL`: no filter of its own (the
+    // flow budget's whole-read rule measures it, not this gate).
+    const whole = parsePlanLog(
+      [
+        "@@caelo/pages.count@@ LOG:  plan:",
+        "\tQuery Text: SELECT count(*) FROM content_instances WHERE deleted_at IS NULL",
+        "\tAggregate",
+        "\t  ->  Index Only Scan using content_instances_shared_first_idx on public.content_instances",
+        "@@END",
+      ].join("\n"),
+    );
+    expect(distinctFindings(whole, { policies: new Map(), leadingColumns: new Map() })).toEqual([]);
+    // A plugin table the catalog dump lacks: the read by group_id may be a
+    // tie with its group_id index, so it is reported, not gated.
+    const plugin = parsePlanLog(
+      [
+        "@@caelo/plugin_storage.read_by_keys@@ LOG:  plan:",
+        "\tQuery Text: SELECT t.id FROM plugin_international_site.page_variants t WHERE t.group_id IN ($1)",
+        "\tBitmap Heap Scan on plugin_international_site.page_variants t",
+        "\t  Recheck Cond: ((t.caelo_deleted_at IS NULL) AND (t.caelo_chat_branch_id IS NULL))",
+        "\t  Filter: (t.group_id = ANY ($1))",
+        "\t  ->  Bitmap Index Scan on caelo_ix_page_variants_live",
+        "@@END",
+      ].join("\n"),
+    );
+    const found = distinctFindings(plugin, { policies: new Map(), leadingColumns: new Map() });
+    expect(found.map((f) => f.scan)).toEqual(["index"]);
+    expect(evaluate(found, []).violations).toEqual([]);
+  });
+
   it("fails unexplained findings and leaves core FK checks to the FK lint", () => {
     const v = evaluate(findings, []);
     expect(v.coveredByFkLint).toBe(1);
@@ -295,6 +397,19 @@ describe("query index gate analyzer (#1293)", () => {
       "\tQuery Text: SELECT 1 FROM t WHERE id = $1",
       "\tIndex Scan using t_pkey on public.t  (cost=0.00..1.00 rows=1 width=4)",
       "\t  Index Cond: (t.id = $1)",
+      // #1853 — a whole bitmap read is kept; a bitmap lookup is not.
+      "@@caelo/a.d@@ LOG:  duration: 0.010 ms  plan:",
+      "\tQuery Text: SELECT 1 FROM t WHERE deleted_at IS NULL AND x ~* 'y'",
+      "\tBitmap Heap Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
+      "\t  Recheck Cond: (t.deleted_at IS NULL)",
+      "\t  Filter: (t.x ~* 'y'::text)",
+      "\t  ->  Bitmap Index Scan on t_live_idx  (cost=0.00..1.00 rows=1 width=0)",
+      "@@caelo/a.e@@ LOG:  duration: 0.010 ms  plan:",
+      "\tQuery Text: SELECT 1 FROM t WHERE id = $1",
+      "\tBitmap Heap Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
+      "\t  Recheck Cond: (t.id = $1)",
+      "\t  ->  Bitmap Index Scan on t_pkey  (cost=0.00..1.00 rows=1 width=0)",
+      "\t        Index Cond: (t.id = $1)",
       "@@@@ LOG:  duration: 0.010 ms  plan:",
       "\tQuery Text: DELETE FROM t WHERE x LIKE 'fixture%'",
       "\tSeq Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
@@ -309,7 +424,7 @@ describe("query index gate analyzer (#1293)", () => {
     const out = await new Response(proc.stdout).text();
     expect(await proc.exited).toBe(0);
     const kept = parsePlanLog(out);
-    expect(kept.map((e) => e.holder)).toEqual(["a.b"]);
+    expect(kept.map((e) => e.holder)).toEqual(["a.b", "a.d"]);
     expect(out).not.toContain("cost=");
     expect(out).not.toContain("Output:");
   });
