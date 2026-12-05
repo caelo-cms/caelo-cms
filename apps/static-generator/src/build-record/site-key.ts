@@ -26,8 +26,12 @@ import { stableJson } from "./faces.js";
  * release that leaves it alone keeps every page the record says is
  * unchanged. `render-epoch.integration.test.ts` (admin-core) builds a golden site and fails when its
  * bytes change while this stays the same.
+ *
+ * 2: #1929 — a plugin's build data escapes `'`, backtick, `$` and `/` too,
+ * and the plugin scripts and data go at the layout's own body end, left out
+ * where a part of the page leaves markup open there.
  */
-export const RENDER_EPOCH = 1;
+export const RENDER_EPOCH = 2;
 
 /** The parts of the site key (`plan.ts` names them when one moved). */
 export interface SiteKeyInputs {

@@ -38,6 +38,7 @@ import {
   createPluginRenderFailureSink,
   dormantListSourceNames,
   injectPluginAssets,
+  PLUGIN_ASSETS_LEFT_OUT,
   pluginNotRunningMarker,
   pluginRenderFailedMarker,
   pluginsNotRunningHere,
@@ -55,13 +56,13 @@ import {
   uuidArray,
 } from "@caelo-cms/query-api";
 import {
-  anyPartEndsOutsideContent,
   applyDocumentLanguage,
   buildMediaUrl,
   buildPageGraph,
   type ComposeDeferral,
   ComposeError,
   type ComposeFonts,
+  type ComposeModule,
   collectListModuleRefs,
   composePageWithLayout,
   createListRenderContext,
@@ -79,14 +80,16 @@ import {
   isValueBreaksMarkupMarker,
   linkMarkersOf,
   listThemeCssVarNames,
-  MARKUP_LEFT_OPEN_LISTED,
   type MarkupLeftOpen,
   makeDateFormatter,
   type NestedModuleResource,
   type NestedRenderResolver,
+  type OpenRefusal,
   ok,
+  PAGE_BODY_END,
   type PaginationRequest,
   PLUGIN_STRUCTURED_DATA_POINT,
+  PLUGIN_VALUE_REFUSED,
   pagedPath,
   pagedUrl,
   pageFrame,
@@ -94,11 +97,10 @@ import {
   paginationMarkers,
   parseNestedModuleWithheldMarker,
   parsePagedPath,
-  partsLeftOpen,
   pluginValueRefusedMarker,
   type RenderedPart,
   type Result,
-  readRenderedParts,
+  refusesMore,
   renderModuleWithContent,
   renderSeoHead,
   resolveDocumentLanguage,
@@ -563,8 +565,12 @@ async function renderPreview(
   // for): see `renderFirstPage` in shared `lists/paginated-render.ts`.
   const renderBody = async (
     pagination?: PaginationRequest,
-    /** #1729 — part of the page ends outside content: refuse every plugin value. */
-    refuseAll = false,
+    /**
+     * #1729 / #1875 D1 — part of the page ends outside content: the plugin
+     * values to refuse (every one, or those from a placement on), as the
+     * composer said in an earlier round (`openRefusal`).
+     */
+    refuse: OpenRefusal = null,
   ): Promise<{
     lists: ReturnType<typeof listContext.forPage>;
     composed: ReturnType<typeof composePageWithLayout>;
@@ -600,17 +606,22 @@ async function renderPreview(
       templateHtml: pageRow.template_html,
       layoutHtml: pageRow.layout_html,
     });
-    const open = refuseAll || frame.open;
-    // #1818 — the templates the render used, as parts, to name the one that ends outside content.
-    const pageParts: RenderedPart[] = [];
-    // #1822 — a page module's render carries plugin values.
-    let pagePluginValues = false;
+    // #1818 / #1875 D1 — what the open-markup rule reads of each page
+    // placement (the composer reads them with its own, in the page's order).
+    const readingByRow = new Map<
+      (typeof modRows)[number],
+      NonNullable<ComposeModule["callerReading"]>
+    >();
+    // A placement's index in its block, as the composer counts it.
+    const indexInBlock = new Map<string, number>();
     const known = withheldNested;
     const withheld = known ? (id: string) => known[id] : undefined;
     // Modules this render showed nested in a page module's field.
     const nestedShown = new Set<string>();
     for (const m of modRows) {
       const key = `${m.block_name}#${m.position}`;
+      const index = indexInBlock.get(m.block_name) ?? 0;
+      indexInBlock.set(m.block_name, index + 1);
       const binding = placementBindings.get(key);
       if (!binding) {
         htmlByRow.set(m, "");
@@ -624,30 +635,49 @@ async function renderPreview(
         renderThemeAssets,
         lists,
         linkResolver,
-        frame.refusalFor(m.block_name, false, open),
+        frame.refusalAt(m.block_name, false, index, refuse),
         withheld,
       );
-      if (result.pluginValues) pagePluginValues = true;
+      const end: RenderedPart[] = [];
+      const within: RenderedPart[] = [];
       for (const id of result.touchedModuleIds) {
         const used = resolver.getModule(id);
         if (used) {
           const placed = id === m.module_id;
-          pageParts.push({
-            part: "module",
-            html: used.html,
-            moduleId: id,
-            moduleSlug: used.slug,
-            nestedIn: placed ? null : m.slug,
-            // #1822 — the placed module's render, and what the verification
-            // of its plugin values read of its end.
-            ...(placed ? { rendered: result.html } : {}),
-            ...(placed && result.endsInContent !== undefined
-              ? { renderedOpen: !result.endsInContent }
-              : {}),
-          });
+          // #1822 — the placed module's render, and what the verification
+          // of its plugin values read of its end (how the placement ends);
+          // every other module the render touched stands inside it, as the
+          // composer reads its own placements (`RenderedTemplates.add`).
+          if (placed) {
+            end.push({
+              part: "module",
+              html: used.html,
+              moduleId: id,
+              moduleSlug: used.slug,
+              nestedIn: null,
+              rendered: result.html,
+              ...(result.endsInContent !== undefined
+                ? { renderedOpen: !result.endsInContent }
+                : {}),
+            });
+          } else {
+            within.push({
+              part: "module",
+              html: used.html,
+              moduleId: id,
+              moduleSlug: used.slug,
+              nestedIn: m.slug,
+            });
+          }
         }
         if (id !== m.module_id) nestedShown.add(id);
       }
+      readingByRow.set(m, {
+        end,
+        within,
+        pluginValues: result.pluginValues,
+        refusedValues: result.missingSlots.some((x) => x.startsWith(`${PLUGIN_VALUE_REFUSED}:`)),
+      });
       const html = markers
         ? finalizeEditMarkers(
             result.html,
@@ -686,6 +716,7 @@ async function renderPreview(
         displayName: string;
         html: string;
         rendered?: boolean;
+        callerReading?: ComposeModule["callerReading"];
         css: string;
         js: string;
         nosnippet?: boolean;
@@ -699,6 +730,7 @@ async function renderPreview(
         displayName: r.display_name,
         html: htmlByRow.get(r) ?? "",
         rendered: true,
+        ...(readingByRow.has(r) ? { callerReading: readingByRow.get(r) } : {}),
         css: r.css,
         js: r.js,
         ...(nosnippetKeys.has(`${r.block_name}#${r.position}`) ? { nosnippet: true } : {}),
@@ -782,12 +814,9 @@ async function renderPreview(
           return d ? [[id, d]] : [];
         }),
       );
-      return renderBody(pagination, refuseAll);
+      return renderBody(pagination, refuse);
     }
 
-    // #1822 — on a page that carries plugin values (or refuses them all),
-    // each page module's end is read from its render too.
-    const read = readRenderedParts(pageParts, open || pagePluginValues);
     const composed = composePageWithLayout({
       deferredModules,
       // Page-block modules already had their lists applied; LAYOUT modules
@@ -805,27 +834,18 @@ async function renderPreview(
       layoutBlocks,
       layoutSlug: pageRow.layout_slug,
       linkResolver,
-      refusePluginValues: open || anyPartEndsOutsideContent(read),
-      pluginValues: pagePluginValues,
+      // #1875 D1 — the composer reads the page modules (`callerReading`)
+      // with its own in the page's order, and says which values to refuse.
+      refuseOpen: refuse,
+      // #1929 review — where the plugin scripts and data go (below).
+      markBodyEnd: true,
     });
-    // #1822 — the layout's modules carry plugin values: the page does, so
-    // the page modules' renders are read too.
-    const pageRead =
-      composed.pluginValues && !(open || pagePluginValues)
-        ? readRenderedParts(pageParts, true)
-        : read;
-    // A layout module, or a page module, ends outside content: render the
-    // page modules again, refusing their plugin values too.
-    if (!open && (composed.openMarkup || anyPartEndsOutsideContent(pageRead))) {
-      return renderBody(pagination, true);
+    // A part before a plugin value ends outside content: render the page
+    // modules again under the composer's refusal (it never moves back).
+    if (refusesMore(composed.openRefusal, refuse)) {
+      return renderBody(pagination, composed.openRefusal);
     }
-    // The page modules first (the composer never reads those it got rendered), then its own.
-    const pageOpen = anyPartEndsOutsideContent(pageRead) ? partsLeftOpen(pageRead) : [];
-    const markupLeftOpen = [...pageOpen, ...composed.markupLeftOpen]
-      .filter(
-        (p, k, all) => all.findIndex((q) => q.part === p.part && q.moduleId === p.moduleId) === k,
-      )
-      .slice(0, MARKUP_LEFT_OPEN_LISTED);
+    const markupLeftOpen = [...composed.markupLeftOpen];
     return {
       lists,
       composed,
@@ -1051,7 +1071,17 @@ async function renderPreview(
   // #449 — plugin client assets. The deploy LINKS these files; the preview
   // iframe inlines the identical bytes (same resolver), so the editor can
   // never show behaviour the deployed site won't have.
-  html = injectPluginAssets(html, await collectBuildAssets(renderScope), "inline");
+  // #1929 review — at the composer's mark of the layout's own body end, as
+  // the build puts them; left out, and named, where the page does not read
+  // as plain content there.
+  const pluginAssets = await collectBuildAssets(renderScope);
+  const injected = injectPluginAssets(html, pluginAssets, "inline", {
+    mark: PAGE_BODY_END,
+    inContent: pluginAssets.some((a) => a.kind === "js" || a.kind === "data")
+      ? composed.bodyEndInContent()
+      : true,
+  });
+  html = injected.html;
 
   // issue #156 — unknown `var(--…)` references in the page's CSS bundle
   // (layout + template + placed modules), scanned as one bundle so custom
@@ -1100,6 +1130,8 @@ async function renderPreview(
       // #1008 — an active plugin this server could not load renders
       // without its contribution; loud here (and Publish live refuses).
       ...pluginsNotRunningHere().map((p) => pluginNotRunningMarker(p.slug)),
+      // #1929 review — the plugins' scripts and data were left out.
+      ...(injected.leftOut ? [PLUGIN_ASSETS_LEFT_OUT] : []),
       // #1087 — a plugin that runs here but failed during this render.
       ...new Set(pluginFailureSink.failures().map((f) => pluginRenderFailedMarker(f.slug))),
       // Epic #724 — `link-target-missing:<kind>/<id>`, once per target.

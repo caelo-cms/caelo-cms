@@ -22,7 +22,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
-import { PRECISE_KINDS } from "@caelo-cms/shared";
+import { PRECISE_KINDS, VERDICT_CHECKS_FINGERPRINT } from "@caelo-cms/shared";
 import { isSitemapPart, loadChanges, sitemapPartIn } from "@caelo-cms/static-generator";
 import { clearPlannedKeys } from "../stage/build-record.js";
 import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
@@ -493,4 +493,38 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
       await mutateAndCompare(() => mutate(pageId));
     }
   }, 900_000);
+});
+
+// #1875 D2 with #1927 — an incremental Stage composes only the pages it
+// builds, so it cannot tell which stored check verdicts are unused: it
+// only adds. A Stage that composes every page prunes what no page used.
+describe("#1875 D2 — the check verdicts across incremental Stages", () => {
+  it("an incremental Stage keeps the verdicts it did not ask for; a Stage of every page prunes them", async () => {
+    await site.stage();
+    // Keys no page of the site uses, far more than it does.
+    const stale = Array.from({ length: 2000 }, (_, i) =>
+      new Bun.CryptoHasher("sha256").update(`stale ${PFX} ${i}`).digest("hex"),
+    );
+    const run = Buffer.concat(stale.map((k) => Buffer.from(k, "hex")).sort(Buffer.compare));
+    await site.sql(
+      (tx) =>
+        tx`INSERT INTO check_verdicts (checks, keys) VALUES (${VERDICT_CHECKS_FINGERPRINT}, decode(${run.toString("hex")}, 'hex'))`,
+    );
+    const staleLeft = async (): Promise<number> => {
+      const rows = (await site.sql(
+        (tx) => tx`SELECT encode(keys, 'hex') AS k FROM check_verdicts`,
+      )) as { k: string }[];
+      const held = new Set<string>();
+      for (const r of rows)
+        for (let at = 0; at < r.k.length; at += 64) held.add(r.k.slice(at, at + 64));
+      return stale.filter((k) => held.has(k)).length;
+    };
+    await site.body(site.ids.team as string, "The team, with its verdicts kept", null);
+    const incremental = await site.stage();
+    expect(incremental.plan.kind).toBe("incremental");
+    expect(await staleLeft()).toBe(stale.length);
+    const full = await site.stage({ rebuildAll: { reason: "the verdicts are pruned" } });
+    expect(full.plan.kind).toBe("full");
+    expect(await staleLeft()).toBe(0);
+  }, 300_000);
 });

@@ -981,11 +981,14 @@ describe("composePageWithLayout injects the head in one pass (#1875)", () => {
     expect(out.indexOf("</head>")).toBe(out.lastIndexOf("</head>"));
   });
 
-  it("injects one at a time, as before, when a fragment holds a </head> itself", () => {
-    // The fonts' CSS holds `</head>` in a comment: the next fragment lands
-    // before that one, inside the fonts' <style>, exactly as the
-    // one-at-a-time injection always put it.
+  it("injects every fragment whole before the layout's own </head>, also when one holds a </head> (#1929 review)", () => {
+    // The fonts' CSS holds `</head>` in a comment. The regex injection put
+    // the next fragment before that one, inside the fonts' <style>; the
+    // fragments now go in order at the layout's own end tag.
     const out = composePageWithLayout(layoutInput("/* </head> */ @font-face{font-family:A}")).html;
-    expect(out).toContain('<style data-source="fonts">/* <style data-source="base">');
+    expect(out).not.toContain('<style data-source="fonts">/* <style data-source="base">');
+    expect(out).toContain(
+      '/* </head> */ @font-face{font-family:A}</style><style data-source="base">',
+    );
   });
 });

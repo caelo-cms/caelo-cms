@@ -145,6 +145,7 @@ export * from "./themes-errors.js";
 export * from "./untrusted-tool-result.js";
 export * from "./url.js";
 export * from "./uuid-diagnose.js";
+export * from "./verdict-store.js";
 export {
   CAELO_VERSION,
   CALEO_VERSION,
